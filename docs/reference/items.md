@@ -256,12 +256,15 @@ slot `0` for an animal without a chest, or the saddle slot and storage slots
 `1`–`15` for an animal with a chest. Wait for the current window's full snapshot each
 time it opens.
 
-For a chested donkey or mule, pass the entire observed stack count to
+For a chested donkey or mule, request up to the observed source count with
 `await bot.take_from_container(cargo_slot, player_slot, count)` or
 `await bot.put_into_container(player_slot, cargo_slot, count)`. Cargo slots
 are `1`–`15`, and the other endpoint is a main inventory slot (`0`–`35`).
-The destination must be confirmed empty. Slot `0` is available for observation.
-Both calls return the matching server verdict.
+Both slots must be observed. The destination can be empty or contain the same
+item type. The server decides whether the stacks can merge, including stacks
+with custom names, and can move fewer items when capacity is limited. Both
+calls return the matching server verdict. Check its two slot counts for the
+actual move. Slot `0` is available for observation.
 
 When the server reports that a donkey or mule has lost its chest, the current
 window becomes read-only. Reopen the window and wait for complete contents

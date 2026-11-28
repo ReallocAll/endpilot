@@ -2388,8 +2388,10 @@ class Bot:
         For a horse opened with open_entity_container(), take one saddle from
         slot 0 or one piece of horse armor from slot 1 into a confirmed empty
         main inventory slot.
-        For a chested donkey or mule, take a whole stack from an observed cargo
-        slot 1 through 15 into a confirmed empty main inventory slot.
+        For a chested donkey or mule, take up to amount from observed cargo
+        slot 1 through 15 into a main inventory slot that is empty or contains
+        the same item type. The server decides stack compatibility and how
+        many items fit.
         """
         if self._containers is None:
             raise RuntimeError("player has not joined")
@@ -2499,8 +2501,10 @@ class Bot:
         For a horse opened with open_entity_container(), put one saddle into
         slot 0 or one piece of horse armor into slot 1 from main inventory.
         The equipment slot must be confirmed empty.
-        For a chested donkey or mule, put a whole stack from main inventory
-        into a confirmed empty cargo slot 1 through 15.
+        For a chested donkey or mule, put up to amount from an observed main
+        inventory slot into cargo slot 1 through 15. The cargo slot must be
+        empty or contain the same item type. The server decides stack
+        compatibility and how many items fit.
         """
         if self._containers is None:
             raise RuntimeError("player has not joined")
@@ -2735,8 +2739,8 @@ class Bot:
         transfers of a saddle in slot 0 or horse armor in slot 1. Equipment transfers
         use take_from_container() or put_into_container().
         Slot 0 of a donkey or mule window reports the saddle. Full 16-slot contents on
-        a donkey or mule with a chest allow whole-stack transfers between cargo
-        slots 1–15 and main inventory. The destination must be confirmed empty.
+        a donkey or mule with a chest allow splitting or merging stacks between
+        cargo slots 1–15 and main inventory through those same methods.
         Chest watercraft and hopper minecart transfers require matching
         27-slot and 5-slot windows, respectively.
         """

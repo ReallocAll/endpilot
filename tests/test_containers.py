@@ -871,10 +871,10 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
                                   self.bot.container_slots[14].net_id_variant),
                                  (paper.id, paper.stack_size, paper.net_id_variant))
 
-    async def test_donkey_cargo_requires_an_observed_whole_stack_and_empty_destination(self):
+    async def test_donkey_cargo_requires_confirmed_compatible_endpoints(self):
         await self.check_pack_animal_transfer_endpoints("donkey")
 
-    async def test_mule_cargo_requires_an_observed_whole_stack_and_empty_destination(self):
+    async def test_mule_cargo_requires_confirmed_compatible_endpoints(self):
         await self.check_pack_animal_transfer_endpoints("mule")
 
     async def check_pack_animal_transfer_endpoints(self, animal):
@@ -886,14 +886,179 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, f"observed {animal} equipment and main inventory slots"):
             await self.bot.take_from_container(15, 9, 7)
         await self.deliver(self.main_slot(9))
-        with self.assertRaisesRegex(ValueError, "entire observed source stack"):
-            await self.bot.take_from_container(15, 9, 3)
-        await self.deliver(self.main_slot(9, self.storage_item(1, 72)))
-        with self.assertRaisesRegex(ValueError, "observed empty slot"):
+        with self.assertRaisesRegex(ValueError, "no more than the observed source stack"):
+            await self.bot.take_from_container(15, 9, 8)
+        await self.deliver(self.main_slot(9, self.saddle()))
+        with self.assertRaisesRegex(ValueError, "empty or contain the same item type"):
             await self.bot.put_into_container(9, 15, 1)
-        with self.assertRaisesRegex(ValueError, "observed empty slot"):
+        with self.assertRaisesRegex(ValueError, "empty or contain the same item type"):
             await self.bot.take_from_container(15, 9, 7)
+        await self.deliver(self.main_slot(9, self.storage_item(1, 13)))
+        with self.assertRaisesRegex(RuntimeError, "distinct stack network IDs"):
+            await self.bot.take_from_container(15, 9, 3)
+        await self.deliver(self.main_slot(9, self.storage_item(1, 0)))
+        with self.assertRaisesRegex(RuntimeError, "valid server stack observation"):
+            await self.bot.take_from_container(15, 9, 3)
         self.assertEqual(self.wire.sent, sent)
+
+    async def test_pack_animal_take_and_put_confirm_only_the_actual_move(self):
+        await self.prepare_pack_animal(animal="mule")
+        await self.deliver(self.main_slot(15))
+        opening = await self.start_open(36)
+        await self.deliver(self.pack_animal_equipment(), self.storage_content(16, (14, 5, 12), (15, 7, 13)))
+        await opening
+        cargo, player = "LEVEL_ENTITY_CONTAINER", "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
+
+        take, request = await self.submit_stack(self.bot.take_from_container(15, 15, 3))
+        await self.reply_stack(request, (cargo, 15, 4, 13), (player, 15, 3, 14))
+        self.assertEqual((await take).result.name, "SUCCESS")
+        self.assertEqual(tuple((stack.stack_size, stack.net_id_variant) for stack in
+                               (self.bot.container_slots[15], self.bot.inventory_slots[15])), ((4, 13), (3, 14)))
+
+        put, request = await self.submit_stack(self.bot.put_into_container(15, 15, 2))
+        action, = request.actions
+        self.assertEqual((action.source.net_id_variant, action.destination.net_id_variant), (14, 13))
+        # A successful verdict may have moved only part of the requested amount.
+        await self.reply_stack(request, (player, 15, 2, 14), (cargo, 15, 5, 13))
+        self.assertEqual((await put).result.name, "SUCCESS")
+        self.assertEqual(tuple((stack.stack_size, stack.net_id_variant) for stack in
+                               (self.bot.container_slots[15], self.bot.inventory_slots[15])), ((5, 13), (2, 14)))
+        self.assertEqual(self.bot.container_slots[14].net_id_variant, 12)
+
+    async def test_pack_animal_split_needs_two_conserving_receipts_with_distinct_stack_ids(self):
+        await self.prepare_pack_animal()
+        opening = await self.start_open(36)
+        inventory = self.storage_content(16, (14, 5, 12), (15, 7, 13))
+        await self.deliver(self.pack_animal_equipment(), inventory)
+        await opening
+        cargo, player = "LEVEL_ENTITY_CONTAINER", "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
+
+        for corrections in (
+            ((cargo, 15, 4, 13),),
+            ((cargo, 15, 4, 13), (player, 15, 2, 14)),
+            ((cargo, 15, 3, 13), (player, 15, 4, 14)),
+            ((cargo, 15, 4, 16), (player, 15, 3, 14)),
+            ((cargo, 15, 4, 13), (player, 15, 3, 13)),
+            ((cargo, 15, 4, 13), (player, 15, 3, 12)),
+        ):
+            with self.subTest(corrections=corrections):
+                await self.deliver(self.main_slot(15), inventory)
+                take, request = await self.submit_stack(self.bot.take_from_container(15, 15, 3))
+                await self.reply_stack(request, *corrections)
+                self.assertEqual((await take).result.name, "SUCCESS")
+                self.assertEqual((self.bot.container_slots[15].stack_size, self.bot.container_slots[15].net_id_variant),
+                                 (7, 13))
+                self.assertEqual((self.bot.inventory_slots[15].id, self.bot.container_slots[14].net_id_variant),
+                                 (0, 12))
+                sent = list(self.wire.sent)
+                with self.assertRaisesRegex(RuntimeError, "fresh server observation"):
+                    await self.bot.take_from_container(15, 15, 3)
+                self.assertEqual(self.wire.sent, sent)
+
+    async def test_duplicate_pack_animal_response_cannot_confirm_the_split(self):
+        b = self.b
+        await self.prepare_pack_animal()
+        await self.deliver(self.main_slot(15))
+        opening = await self.start_open(36)
+        await self.deliver(self.pack_animal_equipment(), self.storage_content(16, (15, 7, 13)))
+        await opening
+        take, request = await self.submit_stack(self.bot.take_from_container(15, 15, 3))
+        records = [b.ItemStackResponseInfo(client_request_id=request.client_request_id,
+                    result=b.ItemStackNetResult.SUCCESS, containers=[
+                        b.ItemStackResponseContainerInfo(full_container_name=b.FullContainerName(
+                            name=b.ContainerEnumName[domain]), slots=[b.ItemStackResponseSlotInfo(
+                                requested_slot=15, slot=15, amount=count, item_stack_net_id=b.ItemStackNetId(raw_id=net_id),
+                            )]) for domain, count, net_id in (("LEVEL_ENTITY_CONTAINER", 4, 13),
+                                                             ("COMBINED_HOTBAR_AND_INVENTORY_CONTAINER", 3, 14))
+                    ]) for _ in range(2)]
+        await self.deliver(b.ItemStackResponsePacket(responses=records))
+        with self.assertRaisesRegex(ValueError, "duplicate verdict"):
+            await take
+        self.assertEqual((self.bot.container_slots[15].stack_size, self.bot.inventory_slots[15].id), (7, 0))
+        with self.assertRaisesRegex(RuntimeError, "fresh server observation"):
+            await self.bot.take_from_container(15, 15, 3)
+
+    async def test_unwritten_pack_animal_take_leaves_cargo_ready_for_a_different_player_slot(self):
+        b = self.b
+        await self.open_full_pack_animal("donkey")
+        await self.deliver(self.main_slot(15), self.main_slot(16, self.storage_item(1, 71)), self.main_slot(18))
+        player = "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
+        entered, resume = asyncio.Event(), asyncio.Event()
+        packet_send = self.bot.packets.send
+
+        async def pause_cargo_take(packet, **options):
+            if (isinstance(packet, b.ItemStackRequestPacket)
+                    and isinstance(packet.requests[0].actions[0], b.ItemStackRequestCereal.TakeActionData)):
+                entered.set()
+                await resume.wait()
+            await packet_send(packet, **options)
+
+        start = len(self.wire.sent)
+        with patch.object(self.bot.packets, "send", pause_cargo_take):
+            unwritten = self.start(self.bot.take_from_container(15, 15, 3))
+            await asyncio.wait_for(entered.wait(), 1)
+            try:
+                competing, request = await self.submit_stack(self.bot.move_inventory_item(16, 15))
+                await self.reply_stack(request, (player, 16, 0, 0), (player, 15, 1, 71))
+                self.assertEqual((await competing).result.name, "SUCCESS")
+            finally:
+                resume.set()
+            with self.assertRaisesRegex(RuntimeError, "transfer slots changed before submission"):
+                await unwritten
+        requests = [packet for packet in self.wire.sent[start:] if isinstance(packet, b.ItemStackRequestPacket)]
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0].requests[0].client_request_id.raw_id, request.client_request_id.raw_id)
+        self.assertEqual((self.bot.container_slots[15].stack_size, self.bot.inventory_slots[15].net_id_variant), (7, 71))
+
+        retry, request = await self.submit_stack(self.bot.take_from_container(15, 18, 3))
+        self.assertEqual((request.actions[0].source.slot, request.actions[0].destination.slot), (15, 18))
+        await self.reply_stack(request, ("LEVEL_ENTITY_CONTAINER", 15, 4, 13), (player, 18, 3, 14))
+        self.assertEqual((await retry).result.name, "SUCCESS")
+        self.assertEqual((self.bot.container_slots[15].stack_size, self.bot.inventory_slots[18].net_id_variant), (4, 14))
+        self.assertEqual(self.bot.inventory_slots[15].net_id_variant, 71)
+
+    async def test_written_pack_animal_take_requires_fresh_slots_after_an_overlapping_reply(self):
+        await self.open_full_pack_animal("donkey")
+        await self.deliver(self.main_slot(15), self.main_slot(16, self.storage_item(1, 71)), self.main_slot(17),
+                           self.main_slot(18))
+        player = "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
+        other, other_request = await self.submit_stack(self.bot.move_inventory_item(16, 17))
+        take, request = await self.submit_stack(self.bot.take_from_container(15, 15, 3))
+        packets = list(self.wire.sent)
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+            await self.bot.move_inventory_item(16, 15)
+        self.assertEqual(self.wire.sent, packets)
+
+        # A verdict can mention a player slot outside the other request's endpoints.
+        await self.reply_stack(other_request, (player, 16, 0, 0), (player, 17, 1, 71), (player, 15, 0, 0))
+        self.assertEqual((await other).result.name, "SUCCESS")
+        await self.reply_stack(request, ("LEVEL_ENTITY_CONTAINER", 15, 4, 13), (player, 15, 3, 14))
+        self.assertEqual((await take).result.name, "SUCCESS")
+        self.assertEqual((self.bot.container_slots[15].stack_size, self.bot.inventory_slots[15].id), (7, 0))
+        with self.assertRaisesRegex(RuntimeError, "fresh server observation"):
+            await self.bot.take_from_container(15, 18, 3)
+        self.assertEqual(self.wire.sent, packets)
+
+    async def test_written_pack_animal_take_without_a_verdict_retains_uncertainty(self):
+        b = self.b
+        await self.open_full_pack_animal("donkey")
+        await self.deliver(self.main_slot(15), self.main_slot(18))
+        sent = len(self.wire.sent)
+        wire_send = self.wire.send
+
+        async def fail_after_write(batch):
+            await wire_send(batch)
+            if isinstance(self.wire.sent[-1], b.ItemStackRequestPacket):
+                raise OSError("write completed but transport failed")
+
+        with patch.object(self.wire, "send", fail_after_write):
+            with self.assertRaisesRegex(OSError, "write completed"):
+                await self.bot.take_from_container(15, 15, 3)
+        requests = [packet for packet in self.wire.sent[sent:] if isinstance(packet, b.ItemStackRequestPacket)]
+        self.assertEqual(len(requests), 1)
+        self.assertEqual((self.bot.container_slots[15].stack_size, self.bot.inventory_slots[15].id), (7, 0))
+        with self.assertRaisesRegex(RuntimeError, "fresh server observation"):
+            await self.bot.take_from_container(15, 18, 3)
 
     async def test_donkey_cargo_rejects_duplicate_pending_slot_and_conflicting_receipt_identity(self):
         await self.check_pack_animal_request_identity("donkey")
@@ -954,7 +1119,7 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
                 opening = await self.start_open(36)
                 await self.deliver(self.pack_animal_equipment(), self.storage_content(16, (15, 7, 13)))
                 original = await opening
-                take, request = await self.submit_stack(self.bot.take_from_container(15, 9, 7))
+                take, request = await self.submit_stack(self.bot.take_from_container(15, 9, 3))
                 if replacement == "window":
                     await self.deliver(self.pack_animal_equipment(), self.storage_content(16, (15, 7, 23)))
                     self.assertEqual(self.bot.open_window, original)
@@ -966,8 +1131,8 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     await self.deliver(self.storage_content(1))
                     self.assertIs(self.bot.open_window, original)
-                await self.reply_stack(request, ("LEVEL_ENTITY_CONTAINER", 15, 0, 0),
-                                       ("COMBINED_HOTBAR_AND_INVENTORY_CONTAINER", 9, 7, 13))
+                await self.reply_stack(request, ("LEVEL_ENTITY_CONTAINER", 15, 4, 13),
+                                       ("COMBINED_HOTBAR_AND_INVENTORY_CONTAINER", 9, 3, 14))
                 self.assertEqual((await take).result.name, "SUCCESS")
                 self.assertEqual(self.bot.inventory_slots[9].id, 0)
                 if replacement == "layout":

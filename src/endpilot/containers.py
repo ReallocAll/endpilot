@@ -9,7 +9,7 @@ from weakref import ref
 
 from bedrock_protocol import nbt
 
-from .anvil import AnvilPreview, _estimate_anvil
+from .anvil import AnvilPreview, _custom_name, _estimate_anvil
 from .block_data import _catalog
 from .blocks import (
     FACE_OFFSETS, HASHED_UNKNOWN_RUNTIME_ID, BlockObservation, Blocks, BlockStateObservation, ColumnCoverageInvalidated,
@@ -21,6 +21,7 @@ from .inventory import (
     _TransferEndpoint,
     _correct_observed_item, _exchange_receipt, _response_item, _stack_snapshot, _valid_transfer_stack,
 )
+from .item_user_data import read_item_user_data
 from .protocol import _supports_feature
 
 
@@ -2035,16 +2036,22 @@ class Containers:
                 if not equipment_layout_is_known() or not equipment_player_slot_is_known(original_player):
                     raise RuntimeError(f"{animal} transfer requires observed {animal} equipment and main inventory slots")
                 if pack_animal:
-                    if not _valid_transfer_stack(source) or not source.id or source.stack_size != amount:
-                        raise ValueError(f"{animal} transfers require the entire observed source stack")
+                    if not _valid_transfer_stack(source) or not source.id or amount > source.stack_size:
+                        raise ValueError(f"{animal} transfers require no more than the observed source stack")
+                    if not _valid_transfer_stack(observed_destination):
+                        raise RuntimeError(f"{animal} transfer destination needs a valid server stack observation")
+                    if observed_destination.id and observed_destination.id != source.id:
+                        raise ValueError(f"{animal} transfer destination must be empty or contain the same item type")
+                    if observed_destination.net_id_variant == source.net_id_variant:
+                        raise RuntimeError(f"{animal} transfer requires distinct stack network IDs")
                 else:
                     original_horse_item_name = horse_source_name(source)
                     if original_horse_item_name is None:
                         item_kind = "saddle" if chest_slot == 0 else "piece of horse armor"
                         raise ValueError(f"horse transfer source must be one server-registered {item_kind}")
-                if observed_destination is None or (observed_destination.id or observed_destination.stack_size
-                                                    or observed_destination.net_id_variant):
-                    raise ValueError(f"{animal} transfer destination must be an observed empty slot")
+                    if observed_destination is None or (observed_destination.id or observed_destination.stack_size
+                                                        or observed_destination.net_id_variant):
+                        raise ValueError(f"{animal} transfer destination must be an observed empty slot")
             if source is None or int(source.id) == 0:
                 raise ValueError("source slot has no observed item")
             request.actions = [action_type(
@@ -2071,6 +2078,13 @@ class Containers:
 
         def mark_equipment_overlap():
             nonlocal equipment_overlap
+            if pack_animal:
+                pending = self.inventory._pending_requests.get(request_id)
+                # The write hook revalidates unsent slots. A failed send can
+                # remove an already submitted request before notifying us.
+                if pending is not None and not pending.submitted:
+                    return
+                mark_equipment_slots_unconfirmed()
             equipment_overlap = True
 
         def mark_shulker_overlap():
@@ -2152,6 +2166,55 @@ class Containers:
                     and (entity_container is None or
                          (self._entity_container is entity_container and entity_container.is_visible())))
 
+        def mark_equipment_slots_unconfirmed():
+            current = window_is_current() and equipment_layout_is_known()
+            if current:
+                self._unconfirmed_transfer_slots.add(chest_slot)
+            # A late verdict cannot replace a newer player observation.
+            if current or self.inventory.slots.get(player_slot) is original_player:
+                self.inventory._unconfirmed_transfer_slots.add(player_slot)
+
+        def pack_animal_receipts_match(receipts):
+            if any(receipt is None for receipt in receipts):
+                return False
+            source_receipt, destination_receipt = receipts[::-1] if into_container else receipts
+            destination = original_chest if into_container else original_player
+            moved = source.stack_size - source_receipt.amount
+            if not 1 <= moved <= amount or destination_receipt.amount - destination.stack_size != moved:
+                return False
+
+            source_id = int(source.net_id_variant)
+            destination_id = int(destination_receipt.item_stack_net_id.raw_id)
+            if source_receipt.amount and int(source_receipt.item_stack_net_id.raw_id) != source_id:
+                return False
+            if destination.id:
+                if destination_id != destination.net_id_variant:
+                    return False
+            elif source_receipt.amount:
+                # A split must introduce a distinct ID for the newly occupied slot.
+                if destination_id == source_id or any(
+                    item is not None and item.id and item.net_id_variant == destination_id
+                    for slots, index in ((self._slots, chest_slot), (self.inventory.slots, player_slot))
+                    for slot, item in slots.items() if slot != index
+                ):
+                    return False
+            elif destination_id != source_id:
+                return False
+
+            for receipt, item in ((source_receipt, source), (destination_receipt, destination if destination.id else source)):
+                if not receipt.amount:
+                    continue
+                if receipt.durability_correction:
+                    return False
+                name = receipt.custom_name.unredacted_string
+                if name:
+                    try:
+                        if _custom_name(read_item_user_data(item.user_data_buffer)) != name:
+                            return False
+                    except ValueError:
+                        return False
+            return True
+
         def apply_equipment(response):
             if response.result.name != "SUCCESS":
                 return
@@ -2160,8 +2223,7 @@ class Containers:
             if not window_is_current() or not equipment_layout_is_known():
                 # A submitted success can change the player slot even when the
                 # response omits that correction. Preserve any newer observation.
-                if current_player is original_player:
-                    self.inventory._unconfirmed_transfer_slots.add(player_slot)
+                mark_equipment_slots_unconfirmed()
                 return
 
             known = (self._slots[chest_slot], current_player)
@@ -2169,6 +2231,7 @@ class Containers:
             if pack_animal:
                 receipts = (_exchange_receipt(response, (container_name,), chest_slot),
                             _exchange_receipt(response, (player_name,), player_slot))
+                confirmed = pack_animal_receipts_match(receipts)
             else:
                 def horse_receipt(name, index):
                     slots = [slot for container in response.containers or ()
@@ -2177,20 +2240,18 @@ class Containers:
                              for slot in container.slots if int(slot.slot) == index]
                     return slots[0] if len(slots) == 1 else None
 
+                def receipt_matches(receipt, index, count):
+                    if receipt is None or int(receipt.requested_slot) != index or int(receipt.amount) != count:
+                        return False
+                    net_id = receipt.item_stack_net_id
+                    return not count or (net_id is not None and int(net_id.raw_id) != 0)
+
                 receipts = (horse_receipt(container_name, chest_slot), horse_receipt(player_name, player_slot))
+                confirmed = (horse_source_name(source) == original_horse_item_name
+                             and receipt_matches(receipts[0], chest_slot, amount if into_container else 0)
+                             and receipt_matches(receipts[1], player_slot, 0 if into_container else amount))
 
-            def receipt_matches(receipt, index, count):
-                if receipt is None or int(receipt.requested_slot) != index or int(receipt.amount) != count:
-                    return False
-                if not count:
-                    return True
-                net_id = receipt.item_stack_net_id
-                return (net_id is not None and int(net_id.raw_id) != 0
-                        and (not pack_animal or int(net_id.raw_id) == int(source.net_id_variant)))
-
-            if (not equipment_overlap and (not horse or horse_source_name(source) == original_horse_item_name)
-                    and receipt_matches(receipts[0], chest_slot, amount if into_container else 0)
-                    and receipt_matches(receipts[1], player_slot, 0 if into_container else amount)):
+            if confirmed and not equipment_overlap:
                 corrected = tuple(
                     _response_item(b, original, source, receipt)
                     for original, receipt in zip(originals, receipts, strict=True)
@@ -2213,8 +2274,7 @@ class Containers:
                         self.inventory._set_slot(player_slot, corrected[1])
                     self._notify_slot_changes(window, before)
                     return
-            self._unconfirmed_transfer_slots.add(chest_slot)
-            self.inventory._unconfirmed_transfer_slots.add(player_slot)
+            mark_equipment_slots_unconfirmed()
 
         def apply_shulker(response):
             if response.result.name != "SUCCESS":
@@ -2474,7 +2534,7 @@ class Containers:
                 _endpoints=endpoints, _range_step=_expected_slots is not None,
                 _wait_for=blockers, _on_unconfirmed=mark_equipment_overlap if equipment else on_range_overlap,
                 _on_slot_observed=observe_pending_slot if equipment or brewing or _on_unconfirmed is not None else None,
-                _at_write=before_write if check_at_write else None, _exclusive_exchange=exclusive_range,
+                _at_write=before_write if check_at_write else None, _exclusive_exchange=exclusive_range or pack_animal,
             )
         finally:
             if stop_watching is not None:
