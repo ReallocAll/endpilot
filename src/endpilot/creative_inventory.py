@@ -501,14 +501,32 @@ class CreativeInventory:
             _on_unconfirmed=uncertain, _creative_armor=True, _exclusive_exchange=replacing,
         )
 
+    def _is_plain_offhand_item(self, item: CreativeItemDescriptor) -> bool:
+        plain_data = _OFFHAND_CATALOG_USER_DATA.get(item.name)
+        return (plain_data is not None and item.item_id != 0 and self._item_names.get(item.item_id) == item.name
+                and item.count == 1 and not item.aux_value and not item.block_runtime_id
+                and item.user_data_buffer == plain_data)
+
+    def _offhand_entry_by_name(self, name: str) -> CreativeEntry:
+        if not isinstance(name, str) or name not in _OFFHAND_CATALOG_USER_DATA:
+            raise ValueError("name must be minecraft:shield or minecraft:arrow")
+        if self.catalog is None:
+            raise RuntimeError("the creative catalog has not been observed")
+        entries = self.catalog.entries
+        matches = [entry for entry in entries if entry.item.name == name and self._is_plain_offhand_item(entry.item)]
+        if len(matches) != 1:
+            raise ValueError(f"the creative catalog must contain exactly one plain {name} entry")
+        entry = matches[0]
+        if sum(candidate.net_id == entry.net_id for candidate in entries) != 1:
+            raise ValueError("the selected creative catalog network ID is duplicated")
+        return entry
+
     async def equip_offhand(self, entry, amount, *, timeout):
         window = self._window()
         deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
         self._require_offhand_action(window, deadline)
         item = self._entry(entry)
-        plain_data = _OFFHAND_CATALOG_USER_DATA.get(item.name)
-        if (plain_data is None or not item.item_id or self._item_names.get(item.item_id) != item.name
-                or item.count != 1 or item.aux_value or item.block_runtime_id or item.user_data_buffer != plain_data):
+        if not self._is_plain_offhand_item(item):
             raise ValueError("creative offhand equipment requires a plain shield or ordinary arrow from the catalog")
         limit = STACK_LIMITS[item.name]
         if type(amount) is not int or not 1 <= amount <= limit:

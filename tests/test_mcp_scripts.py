@@ -18,6 +18,7 @@ from endpilot.entities import EntityState
 from endpilot.mcp_server import MCPPlayer
 from endpilot.protocol import RawPacket, write_batch
 from endpilot.world_environment import WorldClock, WorldTime
+import test_creative_inventory
 import test_placement
 import test_recipe_auto_tags
 import test_scheduled_input
@@ -1239,6 +1240,90 @@ async def main(bot):
 
     async def test_chested_donkey_range_and_whole_window_use_the_existing_worker_methods(self):
         await self.check_cross_window_transfer(cargo=True)
+
+    async def prepare_creative_offhand(self):
+        self.b = b = self.bot.protocol.binding
+        observe = test_scheduled_input.ScheduledInputTests().observe
+        self.bot._session._replace_item_registry(b.ItemRegistryPacket(items=[
+            b.ItemData(id=303, name="minecraft:arrow"), b.ItemData(id=358, name="minecraft:shield"),
+        ]))
+        for packet in (
+            b.SetPlayerGameTypePacket(player_game_type=b.GameType.CREATIVE),
+            b.ContainerOpenPacket(container_id=4, type=b.ContainerType.INVENTORY, entity_unique_id=-1),
+            test_creative_inventory.CreativeInventoryTests.item_slot(self, "OFFHAND", 0, None),
+        ):
+            await observe(self.bot, self.wire, packet)
+        return observe
+
+    async def run_creative_offhand(self, name):
+        return await self.start("""
+async def main(bot, name):
+    assert not hasattr(bot, 'creative_catalog')
+    assert not hasattr(bot, 'equip_creative_offhand')
+    verdict = await bot.equip_creative_offhand_by_name(name)
+    return [verdict.result.name, verdict.client_request_id.raw_id]
+""", args=[name])
+
+    async def test_creative_offhand_by_name_rejects_missing_unsafe_or_occupied_choices(self):
+        observe = await self.prepare_creative_offhand()
+        b = self.b
+        fixture = test_creative_inventory.CreativeInventoryTests
+        arrow = fixture.offhand_catalog(self)
+        tipped = fixture.offhand_catalog(self, aux=1)
+        shield = fixture.offhand_catalog(self, item_id=358, data=bytes(18))
+        differently_numbered = fixture.offhand_catalog(self).entries[0]
+        differently_numbered.creative_item_net_id = 74
+        ambiguous = b.CreativeContentPacket(entries=[*arrow.entries, differently_numbered])
+        duplicate_id = b.CreativeContentPacket(entries=[*shield.entries, *arrow.entries])
+
+        for catalog, name, kind, detail in (
+            (None, "minecraft:arrow", "RuntimeError", "catalog has not been observed"),
+            (arrow, "arrow", "ValueError", "name must be"),
+            (tipped, "minecraft:arrow", "ValueError", "exactly one plain"),
+            (ambiguous, "minecraft:arrow", "ValueError", "exactly one plain"),
+            (duplicate_id, "minecraft:arrow", "ValueError", "network ID is duplicated"),
+        ):
+            with self.subTest(detail=detail, catalog=catalog is not None):
+                if catalog is not None:
+                    await observe(self.bot, self.wire, catalog)
+                final = await self.completed(await self.run_creative_offhand(name))
+                self.assertEqual((final["state"], final["error"]["error_type"]), ("failed", kind), final)
+                self.assertIn(detail, final["error"]["message"])
+        await observe(self.bot, self.wire, arrow)
+        await observe(self.bot, self.wire, fixture.item_slot(self, "OFFHAND", 0, 99))
+        final = await self.completed(await self.run_creative_offhand("minecraft:arrow"))
+        self.assertEqual((final["state"], final["error"]["error_type"]), ("failed", "ValueError"), final)
+        self.assertIn("observed empty", final["error"]["message"])
+        self.assertEqual(self.bot.offhand_item.net_id_variant, 99)
+        self.assertFalse(any(isinstance(packet, b.ItemStackRequestPacket) for packet in self.wire.sent))
+
+    async def test_creative_offhand_by_name_keeps_the_selected_entry_identity_at_write(self):
+        observe = await self.prepare_creative_offhand()
+        arrow = test_creative_inventory.CreativeInventoryTests.offhand_catalog(self)
+        await observe(self.bot, self.wire, arrow)
+        selected, = self.bot.creative_catalog.entries
+        send = self.bot.packets.send
+        attempted = asyncio.Event()
+
+        async def reannounce_at_write(packet, **kwargs):
+            if isinstance(packet, self.b.ItemStackRequestPacket):
+                attempted.set()
+                request, = packet.requests
+                craft, _ = request.actions
+                self.assertEqual(craft.creative_item_net_id, selected.net_id)
+                await observe(self.bot, self.wire, arrow)
+            return await send(packet, **kwargs)
+
+        with patch.object(self.bot.packets, "send", reannounce_at_write):
+            final = await self.completed(await self.run_creative_offhand("minecraft:arrow"))
+        self.assertTrue(attempted.is_set())
+        current, = self.bot.creative_catalog.entries
+        self.assertEqual(current, selected)
+        self.assertIsNot(current, selected)
+        self.assertEqual((final["state"], final["error"]["error_type"]), ("failed", "ValueError"), final)
+        self.assertIn("current creative catalog", final["error"]["message"])
+        self.assertEqual(self.bot.offhand_item.id, 0)
+        self.assertFalse(any(isinstance(packet, self.b.ItemStackRequestPacket) for packet in self.wire.sent))
 
     async def check_cross_window_transfer(self, *, cargo):
         from bedrock_protocol import nbt

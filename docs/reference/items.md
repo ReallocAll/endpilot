@@ -603,6 +603,14 @@ invalidate a conflicting empty observation for that same window after a
 timeout or cancellation. Replacing an occupied offhand requires a separate
 removal step.
 
+In an MCP script, use `await bot.equip_creative_offhand_by_name("minecraft:shield")`
+or `await bot.equip_creative_offhand_by_name("minecraft:arrow", 16)`. The host
+selects the unique plain entry with that exact name from the current catalog.
+An unavailable entry, multiple plain entries, or a duplicate network ID for
+the selected entry prevents submission. The script can read `verdict.result.name`
+and `verdict.client_request_id.raw_id`. Read `bot.offhand_item` for the full
+server observation, including when the main inventory is full.
+
 `await bot.clear_creative_inventory([0, 8, 17])` clears selected slots in
 order. Omit the list to check all 36 main inventory slots. Each result includes
 its slot, status and any server verdict. The status records an observed clear,

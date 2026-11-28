@@ -96,6 +96,7 @@ _MEMBERS = {
             wait_for_inventory_item_count select_hotbar wait_for_held_item_change move_inventory_item
             swap_inventory_items swap_cursor_with_inventory swap_cursor_with_container click_window_slot
             equip_armor unequip_armor equip_offhand unequip_offhand
+            equip_creative_offhand_by_name
             drop_inventory_item drop_selected_item use_item consume release_using_item
             wait_for_container_slots wait_for_furnace_progress wait_for_brewing_progress take_from_container
             put_into_container swap_container_items open_inventory_screen refresh_personal_inventory close_container open_container
@@ -161,7 +162,8 @@ _SLOT_MAPS = frozenset({"inventory_slots", "armor_slots", "container_slots", "wa
 _ITEM_VERDICTS = frozenset({
     "move_inventory_item", "swap_inventory_items", "swap_cursor_with_inventory", "swap_cursor_with_container",
     "click_window_slot",
-    "equip_armor", "unequip_armor", "equip_offhand", "unequip_offhand", "drop_inventory_item",
+    "equip_armor", "unequip_armor", "equip_offhand", "unequip_offhand", "equip_creative_offhand_by_name",
+    "drop_inventory_item",
     "take_from_container", "put_into_container", "swap_container_items",
     "craft_recipe_auto",
 })
@@ -198,6 +200,11 @@ class _Observation(_Status):
     output: list[_Output]
     result: Any
     error: _Error | None
+
+
+async def _equip_creative_offhand_by_name(bot: "Bot", name: str, amount: int = 1, *, timeout: float = 15):
+    entry = bot._require_creative_inventory()._offhand_entry_by_name(name)
+    return await bot.equip_creative_offhand(entry, amount, timeout=timeout)
 
 
 def _record(values, *, item_buffer=False):
@@ -576,7 +583,10 @@ class _Run:
         if op == "get" and (args or kwargs):
             raise TypeError("Bot properties take no arguments")
         transfer = _RANGE_TRANSFERS.get(name)
-        member = getattr(self.bot, name) if transfer is None else partial(transfer, self.bot)
+        if name == "equip_creative_offhand_by_name":
+            member = partial(_equip_creative_offhand_by_name, self.bot)
+        else:
+            member = getattr(self.bot, name) if transfer is None else partial(transfer, self.bot)
         if op == "get":
             return _snapshot(name, member, getattr(self.bot, "item_registry", None))
         if op == "subscribe":
