@@ -166,7 +166,8 @@ class Recipes:
         # pending write can make them insufficient evidence for automatic craft.
         self._uncertain_empty_grid_slots: set[int] = set()
         self._grid_window = None if containers is None else containers.window
-        self._first_personal_grid_seed = (getattr(packets.protocol, "number", None) == 2225
+        protocol = getattr(packets, "protocol", None)
+        self._first_personal_grid_seed = (getattr(protocol, "number", None) == 2225
                                          and self._grid_window is None and initial_inventory_packets is not None)
         self._by_id: dict[str, Recipe] = {}
         self._by_net_id: dict[int, Recipe] = {}
@@ -180,8 +181,7 @@ class Recipes:
             self._on_packet(raw)
         if self._first_personal_grid_seed:
             for raw in initial_inventory_packets:
-                if raw.packet_id in (packets.protocol.binding.InventoryContentPacket.ID,
-                                     packets.protocol.binding.InventorySlotPacket.ID):
+                if raw.packet_id in (protocol.binding.InventoryContentPacket.ID, protocol.binding.InventorySlotPacket.ID):
                     self._on_packet(raw)
         self._unsubscribe = packets.subscribe_raw(self._on_packet)
 
