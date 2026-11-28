@@ -83,6 +83,7 @@ _STONE_TOP_SPAWN_EGGS_2225 = {
     "minecraft:stray_spawn_egg": "minecraft:stray",
     "minecraft:trader_llama_spawn_egg": "minecraft:trader_llama",
     "minecraft:vindicator_spawn_egg": "minecraft:vindicator",
+    "minecraft:wandering_trader_spawn_egg": "minecraft:wandering_trader",
     "minecraft:witch_spawn_egg": "minecraft:witch",
     "minecraft:wolf_spawn_egg": "minecraft:wolf",
     "minecraft:zoglin_spawn_egg": "minecraft:zoglin",

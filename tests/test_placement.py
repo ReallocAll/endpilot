@@ -1132,6 +1132,71 @@ class EntityPlacementTests(_EntityPlacementHarness):
         await self.deliver(self.spawn(-232, position=position, actor_type=actor_type))
         self.assert_entity_placement_completed(await pending, EntitySpawn(-232, 232, actor_type, position))
 
+    async def prepare_wandering_trader_egg(self):
+        x, y, z = SUPPORT
+        upper = (x, y + 2, z)
+        await self.deliver(
+            self.registry_packet("minecraft:wandering_trader_spawn_egg"), self.boat_slot(2),
+            self.block(SUPPORT, STONE), self.block(TARGET), self.block(upper),
+            *(self.block(cell, layer=1) for cell in (SUPPORT, TARGET, upper)),
+        )
+        return (x + 0.5, y + 1.0, z + 0.5)
+
+    async def test_wandering_trader_egg_completes_once_in_either_order_and_observes_companions(self):
+        lifecycle = []
+        self.addCleanup(self.bot.subscribe_entity_lifecycle(lifecycle.append))
+        for entity_id, debit_first in ((-234, True), (-237, False)):
+            with self.subTest(debit_first=debit_first):
+                center = await self.prepare_wandering_trader_egg()
+                sent, entered, completed = len(self.wire.sent), len(lifecycle), len(self.completions)
+                pending = await self.arm_click(self.bot.place_entity(SUPPORT, timeout=0.6))
+                packet, = self.wire.sent[sent:]
+                self.assertIsInstance(packet, self.b.InventoryTransactionPacket)
+                tx = packet.variant_transaction
+                self.assertEqual(tx.action_type, self.b.ItemUseInventoryTransaction.ActionType.PLACE)
+                self.assertEqual((tx.face, tx.slot, tx.target_block_id), (1, BOAT_SLOT, STONE))
+                self.assertEqual((tx.item.id, tx.item.stack_size), (BOAT_ITEM, 2))
+                self.assertEqual((tx.click_pos.x, tx.click_pos.y, tx.click_pos.z), (0.5, 1.0, 0.5))
+
+                trader = self.spawn(entity_id, position=center, actor_type="minecraft:wandering_trader")
+                llama = self.spawn(entity_id - 1, position=center, actor_type="minecraft:trader_llama")
+                debit = self.boat_slot(1)
+                first, second = (debit, trader) if debit_first else (trader, debit)
+                await self.deliver(llama, first)
+                self.assertFalse(pending.done())
+                self.assertEqual(len(self.completions), completed)
+                await self.deliver(second)
+                result = await pending
+                self.assertEqual((result.submitted, result.reason), (True, "observations_complete"))
+                self.assertEqual(result.spawn, EntitySpawn(entity_id, -entity_id, trader.actor_type, center))
+                self.assertEqual((result.inventory_change.before.count, result.inventory_change.after.count), (2, 1))
+                self.assertIs(self.completions[completed], result)
+                late_llama = self.spawn(entity_id - 2, position=center, actor_type="minecraft:trader_llama")
+                await self.deliver(late_llama, debit)
+                self.assertEqual(len(self.completions), completed + 1)
+                self.assertEqual(len(self.wire.sent), sent + 1)
+                self.assertEqual([(event.kind, event.entity.entity_id) for event in lifecycle[entered:]],
+                                 [("entered", actor.entity_id) for actor in (llama, trader, late_llama)])
+                self.assert_observers_restored()
+
+    async def test_wandering_trader_egg_requires_both_trader_and_debit(self):
+        for entity_id, actor_type, debit in ((-240, "minecraft:trader_llama", True),
+                                             (-241, "minecraft:wandering_trader", False)):
+            with self.subTest(actor_type=actor_type):
+                center = await self.prepare_wandering_trader_egg()
+                sent = len(self.wire.sent)
+                pending = await self.arm_click(self.bot.place_entity(SUPPORT, timeout=0.25))
+                actor = self.spawn(entity_id, position=center, actor_type=actor_type)
+                await self.deliver(actor, *((self.boat_slot(1),) if debit else ()))
+                result = await pending
+                self.assertEqual((result.submitted, result.reason), (True, "timed_out"))
+                expected_spawn = None if debit else EntitySpawn(entity_id, -entity_id, actor_type, center)
+                self.assertEqual(result.spawn, expected_spawn)
+                self.assertEqual(result.inventory_change is not None, debit)
+                self.assertEqual(self.completions, [])
+                self.assertEqual(len(self.wire.sent), sent + 1)
+                self.assert_observers_restored()
+
     async def test_tall_eggs_use_exact_center_for_a_spawn_with_the_required_clearance(self):
         x, y, z = SUPPORT
         center = (x + .5, y + 1., z + .5)

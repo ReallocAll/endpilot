@@ -275,6 +275,11 @@ The stone-top catalog also includes `minecraft:evoker_spawn_egg`, which
 spawns `minecraft:evocation_illager`, and `minecraft:zombie_villager_spawn_egg`,
 which spawns `minecraft:zombie_villager_v2`.
 
+`minecraft:wandering_trader_spawn_egg` matches the `minecraft:wandering_trader`
+at the stone top's center. Completion requires the trader's spawn and one egg
+deducted from the submitted slot. Companion trader llamas remain visible
+through the usual entity observations.
+
 The `minecraft:camel_husk_spawn_egg`, `minecraft:creaking_spawn_egg`, and
 `minecraft:wither_skeleton_spawn_egg` each match the corresponding vanilla
 actor at the stone top's center on face `1` in protocol 2225. Creaking and
