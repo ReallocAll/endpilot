@@ -61,6 +61,7 @@ class MCPScriptTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_queries_actions_and_streams_use_the_resident_connection(self):
         await self.update_block((1, 100, 2), 42)
+        await self.update_block((1, 100, 3), 8)
         script = """
 import logging
 import os
@@ -71,6 +72,8 @@ async def main(bot, expected_host_pid, label):
     assert bot.player_id == 1
     block = bot.observed_block((1, 100, 2))
     assert block.runtime_id == 42
+    candle = bot.observed_block_state((1, 100, 3))
+    assert candle.name == 'minecraft:blue_candle' and candle.light_emission == 9
     print('first', label)
     logging.warning('script log')
     sys.stderr.write('script stderr')

@@ -15,8 +15,8 @@ Python strings. Later world updates leave the snapshot unchanged.
 
 Known air has the name `minecraft:air` and an empty property mapping. The
 `runtime_id` can be `None` for a server-confirmed empty layer. The query
-returns `None` for missing observations, unresolved IDs, unverified sequential
-IDs and unsupported protocol versions. It sends no packets.
+returns `None` for negative layers, missing observations, unresolved IDs,
+unverified sequential IDs and unsupported protocol versions. It sends no packets.
 
 Use `bot.block_state_by_id(runtime_id)` to resolve a saved network ID during
 the same joined session. It returns an immutable `BlockState` with
@@ -26,6 +26,13 @@ terrain cache. Hash mode accepts signed 32-bit and unsigned 32-bit IDs and
 returns the unsigned ID used on the wire. An unknown ID, an unverified
 sequential palette, an unsupported protocol or an inactive session yields
 `None`.
+
+Both state snapshots include optional `light_emission`, the integer light
+level from `0` to `15` emitted by that exact state in the verified protocol
+2225 vanilla palette. A server-confirmed empty layer has emission `0`. An
+explicit ID on an unverified palette has `light_emission=None` even when
+the name and properties are available. `light_emission` describes the block
+itself. Ambient light, sky light and light attenuation are separate.
 
 ## Read observed block collision boxes
 

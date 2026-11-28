@@ -122,12 +122,15 @@ def _state_lookup():
         if name != "minecraft:unknown":
             by_name[name] = first, lookup["layouts"][layout_id]
         first = last + 1
-    return lookup["version"], by_name, tuple(hash_id for hash_id, _ in data["palette"])
+    emissions = bytearray()
+    for last, value in data["light_emission"]:
+        emissions.extend(bytes((value,)) * (last + 1 - len(emissions)))
+    return lookup["version"], by_name, tuple(hash_id for hash_id, _ in data["palette"]), bytes(emissions)
 
 
 def _vanilla_state_properties(name: str, runtime_id: int, *, hashed: bool) -> dict[str, int | str]:
     """Decode the property values of an already resolved vanilla state."""
-    _, by_name, _ = _state_lookup()
+    _, by_name, _, _ = _state_lookup()
     first, layout = by_name[name]
     index = _catalog()[1][runtime_id] if hashed else runtime_id
     offset = index - first
@@ -138,6 +141,12 @@ def _vanilla_state_properties(name: str, runtime_id: int, *, hashed: bool) -> di
     return properties
 
 
+def _vanilla_state_light_emission(runtime_id: int, *, hashed: bool) -> int | None:
+    index = _catalog()[1].get(runtime_id, -1) if hashed else runtime_id
+    emissions = _state_lookup()[3]
+    return emissions[index] if 0 <= index < len(emissions) else None
+
+
 def lookup_vanilla_block_state(state: nbt.CompoundTag) -> tuple[int, int] | None:
     """Resolve an exact 2225 block-state tag to (palette index, network hash)."""
     if type(state) is not nbt.CompoundTag or set(state.keys()) != {"name", "states", "version"}:
@@ -145,7 +154,7 @@ def lookup_vanilla_block_state(state: nbt.CompoundTag) -> tuple[int, int] | None
     name, properties, version = state["name"], state["states"], state["version"]
     if type(name) is not nbt.StringTag or type(properties) is not nbt.CompoundTag or type(version) is not nbt.IntTag:
         return None
-    expected_version, by_name, hashes = _state_lookup()
+    expected_version, by_name, hashes, _ = _state_lookup()
     block = by_name.get(name.value)
     if version.value != expected_version or block is None:
         return None

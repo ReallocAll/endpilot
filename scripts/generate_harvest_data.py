@@ -149,12 +149,22 @@ def palette_metadata(blocks, block_types):
     if len(palette_names) != len(names) or len(declared) != len(block_types) or declared != palette_names:
         raise ValueError("block types and contiguous state name ranges disagree")
 
+    emissions = [block.get("light_emission") for block in blocks]
+    if any(type(value) is not int or not 0 <= value <= 15 for value in emissions):
+        raise ValueError("expected light_emission between 0 and 15 for every palette state")
+    light_emission = []
+    last = -1
+    for value, group in groupby(emissions):
+        last += sum(1 for _ in group)
+        light_emission.append((last, value))
+
     states = [parse_properties(block["states"]) for block in blocks]
     return hashes, {
         "terrain": terrain_indices(blocks, block_types),
         "bed_states": bed_states(blocks, states),
         "block_names": names,
         "state_lookup": state_lookup(states, names),
+        "light_emission": light_emission,
     }
 
 
@@ -224,11 +234,12 @@ def generate(source: Path) -> str:
     terrain = compact(metadata["terrain"])
     beds = compact(metadata["bed_states"])
     lookup = compact(metadata["state_lookup"])
+    light_emission = compact(metadata["light_emission"])
     catalog = compact(block_catalog_metadata(blocks, names, qualification))
     return (
         f'{{\n  "terrain": {terrain},\n  "bed_states": {beds},\n  "rules": [\n{rule_rows}\n  ],\n'
         f'  "block_names": [\n{name_rows}\n  ],\n  "palette": [\n{state_rows}\n  ],\n'
-        f'  "state_lookup": {lookup},\n  "block_catalog": {catalog}\n}}\n'
+        f'  "state_lookup": {lookup},\n  "light_emission": {light_emission},\n  "block_catalog": {catalog}\n}}\n'
     )
 
 

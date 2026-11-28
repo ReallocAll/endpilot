@@ -12,7 +12,8 @@ from typing import Literal
 from bedrock_protocol import DecodeError, nbt
 
 from .block_data import (
-    BlockCollisionBoxes, VanillaBlockState, _catalog, _state_lookup, _vanilla_state_properties, vanilla_block_state,
+    BlockCollisionBoxes, VanillaBlockState, _catalog, _state_lookup, _vanilla_state_light_emission,
+    _vanilla_state_properties, vanilla_block_state,
 )
 from .block_raycast import (
     BlockRaycastResult, MiningFaceResult, OutlineObservation, _UNIT_BOX, trace_blocks, trace_blocks_towards,
@@ -91,6 +92,7 @@ class BlockStateObservation:
     layer: int
     name: str
     properties: Mapping[str, int | str]
+    light_emission: int | None = field(default=None, kw_only=True, compare=False)
 
     def __post_init__(self):
         object.__setattr__(self, "position", tuple(self.position))
@@ -104,6 +106,7 @@ class BlockState:
     runtime_id: int
     name: str
     properties: Mapping[str, int | str]
+    light_emission: int | None = field(default=None, kw_only=True, compare=False)
 
     def __post_init__(self):
         object.__setattr__(self, "properties", MappingProxyType(dict(self.properties)))
@@ -993,18 +996,27 @@ class Blocks:
     def observed_block_state(
         self, position: tuple[int, int, int], *, layer: int = 0,
     ) -> BlockStateObservation | None:
-        if self._protocol != 2225:
+        if self._protocol != 2225 or layer < 0:
             return None
         observation = self.observed_block(position, layer=layer)
         if observation is None:
             return None
         position, runtime_id, layer = observation.position, observation.runtime_id, observation.layer
         if observation.is_air is True:
-            return BlockStateObservation(position, runtime_id, layer, "minecraft:air", {})
+            x, y, z = position
+            # An all-air section can supply a synthesized hash. An explicit
+            # air ID still needs the server's verified vanilla palette.
+            empty = runtime_id is None or (
+                (x, y, z, layer) not in self._updates and self._sub_chunks.get((x >> 4, y >> 4, z >> 4), False) is None
+            )
+            return BlockStateObservation(position, runtime_id, layer, "minecraft:air", {},
+                                         light_emission=0 if empty else self._state_light_emission(runtime_id))
         if runtime_id is None:
             return None
         state = self._block_state_details(runtime_id)
-        return None if state is None else BlockStateObservation(position, runtime_id, layer, *state)
+        return None if state is None else BlockStateObservation(
+            position, runtime_id, layer, *state, light_emission=self._state_light_emission(runtime_id),
+        )
 
     def block_state_by_id(self, runtime_id: int) -> BlockState | None:
         if not isinstance(runtime_id, int) or isinstance(runtime_id, bool):
@@ -1014,7 +1026,14 @@ class Blocks:
         if not 0 <= runtime_id <= 0xFFFFFFFF:
             return None
         state = self._block_state_details(runtime_id)
-        return None if state is None else BlockState(runtime_id, *state)
+        return None if state is None else BlockState(
+            runtime_id, *state, light_emission=self._state_light_emission(runtime_id),
+        )
+
+    def _state_light_emission(self, runtime_id: int) -> int | None:
+        if self._custom_blocks:
+            return None
+        return _vanilla_state_light_emission(runtime_id, hashed=self.hashed_runtime_ids)
 
     def _block_state_details(self, runtime_id: int) -> tuple[str, dict[str, int | str]] | None:
         state = self._vanilla_state(runtime_id)

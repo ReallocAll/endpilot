@@ -88,13 +88,14 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
             ),
         })
 
-    async def join_dimension_session(self, dimension, *terrain, retain=False):
+    async def join_dimension_session(self, dimension, *terrain, retain=False, hashed_runtime_ids=False):
         b = self.b
         self.transport = Transport()
         for packet in (
             b.NetworkSettingsPacket(compression_algorithm=b.PacketCompressionAlgorithm.NONE),
             b.ResourcePacksInfoPacket(), b.ResourcePackStackPacket(),
             b.StartGamePacket(runtime_id=4, entity_id=17,
+                              block_network_ids_are_hashes=hashed_runtime_ids,
                               settings=b.LevelSettings(spawn_settings=b.SpawnSettings(dimension=dimension))),
             *terrain, b.PlayStatusPacket(status=b.PlayStatus.PLAYER_SPAWN),
         ):
@@ -229,6 +230,116 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
         properties["facing_direction"] = 4
         self.assertEqual(snapshot.properties, {"facing_direction": 2})
 
+    async def test_block_state_light_emission_uses_prewarmed_vanilla_state_in_both_id_modes(self):
+        cases = (
+            (4, -74933263, "blue_candle", 0), (8, -1130239834, "blue_candle", 9),
+            (10521, 40859174, "copper_bulb", 0), (10522, 1229100855, "copper_bulb", 15),
+            (10523, 1096165745, "copper_bulb", 0), (10524, 173794284, "copper_bulb", 15),
+            (15559, 845428104, "sea_pickle", 6), (15561, 570293998, "sea_pickle", 12),
+            (15565, 1625600569, "sea_pickle", 0),
+            (17896, 927668178, "glass", 0), (16408, 2136584036, "tinted_glass", 0),
+        )
+        position = (3, 64, 7)
+        for hashed in (False, True):
+            with self.subTest(hashed=hashed):
+                _catalog.cache_clear()
+                _state_lookup.cache_clear()
+                await self.connect(hashed_runtime_ids=hashed)
+                pos = self.b.BlockPos(x=3, y=64, z=7)
+                received = []
+                with patch("endpilot.block_data.files", side_effect=AssertionError("unexpected palette I/O")):
+                    for sequential, network_hash, name, emission in cases:
+                        runtime_id = network_hash & 0xffffffff if hashed else sequential
+                        await self.deliver(self.b.UpdateBlockPacket(pos=pos, runtime_id=runtime_id))
+                        observed = self.bot.observed_block_state(position)
+                        direct = self.bot.block_state_by_id(network_hash if hashed else sequential)
+                        self.assertEqual((observed.runtime_id, observed.name, observed.light_emission),
+                                         (runtime_id, f"minecraft:{name}", emission))
+                        self.assertEqual((direct.runtime_id, direct.light_emission), (runtime_id, emission))
+                        self.assertEqual(observed.properties, direct.properties)
+                        received.append(observed)
+                    if hashed:
+                        signed = self.bot.block_state_by_id(-1130239834)
+                        self.assertEqual(signed.runtime_id, 3164727462)
+                        self.assertEqual(self.bot.block_state_by_id(3164727462).light_emission, 9)
+                    self.assertEqual(tuple(state.light_emission for state in received),
+                                     tuple(emission for _, _, _, emission in cases))
+                    self.assertEqual(received[0].properties, {"candles": 2, "lit": 0})
+                    self.assertEqual(received[1].properties, {"candles": 2, "lit": 1})
+                self.assertEqual(self.transport.sent, [])
+                await self.bot.close()
+
+    async def test_observed_block_state_rejects_negative_layers_on_a_single_layer_section(self):
+        await self.connect()
+        b = self.b
+        position = (3, 64, 7)
+        section = bytes((9, 1, 4)) + solid_sub_chunk(8)[3:]
+        await self.deliver(b.SubChunkPacket(
+            dimension_type=0, center_pos=b.SubChunkPos(x=0, y=4, z=0),
+            sub_chunk_data=[b.SubChunkPacket.SubChunkPacketData(
+                result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS, serialized_sub_chunk=section,
+            )],
+        ))
+        primary = self.bot.observed_block_state(position, layer=0)
+        extra = self.bot.observed_block_state(position, layer=1)
+        self.assertEqual((primary.name, primary.runtime_id, primary.light_emission), ("minecraft:blue_candle", 8, 9))
+        self.assertEqual((extra.name, extra.runtime_id, extra.light_emission), ("minecraft:air", None, 0))
+        for layer in (-1, -2):
+            with self.subTest(layer=layer):
+                self.assertIsNone(self.bot.observed_block_state(position, layer=layer))
+        self.assertEqual(self.transport.sent, [])
+
+    def test_light_emission_preserves_existing_state_snapshot_construction_and_equality(self):
+        for kind, args, match_args in (
+            (BlockState, (3164727462, "minecraft:blue_candle", {"lit": 1}),
+             ("runtime_id", "name", "properties")),
+            (BlockStateObservation, ((3, 64, 7), 3164727462, 0, "minecraft:blue_candle", {"lit": 1}),
+             ("position", "runtime_id", "layer", "name", "properties")),
+        ):
+            with self.subTest(snapshot=kind.__name__):
+                legacy = kind(*args)
+                lit = kind(*args, light_emission=9)
+                self.assertIsNone(legacy.light_emission)
+                self.assertEqual(legacy, lit)
+                self.assertEqual(kind.__match_args__, match_args)
+                with self.assertRaises(TypeError):
+                    kind(*args, 9)
+                with self.assertRaises(FrozenInstanceError):
+                    lit.light_emission = 7
+
+    async def test_light_emission_rejects_unverified_hashes_including_explicit_air(self):
+        self.bot = Bot("Coverage")
+        self.addAsyncCleanup(self.bot.close)
+        self.b = self.bot.protocol.binding
+        await self.join_dimension_session(0, hashed_runtime_ids=True)
+        sent_at_join = len(self.transport.sent)
+        position = (3, 64, 7)
+        pos = self.b.BlockPos(x=3, y=64, z=7)
+
+        def state(layer=0):
+            return self.bot.observed_block_state(position, layer=layer)
+
+        async def receive(*packets):
+            self.transport.incoming.put_nowait(write_batch(map(self.bot.protocol.encode, packets)))
+            await asyncio.sleep(0)
+
+        self.assertIsNone(state())
+        await receive(self.air(4))
+        self.assertEqual(state().light_emission, 0)
+        self.assertEqual(state(1).light_emission, 0)
+        self.assertEqual(state().runtime_id, 0xDBF44120)
+        await receive(self.b.UpdateBlockPacket(pos=pos, runtime_id=0xDBF44120),
+                      self.b.UpdateBlockPacket(pos=pos, runtime_id=0xDBF44120, layer=1))
+        for layer in (0, 1):
+            self.assertEqual(state(layer).name, "minecraft:air")
+            self.assertIsNone(state(layer).light_emission)
+        self.assertIsNone(self.bot.block_state_by_id(0xDBF44120).light_emission)
+        await receive(self.b.UpdateBlockPacket(pos=pos, runtime_id=3164727462))
+        self.assertEqual(state().properties, {"candles": 2, "lit": 1})
+        self.assertIsNone(state().light_emission)
+        self.assertIsNone(self.bot.block_state_by_id(-1130239834).light_emission)
+        self.assertEqual(len(self.transport.sent), sent_at_join)
+
     async def test_observed_block_state_distinguishes_known_air_from_unknown_cells_and_ids(self):
         position = (3, 64, 7)
         for hashed, air_id, unknown_id in ((True, 0xDBF44120, 0xFFFFFFFE), (False, 18894, 11244)):
@@ -242,12 +353,15 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
                 ))
                 self.assertEqual(self.bot.observed_block_state(position, layer=1),
                                  BlockStateObservation(position, None, 1, "minecraft:air", {}))
+                self.assertEqual(self.bot.observed_block_state(position).light_emission, 0)
+                self.assertEqual(self.bot.observed_block_state(position, layer=1).light_emission, 0)
 
                 b = self.b
                 pos = b.BlockPos(x=3, y=64, z=7)
                 await self.deliver(b.UpdateBlockPacket(pos=pos, runtime_id=air_id))
                 self.assertEqual(self.bot.observed_block_state(position),
                                  BlockStateObservation(position, air_id, 0, "minecraft:air", {}))
+                self.assertEqual(self.bot.observed_block_state(position).light_emission, 0)
                 for runtime_id in (unknown_id, 0xFFFFFFFF):
                     await self.deliver(b.UpdateBlockPacket(pos=pos, runtime_id=runtime_id))
                     self.assertEqual(self.bot.observed_block(position).runtime_id, runtime_id)
@@ -271,6 +385,7 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.bot.block_state_by_id(1888))
         self.assertEqual(self.bot.observed_block_state(position, layer=1),
                          BlockStateObservation(position, None, 1, "minecraft:air", {}))
+        self.assertEqual(self.bot.observed_block_state(position, layer=1).light_emission, 0)
         self.assertIsNone(self.bot.observed_block_collision_boxes(position))
         self.assertEqual(self.bot.observed_block_collision_boxes(position, layer=1), ())
         self.assertEqual(len(self.transport.sent), sent_at_join)
