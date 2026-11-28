@@ -147,14 +147,16 @@ class ResourcePackTests(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(1):
             return await self.transport.outgoing.get()
 
-    def info(self, pack_ids, *, required=False, key="", subpacks=None):
+    def info(self, pack_ids, *, required=False, key="", subpacks=None, addon=False, scripts=False):
         b = self.b
         subpacks = {} if subpacks is None else subpacks
-        return b.ResourcePacksInfoPacket(resource_pack_required=required, resource_packs=[
+        packs = [
             b.PackInfoData(pack_id_version=b.PackIdVersion(id=pack_id, version=b.SemVersion(version="1.0.0")),
-                           pack_size=50, content_key=key, subpack_name=subpacks.get(pack_id, ""))
+                           pack_size=50, content_key=key, subpack_name=subpacks.get(pack_id, ""),
+                           is_addon_pack=addon, has_scripts=scripts)
             for pack_id in pack_ids
-        ])
+        ]
+        return b.ResourcePacksInfoPacket(resource_pack_required=required, has_addon_packs=addon, resource_packs=packs)
 
     def stack(self, *pack_ids, subpacks=None):
         subpacks = {} if subpacks is None else subpacks
@@ -163,10 +165,11 @@ class ResourcePackTests(unittest.IsolatedAsyncioTestCase):
             for pack_id in pack_ids
         ])
 
-    def metadata(self, pack_id, data, chunk_size, *, hash_data=None, premium=False):
+    def metadata(self, pack_id, data, chunk_size, *, hash_data=None, premium=False, pack_type=None):
         return self.b.ResourcePackDataInfoPacket(
             resource_name=f"{pack_id}_1.0.0", file_size=len(data), chunk_size=chunk_size,
-            nb_chunks=(len(data) + chunk_size - 1) // chunk_size, pack_type=self.b.PackType.RESOURCES,
+            nb_chunks=(len(data) + chunk_size - 1) // chunk_size,
+            pack_type=self.b.PackType.RESOURCES if pack_type is None else pack_type,
             file_hash=hashlib.sha256(data if hash_data is None else hash_data).digest(), is_premium=premium,
         )
 
@@ -236,6 +239,91 @@ class ResourcePackTests(unittest.IsolatedAsyncioTestCase):
         request = await self.outgoing()
         self.assertEqual((request.resource_name, request.chunk), (f"{pack_id}_1.0.0", 0))
         self.transport.deliver(self.chunk(pack_id, 0, 0, data))
+
+    async def test_addon_marked_resource_pack_loads_through_the_normal_stack(self):
+        b = self.b.ResourcePackClientResponsePacket
+
+        def accept(offer):
+            pack, = offer.packs
+            self.assertEqual((pack.pack_id, pack.version), (_FIRST, "1.0.0"))
+            self.assertTrue(pack.is_addon)
+            self.assertFalse(pack.encrypted or pack.has_scripts)
+            return ResourcePackDecision.ACCEPT
+
+        pending = asyncio.create_task(self.join(accept))
+        self.transport.deliver(self.info((_FIRST,), required=True, addon=True))
+        self.assertEqual((await self.outgoing()).response.downloading_packs, [f"{_FIRST}_1.0.0"])
+        metadata = {"product_type": "addon"}
+        data = archive_bytes(_FIRST, b"fixture", manifest_fields={"metadata": metadata})
+        await self.deliver_complete_archive(_FIRST, data)
+        self.assertIsInstance((await self.outgoing()).response, b.DownloadingFinished)
+        self.assertIsNone(self.bot.resource_pack_index)
+        self.transport.deliver(self.stack(_FIRST))
+        self.assertIsInstance((await self.outgoing()).response, b.ResourcePackStackFinished)
+        self.start_game()
+        await pending
+        index = self.bot.resource_pack_index
+        self.assertEqual(index.read(_MARKER), b"fixture")
+        self.assertEqual(json.loads(index.read("manifest.json"))["metadata"], metadata)
+        pack, = index.packs
+        self.assertEqual((pack.pack_id, pack.sha256), (_FIRST, hashlib.sha256(data).hexdigest()))
+
+    async def test_pack_level_addon_disables_local_recipe_tags_after_loading(self):
+        b = self.b
+        recipe = b.CraftingDataPacket(shapeless_recipes=[b.ShapelessRecipePayload(
+            recipe_id="test:tagged_planks", net_id=1, tag="crafting_table",
+            ingredients=[b.SerializedRecipeIngredient(descriptor={"item_tag": "minecraft:planks"},
+                                                      stack_size=1, aux_value=32767)],
+            results=[b.SerializedNetworkItemInstanceDescriptor(id=2, stack_size=1)],
+        )])
+        registry = b.ItemRegistryPacket(items=[b.ItemData(id=1, name="minecraft:birch_planks"),
+                                                b.ItemData(id=2, name="minecraft:stick")])
+        inventory = b.InventoryContentPacket(inventory_id=b.ContainerID.INVENTORY, slots=[
+            b.SerializedNetworkItemStackDescriptor(id=1, stack_size=1),
+        ])
+        settings = b.LevelSettings(game_rules=b.GameRulesChangedPacketData(rules=[
+            b.GameRule(name="doLimitedCrafting", value=False),
+        ]))
+
+        for pack_addon in (False, True):
+            with self.subTest(pack_addon=pack_addon):
+                if pack_addon:
+                    await self.bot.close()
+                    self.transport = PackTransport(self.bot.protocol)
+                    self.transport.deliver(b.NetworkSettingsPacket(
+                        compression_algorithm=b.PacketCompressionAlgorithm.ZLIB, compression_threshold=0,
+                    ), compressed_connection=False)
+                first = self.info((_FIRST,)).resource_packs
+                second = self.info((_SECOND,), addon=pack_addon).resource_packs
+                offers = []
+
+                def accept(offer):
+                    offers.append(tuple(pack.is_addon for pack in offer.packs))
+                    return ResourcePackDecision.ACCEPT
+
+                pending = asyncio.create_task(self.join(accept))
+                self.transport.deliver(b.ResourcePacksInfoPacket(has_addon_packs=False, resource_packs=first + second))
+                self.assertEqual((await self.outgoing()).response.downloading_packs, [f"{_FIRST}_1.0.0", f"{_SECOND}_1.0.0"])
+                await self.deliver_complete_archive(_FIRST, archive_bytes(_FIRST, b"ordinary"))
+                await self.deliver_complete_archive(_SECOND, archive_bytes(_SECOND, b"second"))
+                self.assertIsInstance((await self.outgoing()).response, b.ResourcePackClientResponsePacket.DownloadingFinished)
+                self.transport.deliver(self.stack(_FIRST, _SECOND))
+                self.assertIsInstance((await self.outgoing()).response, b.ResourcePackClientResponsePacket.ResourcePackStackFinished)
+                self.transport.deliver(
+                    b.StartGamePacket(runtime_id=11, entity_id=45, server_version="1.26.66", settings=settings),
+                    recipe, registry, inventory, b.PlayStatusPacket(status=3),
+                )
+                await pending
+                self.assertEqual(offers, [(False, pack_addon)])
+                self.assertEqual(self.bot.resource_pack_index.read(_MARKER), b"second")
+                announced, = self.bot.recipes_all("stick", grid_size=2)
+                if pack_addon:
+                    self.assertEqual(self.bot.recipes_for("stick", grid_size=2), ())
+                    self.assertIsNone(self.bot.plan_recipe_delta(announced.recipe_id))
+                else:
+                    self.assertEqual(self.bot.recipes_for("stick", grid_size=2), (announced,))
+                    plan = self.bot.plan_recipe_delta(announced.recipe_id)
+                    self.assertEqual(plan.materials[0][0].name, "minecraft:birch_planks")
 
     async def test_server_subpacks_overlay_package_roots_in_stack_order(self):
         selections = {_FIRST: "blue", _SECOND: "green"}
@@ -459,7 +547,7 @@ class ResourcePackTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_default_refusal_records_server_disconnect_instead_of_completion(self):
         pending = asyncio.create_task(self.join())
-        self.transport.deliver(self.info((_FIRST,), required=True))
+        self.transport.deliver(self.info((_FIRST,), required=True, addon=True))
         self.assertIsInstance((await self.outgoing()).response, self.b.ResourcePackClientResponsePacket.Cancel)
         self.transport.deliver(self.b.DisconnectPacket())
         with self.assertRaises(LoginRefused):
@@ -481,7 +569,7 @@ class ResourcePackTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancel_closes_connection_without_reporting_completion(self):
         pending = asyncio.create_task(self.join(lambda offer: ResourcePackDecision.CANCEL))
-        self.transport.deliver(self.info((_FIRST,)))
+        self.transport.deliver(self.info((_FIRST,), addon=True))
         self.assertIsInstance((await self.outgoing()).response, self.b.ResourcePackClientResponsePacket.Cancel)
         with self.assertRaises(ResourcePackCancelled):
             await pending
@@ -490,10 +578,18 @@ class ResourcePackTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_encrypted_offer_refuses_to_start_download(self):
         pending = asyncio.create_task(self.join(lambda offer: ResourcePackDecision.ACCEPT))
-        self.transport.deliver(self.info((_FIRST,), key="fixture-encryption", subpacks={_FIRST: "blue"}))
+        self.transport.deliver(self.info((_FIRST,), key="fixture-encryption", subpacks={_FIRST: "blue"}, addon=True))
         with self.assertRaisesRegex(ResourcePackError, "unencrypted"):
             await pending
         self.assertTrue(self.transport.outgoing.empty())
+
+    async def test_client_script_offer_refuses_to_start_download(self):
+        pending = asyncio.create_task(self.join(lambda offer: ResourcePackDecision.ACCEPT))
+        self.transport.deliver(self.info((_FIRST,), addon=True, scripts=True))
+        with self.assertRaisesRegex(ResourcePackError, "only ordinary unencrypted resource packs"):
+            await pending
+        self.assertIsNone(self.bot.resource_pack_index)
+        self.assertTrue(self.transport.closed and self.transport.outgoing.empty())
 
     async def test_unsafe_subpack_offer_refuses_to_start_download(self):
         pending = asyncio.create_task(self.join(lambda offer: ResourcePackDecision.ACCEPT))
@@ -504,11 +600,21 @@ class ResourcePackTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_premium_subpack_metadata_refuses_to_request_chunks(self):
         pending = asyncio.create_task(self.join(lambda offer: ResourcePackDecision.ACCEPT))
-        self.transport.deliver(self.info((_FIRST,), subpacks={_FIRST: "blue"}))
+        self.transport.deliver(self.info((_FIRST,), subpacks={_FIRST: "blue"}, addon=True))
         await self.outgoing()
         self.transport.deliver(self.metadata(_FIRST, b"fixture metadata only", 64, premium=True))
         with self.assertRaisesRegex(ResourcePackError, "unsupported resource-pack format"):
             await pending
+        self.assertTrue(self.transport.closed and self.transport.outgoing.empty())
+
+    async def test_nonresource_descriptor_refuses_before_requesting_chunks(self):
+        pending = asyncio.create_task(self.join(lambda offer: ResourcePackDecision.ACCEPT))
+        self.transport.deliver(self.info((_FIRST,), addon=True))
+        self.assertEqual((await self.outgoing()).response.downloading_packs, [f"{_FIRST}_1.0.0"])
+        self.transport.deliver(self.metadata(_FIRST, b"fixture", 64, pack_type=self.b.PackType.ADDON))
+        with self.assertRaisesRegex(ResourcePackError, "unsupported resource-pack format"):
+            await pending
+        self.assertIsNone(self.bot.resource_pack_index)
         self.assertTrue(self.transport.closed and self.transport.outgoing.empty())
 
     async def test_out_of_order_resource_chunk_fails(self):

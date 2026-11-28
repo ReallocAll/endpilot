@@ -116,9 +116,9 @@ observations.
 
 Either join method accepts an `on_resource_packs` callback. For a nonempty
 offer, the callback receives the required flag and each pack's UUID, version,
-advertised size, and server-selected `subpack_name`. It can return directly or
-await a decision. In this example, the server offers a pack containing
-`texts/en_US.lang`.
+advertised size, server-selected `subpack_name`, and `encrypted`, `has_scripts`,
+and `is_addon` flags. It can return directly or await a decision. In this
+example, the server offers a pack containing `texts/en_US.lang`.
 
 ```python
 import asyncio
@@ -146,6 +146,10 @@ asyncio.run(main())
 ```
 
 Use `ACCEPT` for ordinary unencrypted resource packs on the current connection.
+An offer marked `is_addon` can load when its download is a non-premium
+`RESOURCES` pack and its manifest declares only resource modules.
+An add-on flag on the offer or any pack disables local vanilla recipe-tag
+inference for the session.
 Use `REFUSE` to tell the server and wait for its login decision. Refusal is the
 default for a nonempty offer. Use `CANCEL` to end the attempt with
 `ResourcePackCancelled`, or cancel the join task to interrupt a transfer.

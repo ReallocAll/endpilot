@@ -255,9 +255,12 @@ class ResourcePackExchange:
         if self._phase != "initial":
             raise ResourcePackError("server repeated the resource-pack offer")
         response = self._binding.ResourcePackClientResponsePacket
-        self.plain_pack_info = not (packet.has_addon_packs or packet.has_scripts)
+        packs = packet.resource_packs
+        self.plain_pack_info = not (
+            packet.has_addon_packs or packet.has_scripts or any(pack.is_addon_pack for pack in packs)
+        )
         self._required = bool(packet.resource_pack_required)
-        if not packet.resource_packs:
+        if not packs:
             self._phase = "stack"
             await self._response(response.DownloadingFinished())
             return
@@ -266,7 +269,7 @@ class ResourcePackExchange:
                 item.pack_id_version.id, item.pack_id_version.version.version, int(item.pack_size),
                 item.subpack_name, bool(item.content_key), bool(item.has_scripts), bool(item.is_addon_pack),
             )
-            for item in packet.resource_packs
+            for item in packs
         )
         offer = ResourcePackOffer(self._required, details)
         decision = ResourcePackDecision.REFUSE if self._decide is None else self._decide(offer)
@@ -280,7 +283,7 @@ class ResourcePackExchange:
             if decision is ResourcePackDecision.CANCEL:
                 raise ResourcePackCancelled("resource-pack negotiation was cancelled")
             return
-        if any(item.encrypted or item.has_scripts or item.is_addon for item in details):
+        if any(item.encrypted or item.has_scripts for item in details):
             raise ResourcePackError("only ordinary unencrypted resource packs are supported")
         if any(item.subpack_name and not _is_subpack_folder_name(item.subpack_name) for item in details):
             raise ResourcePackError("server advertised an invalid resource-pack subpack folder name")
