@@ -46,6 +46,20 @@ Script results are JSON. To return the bytes from a script, use
 The built-in JSON `place_block` tool continues to report its inventory
 change with `user_data_hex` on each observed stack.
 
+## Move items between an ender chest and main inventory
+
+On protocol 2225, observe the ender chest block before opening it and wait
+for the current window's full 27-slot contents. Use `transfer_range()`
+with `direction="take"` or `direction="put"` to move items between the
+chest and main inventory, including the hotbar. Use `transfer_item()` to
+wait for the contents and consider all slots in both inventories. Both
+helpers fill compatible stacks before using observed empty slots.
+
+An ender chest reads the player's personal storage. Opening another ender
+chest reads the same storage, including across dimensions. A request still
+in flight can hold a personal slot across reopening. Check
+`confirmed_count` and `stop_reason` before issuing the next transfer.
+
 ## Move items within a storage window
 
 Call `transfer_container_range()` with two non-overlapping ranges in an

@@ -2287,6 +2287,10 @@ class Containers:
                         stop_watching()
                 return
             check_range_window()
+            if tracked_ender and self.inventory._has_submitted_request(
+                endpoints, except_request=self.inventory._pending_requests[request_id],
+            ):
+                raise _InventoryMoveNotSubmitted("unconfirmed")
             if _before_range_write is not None:
                 _before_range_write(request_id)
             original_chest, original_player = expected_endpoints()

@@ -322,6 +322,7 @@ async def transfer_range(
     """Move a registered item between the open storage window and main inventory.
 
     A double chest uses the 54-slot order reported by its active window.
+    A protocol 2225 ender chest needs an observed block at open and all 27 slots.
     Chest minecarts and chest watercraft require matching 27-slot windows.
     Hopper minecarts require matching 5-slot windows.
     Dispensers and droppers require matching 9-slot windows. A block hopper
@@ -443,6 +444,9 @@ async def _transfer_range(
             return (observed is not None and observed.name == utility_name
                     and (utility_name != "minecraft:hopper" or observed.properties.get("toggle_bit") == 1))
 
+        ender = containers._tracks_ender_chest(window)
+        if ender and (containers._storage_block_replaced or containers._window_close_requested):
+            return result("window_changed")
         slot_count = containers._observed_window_slot_count(window)
         if whole_window and slot_count is None:
             try:
@@ -470,10 +474,17 @@ async def _transfer_range(
             block_name = containers._observed_window_block_name(window)
             if block_name is None or slot_count is None:
                 return result("unobserved")
-            if block_name not in _TRANSFER_BLOCKS:
-                raise RuntimeError("the active window must be an ordinary chest or barrel")
-            if slot_count != _SINGLE_CONTAINER_SIZE and (block_name != "minecraft:chest"
-                                                          or slot_count != _DOUBLE_CHEST_SIZE):
+            if block_name == _ENDER_CHEST:
+                if not ender:
+                    return result("unobserved")
+                if containers._storage_block_replaced:
+                    return result("window_changed")
+                if slot_count != _SINGLE_CONTAINER_SIZE:
+                    raise RuntimeError("the active ender chest must report all 27 slots")
+            elif block_name not in _TRANSFER_BLOCKS:
+                raise RuntimeError("the active window must be an ordinary chest or barrel, or an observed ender chest")
+            elif slot_count != _SINGLE_CONTAINER_SIZE and (block_name != "minecraft:chest"
+                                                            or slot_count != _DOUBLE_CHEST_SIZE):
                 raise RuntimeError("the active chest or barrel has an unsupported slot count")
         else:
             if entity is not None and (containers._entity_container is not entity or not entity.is_visible()):
@@ -503,6 +514,8 @@ async def _transfer_range(
             return (bot._containers is containers and bot._inventory is inventory
                     and containers.window is window and containers._layout_token is layout
                     and not containers._ordinary_chest_replaced()
+                    and (not ender or (not containers._window_close_requested
+                                       and containers._ender_window_is_current(window)))
                     and (not tracked_pair or containers._paired_chest_window_is_current(window))
                     and (utility_layout is None or utility_is_current())
                     and (entity is None or (containers._entity_container is entity and entity.is_visible())))
@@ -533,8 +546,10 @@ async def _transfer_range(
                     (containers._block_transfer_endpoint(index),)
                 )}
             source, destination = (player, block) if into_container else (block, player)
-            player_writable = {index for index in player if inventory._can_plan_main_slot_write(index)}
-            block_writable = {index for index in block if containers._can_plan_container_slot_write(index)}
+            player_writable = {index for index in player
+                               if inventory._can_plan_main_slot_write(index, exclusive_only=not ender)}
+            block_writable = {index for index in block
+                              if containers._can_plan_container_slot_write(index, exclusive_only=not ender)}
             source_writable, destination_writable = (
                 (player_writable, block_writable) if into_container else (block_writable, player_writable)
             )
@@ -592,8 +607,10 @@ async def _transfer_range(
                     _expected_slots=(source_stack, destination_stack),
                     _expected_slot_count=slot_count,
                     _on_unconfirmed=mark_unconfirmed,
-                    _range_window_current=(window_is_current if tracked_pair or whole_window or utility_layout is not None
-                                           or entity is not None or match is not None or before_write is not None else None),
+                    _range_window_current=(
+                        window_is_current if ender or tracked_pair or whole_window or utility_layout is not None
+                        or entity is not None or match is not None or before_write is not None else None
+                    ),
                     _before_range_write=before_write,
                 )
             except _InventoryMoveNotSubmitted as stopped:
