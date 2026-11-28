@@ -214,6 +214,30 @@ Once the relevant slots and cursor are observed, the personal window supports
 `take_inventory_to_cursor`, `place_one_from_cursor`,
 `swap_cursor_with_inventory`, and `return_cursor_to_inventory`.
 
+### Click one observed slot
+
+Use `await bot.click_window_slot(12)` to left-click a main inventory slot in
+an open protocol 2225 personal inventory, crafting table or ordinary chest.
+Use `button="right"` for a right-click. In an observed single or paired double
+chest, pass `area="container"` to click a chest slot. The chest layout and
+both participating slots need current server observations.
+
+An empty cursor picks up the entire stack with a left-click, or half rounded
+up with a right-click. An occupied cursor left-click fills a compatible slot
+up to its stack limit, or places the entire stack in an empty slot. A
+right-click places one item. Both buttons swap entire incompatible stacks
+when the item types differ or when two otherwise identical name-only
+descriptions have different custom names. Compatible stacks have matching
+item IDs, auxiliary values, block runtime IDs and serialized item data.
+
+The call returns `None` for two observed empty slots or a compatible full slot.
+Each other supported click submits a single request and returns its matching
+server verdict. Unknown slots and item data differences that cannot establish
+compatibility raise before submission. In MCP scripts, read `reply.result.name` and
+`reply.client_request_id.raw_id` for a submitted click. For personal inventory,
+use [`refresh_personal_inventory`](#refresh-a-personal-inventory-window) when
+fresh observations are needed.
+
 ### Swap a cursor stack with main inventory
 
 With an observed protocol 2225 crafting table or personal inventory window open, call

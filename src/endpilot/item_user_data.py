@@ -32,6 +32,19 @@ _LIST = 9
 _COMPOUND = 10
 _FIXED = {1: "<b", 2: "<h", 3: "<i", 4: "<q", 5: "<f", 6: "<d"}
 _ARRAYS = {7: "b", 11: "i", 12: "q"}
+# The observed name-only item has an unnamed root with display.Name as its sole tag.
+_NAME_ONLY_PREFIX = b"\xff\xff\x01\x0a\x00\x00\x0a\x07\x00display\x08\x04\x00Name"
+
+
+def _read_name_only_item_data(data: bytes) -> str | None:
+    if not data.startswith(_NAME_ONLY_PREFIX):
+        return None
+    try:
+        name, end = _read_string(data, len(_NAME_ONLY_PREFIX))
+    except (ValueError, struct.error):
+        return None
+    # Two end tags, followed by empty can-place and can-destroy lists.
+    return name if name and data[end:] == bytes(10) else None
 
 
 def read_item_user_data(data: bytes, *, _strict_enchantments: bool = False) -> dict[str, Any]:

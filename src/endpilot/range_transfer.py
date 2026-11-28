@@ -14,7 +14,8 @@ from .containers import (
     _ENDER_CHEST, _PACK_ANIMALS, _PACK_ANIMAL_SLOT_COUNT, _PLAYER_CONTAINERS, _SHULKER_BOXES,
     _SHULKER_CONTAINER, _same_slot, _storage_window_domain,
 )
-from .inventory import HeldItemStack, _InventoryMoveNotSubmitted, _stack_snapshot
+from .inventory import HeldItemStack, _InventoryMoveNotSubmitted, _stack_snapshot, _valid_transfer_stack
+from .item_user_data import _read_name_only_item_data
 
 if TYPE_CHECKING:
     from .bot import Bot
@@ -157,6 +158,100 @@ def _receipt_count(response, names, index: int) -> int | None:
 def _receipt_stack(stack: HeldItemStack, slot) -> HeldItemStack:
     net_id = slot.item_stack_net_id
     return replace(stack, count=int(slot.amount), net_id=stack.net_id if net_id is None else int(net_id.raw_id))
+
+
+async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, timeout: float):
+    if area not in ("inventory", "container"):
+        raise ValueError("area must be 'inventory' or 'container'")
+    if button not in ("left", "right"):
+        raise ValueError("button must be 'left' or 'right'")
+    if not isfinite(timeout) or timeout < 0:
+        raise ValueError("timeout must be finite and nonnegative")
+    chest_slot = area == "container"
+    size = _DOUBLE_CHEST_SIZE if chest_slot else _PLAYER_SIZE
+    if type(slot) is not int or not 0 <= slot < size:
+        raise ValueError(f"slot must be within 0..{size - 1} for {area}")
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+
+    inventory, window, containers = bot._inventory, bot.open_window, bot._containers
+    if (inventory is None or window is None or inventory._cursor_window is not window
+            or bot.protocol.number != 2225):
+        raise RuntimeError("open a protocol 2225 personal inventory, workbench or observed ordinary chest before clicking")
+    chest = window.container_type == "CONTAINER"
+    if chest_slot and not chest:
+        raise RuntimeError("open an observed ordinary chest before clicking a container slot")
+    width = containers._ordinary_chest_width(window) if chest else None
+    if chest and width is None:
+        raise RuntimeError("clicking requires a current ordinary chest and its complete slot layout")
+    if chest_slot and slot >= width:
+        raise ValueError(f"slot must be within 0..{width - 1} for this chest")
+    layout = containers._layout_token if chest else None
+
+    def window_is_current():
+        return inventory._cursor_window is window and (not chest or (
+            containers._layout_token is layout and containers._ordinary_chest_width(window) == width
+        ))
+
+    peer_endpoint = containers._block_transfer_endpoint(slot) if chest_slot else (None, slot)
+    if peer_endpoint is None:
+        raise RuntimeError("could not identify the clicked slot")
+    if inventory._requests_for_endpoints(((id(window), 0), peer_endpoint)):
+        raise RuntimeError("a clicked slot has an unsettled item-stack request")
+    cursor = inventory._cursor_item
+    peer = containers._known_container_cursor_slot(slot) if chest_slot else inventory._known_main_transfer_slot(slot)
+    if not (_valid_transfer_stack(cursor) and _valid_transfer_stack(peer)):
+        raise RuntimeError("clicking requires observed cursor and slot descriptions with valid stack network IDs")
+    if cursor.id and peer.id and cursor.net_id_variant == peer.net_id_variant:
+        raise RuntimeError("occupied clicked slots require distinct stack network IDs")
+
+    right = button == "right"
+    take = not cursor.id
+    peer_container = containers if chest_slot else None
+    validate_at_write = None
+    if take:
+        if not peer.id:
+            return None
+        amount = (peer.stack_size + 1) // 2 if right else peer.stack_size
+    elif not peer.id:
+        amount = 1 if right else cursor.stack_size
+    else:
+        source_key, target_key = _merge_key(cursor), _merge_key(peer)
+        if source_key != target_key:
+            same_item = cursor.id == peer.id
+            if same_item:
+                source_name = _read_name_only_item_data(source_key[-1])
+                target_name = _read_name_only_item_data(target_key[-1])
+                if (source_key[:-1] != target_key[:-1] or source_name is None
+                        or target_name is None or source_name == target_name):
+                    raise RuntimeError("cannot determine click compatibility for these item descriptions")
+            return await inventory._swap_cursor_with_slot(
+                window, slot, timeout=timeout, containers=peer_container, window_check=window_is_current,
+                deadline=deadline, allow_same_item=same_item,
+            )
+
+        def merge_amount():
+            registry = bot.item_registry
+            limit = None if registry is None else STACK_LIMITS.get(registry.name_for_id(cursor.id))
+            if limit is None or peer.stack_size > limit:
+                raise RuntimeError("clicking requires a known stack capacity")
+            return min(1 if right else cursor.stack_size, limit - peer.stack_size)
+
+        amount = merge_amount()
+        if not amount:
+            return None
+
+        def check_merge_amount():
+            if merge_amount() != amount:
+                raise _InventoryMoveNotSubmitted("stack capacity changed before click submission")
+
+        validate_at_write = check_merge_amount
+
+    return await inventory._move_cursor_step(
+        window, slot, amount, take=take, peer_item=peer, cursor_item=cursor, timeout=timeout,
+        window_is_current=window_is_current, containers=peer_container, deadline=deadline, strict=True,
+        validate_at_write=validate_at_write,
+    )
 
 
 async def _transfer_cursor(

@@ -94,7 +94,7 @@ _MEMBERS = {
             follow_entity navigate_to navigate approach_block wait_for_block_update wait_for_column_coverage
             wait_for_terrain_coverage request_sub_chunk sleep stop_sleeping wake
             wait_for_inventory_item_count select_hotbar wait_for_held_item_change move_inventory_item
-            swap_inventory_items swap_cursor_with_inventory swap_cursor_with_container
+            swap_inventory_items swap_cursor_with_inventory swap_cursor_with_container click_window_slot
             equip_armor unequip_armor equip_offhand unequip_offhand
             drop_inventory_item drop_selected_item use_item consume release_using_item
             wait_for_container_slots wait_for_furnace_progress wait_for_brewing_progress take_from_container
@@ -160,6 +160,7 @@ _UNSUPPORTED_PARAMETERS = frozenset({"predicate", "match", "on_plan", "on_event"
 _SLOT_MAPS = frozenset({"inventory_slots", "armor_slots", "container_slots", "wait_for_container_slots"})
 _ITEM_VERDICTS = frozenset({
     "move_inventory_item", "swap_inventory_items", "swap_cursor_with_inventory", "swap_cursor_with_container",
+    "click_window_slot",
     "equip_armor", "unequip_armor", "equip_offhand", "unequip_offhand", "drop_inventory_item",
     "take_from_container", "put_into_container", "swap_container_items",
     "craft_recipe_auto",
@@ -283,6 +284,8 @@ def _snapshot(name, value, registry):
         value = {slot: _stack_snapshot(item) for slot, item in value.items()}
     elif name == "offhand_item":
         value = _stack_snapshot(value)
+    elif name == "click_window_slot" and value is None:
+        return None
     elif name in _ITEM_VERDICTS:
         return _record({"result": _record({"name": value.result.name}),
                         "client_request_id": _record({"raw_id": int(value.client_request_id.raw_id)})})

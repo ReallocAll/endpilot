@@ -77,7 +77,7 @@ from .player_state import (
 )
 from .qa import PacketTimeline
 from .qa_terrain import _TerrainObserver
-from .range_transfer import RangeTransferResult, _transfer_cursor
+from .range_transfer import RangeTransferResult, _click_window_slot, _transfer_cursor
 from .recipes import Recipe, RecipeDeltaPlan, Recipes
 from .recoverable_error import RecoverableError
 from .resource_packs import PackDecisionHandler, ResourcePackIndex
@@ -2489,6 +2489,17 @@ class Bot:
     ) -> RangeTransferResult:
         """Return the observed cursor stack to compatible or empty ordinary chest slots in the range."""
         return await _transfer_cursor(self, destination_slots, mode="return", area="container", timeout=timeout)
+
+    async def click_window_slot(
+        self, slot: int, *, area: Literal["inventory", "container"] = "inventory",
+        button: Literal["left", "right"] = "left", timeout: float = 15,
+    ):
+        """Click one observed main-inventory or ordinary chest slot using the current cursor.
+
+        Return the matching BDS item-stack verdict, or None for two empty slots
+        or an observed compatible full stack. Each click submits at most one request.
+        """
+        return await _click_window_slot(self, slot, area=area, button=button, timeout=timeout)
 
     async def swap_cursor_with_inventory(self, slot: int, *, timeout: float = 15):
         """Swap different occupied cursor and main-inventory stacks in a workbench or personal window.

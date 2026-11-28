@@ -1533,6 +1533,43 @@ async def main(bot):
         self.assertEqual(final["result"], [2, 3, 0, -3])
         self.assertEqual(len(requests()), 2)
 
+    async def test_click_window_slot_projects_none_and_the_resident_verdict(self):
+        b = self.bot.protocol.binding
+        empty = b.SerializedNetworkItemStackDescriptor()
+        apples = b.SerializedNetworkItemStackDescriptor(id=883, stack_size=5, net_id_variant=3)
+        slots = [empty] * 36
+        slots[12] = apples
+        for packet in (
+            b.ContainerOpenPacket(container_id=2, type=b.ContainerType.WORKBENCH,
+                                  pos=b.BlockPos(x=1, y=100, z=2), entity_unique_id=-1),
+            b.InventoryContentPacket(inventory_id=b.ContainerID.INVENTORY, slots=slots),
+            b.InventoryContentPacket(inventory_id=b.ContainerID.PLAYER_ONLY_UI, slots=[empty]),
+        ):
+            await test_scheduled_input.ScheduledInputTests().observe(self.bot, self.wire, packet)
+        run = await self.start("""
+async def main(bot):
+    empty = await bot.click_window_slot(11)
+    reply = await bot.click_window_slot(slot=12, button='right', area='inventory', timeout=5)
+    return [empty, reply, bot.inventory_slots[12].count, bot.last_cursor_observation.count]
+""")
+
+        def requests():
+            return [request for packet in self.wire.sent if isinstance(packet, b.ItemStackRequestPacket)
+                    for request in packet.requests]
+
+        await self.wait_for(run, lambda _: bool(requests()))
+        request, = requests()
+        action, = request.actions
+        self.assertIsInstance(action, b.ItemStackRequestCereal.TakeActionData)
+        self.assertEqual((action.amount, action.source.slot, action.destination.slot), (3, 12, 0))
+        self.wire.incoming.put_nowait(write_batch([RawPacket(b.ItemStackResponsePacket.ID, bytes.fromhex(
+            "01000101020c00010c0c0201060000003b0001000003010c000000",
+        ))]))
+        final = await self.completed(run)
+        self.assertEqual(final["state"], "succeeded", final)
+        self.assertEqual(final["result"], [None, {"result": {"name": "SUCCESS"}, "client_request_id": {"raw_id": -1}}, 2, 3])
+        self.assertEqual(len(requests()), 1)
+
     async def test_chest_cursor_swap_projects_the_resident_verdict_and_slot(self):
         from endpilot.block_data import _catalog
 

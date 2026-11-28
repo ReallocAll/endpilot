@@ -1485,11 +1485,13 @@ class Inventory:
             raise RuntimeError("open an observed protocol 2225 workbench or personal inventory before swapping the cursor")
         return await self._swap_cursor_with_slot(window, slot, timeout=timeout)
 
-    async def _swap_cursor_with_slot(self, window, slot: int, *, timeout: float, containers=None):
+    async def _swap_cursor_with_slot(self, window, slot: int, *, timeout: float, containers=None,
+                                     window_check=None, deadline=None, allow_same_item=False):
         cursor_endpoint = (id(window), 0)
         peer_domains = _PLAYER_CONTAINERS if containers is None else ("LEVEL_ENTITY_CONTAINER",)
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout if containers is not None else None
+        if deadline is None and containers is not None:
+            deadline = loop.time() + timeout
         if containers is None:
             peer_endpoint = (None, slot)
             known_peer = self._known_main_transfer_slot
@@ -1500,7 +1502,7 @@ class Inventory:
             known_peer = containers._known_container_cursor_slot
 
         def window_is_current():
-            return self._cursor_window is window and (containers is None or (
+            return self._cursor_window is window and (window_check is None or window_check()) and (containers is None or (
                 width is not None and containers._layout_token is layout
                 and containers._ordinary_chest_width(window) == width
                 and peer_endpoint is not None and containers._block_transfer_endpoint(slot) == peer_endpoint
@@ -1516,7 +1518,7 @@ class Inventory:
         if any(not _valid_transfer_stack(item) or not item.id for item in originals):
             raise RuntimeError("cursor swap requires two observed occupied slots with valid stack network IDs")
         snapshots = tuple(map(_stack_snapshot, originals))
-        if snapshots[0].item_id == snapshots[1].item_id:
+        if snapshots[0].item_id == snapshots[1].item_id and not allow_same_item:
             raise ValueError("cursor swap slots must contain different item types")
         if snapshots[0].net_id == snapshots[1].net_id:
             raise RuntimeError("cursor swap requires distinct stack network IDs")
@@ -1610,9 +1612,11 @@ class Inventory:
         )
 
     async def _move_cursor_step(self, window, index, amount, *, take, peer_item, cursor_item, timeout,
-                                on_submitted, on_confirmed, window_is_current, containers=None):
+                                window_is_current, on_submitted=None, on_confirmed=None, containers=None,
+                                deadline=None, strict=False, validate_at_write: Callable[[], None] | None = None):
         b = self.packets.protocol.binding
         cereal = b.ItemStackRequestCereal
+        loop = asyncio.get_running_loop()
         peer_endpoint = (None, index) if containers is None else containers._block_transfer_endpoint(index)
         if peer_endpoint is None:
             raise _InventoryMoveNotSubmitted("window_changed")
@@ -1620,8 +1624,8 @@ class Inventory:
         endpoints = frozenset((peer_endpoint, cursor_endpoint))
         expected = {peer_endpoint: _stack_snapshot(peer_item), cursor_endpoint: _stack_snapshot(cursor_item)}
         peer_domains = _PLAYER_CONTAINERS if containers is None else ("LEVEL_ENTITY_CONTAINER",)
-        personal = window.container_type == "INVENTORY"
-        required_peer_domain = _PLAYER_CONTAINERS[0] if personal else None
+        preserve_observations = window.container_type == "INVENTORY" or strict
+        required_peer_domain = peer_domains[0] if preserve_observations else None
         known_peer = self._known_main_transfer_slot if containers is None else containers._known_container_cursor_slot
         changed = set()
         overlapped = False
@@ -1659,33 +1663,39 @@ class Inventory:
         )
 
         def at_write():
+            if deadline is not None and loop.time() >= deadline:
+                raise TimeoutError
             if not is_current():
                 raise _InventoryMoveNotSubmitted("window_changed")
             own = self._pending_requests[request_id]
             if (self._has_submitted_request(endpoints, except_request=own)
+                    or (strict and any(request is not own for request in self._requests_for_endpoints(endpoints)))
                     or _stack_snapshot(known_peer(index)) != expected[peer_endpoint]
                     or _stack_snapshot(self._cursor_item) != expected[cursor_endpoint]):
                 raise _InventoryMoveNotSubmitted("unconfirmed")
+            if validate_at_write is not None:
+                validate_at_write()
             # The request may change both slots before the next authoritative report.
             self._cursor_item = None
             self._unconfirmed_swap_slots.add(peer_endpoint)
-            on_submitted(request_id)
+            if on_submitted is not None:
+                on_submitted(request_id)
 
         def observe(endpoint, item):
-            if personal or _stack_snapshot(item) != expected[endpoint]:
+            if preserve_observations or _stack_snapshot(item) != expected[endpoint]:
                 changed.add(endpoint)
 
         def mark_overlap():
             nonlocal overlapped
             overlapped = True
-            if is_current():
+            if not strict and is_current():
                 self._cursor_item = None
 
         def apply(response):
             if not is_current():
                 return
             observed_cursor = self._cursor_item
-            if not personal:
+            if not preserve_observations:
                 self._cursor_item = None
             peer_receipt = _exchange_receipt(response, peer_domains, index, required_name=required_peer_domain)
             if response.result.name != "SUCCESS":
@@ -1697,6 +1707,10 @@ class Inventory:
                     if corrected is not None:
                         write_peer(corrected)
                 return
+            if strict:
+                groups = response.containers or ()
+                if len(groups) != 2 or any(len(group.slots) != 1 for group in groups):
+                    return
             cursor_receipt = _exchange_receipt(response, (_CURSOR_CONTAINER,), 0)
             if overlapped or peer_receipt is None or cursor_receipt is None:
                 return
@@ -1713,10 +1727,12 @@ class Inventory:
                 return
             self._cursor_item = cursor_after
             write_peer(peer_after)
-            on_confirmed(moved, _stack_snapshot(cursor_after))
+            if on_confirmed is not None:
+                on_confirmed(moved, _stack_snapshot(cursor_after))
 
         return await self._request_item_stack(
-            request, apply, timeout=timeout, _endpoints=endpoints, _range_step=True, _exclusive_exchange=True,
+            request, apply, timeout=timeout if deadline is None else max(0, deadline - loop.time()),
+            _endpoints=endpoints, _range_step=True, _exclusive_exchange=True,
             _on_unconfirmed=mark_overlap, _on_slot_observed=observe, _at_write=at_write,
         )
 
