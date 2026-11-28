@@ -490,10 +490,11 @@ spawn event. The decoded packet provides `vanilla_dimension_id`, `actor_id`
 and `molang_variables`. All observations carry the bot's dimension at receipt.
 
 In protocol 2225, `await bot.wait_for_sound("sound_anvil_use", kind="level_event")`
-waits for a classified `LevelEventPacket` sound. Use
+waits for a classified `LevelEventPacket` sound. Use `"sound_amethyst_resonate"`
+for the sound from a resonating amethyst block (ID 1067). Use
 `await bot.wait_for_particle("particle_explosion")` for a classified level
-particle event. These names are event identifiers from the 1.26.60
-`packet_level_event` vocabulary. Each event exposes its original `event_id`,
+particle event. These event names follow the 1.26.60 `packet_level_event`
+vocabulary. Each event exposes its original `event_id`,
 signed `data`, and floating-point position. Level event sounds have
 `volume=None` and `pitch=None`. The same fields are available to MCP script
 waits and callbacks. Unknown IDs and control events produce no sound or

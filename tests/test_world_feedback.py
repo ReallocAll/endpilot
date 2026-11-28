@@ -211,6 +211,34 @@ class WorldFeedbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((bubble.result(), smoke.result()), (seen[1], seen[2]))
         self.assertEqual(non_particles + sent, [])
 
+    async def test_amethyst_resonance_is_a_level_event_sound_in_the_receiving_dimension(self):
+        b = self.b
+        name = "sound_amethyst_resonate"
+        # Stock 2225 resonance at the amethyst block next to a sculk sensor.
+        raw = RawPacket(25, bytes.fromhex("d6100000304100005c4300000041a21a"))
+        named = b.LevelSoundEventPacket(sound_event="power.on.sculk_sensor", pos=b.Vec3(x=10, y=220, z=8))
+        sounds, resonances, particles = [], [], []
+        self.bot.subscribe_sound(sounds.append)
+        self.bot.subscribe_sound(resonances.append, name=name, kind="level_event")
+        self.bot.subscribe_particle(particles.append)
+
+        async with asyncio.TaskGroup() as group:
+            resonance = group.create_task(self.bot.wait_for_sound(name, kind="level_event", timeout=2))
+            marker = group.create_task(self.bot.packets.wait_for_packet(b.SetTimePacket.ID, timeout=2))
+            await asyncio.sleep(0)
+            self.push(b.ChangeDimensionPacket(dimension_id=2), b.LevelEventGenericPacket(event_id=2027),
+                      b.LevelEventGenericPacket(event_id=1067), named, b.SetTimePacket(time=10))
+            await marker
+            self.assertFalse(resonance.done())
+            self.incoming.put_nowait(write_batch((raw, self.bot.protocol.encode(named))))
+
+        event = resonance.result()
+        self.assertEqual([result.packet for result in sounds], [named, self.bot.protocol.decode(raw), named])
+        self.assertEqual(resonances, [event])
+        self.assertEqual(particles, [])
+        self.assertEqual((event.kind, event.name, event.event_id, event.position, event.dimension_id, event.data,
+                          event.volume, event.pitch), ("level_event", name, 1067, (11, 220, 8), 2, 1681, None, None))
+
     async def test_classified_level_events_are_only_added_for_protocol_2225(self):
         await self.bot.close()
         self.bot = Bot("OlderFeedbackObserver", protocol=2193)
@@ -223,7 +251,8 @@ class WorldFeedbackTests(unittest.IsolatedAsyncioTestCase):
         spawn = self.b.SpawnParticleEffectPacket(effect_name="fixture.done")
         pending = asyncio.create_task(self.bot.wait_for_particle("fixture.done", timeout=1))
         await asyncio.sleep(0)
-        self.push(*(self.b.LevelEventPacket(event_id=event_id) for event_id in (1005, 2025, 0x4001, 0x4005)), spawn)
+        event_ids = (1005, 1067, 2025, 0x4001, 0x4005)
+        self.push(*(self.b.LevelEventPacket(event_id=event_id) for event_id in event_ids), spawn)
         self.assertEqual((await pending).packet, spawn)
         self.assertEqual([event.packet for event in particles], [spawn])
         self.assertEqual(sounds, [])

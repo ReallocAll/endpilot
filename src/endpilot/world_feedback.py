@@ -20,7 +20,7 @@ SoundKind = Literal["play", "stop", "level", "level_event", "update"]
 _Position = tuple[float, float, float]
 _Cell = tuple[int, int, int]
 _CRACK_EVENTS = {3600: "crack_start", 3601: "crack_end", 3602: "crack_progress"}
-# Names from minecraft-data bedrock/1.26.60 packet_level_event. IDs are classified
+# Names follow minecraft-data bedrock/1.26.60 packet_level_event. IDs are classified
 # by corroborated protocol definitions. This table covers ordinary effect IDs.
 _LEVEL_EVENT_SOUNDS_2225 = MappingProxyType({
     1000: "sound_click",
@@ -55,6 +55,7 @@ _LEVEL_EVENT_SOUNDS_2225 = MappingProxyType({
     1064: "pointed_dripstone_land",
     1065: "dye_used",
     1066: "ink_sack_used",
+    1067: "sound_amethyst_resonate",
 })
 _LEVEL_EVENT_PARTICLES_2225 = MappingProxyType({
     2000: "particle_shoot",
