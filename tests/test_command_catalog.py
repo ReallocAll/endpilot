@@ -516,6 +516,59 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("way pick river f", "f", ())
         query("way pick harbor f", "f", ("finish",))
 
+    async def test_embedded_arguments_require_a_unique_advertised_command_and_start(self):
+        packet = self.b.AvailableCommandsPacket
+        values = ("run", "probe", "green", "guard", "test:probe", "shared")
+        run, probe, green, guard = (0x00300000 + index for index in range(4))
+        embedded = 0x0010005A
+
+        def advertisement(*, publish_probe):
+            start = self.overload(run, embedded, chaining=True)
+            commands = [
+                packet.CommandData(name="shell", alias_enum=-1, chained_subcommand_indexes=(0,), overloads=[start]),
+                packet.CommandData(name="overlap", alias_enum=-1, chained_subcommand_indexes=(0,), overloads=[
+                    start, self.overload(run, probe, embedded, chaining=True), self.overload(run, probe, probe, guard),
+                ]),
+                packet.CommandData(name="other", alias_enum=5, overloads=[self.overload(guard)]),
+            ]
+            if publish_probe:
+                commands.append(packet.CommandData(name="probe", alias_enum=4, overloads=[self.overload(green)]))
+            return packet(
+                enum_values=values, chained_subcommand_values=("run",),
+                enums=[packet.EnumData(name=name, values=indexes) for name, indexes in zip(values, (
+                    (0,), (1,), (2,), (3,), (4, 5), (5,),
+                ))],
+                chained_subcommands=[packet.ChainedSubcommandData(name="branch", values=[
+                    packet.ChainedSubcommandRelationship(sub_command_first_value=0, sub_command_second_value=0),
+                ])],
+                commands=commands,
+            )
+
+        await self.join(advertisement(publish_probe=True))
+
+        def query(text, prefix, expected):
+            with self.subTest(text=text[:80]):
+                sent = list(self.wire.sent)
+                self.assertEqual(self.bot.complete_command(text), expected)
+                self.assertEqual(self.bot.complete_command_with_span(text),
+                                 CommandCompletion(len(text) - len(prefix), len(text), expected))
+                self.assertEqual(self.wire.sent, sent)
+
+        query("/shell run probe", "probe", ("probe",))
+        query("/shell run probe ", "", ("green",))
+        query(" \t/shell  run\t test:probe\u2003g", "g", ("green",))
+        query("/" + "shell run " * 1500 + "probe g", "g", ("green",))
+        query("/shared g", "g", ("guard", "green"))
+        query("/overlap run probe probe g", "g", ("guard",))
+        query("/overlap run probe ", "", ("probe", "shell", "overlap", "other", "shared", "test:probe"))
+        for command in ("prob", "Probe", "missing", "shared", "/probe", '"probe"'):
+            query(f"/shell run {command} g", "g", ())
+
+        await self.deliver(advertisement(publish_probe=False))
+        query("/shell run probe g", "g", ())
+        query("/shell run test:probe g", "g", ())
+        query("/shell run shared g", "g", ("guard",))
+
     async def test_soft_enum_updates_follow_catalog_and_spawn_in_wire_order(self):
         packet = self.b.AvailableCommandsPacket
         enum_name = "ScoreboardObjectives"

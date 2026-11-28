@@ -1,6 +1,7 @@
 """Published commands, player command feedback and command block edits."""
 
 import asyncio
+from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from math import isfinite
@@ -28,6 +29,7 @@ _COMMAND_BLOCK_TYPES = {
 }
 _COMMAND_BLOCK_MODES = dict(_COMMAND_BLOCK_TYPES.values())
 _LITERAL_PLAYER_NAME = re.compile(r"[A-Za-z0-9_]+(?: +[A-Za-z0-9_]+)*")
+_COMMAND_WORD = re.compile(r"\S+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +79,7 @@ class _CommandAdvertisement:
     player_target_commands: set[str]
     scoreboard_player_overloads: dict[str, list[_CompletionPrefix]]
     chained_overloads: dict[str, list[_ChainedGroups]]
+    unique_command_names: set[str]
 
     def enum_values(self, ref: _EnumRef) -> tuple[str, ...]:
         return self.soft_enums[ref][1] if isinstance(ref, int) else ref
@@ -86,19 +89,23 @@ class _CommandAdvertisement:
             return all(character.isalnum() or character == "_" for character in argument)
         return argument in self.enum_values(ref)
 
-    def complete_chained(self, name: str, arguments: list[str], prefix: str) -> Iterable[str]:
-        end = len(arguments)
+    def complete_chained(
+        self, name: str, words: list[str], first_argument: int, prefix: str,
+    ) -> tuple[list[str], set[int]]:
+        end = len(words)
+        matches = []
+        embedded = set()
         for groups in self.chained_overloads.get(name, ()):
-            pending = [(0, overload) for group in reversed(groups) for overload in reversed(groups[group])]
-            reached = {(0, group) for group in groups}
+            pending = [(first_argument, overload) for group in reversed(groups) for overload in reversed(groups[group])]
+            reached = {(first_argument, group) for group in groups}
             while pending:
                 start, overload = pending.pop()
                 for position, ref in enumerate(overload.parameters, start):
                     values = self.enum_values(ref)
                     if position == end:
-                        yield from (value for value in values if value.startswith(prefix))
+                        matches.extend(value for value in values if value.startswith(prefix))
                         break
-                    if arguments[position] not in values:
+                    if words[position] not in values:
                         break
                 else:
                     position = start + len(overload.parameters)
@@ -108,42 +115,85 @@ class _CommandAdvertisement:
                         if state not in reached and continuation in groups:
                             reached.add(state)
                             pending.extend((position, branch) for branch in reversed(groups[continuation]))
-                    elif continuation == "command" and position == end and not prefix.startswith("/"):
-                        yield from _command_names(self.catalog, prefix)
+                    elif continuation == "command":
+                        if position == end and position not in embedded and not prefix.startswith("/"):
+                            matches.extend(_command_names(self.catalog, prefix))
+                        embedded.add(position)
+        return matches, embedded
 
     def complete_quoted_scoreboard_target(
-        self, name: str, text: str, player_names: Iterable[str],
+        self, name: str, text: str, category: str, action: str, target_start: int, player_names: Iterable[str],
     ) -> CommandCompletion | None:
         overloads = self.scoreboard_player_overloads.get(name)
         if not overloads:
             return None
-        parts = text.split(maxsplit=3)
-        if len(parts) != 4:
-            return None
-        _, category, action, target = parts
-        if category != "players" or action not in ("set", "reset") or not target.startswith('"'):
+        if category != "players" or action not in ("set", "reset") or text[target_start] != '"':
             return None
         matched = [overload for overload in overloads
                    if self.matches_argument(overload[0], category) and self.matches_argument(overload[1], action)]
         if not matched:
             return None
 
-        literal, closing_quote, remainder = target[1:].partition('"')
         end = len(text)
-        if not closing_quote:
-            return CommandCompletion(end - len(target), end, tuple(dict.fromkeys(_player_tokens(literal, player_names))))
-        if not remainder or not remainder[0].isspace():
+        literal_start = target_start + 1
+        closing_quote = text.find('"', literal_start)
+        if closing_quote < 0:
+            names = _player_tokens(text[literal_start:], player_names)
+            return CommandCompletion(target_start, end, tuple(dict.fromkeys(names)))
+        after_quote = closing_quote + 1
+        if after_quote == end or not text[after_quote].isspace():
             return None
-        prefix = remainder.lstrip()
+        prefix = text[after_quote:].lstrip()
         if any(character.isspace() for character in prefix):
             return None
         values = ()
+        literal = text[literal_start:closing_quote]
         if _LITERAL_PLAYER_NAME.fullmatch(literal) and literal in player_names:
             values = tuple(dict.fromkeys(
                 value for overload in matched if len(overload) > 3 and (ref := overload[3]) is not None
                 for value in self.enum_values(ref) if value.startswith(prefix)
             ))
         return CommandCompletion(end - len(prefix), end, values)
+
+    def complete_arguments(
+        self, name: str, text: str, spans: list[re.Match[str]], words: list[str], command_at: int,
+        prefix: str, player_names: Iterable[str],
+    ) -> tuple[CommandCompletion, set[int]]:
+        end = len(text)
+        first = command_at + 1
+        count = len(words) - first
+        if count >= 2 and first + 2 < len(spans):
+            quoted = self.complete_quoted_scoreboard_target(
+                name, text, words[first], words[first + 1], spans[first + 2].start(), player_names,
+            )
+            if quoted is not None:
+                return quoted, set()
+
+        start = end - len(prefix)
+        matches = []
+        for overload in self.overloads.get(name, ()):
+            if count >= len(overload):
+                continue
+            ref = overload[count]
+            if ref is not None and all(
+                self.matches_argument(overload[offset], words[first + offset]) for offset in range(count)
+            ):
+                matches.extend(value for value in self.enum_values(ref) if value.startswith(prefix))
+        if name in self.player_target_commands:
+            target_start = spans[command_at].end()
+            while target_start < end and text[target_start] in " \t":
+                target_start += 1
+            if text.startswith('"', target_start) and text.find('"', target_start + 1) < 0:
+                if not matches or target_start == start:
+                    start = target_start
+                    matches.extend(_player_tokens(text[target_start + 1:], player_names))
+            elif count == 0 and target_start == start:
+                matches.extend(_player_tokens(prefix, player_names))
+        embedded = set()
+        if start == end - len(prefix):
+            chained, embedded = self.complete_chained(name, words, first, prefix)
+            matches.extend(chained)
+        return CommandCompletion(start, end, tuple(dict.fromkeys(matches))), embedded
 
     def update_soft_enum(self, packet, update_type) -> None:
         name, operation = packet.enum_name, packet.type
@@ -243,10 +293,13 @@ def _command_advertisement(packet) -> _CommandAdvertisement:
     player_target_commands = set()
     scoreboard_player_overloads = {}
     chained_overloads = {}
+    name_counts = Counter()
     for record in packet.commands:
         alias_enum = record.alias_enum
         aliases = hard_enums[alias_enum] if 0 <= alias_enum < len(hard_enums) else ()
         commands.append(CommandCatalogEntry(record.name, aliases))
+        names = tuple(name for name in dict.fromkeys((record.name, *aliases)) if name)
+        name_counts.update(names)
         # Protocol 2225's native tell uses this required first target parameter.
         if record.name == "tell" and any(
             not overload.is_chaining and overload.params
@@ -266,17 +319,17 @@ def _command_advertisement(packet) -> _CommandAdvertisement:
                 if record.name == "scoreboard" and len(prefix) >= 3 and prefix[2] is None
                 and all(ref is not None for ref in prefix[:2])
             )
-            for name in dict.fromkeys((record.name, *aliases)):
-                if name:
-                    if prefixes:
-                        overloads.setdefault(name, []).extend(prefixes)
-                    if scoreboard_targets:
-                        scoreboard_player_overloads.setdefault(name, []).extend(scoreboard_targets)
-                    if groups:
-                        chained_overloads.setdefault(name, []).append(groups)
+            for name in names:
+                if prefixes:
+                    overloads.setdefault(name, []).extend(prefixes)
+                if scoreboard_targets:
+                    scoreboard_player_overloads.setdefault(name, []).extend(scoreboard_targets)
+                if groups:
+                    chained_overloads.setdefault(name, []).append(groups)
     return _CommandAdvertisement(
         CommandCatalog(tuple(commands)), {name: tuple(items) for name, items in overloads.items()}, soft_enums,
         player_target_commands, scoreboard_player_overloads, chained_overloads,
+        {name for name, count in name_counts.items() if count == 1},
     )
 
 
@@ -415,45 +468,38 @@ class Commands:
         if advertisement is None:
             return None
         end = len(text)
-        tokens = text.split()
-        if not tokens:
+        spans = list(_COMMAND_WORD.finditer(text))
+        words = [word.group() for word in spans]
+        if not words:
             return CommandCompletion(end, end, _command_names(advertisement.catalog, ""))
         if not text[-1].isspace():
-            if len(tokens) == 1:
-                token = tokens[0]
+            if len(words) == 1:
+                token = words[0]
                 start = end - len(token.removeprefix("/"))
                 return CommandCompletion(start, end, _command_names(advertisement.catalog, token))
-            prefix = tokens.pop()
+            prefix = words.pop()
         else:
             prefix = ""
-        command, *arguments = tokens
-        name = command.removeprefix("/")
-        if (quoted := advertisement.complete_quoted_scoreboard_target(name, text, player_names)) is not None:
-            return quoted
-        start = end - len(prefix)
-        position = len(arguments)
-        matches = []
-        for overload in advertisement.overloads.get(name, ()):
-            if position >= len(overload):
-                continue
-            ref = overload[position]
-            if ref is not None and all(
-                advertisement.matches_argument(previous, argument)
-                for previous, argument in zip(overload, arguments)
-            ):
-                matches.extend(value for value in advertisement.enum_values(ref) if value.startswith(prefix))
-        if name in advertisement.player_target_commands:
-            target = text.lstrip()[len(command):].lstrip(" \t")
-            if target.startswith('"') and '"' not in target[1:]:
-                target_start = end - len(target)
-                if not matches or target_start == start:
-                    start = target_start
-                    matches.extend(_player_tokens(target[1:], player_names))
-            elif position == 0 and target == prefix:
-                matches.extend(_player_tokens(prefix, player_names))
-        if start == end - len(prefix):
-            matches.extend(advertisement.complete_chained(name, arguments, prefix))
-        return CommandCompletion(start, end, tuple(dict.fromkeys(matches)))
+        command_at = 0
+        name = words[0].removeprefix("/")
+        names = tuple(player_names)
+        matches = {}
+        while True:
+            completion, embedded = advertisement.complete_arguments(name, text, spans, words, command_at, prefix, names)
+            if not matches:
+                start = completion.start
+            if start == completion.start:
+                matches.update(dict.fromkeys(completion.tokens))
+            if len(embedded) != 1:
+                break
+            # The matched overload consumed at least one argument before this slot.
+            command_at, = embedded
+            if command_at == len(words):
+                break
+            name = words[command_at]
+            if name.startswith("/") or name not in advertisement.unique_command_names:
+                break
+        return CommandCompletion(start, end, tuple(matches))
 
     def _on_packet(self, raw: RawPacket) -> None:
         protocol = self.packets.protocol
