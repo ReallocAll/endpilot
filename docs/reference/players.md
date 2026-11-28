@@ -367,13 +367,14 @@ joined connection ends.
 ## Trace a visible entity's view
 
 Use `bot.raycast_entity_view(runtime_id, max_distance=5.0)` to trace a visible
-remote player's view or the view of a supported adult sheep. For players it
-uses the same pose as `bot.raycast_player_view()`. On vanilla protocol 2225,
-the sheep must have a trusted feet position, a grounded movement report,
-adult standing pose, and the observed default width, height and scale.
-The eye offset follows the reported head yaw. The ray follows the reported
-main yaw and pitch. The query uses the last observed pose and sends no
-packets.
+remote player's view or the view of an adult sheep, cow, pig, or mooshroom.
+For players it uses the same pose as `bot.raycast_player_view()`. On vanilla
+protocol 2225, the supported animals require a trusted feet position, a
+grounded movement report, a standing adult pose, and their observed default
+width, height, and scale. From the feet, the origin is 0.765 blocks along the
+reported head yaw and 1.105 blocks up for sheep, cows, and mooshrooms, or
+0.765 blocks up for pigs. The ray follows the reported main yaw and pitch.
+The query uses the last observed pose and sends no packets.
 
 `max_distance` is a finite, nonnegative Euclidean length in world blocks.
 The immutable `BlockRaycastResult` uses the SDK's cached selection outlines.

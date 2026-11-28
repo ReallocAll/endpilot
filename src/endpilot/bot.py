@@ -1719,11 +1719,16 @@ class Bot:
         return blocks._raycast_view(entities.player_view_pose(runtime_id), max_distance)
 
     def raycast_entity_view(self, runtime_id: int, *, max_distance: float = 5.0) -> BlockRaycastResult:
-        """Trace a visible remote player or a supported vanilla sheep's observed view.
+        """Trace the last observed view of a visible remote player or supported animal.
 
-        The finite, nonnegative distance uses world-block units. The query
-        returns unknown when the current pose or cached outlines are insufficient
-        and sends no packets.
+        On vanilla protocol 2225, adult sheep, cows, pigs, and mooshrooms
+        require trusted feet, a grounded movement report, a standing pose,
+        and observed default width, height, and scale. The origin follows
+        the reported head yaw, and the ray follows the main yaw and pitch.
+
+        The finite, nonnegative distance is a Euclidean length in world blocks.
+        The query returns unknown when the pose or cached outlines are
+        insufficient and sends no packets.
         """
         blocks, entities = self._blocks, self._entities
         if blocks is None or entities is None:

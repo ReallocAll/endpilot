@@ -128,7 +128,7 @@ class DirectedBlockRayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.raycast_player_view(8), initial)
         self.assertEqual(self.bot.raycast_player_view(108), other)
 
-    def sheep_metadata(self, *, width=0.9, height=1.3, scale=1.0, low=0, high=0):
+    def animal_metadata(self, *, width=0.9, height=1.3, scale=1.0, low=0, high=0):
         b = self.b
         reports = (
             (((0, low), (92, high)), b.DataItemInt64Payload),
@@ -140,15 +140,15 @@ class DirectedBlockRayTests(unittest.IsolatedAsyncioTestCase):
             for field, value in fields if value is not None
         ])
 
-    def sheep(self, *, pitch=0.0, yaw=-90.0, head_yaw=0.0, **metadata):
+    def view_animal(self, *, actor_type="minecraft:sheep", pitch=0.0, yaw=-90.0, head_yaw=0.0, **metadata):
         b = self.b
         self.deliver(b.AddActorPacket(
-            runtime_id=8, entity_id=108, actor_type="minecraft:sheep",
+            runtime_id=8, entity_id=108, actor_type=actor_type,
             pos=b.Vec3(x=-14.5, y=220, z=-10.25), rot=b.Vec2(x=pitch, y=yaw),
-            y_head_rotation=head_yaw, data=self.sheep_metadata(**metadata),
+            y_head_rotation=head_yaw, data=self.animal_metadata(**metadata),
         ))
 
-    def sheep_move(self, **fields):
+    def animal_move(self, **fields):
         self.deliver(self.b.MoveActorDeltaPacket(move_data=self.b.MoveActorDeltaData(runtime_id=8, **fields)))
 
     async def test_sheep_view_uses_head_offset_main_yaw_and_cached_euclidean_range(self):
@@ -158,18 +158,18 @@ class DirectedBlockRayTests(unittest.IsolatedAsyncioTestCase):
         self.update(target, 2150698529)  # Stone along the main yaw from the offset head.
         self.update((-11, 221, -11), 2150698529)  # Stone along that yaw from the feet column.
         self.update((-15, 221, -8), 2150698529)  # Stone along the head yaw.
-        self.sheep()
+        self.view_animal()
         self.assertEqual(self.bot.raycast_entity_view(8), BlockRaycastResult("unknown", 0))
-        self.sheep_move(is_on_ground=True, rot_x=0)
+        self.animal_move(is_on_ground=True, rot_x=0)
         hit = self.bot.raycast_entity_view(8)
         self.assertEqual((hit.status, hit.position, hit.face, hit.distance), ("hit", target, 4, 3.5))
         self.assertAlmostEqual(hit.click_pos[1], .105)
         self.assertAlmostEqual(hit.click_pos[2], .515)
         self.assertEqual(self.bot.raycast_entity_view(8, max_distance=3.5), hit)
         self.assertEqual(self.bot.raycast_entity_view(8, max_distance=nextafter(3.5, -inf)).status, "miss")
-        self.sheep_move(is_on_ground=True, rot_y=0)
+        self.animal_move(is_on_ground=True, rot_y=0)
         self.assertEqual(self.bot.raycast_entity_view(8).position, (-15, 221, -8))
-        self.sheep_move(is_on_ground=True, rot_y=-64)
+        self.animal_move(is_on_ground=True, rot_y=-64)
         self.update((-13, 221, -10), 2667808960)  # Position-dependent unknown outline.
         self.assertEqual(self.bot.raycast_entity_view(8), BlockRaycastResult("unknown", 0, (-13, 221, -10)))
 
@@ -185,19 +185,19 @@ class DirectedBlockRayTests(unittest.IsolatedAsyncioTestCase):
             {"scale": 0.5}, {"scale": inf}, {"low": None}, {"low": 1 << int(b.ActorFlags.BABY)},
         ):
             with self.subTest(metadata=metadata):
-                self.sheep(**metadata)
-                self.sheep_move(is_on_ground=True, rot_x=0)
+                self.view_animal(**metadata)
+                self.animal_move(is_on_ground=True, rot_x=0)
                 self.assertEqual(self.bot.raycast_entity_view(8), unknown)
-        self.sheep()
-        self.sheep_move(is_on_ground=True, rot_x=0)
+        self.view_animal()
+        self.animal_move(is_on_ground=True, rot_x=0)
         hit = self.bot.raycast_entity_view(8)
         self.assertEqual(hit.position, target)
-        self.sheep_move(is_on_ground=False, rot_x=0)
+        self.animal_move(is_on_ground=False, rot_x=0)
         self.assertEqual(self.bot.raycast_entity_view(8), unknown)
-        self.sheep_move(is_on_ground=True, rot_x=0)
+        self.animal_move(is_on_ground=True, rot_x=0)
         self.assertEqual(self.bot.raycast_entity_view(8), hit)
         for scale, expected in ((0.5, unknown), (float("nan"), unknown), (1.0, hit)):
-            self.deliver(b.SetActorDataPacket(id=8, packed_items=self.sheep_metadata(
+            self.deliver(b.SetActorDataPacket(id=8, packed_items=self.animal_metadata(
                 width=None, height=None, scale=scale, low=None, high=None,
             )))
             self.assertEqual(self.bot.raycast_entity_view(8), expected)
@@ -208,23 +208,23 @@ class DirectedBlockRayTests(unittest.IsolatedAsyncioTestCase):
             mask = -mask  # Wire flag words are signed.
         eating_words = (mask, 0) if eating < 64 else (0, mask)
         for low, high, expected in ((*eating_words, unknown), (0, 0, hit)):
-            self.deliver(b.SetActorDataPacket(id=8, packed_items=self.sheep_metadata(
+            self.deliver(b.SetActorDataPacket(id=8, packed_items=self.animal_metadata(
                 width=None, height=None, scale=None, low=low, high=high,
             )))
             self.assertEqual(self.bot.raycast_entity_view(8), expected)
-        self.sheep_move(is_on_ground=True, new_position_x=-14.5, force_move=True)
+        self.animal_move(is_on_ground=True, new_position_x=-14.5, force_move=True)
         self.assertEqual(self.bot.raycast_entity_view(8), unknown)
-        self.sheep_move(is_on_ground=True, new_position_x=-14.5, new_position_y=220., new_position_z=-10.25,
+        self.animal_move(is_on_ground=True, new_position_x=-14.5, new_position_y=220., new_position_z=-10.25,
                         force_move=True)
         self.assertEqual(self.bot.raycast_entity_view(8), hit)
         self.deliver(b.RemoveActorPacket(entity_id=108))
         self.assertEqual(self.bot.raycast_entity_view(8), unknown)
-        self.sheep(scale=None)
-        self.sheep_move(is_on_ground=True, rot_x=0)
+        self.view_animal(scale=None)
+        self.animal_move(is_on_ground=True, rot_x=0)
         self.assertEqual(self.bot.raycast_entity_view(8), unknown)
-        self.sheep()
+        self.view_animal()
         self.assertEqual(self.bot.raycast_entity_view(8), unknown)
-        self.sheep_move(is_on_ground=True, rot_x=0)
+        self.animal_move(is_on_ground=True, rot_x=0)
         self.assertEqual(self.bot.raycast_entity_view(8), hit)
         self.assertEqual(self.bot.raycast_entity_view(7), unknown)
         self.assertEqual(self.bot.raycast_player_view(8), unknown)
@@ -232,6 +232,81 @@ class DirectedBlockRayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.raycast_entity_view(8), unknown)
         with self.assertRaises(ValueError):
             self.bot.raycast_entity_view(8, max_distance=inf)
+
+    async def test_adult_ground_animal_views_use_their_head_heights_and_last_reported_angles(self):
+        self.prepare()
+        self.track_entities()
+        unknown = BlockRaycastResult("unknown", 0)
+        for species, height, level, local_height in (
+            ("cow", 1.3, 221, 0.105), ("pig", 0.9, 220, 0.765), ("mooshroom", 1.3, 221, 0.105),
+        ):
+            with self.subTest(species=species):
+                target = (-11, level, -10)
+                turned_head_target = (-11, level, -12)
+                self.update(target, 2150698529)
+                self.update(turned_head_target, 2150698529)
+                self.update((-15, level, -8), 2150698529)  # along the head yaw itself
+                self.view_animal(actor_type=f"minecraft:{species}", height=height)
+                self.assertEqual(self.bot.raycast_entity_view(8), unknown)
+                self.animal_move(is_on_ground=True, rot_x=0)
+                hit = self.bot.raycast_entity_view(8)
+                self.assertEqual((hit.status, hit.position, hit.face, hit.distance), ("hit", target, 4, 3.5))
+                self.assertAlmostEqual(hit.click_pos[1], local_height)
+                self.assertAlmostEqual(hit.click_pos[2], .515)
+                self.assertEqual(self.bot.raycast_entity_view(8, max_distance=3.5), hit)
+                self.assertEqual(self.bot.raycast_entity_view(8, max_distance=nextafter(3.5, -inf)).status, "miss")
+                self.animal_move(is_on_ground=True, rot_y_head=-128)
+                self.assertEqual(self.bot.raycast_entity_view(8).position, turned_head_target)
+                self.animal_move(is_on_ground=False, new_position_y=220.25)
+                self.assertEqual(self.bot.raycast_entity_view(8), unknown)
+                self.animal_move(is_on_ground=True, new_position_y=220, rot_y_head=0)
+                self.assertEqual(self.bot.raycast_entity_view(8), hit)
+                self.deliver(self.b.RemoveActorPacket(entity_id=108))
+                self.assertEqual(self.bot.raycast_entity_view(8), unknown)
+
+    async def test_ground_animal_view_needs_observed_default_body_and_verified_feet(self):
+        self.prepare()
+        self.track_entities()
+        b = self.b
+        unknown = BlockRaycastResult("unknown", 0)
+        target = (-11, 221, -10)
+        self.update(target, 2150698529)
+
+        def grounded(**fields):
+            self.animal_move(is_on_ground=True, **fields)
+
+        for species, height in (("cow", 1.3), ("pig", .9), ("mooshroom", 1.3)):
+            kind = f"minecraft:{species}"
+            for reports in ({"height": None}, {"height": height * .8}, {"scale": .5}, {"high": None},
+                            {"low": 1 << int(b.ActorFlags.BABY)}, {"pitch": float("nan")}):
+                with self.subTest(species=species, reports=reports):
+                    self.view_animal(actor_type=kind, **({"height": height} | reports))
+                    grounded()
+                    self.assertEqual(self.bot.raycast_entity_view(8), unknown)
+
+        self.view_animal(actor_type="minecraft:cow")
+        grounded()
+        self.assertEqual(self.bot.raycast_entity_view(8).position, target)
+        closest = {"new_position_x": -14.5, "new_position_y": 220, "new_position_z": -10.25}
+        grounded(new_position_x=-14.5, force_move=True)
+        self.assertEqual(self.bot.raycast_entity_view(8), unknown)
+        grounded(**closest)
+        self.assertEqual(self.bot.raycast_entity_view(8), unknown)
+        grounded(**closest, force_move=True)
+        self.assertEqual(self.bot.raycast_entity_view(8).position, target)
+        riding = b.PassengerOfBlockArguments(block_pos=b.BlockPos(x=-15, y=220, z=-11))
+        self.deliver(b.SetPassengerOfBlockPacket(passenger=108, passenger_of_block_data=riding))
+        grounded(**closest, force_move=True)
+        self.assertEqual(self.bot.raycast_entity_view(8), unknown)
+        self.deliver(b.SetPassengerOfBlockPacket(passenger=108))
+        grounded(**closest)
+        self.assertEqual(self.bot.raycast_entity_view(8), unknown)
+        grounded(**closest, force_move=True)
+        self.assertEqual(self.bot.raycast_entity_view(8).position, target)
+
+        self.view_animal(actor_type="minecraft:iron_golem", width=1.4, height=2.9)
+        grounded()
+        self.assertEqual(self.bot.raycast_entity_view(8), unknown)
 
     async def test_button_and_barrel_use_the_target_ray_without_turning(self):
         self.prepare()

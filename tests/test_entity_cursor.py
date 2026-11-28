@@ -322,6 +322,8 @@ class EntityCursorPacketTests(unittest.IsolatedAsyncioTestCase):
         self.delta(y=221)
         self.deliver(self.b.SetActorDataPacket(id=8, packed_items=self.metadata(width=1.0, low=None, high=None)))
         self.assertAlmostEqual(self.query().distance, 2.4)
+        self.delta(x=8.0, force_move=True)
+        self.assertAlmostEqual(self.query().distance, 2.9)
         self.spawn_actor(entity_id=109, height=None)
         self.assertEqual(self.query(max_distance=4), EntityCursorResult("unknown", 0))
         self.deliver(self.b.SetActorDataPacket(id=8, packed_items=self.metadata(height=1.3, low=None, high=None)))
