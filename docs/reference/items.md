@@ -513,16 +513,23 @@ returns the ordered verdicts. A replacement can clear the existing stack
 before requesting a different one. Check all returned verdicts and the final
 observed slot. The server determines item stack limits and acceptance.
 
-`await bot.equip_creative_armor(helmet, 0)` takes one iron armor item from
-the current catalog directly into its observed empty armor slot, including
-when all 36 main inventory slots are full. Use 0 for head, 1 for chest, 2 for
-legs, or 3 for feet. The method checks the current inventory window, creative
-mode, catalog entry and target slot again before sending. It returns the
-matching server verdict. Check `bot.armor_slots` for the resulting slot
-observation. When a creative equip overlaps an armor transfer to or from the
-same slot, the second write is rejected while the first is in flight. If the
-catalog description changes during a request, a successful receipt can leave
-the slot unknown until the server supplies a full slot description.
+`await bot.equip_creative_armor(helmet, 0)` equips a current catalog item
+directly in its observed empty armor slot, including with a full main
+inventory. Use 0 for head, 1 for chest, 2 for legs, or 3 for feet. On
+protocol 2225 the method accepts the supported vanilla player armor for the
+selected slot, including elytra in the chest slot.
+
+On protocol 2225, `await bot.equip_creative_armor(helmet, 0, replace=True)`
+authorizes destruction of the single observed item in the target armor slot.
+The new item comes from the catalog, including when it has the same name as
+the old item. An observed empty slot takes the new item directly.
+
+The method rechecks the inventory window, creative mode, catalog entry and
+target stack before sending. It returns the matching server verdict. Check
+`bot.armor_slots` for the resulting observation. Newer full server
+descriptions take precedence. An incomplete replacement receipt can leave
+the slot unknown until a new full description arrives. A second write to the
+same armor slot is rejected while a creative equip for it is in flight.
 
 `await bot.clear_creative_inventory([0, 8, 17])` clears selected slots in
 order. Omit the list to check all 36 main inventory slots. Each result includes

@@ -383,11 +383,11 @@ class Inventory:
                 self._observe_cursor_item("inventory_content", slots[0] if slots else None)
                 return
             if inventory_id == int(b.ContainerID.ARMOR):
-                previous = self._armor_slots
                 self._armor_slots = dict(enumerate(packet.slots))
                 for endpoint in _DAMAGE_ARMOR_SLOTS:
-                    self._record_damage_descriptor(endpoint, self._armor_slots.get(endpoint[1]), received=True)
-                self._observe_transfer_content("ARMOR_CONTAINER", previous, self._armor_slots)
+                    item = self._armor_slots.get(endpoint[1])
+                    self._record_damage_descriptor(endpoint, item, received=True)
+                    self._observe_transfer_slot(endpoint, item)
                 return
             if inventory_id == int(b.ContainerID.OFFHAND):
                 self._set_offhand_slot(packet.slots[0] if packet.slots else None, received=True)

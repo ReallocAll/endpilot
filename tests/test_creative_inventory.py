@@ -744,7 +744,7 @@ class CreativeInventoryTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             await self.bot.equip_creative_armor(entry, armor_slot=0)
         await self.deliver(b.SetPlayerGameTypePacket(player_game_type=self.mode.CREATIVE),
-                           self.registry(7, "minecraft:diamond_helmet"))
+                           self.registry(7, "custom:diamond_helmet"))
         with self.assertRaisesRegex(ValueError, "not supported"):
             await self.bot.equip_creative_armor(self.bot.creative_catalog.entries[0], armor_slot=0)
         self.assertTrue(self.transport.sent.empty())

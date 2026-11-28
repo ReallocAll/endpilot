@@ -7,8 +7,11 @@ from typing import Literal
 
 from bedrock_protocol import GameType
 
+from ._armor_values_2225 import ARMOR_VALUES
 from .compression import PacketConnection
-from .inventory import _ARMOR_SLOT_NAMES, _CraftingGridEndpoint, _correct_observed_item, _response_item, _stack_snapshot
+from .inventory import (
+    _ARMOR_SLOT_NAMES, _CraftingGridEndpoint, _correct_observed_item, _exchange_receipt, _response_item, _stack_snapshot,
+)
 from .item_user_data import read_item_user_data
 
 
@@ -16,6 +19,7 @@ _INVENTORY = "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
 _PLAYER_CONTAINERS = (_INVENTORY, "HOTBAR_CONTAINER", "INVENTORY_CONTAINER")
 _ARMOR = "ARMOR_CONTAINER"
 _IRON_ARMOR_ITEMS = ("minecraft:iron_helmet", "minecraft:iron_chestplate", "minecraft:iron_leggings", "minecraft:iron_boots")
+_ARMOR_SUFFIXES = ("_helmet", "_chestplate", "_leggings", "_boots")
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,10 +219,11 @@ class CreativeInventory:
 
     def _load(self, packet):
         entries = []
+        armor_names = ARMOR_VALUES if self._packets.protocol.number == 2225 else _IRON_ARMOR_ITEMS
         for entry in packet.entries:
             net_id = int(entry.creative_item_net_id)
             item = self._item(entry.item_descriptor)
-            if item.name in _IRON_ARMOR_ITEMS:
+            if item.name in armor_names:
                 # Preserve the descriptor across identical announcements. A change and
                 # later restoration still has a new identity when an equip reply arrives.
                 previous = self._entries.get(net_id)
@@ -363,24 +368,48 @@ class CreativeInventory:
         return await self._request(request_id, window, slot, observed, observed, [action], None,
                                    timeout=timeout, queued=queued, progress=progress)
 
-    async def equip_armor(self, entry, slot, *, timeout):
+    async def equip_armor(self, entry, slot, *, replace=False, timeout):
         window = self._window()
         if type(slot) is not int or not 0 <= slot < len(_ARMOR_SLOT_NAMES):
             raise ValueError("armor slot must be between 0 and 3")
+        if type(replace) is not bool:
+            raise ValueError("replace must be a boolean")
         item = self._entry(entry)
-        if item.name != _IRON_ARMOR_ITEMS[slot]:
+        modern = self._packets.protocol.number == 2225
+        name = item.name
+        if modern:
+            supported = (name in ARMOR_VALUES and self._item_names.get(item.item_id) == name
+                         and (name.endswith(_ARMOR_SUFFIXES[slot]) or (slot == 1 and name == "minecraft:elytra")))
+        else:
+            supported = name == _IRON_ARMOR_ITEMS[slot]
+        if not supported:
             raise ValueError("creative catalog item is not supported in the selected armor slot")
-        if not self._armor_empty(slot):
+        empty = self._armor_empty(slot)
+        replacing = modern and replace and not empty
+        inventory = self._inventory
+        expected = None
+        if replacing:
+            expected = _stack_snapshot(inventory.armor_slots.get(slot))
+            if expected is None or not expected.item_id or expected.count != 1 or (expected.net_id or 0) <= 0:
+                raise ValueError("armor replacement requires an observed single stack with a valid network ID")
+        elif not empty:
             raise ValueError("the armor slot must be observed empty")
 
         b = self._binding
         cereal = b.ItemStackRequestCereal
-        request_id = self._inventory._allocate_request_id()
+        armor_endpoint = (_ARMOR, slot)
+        request_id = inventory._allocate_request_id()
+        actions = []
+        if replacing:
+            actions.append(cereal.DestroyActionData(amount=1, source=self._slot_info(_ARMOR, slot, expected.net_id)))
+        actions.extend((
+            cereal.CraftCreativeActionData(creative_item_net_id=entry.net_id, num_crafts=1),
+            cereal.PlaceActionData(amount=1, source=self._slot_info("CREATED_OUTPUT_CONTAINER", 50, request_id),
+                                   destination=self._slot_info(_ARMOR, slot, 0)),
+        ))
         request = b.ItemStackRequestPacketData.RequestData(
             client_request_id=b.ItemStackRequestId(raw_id=request_id),
-            actions=[cereal.CraftCreativeActionData(creative_item_net_id=entry.net_id, num_crafts=1),
-                     cereal.PlaceActionData(amount=1, source=self._slot_info("CREATED_OUTPUT_CONTAINER", 50, request_id),
-                                            destination=self._slot_info(_ARMOR, slot, 0))],
+            actions=actions,
             strings_to_filter=[], strings_to_filter_origin=b.TextProcessingEventOrigin.UNKNOWN,
         )
         changed = False
@@ -390,46 +419,65 @@ class CreativeInventory:
             nonlocal empty_at_write
             self._require_window(window)
             self._entry(entry)
-            if not self._armor_empty(slot):
+            if modern and self._containers._window_close_requested:
+                raise RuntimeError("the creative action's inventory window is closing")
+            current = inventory.armor_slots.get(slot)
+            if replacing:
+                if _stack_snapshot(current) != expected:
+                    raise RuntimeError("the creative armor slot changed before submission")
+                # A submitted destroy can consume the old stack even if the verdict is unavailable.
+                inventory._set_armor_slot(slot, None)
+                inventory._unconfirmed_swap_slots.add(armor_endpoint)
+            elif not self._armor_empty(slot):
                 raise RuntimeError("the creative armor slot changed before submission")
-            empty_at_write = self._inventory.armor_slots[slot]
+            else:
+                empty_at_write = current
 
         def uncertain():
             nonlocal changed
             changed = True
 
         def observe(_, observed):
-            if observed is None or observed.id or observed.stack_size or observed.net_id_variant:
+            if replacing or observed is None or observed.id or observed.stack_size or observed.net_id_variant:
                 uncertain()
 
         def apply(response):
-            if (response.result.name != "SUCCESS" or changed or self._containers.window is not window
-                    or not self._armor_empty(slot)):
+            if response.result.name != "SUCCESS" or changed or self._containers.window is not window:
+                return
+            if modern and (self._containers._window_close_requested or self.game_mode != b.GameType.CREATIVE):
+                return
+            if not replacing and not self._armor_empty(slot):
                 return
             latest = self._entries.get(entry.net_id)
             if latest is None or latest.item is not item:
                 # The receipt can't identify which version of the catalog item was equipped.
-                if self._inventory.armor_slots.get(slot) is empty_at_write:
-                    self._inventory._set_armor_slot(slot, None)
+                if not replacing and inventory.armor_slots.get(slot) is empty_at_write:
+                    inventory._set_armor_slot(slot, None)
                 return
-            corrections = [correction for container in response.containers or ()
-                           if container.full_container_name.name.name == _ARMOR
-                           and container.full_container_name.dynamic_id is None
-                           for correction in container.slots if int(correction.slot) == slot]
-            if len(corrections) != 1 or int(corrections[0].amount) != 1:
+            if modern:
+                correction = _exchange_receipt(response, (_ARMOR,), slot)
+            else:
+                corrections = [correction for container in response.containers or ()
+                               if container.full_container_name.name.name == _ARMOR
+                               and container.full_container_name.dynamic_id is None
+                               for correction in container.slots if int(correction.slot) == slot]
+                correction = corrections[0] if len(corrections) == 1 else None
+            if correction is None or int(correction.amount) != 1:
                 return
-            net_id = corrections[0].item_stack_net_id
-            if net_id is None or int(net_id.raw_id) <= 0:
+            net_id = correction.item_stack_net_id
+            if net_id is None or int(net_id.raw_id) <= 0 or (replacing and int(net_id.raw_id) == expected.net_id):
                 return
             equipped = b.SerializedNetworkItemStackDescriptor(
                 id=item.item_id, stack_size=1, aux_value=item.aux_value, net_id_variant=int(net_id.raw_id),
                 block_runtime_id=item.block_runtime_id & 0xFFFFFFFF, user_data_buffer=item.user_data_buffer,
             )
-            self._inventory._set_armor_slot(slot, equipped)
+            inventory._set_armor_slot(slot, equipped)
+            if replacing:
+                inventory._unconfirmed_swap_slots.discard(armor_endpoint)
 
-        return await self._inventory._request_item_stack(
+        return await inventory._request_item_stack(
             request, apply, timeout=timeout, _at_write=at_write, _on_slot_observed=observe,
-            _on_unconfirmed=uncertain, _creative_armor=True,
+            _on_unconfirmed=uncertain, _creative_armor=True, _exclusive_exchange=replacing,
         )
 
     async def clear(self, slot, *, timeout):
