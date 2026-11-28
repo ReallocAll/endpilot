@@ -2550,8 +2550,8 @@ class Bot:
     ):
         """Swap two occupied, different stacks in an observed ordinary chest window.
 
-        Both slots can be in a single chest or a verified double chest.
-        A single chest slot can also be swapped with a main inventory slot.
+        Use a single chest or a verified double chest. The other slot can be
+        in the same chest or in main inventory.
         Return the matching BDS verdict. Matched corrections to both endpoints
         update the observed slots when they corroborate the exchange.
         """

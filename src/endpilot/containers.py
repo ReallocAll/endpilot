@@ -1586,7 +1586,7 @@ class Containers:
         other_is_container = other_area == "container"
         window = self.window
         width = self._ordinary_chest_width(window) if window is not None else None
-        chest_size = 54 if other_is_container and width != 27 else 27
+        chest_size = width if width is not None else 54
         other_size = chest_size if other_is_container else _MAIN_INVENTORY_SIZE
         if type(container_slot) is not int or not 0 <= container_slot < chest_size:
             chest = "single chest" if chest_size == 27 else "chest"
@@ -1598,9 +1598,9 @@ class Containers:
         if not isfinite(timeout) or timeout < 0:
             raise ValueError("timeout must be finite and nonnegative")
 
-        if (self.packets.protocol.number != 2225 or width is None or not other_is_container and width != 27):
-            available = " or a verified double chest with all 54 slots" if other_is_container else ""
-            raise RuntimeError(f"open an observed ordinary single chest with all 27 slots{available} before swapping")
+        if self.packets.protocol.number != 2225 or width is None:
+            raise RuntimeError("open an observed ordinary single chest with all 27 slots "
+                               "or a verified double chest with all 54 slots before swapping")
         layout = self._layout_token
 
         def window_is_current():

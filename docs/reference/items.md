@@ -134,7 +134,9 @@ stack network IDs.
   chest, `await bot.swap_container_items(12, 40)` swaps slots across the two
   halves. Opening either half uses the same slot ordering.
 - `await bot.swap_container_items(12, 12, other_area="inventory")` swaps chest
-  slot 12 with main inventory slot 12 in a single chest.
+  slot 12 with main inventory slot 12 in a single chest. In a verified double
+  chest, `await bot.swap_container_items(31, 31, other_area="inventory")`
+  swaps chest slot 31 with main inventory slot 31.
 
 The call sends one whole-stack exchange and returns the matching BDS verdict.
 The SDK publishes exchanged slot descriptions when both corrections corroborate

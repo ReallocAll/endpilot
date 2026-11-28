@@ -41,6 +41,11 @@ class ContainerSwapTests(unittest.IsolatedAsyncioTestCase):
         cells[40] = self.stack(STICK, 7, stick_id, user_data=b"stick")
         self.open_chest(*cells, position=position, width=54)
 
+    def occupied_double_mixed(self, *, position=range_tests.POSITION, chest_id=31, player_id=39):
+        self.occupied_double_chest(position=position)
+        self.set_slot(2, 31, self.stack(PAPER, 5, chest_id, user_data=b"paper"))
+        self.player_slot(31, self.stack(STICK, 7, player_id, user_data=b"stick"))
+
     @staticmethod
     def descriptor(item):
         return item.id, item.stack_size, item.net_id_variant, bytes(item.user_data_buffer)
@@ -89,16 +94,117 @@ class ContainerSwapTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.descriptor(self.bot.container_slots[12]), (STICK, 7, 80, b"stick"))
                 self.assertEqual(self.descriptor(self.bot.container_slots[40]), (PAPER, 5, 52, b"paper"))
 
-    async def test_verified_double_rejects_out_of_range_and_mixed_swap(self):
+    async def test_verified_double_rejects_out_of_range_in_each_area(self):
         self.observe_chest_pair()
         self.occupied_double_chest()
-        self.player_slot(12, self.stack(DIAMOND, 1, 81))
-        for first, second in ((12, 54), (54, 40), (40, 40), (-1, 40), (12, True)):
-            with self.subTest(first=first, second=second), self.assertRaises(ValueError):
-                await self.bot.swap_container_items(first, second)
-        with self.assertRaisesRegex(RuntimeError, "ordinary single chest"):
-            await self.bot.swap_container_items(12, 12, other_area="inventory")
+        for first, second, area in ((12, 54, "container"), (54, 40, "container"), (40, 40, "container"),
+                                    (-1, 40, "container"), (12, True, "container"), (31, 36, "inventory"),
+                                    (54, 31, "inventory"), (True, 31, "inventory")):
+            with self.subTest(first=first, second=second, area=area), self.assertRaises(ValueError):
+                await self.bot.swap_container_items(first, second, other_area=area)
+        self.observe_chest_pair_root(range_tests.POSITION)
+        self.observe_chest_pair_root(range_tests.EAST)
+        self.occupied_chest()
+        with self.assertRaisesRegex(ValueError, "0..26"):
+            await self.bot.swap_container_items(31, 31, other_area="inventory")
         self.assertEqual(self.outgoing(), [])
+
+    async def test_verified_double_mixed_same_number_swap_and_swap_back(self):
+        self.observe_chest_pair()
+        pending = self.hold_requests()
+        for position in (range_tests.POSITION, range_tests.EAST):
+            with self.subTest(position=position):
+                self.occupied_double_mixed(position=position)
+                paper, stick = (PAPER, 5, 31, b"paper"), (STICK, 7, 39, b"stick")
+                for box, player in ((paper, stick), (stick, paper)):
+                    swap = self.start(self.bot.swap_container_items(31, 31, other_area="inventory"))
+                    request = await asyncio.wait_for(pending.get(), 1)
+                    self.assert_action(request, (CHEST, 31, box[2]), (PLAYER, 31, player[2]))
+                    self.reply(request, [(PLAYER, 31, box[1], box[2]), (CHEST, 31, player[1], player[2])])
+                    result = await swap
+                    self.assertEqual((result.result.name, result.client_request_id.raw_id),
+                                     ("SUCCESS", request.client_request_id.raw_id))
+                    self.assertEqual(self.descriptor(self.bot.container_slots[31]), player)
+                    self.assertEqual(self.descriptor(self.bot.inventory_slots[31]), box)
+                    self.assertEqual(self.descriptor(self.bot.container_slots[40]), (STICK, 7, 80, b"stick"))
+        self.assertEqual(len(self.outgoing()), 4)
+
+    async def test_double_mixed_window_and_pair_still_required_at_write(self):
+        original = self.stream.send
+        for change in ("unpair", "reopen"):
+            with self.subTest(change=change):
+                self.observe_chest_pair()
+                self.occupied_double_mixed()
+                entered, release = asyncio.Event(), asyncio.Event()
+
+                async def gated(packet, **kwargs):
+                    if isinstance(packet, self.b.ItemStackRequestPacket):
+                        entered.set()
+                        await release.wait()
+                    await original(packet, **kwargs)
+
+                self.stream.send = gated
+                swapping = self.start(self.bot.swap_container_items(31, 31, other_area="inventory"))
+                await asyncio.wait_for(entered.wait(), 1)
+                if change == "unpair":
+                    self.observe_chest_pair_root(range_tests.EAST)
+                    self.observe_chest_pair()
+                else:
+                    self.occupied_double_mixed(position=range_tests.EAST, chest_id=62, player_id=63)
+                release.set()
+                with self.assertRaisesRegex(RuntimeError, "window changed"):
+                    await swapping
+                if change == "unpair":
+                    with self.assertRaisesRegex(RuntimeError, "verified double chest"):
+                        await self.bot.swap_container_items(31, 31, other_area="inventory")
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_double_mixed_late_reply_releases_both_endpoints_without_touching_reopened_values(self):
+        self.observe_chest_pair()
+        self.occupied_double_mixed()
+        pending = self.hold_requests()
+        old = self.start(self.bot.swap_container_items(31, 31, other_area="inventory"))
+        first = await asyncio.wait_for(pending.get(), 1)
+        old.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await old
+        window = self.bot.open_window
+        self.occupied_double_mixed(position=range_tests.EAST, chest_id=62, player_id=63)
+        self.assertIsNot(self.bot.open_window, window)
+        self.assertEqual(self.bot.open_window.container_id, window.container_id)
+        with self.assertRaisesRegex(RuntimeError, "unsettled"):
+            await self.bot.swap_container_items(31, 31, other_area="inventory")
+        self.reply(first, [(CHEST, 31, 7, 39), (PLAYER, 31, 5, 31)])
+        self.assertEqual(self.descriptor(self.bot.container_slots[31]), (PAPER, 5, 62, b"paper"))
+        self.assertEqual(self.descriptor(self.bot.inventory_slots[31]), (STICK, 7, 63, b"stick"))
+        self.assertEqual(len(self.outgoing()), 1)
+
+        next_swap = self.start(self.bot.swap_container_items(31, 31, other_area="inventory"))
+        second = await asyncio.wait_for(pending.get(), 1)
+        self.assert_action(second, (CHEST, 31, 62), (PLAYER, 31, 63))
+        self.reply(second, [(CHEST, 31, 7, 63), (PLAYER, 31, 5, 62)])
+        self.assertEqual((await next_swap).result.name, "SUCCESS")
+
+    async def test_double_mixed_one_sided_receipt_cannot_authorize_either_slot_without_fresh_data(self):
+        self.observe_chest_pair()
+        self.occupied_double_mixed()
+        pending = self.hold_requests()
+        swap = self.start(self.bot.swap_container_items(31, 31, other_area="inventory"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.reply(request, [(CHEST, 31, 7, 39)])
+        self.assertEqual((await swap).result.name, "SUCCESS")
+        self.assertEqual(self.descriptor(self.bot.container_slots[31]), (PAPER, 5, 31, b"paper"))
+        self.assertEqual(self.descriptor(self.bot.inventory_slots[31]), (STICK, 7, 39, b"stick"))
+        self.set_slot(2, 31, self.stack(PAPER, 5, 62, user_data=b"paper"))
+        with self.assertRaisesRegex(RuntimeError, "observed occupied"):
+            await self.bot.swap_container_items(31, 31, other_area="inventory")
+        self.assertEqual(len(self.outgoing()), 1)
+        self.player_slot(31, self.stack(STICK, 7, 63, user_data=b"stick"))
+        retry = self.start(self.bot.swap_container_items(31, 31, other_area="inventory"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.assert_action(request, (CHEST, 31, 62), (PLAYER, 31, 63))
+        self.reply(request, [(CHEST, 31, 7, 63), (PLAYER, 31, 5, 62)])
+        self.assertEqual((await retry).result.name, "SUCCESS")
 
     async def test_double_pair_change_before_write_requires_a_fresh_window(self):
         self.observe_chest_pair()
@@ -195,6 +301,12 @@ class ContainerSwapTests(unittest.IsolatedAsyncioTestCase):
                 self.occupied_chest(width=width)
                 with self.assertRaisesRegex(RuntimeError, "ordinary single chest"):
                     await self.bot.swap_container_items(0, 1)
+                with self.assertRaisesRegex(RuntimeError, "verified double chest"):
+                    await self.bot.swap_container_items(31, 31, other_area="inventory")
+        self.observe_chest_pair()
+        self.open_chest(width=54, entity_unique_id=35)
+        with self.assertRaisesRegex(RuntimeError, "verified double chest"):
+            await self.bot.swap_container_items(31, 31, other_area="inventory")
         self.assertEqual(self.outgoing(), [])
 
     async def test_before_write_checks_window_generation_and_fresh_slot(self):
