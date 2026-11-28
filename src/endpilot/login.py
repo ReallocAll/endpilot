@@ -714,6 +714,7 @@ class JoinSession:
                 self.vanilla_recipe_tags = (
                     protocol.number == 2225 and self.reported_server_version == "1.26.66"
                     and packs.plain_pack_info and stack_allows_vanilla_recipe_tags
+                    and not packs.index.builtin_packs
                     and _experiments_allow_vanilla_recipe_tags(game.settings.experiments)
                 )
                 if protocol.number == 2225:

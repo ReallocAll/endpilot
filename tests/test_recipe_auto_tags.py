@@ -18,7 +18,7 @@ class RecipeAutoTagTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.enterContext(ManualClock().patch_scheduler())
 
-    async def join(self, *, stack_toggles=(), game_toggles=(), item_names=(OAK, BIRCH, TABLE)):
+    async def join(self, *, stack_toggles=(), game_toggles=(), builtin=False, item_names=(OAK, BIRCH, TABLE)):
         self.bot = Bot("RecipeAuto", protocol=2225)
         self.addAsyncCleanup(self.bot.close)
         self.b = b = self.bot.protocol.binding
@@ -30,9 +30,12 @@ class RecipeAutoTagTests(unittest.IsolatedAsyncioTestCase):
                 experiments_ever_toggled=bool(toggles),
             )
 
+        stack_packs = [b.PackInstanceId(pack_id="0fba4063-dba1-4281-9b89-ff9390653530", version="1.0.0")] if builtin else []
         for packet in (
             b.NetworkSettingsPacket(compression_algorithm=b.PacketCompressionAlgorithm.NONE),
-            b.ResourcePacksInfoPacket(), b.ResourcePackStackPacket(experiments=experiments(stack_toggles)),
+            b.ResourcePacksInfoPacket(), b.ResourcePackStackPacket(
+                experiments=experiments(stack_toggles), texture_pack_ids_and_versions=stack_packs,
+            ),
             b.StartGamePacket(runtime_id=7, entity_id=17, server_version="1.26.66",
                               block_network_ids_are_hashes=True, settings=b.LevelSettings(
                 game_rules=b.GameRulesChangedPacketData(rules=[b.GameRule(name="doLimitedCrafting", value=False)]),
@@ -121,20 +124,25 @@ class RecipeAutoTagTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_vanilla_tags_require_compatible_experiments_in_both_join_packets(self):
         beta = (("gametest", True),)
+        cameras = (("cameras", True),)
         unknown = (("unverified_experiment", True),)
         disabled = (("unverified_experiment", False),)
-        for stack, game, can_craft in (
-            ((), (), True),
-            (beta, beta, True),
-            (disabled, disabled, True),
-            (beta + disabled, beta + disabled, True),
-            (unknown, (), False),
-            ((), unknown, False),
-            (beta + unknown, beta, False),
-            (beta, beta + unknown, False),
+        for stack, game, builtin, can_craft in (
+            ((), (), False, True),
+            (beta, beta, False, True),
+            (disabled, disabled, False, True),
+            (beta + disabled, beta + disabled, False, True),
+            (unknown, (), False, False),
+            ((), unknown, False, False),
+            (beta + unknown, beta, False, False),
+            (beta, beta + unknown, False, False),
+            ((), (), True, False),
+            (beta, beta, True, False),
+            (cameras, (), True, False),
+            (cameras, (), False, False),
         ):
-            with self.subTest(stack=stack, game=game):
-                await self.join(stack_toggles=stack, game_toggles=game)
+            with self.subTest(stack=stack, game=game, builtin=builtin):
+                await self.join(stack_toggles=stack, game_toggles=game, builtin=builtin)
                 await self.arrange(self.item(1, 1, 0, 50), self.item(),
                                    recipe=self.recipe(({"item_tag": WOOD}, 32767)))
                 self.assertEqual([recipe.net_id for recipe in self.bot.recipes_for(TABLE)], [40] if can_craft else [])

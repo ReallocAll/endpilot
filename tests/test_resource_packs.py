@@ -1,6 +1,6 @@
 import asyncio
 from collections import Counter
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 import hashlib
 from io import BytesIO
 import json
@@ -11,7 +11,9 @@ from unittest.mock import patch
 from uuid import UUID
 from zipfile import ZipFile
 
-from endpilot import Bot, LoginRefused, ResourcePackCancelled, ResourcePackDecision, ResourcePackError, TextPacketType
+from endpilot import (
+    Bot, BuiltinResourcePack, LoginRefused, ResourcePackCancelled, ResourcePackDecision, ResourcePackError, TextPacketType,
+)
 from endpilot import resource_packs
 from endpilot.protocol import read_batch
 
@@ -21,6 +23,8 @@ from test_boss_bars import BatchTransport
 _FIRST = UUID("57470537-6208-4b41-83f5-5c2bf2b559ab")
 _SECOND = UUID("13370e9e-90dc-4b16-84b4-7c112cc36581")
 _THIRD = UUID("36d8a980-36f5-44b5-8848-67a79505cca6")
+_BUILTIN = UUID("0fba4063-dba1-4281-9b89-ff9390653530")
+_OTHER_BUILTIN = UUID("d34cfa4b-2ad1-453d-a0db-668b429a3ea0")
 _MARKER = "texts/en_US.lang"
 _SUBPACKS = [
     {"folder_name": "blue", "name": "Blue Variant", "memory_tier": 6, "memory_performance_tier": 1},
@@ -131,7 +135,10 @@ class ResourcePackArchiveTests(unittest.TestCase):
 
 class ResourcePackTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.bot = Bot("PackFixture")
+        self.make_connection()
+
+    def make_connection(self, *, protocol=2225, chat_languages=None):
+        self.bot = Bot("PackFixture", protocol=protocol, chat_languages=chat_languages)
         self.addAsyncCleanup(self.bot.close)
         self.b = self.bot.protocol.binding
         self.transport = PackTransport(self.bot.protocol)
@@ -158,10 +165,12 @@ class ResourcePackTests(unittest.IsolatedAsyncioTestCase):
         ]
         return b.ResourcePacksInfoPacket(resource_pack_required=required, has_addon_packs=addon, resource_packs=packs)
 
-    def stack(self, *pack_ids, subpacks=None):
+    def stack(self, *pack_ids, subpacks=None, versions=None, required=False):
         subpacks = {} if subpacks is None else subpacks
-        return self.b.ResourcePackStackPacket(texture_pack_ids_and_versions=[
-            self.b.PackInstanceId(pack_id=str(pack_id), version="1.0.0", subpack_name=subpacks.get(pack_id, ""))
+        versions = {} if versions is None else versions
+        return self.b.ResourcePackStackPacket(texture_pack_required=required, texture_pack_ids_and_versions=[
+            self.b.PackInstanceId(pack_id=str(pack_id), version=versions.get(pack_id, "1.0.0"),
+                                  subpack_name=subpacks.get(pack_id, ""))
             for pack_id in pack_ids
         ])
 
@@ -543,7 +552,214 @@ class ResourcePackTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance((await self.outgoing()).response, b.ResourcePackStackFinished)
         self.start_game()
         await pending
-        self.assertFalse(self.bot.resource_pack_index.resources)
+        index = self.bot.resource_pack_index
+        self.assertFalse(index.resources)
+        self.assertEqual(index.builtin_packs, ())
+        with self.assertRaises(KeyError):
+            index.read(_MARKER)
+
+    async def test_builtin_reference_hides_earlier_language_and_later_download_restores_it(self):
+        b = self.b.ResourcePackClientResponsePacket
+        language_file = b"fixture.marker=downloaded %s\n"
+        data = archive_bytes(_FIRST, language_file)
+        for base_language in (None, {"en_US": b"fixture.marker=base %s\n"}):
+            for language_visible in (False, True):
+                with self.subTest(base=base_language is not None, language_visible=language_visible):
+                    await self.bot.close()
+                    self.make_connection(chat_languages=base_language)
+                    pending = asyncio.create_task(self.join(lambda offer: ResourcePackDecision.ACCEPT))
+                    self.transport.deliver(self.info((_FIRST,)))
+                    self.assertEqual((await self.outgoing()).response.downloading_packs, [f"{_FIRST}_1.0.0"])
+                    await self.deliver_complete_archive(_FIRST, data)
+                    self.assertIsInstance((await self.outgoing()).response, b.DownloadingFinished)
+                    order = (_BUILTIN, _FIRST) if language_visible else (_FIRST, _BUILTIN)
+                    self.transport.deliver(self.stack(_OTHER_BUILTIN, *order, versions={_OTHER_BUILTIN: "1.26.40"}))
+                    self.assertIsInstance((await self.outgoing()).response, b.ResourcePackStackFinished)
+                    self.start_game()
+                    await pending
+                    index = self.bot.resource_pack_index
+                    self.assertEqual(index.builtin_packs, (BuiltinResourcePack(0, _OTHER_BUILTIN, "1.26.40"),
+                                                         BuiltinResourcePack(order.index(_BUILTIN) + 1, _BUILTIN, "1.0.0")))
+                    with self.assertRaises(FrozenInstanceError):
+                        index.builtin_packs[0].stack_index = 7
+                    self.assertEqual([(pack.pack_id, pack.sha256) for pack in index.packs],
+                                     [(_FIRST, hashlib.sha256(data).hexdigest())])
+                    with self.assertRaisesRegex(ValueError, "built-in pack"):
+                        index.read("unobservable.txt")
+                    if language_visible:
+                        self.assertEqual(index.read(_MARKER), language_file)
+                    else:
+                        self.assertNotIn(_MARKER, index.resources)
+                        with self.assertRaisesRegex(ValueError, "built-in pack"):
+                            index.read(_MARKER)
+
+                    chat, text_events = asyncio.Queue(), []
+                    self.bot.subscribe_chat(chat.put_nowait)
+                    self.bot.subscribe_text(text_events.append)
+                    text = self.b.TextPacket
+                    raw = '{"rawtext":[{"text":"prefix "},{"translate":"fixture.marker","with":["Alice"]}]}'
+                    self.transport.deliver(
+                        text(localize=True, body=text.MessageAndParams(
+                            type=TextPacketType.TRANSLATE, message="fixture.marker", params=["Alice"],
+                        )),
+                        text(body=text.MessageOnly(type=TextPacketType.TEXT_OBJECT, message=raw)),
+                    )
+                    async with asyncio.timeout(1):
+                        native, rawtext = await chat.get(), await chat.get()
+                    self.assertEqual((native.translation_key, native.params), ("fixture.marker", ("Alice",)))
+                    self.assertEqual(native.message, "downloaded Alice" if language_visible else None)
+                    self.assertEqual(rawtext.raw_message, raw)
+                    self.assertEqual(rawtext.message, "prefix downloaded Alice" if language_visible else None)
+                    self.assertEqual([event.message for event in text_events], ["fixture.marker", raw])
+
+    async def test_unoffered_stack_needs_exact_builtin_identity_version_protocol_and_empty_subpack(self):
+        for protocol, pack, version, subpack, message in (
+            (2225, _FIRST, "1.0.0", "", "unloaded resource pack"),
+            (2225, _BUILTIN, "1.0.1", "", "unloaded resource pack"),
+            (2225, _BUILTIN, "1.0.0", "unknown", "unloaded resource pack"),
+            (2225, "", "1.0.0", "", "invalid resource-pack ID"),
+            (2193, _BUILTIN, "1.0.0", "", "unloaded resource pack"),
+        ):
+            with self.subTest(protocol=protocol, pack=pack, version=version, subpack=subpack):
+                await self.bot.close()
+                self.make_connection(protocol=protocol)
+                self.transport.deliver(self.info(()), self.stack(pack, subpacks={pack: subpack}, versions={pack: version}))
+                with self.assertRaisesRegex(ResourcePackError, message):
+                    await self.join(lambda offer: self.fail("empty offer prompted for consent"))
+                self.assertIsInstance((await self.outgoing()).response,
+                                      self.b.ResourcePackClientResponsePacket.DownloadingFinished)
+                self.assertTrue(self.transport.closed and self.transport.outgoing.empty())
+
+    async def test_offered_builtin_id_uses_only_normal_verified_download(self):
+        b = self.b.ResourcePackClientResponsePacket
+        data = archive_bytes(_BUILTIN, b"server ordinary pack")
+        pending = asyncio.create_task(self.join(lambda offer: ResourcePackDecision.ACCEPT))
+        self.transport.deliver(self.info((_BUILTIN,)))
+        self.assertEqual((await self.outgoing()).response.downloading_packs, [f"{_BUILTIN}_1.0.0"])
+        await self.deliver_complete_archive(_BUILTIN, data)
+        self.assertIsInstance((await self.outgoing()).response, b.DownloadingFinished)
+        self.transport.deliver(self.stack(_BUILTIN))
+        self.assertIsInstance((await self.outgoing()).response, b.ResourcePackStackFinished)
+        self.start_game()
+        await pending
+        index = self.bot.resource_pack_index
+        self.assertEqual(index.builtin_packs, ())
+        self.assertEqual([pack.sha256 for pack in index.packs], [hashlib.sha256(data).hexdigest()])
+        self.assertEqual(index.read(_MARKER), b"server ordinary pack")
+
+    async def test_stack_rejects_a_repeated_download_with_the_exact_builtin_identity(self):
+        b = self.b.ResourcePackClientResponsePacket
+        pending = asyncio.create_task(self.join(lambda offer: ResourcePackDecision.ACCEPT))
+        self.transport.deliver(self.info((_BUILTIN,)))
+        self.assertEqual((await self.outgoing()).response.downloading_packs, [f"{_BUILTIN}_1.0.0"])
+        await self.deliver_complete_archive(_BUILTIN, archive_bytes(_BUILTIN, b"fixture.marker=downloaded\n"))
+        self.assertIsInstance((await self.outgoing()).response, b.DownloadingFinished)
+        self.assertIsNone(self.bot.resource_pack_index)
+        self.transport.deliver(self.stack(_BUILTIN, _OTHER_BUILTIN, _BUILTIN.hex.upper(),
+                                          versions={_OTHER_BUILTIN: "1.26.40"}))
+        self.start_game()
+        with self.assertRaisesRegex(ResourcePackError, "ambiguous built-in resource-pack identity"):
+            await pending
+        self.assertIsNone(self.bot.resource_pack_index)
+        self.assertTrue(self.transport.closed and self.transport.outgoing.empty())
+
+    async def test_other_repeated_downloads_keep_their_stack_order(self):
+        for protocol, pack_id, subpack in (
+            (2225, _FIRST, ""), (2225, _OTHER_BUILTIN, ""), (2225, _BUILTIN, "blue"), (2193, _BUILTIN, ""),
+        ):
+            with self.subTest(protocol=protocol, pack_id=pack_id, subpack=subpack):
+                await self.bot.close()
+                self.make_connection(protocol=protocol)
+                b = self.b.ResourcePackClientResponsePacket
+                selections = {pack_id: subpack}
+                pending = asyncio.create_task(self.join(lambda offer: ResourcePackDecision.ACCEPT))
+                self.transport.deliver(self.info((pack_id,), subpacks=selections))
+                await self.outgoing()
+                data = archive_bytes(pack_id, b"ordinary") if not subpack else archive_bytes(
+                    pack_id, b"ordinary", manifest_fields={"subpacks": _SUBPACKS},
+                    files={f"subpacks/blue/{_MARKER}": b"blue", f"subpacks/green/{_MARKER}": b"green"},
+                )
+                await self.deliver_complete_archive(pack_id, data)
+                self.assertIsInstance((await self.outgoing()).response, b.DownloadingFinished)
+                self.transport.deliver(self.stack(pack_id, pack_id, subpacks=selections))
+                self.assertIsInstance((await self.outgoing()).response, b.ResourcePackStackFinished)
+                self.start_game()
+                await pending
+                index = self.bot.resource_pack_index
+                self.assertEqual([pack.pack_id for pack in index.packs], [pack_id, pack_id])
+                self.assertEqual(index.builtin_packs, ())
+                self.assertEqual(index.read(_MARKER), b"blue" if subpack else b"ordinary")
+
+    async def test_repeated_unoffered_builtin_references_keep_their_stack_positions(self):
+        b = self.b.ResourcePackClientResponsePacket
+        pending = asyncio.create_task(self.join(lambda offer: self.fail("empty offer prompted for consent")))
+        self.transport.deliver(self.info(()), self.stack(_BUILTIN, _BUILTIN))
+        self.assertIsInstance((await self.outgoing()).response, b.DownloadingFinished)
+        self.assertIsInstance((await self.outgoing()).response, b.ResourcePackStackFinished)
+        self.start_game()
+        await pending
+        index = self.bot.resource_pack_index
+        self.assertEqual(index.builtin_packs, tuple(BuiltinResourcePack(i, _BUILTIN, "1.0.0") for i in (0, 1)))
+        self.assertEqual(index.packs, ())
+
+    async def test_offered_builtin_uuid_cannot_also_use_a_different_builtin_version(self):
+        pending = asyncio.create_task(self.join(lambda offer: ResourcePackDecision.ACCEPT))
+        self.transport.deliver(self.info((_OTHER_BUILTIN,)))
+        await self.outgoing()
+        await self.deliver_complete_archive(_OTHER_BUILTIN, archive_bytes(_OTHER_BUILTIN, b"downloaded"))
+        self.assertIsInstance((await self.outgoing()).response, self.b.ResourcePackClientResponsePacket.DownloadingFinished)
+        stack = self.stack(_OTHER_BUILTIN)
+        self.transport.deliver(self.b.ResourcePackStackPacket(texture_pack_ids_and_versions=[
+            *stack.texture_pack_ids_and_versions,
+            self.b.PackInstanceId(pack_id=str(_OTHER_BUILTIN), version="1.26.40", subpack_name=""),
+        ]))
+        with self.assertRaisesRegex(ResourcePackError, "unloaded resource pack"):
+            await pending
+        self.assertIsNone(self.bot.resource_pack_index)
+        self.assertTrue(self.transport.closed and self.transport.outgoing.empty())
+
+    async def test_offered_builtin_id_cannot_bypass_a_bad_download_hash(self):
+        pending = asyncio.create_task(self.join(lambda offer: ResourcePackDecision.ACCEPT))
+        self.transport.deliver(self.info((_BUILTIN,)))
+        await self.outgoing()
+        data = archive_bytes(_BUILTIN, b"fixture")
+        self.transport.deliver(self.metadata(_BUILTIN, data, len(data), hash_data=b"different"))
+        self.assertEqual((await self.outgoing()).chunk, 0)
+        self.transport.deliver(self.chunk(_BUILTIN, 0, 0, data), self.stack(_BUILTIN))
+        with self.assertRaisesRegex(ResourcePackError, "SHA-256 does not match"):
+            await pending
+        self.assertIsNone(self.bot.resource_pack_index)
+        self.assertTrue(self.transport.closed and self.transport.outgoing.empty())
+
+    async def test_optional_refusal_allows_only_independent_builtin_references(self):
+        b = self.b.ResourcePackClientResponsePacket
+        for offered, ids, offer_required, stack_required, succeeds in (
+            (_FIRST, (_BUILTIN,), False, False, True),
+            (_BUILTIN, (_BUILTIN,), False, False, False),
+            (_FIRST, (_BUILTIN, _FIRST), False, False, False),
+            (_FIRST, (_BUILTIN, _SECOND), False, False, False),
+            (_FIRST, (_BUILTIN,), True, False, False),
+            (_FIRST, (_BUILTIN,), False, True, False),
+        ):
+            with self.subTest(offered=offered, ids=ids, offer_required=offer_required, stack_required=stack_required):
+                await self.bot.close()
+                self.make_connection()
+                pending = asyncio.create_task(self.join(lambda offer: ResourcePackDecision.REFUSE))
+                self.transport.deliver(self.info((offered,), required=offer_required))
+                self.assertIsInstance((await self.outgoing()).response, b.Cancel)
+                self.transport.deliver(self.stack(*ids, required=stack_required))
+                if succeeds:
+                    self.assertIsInstance((await self.outgoing()).response, b.ResourcePackStackFinished)
+                    self.start_game()
+                    await pending
+                    self.assertEqual(self.bot.resource_pack_index.builtin_packs,
+                                     (BuiltinResourcePack(0, _BUILTIN, "1.0.0"),))
+                    self.assertEqual(self.bot.resource_pack_index.packs, ())
+                else:
+                    with self.assertRaisesRegex(ResourcePackError, "after refusal"):
+                        await pending
+                    self.assertIsNone(self.bot.resource_pack_index)
+                    self.assertTrue(self.transport.closed and self.transport.outgoing.empty())
 
     async def test_default_refusal_records_server_disconnect_instead_of_completion(self):
         pending = asyncio.create_task(self.join())
@@ -569,7 +785,7 @@ class ResourcePackTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancel_closes_connection_without_reporting_completion(self):
         pending = asyncio.create_task(self.join(lambda offer: ResourcePackDecision.CANCEL))
-        self.transport.deliver(self.info((_FIRST,), addon=True))
+        self.transport.deliver(self.info((_FIRST,), addon=True), self.stack(_BUILTIN))
         self.assertIsInstance((await self.outgoing()).response, self.b.ResourcePackClientResponsePacket.Cancel)
         with self.assertRaises(ResourcePackCancelled):
             await pending

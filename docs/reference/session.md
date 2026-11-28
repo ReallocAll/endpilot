@@ -194,7 +194,25 @@ the pack root at the same relative path, and the other subpack directories are
 omitted from the index. Later stack entries override earlier files at the same
 path. For each loaded pack, the index contains the selected `subpack_name`
 (empty for ordinary packs without subpacks), actual transferred size, and digest.
-Missing paths raise `KeyError`. The index handles ordinary resource files in
+
+On protocol 2225, the stack may reference known platform packs by exact UUID
+and version with an empty subpack. The server must leave those UUIDs out of its
+offer. After an optional offer is refused, a stack containing only independent
+platform references can still complete.
+A downloaded pack that matches a built-in UUID and version can appear once
+with an empty subpack. A second such entry makes its source ambiguous and
+fails the join.
+
+`ResourcePackIndex.packs` lists the packs actually downloaded and included in
+the stack. `builtin_packs` contains immutable `BuiltinResourcePack` records
+with a zero-based `stack_index`, `pack_id`, and `version`. The SDK has no bytes
+for those entries. Each built-in layer can shadow files from earlier packs.
+Downloaded packs later in the stack can make their own paths readable again.
+`read()` raises `ValueError` when a path may be supplied by an unreadable
+built-in layer, and `KeyError` when it is known to be absent. A built-in layer
+also disables local vanilla recipe-tag inference for that session.
+
+The index handles ordinary resource files in
 memory, with aggregate limits of 64 MiB transferred, 128 MiB unpacked, and
 32,768 entries in classic single-disk ZIP central directories. Pack scripts,
 encrypted or premium packs, and invalid subpack selections raise

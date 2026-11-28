@@ -61,7 +61,7 @@ from .range_transfer import (
 from .recipes import RecipeDeltaPlan, RecipeItemAmount
 from .recoverable_error import RecoverableError
 from .resource_packs import (
-    LoadedResourcePack, ResourcePackCancelled, ResourcePackDecision, ResourcePackDetails,
+    BuiltinResourcePack, LoadedResourcePack, ResourcePackCancelled, ResourcePackDecision, ResourcePackDetails,
     ResourcePackError, ResourcePackIndex, ResourcePackOffer,
 )
 from .signs import SignEditor, SignObservation, SignSide
@@ -111,6 +111,7 @@ __all__ = [
     "BossBarEvent",
     "BossBarEventKind",
     "Bot",
+    "BuiltinResourcePack",
     "BrewingProgress",
     "ChatMatch",
     "ChatMessage",

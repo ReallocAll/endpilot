@@ -134,7 +134,8 @@ message and preserves the packet's separate `author` field on the event.
 
 A valid pack file overrides base keys, including empty values. Keys absent
 from that file use the supplied base for the same locale. An invalid effective
-file leaves translations unavailable. This resolver accepts a UTF-8 BOM and
+file or an unreadable built-in layer that could supply it leaves translations
+unavailable. The raw event remains available. This resolver accepts a UTF-8 BOM and
 spaces or tabs before `=` in both files. It skips malformed and ambiguous
 entries in the base file. The resolver supports `%s`, `%N$s`, and numbered
 decimal templates such as `%1$d`, as well as `%%N` in rawtext. It preserves

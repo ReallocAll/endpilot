@@ -22,6 +22,19 @@ _MAX_ARCHIVES = 64 * 1024 * 1024
 _MAX_RESOURCES = 128 * 1024 * 1024
 _MAX_ENTRIES = 32_768
 
+# Platform chemistry pack references in protocol 2225, verified against the
+# resource-pack manifests shipped with BDS 1.26.66.1.
+_BUILTIN_PACKS_2225 = frozenset({
+    (UUID("d34cfa4b-2ad1-453d-a0db-668b429a3ea0"), "1.26.40"),
+    (UUID("b41c2785-c512-4a49-af56-3a87afd47c57"), "1.21.30"),
+    (UUID("a4df0cb3-17be-4163-88d7-fcf7002b935d"), "1.21.20"),
+    (UUID("d19adffe-a2e1-4b02-8436-ca4583368c89"), "1.21.10"),
+    (UUID("85d5603d-2824-4b21-8044-34f441f4fce1"), "1.21.0"),
+    (UUID("e977cd13-0a11-4618-96fb-03dfe9c43608"), "1.20.60"),
+    (UUID("0674721c-a0aa-41a1-9ba8-1ed33ea3e7ed"), "1.20.50"),
+    (UUID("0fba4063-dba1-4281-9b89-ff9390653530"), "1.0.0"),
+})
+
 
 class ResourcePackDecision(str, Enum):
     ACCEPT = "accept"
@@ -69,15 +82,30 @@ class LoadedResourcePack:
 
 
 @dataclass(frozen=True, slots=True)
+class BuiltinResourcePack:
+    """A platform resource-pack reference with a zero-based position in the server stack."""
+
+    stack_index: int
+    pack_id: UUID
+    version: str
+
+
+@dataclass(frozen=True, slots=True)
 class ResourcePackIndex:
-    """Pack order and bytes, with later stack entries overriding earlier ones."""
+    """Downloaded packs, platform references and known effective file bytes."""
 
     packs: tuple[LoadedResourcePack, ...]
     resources: Mapping[str, bytes]
+    builtin_packs: tuple[BuiltinResourcePack, ...] = ()
 
     def read(self, path: str) -> bytes:
-        """Read an exact pack path, raising KeyError when absent."""
-        return self.resources[path]
+        """Read effective bytes. Raise ValueError for uncertain paths and KeyError for known absence."""
+        try:
+            return self.resources[path]
+        except KeyError:
+            if self.builtin_packs:
+                raise ValueError(f"resource path may be provided by an unreadable built-in pack: {path!r}") from None
+            raise
 
 
 _EMPTY_INDEX = ResourcePackIndex((), MappingProxyType({}))
@@ -207,6 +235,7 @@ class ResourcePackExchange:
         self._binding = packets.protocol.binding
         self._decide = decide
         self._pending = {}
+        self._offered_ids: set[UUID] = set()
         self._download = None
         self._queued = deque()
         self._loaded = {}
@@ -238,6 +267,7 @@ class ResourcePackExchange:
             resources.clear()
         self._loaded.clear()
         self._pending.clear()
+        self._offered_ids.clear()
         self.index = _EMPTY_INDEX
 
     async def handle(self, packet):
@@ -271,6 +301,7 @@ class ResourcePackExchange:
             )
             for item in packs
         )
+        self._offered_ids.update(item.pack_id for item in details)
         offer = ResourcePackOffer(self._required, details)
         decision = ResourcePackDecision.REFUSE if self._decide is None else self._decide(offer)
         if isawaitable(decision):
@@ -375,29 +406,50 @@ class ResourcePackExchange:
         stack = packet.texture_pack_ids_and_versions
         if self._phase not in ("initial", "stack", "refused"):
             raise ResourcePackError("server sent a resource-pack stack before downloads completed")
-        if self._phase == "refused" and (self._required or packet.texture_pack_required or stack):
-            raise ResourcePackError("server still requires a resource-pack stack after refusal")
+        refused = self._phase == "refused"
+        refusal_message = "server still requires a resource-pack stack after refusal"
+        if refused and (self._required or packet.texture_pack_required):
+            raise ResourcePackError(refusal_message)
         self.plain_pack_stack = not any(toggle.enabled for toggle in packet.experiments.toggles)
-        ordered = []
-        for item in stack:
+        downloaded = []
+        downloaded_builtin_keys: set[tuple[UUID, str]] = set()
+        builtin = []
+        resources = {}
+        for stack_index, item in enumerate(stack):
             wire_id = item.pack_id.lower()
             try:
                 pack_id = UUID(wire_id)
             except ValueError:
-                raise ResourcePackError("server stack contains an invalid resource-pack ID") from None
+                message = refusal_message if refused else "server stack contains an invalid resource-pack ID"
+                raise ResourcePackError(message) from None
             # The previous codec accepted hyphenated and compact UUID spellings.
             if wire_id not in (str(pack_id), pack_id.hex):
-                raise ResourcePackError("server stack contains an invalid resource-pack ID")
-            loaded = self._loaded.get((pack_id, item.version))
+                message = refusal_message if refused else "server stack contains an invalid resource-pack ID"
+                raise ResourcePackError(message)
+            key = pack_id, item.version
+            builtin_identity = (self._packets.protocol.number == 2225 and key in _BUILTIN_PACKS_2225
+                                and item.subpack_name == "")
+            if builtin_identity and pack_id not in self._offered_ids:
+                builtin.append(BuiltinResourcePack(stack_index, *key))
+                # An unreadable layer can override every file accumulated so far.
+                resources.clear()
+                continue
+            if refused:
+                raise ResourcePackError(refusal_message)
+            loaded = self._loaded.get(key)
             if loaded is None:
                 raise ResourcePackError("server stack contains an unloaded resource pack")
             if item.subpack_name != loaded[0].subpack_name:
                 raise ResourcePackError("resource-pack stack subpack does not match the offer")
-            ordered.append(loaded)
-        self.index = ResourcePackIndex(
-            tuple(pack for pack, _ in ordered),
-            MappingProxyType({name: value for _, files in ordered for name, value in files.items()}),
-        )
+            if builtin_identity:
+                # A second use could refer to the platform layer rather than the download.
+                if key in downloaded_builtin_keys:
+                    raise ResourcePackError("ambiguous built-in resource-pack identity in the server stack")
+                downloaded_builtin_keys.add(key)
+            pack, files = loaded
+            downloaded.append(pack)
+            resources.update(files)
+        self.index = ResourcePackIndex(tuple(downloaded), MappingProxyType(resources), tuple(builtin))
         self._phase = "complete"
         await self._response(self._binding.ResourcePackClientResponsePacket.ResourcePackStackFinished())
 
