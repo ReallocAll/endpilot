@@ -1013,7 +1013,7 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
             b.DataItemEntry(id=index, payload=payload) for index, payload in entries
         ]))
 
-    def mule_chested(self, chested, *, runtime_id=36):
+    def pack_animal_chested(self, chested, *, runtime_id=36):
         b = self.b
         bit = int(b.ActorFlags.CHESTED)
         return self.pack_animal_metadata(
@@ -1021,20 +1021,26 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
             runtime_id=runtime_id,
         )
 
-    async def open_full_mule(self):
-        await self.prepare_pack_animal(animal="mule")
-        await self.deliver(self.main_slot(9), self.mule_chested(True))
+    async def open_full_pack_animal(self, animal):
+        await self.prepare_pack_animal(animal=animal)
+        await self.deliver(self.main_slot(9), self.pack_animal_chested(True))
         opening = await self.start_open(36)
         await self.deliver(self.pack_animal_equipment(), self.storage_content(16, (15, 7, 13)))
         return await opening
 
     async def test_mule_chest_clear_revokes_writes_until_a_new_complete_window(self):
+        await self.check_chest_clear_requires_reopen("mule")
+
+    async def test_pack_animal_chest_clear_revokes_writes_until_a_new_complete_window(self):
+        await self.check_chest_clear_requires_reopen("donkey")
+
+    async def check_chest_clear_requires_reopen(self, animal):
         b = self.b
-        old = await self.open_full_mule()
-        other_mule = b.AddActorPacket(runtime_id=37, entity_id=-207, actor_type="minecraft:mule",
-                                     pos=b.Vec3(x=2.5, y=100, z=0.5))
+        old = await self.open_full_pack_animal(animal)
+        other_animal = b.AddActorPacket(runtime_id=37, entity_id=-207, actor_type=f"minecraft:{animal}",
+                                       pos=b.Vec3(x=2.5, y=100, z=0.5))
         flag_field = (0, 92)[int(b.ActorFlags.CHESTED) // 64]
-        await self.deliver(other_mule, self.mule_chested(False, runtime_id=37), self.pack_animal_metadata(),
+        await self.deliver(other_animal, self.pack_animal_chested(False, runtime_id=37), self.pack_animal_metadata(),
                            self.pack_animal_metadata((flag_field, b.DataItemFloatPayload(value=0))),
                            self.pack_animal_metadata((92 if flag_field == 0 else 0, b.DataItemInt64Payload(value=0))))
         take, request = await self.submit_stack(self.bot.take_from_container(15, 9, 7))
@@ -1043,13 +1049,13 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
         )]))
         self.assertEqual((await take).result.name, "ERROR")
 
-        await self.deliver(self.mule_chested(False))
+        await self.deliver(self.pack_animal_chested(False))
         self.assertIs(self.bot.open_window, old)
         self.assertEqual(self.bot.container_slots[15].net_id_variant, 13)
         sent = list(self.wire.sent)
         with self.assertRaisesRegex(RuntimeError, "read-only"):
             await self.bot.take_from_container(15, 9, 7, timeout=.2)
-        await self.deliver(self.mule_chested(True), self.storage_content(16, (15, 7, 13)))
+        await self.deliver(self.pack_animal_chested(True), self.storage_content(16, (15, 7, 13)))
         with self.assertRaisesRegex(RuntimeError, "read-only"):
             await self.bot.take_from_container(15, 9, 7, timeout=.2)
         self.assertEqual(self.wire.sent, sent)
@@ -1069,9 +1075,15 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await take).result.name, "SUCCESS")
 
     async def test_mule_chest_clear_prevents_late_success_from_rewriting_old_endpoints(self):
-        old = await self.open_full_mule()
+        await self.check_chest_clear_preserves_endpoints("mule")
+
+    async def test_pack_animal_chest_clear_prevents_late_success_from_rewriting_old_endpoints(self):
+        await self.check_chest_clear_preserves_endpoints("donkey")
+
+    async def check_chest_clear_preserves_endpoints(self, animal):
+        old = await self.open_full_pack_animal(animal)
         take, request = await self.submit_stack(self.bot.take_from_container(15, 9, 7))
-        await self.deliver(self.mule_chested(False))
+        await self.deliver(self.pack_animal_chested(False))
         await self.reply_stack(request, ("LEVEL_ENTITY_CONTAINER", 15, 0, 0),
                                ("COMBINED_HOTBAR_AND_INVENTORY_CONTAINER", 9, 7, 13))
         self.assertEqual((await take).result.name, "SUCCESS")
@@ -1079,12 +1091,18 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.bot.container_slots[15].net_id_variant, self.bot.inventory_slots[9].id), (13, 0))
 
     async def test_mule_chest_clear_at_transport_write_sends_no_request(self):
-        await self.open_full_mule()
+        await self.check_chest_clear_at_transport_write("mule")
+
+    async def test_pack_animal_chest_clear_at_transport_write_sends_no_request(self):
+        await self.check_chest_clear_at_transport_write("donkey")
+
+    async def check_chest_clear_at_transport_write(self, animal):
+        await self.open_full_pack_animal(animal)
         packet_send = self.bot.packets.send
 
         async def lose_chest_before_write(packet, **kwargs):
             if isinstance(packet, self.b.ItemStackRequestPacket):
-                await self.deliver(self.mule_chested(False))
+                await self.deliver(self.pack_animal_chested(False))
             await packet_send(packet, **kwargs)
 
         sent = list(self.wire.sent)

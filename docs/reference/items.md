@@ -244,9 +244,9 @@ are `1`–`15`, and the other endpoint is a main inventory slot (`0`–`35`).
 The destination must be confirmed empty. Slot `0` is available for observation.
 Both calls return the matching server verdict.
 
-When the server reports that a mule has lost its chest, the current window
-becomes read-only. Reopen the window and wait for complete contents before
-moving cargo again.
+When the server reports that a donkey or mule has lost its chest, the current
+window becomes read-only. Reopen the window and wait for complete contents
+before moving cargo again.
 
 Use `await bot.close_container()` to wait for the server to confirm closure.
 

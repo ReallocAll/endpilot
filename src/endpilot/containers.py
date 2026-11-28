@@ -80,8 +80,7 @@ class _WindowChangedBeforeClose(RuntimeError):
 
 _CHEST_BOAT = "minecraft:chest_boat"
 _HORSE = "minecraft:horse"
-_MULE = "minecraft:mule"
-_PACK_ANIMALS = ("minecraft:donkey", _MULE)
+_PACK_ANIMALS = ("minecraft:donkey", "minecraft:mule")
 _EQUIPMENT_ANIMALS = (_HORSE, *_PACK_ANIMALS)
 _HORSE_SLOT_COUNT = 2
 _PACK_ANIMAL_SLOT_COUNT = 16
@@ -804,7 +803,7 @@ class Containers:
                         self._entity_container = _observed_entity_container(self._entities, actor)
         elif raw.packet_id == b.SetActorDataPacket.ID:
             entity = self._entity_container
-            if entity is None or entity.actor_type != _MULE or self.packets.protocol.number != 2225:
+            if entity is None or entity.actor_type not in _PACK_ANIMALS or self.packets.protocol.number != 2225:
                 return
             packet = self.packets.protocol.decode(raw)
             if int(packet.id) != entity.runtime_id or not entity.is_visible():
