@@ -1514,6 +1514,19 @@ class Containers:
             source_slot, destination_slot, amount, into_container=True, timeout=timeout
         )
 
+    async def swap_cursor(self, slot: int, *, timeout: float = 15):
+        if type(slot) is not int or not 0 <= slot < 54:
+            raise ValueError("slot must be a chest slot within 0..53")
+        if not isfinite(timeout) or timeout < 0:
+            raise ValueError("timeout must be finite and nonnegative")
+        window = self.window
+        width = self._ordinary_chest_width(window) if window is not None else None
+        if self.inventory is None or self.packets.protocol.number != 2225 or width is None:
+            raise RuntimeError("open an observed ordinary single or verified double chest before swapping the cursor")
+        if slot >= width:
+            raise ValueError(f"slot must be within 0..{width - 1} for this chest")
+        return await self.inventory._swap_cursor_with_slot(window, slot, timeout=timeout, containers=self)
+
     async def swap_items(
         self, container_slot: int, other_slot: int, *, other_area: str = "container", timeout: float = 15,
     ):

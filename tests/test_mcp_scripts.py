@@ -1522,6 +1522,56 @@ async def main(bot):
         self.assertEqual(final["result"], [2, 3, 0, -3])
         self.assertEqual(len(requests()), 2)
 
+    async def test_chest_cursor_swap_projects_the_resident_verdict_and_slot(self):
+        from endpilot.block_data import _catalog
+
+        b = self.bot.protocol.binding
+        position = (1, 100, 2)
+        chest_id = next(index for index, state in enumerate(_catalog()[0])
+                        if state is not None and state.name == "minecraft:chest")
+        await self.update_block(position, chest_id)
+        apple = b.SerializedNetworkItemStackDescriptor(id=883, stack_size=3, net_id_variant=6)
+        stick = b.SerializedNetworkItemStackDescriptor(id=323, stack_size=7, net_id_variant=4)
+        slots = [b.SerializedNetworkItemStackDescriptor() for _ in range(27)]
+        slots[14] = stick
+        for packet in (
+            b.ContainerOpenPacket(container_id=2, type=b.ContainerType.CONTAINER,
+                                  pos=b.BlockPos(x=1, y=100, z=2), entity_unique_id=-1),
+            b.InventoryContentPacket(inventory_id=2, slots=slots),
+            b.InventoryContentPacket(inventory_id=b.ContainerID.PLAYER_ONLY_UI, slots=[apple]),
+        ):
+            await test_scheduled_input.ScheduledInputTests().observe(self.bot, self.wire, packet)
+        run = await self.start("""
+async def main(bot):
+    try:
+        await bot.swap_cursor_with_container(27)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('accepted a slot outside the chest')
+    result = await bot.swap_cursor_with_container(slot=14, timeout=5)
+    stack = bot.container_slots[14]
+    return [result, stack.item_id, stack.count, stack.net_id, bot.last_cursor_observation.count]
+""")
+
+        def requests():
+            return [packet.requests[0] for packet in self.wire.sent if isinstance(packet, b.ItemStackRequestPacket)]
+
+        await self.wait_for(run, lambda _: bool(requests()))
+        request, = requests()
+        action, = request.actions
+        self.assertIsInstance(action, b.ItemStackRequestCereal.SwapActionData)
+        for address, expected in ((action.source, (59, 0, 6)), (action.destination, (7, 14, 4))):
+            self.assertEqual((int(address.full_container_name.name), address.slot, address.net_id_variant), expected)
+        self.wire.incoming.put_nowait(write_batch([RawPacket(b.ItemStackResponsePacket.ID, bytes.fromhex(
+            "01000101023b000100000701080000000700010e0e03010c000000",
+        ))]))
+        final = await self.completed(run)
+        self.assertEqual(final["state"], "succeeded", final)
+        self.assertEqual(final["result"], [{"result": {"name": "SUCCESS"}, "client_request_id": {"raw_id": -1}},
+                                           883, 3, 6, 7])
+        self.assertEqual(len(requests()), 1)
+
     async def test_stalled_pipe_does_not_block_stop_and_reports_overflow(self):
         offered = []
         released = []

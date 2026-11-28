@@ -2454,6 +2454,16 @@ class Bot:
             raise RuntimeError("player has not joined")
         return await self._inventory.swap_cursor_with_inventory(self.open_window, slot, timeout=timeout)
 
+    async def swap_cursor_with_container(self, slot: int, *, timeout: float = 15):
+        """Swap different occupied stacks on the cursor and in an observed ordinary chest slot.
+
+        Return the matching BDS item-stack verdict. Both endpoint corrections
+        must corroborate the exchange before it updates the slot descriptions.
+        """
+        if self._containers is None:
+            raise RuntimeError("player has not joined")
+        return await self._containers.swap_cursor(slot, timeout=timeout)
+
     async def swap_inventory_items(
         self, source_slot: int, destination_slot: int, *, timeout: float = 15
     ):

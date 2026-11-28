@@ -1483,14 +1483,36 @@ class Inventory:
         personal = window is not None and window.container_type == "INVENTORY" and self._cursor_window is window
         if self.packets.protocol.number != 2225 or not (workbench or personal):
             raise RuntimeError("open an observed protocol 2225 workbench or personal inventory before swapping the cursor")
-        if self._cursor_window is not window:
+        return await self._swap_cursor_with_slot(window, slot, timeout=timeout)
+
+    async def _swap_cursor_with_slot(self, window, slot: int, *, timeout: float, containers=None):
+        cursor_endpoint = (id(window), 0)
+        peer_domains = _PLAYER_CONTAINERS if containers is None else ("LEVEL_ENTITY_CONTAINER",)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout if containers is not None else None
+        if containers is None:
+            peer_endpoint = (None, slot)
+            known_peer = self._known_main_transfer_slot
+        else:
+            layout = containers._layout_token
+            width = containers._ordinary_chest_width(window)
+            peer_endpoint = containers._block_transfer_endpoint(slot)
+            known_peer = containers._known_container_cursor_slot
+
+        def window_is_current():
+            return self._cursor_window is window and (containers is None or (
+                width is not None and containers._layout_token is layout
+                and containers._ordinary_chest_width(window) == width
+                and peer_endpoint is not None and containers._block_transfer_endpoint(slot) == peer_endpoint
+            ))
+
+        if not window_is_current():
             raise RuntimeError("cursor swap window is no longer current")
 
-        cursor_endpoint, main_endpoint = (id(window), 0), (None, slot)
-        endpoints = (cursor_endpoint, main_endpoint)
+        endpoints = (cursor_endpoint, peer_endpoint)
         if self._requests_for_endpoints(endpoints):
             raise RuntimeError("a cursor swap slot has an unsettled item-stack request")
-        originals = (self._cursor_item, self._known_main_transfer_slot(slot))
+        originals = (self._cursor_item, known_peer(slot))
         if any(not _valid_transfer_stack(item) or not item.id for item in originals):
             raise RuntimeError("cursor swap requires two observed occupied slots with valid stack network IDs")
         snapshots = tuple(map(_stack_snapshot, originals))
@@ -1504,7 +1526,7 @@ class Inventory:
         source, destination = (
             cereal.SlotInfoData(full_container_name=b.FullContainerName(name=b.ContainerEnumName[domain]),
                                 slot=index, net_id_variant=item.net_id)
-            for domain, index, item in zip((_CURSOR_CONTAINER, _PLAYER_CONTAINERS[0]), (0, slot), snapshots, strict=True)
+            for domain, index, item in zip((_CURSOR_CONTAINER, peer_domains[0]), (0, slot), snapshots, strict=True)
         )
         request_id = self._allocate_request_id()
         request = b.ItemStackRequestPacketData.RequestData(
@@ -1516,37 +1538,44 @@ class Inventory:
         conflicted = False
 
         def at_write():
-            if self._cursor_window is not window:
+            if deadline is not None and loop.time() >= deadline:
+                raise TimeoutError
+            if not window_is_current():
                 raise _InventoryMoveNotSubmitted("cursor swap window changed before submission")
             own = self._pending_requests[request_id]
             if any(pending is not own for pending in self._requests_for_endpoints(endpoints)):
                 raise _InventoryMoveNotSubmitted("a cursor swap slot has an unsettled item-stack request")
-            current = (self._cursor_item, self._known_main_transfer_slot(slot))
+            current = (self._cursor_item, known_peer(slot))
             if any(item is not original or _stack_snapshot(item) != snapshot
                    for item, original, snapshot in zip(current, originals, snapshots, strict=True)):
                 raise _InventoryMoveNotSubmitted("cursor swap slots changed before submission")
             self._cursor_item = None
-            self._unconfirmed_swap_slots.add(main_endpoint)
+            self._unconfirmed_swap_slots.add(peer_endpoint)
 
         def mark_conflict():
             nonlocal conflicted
             conflicted = True
 
         def observe(endpoint, item):
-            if self._cursor_window is window:
+            if window_is_current():
                 snapshot = _stack_snapshot(item)
                 if endpoint in observations and observations[endpoint] != snapshot:
                     mark_conflict()
                 observations[endpoint] = snapshot
 
         def apply(response):
-            if self._cursor_window is not window or conflicted or response.result.name != "SUCCESS":
+            if not window_is_current() or conflicted or response.result.name != "SUCCESS":
                 return
+            if containers is not None:
+                groups = response.containers or ()
+                if len(groups) != 2 or any(len(group.slots) != 1 for group in groups):
+                    return
             # A main-inventory alias can make the receipt ambiguous without confirming the requested domain.
             receipts = (_exchange_receipt(response, (_CURSOR_CONTAINER,), 0),
-                        _exchange_receipt(response, _PLAYER_CONTAINERS, slot, required_name=_PLAYER_CONTAINERS[0]))
-            current = (self._cursor_item, self._slots.get(slot))
-            # The cursor has been invalidated, while the main slot retains its last description.
+                        _exchange_receipt(response, peer_domains, slot, required_name=peer_domains[0]))
+            peer_slots = self._slots if containers is None else containers._slots
+            current = (self._cursor_item, peer_slots.get(slot))
+            # The cursor has been invalidated, while its peer retains the last description.
             unchanged = (None, originals[1])
             updates = {}
             for endpoint, item, previous, opposite, transferred, receipt in zip(
@@ -1561,14 +1590,22 @@ class Inventory:
                 if endpoint in observations or item is not previous:
                     return
                 updates[endpoint] = _response_item(b, opposite, opposite, receipt)
-            if main_endpoint in updates:
-                self._set_slot(slot, updates[main_endpoint])
+            before = None
+            if peer_endpoint in updates:
+                if containers is None:
+                    self._set_slot(slot, updates[peer_endpoint])
+                else:
+                    before = {} if containers._slot_observers else None
+                    containers._write_window_correction(slot, updates[peer_endpoint], before)
             if cursor_endpoint in updates:
                 self._cursor_item = updates[cursor_endpoint]
-            self._unconfirmed_swap_slots.discard(main_endpoint)
+            self._unconfirmed_swap_slots.discard(peer_endpoint)
+            if containers is not None:
+                containers._notify_slot_changes(window, before)
 
         return await self._request_item_stack(
-            request, apply, timeout=timeout, _endpoints=frozenset(endpoints), _at_write=at_write,
+            request, apply, timeout=timeout if deadline is None else max(0, deadline - loop.time()),
+            _endpoints=frozenset(endpoints), _at_write=at_write,
             _range_step=True, _exclusive_exchange=True, _on_unconfirmed=mark_conflict, _on_slot_observed=observe,
         )
 

@@ -1,5 +1,6 @@
 import asyncio
 import unittest
+from unittest.mock import patch
 
 from endpilot import RangeTransferResult, RangeTransferStep, transfer_range
 
@@ -42,6 +43,237 @@ class ContainerCursorTests(unittest.IsolatedAsyncioTestCase):
             address = slot.full_container_name
             self.assertEqual((address.name.name, slot.slot, int(slot.net_id_variant or 0)), expected)
             self.assertIsNone(address.dynamic_id)
+
+    def seed_swap(self, *, width=27, position=range_tests.POSITION, cursor_id=32, box_id=31):
+        self.open_chest(self.stack(range_tests.STICK, 7, box_id, user_data=b"sticks"), position=position, width=width)
+        self.set_slot(self.b.ContainerID.PLAYER_ONLY_UI, 0, self.stack(PAPER, 3, cursor_id, user_data=b"paper"))
+
+    def assert_swap(self, request, slot, cursor, box):
+        action, = request.actions
+        self.assertEqual(type(action).__name__, "SwapActionData")
+        for address, expected in ((action.source, (CURSOR, 0, cursor)), (action.destination, (CHEST, slot, box))):
+            self.assertEqual((address.full_container_name.name.name, address.slot, address.net_id_variant), expected)
+            self.assertIsNone(address.full_container_name.dynamic_id)
+
+    async def test_swap_cursor_commits_both_descriptions_before_notifying_chest_observers(self):
+        self.seed_swap()
+        self.player_slot(0, self.stack(PAPER, 5, 35))
+        observed = []
+        unsubscribe = self.bot.subscribe_container_slot_changes(
+            lambda change: observed.append((change, self.bot._inventory._cursor_item.id)), slot=0,
+        )
+        self.addCleanup(unsubscribe)
+        pending = self.hold_requests()
+        swapping = self.start(self.bot.swap_cursor_with_container(0))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.assert_swap(request, 0, 32, 31)
+        self.assertEqual(self.bot.container_slots[0].id, range_tests.STICK)
+        self.assertIsNone(self.bot._inventory._cursor_item)
+        self.reply(request, [(CURSOR, 0, 7, 31), (CHEST, 0, 3, 32)])
+        reply = await swapping
+        self.assertIsInstance(reply, self.b.ItemStackResponseInfo)
+        self.assertEqual((reply.result.name, reply.client_request_id.raw_id), ("SUCCESS", request.client_request_id.raw_id))
+        change, cursor_id = observed[0]
+        self.assertEqual((len(observed), change.after.item_id, cursor_id), (1, PAPER, range_tests.STICK))
+        self.assertEqual(self.bot.container_slots[0].user_data_buffer, b"paper")
+        self.assertEqual(self.bot._inventory._cursor_item.user_data_buffer, b"sticks")
+        self.assertEqual((self.bot.inventory_slots[0].stack_size, self.bot.inventory_slots[0].net_id_variant), (5, 35))
+        unsubscribe()
+
+        swapping = self.start(self.bot.swap_cursor_with_container(0))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.assert_swap(request, 0, 31, 32)
+        self.set_slot(2, 0, self.stack(range_tests.STICK, 7, 31, user_data=b"sticks"))
+        described = self.bot.container_slots[0]
+        self.reply(request, [(CURSOR, 0, 3, 32), (CHEST, 0, 7, 31)])
+        self.assertEqual((await swapping).result.name, "SUCCESS")
+        self.assertIs(self.bot.container_slots[0], described)
+        self.assertEqual(self.bot._inventory._cursor_item.id, PAPER)
+
+    async def test_swap_cursor_rejects_incomplete_or_ambiguous_receipts_without_inference(self):
+        self.seed_swap()
+        pending = self.hold_requests()
+        b = self.b
+
+        def wrong_address(groups, *, requested_slot=0, dynamic_id=None):
+            groups[1] = b.ItemStackResponseContainerInfo(
+                full_container_name=b.FullContainerName(name=b.ContainerEnumName[CHEST], dynamic_id=dynamic_id),
+                slots=[b.ItemStackResponseSlotInfo(slot=0, requested_slot=requested_slot, amount=3,
+                       item_stack_net_id=b.ItemStackNetId(raw_id=32))],
+            )
+
+        cursor, box = (CURSOR, 0, 7, 31), (CHEST, 0, 3, 32)
+        cases = (
+            ([cursor], "SUCCESS", None),
+            ([box], "SUCCESS", None),
+            ([cursor, (PLAYER, 0, 3, 32)], "SUCCESS", None),
+            ([cursor, (range_tests.BARREL, 0, 3, 32)], "SUCCESS", None),
+            ([cursor, box, box], "SUCCESS", None),
+            ([cursor, box, (PLAYER, 0, 3, 32)], "SUCCESS", None),
+            ([cursor, box], "SUCCESS", lambda groups: wrong_address(groups, requested_slot=1)),
+            ([cursor, box], "SUCCESS", lambda groups: wrong_address(groups, dynamic_id=3)),
+            ([cursor, (CHEST, 0, 3, 33)], "SUCCESS", None),
+            ([cursor, (CHEST, 0, 2, 32)], "SUCCESS", None),
+            ([], "FAILED_TO_VALIDATE_DST_SLOT", None),
+        )
+        for sent, (corrections, verdict, adjust) in enumerate(cases, 1):
+            with self.subTest(corrections=corrections, verdict=verdict, adjust=adjust):
+                swap = self.start(self.bot.swap_cursor_with_container(0))
+                request = await asyncio.wait_for(pending.get(), 1)
+                self.reply(request, corrections, verdict=verdict, adjust=adjust)
+                self.assertEqual((await swap).result.name, verdict)
+                self.assertEqual((self.bot.container_slots[0].id, self.bot.container_slots[0].net_id_variant),
+                                 (range_tests.STICK, 31))
+                self.assertIsNone(self.bot._inventory._cursor_item)
+                self.cursor(3, 32)
+                with self.assertRaisesRegex(RuntimeError, "observed occupied"):
+                    await self.bot.swap_cursor_with_container(0)
+                self.assertEqual(len(self.outgoing()), sent)
+                self.set_slot(2, 0, self.stack(range_tests.STICK, 7, 31, user_data=b"sticks"))
+        swap = self.start(self.bot.swap_cursor_with_container(0))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.reply(request, [cursor, box])
+        self.assertEqual((await swap).result.name, "SUCCESS")
+        self.assertEqual(self.bot.container_slots[0].net_id_variant, 32)
+
+    async def test_swap_cursor_owns_its_physical_slot_and_preserves_newer_observations(self):
+        self.seed_swap()
+        self.player_slot(0, self.stack(PAPER, 5, 35))
+        self.player_slot(1, self.stack())
+        pending = self.hold_requests()
+        swapping = self.start(self.bot.swap_cursor_with_container(0))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.set_slot(2, 0, self.stack(range_tests.DIAMOND, 3, 32))
+        observed = self.bot.container_slots[0]
+        blocked = await transfer_range(self.bot, direction="take", item="minecraft:diamond", count=1,
+                                       source_slots=range(1), destination_slots=range(1, 2))
+        self.assertEqual(blocked, RangeTransferResult(1, (), "unconfirmed"))
+        with self.assertRaisesRegex(RuntimeError, "unsettled"):
+            await self.bot.swap_cursor_with_container(1)
+        self.assertEqual(len(self.outgoing()), 1)
+
+        moving = self.start(self.bot.move_inventory_item(0, 1, 1))
+        independent = await asyncio.wait_for(pending.get(), 1)
+        self.assert_action(independent, "Place", 1, (PLAYER, 0, 35), (PLAYER, 1, 0))
+        self.reply(independent, [(PLAYER, 0, 4, 35), (PLAYER, 1, 1, 36)])
+        self.assertEqual((await moving).result.name, "SUCCESS")
+
+        self.reply(request, [(CURSOR, 0, 7, 31), (CHEST, 0, 3, 32)])
+        self.assertEqual((await swapping).result.name, "SUCCESS")
+        self.assertIs(self.bot.container_slots[0], observed)
+        self.assertIsNone(self.bot._inventory._cursor_item)
+        self.assertEqual((self.bot.inventory_slots[0].stack_size, self.bot.inventory_slots[1].stack_size), (4, 1))
+
+    async def test_swap_cursor_boundary_errors_and_expired_writes_send_nothing(self):
+        swap = self.bot.swap_cursor_with_container
+        for slot in (True, -1, 54, 1.5):
+            with self.assertRaises(ValueError):
+                await swap(slot)
+        for timeout in (-1, float("inf"), float("nan")):
+            with self.assertRaises(ValueError):
+                await swap(0, timeout=timeout)
+        with self.assertRaisesRegex(RuntimeError, "ordinary"):
+            await swap(0)
+        self.open_window("WORKBENCH", width=None)
+        with self.assertRaisesRegex(RuntimeError, "ordinary"):
+            await swap(0)
+        self.observe_block("minecraft:barrel")
+        self.open_chest(self.stack(range_tests.STICK, 7, 31))
+        self.cursor(3, 32)
+        with self.assertRaisesRegex(RuntimeError, "ordinary"):
+            await swap(0)
+        self.observe_block("minecraft:chest")
+        self.open_chest(width=None)
+        with self.assertRaisesRegex(RuntimeError, "ordinary"):
+            await swap(0)
+        self.content(width=54)
+        with self.assertRaisesRegex(RuntimeError, "ordinary"):
+            await swap(0)
+
+        self.seed_swap()
+        with self.assertRaisesRegex(ValueError, "0..26"):
+            await swap(27)
+        with self.assertRaisesRegex(RuntimeError, "observed occupied"):
+            await swap(1)
+        self.set_slot(2, 1, self.stack(PAPER, 6, 33, user_data=b"different"))
+        with self.assertRaisesRegex(ValueError, "different item types"):
+            await swap(1)
+        self.set_slot(2, 1, self.stack(range_tests.STICK, 6, 32))
+        with self.assertRaisesRegex(RuntimeError, "distinct stack network IDs"):
+            await swap(1)
+        self.set_slot(2, 1, self.stack(range_tests.STICK, 6))
+        with self.assertRaisesRegex(RuntimeError, "observed occupied"):
+            await swap(1)
+        self.cursor()
+        with self.assertRaisesRegex(RuntimeError, "observed occupied"):
+            await swap(0)
+
+        self.cursor(3, 32)
+        with self.assertRaises(TimeoutError):
+            await swap(0, timeout=0)
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_swap_cursor_rechecks_paired_layout_and_stack_at_the_write(self):
+        self.observe_chest_pair()
+        self.seed_swap(width=54)
+        self.set_slot(2, 40, self.stack(range_tests.STICK, 7, 40))
+        send = self.stream.send
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def defer(packet, **kwargs):
+            if isinstance(packet, self.b.ItemStackRequestPacket):
+                entered.set()
+                await release.wait()
+            await send(packet, **kwargs)
+
+        with patch.object(self.stream, "send", defer):
+            swap = self.start(self.bot.swap_cursor_with_container(40))
+            await asyncio.wait_for(entered.wait(), 1)
+            self.set_slot(2, 40, self.stack(range_tests.STICK, 7, 41))
+            release.set()
+            with self.assertRaisesRegex(RuntimeError, "slots changed before submission"):
+                await swap
+
+            entered.clear()
+            release.clear()
+            swap = self.start(self.bot.swap_cursor_with_container(40))
+            await asyncio.wait_for(entered.wait(), 1)
+            self.observe_chest_pair_root(range_tests.EAST)
+            release.set()
+            with self.assertRaisesRegex(RuntimeError, "window changed before submission"):
+                await swap
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_swap_cursor_keeps_newer_slots_after_reopen_or_dimension_change(self):
+        pending = self.hold_requests()
+        for index, dimension_change in enumerate((False, True)):
+            with self.subTest(dimension_change=dimension_change):
+                self.seed_swap()
+                old = self.start(self.bot.swap_cursor_with_container(0))
+                request = await asyncio.wait_for(pending.get(), 1)
+                old.cancel()
+                with self.assertRaises(asyncio.CancelledError) as caught:
+                    await old
+                self.assertEqual(caught.exception._item_stack_request_id, request.client_request_id.raw_id)
+                if dimension_change:
+                    self.emit(self.b.ChangeDimensionPacket(dimension_id=1))
+                    self.observe_block("minecraft:chest")
+                else:
+                    self.close_chest()
+                self.seed_swap(cursor_id=42, box_id=41)
+                if not dimension_change:
+                    with self.assertRaisesRegex(RuntimeError, "unsettled"):
+                        await self.bot.swap_cursor_with_container(0)
+                self.reply(request, [(CURSOR, 0, 7, 31), (CHEST, 0, 3, 32)])
+                self.assertEqual((self.bot.container_slots[0].net_id_variant, self.bot._inventory._cursor_item.net_id_variant),
+                                 (41, 42))
+                self.assertEqual(len(self.outgoing()), 2 * index + 1)
+                current = self.start(self.bot.swap_cursor_with_container(0))
+                fresh = await asyncio.wait_for(pending.get(), 1)
+                self.assert_swap(fresh, 0, 42, 41)
+                self.reply(fresh, [(CURSOR, 0, 7, 41), (CHEST, 0, 3, 42)])
+                self.assertEqual((await current).result.name, "SUCCESS")
+                self.close_chest()
 
     async def test_same_flow_works_on_an_observed_single_and_paired_double(self):
         pending = self.hold_requests()
