@@ -166,6 +166,14 @@ def _player_slot_corrections(verdict, slot):
     ]
 
 
+def _effective_game_mode(mode: GameType | None, default: GameType | None) -> GameType | None:
+    if mode is not None and mode.name == "DEFAULT":
+        mode = default
+    if mode is not None and mode.name in ("DEFAULT", "UNDEFINED"):
+        return None
+    return mode
+
+
 class CreativeInventory:
     def __init__(self, packets, inventory, containers, unique_id, item_names, initial_packets, *, on_game_mode=None):
         self._packets = packets
@@ -192,12 +200,7 @@ class CreativeInventory:
 
     @property
     def game_mode(self) -> GameType | None:
-        mode = self._own_mode
-        if mode == self._binding.GameType.DEFAULT:
-            mode = self._default_mode
-        if mode in (self._binding.GameType.DEFAULT, self._binding.GameType.UNDEFINED):
-            return None
-        return mode
+        return _effective_game_mode(self._own_mode, self._default_mode)
 
     def subscribe_game_mode(self, callback: Callable[[GameType | None], None]) -> Callable[[], None]:
         observers = self._game_mode_observers

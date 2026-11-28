@@ -1,10 +1,11 @@
 import asyncio
+from dataclasses import FrozenInstanceError
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-from endpilot import Bot, LoginRefused
+from endpilot import Bot, JoinFailureDetails, LoginRefused, ResourcePackError, WorldStart, WorldStartDeclined
 from endpilot.movement import Movement
-from endpilot.protocol import read_batch, write_batch
+from endpilot.protocol import Protocol, read_batch, write_batch
 from endpilot.qa import PacketTimeline
 from test_join import _online_identity
 from test_scheduled_input import Wire
@@ -19,11 +20,12 @@ class SpawnEventTests(unittest.IsolatedAsyncioTestCase):
     def push(self, wire, *packets):
         wire.incoming.put_nowait(write_batch(map(wire.protocol.encode, packets)))
 
-    def wire(self, *before_spawn, after_spawn=(), spawn=True):
+    def wire(self, *before_spawn, after_spawn=(), spawn=True, start=None):
         b = self.b
         wire = Wire(self.bot.protocol)
         wire.push(b.NetworkSettingsPacket(compression_algorithm=b.PacketCompressionAlgorithm.NONE))
-        start = b.StartGamePacket(runtime_id=42, entity_id=7)
+        if start is None:
+            start = b.StartGamePacket(runtime_id=42, entity_id=7)
         status = (b.PlayStatusPacket(status=b.PlayStatus.PLAYER_SPAWN),) if spawn else ()
         self.push(wire, start, *before_spawn, *status, *after_spawn)
         return wire
@@ -35,21 +37,225 @@ class SpawnEventTests(unittest.IsolatedAsyncioTestCase):
         b = self.b
         return b.RespawnPacket(runtime_id=0, state=state, pos=b.Vec3(x=1.25, y=65.0, z=-2.0))
 
-    async def connect(self, wire, *, online=False, timeline=None):
+    async def connect(self, wire, *, online=False, timeline=None, **options):
         with patch("endpilot.transport.nethernet.connect", return_value=wire):
             if online:
                 with patch("endpilot.bot.acquire_online_identity", return_value=_online_identity()):
                     await self.bot.join_nethernet(
-                        "http://127.0.0.1:19132", timeout=1, credential_provider=object(), timeline=timeline,
+                        "http://127.0.0.1:19132", timeout=1, credential_provider=object(), timeline=timeline, **options,
                     )
             else:
-                await self.bot.join_nethernet("http://127.0.0.1:19132", timeout=1, timeline=timeline)
+                await self.bot.join_nethernet("http://127.0.0.1:19132", timeout=1, timeline=timeline, **options)
 
     async def processed(self, wire, *packets):
         waiter = asyncio.create_task(self.bot.packets.wait_for_packet(self.b.SetHealthPacket.ID, timeout=1))
         await asyncio.sleep(0)
         self.push(wire, *packets, self.b.SetHealthPacket(health=20))
         await waiter
+
+    def announced_world(self, own, world, *, dimension=1, difficulty=None):
+        b = self.b
+        return b.StartGamePacket(runtime_id=42, entity_id=7, entity_game_type=own, settings=b.LevelSettings(
+            game_type=world, game_difficulty=b.Difficulty.HARD if difficulty is None else difficulty,
+            spawn_settings=b.SpawnSettings(dimension=dimension),
+        ))
+
+    def assert_world_join_stopped(self, bot, wire, timeline):
+        self.assertTrue(wire.closed)
+        self.assertEqual(timeline.sent_count("SetLocalPlayerAsInitializedPacket"), 0)
+        self.assertIsNone(bot.game_mode)
+        self.assertIsNone(bot.world_difficulty)
+        self.assertIsNone(bot.session_end)
+        with self.assertRaisesRegex(RuntimeError, "has not joined"):
+            _ = bot.packets
+
+    async def test_world_start_precedes_the_next_packet_and_response_for_each_join_entry(self):
+        b = self.b
+        mode = b.GameType
+        for entry, own, game_mode, split, duplicate in (
+            ("nethernet", mode.SURVIVAL, mode.SURVIVAL, False, False),
+            ("raknet", mode.DEFAULT, mode.CREATIVE, True, False),
+            ("address", mode.UNDEFINED, None, False, True),
+        ):
+            with self.subTest(entry=entry):
+                timeline = PacketTimeline()
+                first = self.announced_world(own, mode.CREATIVE)
+                later = self.announced_world(mode.ADVENTURE, mode.SURVIVAL, dimension=2, difficulty=b.Difficulty.EASY)
+                wire = self.wire(*((later,) if duplicate else ()), spawn=not split, start=first)
+                observed = asyncio.Event()
+                events = []
+
+                def admit(world):
+                    self.assertEqual(world, WorldStart(3, game_mode, 1))
+                    self.assertIs(world.game_mode, game_mode)
+                    with self.assertRaises(FrozenInstanceError):
+                        world.dimension_id = 2
+                    self.assertEqual(timeline.received_count("StartGamePacket"), 1)
+                    self.assertEqual(timeline.received_count("PlayStatusPacket"), 0)
+                    self.assertEqual(timeline.sent_count("RequestChunkRadiusPacket"), 0)
+                    self.assertIsNone(self.bot.world_difficulty)
+                    with self.assertRaisesRegex(RuntimeError, "has not joined"):
+                        _ = self.bot.packets
+                    events.append(world)
+                    observed.set()
+                    return True if split else None
+
+                unsubscribe = self.bot.subscribe_spawns(events.append)
+                method = getattr(self.bot, f"join_{entry}")
+                endpoint = {"nethernet": "http://127.0.0.1:19132", "raknet": "127.0.0.1",
+                            "address": "raknet://127.0.0.1:19132"}[entry]
+                transport = "nethernet" if entry == "nethernet" else "raknet"
+                try:
+                    with patch(f"endpilot.transport.{transport}.connect", return_value=wire):
+                        joining = asyncio.create_task(method(endpoint, timeline=timeline, on_world_start=admit))
+                        if split:
+                            await asyncio.wait_for(observed.wait(), 1)
+                            self.assertEqual(timeline.sent_count("SetLocalPlayerAsInitializedPacket"), 0)
+                            wire.push(b.PlayStatusPacket(status=b.PlayStatus.PLAYER_SPAWN))
+                        await asyncio.wait_for(joining, 1)
+                    self.assertEqual(events, [WorldStart(3, game_mode, 1), "initial"])
+                    self.assertIs(self.bot.game_mode, mode.ADVENTURE if duplicate else game_mode)
+                    self.assertEqual(timeline.sent_count("SetLocalPlayerAsInitializedPacket"), 1)
+                    if duplicate:
+                        self.assertEqual(timeline.received_count("StartGamePacket"), 2)
+                finally:
+                    unsubscribe()
+                    await self.bot.close()
+
+    async def test_declining_a_buffered_world_does_not_publish_auto_protocol_and_can_retry(self):
+        protocol = Protocol(2193)
+        bot = Bot(protocol=None)
+        self.addAsyncCleanup(bot.close)
+        b = protocol.binding
+
+        def candidate():
+            wire = Wire(protocol)
+            wire.push(b.NetworkSettingsPacket(compression_algorithm=b.PacketCompressionAlgorithm.NONE))
+            self.push(wire, b.StartGamePacket(runtime_id=42, entity_id=7),
+                      b.PlayStatusPacket(status=b.PlayStatus.PLAYER_SPAWN))
+            return wire
+
+        declined, accepted = candidate(), candidate()
+        spawns = []
+        bot.subscribe_spawns(spawns.append)
+        timeline = PacketTimeline()
+        with (
+            patch("endpilot.transport.raknet.advertised_protocol", return_value=2193) as discover,
+            patch("endpilot.transport.raknet.connect", side_effect=[declined, accepted]) as connect,
+        ):
+            with self.assertRaises(WorldStartDeclined) as stopped:
+                await bot.join_address("raknet://127.0.0.1:19132", on_world_start=lambda _: False, timeline=timeline)
+            self.assertFalse(hasattr(stopped.exception, "join_failure"))
+            self.assert_world_join_stopped(bot, declined, timeline)
+            self.assertEqual(timeline.sent_count("RequestChunkRadiusPacket"), 0)
+            self.assertEqual(timeline.received_count("PlayStatusPacket"), 0)
+            self.assertEqual(bot.protocol.number, 2225)
+            self.assertEqual(spawns, [])
+            self.assertEqual((discover.await_count, connect.await_count), (1, 1))
+
+            await bot.join_address("raknet://127.0.0.1:19132", on_world_start=lambda _: True)
+            self.assertEqual(spawns, ["initial"])
+            self.assertEqual(bot.protocol.number, 2193)
+            self.assertEqual((discover.await_count, connect.await_count), (2, 2))
+
+    async def test_world_start_application_errors_keep_their_identity_without_address_fallback(self):
+        wire, timeline = self.wire(), PacketTimeline()
+        failure = ConnectionResetError("application decision failed")
+        cause = ValueError("original application cause")
+        spawns = []
+        self.bot.subscribe_spawns(spawns.append)
+
+        def decide(_):
+            raise failure from cause
+
+        with (
+            patch("endpilot.transport.nethernet.connect", return_value=wire) as nethernet,
+            patch("endpilot.transport.raknet.connect", new_callable=AsyncMock) as raknet,
+            self.assertRaises(ConnectionResetError) as caught,
+        ):
+            await self.bot.join_address("127.0.0.1:19132", on_world_start=decide, timeline=timeline)
+        self.assertIs(caught.exception, failure)
+        self.assertIs(failure.__cause__, cause)
+        self.assertIsNone(timeline.disconnect_reason())
+        self.assertFalse(hasattr(failure, "join_failure"))
+        self.assertEqual(timeline.sent_count("RequestChunkRadiusPacket"), 0)
+        self.assertEqual(timeline.received_count("PlayStatusPacket"), 0)
+        self.assertEqual(spawns, [])
+        nethernet.assert_awaited_once()
+        raknet.assert_not_awaited()
+        self.assert_world_join_stopped(self.bot, wire, timeline)
+
+    async def test_world_start_rejects_non_boolean_results_and_closes_an_async_callback_result(self):
+        async def async_decision(_):
+            self.fail("the asynchronous callback was awaited")
+
+        coroutines = []
+
+        def returns_coroutine(world):
+            result = async_decision(world)
+            coroutines.append(result)
+            return result
+
+        for handler in (lambda _: 1, lambda _: 0, async_decision, returns_coroutine):
+            wire, timeline = self.wire(), PacketTimeline()
+            with self.assertRaisesRegex(TypeError, "on_world_start must synchronously return") as caught:
+                await self.connect(wire, on_world_start=handler, timeline=timeline)
+            self.assertFalse(hasattr(caught.exception, "join_failure"))
+            self.assertEqual(timeline.sent_count("RequestChunkRadiusPacket"), 0)
+            self.assert_world_join_stopped(self.bot, wire, timeline)
+        result, = coroutines
+        self.assertIsNone(result.cr_frame)
+
+    async def test_world_start_delivers_cancellation_before_a_buffered_spawn(self):
+        for address in (False, True):
+            wire, timeline = self.wire(), PacketTimeline()
+            spawns, decisions = [], []
+            unsubscribe = self.bot.subscribe_spawns(spawns.append)
+            loop = asyncio.get_running_loop()
+
+            def admit(world):
+                decisions.append(world)
+                loop.call_soon(joining.cancel, "cancelled during world admission")
+
+            method = self.bot.join_address if address else self.bot.join_nethernet
+            try:
+                with patch("endpilot.transport.nethernet.connect", return_value=wire):
+                    joining = asyncio.create_task(method("http://127.0.0.1:19132", on_world_start=admit, timeline=timeline))
+                    with self.assertRaisesRegex(asyncio.CancelledError, "cancelled during world admission"):
+                        await joining
+                self.assertEqual(len(decisions), 1)
+                self.assertEqual(spawns, [])
+                self.assertEqual(timeline.sent_count("RequestChunkRadiusPacket"), 0)
+                self.assertEqual(timeline.received_count("PlayStatusPacket"), 0)
+                self.assert_world_join_stopped(self.bot, wire, timeline)
+            finally:
+                unsubscribe()
+
+    async def test_world_start_waits_for_pack_validation_and_keeps_later_server_refusal(self):
+        b = self.b
+        pending = self.wire()
+        handshake = pending.incoming.get_nowait()
+        start_and_spawn = pending.incoming.get_nowait()
+        pending.incoming.put_nowait(handshake)
+        pending.push(b.ResourcePacksInfoPacket())
+        pending.incoming.put_nowait(start_and_spawn)
+        decisions = []
+        timeline = PacketTimeline()
+        with self.assertRaisesRegex(ResourcePackError, "before resource-pack negotiation completed"):
+            await self.connect(pending, on_world_start=decisions.append, timeline=timeline)
+        self.assertEqual(decisions, [])
+        self.assert_world_join_stopped(self.bot, pending, timeline)
+
+        wire = self.wire(after_spawn=(b.DisconnectPacket(),), spawn=False)
+        timeline = PacketTimeline()
+        with self.assertRaises(LoginRefused) as refused:
+            await self.connect(wire, on_world_start=decisions.append, timeline=timeline)
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual(timeline.sent_count("RequestChunkRadiusPacket"), 1)
+        self.assertEqual(refused.exception.join_failure, JoinFailureDetails(
+            "nethernet_http", "login", "bedrock_refusal", "bedrock_reason", refused.exception.reason_name,
+        ))
+        self.assert_world_join_stopped(self.bot, wire, timeline)
 
     async def test_initial_waits_for_initialize_and_precedes_later_packets_in_the_spawn_batch(self):
         b = self.b

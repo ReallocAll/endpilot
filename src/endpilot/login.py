@@ -4,13 +4,13 @@ import asyncio
 import base64
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from typing import Callable, Literal
 from uuid import UUID
 
-from bedrock_protocol import DecodeError
+from bedrock_protocol import DecodeError, GameType
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
@@ -29,7 +29,7 @@ from .block_data import matches_vanilla_palette
 from .blocks import _prepare_block_palette
 from .client_clock import ClientClock
 from .compression import PacketConnection
-from .creative_inventory import creative_packet_ids
+from .creative_inventory import _effective_game_mode, creative_packet_ids
 from .dimension_transition import _DimensionTransitions
 from .entity_registry import EntityRegistrySnapshot, _read_entity_registry
 from .forms import FORM_PACKET_IDS
@@ -55,6 +55,22 @@ class LoginRefused(ConnectionError):
         error.reason_name = getattr(reason, "name", None)
         error.server_message = getattr(getattr(packet, "messages", None), "message", None)
         return error
+
+
+class WorldStartDeclined(RuntimeError):
+    """The application declined to finish joining the announced world."""
+
+
+@dataclass(frozen=True, slots=True)
+class WorldStart:
+    """World information from the first accepted StartGame, before initialization."""
+
+    world_difficulty: int
+    game_mode: GameType | None
+    dimension_id: int
+
+
+_WorldStartAdmission = Callable[[WorldStart], Awaitable[None]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,6 +316,7 @@ class JoinSession:
         retain_initial_chunks: bool = False,
         clock: ClientClock | None = None,
         on_resource_packs: PackDecisionHandler | None = None,
+        on_world_start: _WorldStartAdmission | None = None,
         _online_join: _PendingOnlineJoin | None = None,
         _check_endpoint: bool = False,
     ):
@@ -319,7 +336,7 @@ class JoinSession:
             _candidate_transport=_nethernet_transport(url), _retry_before_link=_check_endpoint,
             _transport_closed=ConnectionClosed,
             chunk_radius=chunk_radius, locale=locale, load_screen=load_screen,
-            retain_initial_chunks=retain_initial_chunks, on_resource_packs=on_resource_packs,
+            retain_initial_chunks=retain_initial_chunks, on_resource_packs=on_resource_packs, on_world_start=on_world_start,
         )
 
     @classmethod
@@ -328,6 +345,7 @@ class JoinSession:
         *, timeline: PacketTimeline | None = None, clock: ClientClock | None = None,
         chunk_radius: int = 8, locale: str = DEFAULT_LOCALE, retain_initial_chunks: bool = False,
         on_resource_packs: PackDecisionHandler | None = None,
+        on_world_start: _WorldStartAdmission | None = None,
         _online_join: _PendingOnlineJoin | None = None,
         _address: str | None = None,
     ):
@@ -357,7 +375,7 @@ class JoinSession:
         return await cls._connect_transport(
             dial, identity, _address or f"{host}:{port}", protocol, timeout, timeline, clock,
             _online_join=_online_join, _candidate_transport="raknet", chunk_radius=chunk_radius, locale=locale,
-            retain_initial_chunks=retain_initial_chunks, on_resource_packs=on_resource_packs,
+            retain_initial_chunks=retain_initial_chunks, on_resource_packs=on_resource_packs, on_world_start=on_world_start,
         )
 
     @classmethod
@@ -400,7 +418,8 @@ class JoinSession:
                 _online_join.take_transport()
             return session
         except BaseException as error:
-            if timeline is not None and _transport_closed is not None and isinstance(error, _transport_closed):
+            if (progress.stage is not None and timeline is not None and _transport_closed is not None
+                    and isinstance(error, _transport_closed)):
                 timeline._record_transport_failure(error)
             if _retry_before_link and transport is None:
                 from .transport._nethernet_http import _NetherNetUnavailable
@@ -458,7 +477,9 @@ class JoinSession:
             )
             return session
         except BaseException as error:
-            if timeline is not None and isinstance(error, ConnectionError):
+            progress = _join_progress.get()
+            if (timeline is not None and isinstance(error, ConnectionError)
+                    and (progress is None or progress.stage is not None)):
                 timeline._record_transport_failure(error)
             await _close_after_failed_join(clock, error, "clock cleanup after failed join")
             raise
@@ -466,17 +487,18 @@ class JoinSession:
     async def join(
         self, *, chunk_radius: int = 8, locale: str = DEFAULT_LOCALE, load_screen: bool = True,
         retain_initial_chunks: bool = False, on_resource_packs: PackDecisionHandler | None = None,
+        on_world_start: _WorldStartAdmission | None = None,
     ) -> None:
         packs = ResourcePackExchange(self.packets, on_resource_packs)
         try:
             await self._join(packs, chunk_radius=chunk_radius, locale=locale, load_screen=load_screen,
-                             retain_initial_chunks=retain_initial_chunks)
+                             retain_initial_chunks=retain_initial_chunks, on_world_start=on_world_start)
         finally:
             packs.close()
 
     async def _join(
         self, packs: ResourcePackExchange, *, chunk_radius: int, locale: str, load_screen: bool,
-        retain_initial_chunks: bool,
+        retain_initial_chunks: bool, on_world_start: _WorldStartAdmission | None,
     ) -> None:
         protocol = self.packets.protocol
         binding = protocol.binding
@@ -703,6 +725,19 @@ class JoinSession:
                     self.has_custom_blocks = bool(game.block_properties)
                 self.environment_packets.append(game)
                 self.player_state_packets.append(game)
+                if on_world_start is not None:
+                    world = WorldStart(
+                        int(game.settings.game_difficulty), _effective_game_mode(mode, game.settings.game_type),
+                        self.dimension_id,
+                    )
+                    progress = _join_progress.get()
+                    if progress is not None:
+                        # A decision failure belongs to the application, including a ConnectionError.
+                        stage, progress.stage = progress.stage, None
+                    await on_world_start(world)
+                    if progress is not None:
+                        progress.stage = stage
+                    on_world_start = None
                 await self.request_chunk_radius(chunk_radius)
             elif raw.packet_id in environment_ids:
                 self.environment_packets.append(protocol.decode(raw))

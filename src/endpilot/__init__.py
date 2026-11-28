@@ -45,7 +45,7 @@ from .inventory import CursorObservation, HeldItemSnapshot, HeldItemStack, Inven
 from .item_registry import ItemRegistrySnapshot, vanilla_item_stack_limits
 from .item_use import ItemCooldownEvent
 from ._join_failure import JoinFailureDetails
-from .login import LoginRefused, SessionEnd
+from .login import LoginRefused, SessionEnd, WorldStart, WorldStartDeclined
 from .movement import BlockApproach, ForwardInput, MovementState
 from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, BlockFaceMatch, BlockInteractionGoal, BlockInteractionMatch,
@@ -246,6 +246,8 @@ __all__ = [
     "WorldClock",
     "WorldRule",
     "WorldSpawn",
+    "WorldStart",
+    "WorldStartDeclined",
     "WorldTime",
     "XZGoal",
     "YGoal",

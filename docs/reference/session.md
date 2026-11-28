@@ -28,6 +28,37 @@ version string as sent in the active session's `StartGame`, or `None` if
 unavailable. RakNet startup and shutdown cleanup can extend the time
 before a cancelled or timed-out join returns.
 
+## Inspect the world before spawn
+
+`join_address`, `join_nethernet`, and `join_raknet` accept a synchronous
+`on_world_start` callback. It receives an immutable `endpilot.WorldStart`
+after resource-pack validation and decoding the first `StartGame`, before
+the SDK requests a chunk radius or processes any later packet. The snapshot
+holds `world_difficulty`, `dimension_id`, and the player's `game_mode`.
+An explicitly default player mode uses the world mode. An undefined mode
+yields `None`.
+
+```python
+from endpilot import Bot, WorldStart, WorldStartDeclined
+
+
+def admit(world: WorldStart) -> bool:
+    return world.world_difficulty <= 1
+
+
+bot = Bot()
+try:
+    await bot.join_address(address, on_world_start=admit)
+except WorldStartDeclined:
+    print("The world difficulty exceeds the application's limit.")
+```
+
+Return `None` or `True` to continue. Returning `False` ends the attempt with
+`WorldStartDeclined`. Other values, including a coroutine, raise `TypeError`.
+Exceptions raised by the callback propagate to the caller. A failed decision
+ends the attempt before player initialization and the initial spawn event.
+Use spawn subscriptions for gameplay access after the join.
+
 ## Inspect a join failure
 
 Join exceptions can carry an immutable `endpilot.JoinFailureDetails` in

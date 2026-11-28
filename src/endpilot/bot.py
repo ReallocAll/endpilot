@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from functools import partial
-from inspect import isasyncgenfunction, isawaitable, iscoroutinefunction
+from inspect import isasyncgenfunction, isawaitable, iscoroutine, iscoroutinefunction
 from math import inf, isclose
 from re import Pattern, fullmatch
 from typing import Any, Literal
@@ -61,7 +61,8 @@ from .item_registry import ItemRegistrySnapshot
 from .item_use import ItemConsumption, ItemCooldownEvent, ItemUse
 from .item_user_data import read_item_user_data
 from .login import (
-    JoinSession, SessionEnd, _PendingOnlineJoin, _SessionEndState, _close_after_failed_join, _validate_join,
+    JoinSession, SessionEnd, WorldStart, WorldStartDeclined, _PendingOnlineJoin, _SessionEndState,
+    _close_after_failed_join, _validate_join,
 )
 from .movement import BlockApproach, FlightResult, ForwardInput, Movement, MovementState
 from .navigation import NavigationEvent, NavigationGoal, NavigationPlan, NavigationResult, NavigationRules
@@ -240,6 +241,7 @@ class Bot:
         terrain_storage: TerrainStorage | None = None,
         on_resource_packs: PackDecisionHandler | None = None,
         credential_provider: BedrockCredentialProvider | None = None,
+        on_world_start: Callable[[WorldStart], bool | None] | None = None,
     ) -> None:
         """Join a server with optional online credentials.
 
@@ -247,6 +249,7 @@ class Bot:
         Subscribe immediately after joining to observe retained raw chunks. Set
         load_announced_terrain to request missing sections from server-announced columns.
         Pass terrain_storage to record the terrain this session receives.
+        A synchronous on_world_start may decline the world before initialization.
         """
         await self._join_session(
             JoinSession.connect_nethernet,
@@ -256,7 +259,7 @@ class Bot:
             retain_initial_chunks=retain_initial_chunks,
             load_announced_terrain=load_announced_terrain,
             terrain_storage=terrain_storage,
-            on_resource_packs=on_resource_packs,
+            on_resource_packs=on_resource_packs, on_world_start=on_world_start,
         )
 
     async def join_raknet(
@@ -266,11 +269,13 @@ class Bot:
         terrain_storage: TerrainStorage | None = None,
         on_resource_packs: PackDecisionHandler | None = None,
         credential_provider: BedrockCredentialProvider | None = None,
+        on_world_start: Callable[[WorldStart], bool | None] | None = None,
     ) -> None:
         """Join a server with optional online credentials.
 
         The provider completes account authorization before the network timeout starts.
         Pass terrain_storage to record the terrain this session receives.
+        A synchronous on_world_start may decline the world before initialization.
         """
         await self._join_session(
             JoinSession.connect_raknet, host, port, timeout=timeout, credential_provider=credential_provider,
@@ -278,7 +283,7 @@ class Bot:
             chunk_radius=chunk_radius, locale=locale, retain_initial_chunks=retain_initial_chunks,
             load_announced_terrain=load_announced_terrain,
             terrain_storage=terrain_storage,
-            on_resource_packs=on_resource_packs,
+            on_resource_packs=on_resource_packs, on_world_start=on_world_start,
         )
 
     async def join_address(
@@ -288,6 +293,7 @@ class Bot:
         terrain_storage: TerrainStorage | None = None,
         on_resource_packs: PackDecisionHandler | None = None,
         credential_provider: BedrockCredentialProvider | None = None,
+        on_world_start: Callable[[WorldStart], bool | None] | None = None,
     ) -> None:
         """Join an explicit server URL or select a transport for a bare host:port.
 
@@ -296,6 +302,7 @@ class Bot:
         to NetherNet. Once a transport opens, the bot uses it to log in and
         spawn. Account authorization precedes the first connection timeout.
         Pass terrain_storage to record the terrain this session receives.
+        A synchronous on_world_start may decline the world before initialization.
         """
         target = _parse_join_address(address)
         if server_key_sha256 is not None and (
@@ -308,7 +315,7 @@ class Bot:
             server_key_sha256=server_key_sha256, timeline=timeline, chunk_radius=chunk_radius, locale=locale,
             retain_initial_chunks=retain_initial_chunks, load_announced_terrain=load_announced_terrain,
             terrain_storage=terrain_storage,
-            on_resource_packs=on_resource_packs, _track_join=True,
+            on_resource_packs=on_resource_packs, on_world_start=on_world_start, _track_join=True,
         )
 
     @property
@@ -359,7 +366,8 @@ class Bot:
     async def _join_session(
         self, connect, *endpoint, timeout: float, credential_provider: BedrockCredentialProvider | None,
         chunk_radius: int, locale: str, load_announced_terrain: bool = False,
-        terrain_storage: TerrainStorage | None = None, _track_join: bool = False, **kwargs,
+        terrain_storage: TerrainStorage | None = None, _track_join: bool = False,
+        on_world_start: Callable[[WorldStart], bool | None] | None = None, **kwargs,
     ) -> None:
         if self._clock is not None:
             raise RuntimeError("player is already connecting or connected")
@@ -371,6 +379,27 @@ class Bot:
         clock = ClientClock()
         self._clock = clock
         start_complete = asyncio.Event()
+
+        if on_world_start is not None:
+            caller = asyncio.current_task()
+            cancellations = caller.cancelling() if caller is not None else 0
+
+            async def admit_world(world: WorldStart) -> None:
+                decision = on_world_start(world)
+                if decision is False:
+                    raise WorldStartDeclined("world start declined by on_world_start")
+                if decision is not None and decision is not True:
+                    if iscoroutine(decision):
+                        decision.close()
+                    raise TypeError("on_world_start must synchronously return None, True, or False")
+                # Observe cancellation before sending any response, even for a buffered spawn.
+                await asyncio.sleep(0)
+                if caller is not None and caller.cancelling() > cancellations:
+                    raise asyncio.CancelledError
+                if self._clock is not clock:
+                    raise ConnectionError("player closed while joining")
+
+            kwargs["on_world_start"] = admit_world
 
         async def connect_and_start() -> JoinSession:
             identity = self._offline_identity
