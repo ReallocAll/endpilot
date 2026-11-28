@@ -663,6 +663,21 @@ class Bot:
             raise RuntimeError("player has not joined")
         return await self._session._dimensions.wait(timeout)
 
+    def subscribe_dimension_changes(self, callback: Callable[[DimensionTransition], None]) -> Callable[[], None]:
+        """Observe completed local player dimension changes in the joined session.
+
+        The synchronous callback receives the immutable transition after the
+        client's acknowledgment has been sent. Register again after reconnecting.
+        The returned function unsubscribes and can be called repeatedly.
+        """
+        session = self._session
+        state = self._get_session_end_state()
+        if session is None or state is None:
+            raise RuntimeError("player has not joined")
+        if state.result is not None:
+            raise ConnectionError("dimension transition stream is closed")
+        return session._dimensions.subscribe(callback, session_ended=lambda: state.result is not None)
+
     @property
     def boss_bars(self) -> tuple[BossBar, ...]:
         """Return immutable snapshots of the boss bars visible to this bot."""

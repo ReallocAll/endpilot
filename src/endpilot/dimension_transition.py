@@ -1,6 +1,7 @@
 """The local player's server-directed dimension change and loading exchange."""
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 
 
@@ -28,6 +29,7 @@ class _DimensionTransitions:
         self.active: DimensionTransition | None = None
         self._closed = False
         self._waiters: set[asyncio.Future[DimensionTransition]] = set()
+        self._observers: list[Callable[[DimensionTransition], None]] = []
 
     async def receive(self, raw, player_id, *, dimension_id, online):
         if self._closed:
@@ -71,6 +73,7 @@ class _DimensionTransitions:
             for waiter in self._waiters:
                 if not waiter.done():
                     waiter.set_result(transition)
+            self._packets._notify(self._observers, transition)
 
     async def _send_screen(self, phase, transition):
         if transition.loading_screen_id is None:
@@ -90,9 +93,22 @@ class _DimensionTransitions:
         finally:
             self._waiters.discard(waiter)
 
+    def subscribe(self, callback: Callable[[DimensionTransition], None], *,
+                  session_ended: Callable[[], bool]) -> Callable[[], None]:
+        if self._closed:
+            raise ConnectionError("dimension transition stream is closed")
+
+        def observe(transition: DimensionTransition) -> None:
+            # Local close publishes the end before waiting for the packet reader to stop.
+            if not session_ended():
+                callback(transition)
+
+        return self._packets._subscribe(self._observers, observe)
+
     def close(self, cause=None):
         self._closed = True
         self.active = None
+        self._observers.clear()
         for waiter in self._waiters:
             if not waiter.done():
                 error = ConnectionError("dimension transition stream is closed")

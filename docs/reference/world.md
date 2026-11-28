@@ -333,6 +333,15 @@ A newer `ChangeDimension` replaces the active snapshot until the player is ready
 The wait raises `ConnectionError` if the session ends. The transition position
 may be temporary. After the exchange, normal movement uses the new destination
 for ordinary transfers and a fresh position update for death returns.
+
+`bot.subscribe_dimension_changes(callback)` observes future completions in
+the currently joined session. The synchronous callback receives the same
+immutable `DimensionTransition` as a waiter for that exchange, after the
+client's acknowledgment has been sent and `active_dimension_change` is `None`.
+An ordinary position reset without a `ChangeDimension` packet produces no
+event. Register again after reconnecting. The returned function unsubscribes
+and can be called repeatedly.
+
 Scheduled input pauses during the exchange. Explicit input submission raises
 `RuntimeError` if the exchange is still active when the action would send a frame.
 
