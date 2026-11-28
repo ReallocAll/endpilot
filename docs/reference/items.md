@@ -192,8 +192,8 @@ and local cancellation. Close with `await bot.close_container()` when done.
 ### Swap a workbench cursor stack with main inventory
 
 With an observed protocol 2225 crafting table open, call
-`await bot.swap_cursor_with_inventory(11)` in the Python SDK to swap the
-whole cursor stack with main inventory slot 11. Both slots must have
+`await bot.swap_cursor_with_inventory(11)` in Python or an MCP script to
+swap the whole cursor stack with main inventory slot 11. Both slots must have
 confirmed, occupied stacks of different item types with distinct stack
 network IDs.
 
@@ -205,6 +205,10 @@ description. A submitted request can still settle in the same window
 after timeout or cancellation. `bot.last_cursor_observation` continues to show
 the latest server report, which can contain a count and ID without an item
 description.
+
+An MCP script reads the verdict through `reply.result.name` and
+`reply.client_request_id.raw_id`. Read `bot.inventory_slots[11]` and
+`bot.last_cursor_observation` to inspect the latest state.
 
 ## Move horse equipment
 

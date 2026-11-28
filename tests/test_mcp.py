@@ -854,6 +854,14 @@ def register(server, player):
 
         bot.place_block = place_block
 
+        async def swap_cursor_with_inventory(slot, *, timeout=15):
+            assert (slot, timeout) == (11, 8)
+            return b.ItemStackResponseInfo(
+                client_request_id=b.ItemStackRequestId(raw_id=-3), result=b.ItemStackNetResult.SUCCESS,
+            )
+
+        bot.swap_cursor_with_inventory = swap_cursor_with_inventory
+
     @server.tool()
     async def fixture_inventory(phase: int):
         bot = player.connected_bot()
@@ -937,7 +945,10 @@ async def main(bot):
         assert placement.inventory_change.before.item_name == 'test:new'
         inspect_buffer(placement.inventory_change.before, expected)
         inspect_buffer(placement.inventory_change.after, b'')
-        return {'held': current, 'event': old, 'result': result, 'bytes_as_hex': current.user_data_bytes.hex()}
+        reply = await bot.swap_cursor_with_inventory(11, timeout=8)
+        assert reply.result.name == 'SUCCESS' and reply.client_request_id.raw_id == -3
+        return {'held': current, 'event': old, 'result': result, 'bytes_as_hex': current.user_data_bytes.hex(),
+                'cursor_swap': reply}
     finally:
         unsubscribe()
 """
@@ -979,6 +990,7 @@ async def main(bot):
                                              "net_id": None, "block_runtime_id": 0, "user_data_buffer": "00ffc3a9"})
             self.assertEqual(result["event"]["after"]["item_name"], "test:old")
             self.assertEqual((result["result"]["name"], result["result"]["item_name"]), ("test:old", "test:new"))
+            self.assertEqual(result["cursor_swap"], {"result": {"name": "SUCCESS"}, "client_request_id": {"raw_id": -3}})
 
             binary_return = (await call("run_script", source="""
 async def main(bot):

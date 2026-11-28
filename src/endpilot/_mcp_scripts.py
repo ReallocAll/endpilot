@@ -94,8 +94,8 @@ _MEMBERS = {
             follow_entity navigate_to navigate approach_block wait_for_block_update wait_for_column_coverage
             wait_for_terrain_coverage request_sub_chunk sleep stop_sleeping wake
             wait_for_inventory_item_count select_hotbar wait_for_held_item_change move_inventory_item
-            swap_inventory_items equip_armor unequip_armor equip_offhand unequip_offhand drop_inventory_item
-            drop_selected_item use_item consume release_using_item
+            swap_inventory_items swap_cursor_with_inventory equip_armor unequip_armor equip_offhand unequip_offhand
+            drop_inventory_item drop_selected_item use_item consume release_using_item
             wait_for_container_slots wait_for_furnace_progress wait_for_brewing_progress take_from_container
             put_into_container swap_container_items open_inventory_screen close_container open_container
             open_entity_container craft_recipe_auto open_trade trade_many
@@ -158,8 +158,9 @@ _INPUT_RECORDS = {cls.__name__: cls for cls in (
 _UNSUPPORTED_PARAMETERS = frozenset({"predicate", "match", "on_plan", "on_event", "tool_chest", "tool_chests"})
 _SLOT_MAPS = frozenset({"inventory_slots", "armor_slots", "container_slots", "wait_for_container_slots"})
 _ITEM_VERDICTS = frozenset({
-    "move_inventory_item", "swap_inventory_items", "equip_armor", "unequip_armor", "equip_offhand",
-    "unequip_offhand", "drop_inventory_item", "take_from_container", "put_into_container", "swap_container_items",
+    "move_inventory_item", "swap_inventory_items", "swap_cursor_with_inventory",
+    "equip_armor", "unequip_armor", "equip_offhand", "unequip_offhand", "drop_inventory_item",
+    "take_from_container", "put_into_container", "swap_container_items",
     "craft_recipe_auto",
 })
 _ERROR_FIELDS = {SleepRejected: "translation_key", ColumnCoverageInvalidated: "reason", MiningFaceUnavailable: "status"}
