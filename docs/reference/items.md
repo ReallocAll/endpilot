@@ -91,9 +91,18 @@ async def main(bot):
 
 This example uses the server's slot order in a double chest. With the player
 inventory screen open, use `await bot.transfer_inventory_range(...)` with
-the same keyword arguments and slots within `range(36)`. Both methods accept
-`timeout` and use the SDK's default matching with `match=None`. The proxy
-rejects Python predicate callbacks before sending a transfer.
+the same keyword arguments and slots within `range(36)`.
+
+Use `await bot.transfer_range(direction="put", item=..., count=...,
+source_slots=range(...), destination_slots=range(...))` to move from main
+inventory into the open storage window. Use `direction="take"` with the
+source range in the window and the destination range in main inventory.
+Use `await bot.transfer_item(direction=..., item=..., count=...)` to wait
+for the contents and consider all slots in both inventories.
+
+These methods accept `timeout` and use the SDK's default matching with
+`match=None`. The proxy rejects Python predicate callbacks before sending
+a transfer.
 
 The returned snapshot includes `requested`, `steps`, `confirmed_count`, and
 `stop_reason`. Each ordered step reports its slots, requested quantity,

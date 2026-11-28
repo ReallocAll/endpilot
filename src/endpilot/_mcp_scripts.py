@@ -23,7 +23,9 @@ from .collection_storage import CollectionStorage
 from .entities import EntityState
 from .inventory import _stack_snapshot
 from .placement import BoatPlacementResult, EntityPlacementResult, PlacementResult
-from .range_transfer import RangeTransferResult, transfer_container_range, transfer_inventory_range
+from .range_transfer import (
+    RangeTransferResult, transfer_container_range, transfer_inventory_range, transfer_item, transfer_range,
+)
 from .trading import TradeManyResult
 from .world_environment import WorldTime
 from .world_feedback import BlockEvent, ParticleEvent, SoundEvent
@@ -47,6 +49,8 @@ _State = Literal["running", "succeeded", "failed", "stopped"]
 _Stream = Literal["stdout", "stderr", "log"]
 
 _RANGE_TRANSFERS = {
+    "transfer_range": transfer_range,
+    "transfer_item": transfer_item,
     "transfer_container_range": transfer_container_range,
     "transfer_inventory_range": transfer_inventory_range,
 }

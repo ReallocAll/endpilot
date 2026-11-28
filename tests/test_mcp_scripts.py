@@ -1163,11 +1163,76 @@ async def main(bot):
         ]})
         self.assertTrue(sent.empty())
 
+    async def test_cross_window_transfer_uses_each_domain_and_returns_both_verdicts(self):
+        from endpilot.block_data import _catalog
+
+        b = self.bot.protocol.binding
+        paper, slot, position = 389, 9, (1, 100, 2)
+        palette, _ = _catalog()
+        runtime_id = next(i for i, block in enumerate(palette)
+                          if block is not None and block.name == "minecraft:undyed_shulker_box")
+        await self.update_block(position, runtime_id)
+        self.bot._session._replace_item_registry(b.ItemRegistryPacket(items=[
+            b.ItemData(id=paper, name="minecraft:paper"),
+        ]))
+        for inventory, width, count, net_id in ((7, 27, 3, 31), (b.ContainerID.INVENTORY, 36, 5, 41)):
+            if inventory == 7:
+                await test_scheduled_input.ScheduledInputTests().observe(self.bot, self.wire, b.ContainerOpenPacket(
+                    container_id=7, type=b.ContainerType.CONTAINER, pos=b.BlockPos(x=1, y=100, z=2),
+                    entity_unique_id=-1,
+                ))
+            slots = [b.SerializedNetworkItemStackDescriptor() for _ in range(width)]
+            slots[slot] = b.SerializedNetworkItemStackDescriptor(id=paper, stack_size=count, net_id_variant=net_id)
+            await test_scheduled_input.ScheduledInputTests().observe(self.bot, self.wire, b.InventoryContentPacket(
+                inventory_id=inventory, slots=slots,
+            ))
+
+        sent = asyncio.Queue()
+        self.addCleanup(self.bot.packets.subscribe_sent(
+            lambda packet_id: sent.put_nowait(None) if packet_id == b.ItemStackRequestPacket.ID else None,
+        ))
+        run = await self.start("""
+async def main(bot):
+    put = await bot.transfer_range(direction='put', item='minecraft:paper', count=2,
+                                   source_slots=range(9, 10), destination_slots=range(9, 10))
+    assert bot.inventory_slots[9].count == 3 and bot.container_slots[9].count == 5
+    take = await bot.transfer_item(direction='take', item='minecraft:paper', count=2)
+    assert bot.inventory_slots[9].count == 5 and bot.container_slots[9].count == 3
+    return [put, take]
+""")
+        player, box = "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER", "SHULKER_BOX_CONTAINER"
+        expected = []
+        async with asyncio.timeout(7):
+            for source, destination, main, storage in ((player, box, 3, 5), (box, player, 5, 3)):
+                await self.wait_for(run, lambda _: not sent.empty())
+                sent.get_nowait()
+                packet = next(packet for packet in reversed(self.wire.sent) if isinstance(packet, b.ItemStackRequestPacket))
+                request, = packet.requests
+                action, = request.actions
+                self.assertEqual((action.source.full_container_name.name.name,
+                                  action.destination.full_container_name.name.name), (source, destination))
+                self.assertEqual((action.source.slot, action.destination.slot, action.amount), (slot, slot, 2))
+                containers = [b.ItemStackResponseContainerInfo(
+                    full_container_name=b.FullContainerName(name=b.ContainerEnumName[domain]),
+                    slots=[b.ItemStackResponseSlotInfo(requested_slot=slot, slot=slot, amount=count,
+                                                       item_stack_net_id=b.ItemStackNetId(raw_id=net_id))],
+                ) for domain, count, net_id in ((player, main, 41), (box, storage, 31))]
+                self.wire.push(b.ItemStackResponsePacket(responses=[b.ItemStackResponseInfo(
+                    client_request_id=request.client_request_id, result=b.ItemStackNetResult.SUCCESS, containers=containers,
+                )]))
+                expected.append({"requested": 2, "stop_reason": "complete", "confirmed_count": 2, "steps": [
+                    {"source_slot": slot, "destination_slot": slot, "requested": 2, "confirmed": 2,
+                     "request_id": request.client_request_id.raw_id, "verdict": "SUCCESS"},
+                ]})
+        final = await self.completed(run)
+        self.assertEqual((final["state"], final["result"]), ("succeeded", expected))
+        self.assertTrue(sent.empty())
+
     async def test_range_reply_received_before_local_cancellation_keeps_progress_and_cancel_message(self):
         script = """
 import asyncio
 
-async def main(bot, count):
+async def main(bot, count, entry):
     channel = bot._channel
     start = channel.start
     replies = []
@@ -1177,9 +1242,12 @@ async def main(bot, count):
         return started
     channel.start = capture
 
-    task = asyncio.create_task(bot.transfer_container_range(item='minecraft:paper', count=count,
-                                                           source_slots=range(20, 22),
-                                                           destination_slots=range(29, 31)))
+    kwargs = {'item': 'minecraft:paper', 'count': count}
+    if entry != 'transfer_item':
+        kwargs.update(source_slots=range(20, 22), destination_slots=range(29, 31))
+    if entry in ('transfer_range', 'transfer_item'):
+        kwargs.update(direction='take')
+    task = asyncio.create_task(getattr(bot, entry)(**kwargs))
     await asyncio.sleep(0)
     frame = replies[0].result(timeout=5)
     if count:
@@ -1189,9 +1257,12 @@ async def main(bot, count):
     task.cancel('worker cancelled after reply')
     await task
 """
-        for count, reason in ((0, "complete"), (1, "unconfirmed")):
-            with self.subTest(count=count):
-                run = await self.start(script, args=[count])
+        for entry, count, reason in (("transfer_container_range", 0, "complete"),
+                                     ("transfer_container_range", 1, "unconfirmed"),
+                                     ("transfer_range", 1, "unconfirmed"),
+                                     ("transfer_item", 0, "complete")):
+            with self.subTest(entry=entry, count=count):
+                run = await self.start(script, args=[count, entry])
                 final = await self.completed(run)
                 self.assertEqual(final["state"], "failed", final)
                 self.assertEqual(final["error"], {
