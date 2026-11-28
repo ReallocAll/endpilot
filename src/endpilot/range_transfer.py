@@ -10,7 +10,9 @@ from math import isfinite
 from typing import TYPE_CHECKING, Literal
 
 from ._stack_limits_2225 import STACK_LIMITS
-from .containers import _ENDER_CHEST, _PLAYER_CONTAINERS, _same_slot, _storage_window_domain
+from .containers import (
+    _ENDER_CHEST, _PLAYER_CONTAINERS, _SHULKER_CONTAINER, _UNDYED_SHULKER_BOX, _same_slot, _storage_window_domain,
+)
 from .inventory import HeldItemStack, _InventoryMoveNotSubmitted, _stack_snapshot
 
 if TYPE_CHECKING:
@@ -322,7 +324,8 @@ async def transfer_range(
     """Move a registered item between the open storage window and main inventory.
 
     A double chest uses the 54-slot order reported by its active window.
-    A protocol 2225 ender chest needs an observed block at open and all 27 slots.
+    On protocol 2225, ender chests and undyed shulker boxes need an observed
+    block at open and all 27 slots.
     Chest minecarts and chest watercraft require matching 27-slot windows.
     Hopper minecarts require matching 5-slot windows.
     Dispensers and droppers require matching 9-slot windows. A block hopper
@@ -445,7 +448,9 @@ async def _transfer_range(
                     and (utility_name != "minecraft:hopper" or observed.properties.get("toggle_bit") == 1))
 
         ender = containers._tracks_ender_chest(window)
-        if ender and (containers._storage_block_replaced or containers._window_close_requested):
+        shulker = containers._tracks_storage_block(window, _UNDYED_SHULKER_BOX)
+        guarded_block = _ENDER_CHEST if ender else _UNDYED_SHULKER_BOX if shulker else None
+        if guarded_block is not None and (containers._storage_block_replaced or containers._window_close_requested):
             return result("window_changed")
         slot_count = containers._observed_window_slot_count(window)
         if whole_window and slot_count is None:
@@ -474,15 +479,17 @@ async def _transfer_range(
             block_name = containers._observed_window_block_name(window)
             if block_name is None or slot_count is None:
                 return result("unobserved")
-            if block_name == _ENDER_CHEST:
-                if not ender:
+            if block_name in (_ENDER_CHEST, _UNDYED_SHULKER_BOX):
+                if block_name != guarded_block:
                     return result("unobserved")
                 if containers._storage_block_replaced:
                     return result("window_changed")
                 if slot_count != _SINGLE_CONTAINER_SIZE:
-                    raise RuntimeError("the active ender chest must report all 27 slots")
+                    storage = "ender chest" if ender else "undyed shulker box"
+                    raise RuntimeError(f"the active {storage} must report all 27 slots")
             elif block_name not in _TRANSFER_BLOCKS:
-                raise RuntimeError("the active window must be an ordinary chest or barrel, or an observed ender chest")
+                raise RuntimeError("the active window must be an ordinary chest or barrel, "
+                                   "or an observed ender chest or undyed shulker box")
             elif slot_count != _SINGLE_CONTAINER_SIZE and (block_name != "minecraft:chest"
                                                             or slot_count != _DOUBLE_CHEST_SIZE):
                 raise RuntimeError("the active chest or barrel has an unsupported slot count")
@@ -514,8 +521,8 @@ async def _transfer_range(
             return (bot._containers is containers and bot._inventory is inventory
                     and containers.window is window and containers._layout_token is layout
                     and not containers._ordinary_chest_replaced()
-                    and (not ender or (not containers._window_close_requested
-                                       and containers._ender_window_is_current(window)))
+                    and (guarded_block is None or (not containers._window_close_requested
+                                                   and containers._storage_window_is_current(window, guarded_block)))
                     and (not tracked_pair or containers._paired_chest_window_is_current(window))
                     and (utility_layout is None or utility_is_current())
                     and (entity is None or (containers._entity_container is entity and entity.is_visible())))
@@ -547,9 +554,9 @@ async def _transfer_range(
                 )}
             source, destination = (player, block) if into_container else (block, player)
             player_writable = {index for index in player
-                               if inventory._can_plan_main_slot_write(index, exclusive_only=not ender)}
+                               if inventory._can_plan_main_slot_write(index, exclusive_only=guarded_block is None)}
             block_writable = {index for index in block
-                              if containers._can_plan_container_slot_write(index, exclusive_only=not ender)}
+                              if containers._can_plan_container_slot_write(index, exclusive_only=guarded_block is None)}
             source_writable, destination_writable = (
                 (player_writable, block_writable) if into_container else (block_writable, player_writable)
             )
@@ -571,10 +578,16 @@ async def _transfer_range(
             identity = None if on_confirmed is None else _stack_snapshot(
                 destination_stack if destination_before else source_stack,
             )
-            container_name = containers._container_slot_name(window, target if into_container else origin)
+            container_name = (_SHULKER_CONTAINER if shulker else
+                              containers._container_slot_name(window, target if into_container else origin))
             step = RangeTransferStep(origin, target, amount, None, None, None)
             steps.append(step)
             overlapped = False
+            shulker_confirmation = None
+
+            def confirm_shulker(moved, destination_receipt):
+                nonlocal shulker_confirmation
+                shulker_confirmation = moved, destination_receipt
 
             def record_reply(reply):
                 observed = replace(step, request_id=int(reply.client_request_id.raw_id), verdict=reply.result.name)
@@ -584,6 +597,10 @@ async def _transfer_range(
                     return None
                 if overlapped:
                     return None
+                if shulker:
+                    if shulker_confirmation is not None:
+                        steps[-1] = replace(observed, confirmed=shulker_confirmation[0])
+                    return shulker_confirmation
 
                 # Receipt counts belong to the request, independently of current slots.
                 block_names = (container_name,)
@@ -608,10 +625,12 @@ async def _transfer_range(
                     _expected_slot_count=slot_count,
                     _on_unconfirmed=mark_unconfirmed,
                     _range_window_current=(
-                        window_is_current if ender or tracked_pair or whole_window or utility_layout is not None
-                        or entity is not None or match is not None or before_write is not None else None
+                        window_is_current if (guarded_block is not None or tracked_pair or whole_window
+                                              or utility_layout is not None or entity is not None
+                                              or match is not None or before_write is not None) else None
                     ),
                     _before_range_write=before_write,
+                    _on_shulker_confirmed=confirm_shulker if shulker else None,
                 )
             except _InventoryMoveNotSubmitted as stopped:
                 steps.pop()

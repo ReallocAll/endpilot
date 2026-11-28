@@ -162,6 +162,8 @@ _SHULKER_BOXES = frozenset(
 
 
 _ENDER_CHEST = "minecraft:ender_chest"
+_UNDYED_SHULKER_BOX = "minecraft:undyed_shulker_box"
+_SHULKER_CONTAINER = "SHULKER_BOX_CONTAINER"
 
 
 def _storage_window_domain(block_name: str | None) -> str | None:
@@ -170,7 +172,7 @@ def _storage_window_domain(block_name: str | None) -> str | None:
     if block_name == "minecraft:barrel":
         return "BARREL_CONTAINER"
     if block_name in _SHULKER_BOXES:
-        return "SHULKER_BOX_CONTAINER"
+        return _SHULKER_CONTAINER
     return None
 
 
@@ -566,12 +568,18 @@ class Containers:
                 and self._verified_chest_halves(window.position, self._chest_facing(window.position)) == halves)
 
     def _tracks_ender_chest(self, window):
-        return (self.window is window and self._window_open_block_name == _ENDER_CHEST
-                and self._storage_block_replaced is not None)
+        return self._tracks_storage_block(window, _ENDER_CHEST)
 
     def _ender_window_is_current(self, window):
-        return (self._tracks_ender_chest(window) and self._storage_block_replaced is False
-                and self._window_slot_count == 27 and self._current_window_block_name(window) == _ENDER_CHEST)
+        return self._storage_window_is_current(window, _ENDER_CHEST)
+
+    def _tracks_storage_block(self, window, name):
+        return (self.window is window and self._window_open_block_name == name
+                and self._storage_block_replaced is not None)
+
+    def _storage_window_is_current(self, window, name):
+        return (self._tracks_storage_block(window, name) and not self._storage_block_replaced
+                and self._window_slot_count == 27 and self._current_window_block_name(window) == name)
 
     def _watch_paired_chest(self, halves):
         blocks = self._blocks
@@ -623,6 +631,9 @@ class Containers:
                 self._dimension, self._layout_token, index, index, None, frozenset(),
                 ender_session=self._ender_session, ender_known=True,
             )
+        if (self._tracks_storage_block(window, _UNDYED_SHULKER_BOX)
+                and not self._storage_window_is_current(window, _UNDYED_SHULKER_BOX)):
+            return None
         position = window.position
         local_slot = index
         half = position
@@ -735,16 +746,16 @@ class Containers:
             if _storage_window_domain(block_name) is not None and self.packets.protocol.number == 2225:
                 self._storage_block_replaced = False
 
-                if block_name == _ENDER_CHEST:
+                if block_name in (_ENDER_CHEST, _UNDYED_SHULKER_BOX):
                     opening_id = self._blocks.observed_block(window.position).runtime_id
 
-                    def observe_ender(block):
+                    def observe_storage(block):
                         if block is not None and (block.is_air is True or (
                             block.runtime_id is not None and block.runtime_id != opening_id
                         )):
                             self._storage_block_replaced = True
 
-                    self._watch_block_observation(window.position, observe_ender)
+                    self._watch_block_observation(window.position, observe_storage)
                 else:
                     def observe_target(current_name):
                         if current_name is not None and current_name != block_name:
@@ -809,7 +820,9 @@ class Containers:
                         self.inventory._set_cursor_window(None)
                     if self._window_slot_count == 54 and self._window_chest_halves is not None:
                         self._window_chest_pair_changed = True
-                    if self._window_slot_count == 27 and self._tracks_ender_chest(window):
+                    if (self._window_slot_count == 27
+                            and self._window_open_block_name in (_ENDER_CHEST, _UNDYED_SHULKER_BOX)
+                            and self._storage_block_replaced is not None):
                         self._storage_block_replaced = True
                     self._layout_token = object()
                     self._window_slot_count = count
@@ -1753,6 +1766,7 @@ class Containers:
         _on_unconfirmed: Callable[[], None] | None = None,
         _range_window_current: Callable[[], bool] | None = None,
         _before_range_write: Callable[[int], None] | None = None,
+        _on_shulker_confirmed: Callable[[int, object], None] | None = None,
     ):
         window = self.window
         equipment = window is not None and window.container_type == "HORSE"
@@ -1772,13 +1786,18 @@ class Containers:
         observed_slot_count = self._observed_window_slot_count(window)
         opening_pair = self._observed_paired_chest_halves(window)
         tracked_ender = self._tracks_ender_chest(window)
+        tracked_shulker = self._tracks_storage_block(window, _UNDYED_SHULKER_BOX)
+        shulker_range = block_container == _SHULKER_CONTAINER and _on_shulker_confirmed is not None
         if (self._ordinary_chest_replaced()
                 or (opening_pair is not None and not self._paired_chest_window_is_current(window))
-                or (tracked_ender and not self._ender_window_is_current(window))):
+                or (tracked_ender and not self._ender_window_is_current(window))
+                or (tracked_shulker and self._storage_block_replaced)):
             if _range_window_current is not None:
                 raise _InventoryMoveNotSubmitted("window_changed")
             if _expected_slots is not None:
                 return None
+            if tracked_shulker and self._storage_block_replaced:
+                raise RuntimeError("the target block no longer matches the active window")
             raise RuntimeError("container transfer endpoint changed before submission")
         if _expected_slot_count is not None and observed_slot_count != _expected_slot_count:
             raise RuntimeError("container slot count changed before transfer")
@@ -1814,7 +1833,9 @@ class Containers:
             if observed_slot_count != strict_slot_count:
                 raise RuntimeError("the active entity container has an unsupported slot count")
         if block_container is not None and (
-            block_container not in ("LEVEL_ENTITY_CONTAINER", "BARREL_CONTAINER")
+            (block_container not in ("LEVEL_ENTITY_CONTAINER", "BARREL_CONTAINER") and not (
+                shulker_range and self._storage_window_is_current(window, _UNDYED_SHULKER_BOX)
+            ))
             or window.container_type != "CONTAINER" or window.position is None
         ):
             raise RuntimeError("no matching observed block container window")
@@ -1845,8 +1866,8 @@ class Containers:
             container_name = _HORSE_EQUIP_CONTAINER
         elif donkey:
             container_name = "LEVEL_ENTITY_CONTAINER"
-        elif shulker:
-            container_name = "SHULKER_BOX_CONTAINER"
+        elif shulker or shulker_range:
+            container_name = _SHULKER_CONTAINER
             strict_slot_count = 27
         else:
             container_name = block_container or self._container_slot_name(window, chest_slot)
@@ -1994,8 +2015,11 @@ class Containers:
         observed_quantities: dict[_TransferEndpoint, int] = {}
         observed_changes: dict[_TransferEndpoint, object] = {}
         observed_player = None
-        ender_range = tracked_ender and _range_window_current is not None
-        protect_range_observations = ender_range or (_range_window_current is not None and entity_container is not None)
+        original_shulker_observation = None
+        fresh_shulker = False
+        shulker_conflicted = False
+        exclusive_range = shulker_range or (tracked_ender and _range_window_current is not None)
+        protect_range_observations = exclusive_range or (_range_window_current is not None and entity_container is not None)
         brewing_slot_changed = False
         equipment_overlap = False
 
@@ -2003,11 +2027,26 @@ class Containers:
             nonlocal equipment_overlap
             equipment_overlap = True
 
+        def mark_shulker_overlap():
+            nonlocal shulker_conflicted
+            pending = self.inventory._pending_requests.get(request_id)
+            # The write hook revalidates queued slots. A send failure can remove a submitted request first.
+            if pending is None or pending.submitted:
+                shulker_conflicted = True
+                _on_unconfirmed()
+
+        on_range_overlap = mark_shulker_overlap if shulker_range else _on_unconfirmed
+
         def observe_pending_slot(endpoint, current):
-            nonlocal brewing_slot_changed, observed_player
-            if ender_range and endpoint == player_endpoint:
+            nonlocal brewing_slot_changed, observed_player, original_shulker_observation, fresh_shulker
+            if exclusive_range and endpoint == player_endpoint:
                 # A server description can repeat the pre-request value.
                 observed_player = current if _valid_transfer_stack(current) else None
+            elif shulker_range and endpoint == chest_endpoint:
+                # A reopened box can establish freshness without describing the old window.
+                fresh_shulker = _valid_transfer_stack(current)
+                if window_is_current():
+                    original_shulker_observation = current
             original = original_player if endpoint == player_endpoint else original_chest
             if equipment:
                 if endpoint in observed_changes:
@@ -2023,7 +2062,7 @@ class Containers:
                 # to the endpoint, including A -> B -> A, cannot be one echo.
                 if endpoint in observed_changes:
                     if not _same_slot(observed_changes[endpoint], current):
-                        _on_unconfirmed()
+                        on_range_overlap()
                         observed_changes[endpoint] = current
                 elif not _same_slot(original, current):
                     observed_changes[endpoint] = current
@@ -2063,6 +2102,7 @@ class Containers:
                     and not self._ordinary_chest_replaced()
                     and (opening_pair is None or self._paired_chest_window_is_current(window))
                     and (not tracked_ender or self._ender_window_is_current(window))
+                    and (not tracked_shulker or self._storage_window_is_current(window, _UNDYED_SHULKER_BOX))
                     and (entity_container is None or
                          (self._entity_container is entity_container and entity_container.is_visible())))
 
@@ -2129,6 +2169,52 @@ class Containers:
                     return
             self._unconfirmed_transfer_slots.add(chest_slot)
             self.inventory._unconfirmed_transfer_slots.add(player_slot)
+
+        def apply_shulker(response):
+            if response.result.name != "SUCCESS":
+                return
+            own = self.inventory._pending_requests[request_id]
+            for group in response.containers or ():
+                if group.full_container_name.name.name != container_name or group.full_container_name.dynamic_id is not None:
+                    continue
+                for slot in group.slots:
+                    index = int(slot.slot)
+                    if index != chest_slot and slot.requested_slot == index and 0 <= index < observed_slot_count:
+                        self._mark_late_container_overlap(block_endpoint, index, halves=None, except_request=own)
+
+            # The request owns only its two endpoints. Extra player corrections
+            # can report overlap through Inventory without rewriting other slots.
+            chest_reply = _exchange_receipt(response, (container_name,), chest_slot)
+            player_reply = _exchange_receipt(response, (player_name,), player_slot)
+            current_window = window_is_current()
+            chest_now = self._slots.get(chest_slot) if current_window else original_shulker_observation
+            player_now = self.inventory.slots.get(player_slot)
+            fresh_player = observed_player is not None and _same_slot(player_now, observed_player)
+            if not shulker_conflicted and chest_reply is not None and player_reply is not None:
+                chest_delta = int(chest_reply.amount) - int(original_chest.stack_size)
+                player_delta = int(player_reply.amount) - int(original_player.stack_size)
+                moved = chest_delta if into_container else player_delta
+                if 0 < moved <= amount and chest_delta + player_delta == 0:
+                    chest_after = _response_item(b, original_chest, source, chest_reply)
+                    player_after = _response_item(b, original_player, source, player_reply)
+                    chest_observed = original_shulker_observation is not None or (
+                        current_window and not _same_slot(chest_now, original_chest)
+                    )
+                    player_observed = fresh_player or not _same_slot(player_now, original_player)
+                    if ((not chest_observed or _same_slot(chest_now, chest_after))
+                            and (not player_observed or _same_slot(player_now, player_after))):
+                        before = {} if current_window and self._slot_observers else None
+                        if current_window and not chest_observed:
+                            self._write_window_correction(chest_slot, chest_after, before)
+                        if not player_observed:
+                            self.inventory._set_slot(player_slot, player_after)
+                        _on_shulker_confirmed(moved, chest_reply if into_container else player_reply)
+                        self._notify_slot_changes(window, before)
+                        return
+            if not fresh_shulker:
+                self._mark_transfer_slot_unconfirmed(chest_slot, block_endpoint, window_current=current_window)
+            if not fresh_player:
+                self.inventory._unconfirmed_transfer_slots.add(player_slot)
 
         def apply(response):
             # A reply can correct other slots as well as the action's endpoints.
@@ -2265,7 +2351,8 @@ class Containers:
                 try:
                     if entity_container is not None:
                         entity_container.require_visible()
-                    if self.window is window and self._ordinary_chest_replaced():
+                    if self.window is window and (self._ordinary_chest_replaced()
+                                                  or (tracked_shulker and self._storage_block_replaced)):
                         raise RuntimeError("the target block no longer matches the active window")
                     if not window_is_current():
                         raise RuntimeError("container transfer endpoint changed before submission")
@@ -2295,7 +2382,7 @@ class Containers:
                         stop_watching()
                 return
             check_range_window()
-            if ender_range and self.inventory._has_submitted_request(
+            if exclusive_range and self.inventory._has_submitted_request(
                 endpoints, except_request=self.inventory._pending_requests[request_id],
             ):
                 raise _InventoryMoveNotSubmitted("unconfirmed")
@@ -2336,11 +2423,12 @@ class Containers:
                           or (block_endpoint is not None and block_endpoint.ender_session is not None))
         try:
             return await self.inventory._request_item_stack(
-                request, apply_equipment if equipment else apply, timeout=timeout, queued=_queued, before_send=before_send,
+                request, apply_equipment if equipment else apply_shulker if shulker_range else apply,
+                timeout=timeout, queued=_queued, before_send=before_send,
                 _endpoints=endpoints, _range_step=_expected_slots is not None,
-                _wait_for=blockers, _on_unconfirmed=mark_equipment_overlap if equipment else _on_unconfirmed,
+                _wait_for=blockers, _on_unconfirmed=mark_equipment_overlap if equipment else on_range_overlap,
                 _on_slot_observed=observe_pending_slot if equipment or brewing or _on_unconfirmed is not None else None,
-                _at_write=before_write if check_at_write else None, _exclusive_exchange=ender_range,
+                _at_write=before_write if check_at_write else None, _exclusive_exchange=exclusive_range,
             )
         finally:
             if stop_watching is not None:

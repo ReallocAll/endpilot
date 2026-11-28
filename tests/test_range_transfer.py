@@ -19,6 +19,8 @@ from test_container_take import item
 
 CHEST = "LEVEL_ENTITY_CONTAINER"
 BARREL = "BARREL_CONTAINER"
+SHULKER = "SHULKER_BOX_CONTAINER"
+UNDYED_SHULKER = "minecraft:undyed_shulker_box"
 PLAYER = "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
 PAPER = 1230
 SNOWBALL = 1231
@@ -111,7 +113,7 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
     def player_slot(self, index, stack):
         self.set_slot(self.b.ContainerID.INVENTORY, index, stack)
 
-    def reply(self, request, corrections=(), *, verdict="SUCCESS"):
+    def reply(self, request, corrections=(), *, verdict="SUCCESS", adjust=None):
         b = self.b
         containers = [b.ItemStackResponseContainerInfo(
             full_container_name=b.FullContainerName(name=b.ContainerEnumName[side], dynamic_id=None),
@@ -121,6 +123,8 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
                 custom_name=b.RedactableString(unredacted_string="", redacted_string=None), durability_correction=0,
             )],
         ) for side, slot, amount, net_id in corrections]
+        if adjust is not None:
+            adjust(containers)
         self.emit(b.ItemStackResponsePacket(responses=[b.ItemStackResponseInfo(
             client_request_id=request.client_request_id, result=b.ItemStackNetResult[verdict],
             containers=containers or None,
@@ -1414,7 +1418,7 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_transfers_across_multiple_sources_merge_before_empty_in_both_directions(self):
         original_send = self.stream.send
-        for block, address in (("minecraft:chest", CHEST), ("minecraft:barrel", BARREL)):
+        for block, address in (("minecraft:chest", CHEST), ("minecraft:barrel", BARREL), (UNDYED_SHULKER, SHULKER)):
             with self.subTest(block=block):
                 self.stream.send = original_send
                 self.stream.sent.clear()
@@ -1448,6 +1452,416 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
                           self.bot.container_slots[2].stack_size, self.bot.inventory_slots[10].stack_size), (7, 64, 31, 4))
         self.assertEqual([self.action_addresses(request) for request in self.outgoing()],
                          [(address, PLAYER)] * 3 + [(PLAYER, address)] * 3)
+
+    async def test_undyed_shulker_whole_range_waits_for_full_layout_and_uses_both_domains(self):
+        self.open_chest(self.stack(PAPER, 5, 31), position=EAST)
+        self.observe_block(UNDYED_SHULKER, EAST)
+        self.player_slot(9, self.stack(PAPER, 10, 41))
+        self.assertEqual(await self.transfer(1), RangeTransferResult(1, (), "unobserved"))
+        self.open_chest(self.stack(PAPER, 5, 31), width=26, position=EAST)
+        with self.assertRaisesRegex(RuntimeError, "undyed shulker box must report all 27 slots"):
+            await self.transfer(1)
+        self.open_chest(width=None, position=EAST)
+        pending = self.hold_requests()
+        moving = self.start(transfer_item(self.bot, direction="take", item="minecraft:paper", count=2))
+        await asyncio.sleep(0)
+        self.assertFalse(moving.done())
+        self.assertEqual(self.outgoing(), [])
+        self.content(self.stack(PAPER, 5, 31), width=27)
+        took = await asyncio.wait_for(pending.get(), 1)
+        self.assertEqual(self.action_addresses(took), (SHULKER, PLAYER))
+        self.assertEqual(self.action(took), (0, 9, 2, 31, 41))
+        self.reply(took, [(SHULKER, 0, 3, 31), (PLAYER, 9, 12, 41)])
+        self.assertEqual((await moving).confirmed_count, 2)
+        moving = self.start(transfer_item(self.bot, direction="put", item="minecraft:paper", count=2))
+        put = await asyncio.wait_for(pending.get(), 1)
+        self.assertEqual(self.action_addresses(put), (PLAYER, SHULKER))
+        self.assertEqual(self.action(put), (9, 0, 2, 41, 31))
+        self.reply(put, [(PLAYER, 9, 10, 41), (SHULKER, 0, 5, 31)])
+        self.assertEqual((await moving).confirmed_count, 2)
+
+    async def test_undyed_shulker_at_write_rejects_replacement_close_and_same_id_reopen(self):
+        send = self.stream.send
+        for change in ("recolor", "unknown", "width", "close_requested", "reopen"):
+            with self.subTest(change=change):
+                self.observe_block(UNDYED_SHULKER)
+                self.open_chest(self.stack(PAPER, 5, 31))
+                self.player_slot(9, self.stack())
+                closing = None
+                close_sent = asyncio.Event()
+
+                async def before_write(packet, **kwargs):
+                    nonlocal closing
+                    if not isinstance(packet, self.b.ItemStackRequestPacket):
+                        await send(packet, **kwargs)
+                        if isinstance(packet, self.b.ContainerClosePacket):
+                            close_sent.set()
+                        return
+                    if change == "recolor":
+                        self.observe_block("minecraft:red_shulker_box")
+                        self.observe_block(UNDYED_SHULKER)
+                    elif change == "unknown":
+                        self.observe_block(None, runtime_id=123456789)
+                        self.observe_block(UNDYED_SHULKER)
+                    elif change == "width":
+                        self.content(width=26)
+                        self.content(self.stack(PAPER, 5, 31), width=27)
+                    elif change == "close_requested":
+                        closing = self.start(self.bot.close_container(timeout=1))
+                        await asyncio.wait_for(close_sent.wait(), 1)
+                    else:
+                        self.emit(self.b.ContainerClosePacket(container_id=2, container_type=self.b.ContainerType.CONTAINER))
+                        self.open_chest(self.stack(PAPER, 5, 31))
+                    await send(packet, **kwargs)
+
+                with patch.object(self.stream, "send", before_write):
+                    self.assertEqual(await self.transfer(1, chest=range(1), player=range(9, 10)),
+                                     RangeTransferResult(1, (), "window_changed"))
+                self.assertEqual(self.outgoing(), [])
+                if change != "reopen":
+                    self.assertEqual((await self.transfer(1)).stop_reason, "window_changed")
+                if closing is not None:
+                    self.emit(self.b.ContainerClosePacket(container_id=2, container_type=self.b.ContainerType.CONTAINER))
+                    await closing
+
+    async def test_undyed_shulker_late_reply_preserves_same_value_and_reopened_observations(self):
+        pending = self.hold_requests()
+        for direction, chest_after, player_after in (("take", 4, 11), ("put", 6, 9)):
+            for new_position, player_observation, missing in (
+                (POSITION, "same", None), (EAST, "full", None), (EAST, "different", None), (EAST, None, None),
+                (POSITION, "same", SHULKER), (POSITION, "same", PLAYER), (EAST, None, PLAYER),
+            ):
+                with self.subTest(direction=direction, new_position=new_position,
+                                  player_observation=player_observation, missing=missing):
+                    self.observe_block(UNDYED_SHULKER)
+                    self.open_chest(self.stack(PAPER, 5, 31))
+                    self.player_slot(9, self.stack(PAPER, 10, 41))
+                    moving = self.start(self.transfer(1, direction=direction, chest=range(1), player=range(9, 10)))
+                    request = await asyncio.wait_for(pending.get(), 1)
+                    self.observe_block(UNDYED_SHULKER, new_position)
+                    self.open_chest(self.stack(PAPER, 7, 51), position=new_position)
+                    newer = 20 if player_observation == "different" else 10
+                    if player_observation == "full":
+                        slots = [self.stack() for _ in range(9)] + [self.stack(PAPER, newer, 41)]
+                        self.content(*slots, width=36, inventory_id=self.b.ContainerID.INVENTORY, name=PLAYER)
+                    elif player_observation is not None:
+                        self.player_slot(9, self.stack(PAPER, newer, 41))
+                    receipt = [(SHULKER, 0, chest_after, 31), (PLAYER, 9, player_after, 41)]
+                    self.reply(request, [row for row in receipt if row[0] != missing])
+                    result = await moving
+                    confirmed = player_observation is None and missing is None
+                    self.assertEqual((result.steps[0].verdict, result.steps[0].confirmed, result.stop_reason),
+                                     ("SUCCESS", 1, "complete") if confirmed else ("SUCCESS", None, "unconfirmed"))
+                    self.assertEqual(self.bot.container_slots[0].stack_size, 7)
+                    self.assertEqual(self.bot.inventory_slots[9].stack_size, player_after if confirmed else newer)
+                    if missing is not None and player_observation is not None:
+                        # Neither the new physical box observation nor the refreshed main slot loses its evidence.
+                        retry = self.start(self.transfer(1, direction="put", chest=range(1), player=range(9, 10)))
+                        following = await asyncio.wait_for(pending.get(), 1)
+                        self.assertEqual(self.action(following), (9, 0, 1, 41, 51))
+                        self.reply(following, [(PLAYER, 9, newer - 1, 41), (SHULKER, 0, 8, 51)])
+                        self.assertEqual((await retry).confirmed_count, 1)
+                    elif missing == PLAYER:
+                        self.assertEqual(await self.transfer(1, direction="put", chest=range(1), player=range(9, 10)),
+                                         RangeTransferResult(1, (), "unconfirmed"))
+
+    async def test_undyed_shulker_requires_two_strict_receipts_for_updates_and_progress(self):
+        self.observe_block(UNDYED_SHULKER)
+        pending = self.hold_requests()
+        for issue in ("dynamic_id", "requested_slot", "missing_target_id", "zero_target_id", "nonconserving", None):
+            with self.subTest(issue=issue):
+                self.open_chest(self.stack(PAPER, 5, 31))
+                self.player_slot(9, self.stack())
+                moving = self.start(self.transfer(1, chest=range(1), player=range(9, 10)))
+                request = await asyncio.wait_for(pending.get(), 1)
+
+                def adjust(groups):
+                    if issue == "dynamic_id":
+                        groups[0].full_container_name = self.b.FullContainerName(
+                            name=self.b.ContainerEnumName[SHULKER], dynamic_id=7,
+                        )
+                    elif issue == "requested_slot":
+                        slot, = groups[0].slots
+                        slot.requested_slot = 1
+                        groups[0].slots = [slot]
+
+                received = 2 if issue == "nonconserving" else 1
+                target_net_id = None if issue == "missing_target_id" else 0 if issue == "zero_target_id" else 41
+                self.reply(request, [(SHULKER, 0, 4, 31), (PLAYER, 9, received, target_net_id)], adjust=adjust)
+                outcome = await moving
+                self.assertEqual((outcome.steps[0].verdict, outcome.steps[0].confirmed, outcome.stop_reason),
+                                 ("SUCCESS", 1, "complete") if issue is None else ("SUCCESS", None, "unconfirmed"))
+                self.assertEqual(self.bot.container_slots[0].stack_size, 4 if issue is None else 5)
+                player = self.bot.inventory_slots[9]
+                self.assertEqual((player.stack_size, player.net_id_variant or 0), (1, 41) if issue is None else (0, 0))
+                if issue is not None:
+                    self.assertEqual(await self.transfer(1, chest=range(1), player=range(9, 10)),
+                                     RangeTransferResult(1, (), "unconfirmed"))
+
+    async def test_undyed_shulker_repeated_original_contents_are_fresh_but_a_matching_echo_confirms(self):
+        self.observe_block(UNDYED_SHULKER)
+        pending = self.hold_requests()
+        for packet, observed in (("slot", 5), ("full", 5), ("slot", 4), (None, None)):
+            with self.subTest(packet=packet, observed=observed):
+                self.open_chest(self.stack(PAPER, 5, 31))
+                self.player_slot(9, self.stack())
+                moving = self.start(self.transfer(1, chest=range(1), player=range(9, 10)))
+                request = await asyncio.wait_for(pending.get(), 1)
+                if packet == "slot":
+                    self.set_slot(2, 0, self.stack(PAPER, observed, 31))
+                elif packet == "full":
+                    self.content(self.stack(PAPER, observed, 31), width=27)
+                self.reply(request, [(SHULKER, 0, 4, 31), (PLAYER, 9, 1, 41)])
+                outcome = await moving
+                self.assertEqual((outcome.steps[0].confirmed, outcome.stop_reason),
+                                 (None, "unconfirmed") if observed == 5 else (1, "complete"))
+                self.assertEqual(self.bot.container_slots[0].stack_size, 5 if observed == 5 else 4)
+                self.assertEqual(self.bot.inventory_slots[9].stack_size, 0 if observed == 5 else 1)
+
+    async def test_undyed_shulker_old_additional_main_correction_protects_new_stack_and_reports_overlap(self):
+        self.observe_block(UNDYED_SHULKER)
+        pending = self.hold_requests()
+        for cancelled in (False, True):
+            with self.subTest(cancelled=cancelled):
+                self.open_chest(self.stack(PAPER, 5, 31), self.stack(DIAMOND, 7, 32))
+                self.player_slot(9, self.stack())
+                self.player_slot(10, self.stack(PAPER, 1, 42))
+                old = self.start(self.transfer(1, chest=range(1), player=range(9, 10)))
+                before = await asyncio.wait_for(pending.get(), 1)
+                if cancelled:
+                    old.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await old
+                self.open_chest(self.stack(PAPER, 5, 31), self.stack(DIAMOND, 7, 32))
+                self.player_slot(10, self.stack(DIAMOND, 2, 43))
+                newer = self.start(self.transfer(1, item_name="minecraft:diamond", chest=range(1, 2), player=range(10, 11)))
+                after = await asyncio.wait_for(pending.get(), 1)
+
+                self.reply(before, [(SHULKER, 0, 4, 31), (PLAYER, 9, 1, 51), (PLAYER, 10, 0, None)])
+                if not cancelled:
+                    self.assertEqual((await old).confirmed_count, 1)
+                current = self.bot.inventory_slots[10]
+                self.assertEqual((current.id, current.stack_size, current.net_id_variant), (DIAMOND, 2, 43))
+                self.reply(after, [(SHULKER, 1, 6, 32), (PLAYER, 10, 3, 43)])
+                outcome = await newer
+                self.assertEqual((outcome.steps[0].confirmed, outcome.stop_reason), (None, "unconfirmed"))
+
+    async def test_undyed_shulker_additional_correction_overlap_starts_at_write(self):
+        self.observe_block(UNDYED_SHULKER)
+        pending = self.hold_requests()
+        send = self.stream.send
+        for timing, observed in (("before", 2), ("after", 2), ("before", 4)):
+            with self.subTest(timing=timing, observed=observed):
+                self.open_chest(self.stack(PAPER, 5, 31), self.stack(DIAMOND, 7, 32))
+                self.player_slot(9, self.stack())
+                self.player_slot(10, self.stack(DIAMOND, 2, 43))
+                old = self.start(self.transfer(1, chest=range(1), player=range(9, 10)))
+                before = await asyncio.wait_for(pending.get(), 1)
+                self.open_chest(self.stack(PAPER, 5, 31), self.stack(DIAMOND, 7, 32))
+                entered, release = asyncio.Event(), asyncio.Event()
+
+                async def gate_write(packet, **kwargs):
+                    if isinstance(packet, self.b.ItemStackRequestPacket):
+                        entered.set()
+                        await release.wait()
+                    await send(packet, **kwargs)
+
+                with patch.object(self.stream, "send", gate_write):
+                    newer = self.start(self.transfer(1, item_name="minecraft:diamond", chest=range(1, 2),
+                                                     player=range(10, 11)))
+                    await asyncio.wait_for(entered.wait(), 1)
+                    self.assertTrue(pending.empty())
+                    if timing == "after":
+                        release.set()
+                        written = await asyncio.wait_for(pending.get(), 1)
+
+                    self.reply(before, [(SHULKER, 0, 4, 31), (PLAYER, 9, 1, 51), (PLAYER, 10, 2, 43)])
+                    self.player_slot(10, self.stack(DIAMOND, observed, 43))
+                    self.assertEqual((await old).confirmed_count, 1)
+                    release.set()
+
+                    if observed != 2:
+                        with self.assertRaisesRegex(RuntimeError, "container transfer slots changed before submission"):
+                            await newer
+                        self.assertTrue(pending.empty())
+                        expected_slots = (7, 4)
+                    else:
+                        if timing == "before":
+                            written = await asyncio.wait_for(pending.get(), 1)
+                        self.assertEqual(self.action(written), (1, 10, 1, 32, 43))
+                        self.reply(written, [(SHULKER, 1, 6, 32), (PLAYER, 10, 3, 43)])
+                        outcome = await newer
+                        expected = (1, "complete") if timing == "before" else (None, "unconfirmed")
+                        self.assertEqual((outcome.steps[0].confirmed, outcome.stop_reason), expected)
+                        expected_slots = (6, 3) if timing == "before" else (7, 2)
+                    self.assertEqual((self.bot.container_slots[1].stack_size,
+                                      self.bot.inventory_slots[10].stack_size), expected_slots)
+
+    async def test_undyed_shulker_preserves_send_error_before_and_after_submission(self):
+        self.observe_block(UNDYED_SHULKER)
+        send = self.stream.send
+        for submitted in (False, True):
+            with self.subTest(submitted=submitted):
+                self.open_chest(self.stack(PAPER, 5, 31))
+                self.player_slot(9, self.stack())
+                reset = ConnectionResetError("test transport reset")
+                send_task = None
+
+                async def reset_send(packet, **kwargs):
+                    nonlocal send_task
+                    if not isinstance(packet, self.b.ItemStackRequestPacket):
+                        return await send(packet, **kwargs)
+                    send_task = asyncio.current_task()
+                    if submitted:
+                        await send(packet, **kwargs)
+                    raise reset
+
+                with patch.object(self.stream, "send", reset_send):
+                    try:
+                        with self.assertRaises(ConnectionResetError) as caught:
+                            await asyncio.wait_for(self.transfer(1, chest=range(1), player=range(9, 10), timeout=10), 2)
+                    finally:
+                        if send_task is not None and send_task.done():
+                            self.assertIsNone(send_task.exception())
+
+                self.assertIs(caught.exception, reset)
+                self.assertTrue(send_task.done())
+                self.assertEqual(len(self.outgoing()), int(submitted))
+                request_id = self.outgoing()[0].client_request_id.raw_id if submitted else None
+                self.assertEqual(reset.transfer_progress, RangeTransferResult(
+                    1, (RangeTransferStep(0, 9, 1, None, request_id, None),), "unconfirmed",
+                ))
+                self.assertFalse(self.bot._inventory._pending_requests)
+                self.assertEqual((self.bot.container_slots[0].stack_size, self.bot.inventory_slots[9].stack_size), (5, 0))
+
+    async def test_undyed_shulker_cancelled_range_reserves_physical_box_and_player_slot_independently(self):
+        self.observe_block(UNDYED_SHULKER)
+        self.open_chest(self.stack(PAPER, 5, 31))
+        self.player_slot(9, self.stack(PAPER, 62, 41))
+        self.player_slot(10, self.stack())
+        self.player_slot(11, self.stack())
+        pending = self.hold_requests()
+        moving = self.start(self.transfer(5, chest=range(1), player=range(9, 11)))
+        merged = await asyncio.wait_for(pending.get(), 1)
+        self.reply(merged, [(SHULKER, 0, 3, 31), (PLAYER, 9, 64, 41)])
+        written = await asyncio.wait_for(pending.get(), 1)
+        self.assertEqual(self.action(written), (0, 10, 3, 31, 0))
+        moving.cancel()
+        with self.assertRaises(asyncio.CancelledError) as stopped:
+            await moving
+        progress = stopped.exception.transfer_progress
+        self.assertEqual((progress.stop_reason, progress.confirmed_count), ("cancelled", 2))
+        self.assertEqual((progress.steps[-1].request_id, progress.steps[-1].confirmed),
+                         (written.client_request_id.raw_id, None))
+        self.open_chest(self.stack(PAPER, 8, 51))
+        self.assertEqual((await self.transfer(1, chest=range(1), player=range(11, 12))).stop_reason, "unconfirmed")
+        self.observe_block(UNDYED_SHULKER, EAST)
+        self.open_chest(self.stack(PAPER, 7, 52), position=EAST)
+        self.assertEqual((await self.transfer(1, chest=range(1), player=range(10, 11))).stop_reason, "unconfirmed")
+        independent = self.start(self.transfer(1, chest=range(1), player=range(11, 12)))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.reply(written, [(SHULKER, 0, 0, None), (PLAYER, 10, 3, 61)])
+        self.assertEqual(self.bot.container_slots[0].stack_size, 7)
+        self.assertEqual(self.bot.inventory_slots[10].stack_size, 3)
+        self.reply(request, [(SHULKER, 0, 6, 52), (PLAYER, 11, 1, 62)])
+        self.assertEqual((await independent).confirmed_count, 1)
+        self.assertEqual(progress.confirmed_count, 2)
+
+    async def test_undyed_shulker_late_additional_correction_matches_only_the_same_physical_slot(self):
+        pending = self.hold_requests()
+        for position in (POSITION, EAST):
+            with self.subTest(position=position):
+                self.observe_block(UNDYED_SHULKER)
+                self.open_chest(self.stack(PAPER, 5, 31), self.stack(PAPER, 7, 32))
+                self.player_slot(9, self.stack())
+                self.player_slot(10, self.stack())
+                old = self.start(self.transfer(1, chest=range(1), player=range(9, 10)))
+                before = await asyncio.wait_for(pending.get(), 1)
+                self.observe_block(UNDYED_SHULKER, position)
+                self.open_chest(self.stack(PAPER, 5, 31), self.stack(PAPER, 7, 32), position=position)
+                new = self.start(self.transfer(1, chest=range(1, 2), player=range(10, 11)))
+                after = await asyncio.wait_for(pending.get(), 1)
+                self.reply(before, [(SHULKER, 0, 4, 31), (PLAYER, 9, 1, 51), (SHULKER, 1, 2, 32)])
+                self.assertEqual((await old).confirmed_count, 1)
+                self.assertEqual([self.bot.container_slots[i].stack_size for i in range(2)], [5, 7])
+                self.reply(after, [(SHULKER, 1, 6, 32), (PLAYER, 10, 1, 52)])
+                newest = await new
+                if position == POSITION:
+                    self.assertEqual((newest.stop_reason, newest.steps[0].confirmed), ("unconfirmed", None))
+                else:
+                    self.assertEqual((newest.stop_reason, newest.steps[0].confirmed), ("complete", 1))
+
+    async def test_undyed_shulker_ranges_interlock_with_exact_inside_and_main_in_both_orders(self):
+        self.observe_block(UNDYED_SHULKER)
+        pending = self.hold_requests()
+
+        def other(kind):
+            if kind == "exact":
+                return self.bot.take_from_container(0, 9, 1, timeout=.05)
+            if kind == "inside":
+                return self.within_chest(1, source=range(1), destination=range(1, 2))
+            return self.bot.move_inventory_item(9, 10, 1)
+
+        for kind, corrections in (
+            ("exact", [(SHULKER, 0, 4, 31), (PLAYER, 9, 11, 41)]),
+            ("inside", [(SHULKER, 0, 4, 31), (SHULKER, 1, 1, 51)]),
+            ("main", [(PLAYER, 9, 9, 41), (PLAYER, 10, 1, 52)]),
+        ):
+            for range_first in (False, True):
+                with self.subTest(kind=kind, range_first=range_first):
+                    self.open_chest(self.stack(PAPER, 5, 31))
+                    self.player_slot(9, self.stack(PAPER, 10, 41))
+                    self.player_slot(10, self.stack())
+
+                    def ranged():
+                        return self.transfer(1, chest=range(1), player=range(9, 10))
+
+                    incumbent = self.start(ranged() if range_first else other(kind))
+                    request = await asyncio.wait_for(pending.get(), 1)
+                    if not range_first:
+                        self.assertEqual(await ranged(), RangeTransferResult(1, (), "unconfirmed"))
+                    elif kind == "exact":
+                        with self.assertRaises(TimeoutError):
+                            await other(kind)
+                    elif kind == "inside":
+                        self.assertEqual(await other(kind), RangeTransferResult(1, (), "unconfirmed"))
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                            await other(kind)
+                    self.assertTrue(pending.empty())
+                    self.reply(request, [(SHULKER, 0, 4, 31), (PLAYER, 9, 11, 41)] if range_first else corrections)
+                    outcome = await incumbent
+                    if range_first or kind == "inside":
+                        self.assertEqual(outcome.confirmed_count, 1)
+                    else:
+                        self.assertEqual(outcome.result.name, "SUCCESS")
+
+    async def test_undyed_shulker_range_checks_competing_main_write_after_planning(self):
+        self.observe_block(UNDYED_SHULKER)
+        self.open_chest(self.stack(PAPER, 5, 31))
+        self.player_slot(9, self.stack(PAPER, 10, 41))
+        self.player_slot(10, self.stack())
+        pending = self.hold_requests()
+        send = self.stream.send
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def gate_box(packet, **kwargs):
+            if (isinstance(packet, self.b.ItemStackRequestPacket)
+                    and self.action_addresses(packet.requests[0]) == (SHULKER, PLAYER)):
+                entered.set()
+                await release.wait()
+            await send(packet, **kwargs)
+
+        with patch.object(self.stream, "send", gate_box):
+            moving = self.start(self.transfer(1, chest=range(1), player=range(9, 10)))
+            await asyncio.wait_for(entered.wait(), 1)
+            other = self.start(self.bot.move_inventory_item(9, 10, 1))
+            request = await asyncio.wait_for(pending.get(), 1)
+            release.set()
+            self.assertEqual(await moving, RangeTransferResult(1, (), "unconfirmed"))
+            self.assertEqual(self.outgoing(), [request])
+            self.reply(request, [(PLAYER, 9, 9, 41), (PLAYER, 10, 1, 51)])
+            self.assertEqual((await other).result.name, "SUCCESS")
 
     async def test_keeps_variants_apart_and_skips_an_unknown_destination(self):
         self.open_chest(self.stack(PAPER, 4, 17, user_data=b"plain variant"))
