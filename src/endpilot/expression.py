@@ -1,17 +1,28 @@
 """Packet construction for the connected player's expressive actions."""
 
 from collections.abc import Sequence
+from typing import Literal
 from uuid import UUID
 
 from .skin import Skin, _BLACK_RGBA, _SKIN_WIDTH, _SOLID_SKIN_HEIGHT, _SkinModel, _resource_patch
 
 
-def animation(binding, runtime_id: int, action_name: str, data: float = 0.0, *, source: str | None = None):
+def animation(
+    binding, runtime_id: int, action_name: str, data: float = 0.0, *,
+    source: str | None = None, hand: Literal["mainhand", "offhand"] = "mainhand",
+):
     packet = binding.AnimatePacket
-    return packet(
+    result = packet(
         action=packet.Action[action_name], runtime_id=runtime_id, data=float(data),
         swing_source=None if source is None else binding.ActorSwingSource[source],
     )
+    if hand not in ("mainhand", "offhand"):
+        raise ValueError("hand must be 'mainhand' or 'offhand'")
+    if hand == "offhand":
+        if not hasattr(packet, "hand_slot"):
+            raise ValueError("offhand swings are unavailable on this protocol")
+        result.hand_slot = binding.HandSlot.OFFHAND
+    return result
 
 
 def _serialized_skin(binding, skin_id: str, model: _SkinModel, width: int, height: int, rgba: bytes):

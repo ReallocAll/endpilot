@@ -2572,14 +2572,19 @@ class Entities:
     async def mount(self, movement, inventory, runtime_id: int) -> None:
         await self._use_actor(movement, inventory, runtime_id, hit_height=0.5, interact=True, mounting=True)
 
-    async def swing(self, player_id: int, source: str = "NONE") -> None:
+    async def swing(
+        self, player_id: int, source: str = "NONE", *, hand: Literal["mainhand", "offhand"] = "mainhand",
+    ) -> None:
         """Submit an arm-swing animation; packet submission is not server receipt."""
-        await self.animate(player_id, "SWING", source=source)
+        await self.animate(player_id, "SWING", source=source, hand=hand)
 
-    async def animate(self, player_id: int, action_name: str, data: float = 0.0, *, source: str | None = None) -> None:
+    async def animate(
+        self, player_id: int, action_name: str, data: float = 0.0, *,
+        source: str | None = None, hand: Literal["mainhand", "offhand"] = "mainhand",
+    ) -> None:
         self._require_live()
         b = self.packets.protocol.binding
-        await self.packets.send(animation(b, player_id, action_name, data, source=source))
+        await self.packets.send(animation(b, player_id, action_name, data, source=source, hand=hand))
 
     async def _use_actor(self, movement, inventory, runtime_id: int, *,
                          hit_height: float = 0.5, interact: bool, mounting: bool = False, hit_pos=None,

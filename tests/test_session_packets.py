@@ -231,6 +231,50 @@ class SessionExpressionTests(unittest.IsolatedAsyncioTestCase):
                     await bot.change_skin("empty", [])
                 self.assertEqual(len(wire.sent), before + 2)
 
+    async def test_explicit_swing_hand_preserves_default_bytes_and_positional_source(self):
+        bot, wire, _ = await self._connect(2225)
+        binding = bot.protocol.binding
+        beginning = len(wire.sent)
+        self.assertIsNone(await bot.swing())
+        self.assertIsNone(await bot.swing(hand="mainhand"))
+        self.assertIsNone(await bot.swing("NONE", hand="offhand"))
+        self.assertIsNone(await bot.swing("MINE", hand="offhand"))
+        default, main, off, mine = wire.sent[beginning:]
+        default, main, off = map(bot.protocol.encode, (default, main, off))
+        self.assertEqual(default, main)
+        self.assertEqual((off.header, off.body), (main.header, main.body[:-1] + b"\x01"))
+        self.assertEqual(main.body[-1], 0)
+        self.assertEqual((mine.action, mine.runtime_id, mine.swing_source, mine.hand_slot),
+                         (binding.AnimatePacket.Action.SWING, 13, binding.ActorSwingSource.MINE,
+                          binding.HandSlot.OFFHAND))
+
+    async def test_swing_hand_rejections_are_local_and_legacy_mainhand_is_unchanged(self):
+        for version in (2193, 2225):
+            with self.subTest(protocol=version):
+                bot, wire, _ = await self._connect(version)
+                binding = bot.protocol.binding
+                beginning = len(wire.sent)
+                if version == 2193:
+                    self.assertIsNone(await bot.swing())
+                    self.assertIsNone(await bot.swing(hand="mainhand"))
+                    default, main = wire.sent[beginning:]
+                    expected = binding.AnimatePacket(action=binding.AnimatePacket.Action.SWING, runtime_id=13,
+                                                     swing_source=binding.ActorSwingSource.NONE)
+                    self.assertFalse(hasattr(main, "hand_slot"))
+                    self.assertEqual(bot.protocol.encode(default), bot.protocol.encode(expected))
+                    self.assertEqual(bot.protocol.encode(main), bot.protocol.encode(expected))
+                    beginning += 2
+                    with self.assertRaisesRegex(ValueError, "offhand.*protocol"):
+                        await bot.swing(hand="offhand")
+                for hand in (None, True, "OFFHAND", "other"):
+                    with self.subTest(hand=hand), self.assertRaisesRegex(ValueError, "hand must be"):
+                        await bot.swing(hand=hand)
+                with self.assertRaises(TypeError):
+                    await bot.swing("NONE", "mainhand")
+                with self.assertRaises(KeyError):
+                    await bot.swing("not-a-source")
+                self.assertEqual(len(wire.sent), beginning)
+
     async def test_synchronized_position_and_predicted_feet_height(self):
         bot, wire, _ = await self._connect(2225)
         b = wire.protocol.binding

@@ -651,15 +651,27 @@ across dimensions. The unsubscribe function is idempotent. A wait raises
 `TimeoutError` at its deadline or `ConnectionError` when the connection
 ends. Use `timeout=None` to wait without a deadline.
 
-## Observe entity swings
+## Submit and observe entity swings
+
+`await bot.swing()` submits a main-hand swing animation and returns `None`.
+On protocol 2225, use `await bot.swing(hand="offhand")` to select the offhand.
+The positional `source` retains its default of `"NONE"`. Protocol 2193
+accepts the default and explicit main hand. It raises `ValueError` for an
+offhand request. A hand other than `"mainhand"` or `"offhand"` raises
+`ValueError` before packet submission.
+
+Completion means the animation packet was submitted. Use a separate
+observation for any server relay. In a stock BDS 1.26.66.1 air-swing
+comparison, a remote observer received the main-hand animation. The
+offhand observation window contained no matching server animation.
 
 `await bot.wait_for_entity_swing(runtime_id=runtime_id)` waits for the next
 swing for the currently tracked instance of that actor. Omit `runtime_id` to
 observe any received swing. `bot.subscribe_entity_swings(callback, runtime_id=...)`
 delivers the same `EntitySwing` values to a synchronous callback and returns
 an unsubscribe function. A filtered subscription ends when its actor leaves
-view or the dimension changes. An observed swing reports the animation.
-Use separate observations to confirm a hit or damage.
+view or the dimension changes. The event includes the reported hand when the
+packet carries one. Use separate observations to confirm a hit or damage.
 
 ## Observe critical-hit visuals
 

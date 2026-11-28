@@ -3705,11 +3705,15 @@ class Bot:
         await self._entities.attack(self._movement, self._inventory, runtime_id,
                                     hit_height=hit_height)
 
-    async def swing(self, source: str = "NONE") -> None:
-        """Submit a hand swing without attacking; no BDS acceptance is implied."""
+    async def swing(self, source: str = "NONE", *, hand: Literal["mainhand", "offhand"] = "mainhand") -> None:
+        """Submit a swing animation for the selected hand, then return None.
+
+        Offhand requires a protocol with an animation hand slot. Server
+        acceptance and broadcasting are separate observations.
+        """
         if self._entities is None:
             raise RuntimeError("player has not joined")
-        await self._entities.swing(self.player_id, source)
+        await self._entities.swing(self.player_id, source, hand=hand)
 
     async def animate(self, action_name: str, data: float = 0.0) -> None:
         """Submit a protocol-supported animation for this player."""
