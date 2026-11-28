@@ -31,6 +31,7 @@ _COMMAND_BLOCK_MODES = dict(_COMMAND_BLOCK_TYPES.values())
 _LITERAL_PLAYER_NAME = re.compile(r"[A-Za-z0-9_]+(?: +[A-Za-z0-9_]+)*")
 _COMMAND_WORD = re.compile(r"\S+")
 _TARGET_SYMBOLS = (0x00100008, 0x0010000A)
+_BARE_ENTITY_SELECTORS = frozenset(("@s", "@p", "@r", "@a", "@e"))
 _POSITION_SYMBOLS = (0x00100040, 0x00100041)
 _DECIMAL_COORDINATE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
 _COORDINATE_EXPONENT = re.compile(r"[eE][+-]?[0-9]")
@@ -63,7 +64,7 @@ class CommandCompletion:
 # A parameter refers to an enum, target, or three-word position. None also
 # accepts a plain literal name where the existing positional grammar supports one.
 type _EnumRef = tuple[str, ...] | int
-type _CompletionRef = _EnumRef | Literal["@s", "position"] | None
+type _CompletionRef = _EnumRef | Literal["@s", "bare-selector", "position"] | None
 type _CompletionPrefix = tuple[_CompletionRef, ...]
 type _WordPosition = tuple[int, int]
 
@@ -97,6 +98,8 @@ class _CommandAdvertisement:
             return argument == "@s" or all(character.isalnum() or character == "_" for character in argument)
         if ref == "@s":
             return argument == "@s"
+        if ref == "bare-selector":
+            return argument in _BARE_ENTITY_SELECTORS
         return argument in self.enum_values(ref)
 
     def complete_parameters(
@@ -315,9 +318,11 @@ def _chained_groups(packet, record, hard_enums, soft_enum_count: int) -> _Chaine
     for index in dict.fromkeys(record.chained_subcommand_indexes):
         if not 0 <= index < len(packet.chained_subcommands):
             continue
+        group = packet.chained_subcommands[index]
+        native_execute = record.name == "execute" and group.name == "ExecuteChainedOption_0"
         values = packet.chained_subcommand_values
         by_enum = {}
-        for relation in packet.chained_subcommands[index].values:
+        for relation in group.values:
             value_index = relation.sub_command_first_value
             if 0 <= value_index < len(values):
                 by_enum.setdefault(relation.sub_command_second_value, set()).add(values[value_index])
@@ -354,6 +359,17 @@ def _chained_groups(packet, record, hard_enums, soft_enum_count: int) -> _Chaine
                     elif symbol == 0x0010005A:  # Protocol 2225's embedded command parameter.
                         continuation = "command"
                 break
+            # The target symbol is shared with player-only and single-entity
+            # arguments. Widen only these native branches that rejoin their chain.
+            if native_execute and continuation == index and len(rest) in (2, 3):
+                target = rest[-2]
+                origin_branch = len(rest) == 2 and target.name == "origin" and first_values in (("as",), ("at",))
+                entity_branch = (
+                    len(rest) == 3 and not rest[0].optional and target.name == "target" and parameters[1] == ("entity",)
+                    and all(value in ("if", "unless") for value in first_values)
+                )
+                if target.parse_symbol == 0x00100008 and not target.optional and (origin_branch or entity_branch):
+                    parameters[-1] = "bare-selector"
             overloads.append(_ChainedOverload(tuple(parameters), continuation))
         if overloads:
             groups[index] = tuple(overloads)

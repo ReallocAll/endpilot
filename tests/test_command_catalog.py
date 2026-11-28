@@ -527,6 +527,84 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("way pick river f", "f", ())
         query("way pick harbor f", "f", ("finish",))
 
+    async def test_bare_selectors_require_the_advertised_native_execute_branch(self):
+        packet = self.b.AvailableCommandsPacket
+        values = ("at", "if", "entity", "as", "unless", "run", "score", "flow", "fixed")
+        enums = ((0,), (1, 4), (2,), (3,), (5,), (6,), (7,), (8,))
+        at, condition, entity, as_, run, score, _, fixed = (0x00300000 + i for i in range(len(enums)))
+
+        def advertise(*, index=0, target=0x00100008, as_relation=True, native_continuation=True):
+            members = [(0, 0), (1, 1), (4, 1), (5, 4)]
+            if as_relation:
+                members.append((3, 3))
+            execute_group = packet.ChainedSubcommandData(name="ExecuteChainedOption_0", values=[
+                packet.ChainedSubcommandRelationship(sub_command_first_value=value, sub_command_second_value=enum)
+                for value, enum in members
+            ])
+            groups = [packet.ChainedSubcommandData(name="Custom"), execute_group]
+            if index == 0:
+                groups.reverse()
+            continuation = 0x08100000 + (index if native_continuation else 1 - index)
+
+            def branch(symbol, name, secondary=None):
+                params = [packet.ParamData(name="subcommand", parse_symbol=symbol)]
+                if secondary is not None:
+                    params.append(packet.ParamData(name="secondary subcommand", parse_symbol=secondary))
+                params.extend((
+                    packet.ParamData(name=name, parse_symbol=target),
+                    packet.ParamData(name="chainedCommand", parse_symbol=continuation, optional=secondary is not None),
+                ))
+                return packet.OverloadData(is_chaining=True, params=params)
+
+            overloads = [
+                branch(as_, "origin"), branch(at, "origin"), branch(condition, "target", entity),
+                branch(condition, "target", score), self.overload(run, 0x0010005A, chaining=True),
+            ]
+            return packet(
+                enum_values=values, chained_subcommand_values=values,
+                enums=[packet.EnumData(name=f"Choices{number}", values=indices) for number, indices in enumerate(enums)],
+                chained_subcommands=groups,
+                commands=[
+                    packet.CommandData(name="execute", alias_enum=6, chained_subcommand_indexes=(index,),
+                                       overloads=overloads),
+                    packet.CommandData(name="route", alias_enum=-1, chained_subcommand_indexes=(index,),
+                                       overloads=overloads),
+                    packet.CommandData(name="teleport", alias_enum=-1,
+                                       overloads=[self.overload(0x00100008, fixed)]),
+                    packet.CommandData(name="say", alias_enum=-1, overloads=[self.overload(fixed)]),
+                ],
+            )
+
+        await self.join(advertise())
+
+        def query(text, active, expected):
+            with self.subTest(text=text):
+                sent = list(self.wire.sent)
+                self.assertEqual(self.bot.complete_command(text), expected)
+                self.assertEqual(self.bot.complete_command_with_span(text),
+                                 CommandCompletion(len(text) - len(active), len(text), expected))
+                self.assertEqual(self.wire.sent, sent)
+
+        for branch, selector in (("as", "@p"), ("at", "@r"), ("if entity", "@e"), ("unless entity", "@a")):
+            query(f"/execute {branch} {selector} r", "r", ("run",))
+        query("/execute as @p", "@p", ())
+        query("/flow as @r run execute at @e run say f", "f", ("fixed",))
+        for selector in ("@", "@px", "@p[", "@p[r=1]", '"@p"'):
+            query(f"/execute as {selector} r", "r", ())
+        query("/execute if score @e r", "r", ())
+        query("/execute if score @s r", "r", ("run",))
+        query("/route as @a r", "r", ())
+        query("/route as @s r", "r", ("run",))
+        query("/teleport @a f", "f", ())
+        query("/teleport @s f", "f", ("fixed",))
+
+        await self.deliver(advertise(index=1))
+        query("/execute as @a r", "r", ("run",))
+        for replacement in (advertise(target=0x0010000A), advertise(as_relation=False),
+                            advertise(native_continuation=False)):
+            await self.deliver(replacement)
+            query("/execute as @a r", "r", ())
+
     async def test_embedded_arguments_require_a_unique_advertised_command_and_start(self):
         packet = self.b.AvailableCommandsPacket
         values = ("run", "probe", "green", "guard", "test:probe", "shared")

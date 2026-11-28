@@ -97,7 +97,12 @@ argument requires unsupported parsing, such as a selector with filters.
 A complete, unquoted `@s` followed by a separator can fill an advertised target
 argument before the position being completed. For example, `/execute as @s r`
 can return `rotated` and `run`, and `/scoreboard players set @s sq_` uses the
-advertised objective enum. Completion leaves permission checks to the server.
+advertised objective enum. The advertised native `/execute as`, `at`,
+`if entity` and `unless entity` chains also accept complete, unquoted `@p`,
+`@r`, `@a` and `@e` before a separator. For example,
+`/execute as @p run sa` completes the embedded command name at `sa`. These
+selectors let completion move to the next argument. The server resolves
+targets and checks execution permissions.
 
 `bot.complete_command_with_span(text)` returns an immutable
 `endpilot.commands.CommandCompletion` with `start`, `end`, and `tokens`.
