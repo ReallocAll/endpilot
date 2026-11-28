@@ -436,6 +436,11 @@ have their own queries.
 After joining, `bot.world_time` and `bot.weather` return immutable snapshots.
 `world_time.daylight_ticks` is the last reported daylight time. `daytime` and
 `day` give its position in a 24,000-tick day and its zero-based day number.
+`world_time.is_day` follows Mineflayer's fixed time range. It is `True` for
+reported `daytime` values from 0 through 12,999, `False` for the rest of the
+day and `None` when daylight time is unknown. It uses the snapshot's reported
+time without advancing it locally. Check sleep availability and local lighting
+separately.
 `game_ticks_at_join` records the separate game tick sent at login.
 `do_daylight_cycle` reports the server gamerule. Each registered clock in
 `world_time.clocks` has its own name, reported time and `paused` flag.

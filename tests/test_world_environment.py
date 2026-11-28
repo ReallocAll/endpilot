@@ -45,7 +45,7 @@ class WorldEnvironmentTests(unittest.IsolatedAsyncioTestCase):
         self.incoming.put_nowait((b"\xff" if framed else b"") + batch)
 
     async def join(self, *, rain=0, thunder=0, before_start=(), before_spawn=(), initial_difficulty=0, initial_hardcore=False,
-                   generator=0, default_spawn=(0, 32767, 0), dimension=0, clocks=(
+                   generator=0, default_spawn=(0, 32767, 0), dimension=0, initial_time=26345, clocks=(
                        (1, "minecraft:overworld", 26345, False), (2, "test:timer", 538, True),
                    )):
         b = self.binding
@@ -63,7 +63,7 @@ class WorldEnvironmentTests(unittest.IsolatedAsyncioTestCase):
             self.clock_sync((1, 26345, False)),
             *before_start,
             b.StartGamePacket(runtime_id=10, entity_id=11, level_current_time=253,
-                              settings=b.LevelSettings(time=26345, rain_level=rain, lightning_level=thunder,
+                              settings=b.LevelSettings(time=initial_time, rain_level=rain, lightning_level=thunder,
                                                        game_difficulty=b.Difficulty(initial_difficulty),
                                                        is_hardcore=initial_hardcore,
                                                        generator=generator,
@@ -398,6 +398,43 @@ class WorldEnvironmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(paused.do_daylight_cycle, False)
         self.assertEqual(paused.game_ticks_at_join, 253)
         self.assertEqual(before.daylight_ticks, 26345)
+
+    async def test_is_day_uses_last_reported_daytime_across_boundaries_and_rewind(self):
+        b = self.binding
+        await self.join(initial_time=-1, clocks=((2, "test:timer", 1000, False),), before_spawn=(
+            b.GameRulesChangedPacket(rule_data=self.rules(doDaylightCycle=True)),
+        ))
+        unknown = self.bot.world_time
+        self.assertIsNone(unknown.daytime)
+        self.assertIsNone(unknown.is_day)
+        self.assertTrue(unknown.do_daylight_cycle)
+
+        snapshots = []
+        for packet, (ticks, daytime, is_day) in (
+            (b.SetTimePacket(time=12999), (12999, 12999, True)),
+            (self.clock_registry((1, "minecraft:overworld", 13000, False)), (13000, 13000, False)),
+            (self.clock_sync((1, 23999, False)), (23999, 23999, False)),
+            (b.SetTimePacket(time=24000), (24000, 0, True)),
+            (b.SetTimePacket(time=13000), (13000, 13000, False)),
+        ):
+            with self.subTest(ticks=ticks):
+                update = await self.arm(self.bot.wait_for_world_time_update(timeout=1))
+                self.deliver(packet)
+                snapshot = await update
+                self.assertEqual((snapshot.daylight_ticks, snapshot.daytime), (ticks, daytime))
+                self.assertIs(snapshot.is_day, is_day)
+                self.assertEqual(self.bot.world_time, snapshot)
+                snapshots.append(snapshot)
+                if ticks == 12999:
+                    await self.bot.wait_ticks(3)
+                    self.assertEqual(self.bot.world_time.daytime, daytime)
+                    self.assertIs(self.bot.world_time.is_day, True)
+
+        await self.bot.close()
+        await self.join(initial_time=-1, clocks=())
+        self.assertIsNone(self.bot.world_time.is_day)
+        self.assertIsNone(unknown.is_day)
+        self.assertEqual(tuple(snapshot.is_day for snapshot in snapshots), (True, False, False, True, False))
 
     async def test_moon_phase_requires_a_named_overworld_sample(self):
         b = self.binding

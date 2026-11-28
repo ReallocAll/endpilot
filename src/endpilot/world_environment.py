@@ -42,6 +42,12 @@ class WorldTime:
         return None if self.daylight_ticks is None else self.daylight_ticks % _TICKS_PER_DAY
 
     @property
+    def is_day(self) -> bool | None:
+        """Whether the last reported time was within daytime ticks 0 through 12,999."""
+        daytime = self.daytime
+        return None if daytime is None else 0 <= daytime < 13_000
+
+    @property
     def day(self) -> int | None:
         """Zero-based day number according to the daylight clock."""
         return None if self.daylight_ticks is None else self.daylight_ticks // _TICKS_PER_DAY
