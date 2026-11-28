@@ -356,7 +356,7 @@ class EntityTests(unittest.IsolatedAsyncioTestCase):
         )
         result = await waiting
         self.assertEqual(result, EntityState(
-            30, 31, "minecraft:item", (1.0, 2.0, 3.0), "custom:early", 3, 4
+            30, 31, "minecraft:item", (1.0, 2.0, 3.0), "custom:early", 3, 4, reported_velocity=(0, 0, 0),
         ))
         self.assertEqual([(drop.runtime_id, drop.item_id) for drop in entities.drops()],
                          [(31, "custom:early"), (33, "custom:late")])
@@ -758,7 +758,7 @@ class ItemPickupTests(unittest.IsolatedAsyncioTestCase):
 
         pickup = await asyncio.wait_for(waiting, 1)
         self.assertEqual(pickup, ItemPickup(22, 7, 103, 1007, EntityState(
-            103, 22, "minecraft:item", (2.0, 3.0, 4.0), "minecraft:diamond", 4, 5,
+            103, 22, "minecraft:item", (2.0, 3.0, 4.0), "minecraft:diamond", 4, 5, reported_velocity=(0, 0, 0),
         )))
         await self.deliver(b.PlayerListPacket(entries=[
             b.PlayerListPacket.RemoveEntry(action=b.PlayerListPacketType.REMOVE, uuid=other),

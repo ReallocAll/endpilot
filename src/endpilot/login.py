@@ -643,7 +643,7 @@ class JoinSession:
                 binding.AddActorPacket.ID, binding.AddItemActorPacket.ID, binding.AddPaintingPacket.ID,
                 binding.AddPlayerPacket.ID, binding.PlayerListPacket.ID, binding.PlayerSkinPacket.ID,
                 binding.MovePlayerPacket.ID,
-                binding.MoveActorAbsolutePacket.ID, binding.MoveActorDeltaPacket.ID,
+                binding.MoveActorAbsolutePacket.ID, binding.MoveActorDeltaPacket.ID, binding.SetActorMotionPacket.ID,
                 binding.RemoveActorPacket.ID, binding.TakeItemActorPacket.ID,
                 binding.ChangeDimensionPacket.ID, binding.SetActorLinkPacket.ID,
             ):

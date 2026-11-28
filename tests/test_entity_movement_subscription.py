@@ -83,12 +83,14 @@ class EntityMovementSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             b.MovePlayerPacket(player_id=9, pos=player_position, y_head_rot=-45.5, on_ground=False),
         )
 
-        absolute = EntityState(108, 8, "minecraft:cow", (5, 70, 10), pitch=281.25, yaw=90, head_yaw=358.59375)
+        absolute = EntityState(108, 8, "minecraft:cow", (5, 70, 10), pitch=281.25, yaw=90, head_yaw=358.59375,
+                               reported_velocity=(0, 0, 0))
         merged = replace(absolute, position=(0, 70, -2.25), yaw=270)
         turned = replace(merged, pitch=0, head_yaw=45)
         last_actor = replace(turned, position=(0, 63.5, -2.25))
         reset_actor = replace(last_actor, yaw=0, head_yaw=0)
-        player = EntityState(0, 9, "minecraft:player", (7.25, 80, 11), name="Peer", pitch=0, yaw=0, head_yaw=0)
+        player = EntityState(0, 9, "minecraft:player", (7.25, 80, 11), name="Peer", pitch=0, yaw=0, head_yaw=0,
+                             reported_velocity=(0, 0, 0))
         moved_player = replace(player, position=(7.25, 81.625, 11), pitch=-12.25, yaw=271.5, head_yaw=137.75)
         turned_player = replace(moved_player, pitch=0, yaw=0, head_yaw=-45.5)
         rotated = EntityMovementUpdate(entity=turned, pitch=0, yaw=None, head_yaw=45, on_ground=True)
@@ -237,10 +239,84 @@ class EntityMovementSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         update, = seen
         self.assertEqual(update.entity.position, (1, 65, 3))
         self.assertEqual(update.entity.boat_velocity, (1.25, 0, 0))
+        self.assertEqual(update.entity.reported_velocity, (1.25, 0, 0))
         self.assertEqual([type(error) for error in errors], [ValueError, asyncio.CancelledError])
         legacy = await waiting
         self.assertEqual((legacy.runtime_id, legacy.x, legacy.y, legacy.z), (99, 1, None, None))
         self.assertEqual(raw_packets, list(map(self.protocol.encode, (*packets, b.SetTimePacket(time=23)))))
+
+    async def test_reported_velocity_is_passive_and_bound_to_the_current_actor(self):
+        b = self.b
+        actor = self.actor()
+        actor.velocity = b.Vec3(x=.125, y=-.25, z=.375)
+        player = b.AddPlayerPacket(uuid=UUID(int=9), runtime_id=9, name="Peer",
+                                   velocity=b.Vec3(x=-.5, y=1.25, z=.75))
+        drop = b.AddItemActorPacket(id=110, runtime_id=10, velocity=b.Vec3(),
+                                    item=b.SerializedNetworkItemStackDescriptor(id=5, stack_size=1))
+        painting = b.AddPaintingPacket(entity_id=111, runtime_id=11, motif="unpacked")
+        await self.join(actor, player, drop, painting)
+        spawned = {state.runtime_id: state for state in self.bot.observed_entities}
+        self.assertEqual({number: state.reported_velocity for number, state in spawned.items()},
+                         {8: (.125, -.25, .375), 9: (-.5, 1.25, .75), 10: (0, 0, 0), 11: None})
+
+        await self.deliver(b.SetActorMotionPacket(runtime_id=99, motion=b.Vec3(x=7)),
+                           b.SetActorMotionPacket(runtime_id=8, motion=b.Vec3(x=.75, y=-.125, z=-.5)),
+                           self.delta(new_position_x=20, rot_y=20),
+                           b.MovePlayerPacket(player_id=9, pos=b.Vec3(x=5), y_head_rot=90),
+                           self.delta(11, new_position_x=20))
+        current = {state.runtime_id: state for state in self.bot.observed_entities}
+        self.assertEqual(current.keys(), spawned.keys())
+        self.assertEqual(current[8].position, (20, 64, 3))
+        self.assertEqual(current[8].reported_velocity, (.75, -.125, -.5))
+        self.assertEqual(current[8].boat_velocity, (0, 0, 0))
+        self.assertEqual(current[9].reported_velocity, spawned[9].reported_velocity)
+        self.assertIsNone(current[11].reported_velocity)
+        self.assertEqual(spawned[8].reported_velocity, (.125, -.25, .375))
+        with self.assertRaises(FrozenInstanceError):
+            current[8].reported_velocity = None
+
+        await self.deliver(b.SetActorMotionPacket(runtime_id=8, motion=b.Vec3()),
+                           b.SetActorMotionPacket(runtime_id=11, motion=b.Vec3()))
+        stopped = {state.runtime_id: state for state in self.bot.observed_entities}
+        self.assertEqual((stopped[8].reported_velocity, stopped[11].reported_velocity), ((0, 0, 0), (0, 0, 0)))
+        await self.deliver(b.RemoveActorPacket(entity_id=108),
+                           b.SetActorMotionPacket(runtime_id=8, motion=b.Vec3(x=8)),
+                           b.AddPaintingPacket(entity_id=208, runtime_id=8, motif="unpacked"))
+        self.assertIsNone(next(state for state in self.bot.observed_entities if state.runtime_id == 8).reported_velocity)
+        await self.deliver(b.ChangeDimensionPacket(dimension_id=1),
+                           b.SetActorMotionPacket(runtime_id=8, motion=b.Vec3(x=9)),
+                           self.actor(entity_id=308))
+        only, = self.bot.observed_entities
+        self.assertEqual((only.entity_id, only.reported_velocity), (308, (0, 0, 0)))
+
+    async def test_opening_motion_reports_follow_visible_instances_in_wire_order(self):
+        b = self.b
+        await self.join(
+            self.actor(),
+            b.SetActorMotionPacket(runtime_id=8, motion=b.Vec3(x=1)),
+            b.RemoveActorPacket(entity_id=108),
+            b.SetActorMotionPacket(runtime_id=8, motion=b.Vec3(x=2)),
+            b.AddPaintingPacket(entity_id=208, runtime_id=8, motif="unpacked"),
+            b.AddPlayerPacket(uuid=UUID(int=9), runtime_id=9, name="Peer", velocity=b.Vec3(y=.5)),
+            b.SetActorMotionPacket(runtime_id=9, motion=b.Vec3(x=1.25, y=-.5, z=.75)),
+            b.MovePlayerPacket(player_id=9, pos=b.Vec3(x=3, y=64), y_head_rot=45),
+            b.SetActorMotionPacket(runtime_id=7, motion=b.Vec3(x=3)),
+            b.SetActorMotionPacket(runtime_id=99, motion=b.Vec3(x=4)),
+        )
+        states = {state.runtime_id: state for state in self.bot.observed_entities}
+        self.assertEqual(set(states), {8, 9})
+        self.assertEqual(states[8].entity_id, 208)
+        self.assertIsNone(states[8].reported_velocity)
+        peer = states[9]
+        self.assertEqual((peer.position, peer.head_yaw, peer.reported_velocity), ((3, 64, 0), 45, (1.25, -.5, .75)))
+
+        await self.deliver(b.SetActorMotionPacket(runtime_id=9, motion=b.Vec3()),
+                           b.SetActorMotionPacket(runtime_id=7, motion=b.Vec3(x=5)))
+        current = {state.runtime_id: state for state in self.bot.observed_entities}
+        self.assertEqual(set(current), {8, 9})
+        self.assertIsNone(current[8].reported_velocity)
+        self.assertEqual(current[9].reported_velocity, (0, 0, 0))
+        self.assertEqual(peer.reported_velocity, (1.25, -.5, .75))
 
     async def test_subscription_spans_dimensions_and_runtime_reuse_but_ends_on_disconnect(self):
         old, new = [], []

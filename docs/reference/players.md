@@ -546,6 +546,15 @@ For an ordinary standing spawn, `AddPlayer` reports the feet; ordinary
 `MovePlayer` uses the standing-height offset. The snapshot does not normalize
 the value.
 
+`EntityState.reported_velocity` holds the last velocity vector reported for
+the current visible instance. It reads the vector from its spawn packet
+when available and updates it from `SetActorMotion`. Reports received during
+join are applied in packet order. Positions and rotations leave the last
+vector intact. The three components retain their packet values.
+`None` means no vector has been observed. `(0.0, 0.0, 0.0)` records an
+explicit zero vector. The reported value can persist until the next report
+or the end of that visible instance.
+
 `bot.nearest_entity(match=None)` ranks actors in the current dimension, excluding
 the local player, by three-dimensional distance from the bot's synchronized
 feet. It uses known feet for remote players and the reported position for

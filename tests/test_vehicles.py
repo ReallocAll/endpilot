@@ -68,22 +68,29 @@ class VehicleTests(unittest.IsolatedAsyncioTestCase):
             unsubscribe()
         return self.sent(kind)[-1]
 
-    async def join_on_boat(self, role="RIDING"):
+    async def join_on_boat(self, role="RIDING", *, startup=()):
         b = self.binding
         await self.join(b.AddActorPacket(
             entity_id=-4001, runtime_id=50, actor_type="minecraft:boat",
             pos=b.Vec3(x=4, y=80, z=7), rot=b.Vec2(x=0, y=28),
             links=[self.link(-4001, -2001, role)],
-        ))
+        ), *startup)
         await self.deliver(b.MovePlayerPacket(player_id=9, pos=b.Vec3(x=4, y=81, z=7)))
 
     async def test_boat_control_uses_scheduled_frames_and_server_vehicle_correction(self):
         clock = ManualClock()
         self.enterContext(clock.patch_scheduler())
         b = self.binding
-        await self.join_on_boat()
+        await self.join_on_boat(startup=(
+            b.SetActorMotionPacket(runtime_id=50, motion=b.Vec3(x=.75, z=-.5)),
+            b.SetActorMotionPacket(runtime_id=9, motion=b.Vec3(x=5, y=6)),
+        ))
+        boat, = self.bot.observed_entities
+        self.assertEqual((boat.runtime_id, boat.reported_velocity), (50, (.75, 0, -.5)))
+        self.assertEqual(boat.boat_velocity, (0, 0, 0))
         await clock.wake_at(50)
         initial, = self.sent(b.PlayerAuthInputPacket)
+        self.assertEqual((initial.pos_delta.x, initial.pos_delta.y, initial.pos_delta.z), (0, 0, 0))
         await self.bot.look_at((12, 81, 7))
         sent_before = len(self.outgoing)
         await self.bot.set_boat_input(forward=True, turn="left")
@@ -118,6 +125,9 @@ class VehicleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((corrected.pos_delta.x, corrected.pos_delta.y, corrected.pos_delta.z), (0.25, 0, 0.125))
         self.assertEqual((corrected.rot.y, corrected.vehicle_rot.y), (-90, 47))
         self.assertEqual(self.bot.position, (4, 81, 7))
+        boat = next(entity for entity in self.bot.observed_entities if entity.runtime_id == 50)
+        self.assertEqual(boat.boat_velocity, (0.25, 0, 0.125))
+        self.assertEqual(boat.reported_velocity, (.75, 0, -.5))
 
         sent_before = len(self.outgoing)
         await self.bot.stop_moving()

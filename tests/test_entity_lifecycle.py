@@ -460,10 +460,14 @@ class EntityLifecycleTests(unittest.IsolatedAsyncioTestCase):
             ("entered", "spawn_packet", "minecraft:painting"),
         ])
         actor, remote, drop, artwork = [event.entity for event, _ in seen]
-        self.assertEqual(actor, EntityState(108, 8, "minecraft:zombie", (1.5, 100, 2.5), pitch=0, yaw=0, head_yaw=0))
+        self.assertEqual(actor, EntityState(
+            108, 8, "minecraft:zombie", (1.5, 100, 2.5), pitch=0, yaw=0, head_yaw=0, reported_velocity=(0, 0, 0),
+        ))
         self.assertEqual((remote.entity_id, remote.runtime_id, remote.name, remote.position),
                          (0x1122334455667788, 1, "FixtureActor", (8.5, 220, 8.5)))
-        self.assertEqual(drop, EntityState(109, 9, "minecraft:item", (2, 3, 4), "minecraft:diamond", 2, 5))
+        self.assertEqual(drop, EntityState(
+            109, 9, "minecraft:item", (2, 3, 4), "minecraft:diamond", 2, 5, reported_velocity=(0, 0, 0),
+        ))
         self.assertEqual(artwork, EntityState(
             painting.entity_id, 10, "minecraft:painting", painting.position, painting=painting,
         ))
@@ -494,9 +498,11 @@ class EntityLifecycleTests(unittest.IsolatedAsyncioTestCase):
             player,
             self.actor(entity_id=208),
         )
-        entered = EntityState(108, 8, "minecraft:player", (0, 0, 0), name="Peer", pitch=0, yaw=0, head_yaw=0)
+        entered = EntityState(108, 8, "minecraft:player", (0, 0, 0), name="Peer", pitch=0, yaw=0, head_yaw=0,
+                              reported_velocity=(0, 0, 0))
         moved = replace(entered, position=(2, 72, 5))
-        replacement = EntityState(208, 8, "minecraft:zombie", (1.5, 100, 2.5), pitch=0, yaw=0, head_yaw=0)
+        replacement = EntityState(208, 8, "minecraft:zombie", (1.5, 100, 2.5), pitch=0, yaw=0, head_yaw=0,
+                                  reported_velocity=(0, 0, 0))
         self.assertEqual(seen, [
             (EntityLifecycleEvent(kind="entered", entity=entered, reason="spawn_packet"), (entered,)),
             (EntityLifecycleEvent(kind="left", entity=moved, reason="remove_actor"), ()),
@@ -520,7 +526,7 @@ class EntityLifecycleTests(unittest.IsolatedAsyncioTestCase):
             b.TakeItemActorPacket(item_id=9, actor_id=7),
             b.TakeItemActorPacket(item_id=999, actor_id=7),
         )
-        drop = EntityState(109, 9, "minecraft:item", (2, 3, 4), "#5", 2, 5)
+        drop = EntityState(109, 9, "minecraft:item", (2, 3, 4), "#5", 2, 5, reported_velocity=(0, 0, 0))
         self.assertEqual(seen, [
             EntityLifecycleEvent(kind="entered", entity=drop, reason="spawn_packet"),
             EntityLifecycleEvent(kind="left", entity=replace(drop, position=(5, 6, 7), pitch=0, yaw=0, head_yaw=0),
@@ -568,13 +574,16 @@ class EntityLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.bot.subscribe_entity_lifecycle(
             lambda event: seen.append((event, self.bot.observed_entities)),
         )
-        await self.deliver(self.roster_add(uuid, 108), self.player(uuid, 8, 108), self.actor(17, 7))
-        remote = EntityState(108, 8, "minecraft:player", (0, 0, 0), name="Peer", pitch=0, yaw=0, head_yaw=0)
+        player = self.player(uuid, 8, 108)
+        player.velocity = b.Vec3(x=.5, z=-.25)
+        await self.deliver(self.roster_add(uuid, 108), player, self.actor(17, 7))
+        remote = EntityState(108, 8, "minecraft:player", (0, 0, 0), name="Peer", pitch=0, yaw=0, head_yaw=0,
+                             reported_velocity=(.5, 0, -.25))
         entered = EntityLifecycleEvent(kind="entered", entity=remote, reason="spawn_packet")
         self.assertEqual(seen, [(entered, (remote,))])
 
         await self.deliver(self.roster_add(uuid, 17))
-        projected = replace(remote, entity_id=17, pitch=None, yaw=None, head_yaw=None)
+        projected = replace(remote, entity_id=17, pitch=None, yaw=None, head_yaw=None, reported_velocity=None)
         self.assertEqual([state for state in self.bot.observed_entities if state.runtime_id == 8], [projected])
         self.assertEqual(seen, [(entered, (remote,))])
 
@@ -602,7 +611,8 @@ class EntityLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
         self.bot.subscribe_vehicle_links(register_on_link_cleanup)
         await self.deliver(b.ChangeDimensionPacket(dimension_id=1), self.actor(208))
-        reentered = EntityState(208, 8, "minecraft:zombie", (1.5, 100, 2.5), pitch=0, yaw=0, head_yaw=0)
+        reentered = EntityState(208, 8, "minecraft:zombie", (1.5, 100, 2.5), pitch=0, yaw=0, head_yaw=0,
+                                reported_velocity=(0, 0, 0))
         next_event = EntityLifecycleEvent(kind="entered", entity=reentered, reason="spawn_packet")
         self.assertEqual(seen[:-1], [
             (EntityLifecycleEvent(kind="left", entity=state, reason="dimension_changed"), ())

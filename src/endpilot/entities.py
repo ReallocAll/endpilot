@@ -115,6 +115,10 @@ class EntityState:
     ``name_tag`` holds the last custom label from actor metadata. ``None``
     means unobserved. An empty string is a reported empty label. ``name``
     retains the identity name from AddPlayer.
+
+    ``reported_velocity`` holds the last vector from a spawn or actor motion
+    packet for this visible instance. ``None`` means unobserved. A zero vector
+    records a report containing three zeros.
     """
 
     entity_id: int
@@ -145,6 +149,7 @@ class EntityState:
     yaw: float | None = None
     head_yaw: float | None = None
     name_tag: str | None = None
+    reported_velocity: tuple[float, float, float] | None = None
 
     @property
     def visible_effect_ids(self) -> tuple[int, ...] | None:
@@ -575,6 +580,13 @@ def _adult_cursor_pose(body: _CursorBody, actor_type: str, binding) -> bool:
 def _actor_angle(value: int) -> float:
     # Packed actor angles are unsigned fractions of a turn.
     return (int(value) & 255) * 360 / 256
+
+
+def _spawn_velocity(packet) -> tuple[float, float, float] | None:
+    velocity = getattr(packet, "velocity", None)
+    if velocity is None:
+        return None
+    return float(velocity.x), float(velocity.y), float(velocity.z)
 
 
 def _last_angle(reported: float | None, previous: float | None = None) -> float | None:
@@ -1844,7 +1856,7 @@ class Entities:
             if not new_instance:
                 # A conflicting roster identity must not inherit the previous actor's reports.
                 state = replace(state, attributes=(), status_effects=(), visible_effects_value=None,
-                                pitch=None, yaw=None, head_yaw=None, name_tag=None)
+                                pitch=None, yaw=None, head_yaw=None, name_tag=None, reported_velocity=None)
         if lifecycle_events is not None and new_instance:
             outgoing = self._by_runtime.get(runtime_id)
             if outgoing is not None:
@@ -1910,6 +1922,7 @@ class Entities:
             int(item.stack_size), network_id,
             is_from_fishing=bool(getattr(packet, "is_from_fishing", False)),
             name_tag=_actor_name_tag(getattr(getattr(packet, "data", None), "data", ()), self.packets.protocol.binding),
+            reported_velocity=_spawn_velocity(packet),
         )
 
     def _on_packet(self, raw, *, startup: bool = False) -> None:
@@ -2018,6 +2031,7 @@ class Entities:
                 visible_effects_value=_visible_effects_value(metadata, b) if identity_matches else None,
                 pitch=pitch, yaw=yaw, head_yaw=head_yaw,
                 name_tag=_actor_name_tag(metadata, b) if identity_matches else None,
+                reported_velocity=_spawn_velocity(player) if identity_matches else None,
             ), player_uuid=player_uuid, player_feet=feet,
                 unlisted_entity_id=entity_id if entity_id and not listed_id else None,
                 identity_matches=identity_matches, lifecycle_events=lifecycle_events)
@@ -2219,6 +2233,7 @@ class Entities:
                 trade_experience=trade_experience,
                 pitch=pitch, yaw=yaw, head_yaw=head_yaw,
                 name_tag=_actor_name_tag(getattr(getattr(actor, "data", None), "data", ()), b),
+                reported_velocity=_spawn_velocity(actor),
             )
             if (not startup and self._attached_firework_observers and self._own_entity_id
                     and runtime_id != self._own_runtime_id and state.firework_attached_entity_id == self._own_entity_id):
@@ -2373,9 +2388,12 @@ class Entities:
             motion = self.packets.protocol.decode(raw)
             runtime_id = int(motion.runtime_id)
             state = self._by_runtime.get(runtime_id)
-            if state is not None and state.boat_rotation is not None:
+            if state is not None:
+                velocity = float(motion.motion.x), float(motion.motion.y), float(motion.motion.z)
+                # Opening motion was not used by boat prediction before entity replay supported it.
+                boat_velocity = velocity if not startup and state.boat_rotation is not None else state.boat_velocity
                 self._by_runtime[runtime_id] = replace(
-                    state, boat_velocity=(float(motion.motion.x), float(motion.motion.y), float(motion.motion.z)),
+                    state, reported_velocity=velocity, boat_velocity=boat_velocity,
                 )
         elif packet_id in (b.MoveActorAbsolutePacket.ID, b.MoveActorDeltaPacket.ID):
             move = self.packets.protocol.decode(raw).move_data
