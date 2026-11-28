@@ -1132,6 +1132,79 @@ class EntityPlacementTests(_EntityPlacementHarness):
         await self.deliver(self.spawn(-232, position=position, actor_type=actor_type))
         self.assert_entity_placement_completed(await pending, EntitySpawn(-232, 232, actor_type, position))
 
+    async def test_tall_eggs_use_exact_center_for_a_spawn_with_the_required_clearance(self):
+        x, y, z = SUPPORT
+        center = (x + .5, y + 1., z + .5)
+        await self.deliver(self.block(SUPPORT, STONE), self.block(SUPPORT, layer=1),
+                           self.block((x + 1, y + 1, z), STONE))
+        for index, mob in enumerate(("creaking", "wither_skeleton", "camel_husk"), 300):
+            with self.subTest(mob=mob):
+                self.wire.sent.clear()
+                self.completions.clear()
+                columns = ((x, z),) if mob != "camel_husk" else tuple(
+                    (x + dx, z + dz) for dx in (-1, 0, 1) for dz in (-1, 0, 1)
+                )
+                await self.deliver(
+                    self.registry_packet(f"minecraft:{mob}_spawn_egg"), self.boat_slot(1),
+                    *(self.block((cx, y + dy, cz), layer=layer)
+                      for cx, cz in columns for dy in (1, 2, 3) for layer in (0, 1)),
+                )
+                pending = await self.arm_entity(surface=STONE, click_height=1.)
+                actor = f"minecraft:{mob}"
+                await self.deliver(self.boat_slot(0),
+                                   self.spawn(-index - 20, position=(x + .25, y + 1., z + .5), actor_type=actor),
+                                   self.spawn(-index - 40, position=center, actor_type="minecraft:skeleton"))
+                self.assertFalse(pending.done())
+                await self.deliver(self.spawn(-index, position=center, actor_type=actor))
+                self.assert_entity_placement_completed(await pending, EntitySpawn(-index, index, actor, center))
+
+    async def test_tall_egg_rejects_an_unknown_or_blocked_third_cell(self):
+        x, y, z = SUPPORT
+        third = (x, y + 3, z)
+        await self.deliver(
+            self.registry_packet("minecraft:wither_skeleton_spawn_egg"), self.boat_slot(1),
+            self.block(SUPPORT, STONE), self.block((x, y + 2, z)),
+            *(self.block((x, y + dy, z), layer=1) for dy in (0, 1, 2)),
+        )
+        await self.assert_entity_placement_rejected()
+        await self.deliver(self.block(third))
+        await self.assert_entity_placement_rejected()
+        await self.deliver(self.block(third, layer=1), self.block(third, STONE))
+        await self.assert_entity_placement_rejected()
+        await self.deliver(self.block(third), self.block(third, WATER, layer=1))
+        await self.assert_entity_placement_rejected()
+        await self.deliver(self.block(third, layer=1), self.block(SUPPORT, 3727763636))
+        await self.assert_entity_placement_rejected()
+        await self.deliver(self.block(SUPPORT, STONE))
+        await self.assert_entity_placement_rejected(face=2)
+        with patch.object(self.bot.protocol, "number", 2193):
+            await self.assert_entity_placement_rejected()
+
+    async def test_camel_husk_egg_rechecks_the_outer_corners_and_second_layer_before_sending(self):
+        x, y, z = SUPPORT
+        corner = (x - 1, y + 3, z + 1)
+        volume = [(x + dx, y + dy, z + dz) for dx in (-1, 0, 1) for dz in (-1, 0, 1)
+                  for dy in (1, 2, 3)]
+        await self.deliver(
+            self.registry_packet("minecraft:camel_husk_spawn_egg"), self.boat_slot(1),
+            self.block(SUPPORT, STONE), self.block(SUPPORT, layer=1),
+            *(self.block(cell, layer=layer) for cell in volume if cell != corner for layer in (0, 1)),
+        )
+        await self.assert_entity_placement_rejected()
+        await self.deliver(self.block(corner))
+        await self.assert_entity_placement_rejected()
+        await self.deliver(self.block(corner, layer=1), self.block((x + 1, y + 1, z), STONE))
+        await self.assert_entity_placement_rejected()
+        await self.deliver(self.block((x + 1, y + 1, z)))
+
+        async def obstruct(*, timeout):
+            await self.deliver(self.block(corner, WATER, layer=1))
+
+        self.movement.wait_for_position_sync.side_effect = obstruct
+        await self.assert_entity_placement_rejected()
+        self.movement.wait_for_position_sync.assert_awaited_once()
+        self.assert_observers_restored()
+
     async def test_pig_spawn_egg_requires_a_pig_spawn_and_the_slot_debit(self):
         x, y, z = SUPPORT
         upper = (x, y + 2, z)

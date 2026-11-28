@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
+from itertools import product
 from math import isclose, isfinite
 from typing import Literal
 
@@ -88,6 +89,13 @@ _STONE_TOP_SPAWN_EGGS_2225 = {
     "minecraft:zombie_horse_spawn_egg": "minecraft:zombie_horse",
     "minecraft:zombie_pigman_spawn_egg": "minecraft:zombie_pigman",
     "minecraft:zombie_villager_spawn_egg": "minecraft:zombie_villager_v2",
+}
+# Each entry gives the actor and the horizontal reach of its box in cells
+# from the stone top's center column. These actors span three vertical cells.
+_TALL_STONE_TOP_SPAWN_EGGS_2225 = {
+    "minecraft:camel_husk_spawn_egg": ("minecraft:camel_husk", 1),
+    "minecraft:creaking_spawn_egg": ("minecraft:creaking", 0),
+    "minecraft:wither_skeleton_spawn_egg": ("minecraft:wither_skeleton", 0),
 }
 _EGG_TOP_SURFACES = ("minecraft:stone", "minecraft:grass_block", "minecraft:dirt", "minecraft:oak_planks")
 
@@ -586,8 +594,12 @@ async def observe_entity_placement[Result: EntityPlacementResult](
     item_name = registry_name(before.item_id)
     egg_actor = _SPAWN_EGGS.get(item_name)
     egg_surfaces = _EGG_TOP_SURFACES if egg_actor is not None and face == 1 else ("minecraft:stone",)
+    tall_egg_radius = None
     if egg_actor is None and face == 1 and packets.protocol.number == 2225:
-        egg_actor = _STONE_TOP_SPAWN_EGGS_2225.get(item_name)
+        if tall_egg := _TALL_STONE_TOP_SPAWN_EGGS_2225.get(item_name):
+            egg_actor, tall_egg_radius = tall_egg
+        else:
+            egg_actor = _STONE_TOP_SPAWN_EGGS_2225.get(item_name)
     legacy_oak_boat = result_type is BoatPlacementResult
     if legacy_oak_boat and item_name != "minecraft:oak_boat":
         return result("precondition_failed")
@@ -633,9 +645,16 @@ async def observe_entity_placement[Result: EntityPlacementResult](
             dx, dy, dz = FACE_OFFSETS[face]
             adjacent = (x + dx, y + dy, z + dz)
             head = (x + dx, y + dy + 1, z + dz)
+            clearance_cells = (adjacent, head)
+            if tall_egg_radius is not None:
+                clearance_cells = tuple(product(
+                    range(x - tall_egg_radius, x + tall_egg_radius + 1),
+                    range(y + 1, y + 4),
+                    range(z - tall_egg_radius, z + tall_egg_radius + 1),
+                ))
             clearance = (
-                blocks.observed_block(adjacent), blocks.observed_block(head),
-                *(blocks.observed_block(cell, layer=1) for cell in (position, adjacent, head)),
+                *(blocks.observed_block(cell) for cell in clearance_cells),
+                *(blocks.observed_block(cell, layer=1) for cell in (position, *clearance_cells)),
             )
             if any(block is None or block.is_air is not True for block in clearance):
                 return result("precondition_failed")

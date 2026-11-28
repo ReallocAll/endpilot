@@ -217,6 +217,7 @@ precondition before submission. The face must be an integer from `0` through
 | `minecraft:zombie_spawn_egg` | Spawn egg surfaces below | Face center | `minecraft:zombie` |
 | `minecraft:villager_spawn_egg` | Spawn egg surfaces below | Face center | `minecraft:villager_v2` |
 | Additional spawn eggs below | Stone top with clearance | `(0.5, 1.0, 0.5)` | The corresponding vanilla actor below |
+| Tall spawn eggs below | Stone top with clearance for the actor's full spawn bounds | `(0.5, 1.0, 0.5)` | The corresponding vanilla actor below |
 
 The 22 watercraft use the `minecraft:` namespace and the item names in this
 table.
@@ -265,10 +266,21 @@ The stone-top catalog also includes `minecraft:evoker_spawn_egg`, which
 spawns `minecraft:evocation_illager`, and `minecraft:zombie_villager_spawn_egg`,
 which spawns `minecraft:zombie_villager_v2`.
 
-For egg, armor stand, and end crystal placement, the SDK checks the cell adjacent to the
-clicked face and the cell above it for observed air. It also checks layer 1
-of those two cells and the clicked block. A horizontal egg placement can have
-air below the adjacent cell. It matches the spawn at that cell's horizontal
+The `minecraft:camel_husk_spawn_egg`, `minecraft:creaking_spawn_egg`, and
+`minecraft:wither_skeleton_spawn_egg` each match the corresponding vanilla
+actor at the stone top's center on face `1` in protocol 2225. Creaking and
+wither skeleton require three cells of observed air in the center column.
+Camel husk requires the same three cells in every column of the centered
+three-by-three footprint. In both cases the air checks cover both block
+layers, and the stone's second layer must also be air. Low ceilings can
+shift the spawn position for all three actors. A neighboring stone in the
+camel husk's footprint can also shift its spawn position. These blocked
+placements fail the SDK precondition before sending a click.
+
+For other eggs, armor stands, and end crystals, the SDK checks the cell
+adjacent to the clicked face and the cell above it for observed air. It also
+checks layer 1 of those two cells and the clicked block. A horizontal egg
+placement can have air below the adjacent cell. It matches the spawn at that cell's horizontal
 center and base height. The initial `AddActorPacket` matches the world click
 coordinates for boats and other land placements, or the rail block center, offset
 `(0.5, 0.5, 0.5)`, for minecarts. Coordinates are compared at the wire's

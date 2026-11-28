@@ -2570,9 +2570,12 @@ class Bot:
         Plain, chest, and hopper minecarts use ordinary, powered, activator, or inactive detector rails.
         Cow, pig, zombie, and villager eggs use stone, grass block, dirt, or
         oak plank tops, or horizontal stone faces with observed clearance.
-        Additional protocol 2225 spawn eggs use stone tops only. Tests used
-        open space around the target. Allow room around wider mobs beyond
-        the two air cells checked directly above the stone.
+        The 43 existing protocol 2225 stone-top egg types check two air cells
+        directly above the stone. Creaking and wither skeleton eggs require
+        three air cells in the center column. Camel husk eggs require a
+        centered 3-by-3-by-3 air volume. These air checks cover both block
+        layers, and layer 1 of the clicked stone must also be air. Allow
+        room for wider mobs beyond the checked cells.
         Report a matching new spawn and a one-item decrease in the selected slot
         when each observation arrives after submission.
         """
