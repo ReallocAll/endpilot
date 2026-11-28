@@ -229,6 +229,8 @@ def _feedback_fields(event, registry):
     else:
         values = {"note_pitch": event.note_pitch, "instrument_id": event.instrument_id,
                   "instrument_sound": event.instrument_sound}
+        if event.kind == "record_started":
+            values["server_sound_handle"] = event.server_sound_handle
         names = ("event_id", "b0", "b1")
         data = getattr(packet, "data", None)
         values["data"] = data if type(data) is int else None

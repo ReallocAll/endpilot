@@ -86,6 +86,51 @@ class WorldFeedbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(changed.result().packet, volume)
         self.assertEqual(changed.result().volume, 0.25)
 
+    async def test_record_started_is_opt_in_and_keeps_sound_packets_separate(self):
+        b = self.b
+        cell = (8, 220, 8)
+        # From the stock 2225 witness during the jukebox insert and eject.
+        play = RawPacket(86, bytes.fromhex("097265636f72642e31338801c81b88010000803f0000803f000101010000000000000000"))
+        started = RawPacket(352, bytes.fromhex("10b803100100000000000000"))
+        stop = RawPacket(348, bytes.fromhex("01000000000000000000"))
+        ordinary = b.BlockEventPacket(pos=self.pos(cell), b0=2, b1=1)
+        records, defaults, wrong_position, removed, sounds = [], [], [], [], []
+        self.bot.subscribe_block_events(records.append, position=cell, kind="record_started")
+        self.bot.subscribe_block_events(defaults.append)
+        self.bot.subscribe_block_events(wrong_position.append, position=(9, 220, 8), kind="record_started")
+        unsubscribe = self.bot.subscribe_block_events(removed.append, kind="record_started")
+        unsubscribe()
+        self.bot.subscribe_sound(sounds.append)
+
+        async with asyncio.TaskGroup() as group:
+            record = group.create_task(self.bot.wait_for_block_event(cell, kind="record_started", timeout=2))
+            cancelled = group.create_task(self.bot.wait_for_block_event(cell, kind="record_started"))
+            default = group.create_task(self.bot.wait_for_block_event(timeout=2))
+            playback = group.create_task(self.bot.wait_for_sound("record.13", kind="play", timeout=2))
+            update = group.create_task(self.bot.wait_for_sound(kind="update", timeout=2))
+            marker = group.create_task(self.bot.packets.wait_for_packet(b.SetTimePacket.ID, timeout=2))
+            await asyncio.sleep(0)
+            cancelled.cancel()
+            self.push(b.ChangeDimensionPacket(dimension_id=1))
+            self.incoming.put_nowait(write_batch((play, stop, self.bot.protocol.encode(b.SetTimePacket(time=10)))))
+            await marker
+            self.assertFalse(record.done())
+            self.assertFalse(default.done())
+            self.incoming.put_nowait(write_batch((started,)))
+            self.push(b.ChangeDimensionPacket(dimension_id=2), ordinary)
+
+        self.assertTrue(cancelled.cancelled())
+        self.assertEqual(records, [record.result()])
+        self.assertEqual((records[0].kind, records[0].position, records[0].dimension_id, records[0].server_sound_handle),
+                         ("record_started", cell, 1, 1))
+        self.assertEqual(records[0].packet, self.bot.protocol.decode(started))
+        self.assertEqual(wrong_position + removed, [])
+        self.assertEqual(defaults, [default.result()])
+        self.assertEqual((defaults[0].kind, defaults[0].server_sound_handle), ("block", None))
+        self.assertEqual(sounds, [playback.result(), update.result()])
+        self.assertEqual((sounds[0].position, sounds[0].packet.server_sound_handle), ((8.5, 220.5, 8.5), 1))
+        self.assertEqual((type(sounds[1].packet.event).__name__, sounds[1].packet.server_sound_handle), ("Stop", 1))
+
     async def test_level_event_feedback_filters_and_keeps_separate_packet_waves(self):
         b = self.b
         position = (-1.5, 220.25, 4.5)
@@ -139,6 +184,27 @@ class WorldFeedbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await pending).packet, spawn)
         self.assertEqual([event.packet for event in particles], [spawn])
         self.assertEqual(sounds, [])
+
+    async def test_protocol_2193_keeps_record_started_on_the_raw_stream_only(self):
+        await self.bot.close()
+        self.bot = Bot("OlderFeedbackObserver", protocol=2193)
+        self.b = self.bot.protocol.binding
+        self.addAsyncCleanup(self.bot.close)
+        await self.join()
+        events = []
+        self.bot.subscribe_block_events(events.append, kind="record_started")
+        pending = asyncio.create_task(self.bot.wait_for_block_event(kind="record_started"))
+        raw_wait = asyncio.create_task(self.bot.packets.wait_for_packet(self.b.RecordStartedPacket.ID, timeout=1))
+        await asyncio.sleep(0)
+        raw = RawPacket(352, bytes.fromhex("10b803100100000000000000"))
+        self.incoming.put_nowait(write_batch((raw,)))
+        self.assertEqual(await raw_wait, raw)
+        self.assertEqual(self.bot.protocol.decode(raw).server_sound_handle, 1)
+        self.assertEqual(events, [])
+        self.assertFalse(pending.done())
+        pending.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await pending
 
     async def test_particle_keeps_wire_dimension_attachment_and_dispatch_dimension(self):
         b = self.b

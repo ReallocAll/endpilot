@@ -246,6 +246,11 @@ class BlockEvent:
     piston_attached_blocks: tuple[_Cell, ...] | None = None
     note_tuning: int | None = None
 
+    @property
+    def server_sound_handle(self) -> int | None:
+        """Return the handle reported by an explicit record-start event."""
+        return getattr(self.packet, "server_sound_handle", None) if self.kind == "record_started" else None
+
     def _note_data(self) -> int | None:
         if self.kind != "note":
             return None
@@ -469,6 +474,10 @@ class WorldFeedback:
             return BlockEvent("note_tuning", dimension, position, packet, note_tuning=packet.b1)
         return None
 
+    @staticmethod
+    def _record_started(packet, dimension: int) -> BlockEvent:
+        return BlockEvent("record_started", dimension, _xyz(packet.block_pos), packet)
+
     def _block_event_source(self, kind: str | None):
         if kind == "block_particle":
             packet_ids = (self.binding.LevelEventPacket.ID,) if self._is_2225 else ()
@@ -476,6 +485,9 @@ class WorldFeedback:
         if kind == "note_tuning":
             packet_ids = (self.binding.BlockEventPacket.ID,) if self._is_2225 else ()
             return packet_ids, self._note_tuning
+        if kind == "record_started":
+            packet_ids = (self.binding.RecordStartedPacket.ID,) if self._is_2225 else ()
+            return packet_ids, self._record_started
         return self._block_ids, self._block
 
     async def wait_for_block_event(self, position: _Position | None, kind: str | None, timeout: float) -> BlockEvent:

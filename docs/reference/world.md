@@ -513,6 +513,14 @@ signed data. In MCP scripts these are `event.event_id` and `event.data`.
 Omitting `kind` preserves the usual block-feedback stream. The same particle
 packet can also be observed through `wait_for_particle` and `subscribe_particle`.
 
+For protocol 2225, pass `kind="record_started"` to `wait_for_block_event` or
+`subscribe_block_events` to receive `RecordStarted` notifications for a jukebox.
+The event gives the block position, the dimension at receipt and the integer
+`server_sound_handle`. It is also available to MCP scripts. Play and sound
+updates continue to arrive through the sound APIs. Read their handle from
+`event.packet.server_sound_handle` in the SDK or `event.server_sound_handle`
+in MCP scripts. Each event represents its own packet.
+
 Use `bot.subscribe_sound(callback, name=..., kind=...)`,
 `bot.subscribe_particle(callback, name=...)`, or
 `bot.subscribe_block_events(callback, position=..., kind=...)` to receive

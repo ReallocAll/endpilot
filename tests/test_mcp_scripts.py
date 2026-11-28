@@ -928,6 +928,73 @@ async def main(bot):
         self.assertEqual(status["result"], {"waits": expected, "level_waits": levels,
                                              "notifications": expected + levels})
 
+    async def test_record_started_projects_the_same_sound_handle_to_the_worker(self):
+        run = await self.start("""
+import asyncio
+
+def record(event):
+    assert not hasattr(event, 'packet')
+    assert type(event.server_sound_handle) is int
+    return [event.kind, event.position, event.dimension_id, event.server_sound_handle]
+
+def audio(event):
+    assert type(event.server_sound_handle) is int
+    return [event.kind, event.name, event.position, event.server_sound_handle, getattr(event, 'update_kind', None)]
+
+async def main(bot):
+    block_events, sounds, defaults = [], [], []
+    last_update = asyncio.Event()
+
+    def heard(event):
+        sounds.append(audio(event))
+        if event.kind == 'update' and event.server_sound_handle == (1 << 64) - 1:
+            last_update.set()
+
+    stops = [bot.subscribe_block_events(lambda event: block_events.append(record(event)), kind='record_started'),
+             bot.subscribe_block_events(lambda event: defaults.append([event.kind, hasattr(event, 'server_sound_handle')])),
+             bot.subscribe_sound(heard)]
+    waits = asyncio.gather(bot.wait_for_sound('record.13', kind='play'),
+                           bot.wait_for_block_event((8, 220, 8), kind='record_started'),
+                           bot.wait_for_sound(kind='update'),
+                           bot.wait_for_block_event((9, 220, 8), kind='record_started'))
+    await asyncio.sleep(0)
+    bot.get_tick()
+    print('record witnesses ready')
+    play, started, stopped, precision = await waits
+    await last_update.wait()
+    for stop in stops:
+        stop()
+    return {'waits': [audio(play), record(started), audio(stopped), record(precision)],
+            'records': block_events, 'defaults': defaults, 'sounds': sounds}
+""")
+        await self.wait_for(run, lambda status: "record witnesses ready" in self.text(status))
+        b = self.bot.protocol.binding
+        high = (1 << 64) - 1
+        spot = b.BlockPos(x=9, y=220, z=8)
+        # The first three packets are the stock witness's actual payloads.
+        self.wire.incoming.put_nowait(write_batch((
+            RawPacket(86, bytes.fromhex("097265636f72642e31338801c81b88010000803f0000803f000101010000000000000000")),
+            RawPacket(352, bytes.fromhex("10b803100100000000000000")),
+            RawPacket(348, bytes.fromhex("01000000000000000000")),
+        )))
+        for packet in (
+            b.BlockEventPacket(pos=spot, b0=2, b1=1),
+            b.PlaySoundPacket(name="record.precision", pos=b.BlockPos(x=76, y=1764, z=68), server_sound_handle=high),
+            b.RecordStartedPacket(block_pos=spot, server_sound_handle=high),
+            b.ClientboundUpdateSoundDataPacket(server_sound_handle=high, event=b.Stop()),
+        ):
+            self.wire.push(packet)
+        status = await self.completed(run)
+        self.assertEqual(status["state"], "succeeded", status)
+        play = ["play", "record.13", [8.5, 220.5, 8.5], 1, None]
+        stopped = ["update", None, None, 1, "Stop"]
+        record = ["record_started", [8, 220, 8], 0, 1]
+        precision = ["record_started", [9, 220, 8], 0, high]
+        self.assertEqual(status["result"], {"waits": [play, record, stopped, precision],
+                                             "records": [record, precision], "defaults": [["block", False]],
+                                             "sounds": [play, stopped, ["play", "record.precision", [9.5, 220.5, 8.5], high, None],
+                                                        ["update", None, None, high, "Stop"]]})
+
     async def test_stop_drains_host_action_before_original_bot_is_released(self):
         began, cancelled, cleanup = asyncio.Event(), asyncio.Event(), asyncio.Event()
         old = self.bot
