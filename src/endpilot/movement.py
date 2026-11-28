@@ -2646,17 +2646,30 @@ class Movement:
                     and blocks._flat_stance(cell, allow_vegetation=(
                         cover is not None and cover.name == "minecraft:fern")) is True)
 
+        def lowered_path_plane(y, eye_y):
+            return grass_path_walking is not None and abs(eye_y - (y + 1.62 - 1 / 16)) <= .001
+
+        def cruise_stance(y, eye_y):
+            if lowered_path_plane(y, eye_y):
+                return lambda cell: blocks._dry_grass_path_stance(cell) is True
+            return dry_cruise_stance
+
         def cruise_target(anchor, route):
             if (not isinstance(original_goal, FootGoal) or not use_ground_velocity or not calibrated
                     or self._observed_ground is not True or not self._standard_ground_motion(blocks)
                     or len(route) < 2):
+                return None
+            x, eye_y, z = self._input_position
+            # Start lowered-path cruising from a settled stance, not while
+            # correcting the nominal height reported during entry or teleport.
+            if lowered_path_plane(anchor[1], eye_y) and not (rolling or reached_cell(anchor, x, z)):
                 return None
             first, second = route[0], route[1]
             dx, dz = first[0] - anchor[0], first[2] - anchor[2]
             if (abs(dx) + abs(dz) == 1 and anchor[1] == first[1] == second[1]
                     and second == (first[0] + dx, first[1], first[2] + dz)
                     and graph.edge(first, second) is True
-                    and all(map(dry_cruise_stance, (anchor, first, second)))):
+                    and all(map(cruise_stance(anchor[1], eye_y), (anchor, first, second)))):
                 return second
             return None
 
@@ -2701,10 +2714,11 @@ class Movement:
                 bounds.append(range(math.floor(min(start, end) - _PLAYER_HALF_WIDTH),
                                     math.floor(max(start, end) + _PLAYER_HALF_WIDTH) + 1))
             y = corridor[0][1]
+            stance = cruise_stance(y, origin[1])
             for x in bounds[0]:
                 for z in bounds[1]:
                     cell = (x, y, z)
-                    if cell not in corridor or not dry_cruise_stance(cell):
+                    if cell not in corridor or not stance(cell):
                         raise _StraightWalkUnsafe
 
         def stance_failure(clear: bool | None, target: bool | None = True):

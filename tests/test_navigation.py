@@ -577,6 +577,32 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_released()
         self.stream.on_send = None
 
+    async def test_foot_goal_cruises_only_on_the_lowered_grass_path_plane(self):
+        self.prepare_vegetation_corridor(hashed=True)
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        for x in range(3):
+            self.set_block((x, 99, 0), 0x73C709FB)  # Grass path
+        for y in (100, 101):
+            self.set_block((3, y, 0), self.AIR)
+        goal = FootGoal((3, 100, 0))
+        for lowered in (False, True):
+            with self.subTest(lowered=lowered):
+                y = 101.62 - (1 / 16 if lowered else 0)
+                self.set_position(0.5, 0.5, y=y, on_ground=True)
+                self.stream.sent.clear()
+                result = await self.bot.navigate(goal, rules=NavigationRules(search_radius=3, vertical_radius=0))
+                self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                crossing = next(f for f in self.stream.sent if f.pos.x >= 1.5)
+                self.assertEqual(crossing.pos_delta.x > 0.12, lowered)
+                if lowered:
+                    seam = next(f for f in self.stream.sent if f.pos.y > 101.6)
+                    self.assertGreaterEqual(seam.pos.x, 3 - 0.30)
+                    previous = self.stream.sent[:self.stream.sent.index(seam)]
+                    self.assertTrue(any(2.38 <= f.pos.x <= 2.62 and abs(f.pos_delta.x) < .01 for f in previous))
+                self.assertAlmostEqual(self.stream.sent[-1].pos.y, 101.62, places=4)
+                self.assert_released()
+
     async def test_dry_straight_walk_passes_through_fern_but_stops_before_a_new_obstacle(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
