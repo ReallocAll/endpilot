@@ -161,27 +161,35 @@ class EntityEffectTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(initial.visible_effects_value)
         self.assertIsNone(initial.visible_effect_ids)
 
-        # The three- and eight-effect values were captured on stock protocol 2225.
+        # Stock 2225 reported 3 for beacon Speed and 404 for Speed with ordinary Regeneration.
         capacity = 2278536027409434
         cases = (
+            (3, (1,)),
+            (404, (10, 1)),
+            (20, (10,)),
             (35352, (12, 10, 1)),
             (capacity, (13, 12, 11, 10, 8, 5, 3, 2)),
-            (35352 | (1 << 7), None),  # Low bit set in the second entry.
+            (35352 | (1 << 7), (12, 10, 1)),
             (capacity - (1 << 63), None),  # Sign bit set.
             (capacity | (2 << 56), None),  # Ninth entry with ID 1.
             (24 | (2 << 14), None),  # Gap before ID 1.
-            (2 | (24 << 7), None),  # Ascending IDs.
-            (24 | (24 << 7), None),  # Duplicate IDs.
+            (24 | (1 << 7) | (2 << 14), None),  # Ambient bit without an effect ID in the middle.
+            (3 | (24 << 7), None),  # Ascending IDs.
+            (24 | (25 << 7), None),  # Duplicate IDs with different ambient bits.
+            (1, None),  # Ambient bit without an effect ID.
             (0, ()),
         )
-        seen = []
+        seen, effects = [], []
         self.bot.subscribe_entity_visible_effect_changes(seen.append)
+        self.bot.subscribe_entity_effect_updates(effects.append)
         await self.deliver(*(self.visible_effects(value) for value, _ in cases))
 
         self.assertEqual(
             tuple((event.entity.visible_effects_value, event.entity.visible_effect_ids) for event in seen),
             cases,
         )
+        self.assertTrue(all(event.entity.status_effects == () for event in seen))
+        self.assertEqual(effects, [])
         current = self.entity()
         self.assertEqual((current.visible_effects_value, current.visible_effect_ids), (0, ()))
 

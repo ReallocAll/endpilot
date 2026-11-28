@@ -832,9 +832,11 @@ value. Later packets that omit the field or carry an unexpected type preserve
 the last valid value.
 
 `EntityState.visible_effect_ids` reads the IDs encoded in the protocol 2225
-metadata as a tuple in descending order. A reported zero yields `()`. Missing
-metadata or unsupported packing yields `None`. For unsupported packing,
-`visible_effects_value` still holds the exact signed integer.
+metadata as a tuple in descending order. Each seven-bit entry stores the ID in
+its upper six bits and an ambient flag in its lowest bit. This property returns
+the IDs for both ambient and ordinary visible effects. A reported zero yields
+`()`. Missing metadata or unsupported packing yields `None`. For unsupported
+packing, `visible_effects_value` still holds the exact signed integer.
 
 `bot.subscribe_entity_visible_effect_changes(callback, runtime_id=...)`
 calls a synchronous callback with an immutable `EntityVisibleEffectUpdate`.

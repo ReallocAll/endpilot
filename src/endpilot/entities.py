@@ -163,6 +163,7 @@ class EntityState:
         """Encoded effect IDs in descending order, or None for unknown metadata."""
         value = self.visible_effects_value
         # Protocol 2225 packs up to eight 7-bit entries, least significant first.
+        # Each entry stores the six-bit ID above its ambient bit.
         if value is None or not 0 <= value < (1 << (7 * 8)):
             return None
 
@@ -171,7 +172,7 @@ class EntityState:
         while value:
             entry = value & 0x7F
             effect_id = entry >> 1
-            if entry & 1 or not 0 < effect_id < previous_id:
+            if not 0 < effect_id < previous_id:
                 return None
             effect_ids.append(effect_id)
             previous_id = effect_id
