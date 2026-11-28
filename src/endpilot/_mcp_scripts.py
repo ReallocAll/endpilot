@@ -148,7 +148,7 @@ _RECORDS = {
     "recipes": "Recipe RecipeIngredient RecipeResult RecipeItemAmount RecipeDeltaPlan",
     "trading": "TradeItem TradeOffer TradeOffers TradeManyRequest TradeManyResult",
     "world_environment": "WorldClock WorldTime Weather WorldRule WorldSpawn",
-    "world_feedback": "SoundEvent ParticleEvent BlockEvent VibrationPath",
+    "world_feedback": "SoundEvent ParticleEvent BlockEvent VibrationPath BlockExplosionParticles",
 }
 _RECORDS = {(f"endpilot.{module}", name) for module, names in _RECORDS.items() for name in names.split()}
 _INPUT_RECORDS = {cls.__name__: cls for cls in (

@@ -72,7 +72,9 @@ from .terrain_storage import (
 from .titles import TitleEvent, TitleKind
 from .trading import TradeManyRequest, TradeManyResult
 from .world_environment import Weather, WorldClock, WorldRule, WorldSpawn, WorldTime
-from .world_feedback import BlockEvent, ParticleEvent, SoundEvent, SoundKind, VibrationPath, vanilla_note_instruments
+from .world_feedback import (
+    BlockEvent, BlockExplosionParticles, ParticleEvent, SoundEvent, SoundKind, VibrationPath, vanilla_note_instruments,
+)
 
 __all__ = [
     "ActorEquipmentSnapshot",
@@ -90,6 +92,7 @@ __all__ = [
     "CollectionTargetQueue",
     "BlockEntityUpdate",
     "BlockEvent",
+    "BlockExplosionParticles",
     "BlockFaceGoal",
     "BlockFaceMatch",
     "BlockInteractionGoal",

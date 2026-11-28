@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 from bedrock_protocol import ServerBlockProperty, nbt
 
-from endpilot import BlockEvent, Bot, ParticleEvent, VibrationPath, vanilla_note_instruments
+from endpilot import BlockEvent, BlockExplosionParticles, Bot, ParticleEvent, VibrationPath, vanilla_note_instruments
 from endpilot.block_data import vanilla_block_state
 from endpilot.protocol import RawPacket, write_batch
 
@@ -21,6 +21,16 @@ def vibration_payload(**overrides):
         "origin": vec3(6.5, 220.5, 8.5), "target": vec3(10.5, 220.5, 8.5),
         "speed": nbt.FloatTag(20), "timeToLive": nbt.FloatTag(0.25), **overrides,
     })
+
+
+def block_explosion_payload(positions=(), **overrides):
+    fields = {f"origin{axis}": nbt.FloatTag(value) for axis, value in zip("XYZ", (1.25, 219.5, -6.75))}
+    fields.update(radius=nbt.FloatTag(4.5), size=nbt.IntTag(len(positions)))
+    # The numeric indexes establish the order independently of NBT key order.
+    for index in reversed(range(len(positions))):
+        fields.update((f"pos{index}{axis}", nbt.FloatTag(value)) for axis, value in zip("xyz", positions[index]))
+    fields.update(overrides)
+    return nbt.CompoundTag(fields)
 
 
 class NoteInstrumentCatalogTests(unittest.TestCase):
@@ -323,12 +333,79 @@ class WorldFeedbackTests(unittest.IsolatedAsyncioTestCase):
         spawn = self.b.SpawnParticleEffectPacket(effect_name="fixture.done")
         pending = asyncio.create_task(self.bot.wait_for_particle("fixture.done", timeout=1))
         await asyncio.sleep(0)
-        event_ids = (1005, 1067, 2025, 2027, 0x4001, 0x4005)
+        event_ids = (1005, 1067, 2025, 2026, 2027, 0x4001, 0x4005)
         self.push(*(self.b.LevelEventPacket(event_id=event_id) for event_id in event_ids),
+                  self.b.LevelEventGenericPacket(event_id=2026, data=block_explosion_payload()),
                   self.b.LevelEventGenericPacket(event_id=2027, data=vibration_payload()), spawn)
         self.assertEqual((await pending).packet, spawn)
         self.assertEqual([event.packet for event in particles], [spawn])
         self.assertEqual(sounds, [])
+
+    async def test_generic_block_explosion_requires_complete_finite_typed_positions(self):
+        b = self.b
+        name = "particle_block_explosion"
+        seen, selected, sounds, sent = [], [], [], []
+        self.addCleanup(self.bot.subscribe_particle(seen.append))
+        self.addCleanup(self.bot.subscribe_particle(selected.append, name=name))
+        self.addCleanup(self.bot.subscribe_sound(sounds.append))
+        self.addCleanup(self.bot.packets.subscribe_sent(sent.append))
+        points = ((-1.5, 222.25, 0.5), (5.125, 218, -3), (-1.5, 222.25, 0.5))
+        fields = block_explosion_payload(points)
+        del fields["pos0z"]
+        fields["spare"] = nbt.FloatTag(2)
+        invalid = (
+            nbt.CompoundTag(), fields,
+            block_explosion_payload(size=nbt.IntTag(-1)),
+            block_explosion_payload(size=nbt.IntTag(2**31 - 1)),
+            block_explosion_payload(size=nbt.FloatTag(0)),
+            block_explosion_payload(originY=nbt.DoubleTag(3)),
+            block_explosion_payload(originZ=nbt.FloatTag(float("nan"))),
+            block_explosion_payload(radius=nbt.FloatTag(float("inf"))),
+            block_explosion_payload(points, pos0x=nbt.IntTag(1)),
+            block_explosion_payload(points, pos2y=nbt.FloatTag(float("-inf"))),
+        )
+        valid = b.LevelEventGenericPacket(event_id=2026, data=block_explosion_payload(points))
+        empty = b.LevelEventGenericPacket(event_id=2026, data=block_explosion_payload())
+        ordinary = b.LevelEventPacket(event_id=2026, pos=b.Vec3(x=2, y=3, z=4), data=-19)
+        async with asyncio.TaskGroup() as group:
+            waiting = group.create_task(self.bot.wait_for_particle(name, timeout=2))
+            await asyncio.sleep(0)
+            packets = (
+                *(b.LevelEventGenericPacket(event_id=2026, data=body) for body in invalid),
+                b.LevelEventGenericPacket(event_id=2025, data=block_explosion_payload(points)),
+                b.LevelEventGenericPacket(event_id=1005, data=block_explosion_payload(points)),
+                b.LevelEventGenericPacket(event_id=0x4005, data=block_explosion_payload(points)),
+                valid, b.ChangeDimensionPacket(dimension_id=2), ordinary, empty,
+                b.LevelEventPacket(event_id=2025), b.LevelEventPacket(event_id=1005),
+                b.LevelEventGenericPacket(event_id=2027, data=vibration_payload()),
+                b.LevelEventPacket(event_id=0x4005),
+            )
+            malformed = RawPacket(b.LevelEventGenericPacket.ID, bytes.fromhex("d41f05"))
+            encoded = map(self.bot.protocol.encode, packets)
+            self.incoming.put_nowait(write_batch((malformed, *encoded)))
+
+        self.assertEqual(seen[:3], selected)
+        full, legacy, no_positions = selected
+        self.assertEqual(waiting.result(), full)
+        self.assertEqual((full.dimension_id, full.name, full.position, full.event_id, full.data),
+                         (0, name, (1.25, 219.5, -6.75), 2026, None))
+        self.assertEqual(full.block_explosion, BlockExplosionParticles(4.5, points))
+        self.assertEqual(full.packet.data["size"].value, 3)
+        self.assertEqual(self.bot.protocol.encode(full.packet), self.bot.protocol.encode(valid))
+        with self.assertRaises(FrozenInstanceError):
+            full.block_explosion.radius = 0
+        with self.assertRaises(TypeError):
+            full.block_explosion.positions[0][0] = 0
+        self.assertEqual((legacy.dimension_id, legacy.position, legacy.data, legacy.block_explosion),
+                         (2, (2, 3, 4), -19, None))
+        self.assertEqual((no_positions.dimension_id, no_positions.data, no_positions.block_explosion),
+                         (2, None, BlockExplosionParticles(4.5, ())))
+        self.assertEqual([(event.event_id, event.block_explosion) for event in seen[3:]],
+                         [(2025, None), (2027, None), (0x4005, None)])
+        self.assertIsNotNone(seen[4].vibration)
+        self.assertEqual([event.event_id for event in sounds], [1005])
+        self.assertIsNone(ParticleEvent(0, name, (0, 0, 0), ordinary).block_explosion)
+        self.assertEqual(sent, [])
 
     async def test_protocol_2193_keeps_record_started_on_the_raw_stream_only(self):
         await self.bot.close()

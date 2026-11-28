@@ -525,6 +525,19 @@ fields and scalar event fields. Edits to one script's copy stay local to
 that observation. The ordinary LevelEvent with ID `2027` keeps its signed
 integer `data` and has `vibration=None`.
 
+In protocol 2225, `wait_for_particle("particle_block_explosion")` and the
+matching subscription also receive a valid generic LevelEvent with ID
+`2026`. Its `position` is the reported origin and `block_explosion` is an
+immutable `BlockExplosionParticles` snapshot. The snapshot holds the reported
+`radius` and a tuple of floating-point `positions` in packet order, including
+an empty tuple when the packet lists none. These positions describe the
+particle effect and can omit blocks changed by the explosion.
+
+For this generic packet, `event.data` is `None`. Python callers can read the
+original NBT through `event.packet.data`. MCP scripts receive local copies of
+the snapshot fields. An ordinary LevelEvent with ID `2026` keeps its signed
+integer `data` and has `block_explosion=None`.
+
 `await bot.wait_for_block_event(position, kind="chest_open")` can filter by
 position and kind. Supported feedback includes raw block events, note sounds,
 chest lid changes, piston arm states and start, progress and end of cracking.

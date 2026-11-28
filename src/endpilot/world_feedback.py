@@ -322,6 +322,14 @@ class VibrationPath:
 
 
 @dataclass(frozen=True, slots=True)
+class BlockExplosionParticles:
+    """The radius and ordered positions reported for an explosion particle effect."""
+
+    radius: float
+    positions: tuple[_Position, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class ParticleEvent:
     """A named particle spawn or classified level event with its decoded packet."""
 
@@ -330,6 +338,7 @@ class ParticleEvent:
     position: _Position
     packet: object
     vibration: VibrationPath | None = None
+    block_explosion: BlockExplosionParticles | None = None
 
     @property
     def event_id(self) -> int | None:
@@ -370,6 +379,25 @@ def _vibration_particle(packet, dimension: int, name: str) -> ParticleEvent | No
             or speed is None or time_to_live is None):
         return None
     return ParticleEvent(dimension, name, origin, packet, VibrationPath(target_type, target, speed, time_to_live))
+
+
+def _block_explosion_particle(packet, dimension: int, name: str) -> ParticleEvent | None:
+    fields = dict(packet.data.items())
+    x, y, z = (_finite_nbt_float(fields.get(f"origin{axis}")) for axis in "XYZ")
+    radius = _finite_nbt_float(fields.get("radius"))
+    size = fields.get("size")
+    # Each reported position needs three fields beyond the origin, radius and size.
+    if (x is None or y is None or z is None or radius is None or not isinstance(size, nbt.IntTag)
+            or not 0 <= size.value <= (len(fields) - 5) // 3):
+        return None
+    positions = []
+    for index in range(size.value):
+        px, py, pz = (_finite_nbt_float(fields.get(f"pos{index}{axis}")) for axis in "xyz")
+        if px is None or py is None or pz is None:
+            return None
+        positions.append((px, py, pz))
+    return ParticleEvent(dimension, name, (x, y, z), packet,
+                         block_explosion=BlockExplosionParticles(radius, tuple(positions)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -546,7 +574,11 @@ class WorldFeedback:
         if name is None:
             return None
         if packet.ID == b.LevelEventGenericPacket.ID:
-            return _vibration_particle(packet, dimension, name) if packet.event_id == 2027 else None
+            if packet.event_id == 2026:
+                return _block_explosion_particle(packet, dimension, name)
+            if packet.event_id == 2027:
+                return _vibration_particle(packet, dimension, name)
+            return None
         return ParticleEvent(dimension, name, _xyz(packet.pos), packet)
 
     async def wait_for_particle(self, name: str | None, timeout: float) -> ParticleEvent:
