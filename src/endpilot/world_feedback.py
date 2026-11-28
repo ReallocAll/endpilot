@@ -3,10 +3,11 @@
 import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from math import isfinite
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
-from bedrock_protocol import nbt
+from bedrock_protocol import DecodeError, nbt
 
 from .blocks import Blocks
 from .compression import PacketConnection
@@ -311,6 +312,16 @@ class SoundEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class VibrationPath:
+    """The target and timing values of a received vibration path packet."""
+
+    target_type: str
+    target_position: _Position | None
+    speed: float
+    time_to_live: float
+
+
+@dataclass(frozen=True, slots=True)
 class ParticleEvent:
     """A named particle spawn or classified level event with its decoded packet."""
 
@@ -318,6 +329,7 @@ class ParticleEvent:
     name: str
     position: _Position
     packet: object
+    vibration: VibrationPath | None = None
 
     @property
     def event_id(self) -> int | None:
@@ -325,7 +337,39 @@ class ParticleEvent:
 
     @property
     def data(self) -> int | None:
-        return getattr(self.packet, "data", None)
+        data = getattr(self.packet, "data", None)
+        return data if type(data) is int else None
+
+
+def _finite_nbt_float(tag) -> float | None:
+    if isinstance(tag, nbt.FloatTag) and isfinite(tag.value):
+        return tag.value
+    return None
+
+
+def _vibration_position(tag) -> tuple[str | None, _Position | None]:
+    if not isinstance(tag, nbt.CompoundTag):
+        return None, None
+    fields = dict(tag.items())
+    kind = fields.get("type")
+    if not isinstance(kind, nbt.StringTag) or not kind.value:
+        return None, None
+    if kind.value != "vec3":
+        return kind.value, None
+    x, y, z = (_finite_nbt_float(fields.get(axis)) for axis in "xyz")
+    return kind.value, None if x is None or y is None or z is None else (x, y, z)
+
+
+def _vibration_particle(packet, dimension: int, name: str) -> ParticleEvent | None:
+    fields = dict(packet.data.items())
+    _, origin = _vibration_position(fields.get("origin"))
+    target_type, target = _vibration_position(fields.get("target"))
+    speed = _finite_nbt_float(fields.get("speed"))
+    time_to_live = _finite_nbt_float(fields.get("timeToLive"))
+    if (origin is None or target_type is None or (target_type == "vec3" and target is None)
+            or speed is None or time_to_live is None):
+        return None
+    return ParticleEvent(dimension, name, origin, packet, VibrationPath(target_type, target, speed, time_to_live))
 
 
 @dataclass(frozen=True, slots=True)
@@ -394,7 +438,7 @@ class WorldFeedback:
         self._block_ids = (b.BlockEventPacket.ID,)
         if self._is_2225:
             self._sound_ids += (b.LevelEventPacket.ID,)
-            self._particle_ids += (b.LevelEventPacket.ID,)
+            self._particle_ids += (b.LevelEventPacket.ID, b.LevelEventGenericPacket.ID)
             self._block_ids += (b.BlockActorDataPacket.ID, b.LevelEventPacket.ID, b.LevelSoundEventPacket.ID)
         self._end_state = end_state
         self._closed = False
@@ -412,7 +456,13 @@ class WorldFeedback:
 
     def _event(self, raw, project, filters):
         # Capture the dimension during this dispatch, before the next packet can change it.
-        event = project(self.packets.protocol.decode(raw), self.blocks.dimension_id)
+        try:
+            packet = self.packets.protocol.decode(raw)
+        except DecodeError:
+            if self._is_2225 and raw.packet_id == self.binding.LevelEventGenericPacket.ID:
+                return None
+            raise
+        event = project(packet, self.blocks.dimension_id)
         if event is not None and all(value is None or getattr(event, field) == value for field, value in filters.items()):
             return event
         return None
@@ -489,10 +539,15 @@ class WorldFeedback:
         return self._subscribe(self._sound_ids, self._sound, callback, name=name, kind=kind)
 
     def _particle(self, packet, dimension: int) -> ParticleEvent | None:
-        if packet.ID == self.binding.SpawnParticleEffectPacket.ID:
+        b = self.binding
+        if packet.ID == b.SpawnParticleEffectPacket.ID:
             return ParticleEvent(dimension, packet.effect_name, _xyz(packet.pos), packet)
         name = _LEVEL_EVENT_PARTICLES_2225.get(packet.event_id)
-        return None if name is None else ParticleEvent(dimension, name, _xyz(packet.pos), packet)
+        if name is None:
+            return None
+        if packet.ID == b.LevelEventGenericPacket.ID:
+            return _vibration_particle(packet, dimension, name) if packet.event_id == 2027 else None
+        return ParticleEvent(dimension, name, _xyz(packet.pos), packet)
 
     async def wait_for_particle(self, name: str | None, timeout: float) -> ParticleEvent:
         return await self._wait(self._particle_ids, self._particle, timeout, name=name)

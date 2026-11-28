@@ -72,7 +72,7 @@ from .terrain_storage import (
 from .titles import TitleEvent, TitleKind
 from .trading import TradeManyRequest, TradeManyResult
 from .world_environment import Weather, WorldClock, WorldRule, WorldSpawn, WorldTime
-from .world_feedback import BlockEvent, ParticleEvent, SoundEvent, SoundKind, vanilla_note_instruments
+from .world_feedback import BlockEvent, ParticleEvent, SoundEvent, SoundKind, VibrationPath, vanilla_note_instruments
 
 __all__ = [
     "ActorEquipmentSnapshot",
@@ -242,6 +242,7 @@ __all__ = [
     "VanillaEntityDimensions",
     "VehicleLink",
     "VehicleLinkChange",
+    "VibrationPath",
     "WaterBucketFillResult",
     "Weather",
     "WorldClock",

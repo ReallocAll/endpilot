@@ -148,7 +148,7 @@ _RECORDS = {
     "recipes": "Recipe RecipeIngredient RecipeResult RecipeItemAmount RecipeDeltaPlan",
     "trading": "TradeItem TradeOffer TradeOffers TradeManyRequest TradeManyResult",
     "world_environment": "WorldClock WorldTime Weather WorldRule WorldSpawn",
-    "world_feedback": "SoundEvent ParticleEvent BlockEvent",
+    "world_feedback": "SoundEvent ParticleEvent BlockEvent VibrationPath",
 }
 _RECORDS = {(f"endpilot.{module}", name) for module, names in _RECORDS.items() for name in names.split()}
 _INPUT_RECORDS = {cls.__name__: cls for cls in (
@@ -234,7 +234,8 @@ def _feedback_fields(event, registry):
         values = {}
         names = ("vanilla_dimension_id", "actor_id", "molang_variables")
         if event.event_id is not None:
-            names += ("event_id", "data")
+            names += ("event_id",)
+            values["data"] = event.data
     else:
         values = {"note_pitch": event.note_pitch, "instrument_id": event.instrument_id,
                   "instrument_sound": event.instrument_sound}

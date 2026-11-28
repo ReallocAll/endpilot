@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import PropertyMock, patch
 
+from bedrock_protocol import nbt
+
 from endpilot import Bot, CollectionStorage, RangeTransferResult, RangeTransferStep, _mcp_scripts
 from endpilot._mcp_scripts import MCPScripts, _MAX_FRAME
 from endpilot.beds import SleepRejected
@@ -23,6 +25,7 @@ import test_placement
 import test_recipe_auto_tags
 import test_scheduled_input
 import test_trading
+from test_world_feedback import vibration_payload
 
 
 class MCPScriptTests(unittest.IsolatedAsyncioTestCase):
@@ -938,6 +941,73 @@ async def main(bot):
                   ["smoke", [1, 100, 2], 0, 16389, -2147483648, None, None, None]]
         self.assertEqual(status["result"], {"waits": expected, "level_waits": levels,
                                              "notifications": expected + levels})
+
+    async def test_vibration_paths_keep_numeric_data_and_target_type_in_the_worker(self):
+        source = """
+import asyncio
+
+def fields(event):
+    assert not hasattr(event, "packet")
+    path = event.vibration
+    target = None if path is None or path.target_position is None else list(path.target_position)
+    return [event.event_id, event.data, event.position, event.dimension_id,
+            None if path is None else [path.target_type, target, path.speed, path.time_to_live]]
+
+async def main(bot, mutate):
+    delivered = asyncio.Event()
+    observed, edits = [], []
+    def collect(event):
+        if event.name == "vibration.finished":
+            delivered.set()
+        else:
+            observed.append(fields(event))
+            if mutate and len(observed) == 1:
+                path = event.vibration
+                path.speed = 99
+                path.target_position[0] = -999
+                edits.extend([path.speed, list(path.target_position)])
+    stop = bot.subscribe_particle(collect)
+    waiter = asyncio.create_task(bot.wait_for_particle("particle_vibration_signal", timeout=4))
+    try:
+        await asyncio.sleep(0)
+        bot.get_tick()
+        print("vibration ready")
+        await asyncio.wait_for(delivered.wait(), 4)
+        return [observed, fields(await waiter), edits]
+    finally:
+        stop()
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+"""
+        runs = [await self.start(source, args=[mutate]) for mutate in (True, False)]
+        for run in runs:
+            await self.wait_for(run, lambda result: "vibration ready" in self.text(result))
+        host = []
+        self.addCleanup(self.bot.subscribe_particle(host.append, name="particle_vibration_signal"))
+        b = self.bot.protocol.binding
+        actor = nbt.CompoundTag({"type": nbt.StringTag("entity"), "entityId": nbt.Int64Tag(27)})
+        malformed = RawPacket(b.LevelEventGenericPacket.ID, bytes.fromhex("d61f0a"))
+        valid = (
+            b.LevelEventGenericPacket(event_id=2027, data=vibration_payload()),
+            b.LevelEventPacket(event_id=2027, pos=b.Vec3(x=1, y=100, z=2), data=-41),
+            b.LevelEventGenericPacket(event_id=2027, data=vibration_payload(target=actor)),
+            b.LevelEventGenericPacket(event_id=2027, data=vibration_payload()),
+            b.SpawnParticleEffectPacket(effect_name="vibration.finished"),
+        )
+        self.wire.incoming.put_nowait(write_batch((malformed, *map(self.bot.protocol.encode, valid))))
+        expected = [
+            [2027, None, [6.5, 220.5, 8.5], 0, ["vec3", [10.5, 220.5, 8.5], 20, 0.25]],
+            [2027, -41, [1, 100, 2], 0, None],
+            [2027, None, [6.5, 220.5, 8.5], 0, ["entity", None, 20, 0.25]],
+        ]
+        expected.append(expected[0])
+        for run, edits in zip(runs, ([99, [-999, 220.5, 8.5]], []), strict=True):
+            status = await self.completed(run)
+            self.assertEqual(status["state"], "succeeded", status)
+            self.assertEqual(status["result"], [expected, expected[0], edits])
+        self.assertEqual(len(host), len(expected))
+        for event in (host[0], host[-1]):
+            self.assertEqual((event.vibration.speed, event.vibration.target_position), (20, (10.5, 220.5, 8.5)))
 
     async def test_record_started_projects_the_same_sound_handle_to_the_worker(self):
         run = await self.start("""

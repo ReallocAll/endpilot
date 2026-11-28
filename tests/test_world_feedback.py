@@ -7,9 +7,20 @@ from unittest.mock import AsyncMock, patch
 
 from bedrock_protocol import ServerBlockProperty, nbt
 
-from endpilot import BlockEvent, Bot, vanilla_note_instruments
+from endpilot import BlockEvent, Bot, ParticleEvent, VibrationPath, vanilla_note_instruments
 from endpilot.block_data import vanilla_block_state
 from endpilot.protocol import RawPacket, write_batch
+
+
+def vibration_payload(**overrides):
+    def vec3(x, y, z):
+        return nbt.CompoundTag({"type": nbt.StringTag("vec3"), "x": nbt.FloatTag(x),
+                                "y": nbt.FloatTag(y), "z": nbt.FloatTag(z)})
+
+    return nbt.CompoundTag({
+        "origin": vec3(6.5, 220.5, 8.5), "target": vec3(10.5, 220.5, 8.5),
+        "speed": nbt.FloatTag(20), "timeToLive": nbt.FloatTag(0.25), **overrides,
+    })
 
 
 class NoteInstrumentCatalogTests(unittest.TestCase):
@@ -239,6 +250,67 @@ class WorldFeedbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((event.kind, event.name, event.event_id, event.position, event.dimension_id, event.data,
                           event.volume, event.pitch), ("level_event", name, 1067, (11, 220, 8), 2, 1681, None, None))
 
+    async def test_vibration_path_keeps_only_valid_packets_and_typed_fields(self):
+        b = self.b
+        name = "particle_vibration_signal"
+        seen, selected, sent = [], [], []
+        self.bot.subscribe_particle(seen.append)
+        self.bot.subscribe_particle(selected.append, name=name)
+        self.addCleanup(self.bot.packets.subscribe_sent(sent.append))
+        valid = b.LevelEventGenericPacket(event_id=2027, data=vibration_payload())
+        target_actor = nbt.CompoundTag({"type": nbt.StringTag("entity"), "entityId": nbt.Int64Tag(27)})
+        other_target = b.LevelEventGenericPacket(event_id=2027, data=vibration_payload(
+            target=target_actor, speed=nbt.FloatTag(-1.5), timeToLive=nbt.FloatTag(0.125),
+        ))
+        ordinary = b.LevelEventPacket(event_id=2027, pos=b.Vec3(x=1.5, y=2.5, z=3.5), data=-19)
+        invalid = (
+            nbt.CompoundTag(), vibration_payload(origin=target_actor), vibration_payload(origin=nbt.StringTag("vec3")),
+            vibration_payload(target=nbt.CompoundTag({"type": nbt.StringTag("vec3")})),
+            vibration_payload(target=nbt.CompoundTag({"type": nbt.StringTag("")})),
+            vibration_payload(origin=nbt.CompoundTag({
+                "type": nbt.StringTag("vec3"), "x": nbt.FloatTag(float("nan")),
+                "y": nbt.FloatTag(4), "z": nbt.FloatTag(7),
+            })),
+            vibration_payload(target=nbt.CompoundTag({
+                "type": nbt.StringTag("vec3"), "x": nbt.IntTag(1),
+                "y": nbt.FloatTag(4), "z": nbt.FloatTag(7),
+            })),
+            vibration_payload(speed=nbt.FloatTag(float("inf"))),
+            vibration_payload(timeToLive=nbt.FloatTag(float("-inf"))),
+            vibration_payload(speed=nbt.IntTag(20)),
+            vibration_payload(timeToLive=nbt.DoubleTag(0.25)),
+        )
+        async with asyncio.TaskGroup() as group:
+            waiting = group.create_task(self.bot.wait_for_particle(name, timeout=1))
+            marker = group.create_task(self.bot.packets.wait_for_packet(b.SetTimePacket.ID, timeout=1))
+            await asyncio.sleep(0)
+            self.push(*(b.LevelEventGenericPacket(event_id=2027, data=payload) for payload in invalid),
+                      b.LevelEventGenericPacket(event_id=2025, data=vibration_payload()),
+                      b.LevelEventPacket(event_id=1067), b.SetTimePacket(time=17))
+            await marker
+            self.assertEqual(seen, [])
+            self.assertFalse(waiting.done())
+            malformed = RawPacket(b.LevelEventGenericPacket.ID, bytes.fromhex("d61f0a"))
+            packets = (valid, b.ChangeDimensionPacket(dimension_id=1), ordinary, other_target)
+            encoded = (self.bot.protocol.encode(packet) for packet in packets)
+            self.incoming.put_nowait(write_batch((malformed, *encoded)))
+
+        self.assertEqual(seen, selected)
+        self.assertEqual([(event.name, event.event_id, event.dimension_id, event.data) for event in seen],
+                         [(name, 2027, 0, None), (name, 2027, 1, -19), (name, 2027, 1, None)])
+        first, legacy, last = seen
+        self.assertEqual(waiting.result(), first)
+        self.assertEqual([event.position for event in seen], [(6.5, 220.5, 8.5), (1.5, 2.5, 3.5), (6.5, 220.5, 8.5)])
+        self.assertEqual(first.vibration, VibrationPath("vec3", (10.5, 220.5, 8.5), 20, 0.25))
+        self.assertEqual(last.vibration, VibrationPath("entity", None, -1.5, 0.125))
+        self.assertIsNone(legacy.vibration)
+        self.assertEqual(first.packet.data["speed"].value, 20)
+        self.assertEqual(self.bot.protocol.encode(first.packet), self.bot.protocol.encode(valid))
+        with self.assertRaises(FrozenInstanceError):
+            first.vibration.speed = 0.0
+        self.assertIsNone(ParticleEvent(0, name, (0, 0, 0), ordinary).vibration)
+        self.assertEqual(sent, [])
+
     async def test_classified_level_events_are_only_added_for_protocol_2225(self):
         await self.bot.close()
         self.bot = Bot("OlderFeedbackObserver", protocol=2193)
@@ -251,8 +323,9 @@ class WorldFeedbackTests(unittest.IsolatedAsyncioTestCase):
         spawn = self.b.SpawnParticleEffectPacket(effect_name="fixture.done")
         pending = asyncio.create_task(self.bot.wait_for_particle("fixture.done", timeout=1))
         await asyncio.sleep(0)
-        event_ids = (1005, 1067, 2025, 0x4001, 0x4005)
-        self.push(*(self.b.LevelEventPacket(event_id=event_id) for event_id in event_ids), spawn)
+        event_ids = (1005, 1067, 2025, 2027, 0x4001, 0x4005)
+        self.push(*(self.b.LevelEventPacket(event_id=event_id) for event_id in event_ids),
+                  self.b.LevelEventGenericPacket(event_id=2027, data=vibration_payload()), spawn)
         self.assertEqual((await pending).packet, spawn)
         self.assertEqual([event.packet for event in particles], [spawn])
         self.assertEqual(sounds, [])

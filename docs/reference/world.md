@@ -508,6 +508,23 @@ combining `0x4000` with a known particle type. Use
 protocol 2225 Bedrock particle type catalog. The empty marker and unknown or
 ambiguous type IDs produce no observation.
 
+In protocol 2225, `wait_for_particle("particle_vibration_signal")` and the
+matching subscription also receive a valid generic LevelEvent with ID
+`2027`. Its `position` is the packet's `vec3` origin and `vibration` is
+a `VibrationPath` snapshot. The snapshot has `target_type`,
+`target_position`, `speed`, and `time_to_live`. The target position is
+available for a `vec3` target. Other target types provide their reported
+name with `target_position=None`. Speed and time to live retain the finite
+values from the packet. These fields describe a received path, with no
+arrival event.
+
+For this generic packet `event.data` is `None`. Python callers get an
+immutable `VibrationPath` and can inspect the full NBT through
+`event.packet.data`. MCP scripts receive local copies of the vibration
+fields and scalar event fields. Edits to one script's copy stay local to
+that observation. The ordinary LevelEvent with ID `2027` keeps its signed
+integer `data` and has `vibration=None`.
+
 `await bot.wait_for_block_event(position, kind="chest_open")` can filter by
 position and kind. Supported feedback includes raw block events, note sounds,
 chest lid changes, piston arm states and start, progress and end of cracking.
