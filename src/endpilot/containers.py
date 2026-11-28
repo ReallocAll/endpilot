@@ -1992,8 +1992,9 @@ class Containers:
         anvil_origins = {}
         anvil_observation = None
         observed_quantities: dict[_TransferEndpoint, int] = {}
-        entity_changes: dict[_TransferEndpoint, object] = {}
-        entity_range = _range_window_current is not None and entity_container is not None
+        observed_changes: dict[_TransferEndpoint, object] = {}
+        ender_range = tracked_ender and _range_window_current is not None
+        protect_range_observations = ender_range or (_range_window_current is not None and entity_container is not None)
         brewing_slot_changed = False
         equipment_overlap = False
 
@@ -2005,23 +2006,23 @@ class Containers:
             nonlocal brewing_slot_changed
             original = original_player if endpoint == player_endpoint else original_chest
             if equipment:
-                if endpoint in entity_changes:
-                    if not _same_slot(entity_changes[endpoint], current):
+                if endpoint in observed_changes:
+                    if not _same_slot(observed_changes[endpoint], current):
                         mark_equipment_overlap()
                 elif not _same_slot(original, current):
-                    entity_changes[endpoint] = current
+                    observed_changes[endpoint] = current
                 return
-            if entity_range:
+            if protect_range_observations:
                 if endpoint != player_endpoint and not window_is_current():
                     return
                 # A single observation can be an echo. Two different changes
                 # to the endpoint, including A -> B -> A, cannot be one echo.
-                if endpoint in entity_changes:
-                    if not _same_slot(entity_changes[endpoint], current):
+                if endpoint in observed_changes:
+                    if not _same_slot(observed_changes[endpoint], current):
                         _on_unconfirmed()
-                        entity_changes[endpoint] = current
+                        observed_changes[endpoint] = current
                 elif not _same_slot(original, current):
-                    entity_changes[endpoint] = current
+                    observed_changes[endpoint] = current
                 return
             if brewing and endpoint == chest_endpoint and not _same_slot(original_chest, current):
                 # Keep the evidence even if another full observation restores the old value.
@@ -2107,7 +2108,7 @@ class Containers:
                 # BDS can send an authoritative slot echo before the response.
                 # Keep newer observations and apply only the two matched corrections.
                 endpoints_match = all(
-                    _same_slot(current, after) or (endpoint not in entity_changes and _same_slot(current, original))
+                    _same_slot(current, after) or (endpoint not in observed_changes and _same_slot(current, original))
                     for endpoint, current, after, original in zip(
                         (chest_endpoint, player_endpoint), known, corrected, originals, strict=True
                     )
@@ -2149,8 +2150,8 @@ class Containers:
                     corrected = _correct_observed_item(b, current, slot)
                 return current if stale_endpoint and corrected is None else corrected
 
-            def preserve_entity_endpoint(endpoint, current, original, slot):
-                if not entity_range or (endpoint not in entity_changes and _same_slot(original, current)):
+            def preserve_observed_endpoint(endpoint, current, original, slot):
+                if not protect_range_observations or (endpoint not in observed_changes and _same_slot(original, current)):
                     return False
                 expected = _response_item(b, original or empty, source, slot)
                 if not _same_slot(expected, current):
@@ -2173,14 +2174,14 @@ class Containers:
                     if matches_window and index == chest_slot:
                         chest_receipts += 1
                         check_receipt_echo(chest_endpoint, original_chest, slot)
-                        if entity_range:
+                        if protect_range_observations:
                             observed = (self._slots.get(index) if self._slots is not None and window_is_current()
-                                        else entity_changes.get(chest_endpoint, original_chest))
-                            preserve_window_slot = preserve_entity_endpoint(chest_endpoint, observed, original_chest, slot)
+                                        else observed_changes.get(chest_endpoint, original_chest))
+                            preserve_window_slot = preserve_observed_endpoint(chest_endpoint, observed, original_chest, slot)
                     if name in _PLAYER_CONTAINERS and index == player_slot:
                         player_receipts += 1
                         check_receipt_echo(player_endpoint, original_player, slot)
-                        preserve_player_slot = preserve_entity_endpoint(
+                        preserve_player_slot = preserve_observed_endpoint(
                             player_endpoint, player_slots.get(index), original_player, slot,
                         )
                     if matches_window and self._slots is not None and window_is_current():
@@ -2287,7 +2288,7 @@ class Containers:
                         stop_watching()
                 return
             check_range_window()
-            if tracked_ender and self.inventory._has_submitted_request(
+            if ender_range and self.inventory._has_submitted_request(
                 endpoints, except_request=self.inventory._pending_requests[request_id],
             ):
                 raise _InventoryMoveNotSubmitted("unconfirmed")
@@ -2332,7 +2333,7 @@ class Containers:
                 _endpoints=endpoints, _range_step=_expected_slots is not None,
                 _wait_for=blockers, _on_unconfirmed=mark_equipment_overlap if equipment else _on_unconfirmed,
                 _on_slot_observed=observe_pending_slot if equipment or brewing or _on_unconfirmed is not None else None,
-                _at_write=before_write if check_at_write else None,
+                _at_write=before_write if check_at_write else None, _exclusive_exchange=ender_range,
             )
         finally:
             if stop_watching is not None:

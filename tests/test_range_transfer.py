@@ -879,6 +879,78 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
             self.reply(request, [(PLAYER, 9, 61, 41), (PLAYER, 10, 1, 51)])
             self.assertEqual((await ordinary).result.name, "SUCCESS")
 
+    async def test_submitted_ender_range_excludes_later_main_move_in_both_directions(self):
+        self.observe_block("minecraft:ender_chest")
+        pending = self.hold_requests()
+        for direction, chest_after, player_after in (("take", 4, 11), ("put", 6, 9)):
+            with self.subTest(direction=direction):
+                self.open_chest(self.stack(PAPER, 5, 31))
+                self.player_slot(9, self.stack(PAPER, 10, 41))
+                self.player_slot(10, self.stack())
+                self.player_slot(11, self.stack(PAPER, 2, 42))
+                self.player_slot(12, self.stack())
+                moving = self.start(self.transfer(1, direction=direction, chest=range(1), player=range(9, 10)))
+                held = await asyncio.wait_for(pending.get(), 1)
+
+                ordinary = self.start(self.bot.move_inventory_item(9, 10, 1))
+                written = self.start(pending.get())
+                await asyncio.wait((ordinary, written), return_when=asyncio.FIRST_COMPLETED, timeout=1)
+                if written.done():
+                    sent = self.action(written.result())
+                    self.reply(written.result(), verdict="ERROR")
+                    await ordinary
+                    self.reply(held, verdict="ERROR")
+                    await moving
+                    self.fail(f"the later move reached the wire with action {sent}")
+                written.cancel()
+                with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                    await ordinary
+
+                independent = self.start(self.bot.move_inventory_item(11, 12, 1))
+                request = await asyncio.wait_for(pending.get(), 1)
+                self.assertEqual(self.action(request), (11, 12, 1, 42, 0))
+                self.reply(request, [(PLAYER, 11, 1, 42), (PLAYER, 12, 1, 43)])
+                self.assertEqual((await independent).result.name, "SUCCESS")
+                self.reply(held, [(CHEST, 0, chest_after, 31), (PLAYER, 9, player_after, 41)])
+                self.assertEqual((await moving).confirmed_count, 1)
+
+    async def test_late_ender_range_receipt_respects_newer_main_slot_observation(self):
+        pending = self.hold_requests()
+        dimension = 0
+        for direction, chest_after, player_after in (("take", 4, 11), ("put", 6, 9)):
+            for matching in (False, True):
+                with self.subTest(direction=direction, matching=matching):
+                    self.observe_block("minecraft:ender_chest")
+                    self.open_chest(self.stack(PAPER, 5, 31))
+                    self.player_slot(9, self.stack(PAPER, 10, 41))
+                    moving = self.start(self.transfer(1, direction=direction, chest=range(1), player=range(9, 10)))
+                    request = await asyncio.wait_for(pending.get(), 1)
+                    if not matching:
+                        moving.cancel()
+                        with self.assertRaises(asyncio.CancelledError) as caught:
+                            await moving
+                        expected = RangeTransferResult(1, (
+                            RangeTransferStep(0 if direction == "take" else 9,
+                                              9 if direction == "take" else 0,
+                                              1, None, request.client_request_id.raw_id, None),
+                        ), "cancelled")
+                        self.assertEqual(caught.exception.transfer_progress, expected)
+                    dimension = 1 - dimension
+                    self.emit(self.b.ChangeDimensionPacket(dimension_id=dimension))
+                    self.observe_block("minecraft:ender_chest", EAST)
+                    self.open_chest(self.stack(PAPER, 7, 51), position=EAST)
+                    newest = player_after if matching else 20
+                    self.player_slot(9, self.stack(PAPER, newest, 41))
+                    self.reply(request, [(CHEST, 0, chest_after, 31), (PLAYER, 9, player_after, 41)])
+                    self.assertEqual((self.bot.inventory_slots[9].stack_size,
+                                      self.bot.inventory_slots[9].net_id_variant), (newest, 41))
+                    self.assertEqual((self.bot.container_slots[0].stack_size,
+                                      self.bot.container_slots[0].net_id_variant), (7, 51))
+                    if matching:
+                        self.assertEqual((await moving).confirmed_count, 1)
+                    else:
+                        self.assertEqual(caught.exception.transfer_progress, expected)
+
     async def test_cancelled_ender_range_keeps_prefix_and_isolates_old_slot_across_dimensions(self):
         self.observe_block("minecraft:ender_chest")
         self.open_chest(self.stack(PAPER, 5, 31), self.stack(PAPER, 8, 32))
