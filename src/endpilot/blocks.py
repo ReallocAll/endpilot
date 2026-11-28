@@ -1439,6 +1439,53 @@ class Blocks:
             return False
         return True if body is True and extra is True else None
 
+    def _acacia_door(self, cell: tuple[int, int, int]) -> bool:
+        block = self.observed_block(cell)
+        state = None if block is None else self._vanilla_state(block.runtime_id)
+        return state is not None and state.name == "minecraft:acacia_door"
+
+    def _open_acacia_panel(self, cell: tuple[int, int, int]) -> tuple[int, bool] | Literal[False] | None:
+        x, y, z = cell
+        parts = []
+        for height in (0, 1):
+            half = (x, y + height, z)
+            block = self.observed_block(half)
+            extra = self._stance_air(self.observed_block(half, layer=1))
+            if extra is False or (block is not None and block.is_air is True):
+                return False
+            state = None if block is None else self._vanilla_state(block.runtime_id)
+            if state is None:
+                return None
+            if state.name != "minecraft:acacia_door":
+                return False
+            props = _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids)
+            if props["upper_block_bit"] != height or (height == 0 and not props["open_bit"]):
+                return False
+            if extra is None:
+                return None
+            parts.append(props)
+        # The lower half supplies facing/open; only the upper half supplies the effective hinge.
+        facing = parts[0]["minecraft:cardinal_direction"]
+        axis = 0 if facing in ("east", "west") else 2
+        low_side = (facing in ("east", "south")) != bool(parts[1]["door_hinge_bit"])
+        return axis, low_side
+
+    def _acacia_walk_support(self, cell: tuple[int, int, int]) -> bool | None:
+        x, y, z = cell
+        floor = (x, y - 1, z)
+        block = self.observed_block(floor)
+        if block is not None and block.is_air is True:
+            return False
+        state = None if block is None else self._vanilla_state(block.runtime_id)
+        if state is None:
+            return None
+        # These full-height dry supports use the measured ground friction.
+        if state.name not in (
+            "minecraft:grass_block", "minecraft:stone", "minecraft:acacia_planks", "minecraft:acacia_wood",
+        ):
+            return False
+        return self._stance_air(self.observed_block(floor, layer=1))
+
     def _flight_collision_boxes(
         self, state: VanillaBlockState, runtime_id: int,
     ) -> tuple[tuple[float, ...], ...] | None:

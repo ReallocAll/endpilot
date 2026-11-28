@@ -389,6 +389,30 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.set_block(pos, ids["air"], layer=1)
         return ids
 
+    async def test_foot_goal_crosses_the_open_door_only_along_the_panel(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        ids = self.prepare_vegetation_corridor(hashed=True)
+        self.set_position(0.5, 0.5, on_ground=True)
+        lower, upper = (1, 100, 0), (1, 101, 0)
+        goal = FootGoal((2, 100, 0))
+        # Upper south/closed fields are defaults; the lower half controls those fields.
+        self.set_block(upper, 749571807)
+        for door, extra, status in (
+            (1567596138, "air", "unreachable"),  # East-facing panel blocks X.
+            (2660215111, "unknown", "unknown"),
+            (1832207010, "air", "unreachable"),
+            (2660215111, "air", "reached"),
+        ):
+            with self.subTest(door=door, extra=extra):
+                self.set_block(lower, door)
+                self.set_block(upper, ids[extra], layer=1)
+                result = await self.bot.navigate(goal)
+                self.assertEqual(result.status, status)
+                if status != "reached":
+                    self.assertEqual(self.stream.sent, [])
+        self.assertEqual(result.stand_position, goal.position)
+
     async def test_dry_carpet_uses_raised_feet_on_entry_and_low_feet_on_exit(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True

@@ -30,6 +30,7 @@ _GROUND_FRICTION = 0.546
 _GROUND_ACCELERATION = 0.16277136 / _GROUND_FRICTION**3
 _REST_SPEED = 0.003
 _PLAYER_HALF_WIDTH = 0.30
+_ACACIA_PANEL_INSET = 3 / 16 + _PLAYER_HALF_WIDTH
 _DROP_PICKUP_RADIUS = 1.2
 _DROP_DIRECT_PROBE_RADIUS = NavigationRules().search_radius
 _FLIGHT_HORIZONTAL_ACCELERATION = 0.049
@@ -2420,6 +2421,7 @@ class Movement:
                                allow_gap=calibrated, allow_stone_ledge_drop=calibrated, allow_ladder=calibrated,
                                allow_lower_slab_lane=calibrated,
                                allow_short_descent=calibrated and isinstance(goal, FootGoal),
+                               allow_acacia_door=calibrated and isinstance(goal, FootGoal),
                                allow_water=calibrated and rules.allow_swimming and self._water_ready(),
                                grass_path_walking=grass_path_walking, carpet_walking=carpets)
         current_goal = self._navigation_goal(blocks, goal, visibility_budget=_VisibilityScanBudget(rules.max_expansions))
@@ -2585,6 +2587,7 @@ class Movement:
                                allow_gap=calibrated, allow_stone_ledge_drop=calibrated, allow_ladder=calibrated,
                                allow_lower_slab_lane=calibrated,
                                allow_short_descent=calibrated and isinstance(goal, FootGoal),
+                               allow_acacia_door=calibrated and isinstance(goal, FootGoal),
                                allow_water=calibrated and rules.allow_swimming and self._water_ready(),
                                grass_path_walking=grass_path_walking,
                                carpet_walking=not legacy and self._carpet_walking(blocks, goal, rules))
@@ -2720,6 +2723,34 @@ class Movement:
                     cell = (x, y, z)
                     if cell not in corridor or not stance(cell):
                         raise _StraightWalkUnsafe
+
+        def check_door_step(origin, proposal, source, destination):
+            if (proposal[1] != origin[1] or self._observed_ground is not True
+                    or not self._standard_ground_motion(blocks) or graph.edge(source, destination) is not True):
+                raise _StraightWalkUnsafe
+            # A neutral input keeps coasting along this vector after the proposed step.
+            end = tuple(a + (b - a) / (1 - _GROUND_FRICTION) for a, b in zip(origin, proposal))
+            if any(min(origin[i], end[i]) - _PLAYER_HALF_WIDTH < min(source[i], destination[i])
+                   or max(origin[i], end[i]) + _PLAYER_HALF_WIDTH > max(source[i], destination[i]) + 1
+                   for i in (0, 2)):
+                raise _StraightWalkUnsafe
+            for cell in (source, destination):
+                if not graph.is_acacia_door(cell):
+                    continue
+                axis, low_side = blocks._open_acacia_panel(cell)
+                along = 2 - axis
+                low = cell[along] - _PLAYER_HALF_WIDTH
+                high = cell[along] + 1 + _PLAYER_HALF_WIDTH
+                a, b = origin[along], end[along]
+                if max(a, b) <= low or min(a, b) >= high:
+                    continue
+                enter, leave = (0, 1) if a == b else sorted(((low - a) / (b - a), (high - a) / (b - a)))
+                x0 = origin[axis] + (end[axis] - origin[axis]) * max(0, enter)
+                x1 = origin[axis] + (end[axis] - origin[axis]) * min(1, leave)
+                clear = (min(x0, x1) >= cell[axis] + _ACACIA_PANEL_INSET if low_side
+                         else max(x0, x1) <= cell[axis] + 1 - _ACACIA_PANEL_INSET)
+                if not clear:
+                    raise _StraightWalkUnsafe
 
         def stance_failure(clear: bool | None, target: bool | None = True):
             if target is False or clear is False:
@@ -4249,18 +4280,27 @@ class Movement:
                         if use_ground_velocity:
                             # Keep the observed ground velocity through steering and braking.
                             dx, dz = cell_x + 0.5 - x, cell_z + 0.5 - z
+                            door_exit = graph.is_acacia_door(anchor)
+                            door_entry = graph.is_acacia_door(route[0])
+                            if door_entry and not door_exit and current == anchor:
+                                axis, low_side = blocks._open_acacia_panel(route[0])
+                                offset = self._input_position[axis] - (anchor[axis] + .5)
+                                if (-offset if low_side else offset) > .5 - _ACACIA_PANEL_INSET:
+                                    # First steer away from the panel while still outside the doorway.
+                                    dx, dz = (-offset, 0) if axis == 0 else (0, -offset)
                             yaw = math.atan2(-dx, dz)
                             self._rotation = (self._rotation[0], math.degrees(yaw))
                             directions = self._ground_target_directions(dx, dz, yaw)
                             if directions is None:
                                 return abandon("unreachable", "edge_unavailable")
                             rolling |= extra is not None
+                            validate = None
+                            if door_entry or door_exit:
+                                validate = lambda a, b: check_door_step(a, b, anchor, route[0])
+                            elif rolling:
+                                validate = lambda a, b: check_cruise_step(a, b, (anchor, route[0], aim))
                             try:
-                                await send_input(
-                                    False, move_vector=directions, **walk_args,
-                                    validate_step=(lambda a, b: check_cruise_step(a, b, (anchor, route[0], aim)))
-                                    if rolling else None,
-                                )
+                                await send_input(False, move_vector=directions, **walk_args, validate_step=validate)
                             except _StraightWalkUnsafe:
                                 return abandon("unknown", "edge_unavailable")
                             submitted += int(max(map(abs, directions)) > 0.01)
