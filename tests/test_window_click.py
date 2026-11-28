@@ -2,11 +2,14 @@ import asyncio
 import unittest
 from unittest.mock import patch
 
+from endpilot.protocol import RawPacket
+
 import test_cursor_inventory as cursor_tests
 import test_range_transfer as ranges
 
 
 CURSOR = "CURSOR_CONTAINER"
+GRID = "CRAFTING_INPUT_CONTAINER"
 
 
 def named(name, *, suffix=bytes(10)):
@@ -34,6 +37,15 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
     def cursor(self, *values, **kwargs):
         self.set_slot(self.b.ContainerID.PLAYER_ONLY_UI, 0, self.stack(*values, **kwargs))
 
+    def grid(self, slot, *values, **kwargs):
+        self.set_slot(self.b.ContainerID.PLAYER_ONLY_UI, slot, self.stack(*values, **kwargs))
+
+    def game_mode(self, mode):
+        self.emit(self.b.SetPlayerGameTypePacket(player_game_type=self.b.GameType[mode]))
+
+    def grid_item(self, slot):
+        return self.bot._recipes._grid_slot(self.bot.open_window, slot)
+
     @staticmethod
     def address(part):
         return part.full_container_name.name.name, part.slot, int(part.net_id_variant or 0)
@@ -41,22 +53,26 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
     async def test_click_take_place_and_merge_use_one_request_across_windows(self):
         pending = self.hold_requests()
         for window, area, slot in (
-            ("WORKBENCH", "inventory", 12), ("INVENTORY", "inventory", 12),
+            ("WORKBENCH", "inventory", 12), ("INVENTORY", "inventory", 12), ("INVENTORY", "crafting", 31),
             ("single", "inventory", 12), ("single", "container", 12), ("double", "container", 40),
         ):
             with self.subTest(window=window, area=area):
                 if window in ("WORKBENCH", "INVENTORY"):
                     self.open_window(window, width=None)
+                    if area == "crafting":
+                        self.game_mode("SURVIVAL")
                 else:
                     if window == "double":
                         self.observe_chest_pair()
                     self.open_chest(width=54 if window == "double" else 27)
-                domain = ranges.PLAYER if area == "inventory" else ranges.CHEST
+                domain = {"inventory": ranges.PLAYER, "container": ranges.CHEST, "crafting": GRID}[area]
 
                 def peer(count):
                     item = self.stack(ranges.PAPER, count, 32) if count else self.stack()
                     if area == "inventory":
                         self.player_slot(slot, item)
+                    elif area == "crafting":
+                        self.set_slot(self.b.ContainerID.PLAYER_ONLY_UI, slot, item)
                     else:
                         self.set_slot(2, slot, item)
 
@@ -78,13 +94,16 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual((self.address(action.source), self.address(action.destination)),
                                          (peer_address, cursor_address) if action_kind == "Take"
                                          else (cursor_address, peer_address))
-                        self.reply(request, [(domain, slot, peer_after, (32 if peer_count else 34) if peer_after else None),
-                                             (CURSOR, 0, cursor_after, (31 if cursor_count else 33) if cursor_after else None)])
+                        peer_id = (31 if not cursor_after else 34) if not peer_count else 32
+                        cursor_id = (32 if not peer_after else 33) if not cursor_count else 31
+                        self.reply(request, [(domain, slot, peer_after, peer_id if peer_after else None),
+                                             (CURSOR, 0, cursor_after, cursor_id if cursor_after else None)])
                         result = await click
                         self.assertIsInstance(result, self.b.ItemStackResponseInfo)
                         self.assertEqual((result.result.name, len(self.outgoing())), ("SUCCESS", sent + 1))
-                        slots = self.bot.inventory_slots if area == "inventory" else self.bot.container_slots
-                        self.assertEqual((slots[slot].stack_size, self.bot.last_cursor_observation.count),
+                        observed_peer = (self.grid_item(slot) if area == "crafting" else
+                                         (self.bot.inventory_slots if area == "inventory" else self.bot.container_slots)[slot])
+                        self.assertEqual((observed_peer.stack_size, self.bot.last_cursor_observation.count),
                                          (peer_after, cursor_after))
 
     async def test_click_swaps_different_items_and_proven_names_for_both_buttons(self):
@@ -254,6 +273,617 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.inventory_slots[11].net_id_variant, 42)
         self.assertEqual(self.bot._inventory._cursor_item.net_id_variant, 41)
         self.assertEqual(len(self.outgoing()), 1)
+
+    async def test_crafting_click_requires_a_survival_personal_window_and_a_known_cell(self):
+        click = self.bot.click_window_slot
+        for slot in (True, 0, 27, 32, 50):
+            with self.assertRaisesRegex(ValueError, "28..31"):
+                await click(slot, area="crafting")
+        self.game_mode("SURVIVAL")
+        self.open_window("WORKBENCH", width=None)
+        self.cursor()
+        self.grid(28)
+        with self.assertRaisesRegex(RuntimeError, "personal inventory"):
+            await click(28, area="crafting")
+        self.open_chest()
+        self.cursor()
+        self.grid(28)
+        with self.assertRaises(RuntimeError):
+            await click(28, area="crafting")
+        self.open_window("INVENTORY", width=None, entity_unique_id=52)
+        self.cursor()
+        self.grid(28)
+        with self.assertRaises(RuntimeError):
+            await click(28, area="crafting")
+        self.open_window("INVENTORY", width=None)
+        self.cursor()
+        self.player_slot(28, self.stack())
+        with self.assertRaisesRegex(RuntimeError, "observed"):
+            await click(28, area="crafting")
+        self.grid(28)
+        for mode in ("CREATIVE", "ADVENTURE", "SPECTATOR"):
+            self.game_mode(mode)
+            with self.assertRaisesRegex(RuntimeError, "survival"):
+                await click(28, area="crafting")
+        self.game_mode("SURVIVAL")
+        for button in ("left", "right"):
+            self.assertIsNone(await click(28, area="crafting", button=button))
+        self.cursor(ranges.PAPER, 2, 31)
+        self.grid(28, ranges.PAPER, 64, 42)
+        for button in ("left", "right"):
+            self.assertIsNone(await click(28, area="crafting", button=button))
+        self.grid(28, ranges.PAPER, 64, 42, user_data=named("Market"))
+        with self.assertRaisesRegex(RuntimeError, "compatibility"):
+            await click(28, area="crafting")
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_crafting_click_swaps_both_complete_descriptions_and_keeps_main_slot_independent(self):
+        self.open_window("INVENTORY", width=None)
+        self.game_mode("SURVIVAL")
+        self.cursor(ranges.PAPER, 3, 31, user_data=named("Paper"))
+        self.grid(28, ranges.STICK, 2, 42, user_data=named("Sticks"))
+        self.player_slot(28, self.stack(ranges.IRON_PICKAXE, 1, 51))
+        self.player_slot(29, self.stack())
+        queue = self.hold_requests()
+        clicking = self.start(self.bot.click_window_slot(28, area="crafting", button="right"))
+        request = await asyncio.wait_for(queue.get(), 1)
+        action, = request.actions
+        self.assertIsInstance(action, self.b.ItemStackRequestCereal.SwapActionData)
+        self.assertEqual((self.address(action.source), self.address(action.destination)),
+                         ((CURSOR, 0, 31), (GRID, 28, 42)))
+
+        moving = self.start(self.bot.move_inventory_item(28, 29))
+        main_request = await asyncio.wait_for(queue.get(), 1)
+        action, = main_request.actions
+        self.assertEqual(self.address(action.source), (ranges.PLAYER, 28, 51))
+        self.reply(main_request, [(ranges.PLAYER, 28, 0, None), (ranges.PLAYER, 29, 1, 51)])
+        self.assertEqual((await moving).result.name, "SUCCESS")
+        self.reply(request, [(GRID, 28, 3, 31), (CURSOR, 0, 2, 42)])
+        self.assertEqual((await clicking).result.name, "SUCCESS")
+        self.assertEqual(self.grid_item(28).user_data_buffer, named("Paper"))
+        self.assertEqual(self.bot._inventory._cursor_item.user_data_buffer, named("Sticks"))
+        self.assertEqual(self.bot.inventory_slots[28].id, 0)
+        self.assertEqual(self.bot.inventory_slots[29].id, ranges.IRON_PICKAXE)
+
+    async def test_crafting_click_requires_complete_unique_consistent_corrections(self):
+        self.game_mode("SURVIVAL")
+        queue = self.hold_requests()
+
+        def wrong_requested_slot(groups):
+            row, = groups[-1].slots
+            row.requested_slot = 29
+            groups[-1].slots = [row]
+
+        for rows, adjust in (
+            ([(CURSOR, 0, 2, 31)], None),
+            ([(CURSOR, 0, 2, 31), (ranges.PLAYER, 28, 1, 42)], None),
+            ([(CURSOR, 0, 2, 31), (GRID, 28, 1, 42)], wrong_requested_slot),
+            ([(CURSOR, 0, 2, 31), (GRID, 28, 1, 42), (GRID, 28, 1, 42)], None),
+            ([(CURSOR, 0, 2, 31), (GRID, 28, 1, 31)], None),
+            ([(CURSOR, 0, 2, 77), (GRID, 28, 1, 42)], None),
+            ([(CURSOR, 0, 1, 31), (GRID, 28, 2, 42)], None),
+        ):
+            with self.subTest(rows=rows, adjust=adjust):
+                self.open_window("INVENTORY", width=None)
+                self.cursor(ranges.PAPER, 3, 31)
+                self.grid(28)
+                self.player_slot(0, self.stack(ranges.PAPER, 9, 51))
+                clicking = self.start(self.bot.click_window_slot(28, area="crafting", button="right"))
+                request = await asyncio.wait_for(queue.get(), 1)
+                self.reply(request, rows, adjust=adjust)
+                self.assertEqual((await clicking).result.name, "SUCCESS")
+                self.assertIsNone(self.grid_item(28))
+                self.assertIsNone(self.bot._inventory._cursor_item)
+                self.assertIsNone(self.bot.last_cursor_observation.observed_item)
+                self.cursor(ranges.PAPER, 2, 31)
+                self.grid(28, ranges.PAPER, 1)
+                before = len(self.outgoing())
+                with self.assertRaisesRegex(RuntimeError, "observed"):
+                    await self.bot.click_window_slot(28, area="crafting")
+                with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                    await self.bot.stage_crafting_ingredient(0, 28)
+                self.assertEqual(len(self.outgoing()), before)
+                self.grid(28)
+                self.cursor()
+                self.assertIsNone(await self.bot.click_window_slot(28, area="crafting"))
+
+    async def test_crafting_click_preserves_new_complete_observations(self):
+        self.open_window("INVENTORY", width=None)
+        self.game_mode("SURVIVAL")
+        queue = self.hold_requests()
+        for item_id in (ranges.PAPER, ranges.STICK):
+            with self.subTest(item_id=item_id):
+                self.cursor(ranges.PAPER, 3, 31)
+                self.grid(28)
+                clicking = self.start(self.bot.click_window_slot(28, area="crafting", button="right"))
+                request = await asyncio.wait_for(queue.get(), 1)
+                self.grid(28, item_id, 1, 42)
+                observed = self.grid_item(28)
+                self.reply(request, [(CURSOR, 0, 2, 31), (GRID, 28, 1, 42)])
+                self.assertEqual((await clicking).result.name, "SUCCESS")
+                self.assertIs(self.grid_item(28), observed)
+                cursor = self.bot._inventory._cursor_item
+                if item_id == ranges.PAPER:
+                    self.assertEqual(cursor.stack_size, 2)
+                else:
+                    self.assertIsNone(cursor)
+
+    async def test_crafting_click_cannot_reconstruct_a_cell_omitted_by_a_new_ui_snapshot(self):
+        self.open_window("INVENTORY", width=None)
+        self.game_mode("SURVIVAL")
+        self.cursor(ranges.PAPER, 3, 31)
+        self.grid(28)
+        queue = self.hold_requests()
+        clicking = self.start(self.bot.click_window_slot(28, area="crafting", button="right"))
+        request = await asyncio.wait_for(queue.get(), 1)
+        self.content(self.stack(ranges.PAPER, 2, 31), width=1, inventory_id=self.b.ContainerID.PLAYER_ONLY_UI)
+        self.reply(request, [(CURSOR, 0, 2, 31), (GRID, 28, 1, 42)])
+        self.assertEqual((await clicking).result.name, "SUCCESS")
+        self.assertIsNone(self.grid_item(28))
+        self.assertEqual(self.bot._inventory._cursor_item.stack_size, 2)
+        with self.assertRaisesRegex(RuntimeError, "observed"):
+            await self.bot.click_window_slot(28, area="crafting")
+        self.assertEqual(len(self.outgoing()), 1)
+
+    async def test_crafting_click_keeps_grid_and_cursor_owned_after_an_undecodable_verdict(self):
+        self.open_window("INVENTORY", width=None)
+        self.game_mode("SURVIVAL")
+        self.cursor(ranges.PAPER, 3, 31)
+        self.grid(28)
+        queue = self.hold_requests()
+        clicking = self.start(self.bot.click_window_slot(28, area="crafting", button="right"))
+        request = await asyncio.wait_for(queue.get(), 1)
+        self.stream.emit(RawPacket(self.b.ItemStackResponsePacket.ID, b"\x01"))
+        with self.assertRaisesRegex(ValueError, "decode"):
+            await clicking
+        self.cursor()
+        self.grid(29)
+        with self.assertRaisesRegex(RuntimeError, "unsettled"):
+            await self.bot.click_window_slot(29, area="crafting")
+        self.reply(request, [(CURSOR, 0, 2, 31), (GRID, 28, 1, 42)])
+        self.assertIsNone(self.grid_item(28))
+        self.assertIsNone(await self.bot.click_window_slot(29, area="crafting"))
+        self.assertEqual(len(self.outgoing()), 1)
+
+    async def test_crafting_click_and_staging_share_only_the_actual_grid_slot(self):
+        self.open_window("INVENTORY", width=None)
+        self.game_mode("SURVIVAL")
+        self.cursor()
+        self.grid(28)
+        self.grid(29)
+        self.player_slot(0, self.stack(ranges.PAPER, 4, 51))
+        queue = self.hold_requests()
+        staging = self.start(self.bot.stage_crafting_ingredient(0, 28))
+        staged = await asyncio.wait_for(queue.get(), 1)
+        with self.assertRaisesRegex(RuntimeError, "unsettled"):
+            await self.bot.click_window_slot(28, area="crafting")
+        self.assertIsNone(await self.bot.click_window_slot(29, area="crafting"))
+        self.reply(staged, [(ranges.PLAYER, 0, 3, 51), (GRID, 28, 1, 42)])
+        self.assertEqual((await staging).result.name, "SUCCESS")
+
+        clicking = self.start(self.bot.click_window_slot(28, area="crafting"))
+        request = await asyncio.wait_for(queue.get(), 1)
+        self.grid(28, ranges.PAPER, 1, 42)
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+            await self.bot.stage_crafting_ingredient(0, 28)
+        self.game_mode("CREATIVE")
+        result = await self.bot.clear_creative_inventory([], include_crafting_grid=True)
+        self.assertEqual(result.crafting_grid[0].status, "unconfirmed")
+        self.assertEqual(len(self.outgoing()), 2)
+        self.game_mode("SURVIVAL")
+        self.grid(28, ranges.STICK, 9, 61)
+        self.cursor(ranges.STICK, 4, 62)
+        self.reply(request, [(GRID, 28, 0, None), (CURSOR, 0, 1, 42)])
+        self.assertEqual((await clicking).result.name, "SUCCESS")
+        self.assertEqual((self.grid_item(28).net_id_variant, self.bot._inventory._cursor_item.net_id_variant), (61, 62))
+
+    async def test_crafting_click_cancelled_write_can_settle_once_and_reopened_window_is_independent(self):
+        self.open_window("INVENTORY", width=None)
+        self.game_mode("SURVIVAL")
+        queue = self.hold_requests()
+        for reopen in (False, True):
+            with self.subTest(reopen=reopen):
+                self.cursor(ranges.PAPER, 3, 31)
+                self.grid(28)
+                clicking = self.start(self.bot.click_window_slot(28, area="crafting", button="right"))
+                request = await asyncio.wait_for(queue.get(), 1)
+                clicking.cancel()
+                with self.assertRaises(asyncio.CancelledError) as cancelled:
+                    await clicking
+                self.assertEqual(cancelled.exception._item_stack_request_id, request.client_request_id.raw_id)
+                with self.assertRaisesRegex(RuntimeError, "unsettled"):
+                    await self.bot.click_window_slot(28, area="crafting")
+                if reopen:
+                    self.open_window("INVENTORY", width=None)
+                    self.cursor()
+                    self.grid(28)
+                    self.assertIsNone(await self.bot.click_window_slot(28, area="crafting"))
+                self.reply(request, [(CURSOR, 0, 2, 31), (GRID, 28, 1, 42)])
+                self.assertEqual(self.grid_item(28).stack_size, 0 if reopen else 1)
+                self.assertEqual(self.bot._inventory._cursor_item.stack_size, 0 if reopen else 2)
+                self.cursor()
+                self.grid(28)
+                self.reply(request, [(CURSOR, 0, 2, 31), (GRID, 28, 1, 42)])
+                self.assertIsNone(await self.bot.click_window_slot(28, area="crafting"))
+        self.assertEqual(len(self.outgoing()), 2)
+
+    async def test_crafting_click_rechecks_capacity_window_and_survival_at_actual_write(self):
+        self.addCleanup(self.stream.subscribe_raw(self.bot._session._on_item_registry))
+        for change in ("capacity", "window changed", "mode changed", "cancel"):
+            with self.subTest(change=change):
+                self.open_window("INVENTORY", width=None)
+                self.game_mode("SURVIVAL")
+                self.emit(self.b.ItemRegistryPacket(items=[self.b.ItemData(id=ranges.PAPER, name="minecraft:paper")]))
+                self.cursor(ranges.PAPER, 5, 31)
+                self.grid(28, ranges.PAPER, 15, 42)
+                send = self.stream.send
+                entered, release = asyncio.Event(), asyncio.Event()
+
+                async def defer(packet, **kwargs):
+                    if isinstance(packet, self.b.ItemStackRequestPacket):
+                        entered.set()
+                        await release.wait()
+                    await send(packet, **kwargs)
+
+                with patch.object(self.stream, "send", defer):
+                    click = self.start(self.bot.click_window_slot(28, area="crafting", timeout=2))
+                    await asyncio.wait_for(entered.wait(), 1)
+                    if change == "capacity":
+                        self.emit(self.b.ItemRegistryPacket(items=[self.b.ItemData(id=ranges.PAPER,
+                                                                                   name="minecraft:snowball")]))
+                    elif change == "window changed":
+                        self.open_window("INVENTORY", width=None)
+                        self.cursor(ranges.PAPER, 5, 31)
+                        self.grid(28, ranges.PAPER, 15, 42)
+                    elif change == "mode changed":
+                        self.game_mode("CREATIVE")
+                        self.game_mode("SURVIVAL")
+                    else:
+                        click.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await click
+                    if change != "cancel":
+                        release.set()
+                        with self.assertRaisesRegex(RuntimeError, "capacity" if change == "capacity" else "window_changed"):
+                            await click
+                self.assertEqual(self.outgoing(), [])
+                self.assertEqual((self.grid_item(28).stack_size, self.bot._inventory._cursor_item.stack_size), (15, 5))
+
+    async def test_late_cursor_click_success_revokes_reobserved_prewrite_stacks(self):
+        self.game_mode("SURVIVAL")
+        pending = self.hold_requests()
+        for area, domain, slot in (("crafting", GRID, 28), ("inventory", ranges.PLAYER, 28),
+                                   ("container", ranges.CHEST, 0)):
+            for operation in ("place", "take", "swap"):
+                for abandon in ("cancel", "timeout"):
+                    with self.subTest(area=area, operation=operation, abandon=abandon):
+                        if area == "container":
+                            self.open_chest()
+                        else:
+                            self.open_window("INVENTORY", width=None)
+
+                        def observe_peer(*values):
+                            if area == "crafting":
+                                self.grid(slot, *values)
+                            elif area == "inventory":
+                                self.player_slot(slot, self.stack(*values))
+                            else:
+                                self.set_slot(2, slot, self.stack(*values))
+
+                        original_peer = {"place": (), "take": (ranges.PAPER, 5, 42), "swap": (ranges.STICK, 2, 42)}[operation]
+                        original_cursor = () if operation == "take" else (ranges.PAPER, 3, 31)
+                        self.cursor(*original_cursor)
+                        observe_peer(*original_peer)
+                        clicking = self.start(self.bot.click_window_slot(
+                            slot, area=area, button="right", timeout=0.04 if abandon == "timeout" else 4,
+                        ))
+                        request = await asyncio.wait_for(pending.get(), 1)
+                        if abandon == "cancel":
+                            clicking.cancel()
+                        error_type = asyncio.CancelledError if abandon == "cancel" else TimeoutError
+                        with self.assertRaises(error_type) as stopped:
+                            await clicking
+                        self.assertEqual(stopped.exception._item_stack_request_id, request.client_request_id.raw_id)
+                        self.cursor(*original_cursor)
+                        observe_peer(*original_peer)
+                        before = len(self.outgoing())
+                        with self.assertRaisesRegex(RuntimeError, "unsettled"):
+                            await self.bot.click_window_slot(slot, area=area)
+                        rows = {
+                            "place": [(CURSOR, 0, 2, 31), (domain, slot, 1, 43)],
+                            "take": [(CURSOR, 0, 3, 43), (domain, slot, 2, 42)],
+                            "swap": [(CURSOR, 0, 2, 42), (domain, slot, 3, 31)],
+                        }[operation]
+                        self.reply(request, rows)
+                        self.assertEqual(self.bot.last_cursor_observation.stack_net_id, rows[0][3])
+                        cursor_after = self.bot._inventory._cursor_item
+                        self.cursor(ranges.PAPER, 2, 51)
+                        try:
+                            with self.assertRaisesRegex(RuntimeError, "observed"):
+                                await self.bot.click_window_slot(slot, area=area, timeout=0.04)
+                        finally:
+                            if len(self.outgoing()) > before:
+                                stale = await asyncio.wait_for(pending.get(), 1)
+                                action, = stale.actions
+                                self.reply(stale, verdict="FAILED_TO_VALIDATE_DST_SLOT")
+                                self.fail(f"second {type(action).__name__} used stale peer {self.address(action.destination)}")
+                        self.assertIsNone(cursor_after)
+                        if area == "crafting":
+                            self.assertIsNone(self.grid_item(slot))
+                            self.player_slot(28, self.stack(ranges.PAPER, 4, 51))
+                            with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                                await self.bot.stage_crafting_ingredient(28, slot)
+                            with self.assertRaisesRegex(ValueError, "no observed item"):
+                                await self.bot.return_crafting_ingredient(slot, 29)
+                            self.game_mode("CREATIVE")
+                            cleared = await self.bot.clear_creative_inventory([], include_crafting_grid=True)
+                            self.assertEqual(cleared.crafting_grid[0].status, "unknown")
+                            self.game_mode("SURVIVAL")
+                        elif area == "inventory":
+                            self.assertIsNone(self.bot._inventory._known_main_transfer_slot(slot))
+                            self.player_slot(29, self.stack(ranges.PAPER, 4, 71))
+                            with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                                await self.bot.move_inventory_item(29, slot)
+                        else:
+                            self.assertIsNone(self.bot._containers._known_container_cursor_slot(slot))
+                            self.player_slot(29, self.stack(ranges.PAPER, 4, 71))
+                            with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                                await self.bot.put_into_container(29, slot)
+                        self.assertEqual(len(self.outgoing()), before)
+
+                        observe_peer(ranges.PAPER, 64, 61)
+                        self.assertIsNone(await self.bot.click_window_slot(slot, area=area))
+                        self.assertEqual(len(self.outgoing()), before)
+
+    async def test_late_crafting_click_revokes_only_the_disproved_current_observation(self):
+        self.game_mode("SURVIVAL")
+        pending = self.hold_requests()
+        scenarios = ("new cursor", "new grid", "rejected", "incomplete", "reopened", "mode changed")
+        for swap in (False, True):
+            for scenario in scenarios:
+                with self.subTest(swap=swap, scenario=scenario):
+                    self.open_window("INVENTORY", width=None)
+                    cursor = (ranges.PAPER, 3, 31)
+                    peer = (ranges.STICK, 2, 42) if swap else ()
+                    self.cursor(*cursor)
+                    self.grid(28, *peer)
+                    clicking = self.start(self.bot.click_window_slot(28, area="crafting", button="right"))
+                    request = await asyncio.wait_for(pending.get(), 1)
+                    clicking.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await clicking
+                    if scenario == "reopened":
+                        self.open_window("INVENTORY", width=None)
+                    elif scenario == "mode changed":
+                        self.game_mode("CREATIVE")
+                        self.game_mode("SURVIVAL")
+                    if scenario == "new cursor":
+                        self.cursor(*cursor, user_data=named("new paper"))
+                    else:
+                        self.cursor(*cursor)
+                    if scenario == "new grid":
+                        self.grid(28, ranges.STICK, 2, 42, user_data=named("new sticks"))
+                    else:
+                        self.grid(28, *peer)
+                    before_cursor = self.bot._inventory._cursor_item
+                    before_peer = self.grid_item(28)
+                    rows = [(CURSOR, 0, 2, 42), (GRID, 28, 3, 31)] if swap else (
+                        [(CURSOR, 0, 2, 31), (GRID, 28, 1, 43)]
+                    )
+                    if scenario == "rejected":
+                        self.reply(request, verdict="FAILED_TO_VALIDATE_DST_SLOT")
+                    else:
+                        self.reply(request, rows[:1] if scenario == "incomplete" else rows)
+                    self.assertIs(self.bot._inventory._cursor_item, None if scenario == "new grid" else before_cursor)
+                    self.assertIs(self.grid_item(28), None if scenario == "new cursor" else before_peer)
+
+    async def test_late_exact_place_protects_new_cursor_but_revokes_old_workbench_and_chest_peer(self):
+        pending = self.hold_requests()
+        for area, domain, slot in (("inventory", ranges.PLAYER, 28), ("container", ranges.CHEST, 0)):
+            with self.subTest(area=area):
+                if area == "inventory":
+                    self.open_window("WORKBENCH", width=None)
+                else:
+                    self.open_chest()
+
+                def observe_peer(*values):
+                    if area == "inventory":
+                        self.player_slot(slot, self.stack(*values))
+                    else:
+                        self.set_slot(2, slot, self.stack(*values))
+
+                self.cursor(ranges.PAPER, 3, 31)
+                observe_peer()
+                placing = self.start(self.bot.place_one_from_cursor(slot, destination_area=area))
+                request = await asyncio.wait_for(pending.get(), 1)
+                placing.cancel()
+                with self.assertRaises(asyncio.CancelledError) as error:
+                    await placing
+                progress = error.exception.transfer_progress
+                self.cursor(ranges.PAPER, 4, 51)
+                current = self.bot._inventory._cursor_item
+                observe_peer()
+                self.reply(request, [(CURSOR, 0, 2, 31), (domain, slot, 1, 43)])
+                self.assertIs(self.bot._inventory._cursor_item, current)
+                before = len(self.outgoing())
+                blocked = await self.bot.place_one_from_cursor(slot, destination_area=area)
+                self.assertEqual((blocked.stop_reason, blocked.steps, len(self.outgoing())), ("unobserved", (), before))
+                self.assertEqual((progress.confirmed_count, progress.steps[0].request_id),
+                                 (0, request.client_request_id.raw_id))
+                observe_peer(ranges.PAPER, 1, 43)
+                retry = self.start(self.bot.place_one_from_cursor(slot, destination_area=area))
+                request = await asyncio.wait_for(pending.get(), 1)
+                action, = request.actions
+                self.assertEqual((self.address(action.source), self.address(action.destination)),
+                                 ((CURSOR, 0, 51), (domain, slot, 43)))
+                self.reply(request, [(CURSOR, 0, 3, 51), (domain, slot, 2, 43)])
+                self.assertEqual((await retry).confirmed_count, 1)
+
+    async def fail_submitted_cursor_call(self, operation, pending, failure, *, observe_at_failure=None):
+        if failure == "send":
+            send = self.stream.send
+
+            async def fail_after_write(packet, **kwargs):
+                await send(packet, **kwargs)
+                if isinstance(packet, self.b.ItemStackRequestPacket):
+                    if observe_at_failure is not None:
+                        observe_at_failure()
+                    raise OSError("controlled transport failure after the write")
+
+            with patch.object(self.stream, "send", fail_after_write):
+                call = self.start(operation)
+                request = await asyncio.wait_for(pending.get(), 1)
+                with self.assertRaisesRegex(OSError, "transport failure after the write"):
+                    await call
+        else:
+            call = self.start(operation)
+            request = await asyncio.wait_for(pending.get(), 1)
+            call.cancel()
+            with self.assertRaises(asyncio.CancelledError) as stopped:
+                await call
+            self.assertEqual(stopped.exception._item_stack_request_id, request.client_request_id.raw_id)
+            if observe_at_failure is not None:
+                observe_at_failure()
+            self.stream.emit(RawPacket(self.b.ItemStackResponsePacket.ID, b"\x01"))
+        return request
+
+    async def test_retained_cursor_verdict_revokes_old_reports_for_both_actions_and_all_areas(self):
+        self.game_mode("SURVIVAL")
+        pending = self.hold_requests()
+        areas = (("crafting", GRID, 28, "INVENTORY"), ("inventory", ranges.PLAYER, 28, "INVENTORY"),
+                 ("container", ranges.CHEST, 0, "CONTAINER"), ("inventory", ranges.PLAYER, 28, "WORKBENCH"))
+        for area, domain, slot, window in areas:
+            for swap in (False, True):
+                for failure in ("send", "decode"):
+                    with self.subTest(window=window, area=area, swap=swap, failure=failure):
+                        if window == "CONTAINER":
+                            self.open_chest()
+                        else:
+                            self.open_window(window, width=None)
+
+                        def observe_peer(*values):
+                            if area == "crafting":
+                                self.grid(slot, *values)
+                            elif area == "container":
+                                self.set_slot(2, slot, self.stack(*values))
+                            else:
+                                self.player_slot(slot, self.stack(*values))
+
+                        original = (ranges.STICK, 2, 42) if swap else ()
+                        self.cursor(ranges.PAPER, 3, 31)
+                        observe_peer(*original)
+                        if window == "WORKBENCH":
+                            call = (self.bot.swap_cursor_with_inventory(slot) if swap
+                                    else self.bot.place_one_from_cursor(slot))
+                        else:
+                            call = self.bot.click_window_slot(slot, area=area, button="right")
+                        request = await self.fail_submitted_cursor_call(call, pending, failure)
+                        self.cursor(ranges.PAPER, 3, 31)
+                        observe_peer(*original)
+                        rows = [(CURSOR, 0, 2, 42), (domain, slot, 3, 31)] if swap else (
+                            [(CURSOR, 0, 2, 31), (domain, slot, 1, 43)]
+                        )
+                        before = len(self.outgoing())
+                        self.reply(request, rows)
+                        self.assertEqual(self.bot.last_cursor_observation.count, 2)
+                        cursor = self.bot._inventory._cursor_item
+                        self.cursor(ranges.PAPER, 2, 51)
+                        try:
+                            with self.assertRaisesRegex(RuntimeError, "observed"):
+                                await self.bot.click_window_slot(slot, area=area, timeout=0.04)
+                        finally:
+                            if len(self.outgoing()) > before:
+                                stale = await asyncio.wait_for(pending.get(), 1)
+                                action, = stale.actions
+                                self.reply(stale, verdict="FAILED_TO_VALIDATE_DST_SLOT")
+                                self.fail(f"second {type(action).__name__} used stale peer {self.address(action.destination)}")
+                        self.assertIsNone(cursor)
+                        observe_peer(ranges.PAPER, 64, 61)
+                        self.assertIsNone(await self.bot.click_window_slot(slot, area=area))
+                        self.assertEqual(len(self.outgoing()), before)
+
+    async def test_retained_cursor_reservation_and_later_reports_respect_verdict_and_window(self):
+        self.game_mode("SURVIVAL")
+        pending = self.hold_requests()
+        for failure in ("send", "decode"):
+            for scenario in ("new cursor", "new grid", "rejected", "incomplete", "reopened", "mode changed"):
+                with self.subTest(failure=failure, scenario=scenario):
+                    self.open_window("INVENTORY", width=None)
+                    self.cursor(ranges.PAPER, 3, 31)
+                    self.grid(28)
+                    call = self.bot.click_window_slot(28, area="crafting", button="right")
+                    request = await self.fail_submitted_cursor_call(call, pending, failure)
+                    if scenario == "reopened":
+                        self.open_window("INVENTORY", width=None)
+                    elif scenario == "mode changed":
+                        self.game_mode("CREATIVE")
+                        self.game_mode("SURVIVAL")
+                    self.cursor(ranges.PAPER, 3, 31, user_data=named("new paper") if scenario == "new cursor" else b"")
+                    if scenario == "new grid":
+                        self.grid(28, ranges.STICK, 4, 51)
+                    else:
+                        self.grid(28)
+                    cursor = self.bot._inventory._cursor_item
+                    peer = self.grid_item(28)
+                    if scenario != "reopened":
+                        with self.assertRaisesRegex(RuntimeError, "unsettled"):
+                            await self.bot.click_window_slot(28, area="crafting")
+                    rows = [(CURSOR, 0, 2, 31), (GRID, 28, 1, 42)]
+                    if scenario == "rejected":
+                        self.reply(request, verdict="FAILED_TO_VALIDATE_DST_SLOT")
+                    else:
+                        self.reply(request, rows[:1] if scenario == "incomplete" else rows)
+                    self.assertIs(self.bot._inventory._cursor_item, None if scenario == "new grid" else cursor)
+                    self.assertIs(self.grid_item(28), None if scenario == "new cursor" else peer)
+
+    async def test_retained_legacy_place_preserves_the_new_cursor_even_before_the_fault(self):
+        pending = self.hold_requests()
+        for area, domain, slot in (("inventory", ranges.PLAYER, 28), ("container", ranges.CHEST, 0)):
+            for failure in ("send", "decode"):
+                with self.subTest(area=area, failure=failure):
+                    if area == "inventory":
+                        self.open_window("WORKBENCH", width=None)
+                        self.player_slot(slot, self.stack())
+                    else:
+                        self.open_chest()
+                        self.set_slot(2, slot, self.stack())
+                    self.cursor(ranges.PAPER, 3, 31)
+
+                    def observe():
+                        self.cursor(ranges.PAPER, 5, 51)
+                        if area == "inventory":
+                            self.player_slot(slot, self.stack())
+                        else:
+                            self.set_slot(2, slot, self.stack())
+
+                    call = self.bot.place_one_from_cursor(slot, destination_area=area)
+                    request = await self.fail_submitted_cursor_call(call, pending, failure, observe_at_failure=observe)
+                    current = self.bot._inventory._cursor_item
+                    self.assertEqual((current.stack_size, current.net_id_variant), (5, 51))
+                    before = len(self.outgoing())
+                    self.reply(request, [(CURSOR, 0, 2, 31), (domain, slot, 1, 43)])
+                    self.assertIs(self.bot._inventory._cursor_item, current)
+                    blocked = await self.bot.place_one_from_cursor(slot, destination_area=area)
+                    self.assertEqual((blocked.stop_reason, len(self.outgoing())), ("unobserved", before))
+
+    async def test_cursor_transport_failure_before_the_write_does_not_retain_the_slots(self):
+        self.open_window("INVENTORY", width=None)
+        self.game_mode("SURVIVAL")
+        self.cursor(ranges.PAPER, 3, 31)
+        self.grid(28)
+
+        async def fail_before_write(packet, **kwargs):
+            raise OSError("controlled transport failure before the write")
+
+        with patch.object(self.stream, "send", fail_before_write):
+            with self.assertRaisesRegex(OSError, "transport failure before the write"):
+                await self.bot.click_window_slot(28, area="crafting", button="right")
+        self.assertEqual(self.outgoing(), [])
+        pending = self.hold_requests()
+        call = self.start(self.bot.click_window_slot(28, area="crafting", button="right"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.reply(request, [(CURSOR, 0, 2, 31), (GRID, 28, 1, 43)])
+        self.assertEqual((await call).result.name, "SUCCESS")
 
 
 class WindowClickRegistryTests(unittest.IsolatedAsyncioTestCase):

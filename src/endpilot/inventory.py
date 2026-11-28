@@ -140,11 +140,15 @@ class _PendingStackRequest:
     exact_offhand_take: bool = False
     exclusive_exchange: bool = False
     creative_armor: bool = False
+    cursor_transaction: bool = False
 
-    def retain_uncertain_personal_grid(self) -> bool:
+    def retain_uncertain_submission(self) -> bool:
         # Only the write hook establishes a possible submission for these endpoints.
         if not (self.checked_at_write and self.submitted):
             return False
+        if self.cursor_transaction:
+            # A late verdict can disprove a report for either endpoint.
+            return True
         self.endpoints = frozenset(
             endpoint for endpoint in self.endpoints
             if isinstance(endpoint, _CraftingGridEndpoint) and endpoint.personal
@@ -435,7 +439,7 @@ class Inventory:
             except Exception as error:
                 # Without decoded IDs any pending verdict may belong to this packet.
                 self._fail_pending_requests(
-                    ValueError, "could not decode item-stack response", error, retain_grid_ownership=True,
+                    ValueError, "could not decode item-stack response", error, retain_submitted_ownership=True,
                 )
                 return
             for response in responses:
@@ -444,8 +448,11 @@ class Inventory:
                 pending = self._pending_requests.get(request_id)
                 if pending is None or (pending.checked_at_write and not pending.submitted):
                     continue
-                if pending.reply.done():
-                    # An ambiguous send or decode error can leave only the grid reservation.
+                reply = pending.reply
+                answered = reply.done()
+                failed_cursor = (answered and pending.cursor_transaction and not reply.cancelled()
+                                 and reply.exception() is not None)
+                if answered and not failed_cursor:
                     self._pending_requests.pop(request_id)
                     if pending.exclusive_exchange and response.result.name == "SUCCESS":
                         pending.on_unconfirmed()
@@ -456,17 +463,21 @@ class Inventory:
                         for other in responses
                     ):
                         raise ValueError("duplicate verdict for an item-stack exchange request")
-                    self._mark_range_overlap({
-                        (None, int(slot.slot))
-                        for container in response.containers or ()
-                        if container.full_container_name.name.name in _PLAYER_CONTAINERS
-                        for slot in container.slots
-                    }, except_request=pending)
+                    if not answered:
+                        self._mark_range_overlap({
+                            (None, int(slot.slot))
+                            for container in response.containers or ()
+                            if container.full_container_name.name.name in _PLAYER_CONTAINERS
+                            for slot in container.slots
+                        }, except_request=pending)
+                    # A failed wait still needs the same slot checks on a matching verdict.
                     before = self._apply_inventory_verdict(pending, response)
                 except Exception as error:
-                    self._fail_stack_request(pending, error)
+                    if not answered:
+                        self._fail_stack_request(pending, error)
                 else:
-                    pending.reply.set_result(response)
+                    if not answered:
+                        reply.set_result(response)
                     # Apply all slot corrections for this verdict before exposing its change.
                     self._notify_held_item()
                     self._notify_inventory_changes(before)
@@ -725,13 +736,13 @@ class Inventory:
             pending.on_unconfirmed()
         self._fail_request(pending.reply, error)
 
-    def _fail_pending_requests(self, error_type, message, cause, *, retain_grid_ownership=False):
+    def _fail_pending_requests(self, error_type, message, cause, *, retain_submitted_ownership=False):
         for request_id, pending in tuple(self._pending_requests.items()):
             if not pending.reply.done():
                 error = error_type(message)
                 error.__cause__ = cause
                 self._fail_stack_request(pending, error)
-            if not (retain_grid_ownership and pending.retain_uncertain_personal_grid()):
+            if not (retain_submitted_ownership and pending.retain_uncertain_submission()):
                 self._pending_requests.pop(request_id)
 
     def _end_requests(self, cause=None):
@@ -816,7 +827,7 @@ class Inventory:
                                   after_send=None, _endpoints=None, _range_step=False,
                                   _wait_for=(), _on_unconfirmed=None, _on_slot_observed=None,
                                   _at_write=None, _automatic_unequip=False, _exact_offhand_take=False,
-                                  _exclusive_exchange=False, _creative_armor=False):
+                                  _exclusive_exchange=False, _creative_armor=False, _cursor_transaction=False):
         """Own pending replies for inventory, containers, trading, recipes, enchanting and creative actions.
 
         The operation owns its slot/window checks and supplies synchronous hooks.
@@ -832,7 +843,9 @@ class Inventory:
 
         Caller timeout or cancellation withdraws only an unsubmitted deferred or
         write-checked request. Other requests may still send or apply a late
-        verdict. Disconnect or reader end fails pending replies and cancels sends.
+        verdict. A submitted cursor transaction also checks its matching verdict
+        after a send or decode error, without reopening the caller's reply.
+        Disconnect or reader end fails pending replies and cancels sends.
         A creative armor request cannot overlap a submitted request for the same armor slot.
         """
         if self._request_stream_ended:
@@ -856,7 +869,7 @@ class Inventory:
             reply, apply, endpoints, _range_step, _on_unconfirmed, _on_slot_observed,
             checked_at_write=_at_write is not None, automatic_unequip=_automatic_unequip,
             exact_offhand_take=_exact_offhand_take, exclusive_exchange=_exclusive_exchange,
-            creative_armor=_creative_armor,
+            creative_armor=_creative_armor, cursor_transaction=_cursor_transaction,
         )
         self._pending_requests[request_id] = pending
         if queued:
@@ -896,7 +909,7 @@ class Inventory:
                     after_send()
             except Exception as error:
                 if self._pending_requests.get(request_id) is pending:
-                    if not pending.retain_uncertain_personal_grid():
+                    if not pending.retain_uncertain_submission():
                         self._pending_requests.pop(request_id)
                     if not reply.done():
                         self._fail_stack_request(pending, error)
@@ -1475,6 +1488,23 @@ class Inventory:
             return item
         return None
 
+    def _invalidate_cursor_peer(self, endpoint, crafting):
+        if crafting is None:
+            self._unconfirmed_swap_slots.add(endpoint)
+        else:
+            crafting._invalidate_grid_slot(endpoint.slot)
+
+    def _retire_disproved_cursor_observations(self, endpoints, before, current, after, reported, *, crafting):
+        # A report can arrive after submission and still describe the pre-request stack.
+        cursor_stale, peer_stale = (
+            endpoint in reported and old == latest and latest != confirmed
+            for endpoint, old, latest, confirmed in zip(endpoints, before, current, after, strict=True)
+        )
+        if cursor_stale:
+            self._cursor_item = None
+        if peer_stale:
+            self._invalidate_cursor_peer(endpoints[1], crafting)
+
     async def swap_cursor_with_inventory(self, window, slot: int, *, timeout: float = 15):
         if type(slot) is not int or not 0 <= slot < _MAIN_INVENTORY_SIZE:
             raise ValueError("slot must be a main inventory slot within 0..35")
@@ -1487,17 +1517,24 @@ class Inventory:
             raise RuntimeError("open an observed protocol 2225 workbench or personal inventory before swapping the cursor")
         return await self._swap_cursor_with_slot(window, slot, timeout=timeout)
 
-    async def _swap_cursor_with_slot(self, window, slot: int, *, timeout: float, containers=None,
+    async def _swap_cursor_with_slot(self, window, slot: int, *, timeout: float, containers=None, crafting=None,
                                      window_check=None, deadline=None, allow_same_item=False):
         cursor_endpoint = (id(window), 0)
-        peer_domains = _PLAYER_CONTAINERS if containers is None else ("LEVEL_ENTITY_CONTAINER",)
         loop = asyncio.get_running_loop()
         if deadline is None and containers is not None:
             deadline = loop.time() + timeout
-        if containers is None:
+        if crafting is not None:
+            peer_domains = ("CRAFTING_INPUT_CONTAINER",)
+            peer_endpoint = _CraftingGridEndpoint(id(window), slot, personal=True)
+
+            def known_peer(index):
+                return crafting._known_grid_slot(window, index)
+        elif containers is None:
+            peer_domains = _PLAYER_CONTAINERS
             peer_endpoint = (None, slot)
             known_peer = self._known_main_transfer_slot
         else:
+            peer_domains = ("LEVEL_ENTITY_CONTAINER",)
             layout = containers._layout_token
             width = containers._ordinary_chest_width(window)
             peer_endpoint = containers._block_transfer_endpoint(slot)
@@ -1554,7 +1591,7 @@ class Inventory:
                    for item, original, snapshot in zip(current, originals, snapshots, strict=True)):
                 raise _InventoryMoveNotSubmitted("cursor swap slots changed before submission")
             self._cursor_item = None
-            self._unconfirmed_swap_slots.add(peer_endpoint)
+            self._invalidate_cursor_peer(peer_endpoint, crafting)
 
         def mark_conflict():
             nonlocal conflicted
@@ -1568,35 +1605,50 @@ class Inventory:
                 observations[endpoint] = snapshot
 
         def apply(response):
-            if not window_is_current() or conflicted or response.result.name != "SUCCESS":
+            if not window_is_current() or response.result.name != "SUCCESS":
                 return
-            if containers is not None:
+            if containers is not None or crafting is not None:
                 groups = response.containers or ()
                 if len(groups) != 2 or any(len(group.slots) != 1 for group in groups):
                     return
             # A main-inventory alias can make the receipt ambiguous without confirming the requested domain.
             receipts = (_exchange_receipt(response, (_CURSOR_CONTAINER,), 0),
                         _exchange_receipt(response, peer_domains, slot, required_name=peer_domains[0]))
-            peer_slots = self._slots if containers is None else containers._slots
-            current = (self._cursor_item, peer_slots.get(slot))
-            # The cursor has been invalidated, while its peer retains the last description.
-            unchanged = (None, originals[1])
-            updates = {}
-            for endpoint, item, previous, opposite, transferred, receipt in zip(
-                endpoints, current, unchanged, originals[::-1], snapshots[::-1], receipts, strict=True,
-            ):
-                if (_stack_snapshot(opposite) != transferred or receipt is None
-                        or receipt.amount != transferred.count or receipt.item_stack_net_id is None
-                        or int(receipt.item_stack_net_id.raw_id) != transferred.net_id):
+            transferred = snapshots[::-1]
+            for opposite, snapshot, receipt in zip(originals[::-1], transferred, receipts, strict=True):
+                if (_stack_snapshot(opposite) != snapshot or receipt is None
+                        or receipt.amount != snapshot.count or receipt.item_stack_net_id is None
+                        or int(receipt.item_stack_net_id.raw_id) != snapshot.net_id):
                     return
-                if _stack_snapshot(item) == transferred:
+            if crafting is None:
+                peer_slots = self._slots if containers is None else containers._slots
+                peer_current = peer_slots.get(slot)
+                peer_unobserved = originals[1]
+            else:
+                peer_current = crafting._grid_slot(window, slot)
+                peer_unobserved = None
+            current = (self._cursor_item, peer_current)
+            current_snapshots = tuple(map(_stack_snapshot, current))
+            self._retire_disproved_cursor_observations(
+                endpoints, snapshots, current_snapshots, transferred, observations, crafting=crafting,
+            )
+            if conflicted:
+                return
+            unchanged = (None, peer_unobserved)
+            updates = {}
+            for endpoint, item, snapshot, previous, opposite, final, receipt in zip(
+                endpoints, current, current_snapshots, unchanged, originals[::-1], transferred, receipts, strict=True,
+            ):
+                if snapshot == final:
                     continue
                 if endpoint in observations or item is not previous:
                     return
                 updates[endpoint] = _response_item(b, opposite, opposite, receipt)
             before = None
             if peer_endpoint in updates:
-                if containers is None:
+                if crafting is not None:
+                    crafting._set_grid_slot(slot, updates[peer_endpoint])
+                elif containers is None:
                     self._set_slot(slot, updates[peer_endpoint])
                 else:
                     before = {} if containers._slot_observers else None
@@ -1610,37 +1662,55 @@ class Inventory:
         return await self._request_item_stack(
             request, apply, timeout=timeout if deadline is None else max(0, deadline - loop.time()),
             _endpoints=frozenset(endpoints), _at_write=at_write,
-            _range_step=True, _exclusive_exchange=True, _on_unconfirmed=mark_conflict, _on_slot_observed=observe,
+            _range_step=True, _exclusive_exchange=True, _cursor_transaction=True,
+            _on_unconfirmed=mark_conflict, _on_slot_observed=observe,
         )
 
     async def _move_cursor_step(self, window, index, amount, *, take, peer_item, cursor_item, timeout,
                                 window_is_current, on_submitted=None, on_confirmed=None, containers=None,
-                                deadline=None, strict=False, validate_at_write: Callable[[], None] | None = None):
+                                crafting=None, deadline=None, strict=False,
+                                validate_at_write: Callable[[], None] | None = None):
         b = self.packets.protocol.binding
         cereal = b.ItemStackRequestCereal
         loop = asyncio.get_running_loop()
-        peer_endpoint = (None, index) if containers is None else containers._block_transfer_endpoint(index)
+        if crafting is not None:
+            peer_domains = ("CRAFTING_INPUT_CONTAINER",)
+            peer_endpoint = _CraftingGridEndpoint(id(window), index, personal=True)
+
+            def known_peer(slot):
+                return crafting._known_grid_slot(window, slot)
+        elif containers is None:
+            peer_domains = _PLAYER_CONTAINERS
+            peer_endpoint = (None, index)
+            known_peer = self._known_main_transfer_slot
+        else:
+            peer_domains = ("LEVEL_ENTITY_CONTAINER",)
+            peer_endpoint = containers._block_transfer_endpoint(index)
+            known_peer = containers._known_container_cursor_slot
         if peer_endpoint is None:
             raise _InventoryMoveNotSubmitted("window_changed")
         cursor_endpoint = (id(window), 0)
-        endpoints = frozenset((peer_endpoint, cursor_endpoint))
-        expected = {peer_endpoint: _stack_snapshot(peer_item), cursor_endpoint: _stack_snapshot(cursor_item)}
-        peer_domains = _PLAYER_CONTAINERS if containers is None else ("LEVEL_ENTITY_CONTAINER",)
+        endpoints = (cursor_endpoint, peer_endpoint)
+        originals = (_stack_snapshot(cursor_item), _stack_snapshot(peer_item))
+        expected = dict(zip(endpoints, originals, strict=True))
         preserve_observations = window.container_type == "INVENTORY" or strict
         required_peer_domain = peer_domains[0] if preserve_observations else None
-        known_peer = self._known_main_transfer_slot if containers is None else containers._known_container_cursor_slot
-        changed = set()
+        observations = {}
         overlapped = False
 
         def is_current():
             return window_is_current() and (containers is None or containers._block_transfer_endpoint(index) == peer_endpoint)
 
         def observed_peer():
+            if crafting is not None:
+                return crafting._grid_slot(window, index)
             return self._slots.get(index) if containers is None else containers._slots.get(index)
 
         def write_peer(updated):
             self._unconfirmed_swap_slots.discard(peer_endpoint)
-            if containers is None:
+            if crafting is not None:
+                crafting._set_grid_slot(index, updated)
+            elif containers is None:
                 self._set_slot(index, updated)
             else:
                 before = {} if containers._slot_observers else None
@@ -1679,32 +1749,34 @@ class Inventory:
                 validate_at_write()
             # The request may change both slots before the next authoritative report.
             self._cursor_item = None
-            self._unconfirmed_swap_slots.add(peer_endpoint)
+            self._invalidate_cursor_peer(peer_endpoint, crafting)
             if on_submitted is not None:
                 on_submitted(request_id)
 
         def observe(endpoint, item):
-            if preserve_observations or _stack_snapshot(item) != expected[endpoint]:
-                changed.add(endpoint)
+            # Keep unchanged reports for invalidation if the pair cannot be reconciled.
+            observations[endpoint] = (observations.get(endpoint, False) or preserve_observations
+                                      or _stack_snapshot(item) != expected[endpoint])
 
         def mark_overlap():
             nonlocal overlapped
             overlapped = True
-            if not strict and is_current():
+            if (not strict and is_current() and (cursor_endpoint not in observations
+                    or _stack_snapshot(self._cursor_item) == expected[cursor_endpoint])):
                 self._cursor_item = None
 
         def apply(response):
             if not is_current():
                 return
             observed_cursor = self._cursor_item
-            if not preserve_observations:
+            if not preserve_observations and not overlapped:
                 self._cursor_item = None
             peer_receipt = _exchange_receipt(response, peer_domains, index, required_name=required_peer_domain)
             if response.result.name != "SUCCESS":
                 # A rejection alone does not verify the cached peer slot.
                 # A full description received while pending has already cleared the mark.
-                if (not overlapped and peer_endpoint in self._unconfirmed_swap_slots and peer_receipt is not None
-                        and peer_endpoint not in changed):
+                if (crafting is None and not overlapped and peer_endpoint in self._unconfirmed_swap_slots
+                        and peer_receipt is not None and not observations.get(peer_endpoint)):
                     corrected = _correct_observed_item(b, observed_peer(), peer_receipt)
                     if corrected is not None:
                         write_peer(corrected)
@@ -1714,7 +1786,7 @@ class Inventory:
                 if len(groups) != 2 or any(len(group.slots) != 1 for group in groups):
                     return
             cursor_receipt = _exchange_receipt(response, (_CURSOR_CONTAINER,), 0)
-            if overlapped or peer_receipt is None or cursor_receipt is None:
+            if peer_receipt is None or cursor_receipt is None:
                 return
             peer_delta = int(peer_receipt.amount) - int(peer_item.stack_size)
             cursor_delta = int(cursor_receipt.amount) - int(cursor_item.stack_size)
@@ -1722,19 +1794,42 @@ class Inventory:
             if peer_delta + cursor_delta != 0 or not 0 < moved <= amount or (take and moved != amount):
                 return
             source_item = peer_item if take else cursor_item
+            if crafting is not None:
+                source_row, target_row = ((peer_receipt, cursor_receipt) if take else (cursor_receipt, peer_receipt))
+                target_item = cursor_item if take else peer_item
+                source_id = int(source_item.net_id_variant)
+                target_id = int(target_row.item_stack_net_id.raw_id)
+                if moved != amount or (source_row.amount and source_row.item_stack_net_id.raw_id != source_id):
+                    return
+                if target_item.id:
+                    if target_id != target_item.net_id_variant:
+                        return
+                elif (target_id == source_id) == bool(source_row.amount):
+                    # A whole move carries the old ID, while a split needs a distinct ID.
+                    return
             peer_after = _response_item(b, peer_item, source_item, peer_receipt)
             cursor_after = _response_item(b, cursor_item, source_item, cursor_receipt)
-            if ((peer_endpoint in changed and _stack_snapshot(observed_peer()) != _stack_snapshot(peer_after))
-                    or (cursor_endpoint in changed and _stack_snapshot(observed_cursor) != _stack_snapshot(cursor_after))):
+            current = (_stack_snapshot(observed_cursor), _stack_snapshot(observed_peer()))
+            confirmed = (_stack_snapshot(cursor_after), _stack_snapshot(peer_after))
+            if overlapped or any(observations.get(endpoint) and latest != final
+                                 for endpoint, latest, final in zip(endpoints, current, confirmed, strict=True)):
+                self._retire_disproved_cursor_observations(
+                    endpoints, originals, current, confirmed, observations, crafting=crafting,
+                )
+                if (not preserve_observations and cursor_endpoint in observations
+                        and current[0] != originals[0] and observed_cursor is not None):
+                    self._cursor_item = observed_cursor
                 return
-            self._cursor_item = cursor_after
-            write_peer(peer_after)
+            if crafting is None or cursor_endpoint not in observations:
+                self._cursor_item = cursor_after
+            if crafting is None or peer_endpoint not in observations:
+                write_peer(peer_after)
             if on_confirmed is not None:
                 on_confirmed(moved, _stack_snapshot(cursor_after))
 
         return await self._request_item_stack(
             request, apply, timeout=timeout if deadline is None else max(0, deadline - loop.time()),
-            _endpoints=endpoints, _range_step=True, _exclusive_exchange=True,
+            _endpoints=frozenset(endpoints), _range_step=True, _exclusive_exchange=True, _cursor_transaction=True,
             _on_unconfirmed=mark_overlap, _on_slot_observed=observe, _at_write=at_write,
         )
 

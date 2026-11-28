@@ -12,7 +12,7 @@ from typing import Literal
 
 from .inventory import (
     _MAIN_INVENTORY_SIZE, _PLAYER_CONTAINERS, _CraftingGridEndpoint, _InventoryMoveNotSubmitted, _correct_observed_item,
-    _exchange_receipt, _response_item, _stack_snapshot,
+    _exchange_receipt, _response_item, _stack_snapshot, _valid_transfer_stack,
 )
 
 
@@ -227,17 +227,24 @@ class Recipes:
             return self._grid_slots.get(slot)
         return None
 
-    def _has_observed_empty_grid_slot(self, window, slot):
+    def _known_grid_slot(self, window, slot):
         item = self._grid_slot(window, slot)
-        return (slot not in self._unconfirmed_grid_slots and slot not in self._uncertain_empty_grid_slots
-                and _observed_empty(item))
+        if slot not in self._unconfirmed_grid_slots and slot not in self._uncertain_empty_grid_slots:
+            return item
+        return None
+
+    def _has_observed_empty_grid_slot(self, window, slot):
+        return _observed_empty(self._known_grid_slot(window, slot))
 
     def _invalidate_grid_slot(self, slot):
         self._set_grid_slot(slot, None)
         self._unconfirmed_grid_slots.add(slot)
 
     def _observe_grid_slot(self, window, slot, item):
-        self._set_grid_slot(slot, item)
+        if slot in self._unconfirmed_grid_slots and not _valid_transfer_stack(item):
+            self._invalidate_grid_slot(slot)
+        else:
+            self._set_grid_slot(slot, item)
         if self.inventory is not None and window is not None:
             self.inventory._observe_transfer_slot(_CraftingGridEndpoint(id(window), slot), item)
 
@@ -293,7 +300,7 @@ class Recipes:
                     slot: item for slot, item in enumerate(packet.slots)
                     if 28 <= slot <= 40
                 }
-                for slot in self._grid_slots.keys() | slots.keys():
+                for slot in self._grid_slots.keys() | self._unconfirmed_grid_slots | slots.keys():
                     self._observe_grid_slot(window, slot, slots.get(slot))
         elif raw.packet_id == b.InventorySlotPacket.ID:
             packet = self.packets.protocol.decode(raw)

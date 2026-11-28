@@ -308,10 +308,14 @@ class CursorSwapTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await moving).result.name, "SUCCESS")
         await self.cancel(swapping)
         await self.success(pending)
-        # The later main observation conflicts with the receipt, so the cursor is still unknown.
+        # The historical main report remains visible, but the receipt disproves it for writes.
         self.assertIsNone(self.current_cursor)
         self.assertEqual(self.bot.inventory_slots[_SLOT].id, _STICK)
         await self.deliver(self.cursor(self.item(_APPLE, 3, 5)))
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+            await self.bot.move_inventory_item(_SLOT, 15)
+        self.assertEqual(len(self.requests), 2)
+        await self.deliver(self.slot(_SLOT, self.item(_STICK, 2, 1, aux=2, data=b"stick")))
         moving = self.start(self.bot.move_inventory_item(_SLOT, 15))
         ordinary = await self.request(2)
         with self.assertRaisesRegex(RuntimeError, "unsettled"):

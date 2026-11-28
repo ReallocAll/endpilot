@@ -2521,11 +2521,12 @@ class Bot:
         return await _transfer_cursor(self, destination_slots, mode="return", area="container", timeout=timeout)
 
     async def click_window_slot(
-        self, slot: int, *, area: Literal["inventory", "container"] = "inventory",
+        self, slot: int, *, area: Literal["inventory", "container", "crafting"] = "inventory",
         button: Literal["left", "right"] = "left", timeout: float = 15,
     ):
-        """Click one observed main-inventory or ordinary chest slot using the current cursor.
+        """Click an observed main inventory, ordinary chest or personal crafting slot.
 
+        Personal crafting accepts native slots 28–31 in a survival inventory window.
         Return the matching BDS item-stack verdict, or None for two empty slots
         or an observed compatible full stack. Each click submits at most one request.
         """

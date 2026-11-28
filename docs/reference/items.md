@@ -184,6 +184,8 @@ verdict may still complete in the same window.
 After rejection or an incomplete receipt, wait for a fresh full cursor report
 in the current window before retrying. A main inventory or chest slot left
 unconfirmed also needs a fresh description or a matching correction.
+When a complete success receipt contradicts a slot report that repeats its
+pre-request description, get a fresh report for that slot before writing again.
 Closing or replacing the window, changing its chest layout, changing dimensions,
 or ending the connection invalidates cursor state for writes.
 `bot.last_cursor_observation` retains the latest historical report during the
@@ -227,12 +229,21 @@ Use `button="right"` for a right-click. In an observed single or paired double
 chest, pass `area="container"` to click a chest slot. The chest layout and
 both participating slots need current server observations.
 
+In your own protocol 2225 survival inventory, use
+`await bot.click_window_slot(28, area="crafting")` to click the personal
+2×2 crafting input grid. The native input slots are 28–31. Use
+[`refresh_personal_inventory`](#refresh-a-personal-inventory-window) to
+obtain current grid and cursor descriptions. These clicks move ingredients
+between the selected grid cell and the cursor.
+
 An empty cursor picks up the entire stack with a left-click, or half rounded
 up with a right-click. An occupied cursor left-click fills a compatible slot
 up to its stack limit, or places the entire stack in an empty slot. A
 right-click places one item. Both buttons swap entire incompatible stacks
 when the item types differ or when two otherwise identical name-only
-descriptions have different custom names. Compatible stacks have matching
+descriptions have different custom names in the main inventory or ordinary
+chests. In the personal crafting grid, exchange requires different item
+IDs. Compatible stacks have matching
 item IDs, auxiliary values, block runtime IDs and serialized item data.
 
 The call returns `None` for two observed empty slots or a compatible full slot.

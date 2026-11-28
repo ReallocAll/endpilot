@@ -422,17 +422,16 @@ class CursorInventoryTests(unittest.IsolatedAsyncioTestCase):
             request = await self.request(index)
             self.assert_request(request, "Take", (_MAIN, 12, 1), (_CURSOR, 0, 0), 3)
             if domains == (_MAIN,):
-                # A fresh unchanged source and cursor arriving during the write disagree with the old reply.
+                # The unchanged reports arrive during the write and are disproved by the success receipt.
                 await self.deliver(main, cursor)
             await self.verdict(request, (_CURSOR, 0, 3, 5), *((domain, 12, 2, 1) for domain in domains))
             result = await taking
             self.assertEqual((result.confirmed_count, result.stop_reason), (0, "unconfirmed"))
             self.assertEqual(self.read_counts(12), (5,))
             self.assertEqual(self.bot.last_cursor_observation, CursorObservation("item_stack_response", 3, 5, None))
-            if domains != (_MAIN,):
-                self.assertEqual((await self.bot.take_inventory_to_cursor(12, half=True)).stop_reason, "unobserved")
-                self.assertEqual(len(self.requests), index + 1)
-                await self.deliver(main, cursor)
+            self.assertEqual((await self.bot.take_inventory_to_cursor(12, half=True)).stop_reason, "unobserved")
+            self.assertEqual(len(self.requests), index + 1)
+            await self.deliver(main, cursor)
 
         taking = self.start(self.bot.take_inventory_to_cursor(12))
         request = await self.request(4)

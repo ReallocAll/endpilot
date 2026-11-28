@@ -1800,6 +1800,60 @@ async def main(bot):
         self.assertEqual(final["result"], [None, {"result": {"name": "SUCCESS"}, "client_request_id": {"raw_id": -1}}, 2, 3])
         self.assertEqual(len(requests()), 1)
 
+    async def test_crafting_click_projects_none_and_matching_verdicts_in_the_worker(self):
+        b = self.bot.protocol.binding
+        cells = [b.SerializedNetworkItemStackDescriptor()] * 32
+        cells[28] = b.SerializedNetworkItemStackDescriptor(id=883, stack_size=5, net_id_variant=31)
+        for packet in (
+            b.SetPlayerGameTypePacket(player_game_type=b.GameType.SURVIVAL),
+            b.ContainerOpenPacket(container_id=2, type=b.ContainerType.INVENTORY,
+                                  pos=b.BlockPos(x=0, y=-59, z=0), entity_unique_id=-1),
+            b.InventoryContentPacket(inventory_id=b.ContainerID.PLAYER_ONLY_UI, slots=cells),
+        ):
+            await test_scheduled_input.ScheduledInputTests().observe(self.bot, self.wire, packet)
+        run = await self.start("""
+async def main(bot):
+    empty = await bot.click_window_slot(29, area='crafting')
+    take = await bot.click_window_slot(28, area='crafting', button='right', timeout=5)
+    place = await bot.click_window_slot(31, area='crafting', button='right', timeout=5)
+    return [empty, take, place, bot.last_cursor_observation.count]
+""")
+
+        def requests():
+            return [req for packet in self.wire.sent if isinstance(packet, b.ItemStackRequestPacket)
+                    for req in packet.requests]
+
+        def address(part):
+            return int(part.full_container_name.name), part.slot, int(part.net_id_variant or 0)
+
+        for index, kind, amount, source, target, corrections in (
+            (0, "TakeActionData", 3, (13, 28, 31), (59, 0, 0), ((13, 28, 2, 31), (59, 0, 3, 42))),
+            (1, "PlaceActionData", 1, (59, 0, 42), (13, 31, 0), ((59, 0, 2, 42), (13, 31, 1, 43))),
+        ):
+            await self.wait_for(run, lambda _: len(requests()) > index)
+            request = requests()[index]
+            action, = request.actions
+            self.assertEqual((type(action).__name__, action.amount, address(action.source), address(action.destination)),
+                             (kind, amount, source, target))
+            groups = [
+                b.ItemStackResponseContainerInfo(
+                    full_container_name=b.FullContainerName(name=b.ContainerEnumName(domain)),
+                    slots=[b.ItemStackResponseSlotInfo(slot=slot, requested_slot=slot, amount=count,
+                                                       item_stack_net_id=b.ItemStackNetId(raw_id=stack_id))],
+                )
+                for domain, slot, count, stack_id in corrections
+            ]
+            self.wire.push(b.ItemStackResponsePacket(responses=[b.ItemStackResponseInfo(
+                client_request_id=request.client_request_id, result=b.ItemStackNetResult.SUCCESS, containers=groups,
+            )]))
+        final = await self.completed(run)
+        self.assertEqual(final["state"], "succeeded", final)
+        self.assertEqual(final["result"], [
+            None, {"result": {"name": "SUCCESS"}, "client_request_id": {"raw_id": -1}},
+            {"result": {"name": "SUCCESS"}, "client_request_id": {"raw_id": -3}}, 2,
+        ])
+        self.assertEqual(len(requests()), 2)
+
     async def test_chest_cursor_swap_projects_the_resident_verdict_and_slot(self):
         from endpilot.block_data import _catalog
 
