@@ -242,6 +242,18 @@ for a recipe that fits that screen. The destination is a main inventory
 slot with room for the output. The call returns the server's item-stack
 verdict. Check the verdict and the observed destination stack.
 
+On protocol 2225, to craft a recipe with multiple results, use an empty
+personal crafting grid and one distinct, confirmed empty main inventory
+slot per result. Supply slots in the order of `recipe.results`. This form
+crafts once. For a honey bottle carried in the main inventory, the following
+call requests sugar in slot 9 and a glass bottle in slot 10.
+
+```python
+verdict = await bot.craft_recipe_auto(
+    "minecraft:honey_bottle_to_sugar", 9, additional_destination_slots=(10,),
+)
+```
+
 When several recipes produce the same item, use `bot.recipes_for` to find
 ones that match your inventory. For example, `bot.recipes_for("bed", 7)`
 finds recipes for a gray bed using the input colors you actually carry.
@@ -326,6 +338,8 @@ session registry's `item_name`.
 
 With the personal inventory screen open, call
 `await bot.craft_recipe_auto(recipe.net_id, destination_slot, times=1)`.
+For multiple results on protocol 2225, pass `additional_destination_slots`
+as described above.
 The response carries `reply.result.name` and
 `reply.client_request_id.raw_id`. Inspect the verdict and read
 `bot.inventory_slots` for the observed result.

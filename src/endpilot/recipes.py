@@ -12,7 +12,7 @@ from typing import Literal
 
 from .inventory import (
     _MAIN_INVENTORY_SIZE, _PLAYER_CONTAINERS, _CraftingGridEndpoint, _InventoryMoveNotSubmitted, _correct_observed_item,
-    _response_item, _stack_snapshot,
+    _exchange_receipt, _response_item, _stack_snapshot,
 )
 
 
@@ -88,6 +88,59 @@ class RecipeDeltaPlan:
     times: int
     materials: tuple[tuple[RecipeItemAmount, ...], ...]
     delta: tuple[RecipeItemAmount, ...]
+
+
+def _fits_crafting_grid(recipe, size):
+    if recipe.tag != "crafting_table" or not recipe.ingredients or recipe.kind not in _CRAFTING_GRID_KINDS:
+        return False
+    if recipe.kind == "shaped_recipes":
+        if (recipe.shape is None or not (1 <= recipe.width <= size and 1 <= recipe.height <= size)
+                or len(recipe.shape) != recipe.width * recipe.height):
+            return False
+    return len(recipe.ingredients) <= size * size
+
+
+def _validate_multi_result_slots(recipe, slots):
+    if any(type(slot) is not int or not 0 <= slot < _MAIN_INVENTORY_SIZE for slot in slots):
+        raise ValueError("result destinations must be main inventory slots (0..35)")
+    if len(set(slots)) != len(slots):
+        raise ValueError("result destinations must be distinct")
+    if any(not result.item_id or not result.name for result in recipe.results):
+        raise ValueError("all recipe results must have observed item identities")
+
+
+def _empty_result_destinations(carried, slots):
+    destinations = {slot: carried.get(slot) for slot in slots}
+    if any(item is None or item.id or item.stack_size or item.net_id_variant for item in destinations.values()):
+        raise ValueError("result destinations must be observed empty")
+    return destinations
+
+
+def _craft_result_actions(binding, recipe, times, destinations, request_id, slot_info):
+    cereal = binding.ItemStackRequestCereal
+    output_descriptors = {}
+    results, placements = [], []
+    multiple = len(destinations) > 1
+    for result_index, ((slot, previous), output) in enumerate(zip(destinations.items(), recipe.results)):
+        # Recipe data can expose this unsigned runtime ID as a signed int32.
+        runtime_id = output.block_runtime_id & 0xFFFFFFFF
+        output_descriptors[slot] = binding.SerializedNetworkItemStackDescriptor(
+            id=output.item_id, stack_size=output.count * times, aux_value=output.aux_value, net_id_variant=None,
+            block_runtime_id=runtime_id, user_data_buffer=output.user_data_buffer,
+        )
+        results.append(cereal.NetworkItemInstanceDescriptorData(
+            item_descriptor=cereal.ItemNameDescriptorData(full_name=output.name or "", aux_value=output.aux_value),
+            stack_size=output.count, block_runtime_id=runtime_id, user_data_buffer=output.user_data_buffer,
+        ))
+        container = "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
+        if multiple:
+            placements.append(cereal.CreateActionData(results_index=result_index))
+            container = "HOTBAR_CONTAINER" if slot < 9 else "INVENTORY_CONTAINER"
+        placements.append(cereal.PlaceActionData(
+            amount=output.count * times, source=slot_info("CREATED_OUTPUT_CONTAINER", 50, request_id),
+            destination=slot_info(container, slot, int(previous.net_id_variant or 0)),
+        ))
+    return output_descriptors, cereal.CraftResultsActionData(craft_results=results, num_crafts=times), placements
 
 
 class Recipes:
@@ -330,13 +383,7 @@ class Recipes:
     def _grid_recipes(self, item: str, aux_value: int | None, size: int):
         name = item if ":" in item else f"minecraft:{item}"
         for recipe in self._by_id.values():
-            if recipe.tag != "crafting_table" or not recipe.ingredients or recipe.kind not in _CRAFTING_GRID_KINDS:
-                continue
-            if recipe.kind == "shaped_recipes":
-                if (recipe.shape is None or not (1 <= recipe.width <= size and 1 <= recipe.height <= size)
-                        or len(recipe.shape) != recipe.width * recipe.height):
-                    continue
-            if len(recipe.ingredients) > size * size:
+            if not _fits_crafting_grid(recipe, size):
                 continue
             output = sum(result.count for result in recipe.results if result.name == name
                          and (aux_value is None or aux_value == result.aux_value))
@@ -617,6 +664,7 @@ class Recipes:
 
     async def craft_auto(
         self, recipe_id: str | int, destination_slot: int, *,
+        additional_destination_slots: tuple[int, ...] = (),
         times: int = 1, timeout: float = 15, _queued: bool = False,
     ):
         """Craft from observed player inventory and return the matching BDS item-stack verdict.
@@ -625,7 +673,7 @@ class Recipes:
         Update inventory only from response slots.
         BDS 1.26.52 requires an open player inventory window for this action.
         Each recipe position uses one concrete variant for a tagged recipe.
-        Automatic crafting requires one output stack.
+        Multiple results use one confirmed empty main inventory slot per result.
         """
         recipe = self.get(recipe_id)
         if recipe is None:
@@ -636,18 +684,40 @@ class Recipes:
             raise ValueError("destination slot must fit in a byte")
         if not 1 <= times <= 255:
             raise ValueError("craft count must be between 1 and 255")
-        if len(recipe.results) != 1 or not recipe.ingredients:
+        if not recipe.results or not recipe.ingredients:
             raise ValueError("automatic crafting requires ingredients and one result stack")
-        output = recipe.results[0]
-        if not 1 <= output.count * times <= 255:
+        destination_slots = (destination_slot, *additional_destination_slots)
+        if len(recipe.results) != len(destination_slots):
+            raise ValueError("automatic crafting requires one destination slot per recipe result")
+        multiple = len(destination_slots) > 1
+        if any(not 1 <= output.count * times <= 255 for output in recipe.results):
             raise ValueError("result stack count must fit in a byte")
 
-        b = self.packets.protocol.binding
+        protocol = self.packets.protocol
+        window = None if self.containers is None else self.containers.window
+        if multiple:
+            if protocol.number != 2225 or times != 1 or window is None or window.container_type != "INVENTORY":
+                raise ValueError("multiple automatic results require protocol 2225 and one craft in an open inventory screen")
+            if not _fits_crafting_grid(recipe, 2):
+                raise ValueError("the announced recipe does not fit the personal crafting grid")
+            _validate_multi_result_slots(recipe, destination_slots)
+            self._require_empty_personal_grid(window)
+
+        b = protocol.binding
         cereal = b.ItemStackRequestCereal
         inventory = self.inventory
         carried = inventory.slots
         observed = {slot: item for slot, item in carried.items() if self._material_slot_is_observed(slot)}
-        items = {slot: item for slot, item in observed.items() if inventory._can_plan_main_slot_write(slot)}
+        if multiple:
+            destinations = _empty_result_destinations(carried, destination_slots)
+            if any(inventory._known_main_transfer_slot(slot) is None for slot in destinations):
+                raise ValueError("result destinations must be confirmed empty")
+            observed = {slot: item for slot, item in observed.items() if 0 <= slot < _MAIN_INVENTORY_SIZE
+                        and inventory._known_main_transfer_slot(slot) is not None}
+        else:
+            destinations = {destination_slot: inventory.item_or_empty(destination_slot)}
+        items = {slot: item for slot, item in observed.items()
+                 if inventory._can_plan_main_slot_write(slot, exclusive_only=not multiple)}
 
         def slot_info(name, slot, net_id):
             return cereal.SlotInfoData(
@@ -658,7 +728,6 @@ class Recipes:
             )
 
         tagged = any(ingredient.tag is not None for ingredient in recipe.ingredients)
-        window = None if self.containers is None else self.containers.window
         try:
             ingredients, consumes = self._select_auto_ingredients(recipe, items, times, cereal, slot_info, tagged=tagged)
         except ValueError as unavailable:
@@ -672,47 +741,26 @@ class Recipes:
             raise _InventoryMoveNotSubmitted("unconfirmed") from None
 
         request_id = inventory._allocate_request_id()
-        # Recipe data can expose this unsigned runtime ID as a signed int32.
-        output_descriptor = b.SerializedNetworkItemStackDescriptor(
-            id=output.item_id, stack_size=output.count * times,
-            aux_value=output.aux_value, net_id_variant=None,
-            block_runtime_id=output.block_runtime_id & 0xFFFFFFFF,
-            user_data_buffer=output.user_data_buffer,
-        )
-        result_items = [
-            cereal.NetworkItemInstanceDescriptorData(
-                item_descriptor=cereal.ItemNameDescriptorData(
-                    full_name=output.name or "", aux_value=output.aux_value,
-                ),
-                stack_size=output.count,
-                block_runtime_id=output.block_runtime_id & 0xFFFFFFFF,
-                user_data_buffer=output.user_data_buffer,
-            )
-        ]
-        destination = inventory.item_or_empty(destination_slot)
+        output_descriptors, results, placements = _craft_result_actions(b, recipe, times, destinations, request_id, slot_info)
         actions = [
             cereal.CraftRecipeAutoActionData(
                 recipe_net_id=recipe.net_id, num_crafts=times,
                 ingredients=ingredients,
             ),
-            cereal.CraftResultsActionData(
-                craft_results=result_items, num_crafts=times,
-            ),
+            results,
             *consumes,
-            cereal.PlaceActionData(
-                amount=output.count * times,
-                source=slot_info("CREATED_OUTPUT_CONTAINER", 50, request_id),
-                destination=slot_info(
-                    "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER",
-                    destination_slot, int(destination.net_id_variant or 0),
-                ),
-            ),
+            *placements,
         ]
         request = b.ItemStackRequestPacketData.RequestData(
             client_request_id=b.ItemStackRequestId(raw_id=request_id),
             actions=actions, strings_to_filter=[],
             strings_to_filter_origin=b.TextProcessingEventOrigin.UNKNOWN,
         )
+        if multiple:
+            return await self._submit_auto_multiple(recipe, window, request, carried, consumes, output_descriptors,
+                                                    timeout=timeout, queued=_queued)
+
+        output_descriptor = output_descriptors[destination_slot]
         touched = {int(action.source.slot) for action in consumes}
         touched.add(destination_slot)
         planned_slots = {slot: _stack_snapshot(carried.get(slot)) for slot in touched} if tagged else None
@@ -773,6 +821,78 @@ class Recipes:
         return await inventory._request_item_stack(
             request, apply, timeout=timeout, queued=_queued, before_send=before_send if planned_slots is not None else None,
         )
+
+    def _require_empty_personal_grid(self, window):
+        if self._sync_grid_window() is not window:
+            raise RuntimeError("the crafting window changed before submission")
+        slots = range(28, 32)
+        if (not self._unconfirmed_grid_slots.isdisjoint(slots)
+                or any(slot in slots and (item.id or item.stack_size or item.net_id_variant)
+                       for slot, item in self._grid_slots.items())):
+            raise RuntimeError("multiple automatic results require an empty personal crafting grid")
+
+    async def _submit_auto_multiple(self, recipe, window, request, carried, consumes, outputs, *, timeout, queued):
+        inventory = self.inventory
+        binding = self.packets.protocol.binding
+        request_id = int(request.client_request_id.raw_id)
+        consumed = Counter()
+        for action in consumes:
+            consumed[int(action.source.slot)] += int(action.amount)
+        touched = consumed.keys() | outputs.keys()
+        expected = {slot: _stack_snapshot(carried[slot]) for slot in touched}
+        endpoints = frozenset({(None, slot) for slot in touched}
+                              | {_CraftingGridEndpoint(id(window), slot, personal=True) for slot in range(28, 32)})
+        changed = set()
+
+        def observe(change):
+            if change.slot in expected:
+                changed.add(change.slot)
+
+        def at_write():
+            self._require_empty_personal_grid(window)
+            if self.get(recipe.recipe_id) != recipe:
+                raise RuntimeError("the crafting recipe changed before submission")
+            owner = inventory._pending_requests[request_id]
+            if inventory._has_submitted_request(endpoints, except_request=owner):
+                raise RuntimeError("the crafting grid or inventory has a pending item-stack request")
+            if any(_stack_snapshot(inventory._known_main_transfer_slot(slot)) != stack
+                   for slot, stack in expected.items()):
+                raise RuntimeError("crafting materials or destinations changed before submission")
+            unsubscribe = inventory.subscribe_inventory_changes(observe)
+            owner.reply.add_done_callback(lambda _: unsubscribe())
+
+        def apply(reply):
+            if reply.result.name != "SUCCESS":
+                return
+            for slot, amount in consumed.items():
+                if slot in changed or not self._material_slot_is_observed(slot):
+                    continue
+                row = _exchange_receipt(reply, _PLAYER_CONTAINERS, slot)
+                remaining = expected[slot].count - amount
+                item = None if row is None or row.amount != remaining else _correct_observed_item(binding, carried[slot], row)
+                self._apply_multi_craft_slot(slot, item)
+            catalog_current = self.get(recipe.recipe_id) == recipe
+            for slot, output in outputs.items():
+                if slot not in changed and self._material_slot_is_observed(slot):
+                    row = _exchange_receipt(reply, _PLAYER_CONTAINERS, slot) if catalog_current else None
+                    self._apply_multi_craft_result(slot, carried[slot], output, row)
+
+        return await inventory._request_item_stack(
+            request, apply, timeout=timeout, queued=queued, _endpoints=endpoints,
+            _at_write=at_write, _exclusive_exchange=True,
+        )
+
+    def _apply_multi_craft_slot(self, slot, item):
+        if item is None:
+            self.inventory._count_observation_gaps.add(slot)
+        self.inventory._set_slot(slot, item)
+
+    def _apply_multi_craft_result(self, slot, previous, output, row):
+        net_id = None if row is None else row.item_stack_net_id
+        item = (_response_item(self.packets.protocol.binding, previous, output, row)
+                if row is not None and row.amount == output.stack_size and net_id is not None and net_id.raw_id > 0
+                else None)
+        self._apply_multi_craft_slot(slot, item)
 
     async def stage_grid(self, source_slot: int, grid_slot: int, amount: int = 1, *,
                          timeout: float = 15, _queued: bool = False):
@@ -918,12 +1038,7 @@ class Recipes:
         if multiple:
             if window.container_type not in ("INVENTORY", "WORKBENCH") or times != 1:
                 raise ValueError("multiple results require one craft in an open inventory screen or workbench")
-            if any(type(slot) is not int or not 0 <= slot < 36 for slot in destination_slots):
-                raise ValueError("result destinations must be main inventory slots (0..35)")
-            if len(set(destination_slots)) != len(destination_slots):
-                raise ValueError("result destinations must be distinct")
-            if any(not result.item_id or not result.name for result in recipe.results):
-                raise ValueError("all recipe results must have observed item identities")
+            _validate_multi_result_slots(recipe, destination_slots)
         if any(not 1 <= output.count * times <= 255 for output in recipe.results):
             raise ValueError("result stack count must fit in a byte")
         grid_slots = (range(32, 41) if window.container_type == "WORKBENCH"
@@ -939,15 +1054,14 @@ class Recipes:
         if not grid:
             raise ValueError("no observed crafting ingredients in the active grid")
         carried = inventory.slots
-        observed_destinations = {slot: carried.get(slot) for slot in destination_slots}
         if multiple:
-            if any(item is None or item.id or item.stack_size or item.net_id_variant
-                   for item in observed_destinations.values()):
-                raise ValueError("result destinations must be observed empty")
+            observed_destinations = _empty_result_destinations(carried, destination_slots)
             if any(not item.net_id_variant or item.net_id_variant < 0 for item in grid.values()):
                 raise ValueError("crafting inputs must have observed stack IDs")
-        destinations = (observed_destinations if multiple else
-                        {destination_slot: inventory.item_or_empty(destination_slot)})
+            destinations = observed_destinations
+        else:
+            observed_destinations = {destination_slot: carried.get(destination_slot)}
+            destinations = {destination_slot: inventory.item_or_empty(destination_slot)}
         b = self.packets.protocol.binding
         cereal = b.ItemStackRequestCereal
 
@@ -959,27 +1073,10 @@ class Recipes:
             )
 
         request_id = inventory._allocate_request_id()
-        output_descriptors = {
-            slot: b.SerializedNetworkItemStackDescriptor(
-                id=output.item_id, stack_size=output.count * times,
-                aux_value=output.aux_value, net_id_variant=None,
-                block_runtime_id=output.block_runtime_id & 0xFFFFFFFF,
-                user_data_buffer=output.user_data_buffer,
-            )
-            for slot, output in zip(destination_slots, recipe.results)
-        }
+        output_descriptors, results, placements = _craft_result_actions(b, recipe, times, destinations, request_id, slot_info)
         actions = [
             cereal.CraftRecipeActionData(recipe_net_id=recipe.net_id, num_crafts=times),
-            cereal.CraftResultsActionData(
-                craft_results=[cereal.NetworkItemInstanceDescriptorData(
-                    item_descriptor=cereal.ItemNameDescriptorData(
-                        full_name=output.name or "", aux_value=output.aux_value,
-                    ),
-                    stack_size=output.count,
-                    block_runtime_id=output.block_runtime_id & 0xFFFFFFFF,
-                    user_data_buffer=output.user_data_buffer,
-                ) for output in recipe.results], num_crafts=times,
-            ),
+            results,
             *[
                 cereal.ConsumeActionData(
                     amount=times,
@@ -988,17 +1085,8 @@ class Recipes:
                 )
                 for slot, item in sorted(grid.items())
             ],
+            *placements,
         ]
-        for result_index, (slot, output) in enumerate(output_descriptors.items()):
-            container = "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
-            if multiple:
-                actions.append(cereal.CreateActionData(results_index=result_index))
-                container = "HOTBAR_CONTAINER" if slot < 9 else "INVENTORY_CONTAINER"
-            actions.append(cereal.PlaceActionData(
-                amount=int(output.stack_size),
-                source=slot_info("CREATED_OUTPUT_CONTAINER", 50, request_id),
-                destination=slot_info(container, slot, int(destinations[slot].net_id_variant or 0)),
-            ))
         request = b.ItemStackRequestPacketData.RequestData(
             client_request_id=b.ItemStackRequestId(raw_id=request_id),
             actions=actions, strings_to_filter=[],
@@ -1114,12 +1202,7 @@ class Recipes:
                 if index in changed_destinations:
                     continue
                 row = unique_receipt(outputs.get(index))
-                net_id = None if row is None else row.item_stack_net_id
-                if row is not None and row.amount == output.stack_size and net_id is not None and net_id.raw_id > 0:
-                    inventory._set_slot(index, _response_item(b, destinations[index], output, row))
-                else:
-                    inventory._count_observation_gaps.add(index)
-                    inventory._set_slot(index, None)
+                self._apply_multi_craft_result(index, destinations[index], output, row)
 
         return await inventory._request_item_stack(
             request, apply_multiple, timeout=timeout, queued=_queued,

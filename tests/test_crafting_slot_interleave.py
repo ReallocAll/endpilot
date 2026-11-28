@@ -125,8 +125,10 @@ class CraftingSlotInterleaveTests(unittest.IsolatedAsyncioTestCase):
                          (2, 123, b"cake"))
         self.assertEqual(self.bot._recipes._grid_slots[32].id, 0)
 
-    async def stage_honey_recipe(self):
+    async def stage_honey_recipe(self, *, automatic=False, bottles=1):
         b = self.b
+        source = (self.slot(0, self.item(bottles, 3, item_id=728), inventory_id=b.ContainerID.INVENTORY)
+                  if automatic else self.slot(28, self.item(1, 3, item_id=728), inventory_id=b.ContainerID.PLAYER_ONLY_UI))
         await self.deliver(
             b.ItemRegistryPacket(items=[
                 b.ItemData(id=728, name="minecraft:honey_bottle"),
@@ -141,10 +143,132 @@ class CraftingSlotInterleaveTests(unittest.IsolatedAsyncioTestCase):
                          b.SerializedNetworkItemInstanceDescriptor(id=431, stack_size=1)],
             )]),
             self.open_packet("INVENTORY"),
-            self.slot(28, self.item(1, 3, item_id=728), inventory_id=b.ContainerID.PLAYER_ONLY_UI),
+            source,
             self.slot(9, self.item(), inventory_id=b.ContainerID.INVENTORY),
             self.slot(10, self.item(), inventory_id=b.ContainerID.INVENTORY),
         )
+
+    async def test_auto_multiple_uses_one_request_and_protects_materials_and_destinations(self):
+        await self.stage_honey_recipe(automatic=True, bottles=2)
+        b = self.b
+        operation = self.bot.craft_recipe_auto(4241, 9, additional_destination_slots=(10,))
+        pending, request = await self.submit(operation)
+        auto, results, consume, create_sugar, sugar, create_bottle, bottle = request.actions
+        self.assertEqual(type(auto).__name__, "CraftRecipeAutoActionData")
+        self.assertEqual((auto.recipe_net_id, auto.num_crafts), (4241, 1))
+        self.assertEqual([(item.item_descriptor.full_name, item.stack_size) for item in results.craft_results],
+                         [("minecraft:sugar", 3), ("minecraft:glass_bottle", 1)])
+        self.assertEqual((consume.source.full_container_name.name.name, consume.source.slot,
+                          consume.source.net_id_variant, consume.amount), (container_events.PLAYER, 0, 3, 1))
+        for i, (create, place, slot, count) in enumerate(((create_sugar, sugar, 9, 3), (create_bottle, bottle, 10, 1))):
+            self.assertEqual(create.results_index, i)
+            self.assertEqual((place.source.slot, place.source.net_id_variant), (50, request.client_request_id.raw_id))
+            self.assertEqual((place.destination.full_container_name.name.name, place.destination.slot, place.amount),
+                             ("INVENTORY_CONTAINER", slot, count))
+        sent = list(self.wire.sent)
+        with self.assertRaises(RuntimeError):
+            await self.bot.stage_crafting_ingredient(0, 28)
+        self.assertEqual(self.wire.sent, sent)
+        self.assertEqual(self.carried_stacks(0, 9, 10), ((728, 2, 3), (0, 0, None), (0, 0, None)))
+
+        await self.deliver(b.ItemStackResponsePacket(responses=[self.response(
+            request, (container_events.PLAYER, 0, 1, 3),
+            ("INVENTORY_CONTAINER", 9, 3, 4), ("INVENTORY_CONTAINER", 10, 1, 5),
+        )]))
+        reply = await pending
+        self.assertEqual((reply.result.name, reply.client_request_id.raw_id), ("SUCCESS", request.client_request_id.raw_id))
+        self.assertEqual(self.carried_stacks(0, 9, 10), ((728, 1, 3), (419, 3, 4), (431, 1, 5)))
+        self.assertFalse(self.bot._recipes._grid_slots)
+
+    async def test_auto_multiple_requires_one_personal_craft_and_explicit_empty_slots(self):
+        await self.stage_honey_recipe(automatic=True)
+        b = self.b
+        craft = self.bot.craft_recipe_auto
+        sent = list(self.wire.sent)
+        for extra, times, message in (
+            ((), 1, "one destination slot per recipe result"),
+            ((9,), 1, "distinct"),
+            ((0,), 1, "observed empty"),
+            ((12,), 1, "observed empty"),
+            ((36,), 1, "main inventory slots"),
+            ((10,), 2, "one craft"),
+        ):
+            with self.subTest(extra=extra, times=times), self.assertRaisesRegex(ValueError, message):
+                await craft(4241, 9, additional_destination_slots=extra, times=times)
+        with self.assertRaises(KeyError):
+            await craft("missing_recipe", 9, additional_destination_slots=(10,))
+        with patch.object(self.bot.protocol, "number", 2193), self.assertRaisesRegex(ValueError, "protocol 2225"):
+            await craft(4241, 9, additional_destination_slots=(10,))
+        await self.deliver(self.open_packet("WORKBENCH"))
+        with self.assertRaisesRegex(ValueError, "open inventory screen"):
+            await craft(4241, 9, additional_destination_slots=(10,))
+        await self.deliver(self.open_packet("INVENTORY"), self.slot(29, self.item(1, 41),
+                                                                 inventory_id=b.ContainerID.PLAYER_ONLY_UI))
+        with self.assertRaisesRegex(RuntimeError, "empty personal crafting grid"):
+            await craft(4241, 9, additional_destination_slots=(10,))
+        self.assertEqual(self.wire.sent, sent)
+
+    async def test_auto_multiple_rechecks_window_materials_destinations_and_announcements_at_write(self):
+        b = self.b
+        for change, message in (
+            (self.open_packet("INVENTORY", inventory_id=6), "crafting window changed"),
+            (self.slot(29, self.item(1, 72), inventory_id=b.ContainerID.PLAYER_ONLY_UI), "empty personal crafting grid"),
+            (self.slot(0, self.item(1, 72, item_id=728), inventory_id=b.ContainerID.INVENTORY), "changed before submission"),
+            (self.slot(10, self.item(1, 72), inventory_id=b.ContainerID.INVENTORY), "changed before submission"),
+            (b.CraftingDataPacket(clear_recipes=True), "recipe changed before submission"),
+        ):
+            with self.subTest(message=message):
+                await self.stage_honey_recipe(automatic=True)
+                sent = list(self.wire.sent)
+                waiting, release = asyncio.Event(), asyncio.Event()
+                native_send = self.bot.packets.send
+
+                async def stall(packet, **kwargs):
+                    if isinstance(packet, b.ItemStackRequestPacket):
+                        waiting.set()
+                        await release.wait()
+                    await native_send(packet, **kwargs)
+
+                with patch.object(self.bot.packets, "send", new=stall):
+                    task = asyncio.create_task(self.bot.craft_recipe_auto(4241, 9, additional_destination_slots=(10,)))
+                    try:
+                        await asyncio.wait_for(waiting.wait(), 1)
+                        await self.deliver(change)
+                    finally:
+                        release.set()
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        await task
+                self.assertEqual(self.wire.sent, sent)
+
+    async def test_auto_multiple_preserves_later_slots_and_retires_unknown_corrections(self):
+        await self.stage_honey_recipe(automatic=True)
+        b = self.b
+        craft = self.bot.craft_recipe_auto
+        task, request = await self.submit(craft(4241, 9, additional_destination_slots=(10,)))
+        await self.deliver(b.ItemStackResponsePacket(responses=[b.ItemStackResponseInfo(
+            client_request_id=request.client_request_id, result=b.ItemStackNetResult.ERROR,
+        )]))
+        self.assertEqual((await task).result.name, "ERROR")
+        self.assertEqual(self.carried_stacks(0, 9, 10), ((728, 1, 3), (0, 0, None), (0, 0, None)))
+
+        task, request = await self.submit(craft(4241, 9, additional_destination_slots=(10,)))
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        original = self.bot.open_window
+        await self.deliver(b.ContainerClosePacket(container_id=original.container_id, container_type=b.ContainerType.INVENTORY),
+                           self.open_packet("INVENTORY"), self.slot(28, self.item(1, 77), inventory_id=b.ContainerID.PLAYER_ONLY_UI),
+                           self.slot(0, self.item(1, 78, item_id=728), inventory_id=b.ContainerID.INVENTORY))
+        self.assertIsNot(self.bot.open_window, original)
+        await self.deliver(b.ItemStackResponsePacket(responses=[self.response(
+            request, (container_events.PLAYER, 0, 0, None), ("INVENTORY_CONTAINER", 9, 3, 4),
+        )]))
+        self.assertEqual(self.carried_stacks(0, 9), ((728, 1, 78), (419, 3, 4)))
+        self.assertNotIn(10, self.bot.inventory_slots)
+        self.assertEqual(self.bot._recipes._grid_slots[28].net_id_variant, 77)
+        self.assertFalse(self.bot._inventory._slot_observers)
+        with self.assertRaisesRegex(RuntimeError, "inventory count is not current"):
+            await self.bot.wait_for_inventory_item_count(431, 1, timeout=1)
 
     async def test_personal_grid_craft_requires_confirmed_destinations_and_applies_both_results(self):
         await self.stage_honey_recipe()
