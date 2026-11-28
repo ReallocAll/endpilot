@@ -94,8 +94,12 @@ _STONE_TOP_SPAWN_EGGS_2225 = {
 # Each entry gives the actor and the horizontal reach of its box in cells
 # from the stone top's center column. These actors span three vertical cells.
 _TALL_STONE_TOP_SPAWN_EGGS_2225 = {
+    "minecraft:camel_spawn_egg": ("minecraft:camel", 1),
     "minecraft:camel_husk_spawn_egg": ("minecraft:camel_husk", 1),
     "minecraft:creaking_spawn_egg": ("minecraft:creaking", 0),
+    "minecraft:enderman_spawn_egg": ("minecraft:enderman", 0),
+    "minecraft:iron_golem_spawn_egg": ("minecraft:iron_golem", 1),
+    "minecraft:ravager_spawn_egg": ("minecraft:ravager", 1),
     "minecraft:wither_skeleton_spawn_egg": ("minecraft:wither_skeleton", 0),
 }
 _EGG_TOP_SURFACES = ("minecraft:stone", "minecraft:grass_block", "minecraft:dirt", "minecraft:oak_planks")

@@ -2614,13 +2614,14 @@ class Bot:
         Cow, pig, zombie, and villager eggs use stone, grass block, dirt, or
         oak plank tops, or horizontal stone faces with observed clearance.
         Ordinary protocol 2225 stone-top eggs check two air cells
-        directly above the stone. Creaking and wither skeleton eggs require
-        three air cells in the center column. Camel husk eggs require a
-        centered 3-by-3-by-3 air volume. These air checks cover both block
-        layers, and layer 1 of the clicked stone must also be air. Allow
-        room for wider mobs beyond the checked cells.
-        Report a matching new spawn and a one-item decrease in the selected slot
-        when each observation arrives after submission.
+        directly above the stone. Creaking, enderman, and wither skeleton eggs
+        require three air cells in the center column. Camel, camel husk, iron
+        golem, and ravager eggs require a centered 3-by-3-by-3 air volume.
+        These checks cover both block layers, and layer 1 of the clicked
+        stone must also be air. Allow room for wider mobs beyond the checked
+        cells. The result records the matching initial spawn position and a
+        one-item decrease in the selected slot, even if the actor moves
+        before both observations arrive.
         """
         return await self._place_entity(position, EntityPlacementResult, face=face, timeout=timeout)
 

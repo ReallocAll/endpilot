@@ -1202,17 +1202,17 @@ class EntityPlacementTests(_EntityPlacementHarness):
         center = (x + .5, y + 1., z + .5)
         await self.deliver(self.block(SUPPORT, STONE), self.block(SUPPORT, layer=1),
                            self.block((x + 1, y + 1, z), STONE))
-        for index, mob in enumerate(("creaking", "wither_skeleton", "camel_husk"), 300):
+        eggs = (("creaking", 0), ("wither_skeleton", 0), ("camel_husk", 1), ("camel", 1),
+                ("iron_golem", 1), ("ravager", 1))
+        for index, (mob, radius) in enumerate(eggs, 300):
             with self.subTest(mob=mob):
                 self.wire.sent.clear()
                 self.completions.clear()
-                columns = ((x, z),) if mob != "camel_husk" else tuple(
-                    (x + dx, z + dz) for dx in (-1, 0, 1) for dz in (-1, 0, 1)
-                )
+                offsets = range(-radius, radius + 1)
                 await self.deliver(
                     self.registry_packet(f"minecraft:{mob}_spawn_egg"), self.boat_slot(1),
-                    *(self.block((cx, y + dy, cz), layer=layer)
-                      for cx, cz in columns for dy in (1, 2, 3) for layer in (0, 1)),
+                    *(self.block((x + dx, y + dy, z + dz), layer=layer)
+                      for dx in offsets for dz in offsets for dy in (1, 2, 3) for layer in (0, 1)),
                 )
                 pending = await self.arm_entity(surface=STONE, click_height=1.)
                 actor = f"minecraft:{mob}"
@@ -1222,6 +1222,21 @@ class EntityPlacementTests(_EntityPlacementHarness):
                 self.assertFalse(pending.done())
                 await self.deliver(self.spawn(-index, position=center, actor_type=actor))
                 self.assert_entity_placement_completed(await pending, EntitySpawn(-index, index, actor, center))
+
+    async def test_new_wide_tall_eggs_reject_a_low_roof_or_neighbor_stone(self):
+        x, y, z = SUPPORT
+        await self.deliver(
+            self.block(SUPPORT, STONE), self.block(SUPPORT, layer=1),
+            *(self.block((x + dx, y + dy, z + dz), layer=layer)
+              for dx in (-1, 0, 1) for dz in (-1, 0, 1) for dy in (1, 2, 3) for layer in (0, 1)),
+        )
+        for mob in ("camel", "iron_golem", "ravager"):
+            await self.deliver(self.registry_packet(f"minecraft:{mob}_spawn_egg"), self.boat_slot(1))
+            for obstruction in ((x, y + 3, z), (x + 1, y + 1, z)):
+                with self.subTest(mob=mob, obstruction=obstruction):
+                    await self.deliver(self.block(obstruction, STONE))
+                    await self.assert_entity_placement_rejected()
+                    await self.deliver(self.block(obstruction))
 
     async def test_tall_egg_rejects_an_unknown_or_blocked_third_cell(self):
         x, y, z = SUPPORT
@@ -1244,6 +1259,36 @@ class EntityPlacementTests(_EntityPlacementHarness):
         await self.assert_entity_placement_rejected(face=2)
         with patch.object(self.bot.protocol, "number", 2193):
             await self.assert_entity_placement_rejected()
+
+    async def test_enderman_egg_matches_the_first_position_when_movement_precedes_debit(self):
+        x, y, z = SUPPORT
+        roof = (x, y + 3, z)
+        actor_type = "minecraft:enderman"
+        await self.deliver(
+            self.registry_packet("minecraft:enderman_spawn_egg"), self.boat_slot(1),
+            self.block(SUPPORT, STONE), self.block((x + 1, y + 1, z), STONE),
+            *(self.block((x, y + dy, z)) for dy in (1, 2, 3)),
+            *(self.block((x, y + dy, z), layer=1) for dy in (0, 1, 2, 3)),
+            self.block(roof, STONE),
+        )
+        await self.assert_entity_placement_rejected()
+        await self.deliver(self.block(roof))
+        pending = await self.arm_entity(surface=STONE, click_height=1.0)
+        center = (x + 0.5, y + 1.0, z + 0.5)
+        moved = (20.0, -60.0, 25.0)
+        await self.deliver(
+            self.spawn(-311, position=center, actor_type=actor_type),
+            self.b.MoveActorDeltaPacket(move_data=self.b.MoveActorDeltaData(
+                runtime_id=311, new_position_x=moved[0], new_position_y=moved[1], new_position_z=moved[2],
+            )),
+        )
+        self.assertFalse(pending.done())
+        self.assertEqual(self.completions, [])
+        actor, = self.bot.observed_entities
+        self.assertEqual((actor.runtime_id, actor.entity_id, actor.position), (311, -311, moved))
+        await self.deliver(self.boat_slot(0))
+        self.assert_entity_placement_completed(await pending, EntitySpawn(-311, 311, actor_type, center))
+        self.assertEqual(self.bot.observed_entities[0].position, moved)
 
     async def test_camel_husk_egg_rechecks_the_outer_corners_and_second_layer_before_sending(self):
         x, y, z = SUPPORT

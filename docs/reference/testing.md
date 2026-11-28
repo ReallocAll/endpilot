@@ -280,16 +280,16 @@ at the stone top's center. Completion requires the trader's spawn and one egg
 deducted from the submitted slot. Companion trader llamas remain visible
 through the usual entity observations.
 
-The `minecraft:camel_husk_spawn_egg`, `minecraft:creaking_spawn_egg`, and
-`minecraft:wither_skeleton_spawn_egg` each match the corresponding vanilla
-actor at the stone top's center on face `1` in protocol 2225. Creaking and
-wither skeleton require three cells of observed air in the center column.
-Camel husk requires the same three cells in every column of the centered
-three-by-three footprint. In both cases the air checks cover both block
-layers, and the stone's second layer must also be air. Low ceilings can
-shift the spawn position for all three actors. A neighboring stone in the
-camel husk's footprint can also shift its spawn position. These blocked
-placements fail the SDK precondition before sending a click.
+Tall spawn eggs match the corresponding vanilla actor at the stone top's
+center on face `1` in protocol 2225. The `creaking`, `enderman`, and
+`wither_skeleton` eggs require three cells of observed air in the center
+column. The `camel`, `camel_husk`, `iron_golem`, and `ravager` eggs require
+three cells in every column of the centered three-by-three footprint.
+Use the `minecraft:` namespace and the `_spawn_egg` suffix. The required
+cells must be air in both layers. The stone's second layer must also be
+air. A low ceiling can shift the spawn. For an actor with the wider footprint, a neighboring
+stone can also shift the spawn. These obstructions fail the SDK
+precondition before sending a click.
 
 For other eggs, armor stands, and end crystals, the SDK checks the cell
 adjacent to the clicked face and the cell above it for observed air. It also
@@ -299,7 +299,10 @@ center and base height. The initial `AddActorPacket` matches the world click
 coordinates for boats and other land placements, or the rail block center, offset
 `(0.5, 0.5, 0.5)`, for minecarts. Coordinates are compared at the wire's
 float32 precision, with a tolerance of `0.001` block per axis for minecarts.
-A minecart's position can change after it spawns.
+The result retains the position from the matching initial packet. An
+enderman or minecart can move after that packet, including before the SDK
+observes the slot decrease. Use `bot.observed_entities` for the latest
+position of an actor that is still visible.
 
 `EntityPlacementResult` records the original dimension, clicked block,
 selected slot, and local submission state. `submitted` is `False` before
