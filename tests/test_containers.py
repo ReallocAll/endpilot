@@ -796,11 +796,12 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
                           self.bot.take_from_container(15, 36, 7)):
             with self.assertRaisesRegex(ValueError, "cargo slot within 1..15 and a main inventory slot"):
                 await operation
-        with self.assertRaisesRegex(RuntimeError, "supported storage container"):
+        with self.assertRaisesRegex(ValueError, r"1\.\.16"):
             await transfer_range(self.bot, direction="take", item="minecraft:emerald", count=1,
-                                 source_slots=range(15, 16), destination_slots=range(1))
-        with self.assertRaisesRegex(RuntimeError, "supported storage container"):
-            await transfer_item(self.bot, direction="put", item="minecraft:saddle", count=1)
+                                 source_slots=range(16), destination_slots=range(1))
+        with self.assertRaisesRegex(ValueError, r"1\.\.16"):
+            await transfer_range(self.bot, direction="put", item="minecraft:saddle", count=1,
+                                 source_slots=range(1, 2), destination_slots=range(16, 17))
         self.assertEqual(self.wire.sent, sent)
 
         closing = await self.start_close()
@@ -821,6 +822,8 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
         sent = list(self.wire.sent)
         with self.assertRaisesRegex(RuntimeError, "unsupported slot count"):
             await self.bot.take_from_container(15, 0, 7)
+        with self.assertRaisesRegex(RuntimeError, "unsupported slot count"):
+            await transfer_item(self.bot, direction="put", item="minecraft:saddle", count=1)
         self.assertEqual(self.wire.sent, sent)
 
     async def test_donkey_cargo_whole_stack_round_trip_distinguishes_same_numbered_slots(self):

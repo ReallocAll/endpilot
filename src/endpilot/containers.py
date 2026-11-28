@@ -380,6 +380,16 @@ class Containers:
     def _observed_window_slot_count(self, window: ContainerWindow) -> int | None:
         return self._window_slot_count if self.window is window else None
 
+    def _equipment_layout_is_known(self, size: int) -> bool:
+        return (self._window_slot_count == size and self._slots is not None
+                and len(self._slots) == size and all(self._slots.get(index) is not None for index in range(size)))
+
+    def _equipment_player_slot_is_known(self, index: int, item, *, correction=None) -> bool:
+        held = self.inventory._damage_descriptors.get((None, index))
+        return (item is not None and index not in self.inventory._count_observation_gaps
+                and _same_slot(item, self.inventory.item_or_empty(index))
+                and (held is None or _same_slot(item, held) or _same_slot(correction, held)))
+
     def _ordinary_chest_width(self, window: ContainerWindow) -> int | None:
         if (self.window is not window or self._window_close_requested
                 or self._window_open_block_name != "minecraft:chest" or self._ordinary_chest_replaced()
@@ -1813,18 +1823,19 @@ class Containers:
         _on_unconfirmed: Callable[[], None] | None = None,
         _range_window_current: Callable[[], bool] | None = None,
         _before_range_write: Callable[[int], None] | None = None,
-        _on_shulker_confirmed: Callable[[int, object], None] | None = None,
+        _on_range_confirmed: Callable[[int, object], None] | None = None,
     ):
         window = self.window
         equipment = window is not None and window.container_type == "HORSE"
         entity_container = self._entity_container
+        pack_animal = equipment and entity_container is not None and entity_container.actor_type in _PACK_ANIMALS
         if equipment and (
             entity_container is None or entity_container.actor_type not in _EQUIPMENT_ANIMALS
             or window.entity_unique_id != entity_container.entity_id or self.packets.protocol.number != 2225
-            or block_container is not None or _expected_slots is not None or _range_window_current is not None
+            or block_container is not None
+            or (not pack_animal and (_expected_slots is not None or _range_window_current is not None))
         ):
             raise RuntimeError("this horse equipment window is read-only")
-        pack_animal = equipment and entity_container.actor_type in _PACK_ANIMALS
         horse = equipment and not pack_animal
         animal = entity_container.actor_type.removeprefix("minecraft:") if equipment else None
         if window is None or self._slots is None:
@@ -1834,7 +1845,7 @@ class Containers:
         opening_pair = self._observed_paired_chest_halves(window)
         tracked_ender = self._tracks_ender_chest(window)
         shulker_name = self._tracked_shulker_name(window)
-        shulker_range = block_container == _SHULKER_CONTAINER and _on_shulker_confirmed is not None
+        shulker_range = block_container == _SHULKER_CONTAINER and _on_range_confirmed is not None
         if (self._ordinary_chest_replaced()
                 or (opening_pair is not None and not self._paired_chest_window_is_current(window))
                 or (tracked_ender and not self._ender_window_is_current(window))
@@ -1966,10 +1977,10 @@ class Containers:
             return (self.inventory._main_transfer_slot_is_unconfirmed(player_slot)
                     or self._transfer_slot_is_unconfirmed(chest_slot, block_endpoint))
 
-        if equipment and (pending or slots_unconfirmed()):
-            raise RuntimeError(f"{animal} transfer slots need a fresh server observation and no pending item request")
         if _expected_slots is not None and (pending or slots_unconfirmed()):
             return None
+        if equipment and (pending or slots_unconfirmed()):
+            raise RuntimeError(f"{animal} transfer slots need a fresh server observation and no pending item request")
         if has_pending_ender_overlap(pending):
             raise RuntimeError("ender chest slot has an unsettled item-stack request")
         blockers = tuple(request.reply for request in pending if request.range_step)
@@ -2000,9 +2011,7 @@ class Containers:
         source = original_chest = original_player = original_horse_item_name = None
 
         def equipment_layout_is_known():
-            return (self._window_slot_count == strict_slot_count and self._slots is not None
-                    and self._slots.keys() == set(range(strict_slot_count))
-                    and all(item is not None for item in self._slots.values())
+            return (self._equipment_layout_is_known(strict_slot_count)
                     and (not pack_animal or not self._window_close_requested))
 
         def horse_source_name(item):
@@ -2010,12 +2019,6 @@ class Containers:
                 name = self._item_names.get(int(item.id))
                 if name in _HORSE_SLOT_ITEMS[chest_slot]:
                     return name
-
-        def equipment_player_slot_is_known(item, *, correction=None):
-            held = self.inventory._damage_descriptors.get(player_endpoint)
-            return (item is not None and player_slot not in self.inventory._count_observation_gaps
-                    and _same_slot(item, self.inventory.item_or_empty(player_slot))
-                    and (held is None or _same_slot(item, held) or _same_slot(correction, held)))
 
         def prepare_request():
             nonlocal source, original_chest, original_player, original_horse_item_name
@@ -2033,7 +2036,7 @@ class Containers:
                 raise RuntimeError("container transfer slots changed before submission")
             if equipment:
                 observed_destination = original_chest if into_container else original_player
-                if not equipment_layout_is_known() or not equipment_player_slot_is_known(original_player):
+                if not equipment_layout_is_known() or not self._equipment_player_slot_is_known(player_slot, original_player):
                     raise RuntimeError(f"{animal} transfer requires observed {animal} equipment and main inventory slots")
                 if pack_animal:
                     if not _valid_transfer_stack(source) or not source.id or amount > source.stack_size:
@@ -2174,22 +2177,22 @@ class Containers:
             if current or self.inventory.slots.get(player_slot) is original_player:
                 self.inventory._unconfirmed_transfer_slots.add(player_slot)
 
-        def pack_animal_receipts_match(receipts):
+        def confirmed_pack_animal_move(receipts):
             if any(receipt is None for receipt in receipts):
-                return False
+                return None
             source_receipt, destination_receipt = receipts[::-1] if into_container else receipts
             destination = original_chest if into_container else original_player
             moved = source.stack_size - source_receipt.amount
             if not 1 <= moved <= amount or destination_receipt.amount - destination.stack_size != moved:
-                return False
+                return None
 
             source_id = int(source.net_id_variant)
             destination_id = int(destination_receipt.item_stack_net_id.raw_id)
             if source_receipt.amount and int(source_receipt.item_stack_net_id.raw_id) != source_id:
-                return False
+                return None
             if destination.id:
                 if destination_id != destination.net_id_variant:
-                    return False
+                    return None
             elif source_receipt.amount:
                 # A split must introduce a distinct ID for the newly occupied slot.
                 if destination_id == source_id or any(
@@ -2197,23 +2200,23 @@ class Containers:
                     for slots, index in ((self._slots, chest_slot), (self.inventory.slots, player_slot))
                     for slot, item in slots.items() if slot != index
                 ):
-                    return False
+                    return None
             elif destination_id != source_id:
-                return False
+                return None
 
             for receipt, item in ((source_receipt, source), (destination_receipt, destination if destination.id else source)):
                 if not receipt.amount:
                     continue
                 if receipt.durability_correction:
-                    return False
+                    return None
                 name = receipt.custom_name.unredacted_string
                 if name:
                     try:
                         if _custom_name(read_item_user_data(item.user_data_buffer)) != name:
-                            return False
+                            return None
                     except ValueError:
-                        return False
-            return True
+                        return None
+            return moved
 
         def apply_equipment(response):
             if response.result.name != "SUCCESS":
@@ -2231,7 +2234,8 @@ class Containers:
             if pack_animal:
                 receipts = (_exchange_receipt(response, (container_name,), chest_slot),
                             _exchange_receipt(response, (player_name,), player_slot))
-                confirmed = pack_animal_receipts_match(receipts)
+                moved = confirmed_pack_animal_move(receipts)
+                confirmed = moved is not None
             else:
                 def horse_receipt(name, index):
                     slots = [slot for container in response.containers or ()
@@ -2264,7 +2268,7 @@ class Containers:
                         (chest_endpoint, player_endpoint), known, corrected, originals, strict=True
                     )
                 )
-                if endpoints_match and equipment_player_slot_is_known(known[1], correction=corrected[1]):
+                if endpoints_match and self._equipment_player_slot_is_known(player_slot, known[1], correction=corrected[1]):
                     before = {} if self._slot_observers else None
                     if not _same_slot(known[0], corrected[0]):
                         self._record_slot_before(chest_slot, before)
@@ -2272,6 +2276,8 @@ class Containers:
                         self._slots_updated.set()
                     if not _same_slot(known[1], corrected[1]):
                         self.inventory._set_slot(player_slot, corrected[1])
+                    if pack_animal and _on_range_confirmed is not None:
+                        _on_range_confirmed(moved, receipts[0] if into_container else receipts[1])
                     self._notify_slot_changes(window, before)
                     return
             mark_equipment_slots_unconfirmed()
@@ -2314,7 +2320,7 @@ class Containers:
                             self._write_window_correction(chest_slot, chest_after, before)
                         if not player_observed:
                             self.inventory._set_slot(player_slot, player_after)
-                        _on_shulker_confirmed(moved, chest_reply if into_container else player_reply)
+                        _on_range_confirmed(moved, chest_reply if into_container else player_reply)
                         self._notify_slot_changes(window, before)
                         return
             if not fresh_shulker:
@@ -2473,7 +2479,7 @@ class Containers:
                                 or (horse and horse_source_name(source) != original_horse_item_name)
                                 or not _same_slot(original_chest, self._slots.get(chest_slot))
                                 or not _same_slot(original_player, current_player)
-                                or not equipment_player_slot_is_known(current_player)
+                                or not self._equipment_player_slot_is_known(player_slot, current_player)
                                 or any(request is not own_request for request in
                                        self.inventory._requests_for_endpoints(endpoints))):
                             raise RuntimeError(f"{animal} transfer slots changed before submission")
@@ -2488,13 +2494,15 @@ class Containers:
                         stop_watching()
                 return
             check_range_window()
-            if exclusive_range and self.inventory._has_submitted_request(
+            if (exclusive_range or pack_animal) and self.inventory._has_submitted_request(
                 endpoints, except_request=self.inventory._pending_requests[request_id],
             ):
                 raise _InventoryMoveNotSubmitted("unconfirmed")
             if _before_range_write is not None:
                 _before_range_write(request_id)
             original_chest, original_player = expected_endpoints()
+            if pack_animal and not self._equipment_player_slot_is_known(player_slot, original_player):
+                raise _InventoryMoveNotSubmitted("unobserved")
 
         def before_send():
             nonlocal original_chest, original_player

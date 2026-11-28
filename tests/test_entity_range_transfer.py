@@ -1,10 +1,12 @@
-"""Exercise transfers through native minecart packets."""
+"""Exercise range transfers through native entity window packets."""
 
 import asyncio
 import unittest
 from unittest.mock import patch
 
-from endpilot import Bot, RangeTransferResult, transfer_item, transfer_range
+from bedrock_protocol import nbt
+
+from endpilot import Bot, RangeTransferResult, RangeTransferStep, transfer_item, transfer_range
 from endpilot.protocol import write_batch
 
 from test_scheduled_input import ManualClock, Wire
@@ -46,9 +48,9 @@ class EntityRangeTransferTests(unittest.IsolatedAsyncioTestCase):
         return b.ContainerClosePacket(container_id=2, container_type=b.ContainerType[window_type],
                                       server_initiated_close=server_initiated)
 
-    def stack(self, amount=0, net=None):
+    def stack(self, amount=0, net=None, *, user_data=b""):
         return self.b.SerializedNetworkItemStackDescriptor(
-            id=PAPER if amount else 0, stack_size=amount, net_id_variant=net,
+            id=PAPER if amount else 0, stack_size=amount, net_id_variant=net, user_data_buffer=user_data,
         )
 
     def contents(self, *filled, count=27):
@@ -143,6 +145,314 @@ class EntityRangeTransferTests(unittest.IsolatedAsyncioTestCase):
 
     def requests(self):
         return [packet for packet in self.wire.sent if isinstance(packet, self.b.ItemStackRequestPacket)]
+
+    def animal_window(self):
+        b = self.b
+        return b.UpdateEquipPacket(container_id=2, type=b.ContainerType.HORSE, size=0, entity_unique_id=-205,
+                                   data=nbt.CompoundTag())
+
+    def chested(self, equipped):
+        b = self.b
+        bit = int(b.ActorFlags.CHESTED)
+        field = (0, 92)[bit // 64]
+        return b.SetActorDataPacket(id=35, packed_items=b.SynchedActorData.CopyableDataList(data=[
+            b.DataItemEntry(id=field, payload=b.DataItemInt64Payload(value=(1 << (bit % 64)) if equipped else 0)),
+        ]))
+
+    def main_equipment(self, slot, amount, net_id):
+        b = self.b
+        return b.MobEquipmentPacket(runtime_id=self.bot.player_id, container_id=b.ContainerID.INVENTORY,
+                                    slot=slot, selected_slot=slot, item=self.stack(amount, net_id))
+
+    async def open_cargo(self, *filled, animal="donkey", count=16):
+        await self.deliver(self.actor(35, -205, f"minecraft:{animal}"), self.animal_window())
+        if count is not None:
+            await self.deliver(self.contents(*filled, count=count))
+
+    def cargo_range(self, direction, count=8, *, timeout=2):
+        return transfer_range(self.bot, direction=direction, item="minecraft:paper", count=count,
+                              source_slots=range(14, 16), destination_slots=range(8, 10), timeout=timeout)
+
+    async def first_cargo_merge(self, *, timeout=2):
+        self.assertIsNotNone(self.bot.open_window)
+        operation, first = await self.request(self.cargo_range("take", timeout=timeout))
+        self.assert_action(first, 1, (CART, 14, 31), (PLAYER, 9, 41))
+        return operation, first
+
+    async def test_donkey_range_fills_compatible_later_slot_first_then_merges_remaining_sources(self):
+        await self.open_cargo((1, 20, 59), (14, 3, 31), (15, 4, 32))
+        await self.player_slots((8, 0, None), (9, 63, 41), (10, 11, 60))
+        await self.check_cargo_range("take")
+        self.assertEqual((self.bot.container_slots[1].stack_size, self.bot.inventory_slots[10].stack_size), (20, 11))
+
+    async def test_mule_range_fills_compatible_later_slot_first_then_merges_remaining_sources(self):
+        await self.open_cargo((8, 0, None), (9, 63, 41), (10, 11, 60), animal="mule")
+        await self.player_slots((7, 20, 59), (14, 3, 31), (15, 4, 32))
+        await self.check_cargo_range("put")
+        self.assertEqual((self.bot.inventory_slots[7].stack_size, self.bot.container_slots[10].stack_size), (20, 11))
+
+    async def check_cargo_range(self, direction):
+        taking = direction == "take"
+        source, destination = (CART, PLAYER) if taking else (PLAYER, CART)
+        operation, first = await self.request(self.cargo_range(direction))
+        self.assert_action(first, 1, (source, 14, 31), (destination, 9, 41), taking=taking)
+        second = await self.verdict(first, (source, 14, 2, 31), (destination, 9, 64, 41), following_request=True)
+        self.assert_action(second, 2, (source, 14, 31), (destination, 8, 0), taking=taking)
+        third = await self.verdict(second, (source, 14, 0, None), (destination, 8, 2, 31), following_request=True)
+        self.assert_action(third, 4, (source, 15, 32), (destination, 8, 31), taking=taking)
+        await self.verdict(third, (source, 15, 0, None), (destination, 8, 6, 31))
+        result = await operation
+        self.assertEqual(result, RangeTransferResult(8, (
+            RangeTransferStep(14, 9, 1, 1, first.client_request_id.raw_id, "SUCCESS"),
+            RangeTransferStep(14, 8, 2, 2, second.client_request_id.raw_id, "SUCCESS"),
+            RangeTransferStep(15, 8, 4, 4, third.client_request_id.raw_id, "SUCCESS"),
+        ), "source_exhausted"))
+        self.assertEqual(result.confirmed_count, 7)
+        sources, targets = (self.bot.container_slots, self.bot.inventory_slots) if taking else (
+            self.bot.inventory_slots, self.bot.container_slots,
+        )
+        self.assertEqual([sources[i].id for i in (14, 15)], [0, 0])
+        self.assertEqual([(targets[i].stack_size, targets[i].net_id_variant) for i in (8, 9)], [(6, 31), (64, 41)])
+        self.assertEqual(len(self.requests()), 3)
+
+    async def test_cargo_take_skips_disputed_empty_slot_and_continues_after_first_merge(self):
+        await self.open_cargo((14, 3, 31), (15, 4, 32))
+        await self.player_slots((8, 0, None), (9, 63, 41), (10, 0, None))
+        pending, first = await self.request(transfer_range(
+            self.bot, direction="take", item="minecraft:paper", count=8,
+            source_slots=range(14, 16), destination_slots=range(8, 11), timeout=2,
+        ))
+        self.assert_action(first, 1, (CART, 14, 31), (PLAYER, 9, 41))
+        await self.deliver(self.main_equipment(8, 1, 43))
+        self.assertEqual(self.bot.inventory_slots[8].id, 0)
+        second = await self.verdict(first, (CART, 14, 2, 31), (PLAYER, 9, 64, 41), following_request=True)
+        self.assert_action(second, 2, (CART, 14, 31), (PLAYER, 10, 0))
+        third = await self.verdict(second, (CART, 14, 0, None), (PLAYER, 10, 2, 31), following_request=True)
+        self.assert_action(third, 4, (CART, 15, 32), (PLAYER, 10, 31))
+        await self.verdict(third, (CART, 15, 0, None), (PLAYER, 10, 6, 31))
+        result = await pending
+        self.assertEqual((result.confirmed_count, result.stop_reason), (7, "source_exhausted"))
+        self.assertEqual([step.destination_slot for step in result.steps], [9, 10, 10])
+        self.assertEqual([self.bot.inventory_slots[slot].stack_size for slot in range(8, 11)], [0, 64, 6])
+        self.assertEqual(len(self.requests()), 3)
+
+    async def test_cargo_put_skips_disputed_occupied_source_slot(self):
+        await self.open_cargo((9, 63, 41), animal="mule")
+        await self.player_slots((8, 2, 30), (9, 3, 31), (10, 4, 32))
+        await self.deliver(self.main_equipment(8, 1, 43))
+        self.assertEqual(self.bot.inventory_slots[8].net_id_variant, 30)
+        pending, first = await self.request(transfer_range(
+            self.bot, direction="put", item="minecraft:paper", count=8,
+            source_slots=range(8, 11), destination_slots=range(8, 10), timeout=2,
+        ))
+        self.assert_action(first, 1, (PLAYER, 9, 31), (CART, 9, 41), taking=False)
+        second = await self.verdict(first, (PLAYER, 9, 2, 31), (CART, 9, 64, 41), following_request=True)
+        self.assert_action(second, 2, (PLAYER, 9, 31), (CART, 8, 0), taking=False)
+        third = await self.verdict(second, (PLAYER, 9, 0, None), (CART, 8, 2, 31), following_request=True)
+        self.assert_action(third, 4, (PLAYER, 10, 32), (CART, 8, 31), taking=False)
+        await self.verdict(third, (PLAYER, 10, 0, None), (CART, 8, 6, 31))
+        result = await pending
+        self.assertEqual((result.confirmed_count, result.stop_reason), (7, "unobserved"))
+        self.assertEqual([step.source_slot for step in result.steps], [9, 9, 10])
+        self.assertEqual([self.bot.inventory_slots[slot].stack_size for slot in range(8, 11)], [2, 0, 0])
+        self.assertEqual([self.bot.container_slots[slot].stack_size for slot in (8, 9)], [6, 64])
+        self.assertEqual(len(self.requests()), 3)
+
+    async def test_cargo_range_keeps_first_merge_when_all_remaining_destinations_are_unreliable(self):
+        await self.open_cargo((14, 3, 31), (15, 4, 32))
+        await self.player_slots((8, 0, None), (9, 63, 41))
+        pending, first = await self.first_cargo_merge()
+        await self.deliver(self.main_equipment(8, 1, 43))
+        await self.verdict(first, (CART, 14, 2, 31), (PLAYER, 9, 64, 41))
+        result = await pending
+        self.assertEqual(result, RangeTransferResult(8, (
+            RangeTransferStep(14, 9, 1, 1, first.client_request_id.raw_id, "SUCCESS"),
+        ), "unobserved"))
+        self.assertEqual([self.bot.container_slots[slot].stack_size for slot in (14, 15)], [2, 4])
+        self.assertEqual([self.bot.inventory_slots[slot].stack_size for slot in (8, 9)], [0, 64])
+        self.assertEqual(len(self.requests()), 1)
+
+    async def test_cargo_range_rechecks_equipment_observation_at_write(self):
+        await self.open_cargo((14, 3, 31), (15, 4, 32))
+        await self.player_slots((8, 0, None), (9, 63, 41))
+        pending, first = await self.first_cargo_merge()
+        send = self.bot.packets.send
+        attempted = asyncio.Event()
+
+        async def update_equipment_before_write(packet, **kwargs):
+            if isinstance(packet, self.b.ItemStackRequestPacket):
+                request, = packet.requests
+                self.assert_action(request, 2, (CART, 14, 31), (PLAYER, 8, 0))
+                attempted.set()
+                await self.deliver(self.main_equipment(8, 1, 43))
+            return await send(packet, **kwargs)
+
+        with patch.object(self.bot.packets, "send", update_equipment_before_write):
+            await self.verdict(first, (CART, 14, 2, 31), (PLAYER, 9, 64, 41))
+            result = await pending
+        self.assertTrue(attempted.is_set())
+        self.assertEqual((result.confirmed_count, len(result.steps), result.stop_reason), (1, 1, "unobserved"))
+        self.assertEqual([self.bot.inventory_slots[slot].stack_size for slot in (8, 9)], [0, 64])
+        self.assertEqual(len(self.requests()), 1)
+
+    async def test_whole_cargo_range_waits_for_full_window_and_skips_saddle_slot(self):
+        await self.open_cargo(count=None)
+        self.assertEqual(await self.cargo_range("take"), RangeTransferResult(8, (), "unobserved"))
+        await self.deliver(self.b.InventoryContentPacket(inventory_id=self.b.ContainerID.INVENTORY,
+                                                         slots=[self.stack()] * 36))
+        operation = self.start(transfer_item(self.bot, direction="take", item="minecraft:paper", count=4, timeout=2))
+        await asyncio.sleep(0)
+        self.assertFalse(operation.done())
+        self.assertEqual(self.requests(), [])
+        next_request = self.start(self.request())
+        await asyncio.sleep(0)
+        await self.deliver(self.contents((0, 19, 20), (15, 3, 31), count=16))
+        _, request = await next_request
+        self.assert_action(request, 3, (CART, 15, 31), (PLAYER, 0, 0))
+        await self.verdict(request, (CART, 15, 0, None), (PLAYER, 0, 3, 31))
+        result = await operation
+        self.assertEqual((result.confirmed_count, result.stop_reason), (3, "source_exhausted"))
+        self.assertEqual(self.bot.container_slots[0].stack_size, 19)
+        self.assertEqual(len(self.requests()), 1)
+
+    async def test_differently_named_paper_without_an_empty_target_sends_nothing(self):
+        cargo_name = bytes.fromhex("ffff010a00000a0700646973706c61790804004e616d650a00436172676f4c6162656c00000000000000000000")
+        player_name = bytes.fromhex("ffff010a00000a0700646973706c61790804004e616d650b00506c617965724c6162656c00000000000000000000")
+        await self.open_cargo()
+        await self.deliver(self.cart_slot(14, 3, 31, user_data=cargo_name),
+                           self.b.InventorySlotPacket(inventory_id=self.b.ContainerID.INVENTORY, slot=9,
+                                                      item=self.stack(63, 41, user_data=player_name)))
+        cargo, player = range(14, 15), range(9, 10)
+        for direction, source, destination in (("take", cargo, player), ("put", player, cargo)):
+            result = await transfer_range(self.bot, direction=direction, item="minecraft:paper", count=3,
+                                          source_slots=source, destination_slots=destination, timeout=2)
+            self.assertEqual(result, RangeTransferResult(3, (), "destination_full"))
+        self.assertEqual(self.requests(), [])
+
+    async def test_cargo_range_counts_only_strictly_corroborated_steps(self):
+        await self.open_cargo((14, 3, 31), (15, 4, 32))
+        await self.player_slots((8, 0, None), (9, 63, 41))
+        operation, first = await self.first_cargo_merge()
+        second = await self.verdict(first, (CART, 14, 2, 31), (PLAYER, 9, 64, 41), following_request=True)
+        self.assert_action(second, 2, (CART, 14, 31), (PLAYER, 8, 0))
+        # Matching deltas alone would confirm this move, but the full source stack keeps its ID.
+        await self.verdict(second, (CART, 14, 0, None), (PLAYER, 8, 2, 32))
+        result = await operation
+        self.assertEqual(result, RangeTransferResult(8, (
+            RangeTransferStep(14, 9, 1, 1, first.client_request_id.raw_id, "SUCCESS"),
+            RangeTransferStep(14, 8, 2, None, second.client_request_id.raw_id, "SUCCESS"),
+        ), "unconfirmed"))
+        self.assertEqual(result.confirmed_count, 1)
+        self.assertEqual((self.bot.container_slots[14].stack_size, self.bot.inventory_slots[8].id), (2, 0))
+        self.assertEqual(len(self.requests()), 2)
+
+    async def test_cargo_range_rechecks_chest_after_encoding_and_waits_for_a_new_window(self):
+        await self.open_cargo((14, 3, 31), (15, 4, 32), animal="mule")
+        await self.player_slots((8, 0, None), (9, 63, 41))
+        previous = self.bot.open_window
+        operation, first = await self.first_cargo_merge()
+        send = self.bot.packets.send
+        gated = asyncio.Event()
+
+        async def lose_chest(packet, **kwargs):
+            if isinstance(packet, self.b.ItemStackRequestPacket):
+                gated.set()
+                await self.deliver(self.chested(False))
+            return await send(packet, **kwargs)
+
+        with patch.object(self.bot.packets, "send", lose_chest):
+            await self.verdict(first, (CART, 14, 2, 31), (PLAYER, 9, 64, 41))
+            result = await operation
+        self.assertTrue(gated.is_set())
+        self.assertEqual((result.confirmed_count, len(result.steps), result.stop_reason), (1, 1, "window_changed"))
+        await self.deliver(self.chested(True), self.contents((14, 2, 31), (15, 4, 32), count=16))
+        with self.assertRaisesRegex(RuntimeError, "supported storage container"):
+            await self.cargo_range("take")
+        self.assertIs(self.bot.open_window, previous)
+        self.assertEqual(len(self.requests()), 1)
+        await self.deliver(self.closed("HORSE"), self.animal_window())
+        self.assertIsNot(self.bot.open_window, previous)
+        self.assertEqual(await self.cargo_range("take"), RangeTransferResult(8, (), "unobserved"))
+        await self.deliver(self.contents((14, 2, 31), (15, 4, 32), count=16))
+        next_move, request = await self.request(self.cargo_range("take", 1))
+        self.assert_action(request, 1, (CART, 14, 31), (PLAYER, 8, 0))
+        await self.verdict(request, (CART, 14, 1, 31), (PLAYER, 8, 1, 42))
+        self.assertEqual((await next_move).confirmed_count, 1)
+
+    async def test_late_cargo_reply_after_reopen_keeps_the_new_window_and_confirmed_prefix(self):
+        await self.open_cargo((14, 3, 31), (15, 4, 32))
+        await self.player_slots((8, 0, None), (9, 63, 41))
+        previous = self.bot.open_window
+        operation, first = await self.first_cargo_merge()
+        second = await self.verdict(first, (CART, 14, 2, 31), (PLAYER, 9, 64, 41), following_request=True)
+        await self.deliver(self.chested(False), self.closed("HORSE"), self.chested(True), self.animal_window(),
+                           self.contents((14, 12, 71), (15, 4, 32), count=16))
+        await self.player_slots((8, 13, 72))
+        await self.verdict(second, (CART, 14, 0, None), (PLAYER, 8, 2, 31))
+        result = await operation
+        self.assertEqual((result.confirmed_count, result.stop_reason), (1, "unconfirmed"))
+        self.assertEqual(result.steps[-1], RangeTransferStep(14, 8, 2, None, second.client_request_id.raw_id, "SUCCESS"))
+        self.assertIsNot(self.bot.open_window, previous)
+        self.assertEqual(self.bot.open_window.container_id, previous.container_id)
+        self.assertEqual((self.bot.container_slots[14].stack_size, self.bot.inventory_slots[8].stack_size), (12, 13))
+        self.assertEqual(len(self.requests()), 2)
+
+    async def test_cargo_cancellation_preserves_the_first_step_and_never_submits_a_third(self):
+        await self.open_cargo((14, 3, 31), (15, 4, 32))
+        await self.player_slots((8, 0, None), (9, 63, 41))
+        operation, first = await self.first_cargo_merge()
+        second = await self.verdict(first, (CART, 14, 2, 31), (PLAYER, 9, 64, 41), following_request=True)
+        operation.cancel("cancel range")
+        with self.assertRaisesRegex(asyncio.CancelledError, "cancel range") as cancelled:
+            await operation
+        result = cancelled.exception.transfer_progress
+        self.assertEqual((result.confirmed_count, result.stop_reason), (1, "cancelled"))
+        self.assertEqual(result.steps[-1], RangeTransferStep(14, 8, 2, None, second.client_request_id.raw_id, None))
+        await self.verdict(second, (CART, 14, 0, None), (PLAYER, 8, 2, 31))
+        self.assertEqual(self.bot.inventory_slots[8].stack_size, 2)
+        self.assertEqual(result.confirmed_count, 1)
+        self.assertEqual(len(self.requests()), 2)
+
+    async def test_cargo_timeout_keeps_confirmed_prefix_and_submitted_request(self):
+        await self.open_cargo((14, 3, 31), (15, 4, 32))
+        await self.player_slots((8, 0, None), (9, 63, 41))
+        operation, first = await self.first_cargo_merge(timeout=.5)
+        second = await self.verdict(first, (CART, 14, 2, 31), (PLAYER, 9, 64, 41), following_request=True)
+        with self.assertRaises(TimeoutError) as timed_out:
+            await operation
+        result = timed_out.exception.transfer_progress
+        self.assertEqual((result.confirmed_count, result.stop_reason), (1, "unconfirmed"))
+        self.assertEqual(result.steps[-1], RangeTransferStep(14, 8, 2, None, second.client_request_id.raw_id, None))
+        await self.verdict(second, (CART, 14, 0, None), (PLAYER, 8, 2, 31))
+        self.assertEqual(len(self.requests()), 2)
+
+    async def test_cargo_range_rechecks_a_competing_main_slot_write_after_encoding(self):
+        await self.open_cargo((14, 3, 31), (15, 4, 32))
+        await self.player_slots((8, 0, None), (9, 63, 41), (11, 1, 43))
+        operation, first = await self.first_cargo_merge()
+        send = self.bot.packets.send
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def gate_cargo(packet, **kwargs):
+            if isinstance(packet, self.b.ItemStackRequestPacket):
+                request, = packet.requests
+                action, = request.actions
+                if action.source.full_container_name.name.name == CART:
+                    entered.set()
+                    await resume.wait()
+            return await send(packet, **kwargs)
+
+        with patch.object(self.bot.packets, "send", gate_cargo):
+            await self.verdict(first, (CART, 14, 2, 31), (PLAYER, 9, 64, 41))
+            await asyncio.wait_for(entered.wait(), 1)
+            competing, request = await self.request(self.bot.move_inventory_item(11, 8, 1))
+            resume.set()
+            result = await operation
+            self.assertEqual((result.confirmed_count, len(result.steps), result.stop_reason), (1, 1, "unconfirmed"))
+            await self.verdict(request, (PLAYER, 11, 0, None), (PLAYER, 8, 1, 43))
+            self.assertEqual((await competing).result.name, "SUCCESS")
+        self.assertEqual(len(self.requests()), 2)
+        self.assertEqual((self.bot.container_slots[14].stack_size, self.bot.inventory_slots[8].net_id_variant), (2, 43))
 
     async def test_named_and_ordinary_hopper_carts_transfer_the_fifth_slot(self):
         for named in (True, False):

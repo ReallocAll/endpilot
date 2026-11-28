@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Literal
 
 from ._stack_limits_2225 import STACK_LIMITS
 from .containers import (
-    _ENDER_CHEST, _PLAYER_CONTAINERS, _SHULKER_BOXES, _SHULKER_CONTAINER, _same_slot, _storage_window_domain,
+    _ENDER_CHEST, _PACK_ANIMALS, _PACK_ANIMAL_SLOT_COUNT, _PLAYER_CONTAINERS, _SHULKER_BOXES,
+    _SHULKER_CONTAINER, _same_slot, _storage_window_domain,
 )
 from .inventory import HeldItemStack, _InventoryMoveNotSubmitted, _stack_snapshot
 
@@ -61,9 +62,9 @@ class RangeTransferResult:
         return sum(step.confirmed for step in self.steps if step.confirmed is not None)
 
 
-def _check_range(slots: range, limit: int, name: str) -> None:
-    if not isinstance(slots, range) or slots.step != 1 or not 0 <= slots.start <= slots.stop <= limit:
-        raise ValueError(f"{name} must be a forward half-open range within 0..{limit}")
+def _check_range(slots: range, limit: int, name: str, *, start: int = 0) -> None:
+    if not isinstance(slots, range) or slots.step != 1 or not start <= slots.start <= slots.stop <= limit:
+        raise ValueError(f"{name} must be a forward half-open range within {start}..{limit}")
 
 
 def _known_slots(slots, indices):
@@ -332,6 +333,8 @@ async def transfer_range(
     Hopper minecarts require matching 5-slot windows.
     Dispensers and droppers require matching 9-slot windows. A block hopper
     requires a matching 5-slot window and an observed powered state.
+    A tracked chested donkey or mule needs its full 16-slot equipment window
+    on protocol 2225. Only cargo slots in range(1, 16) are transferable.
     Optional match is a pure synchronous predicate on immutable source stacks
     with the requested item ID. It can run again before planning each step.
     A window change during matching stops the transfer before the next send.
@@ -360,6 +363,7 @@ async def transfer_item(
 
     Use the same storage windows as transfer_range. Wait for the open window's
     contents, then use its full slot range and all 36 main inventory slots.
+    For a chested donkey or mule the usable range excludes the saddle slot.
     The timeout covers the content wait and all item requests. A replacement
     window stops the operation, and a zero count completes immediately.
     The optional match and server-confirmed result follow transfer_range.
@@ -407,11 +411,19 @@ async def _transfer_range(
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout if whole_window else None
         window = bot.open_window
-        if window is None or window.container_type not in ("CONTAINER", *_UTILITY_BLOCK_LAYOUTS):
+        if window is None or window.container_type not in ("CONTAINER", "HORSE", *_UTILITY_BLOCK_LAYOUTS):
             raise RuntimeError("open a supported storage container before transferring items")
         containers, inventory = bot._containers, bot._inventory
         entity = containers._entity_container
+        pack_animal = window.container_type == "HORSE"
         entity_slot_count = None if entity is None else entity.slot_count(window)
+        if pack_animal:
+            if (entity is None or entity.actor_type not in _PACK_ANIMALS or entity.entity_id != window.entity_unique_id
+                    or bot.protocol.number != 2225):
+                raise RuntimeError("open a supported storage container before transferring items")
+            if not entity.is_visible() or containers._window_close_requested:
+                return result("window_changed")
+            entity_slot_count = _PACK_ANIMAL_SLOT_COUNT
         utility_layout = _UTILITY_BLOCK_LAYOUTS.get(window.container_type)
         if window.container_type == "HOPPER" and window.entity_unique_id != -1:
             if entity_slot_count is None:
@@ -501,13 +513,15 @@ async def _transfer_range(
             if entity_slot_count is None:
                 raise RuntimeError("open an ordinary chest or barrel, or a bound chest minecart, hopper minecart, or chest boat")
             if not whole_window:
-                _check_range(block_slots, entity_slot_count, container_range_name)
+                _check_range(block_slots, entity_slot_count, container_range_name, start=1 if pack_animal else 0)
             if slot_count is None:
                 return result("unobserved")
             if slot_count != entity_slot_count:
                 raise RuntimeError("the active entity container has an unsupported slot count")
+            if pack_animal and not containers._equipment_layout_is_known(_PACK_ANIMAL_SLOT_COUNT):
+                return result("unobserved")
         if whole_window:
-            block_slots, player_slots = range(slot_count), range(_PLAYER_SIZE)
+            block_slots, player_slots = range(1 if pack_animal else 0, slot_count), range(_PLAYER_SIZE)
             source_slots, destination_slots = (
                 (player_slots, block_slots) if into_container else (block_slots, player_slots)
             )
@@ -527,6 +541,8 @@ async def _transfer_range(
                                                    and containers._storage_window_is_current(window, guarded_block)))
                     and (not tracked_pair or containers._paired_chest_window_is_current(window))
                     and (utility_layout is None or utility_is_current())
+                    and (not pack_animal or (not containers._window_close_requested
+                                             and containers._equipment_layout_is_known(_PACK_ANIMAL_SLOT_COUNT)))
                     and (entity is None or (containers._entity_container is entity and entity.is_visible())))
 
         registry = bot.item_registry
@@ -538,6 +554,15 @@ async def _transfer_range(
         limit = STACK_LIMITS.get(item) if bot.protocol.number == 2225 else None
         if deadline is None:
             deadline = loop.time() + timeout
+        exclusive_only = guarded_block is None and not pack_animal
+        strict_receipts = shulker is not None or pack_animal
+
+        def check_cargo_write(request_id: int):
+            if loop.time() >= deadline:
+                raise TimeoutError("range transfer timed out before the next step")
+            if before_write is not None:
+                before_write(request_id)
+
         while remaining:
             if not window_is_current():
                 return result("window_changed")
@@ -548,7 +573,8 @@ async def _transfer_range(
             predicted = inventory.client_slots()
             player = {index: stack for index, stack in player.items()
                       if not inventory._swap_slots_need_observation(((None, index),))
-                      and _same_slot(stack, predicted.get(index))}
+                      and _same_slot(stack, predicted.get(index))
+                      and (not pack_animal or containers._equipment_player_slot_is_known(index, stack))}
             block = _known_slots(block, block_slots)
             if entity is None and inventory._unconfirmed_swap_slots:
                 block = {index: stack for index, stack in block.items() if not inventory._swap_slots_need_observation(
@@ -556,9 +582,9 @@ async def _transfer_range(
                 )}
             source, destination = (player, block) if into_container else (block, player)
             player_writable = {index for index in player
-                               if inventory._can_plan_main_slot_write(index, exclusive_only=guarded_block is None)}
+                               if inventory._can_plan_main_slot_write(index, exclusive_only=exclusive_only)}
             block_writable = {index for index in block
-                              if containers._can_plan_container_slot_write(index, exclusive_only=guarded_block is None)}
+                              if containers._can_plan_container_slot_write(index, exclusive_only=exclusive_only)}
             source_writable, destination_writable = (
                 (player_writable, block_writable) if into_container else (block_writable, player_writable)
             )
@@ -585,11 +611,11 @@ async def _transfer_range(
             step = RangeTransferStep(origin, target, amount, None, None, None)
             steps.append(step)
             overlapped = False
-            shulker_confirmation = None
+            strict_confirmation = None
 
-            def confirm_shulker(moved, destination_receipt):
-                nonlocal shulker_confirmation
-                shulker_confirmation = moved, destination_receipt
+            def confirm_range_step(moved, destination_receipt):
+                nonlocal strict_confirmation
+                strict_confirmation = moved, destination_receipt
 
             def record_reply(reply):
                 observed = replace(step, request_id=int(reply.client_request_id.raw_id), verdict=reply.result.name)
@@ -599,10 +625,10 @@ async def _transfer_range(
                     return None
                 if overlapped:
                     return None
-                if shulker:
-                    if shulker_confirmation is not None:
-                        steps[-1] = replace(observed, confirmed=shulker_confirmation[0])
-                    return shulker_confirmation
+                if strict_receipts:
+                    if strict_confirmation is not None:
+                        steps[-1] = replace(observed, confirmed=strict_confirmation[0])
+                    return strict_confirmation
 
                 # Receipt counts belong to the request, independently of current slots.
                 block_names = (container_name,)
@@ -631,8 +657,8 @@ async def _transfer_range(
                                               or utility_layout is not None or entity is not None
                                               or match is not None or before_write is not None) else None
                     ),
-                    _before_range_write=before_write,
-                    _on_shulker_confirmed=confirm_shulker if shulker else None,
+                    _before_range_write=check_cargo_write if pack_animal else before_write,
+                    _on_range_confirmed=confirm_range_step if strict_receipts else None,
                 )
             except _InventoryMoveNotSubmitted as stopped:
                 steps.pop()

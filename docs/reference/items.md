@@ -99,7 +99,13 @@ source_slots=range(...), destination_slots=range(...))` to move from main
 inventory into the open storage window. Use `direction="take"` with the
 source range in the window and the destination range in main inventory.
 Use `await bot.transfer_item(direction=..., item=..., count=...)` to wait
-for the contents and consider all slots in both inventories.
+for the contents and consider the full transferable ranges.
+
+On protocol 2225, a tracked chested donkey or mule must report a full 16-slot
+equipment window. Use `range(1, 16)` for its cargo and `range(36)` for main
+inventory. `transfer_item` chooses these ranges automatically and leaves the
+saddle slot untouched. If the animal loses its chest, open a new window and
+wait for its full cargo contents before transferring again.
 
 These methods accept `timeout` and use the SDK's default matching with
 `match=None`. The proxy rejects Python predicate callbacks before sending

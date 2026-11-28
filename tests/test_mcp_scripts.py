@@ -1235,28 +1235,38 @@ async def main(bot):
         self.assertTrue(sent.empty())
 
     async def test_cross_window_transfer_uses_each_domain_and_returns_both_verdicts(self):
+        await self.check_cross_window_transfer(cargo=False)
+
+    async def test_chested_donkey_range_and_whole_window_use_the_existing_worker_methods(self):
+        await self.check_cross_window_transfer(cargo=True)
+
+    async def check_cross_window_transfer(self, *, cargo):
+        from bedrock_protocol import nbt
         from endpilot.block_data import _catalog
 
         b = self.bot.protocol.binding
         paper, slot, position = 389, 9, (1, 100, 2)
-        palette, _ = _catalog()
-        runtime_id = next(i for i, block in enumerate(palette)
-                          if block is not None and block.name == "minecraft:undyed_shulker_box")
-        await self.update_block(position, runtime_id)
+        observe = test_scheduled_input.ScheduledInputTests().observe
+        if cargo:
+            await observe(self.bot, self.wire, b.AddActorPacket(runtime_id=35, entity_id=-205,
+                                                             actor_type="minecraft:donkey", pos=b.Vec3(x=1, y=100, z=2)))
+            opened = b.UpdateEquipPacket(container_id=7, type=b.ContainerType.HORSE, size=0,
+                                         entity_unique_id=-205, data=nbt.CompoundTag())
+        else:
+            palette, _ = _catalog()
+            runtime_id = next(i for i, block in enumerate(palette)
+                              if block is not None and block.name == "minecraft:undyed_shulker_box")
+            await self.update_block(position, runtime_id)
+            opened = b.ContainerOpenPacket(container_id=7, type=b.ContainerType.CONTAINER,
+                                           pos=b.BlockPos(x=1, y=100, z=2), entity_unique_id=-1)
         self.bot._session._replace_item_registry(b.ItemRegistryPacket(items=[
             b.ItemData(id=paper, name="minecraft:paper"),
         ]))
-        for inventory, width, count, net_id in ((7, 27, 3, 31), (b.ContainerID.INVENTORY, 36, 5, 41)):
-            if inventory == 7:
-                await test_scheduled_input.ScheduledInputTests().observe(self.bot, self.wire, b.ContainerOpenPacket(
-                    container_id=7, type=b.ContainerType.CONTAINER, pos=b.BlockPos(x=1, y=100, z=2),
-                    entity_unique_id=-1,
-                ))
+        await observe(self.bot, self.wire, opened)
+        for inventory, width, count, net_id in ((7, 16 if cargo else 27, 3, 31), (b.ContainerID.INVENTORY, 36, 5, 41)):
             slots = [b.SerializedNetworkItemStackDescriptor() for _ in range(width)]
             slots[slot] = b.SerializedNetworkItemStackDescriptor(id=paper, stack_size=count, net_id_variant=net_id)
-            await test_scheduled_input.ScheduledInputTests().observe(self.bot, self.wire, b.InventoryContentPacket(
-                inventory_id=inventory, slots=slots,
-            ))
+            await observe(self.bot, self.wire, b.InventoryContentPacket(inventory_id=inventory, slots=slots))
 
         sent = asyncio.Queue()
         self.addCleanup(self.bot.packets.subscribe_sent(
@@ -1271,7 +1281,8 @@ async def main(bot):
     assert bot.inventory_slots[9].count == 5 and bot.container_slots[9].count == 3
     return [put, take]
 """)
-        player, box = "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER", "SHULKER_BOX_CONTAINER"
+        player = "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
+        box = "LEVEL_ENTITY_CONTAINER" if cargo else "SHULKER_BOX_CONTAINER"
         expected = []
         async with asyncio.timeout(7):
             for source, destination, main, storage in ((player, box, 3, 5), (box, player, 5, 3)):
