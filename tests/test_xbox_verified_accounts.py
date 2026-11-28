@@ -31,6 +31,8 @@ ALPHA_ACCESS = "local-msal-access"
 BETA_ACCESS = "local-msal-beta"
 ALPHA_ACCOUNT = "first-user.fixture-tenant"
 BETA_ACCOUNT = "second-user.fixture-tenant"
+SUBJECT = "consumer-subject"
+TENANT_ID = "consumer-tenant"
 
 
 @skipUnless(_HAS_XBOX, "requires the Xbox extra")
@@ -65,6 +67,15 @@ class VerifiedXboxAccountTests(_MsalTestCase):
             body["client_info"] = base64.urlsafe_b64encode(identity).decode()
         if refresh is not None:
             body["refresh_token"] = refresh
+        return self.httpx.Response(200, json=body)
+
+    def subject_token(self, *, info=None, claims=None, **kwargs):
+        identity = {"sub": SUBJECT, "tid": TENANT_ID}
+        body = self.token(uid=None, **kwargs).json()
+        body["client_info"] = wire.url64(json.dumps({"ver": "1.0", **identity} if info is None else info).encode())
+        # A synthetic ID token drives MSAL's real claims and account-cache decoding.
+        payload = wire.url64(json.dumps(identity if claims is None else claims).encode())
+        body["id_token"] = f"eyJhbGciOiJIUzI1NiJ9.{payload}.Zml4dHVyZQ"
         return self.httpx.Response(200, json=body)
 
     def accounts(self):
@@ -161,6 +172,107 @@ class VerifiedXboxAccountTests(_MsalTestCase):
         self.exchange.assert_awaited_once()
         self.assertEqual(self.path.read_bytes(), original)
         self.assertEqual(sum(str(request.url) == DEVICE for request in requests), 1)
+
+    async def test_public_provider_renews_subject_account_and_reuses_the_cache_hit(self):
+        requests, _, _ = self.authority(
+            self.subject_token(expires=0),
+            self.subject_token(info={"uid": "an-old-field", "sub": SUBJECT, "tid": TENANT_ID}, refresh="rotated"),
+        )
+        await self.authorize(public_key(), add=True)
+        self.assertEqual(self.accounts()[ALPHA[0]].home_account_id, SUBJECT)
+        provider = xbox.XboxCredentialProvider(CLIENT_ID)
+        for _ in range(2):
+            identity = await acquire_online_identity(provider)
+            self.assertEqual(identity.name, ALPHA[1])
+        saved = self.accounts()[ALPHA[0]]
+        self.assertEqual(saved.home_account_id, SUBJECT)
+        refresh, = json.loads(saved.serialized_cache)["RefreshToken"].values()
+        self.assertEqual(refresh["secret"], "rotated")
+        self.assertEqual(sum(str(request.url) == TOKEN for request in requests), 2)
+        self.display.assert_called_once()
+
+    async def test_legacy_subject_account_links_only_after_a_proved_refresh(self):
+        requests, _, _ = self.authority(self.subject_token(expires=0), self.subject_token(refresh="rotated"))
+        await self.remember_legacy_account()
+        self.assertIsNone(self.accounts()[None].xuid)
+        _, profile, skipped = await self.authorize(public_key(), legacy_account_id=SUBJECT)
+        self.assertEqual((profile, skipped), (ALPHA, False))
+        self.assertEqual(self.accounts()[ALPHA[0]].home_account_id, SUBJECT)
+        self.assertEqual(sum(str(request.url) == DEVICE for request in requests), 1)
+        self.display.assert_not_called()
+
+    async def test_public_provider_rejects_unverified_subject_identity_before_exchange(self):
+        malformed = self.token(uid=None).json()
+        malformed["client_info"] = "%%malformed%%"
+        no_claims = self.subject_token().json()
+        del no_claims["id_token"]
+        malformed_claims = self.subject_token().json()
+        malformed_claims["id_token"] = "malformed-token"
+        examples = {
+            "subject conflict": self.subject_token(claims={"sub": "different-subject", "tid": TENANT_ID}),
+            "tenant conflict": self.subject_token(claims={"sub": SUBJECT, "tid": "different-tenant"}),
+            "absent subject claim": self.subject_token(claims={"tid": TENANT_ID}),
+            "absent tenant claim": self.subject_token(claims={"sub": SUBJECT}),
+            "absent claims": self.httpx.Response(200, json=no_claims),
+            "null ID token": self.httpx.Response(200, json=dict(no_claims, id_token=None)),
+            "empty ID token": self.httpx.Response(200, json=dict(no_claims, id_token="")),
+            "claims are not an object": self.subject_token(claims=[SUBJECT, TENANT_ID]),
+            "malformed claims encoding": self.httpx.Response(200, json=malformed_claims),
+            "unknown format": self.subject_token(info={"opaque": "fixture-unknown"}),
+            "malformed encoding": self.httpx.Response(200, json=malformed),
+            "invalid old format with both keys": self.subject_token(
+                info={"uid": "other-user", "utid": "", "sub": SUBJECT, "tid": TENANT_ID},
+            ),
+        }
+        requests, _, _ = self.authority(self.subject_token(expires=0), *examples.values())
+        await self.authorize(public_key(), add=True)
+        original = self.path.read_bytes()
+        self.exchange.reset_mock()
+        for label in examples:
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(xbox.XboxAccountIdentityUnverified, "could not verify the account identifier"):
+                    await self.provider(public_key())
+                self.assertEqual(self.path.read_bytes(), original)
+        self.exchange.assert_not_awaited()
+        self.display.assert_called_once()
+        self.assertEqual(sum(str(request.url) == TOKEN for request in requests), len(examples) + 1)
+
+    async def test_public_provider_does_not_classify_bad_expiry_as_an_identity_failure(self):
+        requests, _, _ = self.authority(
+            self.subject_token(expires=0), self.subject_token(expires="invalid-expiry"),
+        )
+        await self.authorize(public_key(), add=True)
+        original = self.path.read_bytes()
+        self.exchange.reset_mock()
+        with self.assertRaises(RuntimeError) as denied:
+            await self.provider(public_key())
+        self.assertIs(type(denied.exception), RuntimeError)
+        self.assertEqual(str(denied.exception), "Microsoft silent authorization failed")
+        self.exchange.assert_not_awaited()
+        self.assertEqual(self.path.read_bytes(), original)
+        self.display.assert_called_once()
+        self.assertEqual(sum(str(request.url) == TOKEN for request in requests), 2)
+
+    async def test_public_provider_distinguishes_subject_and_xbox_mismatches(self):
+        other = {"sub": "another-consumer-subject", "tid": TENANT_ID}
+        self.authority(
+            self.subject_token(expires=0), self.subject_token(info=other, claims=other),
+            self.subject_token(access=BETA_ACCESS, refresh="unverified-xuid-refresh"),
+        )
+        await self.authorize(public_key(), add=True)
+        original = self.path.read_bytes()
+        self.exchange.reset_mock()
+        with self.assertRaises(xbox.XboxMicrosoftAccountMismatch) as microsoft:
+            await self.provider(public_key())
+        self.assertIsInstance(microsoft.exception, RuntimeError)
+        self.exchange.assert_not_awaited()
+        self.assertEqual(self.path.read_bytes(), original)
+        with self.assertRaises(xbox.XboxProfileMismatch) as profile:
+            await self.provider(public_key())
+        self.assertIsInstance(profile.exception, ValueError)
+        self.exchange.assert_awaited_once()
+        self.assertEqual(self.path.read_bytes(), original)
+        self.display.assert_called_once()
 
     async def test_device_authorization_saves_only_after_proof_and_can_continue_once(self):
         self.authority(self.token(), self.token(refresh=None))

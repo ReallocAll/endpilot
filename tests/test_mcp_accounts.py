@@ -21,7 +21,7 @@ from endpilot._cli_terminal import _print_remember_notice
 from endpilot._mcp_accounts import AccountError, MCPAccounts
 from test_cli_skins_login import LoginCapture
 from test_skin import _png, _texture
-from test_xbox_device_flow import ACCESS_TOKEN, CODE, DEVICE, MACHINE_CODE, URI, _MsalTestCase
+from test_xbox_device_flow import ACCESS_TOKEN, CODE, DEVICE, MACHINE_CODE, TOKEN, URI, _MsalTestCase, public_key
 from test_xbox_provider_join import HttpIssuers, RETAIL_ISSUER, wire
 
 
@@ -88,6 +88,60 @@ class MCPAccountTests(_MsalTestCase):
         self.assertEqual(child.returncode, 0, err.decode())
         self.assertEqual(err, b"")
         return out.decode()
+
+    async def test_saved_account_join_distinguishes_silent_identity_failures(self):
+        services = self.services()
+        selected = {"sub": "selected-mcp-subject", "tid": "selected-mcp-tenant"}
+        other = {"sub": "different-mcp-subject", "tid": selected["tid"]}
+        wrong_tenant = {**selected, "tid": "different-mcp-tenant"}
+
+        def token(info, claims, *, expires=3600):
+            body = self.token().json()
+            encoded = wire.url64(json.dumps(claims).encode())
+            body.update(client_info=wire.url64(json.dumps(info).encode()),
+                        id_token=f"eyJhbGciOiJIUzI1NiJ9.{encoded}.Zml4dHVyZQ", expires_in=expires)
+            return self.httpx.Response(200, json=body)
+
+        def token_with_blank_id(id_token):
+            body = token(selected, selected).json()
+            return self.httpx.Response(200, json=dict(body, id_token=id_token))
+
+        requests, _, _ = self.authority(
+            token(selected, selected, expires=0), token(selected, wrong_tenant),
+            token_with_blank_id(None), token_with_blank_id(""), token(other, other),
+            token(selected, selected), token(selected, selected),
+        )
+        added = await self.accounts.account_add()
+        self.assertEqual((await self.final_status(added["authorization_id"]))["account"], _ACCOUNT)
+        original = self.path.read_bytes()
+        credential_provider = self.accounts.credential_provider(Bot("MCP fixture"), xuid=_ACCOUNT["xuid"])
+        messages = []
+        chain_calls = len(services.chain_requests)
+        with self.assertLogs(level=logging.DEBUG) as logs:
+            logging.getLogger("test-mcp-authorization").debug("log capture is active")
+            unverified = "Microsoft could not verify the account identifier during silent authorization."
+            for expected in (unverified, unverified, unverified,
+                             "Microsoft silent authorization returned a different account."):
+                with self.assertRaises(AccountError) as denied:
+                    await credential_provider(public_key())
+                messages.append(str(denied.exception))
+                self.assertEqual(messages[-1], expected)
+                self.assertEqual(len(services.chain_requests), chain_calls)
+                self.assertEqual(self.path.read_bytes(), original)
+
+            with patch.object(wire, "XUID", "987654321"), self.assertRaises(AccountError) as denied:
+                await credential_provider(public_key())
+            messages.append(str(denied.exception))
+            self.assertEqual(messages[-1], "The signed-in Xbox profile differs from the selected account.")
+            self.assertEqual(len(services.chain_requests), chain_calls + 1)
+            self.assertEqual(self.path.read_bytes(), original)
+            result = await credential_provider(public_key())
+            self.assertTrue(result.multiplayer_token)
+
+        rendered = "\n".join((*messages, *logs.output))
+        for secret in (*_SECRETS, selected["sub"], selected["tid"], other["sub"], wrong_tenant["tid"], "987654321"):
+            self.assertNotIn(secret, rendered)
+        self.assertEqual(sum(str(request.url) == TOKEN for request in requests), 7)
 
     @unittest.skipUnless(find_spec("PIL") and find_spec("raknet"), "requires the skin and RakNet extras")
     async def test_cli_interoperability_and_fresh_signed_join_with_saved_skin(self):

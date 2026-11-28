@@ -75,6 +75,12 @@ def _account_errors():
         yield
     except AccountError:
         raise
+    except xbox.XboxAccountIdentityUnverified:
+        raise AccountError("Microsoft could not verify the account identifier during silent authorization.") from None
+    except xbox.XboxMicrosoftAccountMismatch:
+        raise AccountError("Microsoft silent authorization returned a different account.") from None
+    except xbox.XboxProfileMismatch:
+        raise AccountError("The signed-in Xbox profile differs from the selected account.") from None
     except xbox.XboxReauthenticationRequired:
         raise AccountError("Xbox authorization is required. Use account_add to authorize the account.") from None
     except xbox.XboxAuthorizationUnavailable:

@@ -16,8 +16,9 @@ from ..authentication import BedrockCredentials, _json_object, _read_public_key
 
 
 __all__ = [
-    "DEFAULT_CLIENT_ID", "XboxAccountCacheError", "XboxAuthorizationUnavailable", "XboxCredentialProvider",
-    "XboxReauthenticationRequired", "account_cache_path", "forget_account",
+    "DEFAULT_CLIENT_ID", "XboxAccountCacheError", "XboxAccountIdentityUnverified", "XboxAuthorizationUnavailable",
+    "XboxCredentialProvider", "XboxMicrosoftAccountMismatch", "XboxProfileMismatch", "XboxReauthenticationRequired",
+    "account_cache_path", "forget_account",
 ]
 
 DEFAULT_CLIENT_ID = "e7cfcfa2-c0bb-419c-bf4a-fd966b7fe716"
@@ -33,6 +34,7 @@ _APPLICATION_ID = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{
 _REAUTH_ERRORS = ("invalid_grant", "interaction_required", "login_required", "consent_required")
 _TEMPORARY_ERRORS = ("server_error", "temporarily_unavailable")
 _UNAVAILABLE = "Microsoft authorization service is temporarily unavailable"
+_UNVERIFIED_ACCOUNT = "Microsoft silent authorization could not verify the account identifier"
 
 # The CLI can tie a nonblocking prompt to this device round without extending
 # the public callback contract.
@@ -49,6 +51,18 @@ class XboxAuthorizationUnavailable(RuntimeError):
 
 class XboxReauthenticationRequired(RuntimeError):
     """Authorize this Microsoft account interactively before renewing its cache."""
+
+
+class XboxAccountIdentityUnverified(RuntimeError):
+    """The Microsoft account identifier in a silent response could not be verified."""
+
+
+class XboxMicrosoftAccountMismatch(RuntimeError):
+    """Microsoft confirmed a different account from the one selected for renewal."""
+
+
+class XboxProfileMismatch(ValueError):
+    """The verified Xbox profile does not match the selected XUID."""
 
 
 def _application_id(client_id: str) -> str:
@@ -142,7 +156,7 @@ async def _run_msal(operation, failure: str, *args, **kwargs):
         if not attempt.cancelled():
             attempt.exception()
         raise
-    except XboxAuthorizationUnavailable:
+    except (XboxAuthorizationUnavailable, XboxAccountIdentityUnverified):
         raise
     except Exception as error:
         from httpx import RequestError
@@ -312,8 +326,7 @@ async def _device_access_token(msal, httpx, client_id, on_device_code, *, rememb
         raise TimeoutError("Microsoft device authorization expired")
 
 
-def _client_info_account_id(result) -> str | None:
-    encoded = result.get("client_info")
+def _decode_identity_part(encoded) -> dict | None:
     if not isinstance(encoded, str):
         return None
     try:
@@ -321,16 +334,58 @@ def _client_info_account_id(result) -> str | None:
         info = json.loads(decoded, object_pairs_hook=_json_object)
     except (ValueError, RecursionError):
         return None
-    if not isinstance(info, dict):
+    return info if isinstance(info, dict) else None
+
+
+def _client_info_account_id(result, *, use_claims=False) -> str | None:
+    info = _decode_identity_part(result.get("client_info"))
+    if info is None:
         return None
     uid, utid = info.get("uid"), info.get("utid")
-    return f"{uid}.{utid}" if isinstance(uid, str) and uid and isinstance(utid, str) and utid else None
+    if isinstance(uid, str) and uid and isinstance(utid, str) and utid:
+        return f"{uid}.{utid}"
+    if not use_claims or ("uid" in info and "utid" in info):
+        return None
+    return _corroborated_subject(info, result.get("id_token_claims"))
+
+
+def _corroborated_subject(info, claims) -> str | None:
+    sub, tid = info.get("sub"), info.get("tid")
+    if (isinstance(sub, str) and sub and isinstance(tid, str) and tid and isinstance(claims, dict)
+            and claims.get("sub") == sub and claims.get("tid") == tid):
+        return sub
+    return None
 
 
 async def _silent_access_token(
     msal, httpx, client_id, account_id, serialized, *, save_rotated=None, require_account_proof=False,
 ):
-    cache = msal.SerializableTokenCache()
+    class SilentCache(msal.SerializableTokenCache):
+        def add(self, event, now=None):
+            response = event["response"]
+            info = _decode_identity_part(response.get("client_info"))
+            if "client_info" in response and info is None:
+                # MSAL decodes client_info while adding tokens, before it returns the result.
+                raise XboxAccountIdentityUnverified(_UNVERIFIED_ACCOUNT)
+            needs_claims = info is not None and not ("uid" in info and "utid" in info)
+            if needs_claims and "id_token" in response and response["id_token"] in (None, ""):
+                # MSAL's OIDC layer tries to decode an explicitly present token after this callback.
+                raise XboxAccountIdentityUnverified(_UNVERIFIED_ACCOUNT)
+            try:
+                return super().add(event, now=now)
+            except (ValueError, KeyError, IndexError, TypeError, RecursionError):
+                if needs_claims:
+                    # Diagnose malformed claims if MSAL could not return them. Only its
+                    # successful result can establish the account identity below.
+                    claims = response.get("id_token_claims")
+                    if not claims and isinstance(id_token := response.get("id_token"), str):
+                        parts = id_token.split(".", 2)
+                        claims = _decode_identity_part(parts[1]) if len(parts) > 1 else None
+                    if _corroborated_subject(info, claims) is None:
+                        raise XboxAccountIdentityUnverified(_UNVERIFIED_ACCOUNT) from None
+                raise
+
+    cache = SilentCache()
     cache.deserialize(_selected_cache(serialized, client_id, account_id))
     needs_authorization = "Microsoft account requires interactive reauthorization"
     # Exhaust the search before giving the cache to the worker. MSAL holds its
@@ -349,12 +404,15 @@ async def _silent_access_token(
             token = result.get("access_token") if result else None
             rotated = None
             if isinstance(token, str) and token and "error" not in result:
-                reported_account_id = _client_info_account_id(result)
-                check_reported_account = reported_account_id is not None or (
-                    "client_info" in result and not require_account_proof
-                )
-                if check_reported_account and reported_account_id != account_id:
-                    return None, None, RuntimeError("Microsoft silent authorization returned a different account")
+                reported_account_id = None
+                if "client_info" in result:
+                    reported_account_id = _client_info_account_id(result, use_claims=True)
+                    if reported_account_id is None:
+                        return None, None, XboxAccountIdentityUnverified(_UNVERIFIED_ACCOUNT)
+                    if reported_account_id != account_id:
+                        return None, None, XboxMicrosoftAccountMismatch(
+                            "Microsoft silent authorization returned a different account",
+                        )
                 if require_account_proof:
                     source = result.get("token_source")
                     if source != "cache" and not (source == "identity_provider" and reported_account_id == account_id):
@@ -475,7 +533,7 @@ async def _verified_account_credentials(dependencies, client_id, path, public_ke
             credentials, profile = await _exchange_credentials(httpx, exchange, verify.verify_account, token, public_key)
             xuid, gamertag = profile
             if saved.xuid is not None and saved.xuid != xuid:
-                raise ValueError("verified Xbox XUID does not match the selected account")
+                raise XboxProfileMismatch("verified Xbox XUID does not match the selected account")
             if rotated is not None or (xuid, gamertag) != (saved.xuid, saved.gamertag):
                 record = _cache.AccountRecord(saved.home_account_id, rotated or saved.serialized_cache, xuid, gamertag)
                 _cache_operation(_cache.upsert_account, path, record)
