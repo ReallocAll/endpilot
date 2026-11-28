@@ -86,6 +86,9 @@ class EntityState:
     reports for these flags on this visible remote player instance. ``None``
     means the flag is unknown or does not apply.
 
+    ``using_item`` holds the latest reported item-use flag for this visible
+    remote player instance. ``None`` means the flag is unobserved.
+
     ``owner_entity_id`` holds the latest unique entity ID reported for a wolf's
     owner or the ID reported at a fishing hook's spawn. The owner can be outside
     the observed actors or player list. ``None`` means absent or unknown.
@@ -150,6 +153,7 @@ class EntityState:
     head_yaw: float | None = None
     name_tag: str | None = None
     reported_velocity: tuple[float, float, float] | None = None
+    using_item: bool | None = None
 
     @property
     def visible_effect_ids(self) -> tuple[int, ...] | None:
@@ -513,6 +517,10 @@ def _player_posture(words: _PlayerFlagWords, binding) -> tuple[bool | None, bool
     return _player_flag(words, flags.GLIDING), _player_flag(words, flags.SNEAKING)
 
 
+def _player_using_item(words: _PlayerFlagWords, binding) -> bool | None:
+    return None if words[0] is None else _player_flag(words, binding.ActorFlags.USINGITEM)
+
+
 def _player_sleeping(metadata, binding) -> bool | None:
     sleeping = None
     for item in metadata:
@@ -687,6 +695,7 @@ class Entities:
         self._glide_observers: list[Callable[[EntityState], None]] = []
         self._crouch_observers: list[_EntityObserver[EntityState]] = []
         self._sleep_observers: list[_EntityObserver[EntityState]] = []
+        self._item_use_observers: list[_EntityObserver[EntityState]] = []
         self._name_tag_observers: list[_EntityObserver[EntityState]] = []
         self._attached_firework_observers: list[_EntityObserver[EntityState]] = []
         self._shield_block_observers: list[_EntityObserver[ShieldBlockEvent]] = []
@@ -736,7 +745,8 @@ class Entities:
         self._clear_player_equipment(ConnectionError, "entity session is closed", _cause)
         for observers in (self._swing_observers, self._critical_effect_observers, self._health_observers,
                           self._actor_event_observers, self._attribute_observers, self._effect_observers,
-                          self._crouch_observers, self._sleep_observers, self._name_tag_observers,
+                          self._crouch_observers, self._sleep_observers, self._item_use_observers,
+                          self._name_tag_observers,
                           self._attached_firework_observers,
                           self._shield_block_observers, self._visible_effect_observers,
                           self._actor_equipment_observers):
@@ -821,9 +831,9 @@ class Entities:
             self._player_views.pop(runtime_id, None)
             state = self._by_runtime[runtime_id]
             if (state.last_observed_offhand is not None or state.gliding is not None
-                    or state.sneaking is not None or state.sleeping is not None):
+                    or state.sneaking is not None or state.sleeping is not None or state.using_item is not None):
                 self._by_runtime[runtime_id] = replace(
-                    state, last_observed_offhand=None, gliding=None, sneaking=None, sleeping=None,
+                    state, last_observed_offhand=None, gliding=None, sneaking=None, sleeping=None, using_item=None,
                 )
 
     def _record_player_game_mode(self, player: PlayerListEntry, mode: GameType, *, startup: bool) -> None:
@@ -985,6 +995,18 @@ class Entities:
     ) -> EntityState:
         self._require_remote_player_target(runtime_id)
         return await self._wait_for_entity_event(self._sleep_observers, runtime_id, timeout)
+
+    def subscribe_entity_item_use_changes(
+        self, callback: Callable[[EntityState], None], *, runtime_id: int | None = None,
+    ) -> Callable[[], None]:
+        self._require_remote_player_target(runtime_id)
+        return self.packets._subscribe(self._item_use_observers, _EntityObserver(runtime_id, callback))
+
+    async def wait_for_entity_item_use_change(
+        self, *, runtime_id: int | None = None, timeout: float | None = 15,
+    ) -> EntityState:
+        self._require_remote_player_target(runtime_id)
+        return await self._wait_for_entity_event(self._item_use_observers, runtime_id, timeout)
 
     def subscribe_entity_name_tag_changes(
         self, callback: Callable[[EntityState], None], *, runtime_id: int | None = None,
@@ -1850,13 +1872,15 @@ class Entities:
             self._forget_entity_observers(self._visible_effect_observers, runtime_id)
             self._forget_entity_observers(self._crouch_observers, runtime_id)
             self._forget_entity_observers(self._sleep_observers, runtime_id)
+            self._forget_entity_observers(self._item_use_observers, runtime_id)
             self._forget_entity_observers(self._name_tag_observers, runtime_id)
             self._forget_entity_observers(self._shield_block_observers, runtime_id)
             self._shield_block_asserted.discard(runtime_id)
             if not new_instance:
                 # A conflicting roster identity must not inherit the previous actor's reports.
                 state = replace(state, attributes=(), status_effects=(), visible_effects_value=None,
-                                pitch=None, yaw=None, head_yaw=None, name_tag=None, reported_velocity=None)
+                                pitch=None, yaw=None, head_yaw=None, name_tag=None, reported_velocity=None,
+                                using_item=None)
         if lifecycle_events is not None and new_instance:
             outgoing = self._by_runtime.get(runtime_id)
             if outgoing is not None:
@@ -1895,6 +1919,7 @@ class Entities:
         self._forget_entity_observers(self._visible_effect_observers, runtime_id)
         self._forget_entity_observers(self._crouch_observers, runtime_id)
         self._forget_entity_observers(self._sleep_observers, runtime_id)
+        self._forget_entity_observers(self._item_use_observers, runtime_id)
         self._forget_entity_observers(self._name_tag_observers, runtime_id)
         self._forget_entity_observers(self._shield_block_observers, runtime_id)
         self._shield_block_asserted.discard(runtime_id)
@@ -2032,6 +2057,7 @@ class Entities:
                 pitch=pitch, yaw=yaw, head_yaw=head_yaw,
                 name_tag=_actor_name_tag(metadata, b) if identity_matches else None,
                 reported_velocity=_spawn_velocity(player) if identity_matches else None,
+                using_item=_player_using_item(words, b),
             ), player_uuid=player_uuid, player_feet=feet,
                 unlisted_entity_id=entity_id if entity_id and not listed_id else None,
                 identity_matches=identity_matches, lifecycle_events=lifecycle_events)
@@ -2122,15 +2148,20 @@ class Entities:
                 )
                 gliding, sneaking = _player_posture(words, b)
                 sleeping = _player_sleeping(metadata, b)
+                using_item = _player_using_item(words, b)
                 previous = self._by_runtime[runtime_id]
                 if gliding is None:
                     gliding, sneaking = previous.gliding, previous.sneaking
                 if sleeping is None:
                     sleeping = previous.sleeping
-                if gliding != previous.gliding or sneaking != previous.sneaking or sleeping != previous.sleeping:
-                    state = replace(previous, gliding=gliding, sneaking=sneaking, sleeping=sleeping)
+                if using_item is None:
+                    using_item = previous.using_item
+                if (gliding != previous.gliding or sneaking != previous.sneaking
+                        or sleeping != previous.sleeping or using_item != previous.using_item):
+                    state = replace(previous, gliding=gliding, sneaking=sneaking, sleeping=sleeping,
+                                    using_item=using_item)
                     self._by_runtime[runtime_id] = state
-                    # Bind both observer lists before another callback can change them.
+                    # Bind observer lists before another callback can change them.
                     crouch_observers = (
                         tuple(self._crouch_observers)
                         if previous.sneaking is not None and sneaking != previous.sneaking else ()
@@ -2138,6 +2169,10 @@ class Entities:
                     sleep_observers = (
                         tuple(self._sleep_observers)
                         if previous.sleeping is not None and sleeping != previous.sleeping else ()
+                    )
+                    item_use_observers = (
+                        tuple(self._item_use_observers)
+                        if not startup and previous.using_item is not None and using_item != previous.using_item else ()
                     )
                     if previous.gliding is False and gliding:
                         self.packets._notify(self._glide_observers, state)
@@ -2148,6 +2183,10 @@ class Entities:
                     if sleep_observers:
                         self._notify_entity_observers(
                             sleep_observers, state, runtime_id, "entity sleep observer failed",
+                        )
+                    if item_use_observers and not self._closed:
+                        self._notify_entity_observers(
+                            item_use_observers, state, runtime_id, "entity item use observer failed",
                         )
             if shield_observers and not self._closed:
                 self._notify_entity_observers(shield_observers, shield_block, runtime_id, "shield block observer failed")
@@ -2311,6 +2350,8 @@ class Entities:
                                        RuntimeError, "dimension changed while waiting for an entity crouch change")
             self._end_entity_observers(self._sleep_observers, dimension_bound,
                                        RuntimeError, "dimension changed while waiting for an entity sleep change")
+            self._end_entity_observers(self._item_use_observers, dimension_bound,
+                                       RuntimeError, "dimension changed while waiting for an entity item use change")
             self._end_entity_observers(self._name_tag_observers, dimension_bound,
                                        RuntimeError, "dimension changed while waiting for an entity name tag change")
             self._end_entity_observers(self._attached_firework_observers, dimension_bound,

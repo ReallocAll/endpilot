@@ -8,7 +8,7 @@ from unittest.mock import patch
 from uuid import UUID
 
 from endpilot import Bot
-from endpilot.protocol import RawPacket, write_batch
+from endpilot.protocol import Protocol, RawPacket, write_batch
 from test_scheduled_input import ManualClock, Wire
 
 
@@ -246,4 +246,165 @@ class EntityCrouchTests(unittest.IsolatedAsyncioTestCase):
         for waiting in waits:
             with self.assertRaises(ConnectionError):
                 await waiting
+        self.assertEqual(seen, [])
+
+
+class EntityItemUseObservationTests(unittest.IsolatedAsyncioTestCase):
+    join = EntityCrouchTests.join
+    deliver = EntityCrouchTests.deliver
+    entity = EntityCrouchTests.entity
+    roster = EntityCrouchTests.roster
+
+    def metadata(self, using=None, *, sneaking=False, extended=False, malformed=False):
+        b = self.b
+        entries = []
+        if using is not None:
+            word = (using << int(b.ActorFlags.USINGITEM)) | (sneaking << int(b.ActorFlags.SNEAKING))
+            entries.append(b.DataItemEntry(id=0, payload=b.DataItemInt64Payload(value=word)))
+        if malformed:
+            entries.append(b.DataItemEntry(id=0, payload=b.DataItemIntPayload(value=0)))
+        if extended:
+            entries.append(b.DataItemEntry(id=92, payload=b.DataItemInt64Payload(value=16)))
+        return b.SynchedActorData.CopyableDataList(data=entries)
+
+    def spawn(self, using=None, *, runtime_id=8, entity_id=108, target_player=None):
+        b = self.b
+        return b.AddPlayerPacket(
+            uuid=UUID(int=entity_id), runtime_id=runtime_id, name=f"Player {entity_id}", unpack=self.metadata(using),
+            abilities_data=b.SerializedAbilitiesData(target_player=entity_id if target_player is None else target_player),
+        )
+
+    def update(self, using=None, *, runtime_id=8, **flags):
+        return self.b.SetActorDataPacket(id=runtime_id, packed_items=self.metadata(using, **flags))
+
+    async def arm(self, *, runtime_id=None):
+        waiting = asyncio.create_task(self.bot.wait_for_entity_item_use_change(runtime_id=runtime_id, timeout=1))
+        self.addAsyncCleanup(EntityCrouchTests.cancel_wait, waiting)
+        await asyncio.sleep(0)
+        return waiting
+
+    async def test_item_use_edges_preserve_partial_updates_and_local_isolation(self):
+        protocol = Protocol(2225)
+        self.b = protocol.binding
+        await self.join(*map(protocol.encode, (self.spawn(False), self.update(True), self.update(False))))
+        b = self.b
+        original = self.entity()
+        self.assertIs(original.using_item, False)
+        all_events, scoped, crouch_events = [], [], []
+        self.bot.subscribe_entity_item_use_changes(
+            lambda actor: all_events.append((actor, self.entity(actor.runtime_id))),
+        )
+        stop = self.bot.subscribe_entity_item_use_changes(scoped.append, runtime_id=8)
+        self.bot.subscribe_entity_crouch_changes(crouch_events.append, runtime_id=8)
+        sent = len(self.wire.sent)
+        await self.deliver(self.spawn(runtime_id=9, entity_id=109),
+                           b.AddActorPacket(runtime_id=10, entity_id=110, actor_type="minecraft:zombie"),
+                           self.update(False, runtime_id=7))
+        for invalid in (7, 10, 99):
+            with self.assertRaises(LookupError):
+                self.bot.subscribe_entity_item_use_changes(scoped.append, runtime_id=invalid)
+            with self.assertRaises(LookupError):
+                await self.bot.wait_for_entity_item_use_change(runtime_id=invalid)
+        self.assertIsNone(self.entity(9).using_item)
+        self.assertEqual(all_events, [])
+
+        rising = await self.arm(runtime_id=8)
+        await self.deliver(self.update(True, runtime_id=9), self.update(True, sneaking=True),
+                           self.update(True, runtime_id=10), self.update(True, runtime_id=99))
+        first = await rising
+        self.assertIs(first, self.entity())
+        self.assertIs(first.using_item, True)
+        self.assertIs(first.sneaking, True)
+        self.assertEqual(all_events, [(first, first)])
+        self.assertEqual(crouch_events, [first])
+        self.assertIsNone(self.entity(10).using_item)
+        self.assertIsNone(self.entity(99))
+        self.assertIs(self.bot.using_item, False)
+
+        falling = await self.arm(runtime_id=8)
+        await self.deliver(self.update(True, sneaking=True), self.update(extended=True), self.update(malformed=True),
+                           self.update(), self.update(False, runtime_id=9), self.update(True, runtime_id=7))
+        self.assertFalse(falling.done())
+        self.assertIs(self.entity().using_item, True)
+        self.assertIsNone(self.entity(7))
+        self.assertIs(self.bot.using_item, True)
+        self.assertEqual([(actor.runtime_id, actor.using_item) for actor, _ in all_events], [(8, True), (9, False)])
+        await self.deliver(self.update(False), self.update(False))
+        last = await falling
+        self.assertEqual(scoped, [first, last])
+        self.assertEqual(all_events[-1], (last, last))
+        self.assertIs(last.using_item, False)
+        self.assertIs(first.using_item, True)
+        self.assertIs(original.using_item, False)
+        with self.assertRaises(FrozenInstanceError):
+            first.using_item = False
+        stop()
+        stop()
+        await self.deliver(self.update(True))
+        self.assertEqual(scoped, [first, last])
+        self.assertEqual(len(self.wire.sent), sent)
+
+    async def test_scoped_item_use_observations_end_on_remove_replace_or_dimension_change(self):
+        await self.join()
+        b = self.b
+        seen, scoped = [], []
+        self.bot.subscribe_entity_item_use_changes(seen.append)
+        await self.deliver(self.spawn(False))
+        cases = (
+            (LookupError, b.RemoveActorPacket(entity_id=108), self.update(True), self.spawn(False, entity_id=109)),
+            (LookupError, self.spawn(False, entity_id=110)),
+            (RuntimeError, b.ChangeDimensionPacket(dimension_id=1), self.spawn(False, entity_id=111)),
+        )
+        for error, *packets in cases:
+            self.bot.subscribe_entity_item_use_changes(scoped.append, runtime_id=8)
+            waiting = await self.arm(runtime_id=8)
+            await self.deliver(*packets, self.update(True))
+            with self.assertRaises(error):
+                await waiting
+        self.assertEqual(scoped, [])
+        self.assertEqual([actor.name for actor in seen], ["Player 109", "Player 110", "Player 111"])
+
+    async def test_item_use_requires_the_current_matching_player_identity(self):
+        await self.join()
+        events = []
+        self.bot.subscribe_entity_item_use_changes(events.append)
+        await self.deliver(self.spawn(True, target_player=0), self.roster(108))
+        original = self.entity()
+        self.assertEqual(original.entity_id, 108)
+        self.assertIs(original.using_item, True)
+        displaced = await self.arm(runtime_id=8)
+        self.bot.subscribe_entity_item_use_changes(events.append, runtime_id=8)
+        await self.deliver(self.roster(109), self.update(False), self.spawn(True), self.update(False), self.update(True))
+        with self.assertRaises(LookupError):
+            await displaced
+        self.assertIsNone(self.entity().using_item)
+        self.assertIs(original.using_item, True)
+        self.assertEqual(events, [])
+
+        await self.deliver(self.roster(108), self.update(True))
+        self.assertIsNone(self.entity().using_item)
+        await self.deliver(self.spawn(False), self.update(True))
+        self.assertEqual(events, [self.entity()])
+        self.assertIs(events[0].using_item, True)
+
+    async def test_item_use_wait_timeout_cancel_and_disconnect(self):
+        await self.join()
+        await self.deliver(self.spawn(False))
+        with self.assertRaises(TimeoutError):
+            await self.bot.wait_for_entity_item_use_change(timeout=0)
+        cancelled = await self.arm()
+        waiting = await self.arm(runtime_id=8)
+        cancelled.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await cancelled
+        await self.deliver(self.update(True))
+        self.assertIs((await waiting).using_item, True)
+
+        seen = []
+        self.bot.subscribe_entity_item_use_changes(seen.append)
+        ending = (await self.arm(), await self.arm(runtime_id=8))
+        await self.deliver(self.b.DisconnectPacket(), self.update(False))
+        for pending in ending:
+            with self.assertRaises(ConnectionError):
+                await pending
         self.assertEqual(seen, [])

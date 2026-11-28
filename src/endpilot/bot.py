@@ -3562,6 +3562,31 @@ class Bot:
             raise RuntimeError("player has not joined")
         return await self._entities.wait_for_entity_sleep_change(runtime_id=runtime_id, timeout=timeout)
 
+    def subscribe_entity_item_use_changes(
+        self, callback: Callable[[EntityState], None], *, runtime_id: int | None = None,
+    ) -> Callable[[], None]:
+        """Observe reported item-use starts and stops for visible remote players.
+
+        The synchronous callback receives the updated immutable snapshot on
+        changes between known values. A runtime filter binds the current
+        player instance. The returned unsubscribe function is idempotent.
+        """
+        if self._entities is None:
+            raise RuntimeError("player has not joined")
+        return self._entities.subscribe_entity_item_use_changes(callback, runtime_id=runtime_id)
+
+    async def wait_for_entity_item_use_change(
+        self, *, runtime_id: int | None = None, timeout: float | None = 15,
+    ) -> EntityState:
+        """Wait for the next reported start or stop of a remote player's item use.
+
+        The result is the updated snapshot. A runtime filter binds the current
+        player instance. Use ``timeout=None`` to wait without a deadline.
+        """
+        if self._entities is None:
+            raise RuntimeError("player has not joined")
+        return await self._entities.wait_for_entity_item_use_change(runtime_id=runtime_id, timeout=timeout)
+
     def subscribe_entity_name_tag_changes(
         self, callback: Callable[[EntityState], None], *, runtime_id: int | None = None,
     ) -> Callable[[], None]:

@@ -469,6 +469,32 @@ unsubscribe function is idempotent. A deadline raises `TimeoutError`.
 Use `timeout=None` to wait without a deadline. When the connection ends,
 subscriptions close and pending waits raise `ConnectionError`.
 
+## Observe remote player item use
+
+`EntityState.using_item` in `bot.observed_entities` holds the last valid
+server report of the `USINGITEM` flag for a visible remote player. `None`
+means unobserved. A valid zero flag word reports `False`. A missing flag word
+or a different payload type leaves the last valid observation in place.
+
+`bot.subscribe_entity_item_use_changes(callback, runtime_id=...)` calls a
+synchronous callback with the updated immutable `EntityState` on transitions
+between `True` and `False`. The first valid report, including spawn and
+login history, establishes the initial state silently.
+`await bot.wait_for_entity_item_use_change(runtime_id=..., timeout=15)`
+returns the snapshot for the next matching change. Both methods send zero
+packets. The events report starts and stops. Completion, consumption, and
+item identity require separate evidence.
+
+Omit `runtime_id` to observe any visible remote player. A runtime filter
+binds to the current instance. An untracked runtime ID, local player, or
+other actor raises `LookupError`. A filtered wait raises `LookupError` if
+the player leaves view, is replaced, or has a conflicting roster identity.
+A dimension change ends filtered subscriptions and raises `RuntimeError`
+in pending waits. Unfiltered subscriptions continue across dimensions.
+Unsubscribe is idempotent. Deadlines raise `TimeoutError`, and
+`timeout=None` waits without a deadline. Disconnection ends subscriptions
+and raises `ConnectionError` in pending waits.
+
 ## Observe entity name tags
 
 `EntityState.name_tag` in `bot.observed_entities` holds the last string
