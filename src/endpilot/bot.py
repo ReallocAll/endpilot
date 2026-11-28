@@ -2413,6 +2413,16 @@ class Bot:
         """Return the observed cursor stack to compatible or empty ordinary chest slots in the range."""
         return await _transfer_cursor(self, destination_slots, mode="return", area="container", timeout=timeout)
 
+    async def swap_cursor_with_inventory(self, slot: int, *, timeout: float = 15):
+        """Swap different occupied stacks on the workbench cursor and in main inventory.
+
+        Return the matching BDS item-stack verdict. Both endpoint corrections
+        must corroborate the exchange before it updates the slot descriptions.
+        """
+        if self._inventory is None:
+            raise RuntimeError("player has not joined")
+        return await self._inventory.swap_cursor_with_inventory(self.open_window, slot, timeout=timeout)
+
     async def swap_inventory_items(
         self, source_slot: int, destination_slot: int, *, timeout: float = 15
     ):

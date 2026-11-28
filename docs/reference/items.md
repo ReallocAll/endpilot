@@ -189,6 +189,23 @@ The SDK checks the current window and slots before every write. The same
 [`transfer_progress` rules](#move-ranges-from-mcp-scripts) apply to timeouts
 and local cancellation. Close with `await bot.close_container()` when done.
 
+### Swap a workbench cursor stack with main inventory
+
+With an observed protocol 2225 crafting table open, call
+`await bot.swap_cursor_with_inventory(11)` in the Python SDK to swap the
+whole cursor stack with main inventory slot 11. Both slots must have
+confirmed, occupied stacks of different item types with distinct stack
+network IDs.
+
+The call returns the matching BDS item-stack verdict. The SDK updates the
+two descriptions when both corrections confirm the exchanged quantities and
+stack IDs, subject to newer slot observations. After a rejection or an
+incomplete receipt, each slot still awaiting confirmation needs a fresh
+description. A submitted request can still settle in the same window
+after timeout or cancellation. `bot.last_cursor_observation` continues to show
+the latest server report, which can contain a count and ID without an item
+description.
+
 ## Move horse equipment
 
 Stand near a tamed horse while holding sneak with an empty hand. Open it
