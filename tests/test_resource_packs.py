@@ -12,7 +12,8 @@ from uuid import UUID
 from zipfile import ZipFile
 
 from endpilot import (
-    Bot, BuiltinResourcePack, LoginRefused, ResourcePackCancelled, ResourcePackDecision, ResourcePackError, TextPacketType,
+    Bot, BuiltinResourcePack, LoginRefused, ResourcePackAcceptance, ResourcePackCancelled, ResourcePackDecision,
+    ResourcePackError, TextPacketType,
 )
 from endpilot import resource_packs
 from endpilot.protocol import read_batch
@@ -69,6 +70,15 @@ def archive_bytes(pack_id, value, comment=b"", *, manifest_fields=None, files=No
 class ResourcePackArchiveTests(unittest.TestCase):
     def setUp(self):
         self.details = resource_packs.ResourcePackDetails(_FIRST, "1.0.0", 0, "", False, False, False)
+
+    def test_acceptance_requires_a_positive_integer_budget(self):
+        for value in (0, -1, True, False, 1.0, "1"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "positive integer"):
+                ResourcePackAcceptance(max_total_archive_bytes=value)
+        decision = ResourcePackAcceptance(max_total_archive_bytes=1)
+        self.assertEqual(decision.max_total_archive_bytes, 1)
+        with self.assertRaises(FrozenInstanceError):
+            decision.max_total_archive_bytes = 2
 
     def test_ordinary_archive_at_the_entry_limit_with_comment(self):
         data = archive_bytes(_FIRST, b"fixture", comment=b"fixture archive")
@@ -141,10 +151,15 @@ class ResourcePackTests(unittest.IsolatedAsyncioTestCase):
         self.bot = Bot("PackFixture", protocol=protocol, chat_languages=chat_languages)
         self.addAsyncCleanup(self.bot.close)
         self.b = self.bot.protocol.binding
-        self.transport = PackTransport(self.bot.protocol)
-        self.transport.deliver(self.b.NetworkSettingsPacket(
-            compression_algorithm=self.b.PacketCompressionAlgorithm.ZLIB, compression_threshold=0,
+        self.transport = self.make_transport(self.bot)
+
+    def make_transport(self, bot):
+        transport = PackTransport(bot.protocol)
+        b = bot.protocol.binding
+        transport.deliver(b.NetworkSettingsPacket(
+            compression_algorithm=b.PacketCompressionAlgorithm.ZLIB, compression_threshold=0,
         ), compressed_connection=False)
+        return transport
 
     async def join(self, on_offer=None):
         with patch("endpilot.transport.nethernet.connect", return_value=self.transport):
@@ -248,6 +263,136 @@ class ResourcePackTests(unittest.IsolatedAsyncioTestCase):
         request = await self.outgoing()
         self.assertEqual((request.resource_name, request.chunk), (f"{pack_id}_1.0.0", 0))
         self.transport.deliver(self.chunk(pack_id, 0, 0, data))
+
+    async def test_custom_budget_counts_actual_descriptors_across_packs(self):
+        first = archive_bytes(_FIRST, b"one")
+        second = archive_bytes(_SECOND, b"two")
+        for shortfall in (0, 1):
+            with self.subTest(shortfall=shortfall):
+                await self.bot.close()
+                self.make_connection()
+                b = self.b.ResourcePackClientResponsePacket
+
+                async def accept(offer):
+                    self.assertEqual([pack.size for pack in offer.packs], [50, 50])
+                    return ResourcePackAcceptance(max_total_archive_bytes=len(first) + len(second) - shortfall)
+
+                pending = asyncio.create_task(self.join(accept))
+                self.transport.deliver(self.info((_FIRST, _SECOND)))
+                self.assertEqual((await self.outgoing()).response.downloading_packs,
+                                 [f"{_FIRST}_1.0.0", f"{_SECOND}_1.0.0"])
+                await self.deliver_complete_archive(_FIRST, first)
+                self.assertIsNone(self.bot.resource_pack_index)
+                if shortfall:
+                    self.transport.deliver(self.metadata(_SECOND, second, len(second)))
+                    with self.assertRaisesRegex(ResourcePackError, "archive budget exceeded"):
+                        await pending
+                    self.assertIsNone(self.bot.resource_pack_index)
+                    self.assertTrue(self.transport.closed and self.transport.outgoing.empty())
+                    continue
+                await self.deliver_complete_archive(_SECOND, second)
+                self.assertIsInstance((await self.outgoing()).response, b.DownloadingFinished)
+                self.transport.deliver(self.stack(_FIRST, _SECOND))
+                self.assertIsInstance((await self.outgoing()).response, b.ResourcePackStackFinished)
+                self.start_game()
+                await pending
+                self.assertEqual([pack.size for pack in self.bot.resource_pack_index.packs], [len(first), len(second)])
+                self.assertEqual(self.bot.resource_pack_index.read(_MARKER), b"two")
+
+    async def test_custom_budget_preserves_descriptor_validation_and_chunk_limit(self):
+        data = archive_bytes(_FIRST, b"fixture")
+        for bad_hash_length in (False, True):
+            with self.subTest(bad_hash_length=bad_hash_length):
+                await self.bot.close()
+                self.make_connection()
+                if bad_hash_length:
+                    # Both metadata and budget are invalid. The metadata failure takes precedence.
+                    budget = 1
+                    descriptor = self.metadata(_FIRST, data, len(data))
+                    descriptor.file_hash = b"short"
+                else:
+                    budget = 128 * 1024 * 1024
+                    descriptor = self.metadata(_FIRST, data, 64 * 1024 * 1024 + 1)
+                pending = asyncio.create_task(self.join(lambda offer: ResourcePackAcceptance(budget)))
+                self.transport.deliver(self.info((_FIRST,)))
+                await self.outgoing()
+                self.transport.deliver(descriptor)
+                with self.assertRaisesRegex(ResourcePackError, "invalid resource-pack download size, chunk count or SHA-256"):
+                    await pending
+                self.assertIsNone(self.bot.resource_pack_index)
+                self.assertTrue(self.transport.closed and self.transport.outgoing.empty())
+
+    async def test_concurrent_joins_keep_independent_archive_budgets(self):
+        data = archive_bytes(_FIRST, b"fixture")
+        other = Bot("OtherPackFixture", protocol=2225)
+        self.addAsyncCleanup(other.close)
+        first, second = self.transport, self.make_transport(other)
+        wires = {19132: first, 19133: second}
+        for wire in wires.values():
+            wire.deliver(self.info((_FIRST,)))
+
+        def connection(address, **options):
+            return wires[int(address.rsplit(":", 1)[1])]
+
+        with patch("endpilot.transport.nethernet.connect", side_effect=connection):
+            allowed = asyncio.create_task(self.bot.join_nethernet(
+                "http://127.0.0.1:19132", timeout=2, on_resource_packs=lambda offer: ResourcePackAcceptance(len(data)),
+            ))
+            self.addAsyncCleanup(self.cancel_join, allowed)
+            await self.outgoing()
+            denied = asyncio.create_task(other.join_nethernet(
+                "http://127.0.0.1:19133", timeout=2, on_resource_packs=lambda offer: ResourcePackAcceptance(len(data) - 1),
+            ))
+            self.addAsyncCleanup(self.cancel_join, denied)
+            await asyncio.wait_for(second.outgoing.get(), 1)
+            second.deliver(self.metadata(_FIRST, data, len(data)))
+            with self.assertRaisesRegex(ResourcePackError, "archive budget exceeded"):
+                await denied
+            self.assertTrue(second.closed and second.outgoing.empty())
+            self.assertIsNone(other.resource_pack_index)
+            await self.deliver_complete_archive(_FIRST, data)
+            await self.outgoing()
+            first.deliver(self.stack(_FIRST))
+            await self.outgoing()
+            self.start_game()
+            await allowed
+        self.assertEqual(self.bot.resource_pack_index.read(_MARKER), b"fixture")
+
+    async def cancel_join(self, task):
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    async def test_cancelled_download_does_not_spend_the_next_joins_budget(self):
+        first = archive_bytes(_FIRST, b"first")
+        pending = asyncio.create_task(self.join(lambda offer: ResourcePackAcceptance(len(first))))
+        self.addAsyncCleanup(self.cancel_join, pending)
+        self.transport.deliver(self.info((_FIRST,)))
+        await self.outgoing()
+        split = len(first) - 20
+        self.transport.deliver(self.metadata(_FIRST, first, split))
+        self.assertEqual((await self.outgoing()).chunk, 0)
+        self.transport.deliver(self.chunk(_FIRST, 0, 0, first[:split]))
+        self.assertEqual((await self.outgoing()).chunk, 1)
+        pending.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await pending
+        self.assertTrue(self.transport.closed and self.transport.outgoing.empty())
+        self.assertIsNone(self.bot.resource_pack_index)
+
+        self.transport = self.make_transport(self.bot)
+        second = archive_bytes(_FIRST, b"second, longer archive")
+        retry = asyncio.create_task(self.join(lambda offer: ResourcePackDecision.ACCEPT))
+        self.addAsyncCleanup(self.cancel_join, retry)
+        self.transport.deliver(self.info((_FIRST,)))
+        await self.outgoing()
+        await self.deliver_complete_archive(_FIRST, second)
+        await self.outgoing()
+        self.transport.deliver(self.stack(_FIRST))
+        await self.outgoing()
+        self.start_game()
+        await retry
+        self.assertEqual(self.bot.resource_pack_index.read(_MARKER), b"second, longer archive")
 
     async def test_addon_marked_resource_pack_loads_through_the_normal_stack(self):
         b = self.b.ResourcePackClientResponsePacket
@@ -815,7 +960,7 @@ class ResourcePackTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.transport.closed and self.transport.outgoing.empty())
 
     async def test_premium_subpack_metadata_refuses_to_request_chunks(self):
-        pending = asyncio.create_task(self.join(lambda offer: ResourcePackDecision.ACCEPT))
+        pending = asyncio.create_task(self.join(lambda offer: ResourcePackAcceptance(128 * 1024 * 1024)))
         self.transport.deliver(self.info((_FIRST,), subpacks={_FIRST: "blue"}, addon=True))
         await self.outgoing()
         self.transport.deliver(self.metadata(_FIRST, b"fixture metadata only", 64, premium=True))

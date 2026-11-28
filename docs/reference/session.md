@@ -177,6 +177,13 @@ asyncio.run(main())
 ```
 
 Use `ACCEPT` for ordinary unencrypted resource packs on the current connection.
+The default cumulative archive budget is 64 MiB. To accept with a different
+budget for one SDK join, return `ResourcePackAcceptance(max_total_archive_bytes=...)`
+from `on_resource_packs`. The value must be a positive integer. The SDK
+charges the actual archive sizes announced in the download descriptors.
+Use a larger budget only for a trusted server and when the process has enough
+memory for its downloads. An over-budget descriptor raises `ResourcePackError`
+before the SDK requests a chunk for that archive.
 An offer marked `is_addon` can load when its download is a non-premium
 `RESOURCES` pack and its manifest declares only resource modules.
 An add-on flag on the offer or any pack disables local vanilla recipe-tag
@@ -212,9 +219,9 @@ Downloaded packs later in the stack can make their own paths readable again.
 built-in layer, and `KeyError` when it is known to be absent. A built-in layer
 also disables local vanilla recipe-tag inference for that session.
 
-The index handles ordinary resource files in
-memory, with aggregate limits of 64 MiB transferred, 128 MiB unpacked, and
-32,768 entries in classic single-disk ZIP central directories. Pack scripts,
+The index handles ordinary resource files in memory. Each chunk has a limit
+of 64 MiB. The aggregate limits are 128 MiB unpacked and 32,768 entries in
+classic single-disk ZIP central directories. Pack scripts,
 encrypted or premium packs, and invalid subpack selections raise
 `ResourcePackError`.
 

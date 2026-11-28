@@ -18,7 +18,8 @@ from zlib import error as DeflateError
 
 
 # The session retains the loaded resources in memory.
-_MAX_ARCHIVES = 64 * 1024 * 1024
+_DEFAULT_ARCHIVE_BUDGET = 64 * 1024 * 1024
+_MAX_CHUNK_BYTES = 64 * 1024 * 1024
 _MAX_RESOURCES = 128 * 1024 * 1024
 _MAX_ENTRIES = 32_768
 
@@ -40,6 +41,17 @@ class ResourcePackDecision(str, Enum):
     ACCEPT = "accept"
     REFUSE = "refuse"
     CANCEL = "cancel"
+
+
+@dataclass(frozen=True, slots=True)
+class ResourcePackAcceptance:
+    """Accept an offer with a cumulative archive byte budget for this join."""
+
+    max_total_archive_bytes: int
+
+    def __post_init__(self) -> None:
+        if type(self.max_total_archive_bytes) is not int or self.max_total_archive_bytes <= 0:
+            raise ValueError("max_total_archive_bytes must be a positive integer")
 
 
 class ResourcePackError(ConnectionError):
@@ -68,7 +80,8 @@ class ResourcePackOffer:
 
 
 PackDecisionHandler = Callable[
-    [ResourcePackOffer], ResourcePackDecision | Awaitable[ResourcePackDecision]
+    [ResourcePackOffer],
+    ResourcePackDecision | ResourcePackAcceptance | Awaitable[ResourcePackDecision | ResourcePackAcceptance],
 ]
 
 
@@ -239,7 +252,7 @@ class ResourcePackExchange:
         self._download = None
         self._queued = deque()
         self._loaded = {}
-        self._remaining_archives = _MAX_ARCHIVES
+        self._remaining_archives = _DEFAULT_ARCHIVE_BUDGET
         self._remaining_bytes = _MAX_RESOURCES
         self._remaining_entries = _MAX_ENTRIES
         self._phase = "initial"
@@ -306,9 +319,11 @@ class ResourcePackExchange:
         decision = ResourcePackDecision.REFUSE if self._decide is None else self._decide(offer)
         if isawaitable(decision):
             decision = await decision
-        if not isinstance(decision, ResourcePackDecision):
-            raise TypeError("resource-pack decision must be a ResourcePackDecision")
-        if decision is not ResourcePackDecision.ACCEPT:
+        if isinstance(decision, ResourcePackAcceptance):
+            self._remaining_archives = decision.max_total_archive_bytes
+        elif not isinstance(decision, ResourcePackDecision):
+            raise TypeError("resource-pack decision must be a ResourcePackDecision or ResourcePackAcceptance")
+        elif decision is not ResourcePackDecision.ACCEPT:
             self._phase = "refused"
             await self._response(response.Cancel())
             if decision is ResourcePackDecision.CANCEL:
@@ -339,9 +354,11 @@ class ResourcePackExchange:
         size, chunk_size, count = int(packet.file_size), int(packet.chunk_size), int(packet.nb_chunks)
         # Vanilla can advertise unpacked source bytes in the offer. The transfer
         # descriptor specifies the actual length of the repackaged ZIP.
-        if (not 0 < size <= self._remaining_archives or not 0 < chunk_size <= _MAX_ARCHIVES
+        if (size <= 0 or not 0 < chunk_size <= _MAX_CHUNK_BYTES
                 or count != (size + chunk_size - 1) // chunk_size or len(packet.file_hash) != 32):
             raise ResourcePackError("invalid resource-pack download size, chunk count or SHA-256")
+        if size > self._remaining_archives:
+            raise ResourcePackError("resource-pack archive budget exceeded")
         self._remaining_archives -= size
         download = _Download(requested, packet.resource_name, size, chunk_size, count,
                              bytes(packet.file_hash), BytesIO())

@@ -61,8 +61,8 @@ from .range_transfer import (
 from .recipes import RecipeDeltaPlan, RecipeItemAmount
 from .recoverable_error import RecoverableError
 from .resource_packs import (
-    BuiltinResourcePack, LoadedResourcePack, ResourcePackCancelled, ResourcePackDecision, ResourcePackDetails,
-    ResourcePackError, ResourcePackIndex, ResourcePackOffer,
+    BuiltinResourcePack, LoadedResourcePack, ResourcePackAcceptance, ResourcePackCancelled, ResourcePackDecision,
+    ResourcePackDetails, ResourcePackError, ResourcePackIndex, ResourcePackOffer,
 )
 from .signs import SignEditor, SignObservation, SignSide
 from .skin import PlayerCapeSnapshot, PlayerSkinSnapshot, Skin
@@ -210,6 +210,7 @@ __all__ = [
     "RecipeDeltaPlan",
     "RecipeItemAmount",
     "RecoverableError",
+    "ResourcePackAcceptance",
     "ResourcePackCancelled",
     "ResourcePackDecision",
     "ResourcePackDetails",
