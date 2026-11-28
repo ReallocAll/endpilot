@@ -10,6 +10,26 @@ for every reachable match. Unknown observations and truncation can make it
 incomplete. The cache query sends no packets. Pass the positions to
 `collect_targets()` to attempt the matches in that order.
 
+`bot.can_mine_block(position)` checks the last observed primary layer in the
+current dimension for the local survival player. The synchronous query sends
+no packets and preserves the current aim and held mining target.
+
+- `True` means the exact vanilla block state has recorded survival break
+  evidence and can be targeted by the encoded aim used by
+  `mine_block(position, face=None)`. This check is independent of the held tool.
+- `False` means the verified target is air, ordinary water or lava, has
+  negative palette hardness, or is geometrically excluded by reach or occlusion
+  from the current pose.
+- `None` covers a missing observation, unverified palette, unsupported block
+  or game mode, ended session, or an aim that a finite sample cannot confirm.
+
+Positive coverage comes from observed vanilla survival breaks on protocol
+2225. For example, it includes diamond ore, glass, cobblestone and the
+observed vertical oak log state. An unobserved permutation of a supported
+block name yields `None` unless it has a separately verified exclusion. Use
+`mining_face(position)` for geometric status. The server decides whether the
+attempt completes and produces drops.
+
 `await bot.mine_block(position, face=None)` selects an observed reachable
 face and aims without moving. It raises `MiningFaceUnavailable` before
 starting the break if no face can be confirmed. Omit `face` to use the

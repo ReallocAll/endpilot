@@ -27,7 +27,7 @@ from .block_raycast import BlockRaycastResult, MiningFaceResult
 from .blocks import (
     Blocks, BlockChange, BlockEntityUpdate, BlockMatch, BlockObservation, BlockSearchResult, BlockState, BlockStateObservation,
     BlockUpdate, ColumnCoverage, ColumnCoverageEvent, ColumnCoverageInvalidated, DimensionBounds, MiningEvent,
-    MiningTarget, _prepare_block_palette,
+    MiningTarget, _mining_position, _prepare_block_palette,
 )
 from .books import BookEdit, BookSnapshot, Books
 from .boss_bars import BossBar, BossBarEvent, BossBarEventKind, BossBars
@@ -2714,6 +2714,20 @@ class Bot:
         if self._blocks is None:
             raise RuntimeError("player has not joined")
         return self._blocks.mining_face(position)
+
+    def can_mine_block(self, position: tuple[int, int, int]) -> bool | None:
+        """Check cached conditions for an ordinary survival break with automatic aim.
+
+        True confirms a supported material and an encodable hit. False means
+        a verified block or its geometry rules out the attempt. None means
+        the conditions cannot be confirmed. The query keeps the current aim
+        and sends no packets. Drops and completion depend on the server.
+        """
+        position = _mining_position(position)
+        blocks, session = self._blocks, self._session_end_state
+        if blocks is None or session is None or session.result is not None or self.game_mode != GameType.SURVIVAL:
+            return None
+        return blocks.can_mine_block(position)
 
     def subscribe_mining_events(self, callback: Callable[[MiningEvent], None]) -> Callable[[], None]:
         """Observe mining outcomes on this session's event loop and return an unsubscribe callback.

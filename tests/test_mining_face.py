@@ -4,12 +4,15 @@ import asyncio
 from dataclasses import FrozenInstanceError
 from math import cos, dist, radians, sin
 import unittest
+from unittest.mock import patch
 
-from endpilot import Bot, MiningAborted, MiningFaceResult, MiningFaceUnavailable
+from endpilot import Bot, MiningAborted, MiningFaceResult, MiningFaceUnavailable, SessionEnd
 from endpilot.block_raycast import trace_blocks
 from endpilot.blocks import Blocks, BlockUpdate, HASHED_AIR_RUNTIME_ID, HASHED_UNKNOWN_RUNTIME_ID, MiningTarget
+from endpilot.creative_inventory import CreativeInventory
 from endpilot.harvest import HarvestTools
 from endpilot.inventory import Inventory
+from endpilot.login import _SessionEndState
 from endpilot.movement import Movement
 
 from test_blocks import PacketStream
@@ -45,17 +48,17 @@ class MiningFaceTests(unittest.IsolatedAsyncioTestCase):
     def emit(self, packet):
         self.stream.emit(self.bot.protocol.encode(packet))
 
-    def block(self, position, runtime_id=DIAMOND_ORE):
+    def block(self, position, runtime_id=DIAMOND_ORE, *, layer=0):
         x, y, z = position
-        self.emit(self.b.UpdateBlockPacket(pos=self.b.BlockPos(x=x, y=y, z=z), runtime_id=runtime_id, layer=0))
+        self.emit(self.b.UpdateBlockPacket(pos=self.b.BlockPos(x=x, y=y, z=z), runtime_id=runtime_id, layer=layer))
 
     def eye(self, x=4.5, y=100.5, z=8.5):
         self.emit(self.b.MovePlayerPacket(player_id=7, pos=self.b.Vec3(x=x, y=y, z=z), on_ground=True))
 
-    def air(self, column=0):
+    def air(self, column=0, *, dimension=0):
         b = self.b
         self.emit(b.SubChunkPacket(
-            dimension_type=0, center_pos=b.SubChunkPos(x=column, y=6, z=0),
+            dimension_type=dimension, center_pos=b.SubChunkPos(x=column, y=6, z=0),
             sub_chunk_data=[b.SubChunkPacket.SubChunkPacketData(
                 sub_chunk_pos_offset=b.SubChunkPacket.SubChunkPosOffset(x=0, y=0, z=0),
                 result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR,
@@ -85,23 +88,35 @@ class MiningFaceTests(unittest.IsolatedAsyncioTestCase):
 
         self.stream.send = accept
 
+    def enable_preflight(self):
+        b = self.b
+        self.bot._session_end_state = _SessionEndState()
+        self.bot._creative = CreativeInventory(self.stream, self.inventory, None, 9, {}, (
+            b.StartGamePacket(entity_game_type=b.GameType.SURVIVAL),
+        ))
+        self.addCleanup(self.bot._creative.close)
+
     async def test_automatic_mining_after_a_sprint_jump_uses_the_settled_input_origin(self):
+        self.enable_preflight()
         self.scene()
         await self.bot.set_sprinting(True)
         await self.bot.jump_forward(1)
         for _ in range(12):
             await self.movement._send_input(False)
         self.assertNotEqual(self.stream.sent[-2].pos.z, self.stream.sent[-1].pos.z)
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
         with self.assertRaisesRegex(MiningFaceUnavailable, "unknown"):
             await self.bot.mine_block(TARGET, face=None)
         for _ in range(32):
             await self.movement._send_input(False)
         self.assertEqual(self.stream.sent[-2].pos, self.stream.sent[-1].pos)
+        self.assertIs(self.bot.can_mine_block(TARGET), True)
         self.confirm_break_on_start()
         update = await self.bot.mine_block(TARGET, face=None)
         self.assertEqual(update, BlockUpdate(TARGET, HASHED_AIR_RUNTIME_ID, 0))
 
     async def test_read_only_geometry_and_auto_start_with_empty_hand_and_iron_pickaxe(self):
+        self.enable_preflight()
         self.scene()
         self.confirm_break_on_start()
         expected = MiningFaceResult("hit", 0, TARGET, 4, (0.0, 0.5, 0.5), 3.5)
@@ -116,6 +131,8 @@ class MiningFaceTests(unittest.IsolatedAsyncioTestCase):
                 sent = len(self.stream.sent)
                 face = self.bot.mining_face(TARGET)
                 self.assertEqual(face, expected)
+                self.assertIs(self.bot.can_mine_block(TARGET), True)
+                self.assertIsNone(self.bot.mining_target)
                 self.assertEqual((self.bot.rotation, len(self.stream.sent)), ((13, 28), sent))
                 with self.assertRaises(FrozenInstanceError):
                     face.face = 5
@@ -182,10 +199,12 @@ class MiningFaceTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(*tasks, return_exceptions=True)
 
     async def test_half_slab_covers_five_samples_but_leaves_an_unsampled_gap(self):
+        self.enable_preflight()
         self.scene(y=100.15)
         self.block(WALL, BOTTOM_OAK_SLAB)
         sample = self.bot.mining_face(TARGET)
         self.assertEqual(sample, MiningFaceResult("no_sample", 0, TARGET))
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
         actual = self.bot.raycast_block_towards((8, 100.99, 8.5), max_distance=4.5)
         self.assertEqual((actual.status, actual.position, actual.face), ("hit", TARGET, 4))
         with self.assertRaises(MiningFaceUnavailable) as rejected:
@@ -195,8 +214,146 @@ class MiningFaceTests(unittest.IsolatedAsyncioTestCase):
 
         self.block(WALL, STONE)
         self.assertEqual(self.bot.mining_face(TARGET), MiningFaceResult("excluded", 0, TARGET))
+        self.assertIs(self.bot.can_mine_block(TARGET), False)
+
+    async def test_preflight_cannot_confirm_a_coarse_hit_that_rounds_out_of_reach(self):
+        self.enable_preflight()
+        self.scene(x=4.0, y=99.75, z=6.25)
+        await self.bot.set_rotation(13, 28)
+        self.assertEqual(self.bot.mining_face(TARGET), MiningFaceResult("hit", 0, TARGET, 4, (0, .25, .25), 4.5))
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        with self.assertRaises(MiningFaceUnavailable) as rejected:
+            await self.bot.mine_block(TARGET, face=None)
+        self.assertEqual(rejected.exception.status, "no_sample")
+        self.assertEqual((self.stream.sent, self.bot.rotation, self.bot.mining_target), ([], (13, 28), None))
+
+    async def test_preflight_classifies_vanilla_targets_under_both_numberings(self):
+        self.enable_preflight()
+        targets = (
+            (10489, DIAMOND_ORE, True),     # Diamond ore is still mineable by hand.
+            (3317, STONE, True),
+            (6797, 0x67D16E2E, True),     # Cobblestone and glass were broken on stock BDS.
+            (17896, 0x374B17D2, True),
+            (20924, 0x8F7D447A, True),    # The camera was broken in the calibration survey.
+            (11829, 0x36373C80, True),    # Stock survival broke age=0 frosted ice into water.
+            (11830, 0x328D3479, None),    # The age=1 permutation has no break receipt.
+            (19770, 0xF5AC7CFB, False),    # Bedrock has negative hardness and a visible outline.
+            (18894, HASHED_AIR_RUNTIME_ID, False),
+            (14122, 0x483B8B2A, False),    # Water and lava have positive palette hardness.
+            (11899, 0x0013DE79, False),
+            (8773, 0xA4D5CCB6, False),
+            (20727, 0x0D7E230B, False),
+            (11244, HASHED_UNKNOWN_RUNTIME_ID, None),
+            (20096, 0x326E2EBD, None),    # The bounded stock sessions left allow and deny intact.
+            (14827, 0xA56CB017, None),
+            (12763, 0x361DD750, None),     # Border block has a speed bonus and an outline.
+            (0x12345678, 0x12345678, None),
+        )
+        self.eye()
+        for hashed in (True, False):
+            self.blocks.hashed_runtime_ids = hashed
+            self.air()
+            empty = (7, 100, 8)
+            self.assertIs(self.bot.can_mine_block(empty), False)
+            for palette_id, hash_id, expected in targets:
+                with self.subTest(hashed=hashed, palette_id=palette_id):
+                    self.block(TARGET, hash_id if hashed else palette_id)
+                    self.assertIs(self.bot.can_mine_block(TARGET), expected)
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_preflight_requires_an_observed_permutation_within_the_same_block_name(self):
+        self.enable_preflight()
+        self.air()
+        self.block(TARGET, 0xF253CAD8)
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        for hashed, vertical, horizontal, screen, air in (
+            (True, 0x313A7E23, 0xF253CAD8, STONE, HASHED_AIR_RUNTIME_ID),
+            (False, 1899, 1900, 3317, 18894),
+        ):
+            with self.subTest(hashed=hashed):
+                self.blocks.hashed_runtime_ids = hashed
+                self.eye()
+                self.air()
+                self.block(TARGET, vertical)
+                self.assertEqual(self.bot.observed_block_state(TARGET).properties, {"pillar_axis": "y"})
+                self.assertIs(self.bot.can_mine_block(TARGET), True)
+                self.block(TARGET, horizontal)
+                self.assertEqual(self.bot.observed_block_state(TARGET).properties, {"pillar_axis": "x"})
+                self.assertEqual(self.bot.mining_face(TARGET).status, "hit")
+                self.assertIsNone(self.bot.can_mine_block(TARGET))
+
+                self.block(WALL, screen)
+                self.assertEqual(self.bot.mining_face(TARGET).status, "excluded")
+                self.assertIs(self.bot.can_mine_block(TARGET), False)
+                self.block(WALL, air)
+
+                self.eye(x=3.25)
+                self.assertEqual(self.bot.mining_face(TARGET).status, "excluded")
+                self.assertIs(self.bot.can_mine_block(TARGET), False)
+                self.eye()
+                self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_preflight_uses_current_primary_observations_and_exact_exclusion(self):
+        self.enable_preflight()
+        self.eye()
+        self.block(TARGET, layer=1)
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.air()
+        self.block(TARGET, layer=1)
+        self.assertIs(self.bot.can_mine_block(TARGET), False)
+        self.block(TARGET)
+        self.eye(x=3.25)
+        self.assertIs(self.bot.can_mine_block(TARGET), False)
+        self.eye()
+        self.assertIs(self.bot.can_mine_block(TARGET), True)
+        self.emit(self.b.ChangeDimensionPacket(dimension_id=1))
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.eye()
+        self.air(dimension=1)
+        self.block(TARGET)
+        self.assertIs(self.bot.can_mine_block(TARGET), True)
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_preflight_requires_live_survival_and_a_verified_protocol_palette(self):
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.assertIsNone(Bot("Unjoined", protocol=2225).can_mine_block(TARGET))
+        self.enable_preflight()
+        self.scene()
+        self.assertIs(self.bot.can_mine_block(TARGET), True)
+        for mode in (self.b.GameType.CREATIVE, self.b.GameType.ADVENTURE, self.b.GameType.UNDEFINED):
+            self.emit(self.b.SetPlayerGameTypePacket(player_game_type=mode))
+            self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.emit(self.b.SetPlayerGameTypePacket(player_game_type=self.b.GameType.SURVIVAL))
+        for hashed, runtime_id in ((True, DIAMOND_ORE), (True, HASHED_AIR_RUNTIME_ID), (False, 10489), (False, 18894)):
+            with patch.object(self.blocks, "_custom_blocks", True), patch.object(self.blocks, "hashed_runtime_ids", hashed):
+                self.block(TARGET, runtime_id)
+                self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.block(TARGET)
+        with patch.object(self.blocks, "_protocol", 944):
+            self.assertIsNone(self.bot.can_mine_block(TARGET))
+        with patch.object(self.stream, "_reader_end_result", return_value=(True, None)):
+            self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.bot._session_end_state.finish(SessionEnd("local_close"))
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_preflight_validates_coordinates_and_keeps_a_held_mining_target(self):
+        self.enable_preflight()
+        self.scene()
+        self.block(HELD, STONE)
+        await self.bot.start_mining(HELD, face=4)
+        await self.bot.set_rotation(13, 28)
+        before = len(self.stream.sent)
+        self.assertIs(self.bot.can_mine_block(iter(TARGET)), True)
+        for position in ((8, 100), (8, 100, 8, 8), (8, 100, 8.0), (True, 100, 8)):
+            with self.assertRaisesRegex(ValueError, "three integer coordinates"):
+                self.bot.can_mine_block(position)
+        self.assertEqual((len(self.stream.sent), self.bot.rotation, self.bot.mining_target),
+                         (before, (13, 28), MiningTarget(HELD, 4)))
 
     async def test_unknown_air_and_whole_box_distance(self):
+        self.enable_preflight()
         self.eye()
         self.assertEqual(self.bot.mining_face(TARGET), MiningFaceResult("unknown", 0, TARGET))
         self.scene(x=3.5)
@@ -209,6 +366,7 @@ class MiningFaceTests(unittest.IsolatedAsyncioTestCase):
         other = (17, 100, 8)
         self.block(other)
         self.assertEqual(self.bot.mining_face(other), MiningFaceResult("unknown", 0, other))
+        self.assertIsNone(self.bot.can_mine_block(other))
         self.assertEqual(self.stream.sent, [])
 
     async def test_replacement_while_queued_does_not_release_another_target(self):

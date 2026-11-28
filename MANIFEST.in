@@ -7,6 +7,7 @@ include examples/form_extension/tests/*.py
 include scripts/bedrock_source.py
 include scripts/bedrock_mining.py
 include scripts/mining-observations-2225.json
+include scripts/survival-break-observations-2225.json
 include scripts/generate_armor_data.py
 include scripts/generate_biome_data.py
 include scripts/generate_harvest_data.py

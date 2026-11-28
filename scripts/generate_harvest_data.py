@@ -13,6 +13,7 @@ from bedrock_source import SOURCE_REVISION, load_json
 STATE_VERSION = 18168865
 STATE_COUNT = 23960
 OUTPUT = Path(__file__).resolve().parents[1] / "src" / "endpilot" / "data" / "harvest-2225.json"
+_BREAK_OBSERVATIONS = Path(__file__).with_name("survival-break-observations-2225.json")
 
 # The pinned palette stores block properties as flat SNBT compounds.
 _PROPERTY = re.compile(r"(?P<name>'[^'\\]+'|[A-Za-z0-9_]+):(?P<value>'[^'\\]*'|-?[0-9]+b?)(?P<end>[,}])")
@@ -208,6 +209,25 @@ def block_catalog_metadata(blocks, names, qualification):
     }
 
 
+def observed_survival_breaks(blocks, hashes):
+    from bedrock_mining import _NON_HARVESTABLE
+
+    observations = json.loads(_BREAK_OBSERVATIONS.read_bytes())
+    if (observations["schema"] != 1 or observations["protocol"] != 2225
+            or observations["bedrock_data_revision"] != SOURCE_REVISION
+            or observations["stock_bds"] != {"version": "1.26.66.1", "build": 53696234}):
+        raise ValueError("survival breaks are for a different observation schema or block palette")
+    indices = set()
+    for index, network_hash, name in observations["states"]:
+        if (type(index) is not int or not 0 <= index < len(blocks) or index in indices
+                or type(network_hash) is not int or network_hash != hashes[index]
+                or name != blocks[index]["name"] or name in _NON_HARVESTABLE
+                or blocks[index]["destroy_speed"] < 0):
+            raise ValueError(f"invalid or duplicate observed survival break: {(index, network_hash, name)!r}")
+        indices.add(index)
+    return sorted(indices)
+
+
 def generate(source: Path) -> str:
     from bedrock_mining import build_rules, mining_observations
 
@@ -236,10 +256,12 @@ def generate(source: Path) -> str:
     lookup = compact(metadata["state_lookup"])
     light_emission = compact(metadata["light_emission"])
     catalog = compact(block_catalog_metadata(blocks, names, qualification))
+    survival_breaks = compact(observed_survival_breaks(blocks, hashes))
     return (
         f'{{\n  "terrain": {terrain},\n  "bed_states": {beds},\n  "rules": [\n{rule_rows}\n  ],\n'
         f'  "block_names": [\n{name_rows}\n  ],\n  "palette": [\n{state_rows}\n  ],\n'
-        f'  "state_lookup": {lookup},\n  "light_emission": {light_emission},\n  "block_catalog": {catalog}\n}}\n'
+        f'  "state_lookup": {lookup},\n  "light_emission": {light_emission},\n  "block_catalog": {catalog},\n'
+        f'  "observed_survival_breaks": {survival_breaks}\n}}\n'
     )
 
 

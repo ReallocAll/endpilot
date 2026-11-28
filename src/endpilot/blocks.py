@@ -11,9 +11,10 @@ from typing import Literal
 
 from bedrock_protocol import DecodeError, nbt
 
+from .block_catalog import _blocks_2225, vanilla_blocks
 from .block_data import (
     BlockCollisionBoxes, VanillaBlockState, _catalog, _state_lookup, _vanilla_state_light_emission,
-    _vanilla_state_properties, vanilla_block_state,
+    _vanilla_state_properties, _vanilla_state_survival_break_observed, vanilla_block_state,
 )
 from .block_raycast import (
     BlockRaycastResult, MiningFaceResult, OutlineObservation, _UNIT_BOX, trace_blocks, trace_blocks_towards,
@@ -33,6 +34,9 @@ _SOURCE_WATER_HASH = 0x483B8B2A
 FACE_OFFSETS = {0: (0, -1, 0), 1: (0, 1, 0), 2: (0, 0, -1),
                 3: (0, 0, 1), 4: (-1, 0, 0), 5: (1, 0, 0)}
 _ORDINARY_MINING_REACH = 4.5
+_ORDINARY_FLUID_BLOCKS = frozenset({
+    "minecraft:water", "minecraft:flowing_water", "minecraft:lava", "minecraft:flowing_lava",
+})
 _CREATIVE_MINING_OBSERVATION_TIMEOUT = 15
 # Inclusive lower and exclusive upper section indices for vanilla dimensions.
 _VANILLA_SECTION_RANGES = {0: (-4, 20), 1: (0, 8), 2: (0, 16)}
@@ -44,12 +48,14 @@ _EXPLOSION_COLLISION_SHAPES = {
 }
 
 async def _prepare_block_palette() -> None:
-    if _catalog.cache_info().currsize and _state_lookup.cache_info().currsize:
+    if (_catalog.cache_info().currsize and _state_lookup.cache_info().currsize
+            and _blocks_2225.cache_info().currsize):
         return
 
     def load() -> None:
         _catalog()
         _state_lookup()
+        vanilla_blocks(2225)
 
     await asyncio.to_thread(load)
 
@@ -64,6 +70,13 @@ def _column_in_bounds(bounds: tuple[int, int, int, int] | None, x: int, z: int) 
         return True
     min_x, max_x, min_z, max_z = bounds
     return min_x <= x <= max_x and min_z <= z <= max_z
+
+
+def _mining_position(position) -> tuple[int, int, int]:
+    position = tuple(position)
+    if len(position) != 3 or any(type(axis) is not int for axis in position):
+        raise ValueError("mining position must contain three integer coordinates")
+    return position
 
 
 @dataclass(frozen=True, slots=True)
@@ -1120,10 +1133,31 @@ class Blocks:
     def mining_face(self, position: tuple[int, int, int]) -> MiningFaceResult:
         return self._sample_mining_face(position)
 
+    def can_mine_block(self, position: tuple[int, int, int]) -> bool | None:
+        if (self._protocol != 2225 or self._custom_blocks or self._closed
+                or self.packets._reader_end_result()[0] or self.movement._changing_dimension):
+            return None
+        block = self.observed_block(position)
+        if block is None:
+            return None
+        if block.runtime_id is None:
+            return False if block.is_air is True else None
+        state = self._vanilla_state(block.runtime_id)
+        if state is None:
+            return None
+        if state.is_air or state.name in _ORDINARY_FLUID_BLOCKS or vanilla_blocks(2225)[state.name].hardness < 0:
+            return False
+        if not self.movement._can_send_input or self.movement._stationary_mining_pose() is None:
+            return None
+        status = self._sample_mining_face(position, encoded=True).status
+        if status == "excluded":
+            return False
+        if status == "hit" and _vanilla_state_survival_break_observed(block.runtime_id, hashed=self.hashed_runtime_ids):
+            return True
+        return None
+
     def _sample_mining_face(self, position, *, encoded: bool = False) -> MiningFaceResult:
-        position = tuple(position)
-        if len(position) != 3 or any(type(axis) is not int for axis in position):
-            raise ValueError("mining position must contain three integer coordinates")
+        position = _mining_position(position)
         if self._closed or self.packets._reader_end_result()[0]:
             return MiningFaceResult("unknown", self.dimension_id, position)
         eye, _ = self.movement.raycast_pose
@@ -2443,9 +2477,7 @@ class Blocks:
                 if replace_current and (before is None or before.is_air is not False or before.runtime_id is None):
                     raise MiningFaceUnavailable("unknown")
             elif replace_current:
-                position = tuple(position)
-                if len(position) != 3 or any(type(axis) is not int for axis in position):
-                    raise ValueError("mining position must contain three integer coordinates")
+                position = _mining_position(position)
                 if type(face) is not int:
                     raise ValueError("mining face must be between 0 and 5")
                 target = MiningTarget(position, face)

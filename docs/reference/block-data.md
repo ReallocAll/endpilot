@@ -44,6 +44,12 @@ and per-state mining speeds from Linux vanilla Bedrock Dedicated Server
 `1.26.66.1`, build `53696239`. Both builds use protocol `2225`.
 [Packaged mining observations](../../scripts/mining-observations-2225.json)
 
+The same table packages exact block states observed to break in stock
+survival. The generator verifies each recorded palette index and network
+hash against the pinned palette. The observations cover each recorded
+permutation individually and include confirmed breaks that left a different
+block such as water in the same cell. [Survival break observations](../../scripts/survival-break-observations-2225.json)
+
 From the source tree or unpacked source distribution, pass a checkout at the
 pinned revision to the generators. Python 3.12 or later and the packaged
 observations are sufficient to regenerate the tables.
