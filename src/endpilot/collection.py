@@ -8,7 +8,7 @@ import math
 from typing import TYPE_CHECKING
 
 from ._stack_limits_2225 import STACK_LIMITS
-from .blocks import BlockObservation, BlockSearchResult, Blocks, MiningFaceUnavailable, _ORDINARY_MINING_REACH
+from .blocks import BlockObservation, BlockSearchResult, Blocks, BlockUpdate, MiningFaceUnavailable, _ORDINARY_MINING_REACH
 from .collection_storage import (
     CollectionStorage, CollectionStorageResult, _registered_storage_items, _store_for_collection,
 )
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 
 _ToolRefill = Callable[[HarvestToolChest, BlockObservation], Awaitable[HarvestToolAcquisition | None]]
+_KELP = "minecraft:kelp"
 
 
 @dataclass(frozen=True, slots=True)
@@ -549,21 +550,29 @@ class _BlockCollector:
         preflight = None if storage is None or not storage.before_dig_when_full else storage
         async with self._lock:
             settle_before_approach = False
+            pickup_may_have_moved = False
+
+            def set_pickup_movement(may_have_moved: bool) -> None:
+                nonlocal pickup_may_have_moved
+                pickup_may_have_moved = may_have_moved
+
             for position, before in targets:
                 self._check_connection()
                 self.blocks._check_mining_epoch(epoch)
+                pickup_may_have_moved = False
                 result = await self._collect_one(
                     position, before, progress.dimension_id, ticks=ticks, search_radius=search_radius,
                     timeout=timeout, epoch=epoch, progress=progress, refill=refill, refill_chests=chests,
                     ordered_refill=ordered_refill, store=store, settle_before_approach=settle_before_approach,
                     requested_drop_id=requested_drop_id, refresh_candidates=refresh_candidates,
                     preflight=preflight, bot=bot, storage_items=storage_items,
+                    on_pickup_movement=set_pickup_movement,
                 )
                 progress.results.append(result)
                 progress.active = None
                 if result.approach is not None or result.status != "target_changed":
-                    settle_before_approach = (result.status == "collected" and result.storage_attempt is not None
-                                              and result.storage_attempt.stop_reason == "complete")
+                    settled_storage = result.storage_attempt is not None and result.storage_attempt.stop_reason == "complete"
+                    settle_before_approach = result.status == "collected" and (pickup_may_have_moved or settled_storage)
                 if counted is None:
                     if result.status != "collected":
                         break
@@ -929,6 +938,7 @@ class _BlockCollector:
         store: _StoreForDrop | None = None, settle_before_approach: bool = False, requested_drop_id: int | None = None,
         refresh_candidates: bool = False, preflight: CollectionStorage | None = None, bot: "Bot | None" = None,
         storage_items: dict[int, str] | None = None,
+        on_pickup_movement: Callable[[bool], None] | None = None,
     ) -> BlockCollection:
         if before is None or before.is_air is None:
             return BlockCollection(position, "target_unobserved", before)
@@ -1075,6 +1085,8 @@ class _BlockCollector:
             self.blocks, self.entities, position, face=match.face, timeout=timeout, follow_ticks=120,
             epoch=epoch, prepare_start=prepare_start, record=record if progress is not None else None, store=store,
             search_radius=search_radius, requested_drop_id=counted.item_id if counted is not None else None,
+            allow_kelp=progress is None or type(progress) is _BatchProgress,
+            on_pickup_movement=on_pickup_movement,
         )
         result = with_equipment(result)
         remember(result)
@@ -1155,13 +1167,15 @@ def _drop_identity(drop: EntityState) -> tuple[int | None, int | None]:
 class _CollectionObservation:
     def __init__(
         self, blocks: Blocks, entities: Entities, before: BlockObservation, epoch: int, *, bind_drops: bool = False,
-        requested_drop_id: int | None = None,
+        requested_drop_id: int | None = None, kelp: bool = False,
     ):
         self.blocks = blocks
         self.entities = entities
         self.inventory = blocks.inventory
         self.before = before
         self.epoch = epoch
+        self.dimension = blocks.dimension_id
+        self.kelp = kelp
         self.end_packet: int | None = None
         self.after = None
         self.started = False
@@ -1170,7 +1184,7 @@ class _CollectionObservation:
         self.seen_drops = {_drop_identity(drop) for drop in entities.drops()}
         self.candidates = {}
         self.requested_drop_id = requested_drop_id
-        self.instances = {} if bind_drops or requested_drop_id is not None else None
+        self.instances = {} if bind_drops or requested_drop_id is not None or kelp else None
         self.pickups = {}
         self.storage_item_id: int | None = None
         self.storage_attempt: CollectionStorageResult | None = None
@@ -1186,6 +1200,17 @@ class _CollectionObservation:
         self.known_drops = {drop.runtime_id: drop for drop in self.entities.drops()}
         self.seen_drops.update(_drop_identity(drop) for drop in self.known_drops.values())
         self.started = True
+
+    def accept_kelp_update(self, update: BlockUpdate) -> bool:
+        # The mining waiter supplies a directly received update for the held cell and primary layer.
+        if not self.started or self.blocks._mining_epoch != self.epoch or self.blocks.dimension_id != self.dimension:
+            return False
+        current = self.blocks.observed_block_state(update.position)
+        if (current is None or current.runtime_id != update.runtime_id or current.name != "minecraft:water"
+                or current.properties != {"liquid_depth": 0}):
+            return False
+        self.after = self.blocks.observed_block(update.position)
+        return True
 
     def observe(self, raw) -> bool:
         protocol = self.blocks.packets.protocol
@@ -1217,7 +1242,7 @@ class _CollectionObservation:
         elif not self.started:
             return False
         elif packet_id in (b.UpdateBlockPacket.ID, b.UpdateSubChunkBlocksPacket.ID):
-            if self.after is None:
+            if self.after is None and not self.kelp:
                 current = self.blocks.observed_block(self.before.position)
                 if current is not None and current.is_air is True:
                     self.after = current
@@ -1255,6 +1280,9 @@ class _CollectionObservation:
         collectors.add(player_id)
 
     def pickup_candidates(self) -> tuple[EntityState, ...]:
+        if self.kelp:
+            return tuple(drop for drop in self.candidates.values()
+                         if drop.item_id == _KELP and drop.item_network_id and (drop.item_count or 0) > 0)
         requested = self.requested_drop_id
         if requested is None:
             return tuple(self.candidates.values())
@@ -1332,14 +1360,14 @@ class _CollectionObservation:
                     elif any(
                         other != identity and collector_id in players
                         and (source is None or source.item_network_id == drop.item_network_id
-                             or (self.requested_drop_id is not None and not source.item_network_id))
+                         or ((self.kelp or self.requested_drop_id is not None) and not source.item_network_id))
                         for other, (players, source) in self.pickups.items()
                     ):
                         status = "ambiguous_drop"
                     elif self.storage_pickup_confirmed or delta == drop.item_count:
                         status = "collected"
                         delta = drop.item_count
-                        if self.requested_drop_id is not None:
+                        if self.kelp or self.requested_drop_id is not None:
                             pickup_drop = drop
                     else:
                         status = "inventory_unconfirmed"
@@ -1376,7 +1404,8 @@ async def _observe_mined_block(
     prepare_start: Callable[[], None] | None = None,
     record: Callable[[BlockCollection], None] | None = None,
     store: _StoreForDrop | None = None,
-    search_radius: int = 8, requested_drop_id: int | None = None,
+    search_radius: int = 8, requested_drop_id: int | None = None, allow_kelp: bool = False,
+    on_pickup_movement: Callable[[bool], None] | None = None,
 ) -> BlockCollection:
     before = blocks.observed_block(position)
     if before is None or before.is_air is None:
@@ -1387,8 +1416,10 @@ async def _observe_mined_block(
     packets = blocks.packets
     b = packets.protocol.binding
     epoch = blocks._mining_epoch if epoch is None else epoch
+    state = blocks.observed_block_state(position) if allow_kelp and blocks.hashed_runtime_ids else None
+    kelp = state is not None and state.name == _KELP and state.properties == {"kelp_age": 0}
     observation = _CollectionObservation(
-        blocks, entities, before, epoch, bind_drops=store is not None, requested_drop_id=requested_drop_id,
+        blocks, entities, before, epoch, bind_drops=store is not None, requested_drop_id=requested_drop_id, kelp=kelp,
     )
     deadline = asyncio.timeout(timeout)
     watched_packets = (
@@ -1408,6 +1439,7 @@ async def _observe_mined_block(
         try:
             await blocks.mine_block(
                 position, face=face, timeout=timeout, before_start=observation.start, _prepare_start=prepare_start,
+                _accept_update=observation.accept_kelp_update if kelp else None,
             )
         except _BeforeStartRejected as error:
             return BlockCollection(position, error.status, before)
@@ -1455,12 +1487,17 @@ async def _observe_mined_block(
                 resolve = observation.live_drop if observation.storage_attempt is None else observation.nearby_drop
                 if current is not None and remaining_follow_ticks and not followed and resolve(drop) is not None:
                     followed = True
-                    await blocks.movement.follow_entity(
+                    if on_pickup_movement is not None:
+                        # Following can be interrupted before it reports how many frames moved.
+                        on_pickup_movement(True)
+                    moving_frames = await blocks.movement.follow_entity(
                         entities, current.runtime_id, ticks=remaining_follow_ticks,
                         stop_distance=0 if observation.storage_attempt is None else _PLAYER_HALF_WIDTH,
                         _resolve=lambda _: resolve(drop),
                         _clearance=None if observation.storage_attempt is None else blocks._flight_clearance,
                     )
+                    if on_pickup_movement is not None:
+                        on_pickup_movement(bool(moving_frames))
                     continue
             observation.changed.clear()
             await observation.changed.wait()

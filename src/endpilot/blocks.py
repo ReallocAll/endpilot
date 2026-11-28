@@ -2442,6 +2442,7 @@ class Blocks:
         replace_current: bool = False,
         before_start: Callable[[], None] | None = None,
         _prepare_start: Callable[[], None] | None = None,
+        _accept_update: Callable[[BlockUpdate], bool] | None = None,
     ) -> BlockUpdate:
         """Hold a server-authoritative break until a block update is observed.
 
@@ -2516,11 +2517,14 @@ class Blocks:
             loop = asyncio.get_running_loop()
             operation = _MiningOperation(epoch, loop.create_future(), loop.create_future())
             self._mining_operation = operation
-            return await self._mine_observed(position, face, budget.when(), before_start, operation, prepare_start)
+            return await self._mine_observed(
+                position, face, budget.when(), before_start, operation, prepare_start, _accept_update,
+            )
         finally:
             self._finish_mining_turn()
 
-    async def _mine_observed(self, position, face, deadline, before_start, operation, prepare_start) -> BlockUpdate:
+    async def _mine_observed(self, position, face, deadline, before_start, operation, prepare_start,
+                             accept_update) -> BlockUpdate:
         b = self.packets.protocol.binding
         target = MiningTarget(position, face)
         loop = asyncio.get_running_loop()
@@ -2546,12 +2550,13 @@ class Blocks:
             if operation.attempt is None or operation.interrupted.done():
                 return False
             packet = self.packets.protocol.decode(raw)
-            accepted = (
-                (int(packet.pos.x), int(packet.pos.y), int(packet.pos.z)) == position
-                and int(packet.layer) == 0
-                and (not self.hashed_runtime_ids
-                     or int(packet.runtime_id) == HASHED_AIR_RUNTIME_ID)
-            )
+            if (int(packet.pos.x), int(packet.pos.y), int(packet.pos.z)) != position or int(packet.layer) != 0:
+                return False
+            runtime_id = int(packet.runtime_id)
+            if accept_update is None:
+                accepted = not self.hashed_runtime_ids or runtime_id == HASHED_AIR_RUNTIME_ID
+            else:
+                accepted = accept_update(BlockUpdate(position, runtime_id, 0))
             if accepted:
                 # Settle the race in the packet observer, before a waiting task wakes.
                 operation.accepts_stop = False

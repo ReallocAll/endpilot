@@ -44,6 +44,9 @@ OAK_LOG_ITEM = 17
 MATURE_WHEAT = 1670228562
 WHEAT = 337
 WHEAT_SEEDS = 291
+KELP_BLOCK = 3657091594
+SOURCE_WATER = 1211861802
+KELP_ITEM = 385
 IRON_AXE = 446
 IRON_SWORD = 1201
 SHEARS = 1202
@@ -986,6 +989,209 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.observed_block(THIRD_TARGET).runtime_id, ORE)
         self.assertEqual(bot.inventory_count(DIRT), 2)
         self.assertTrue(self.wire.outgoing.empty())
+
+    async def kelp_bot(self):
+        bot = await self.public_bot(item_names={KELP_ITEM: "minecraft:kelp"})
+        await self.emit(self.block(KELP_BLOCK), self.block(KELP_BLOCK, position=SECOND_TARGET), self.slot(3))
+        return bot
+
+    async def test_kelp_batch_waits_for_owned_pickup_and_inventory_before_starting_next_target(self):
+        bot = await self.kelp_bot()
+        recover = self.enterContext(patch.object(bot._movement, "_acquire_recovery_stance",
+                                                 wraps=bot._movement._acquire_recovery_stance))
+        events = []
+        self.addCleanup(bot.subscribe_mining_events(events.append))
+        batch = asyncio.create_task(bot.collect_targets(
+            [TARGET, SECOND_TARGET], ticks=0, search_radius=0, timeout=1,
+        ))
+        for count, position in enumerate((TARGET, SECOND_TARGET), 1):
+            await self.expect_batch_start(position)
+            await self.emit(self.block(SOURCE_WATER, position=position),
+                            self.drop(100 + count, position=tuple(value + 0.5 for value in position), item_id=KELP_ITEM),
+                            self.take(100 + count))
+            self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+            self.assertFalse(batch.done())
+            self.assertTrue(self.wire.outgoing.empty())
+            await self.emit(self.slot(2, KELP_ITEM, count))
+
+        result = await batch
+        self.assertEqual([(step.status, step.block_after.runtime_id, step.block_after.is_air, step.inventory_delta,
+                           step.collector_id, step.pickup_drop.runtime_id) for step in result.results],
+                         [("collected", SOURCE_WATER, False, 1, PLAYER, n) for n in (101, 102)])
+        self.assertFalse(events)
+        self.assertEqual(bot.inventory_count(KELP_ITEM), 2)
+        self.assertTrue(self.wire.outgoing.empty())
+        recover.assert_not_awaited()
+
+    async def check_kelp_batch_handoff_after_pickup_movement(self, *, interrupt_follow):
+        bot = await self.kelp_bot()
+        follow_cancelled = asyncio.Event()
+        if interrupt_follow:
+            follow = bot._movement.follow_entity
+
+            async def hold_follow_result(*args, **kwargs):
+                try:
+                    await follow(*args, **(kwargs | {"ticks": 1}))
+                    await asyncio.Future()
+                finally:
+                    follow_cancelled.set()
+
+            self.enterContext(patch.object(bot._movement, "follow_entity", new=hold_follow_result))
+        batch = asyncio.create_task(bot.collect_targets(
+            [TARGET, SECOND_TARGET], ticks=0, search_radius=0, timeout=0.45 if interrupt_follow else 1,
+        ))
+        await self.expect_batch_start(TARGET)
+        self.wire.emit(self.block(SOURCE_WATER), self.drop(item_id=KELP_ITEM))
+        self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+        frame = await self.next_mixed_move()
+        b = self.b
+        await self.emit(self.take(), self.slot(2, KELP_ITEM, 1),
+                        b.ServerPlayerPostMovePositionPacket(pos=b.Vec3(x=-1.5, y=101.62, z=3.5)))
+        self.assertEqual(bot.inventory_count(KELP_ITEM), 1)
+        self.assertEqual(bot.movement_state.feet_position[0], -1.5)
+        if interrupt_follow:
+            self.assertFalse(follow_cancelled.is_set())
+            await asyncio.wait_for(follow_cancelled.wait(), 1)
+        with self.assertRaises(TimeoutError):
+            await self.expect_batch_start(SECOND_TARGET, timeout=0.15)
+        self.assertFalse(batch.done(), batch.result() if batch.done() else None)
+        await self.emit(b.CorrectPlayerMovePredictionPacket(
+            pos=self.pose().pos, pos_delta=b.Vec3(x=0, y=0, z=0), on_ground=True, tick=frame.client_tick + 1,
+        ))
+        await self.expect_batch_start(SECOND_TARGET)
+        self.wire.emit(self.block(SOURCE_WATER, position=SECOND_TARGET),
+                       self.drop(102, item_id=KELP_ITEM, position=(-2.5, 100.5, 4.5)),
+                       self.take(102), self.slot(2, KELP_ITEM, 2))
+        self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+        self.assertEqual([(r.position, r.status, r.inventory_delta, r.timed_out) for r in (await batch).results],
+                         [(TARGET, "collected", 1, interrupt_follow), (SECOND_TARGET, "collected", 1, False)])
+
+    async def test_kelp_batch_handoff_waits_for_grounded_correction_after_pickup_movement(self):
+        await self.check_kelp_batch_handoff_after_pickup_movement(interrupt_follow=False)
+
+    async def test_kelp_batch_handoff_recovers_when_pickup_is_confirmed_during_follow_deadline(self):
+        await self.check_kelp_batch_handoff_after_pickup_movement(interrupt_follow=True)
+
+    async def test_kelp_batch_handoff_skips_recovery_after_a_follow_reports_zero_movement(self):
+        bot = await self.kelp_bot()
+        followed = asyncio.Event()
+        recover = self.enterContext(patch.object(bot._movement, "_acquire_recovery_stance",
+                                                 wraps=bot._movement._acquire_recovery_stance))
+
+        async def no_movement(*args, **kwargs):
+            followed.set()
+            return 0
+
+        self.enterContext(patch.object(bot._movement, "follow_entity", new=no_movement))
+        batch = asyncio.create_task(bot.collect_targets(
+            [TARGET, SECOND_TARGET], ticks=0, search_radius=0, timeout=1,
+        ))
+        await self.expect_batch_start(TARGET)
+        self.wire.emit(self.block(SOURCE_WATER), self.drop(item_id=KELP_ITEM))
+        self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+        await asyncio.wait_for(followed.wait(), 1)
+        await self.emit(self.take(), self.slot(2, KELP_ITEM, 1))
+        await self.expect_batch_start(SECOND_TARGET)
+        self.wire.emit(self.block(SOURCE_WATER, position=SECOND_TARGET),
+                       self.drop(102, item_id=KELP_ITEM, position=(-2.5, 100.5, 4.5)),
+                       self.take(102), self.slot(2, KELP_ITEM, 2))
+        self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+        self.assertEqual([r.status for r in (await batch).results], ["collected", "collected"])
+        recover.assert_not_awaited()
+
+    async def test_kelp_batch_stops_when_the_matched_actor_is_picked_up_by_someone_else(self):
+        bot = await self.kelp_bot()
+        batch = asyncio.create_task(bot.collect_targets(
+            [TARGET, SECOND_TARGET], ticks=0, search_radius=0, timeout=1,
+        ))
+        await self.expect_batch_start(TARGET)
+        self.wire.emit(self.block(SOURCE_WATER), self.drop(item_id=KELP_ITEM), self.take(player=PLAYER + 1))
+        self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+        step, = (await batch).results
+        self.assertEqual((step.status, step.collector_id, step.inventory_delta), ("taken_by_other", PLAYER + 1, 0))
+        self.assertEqual(bot.observed_block(SECOND_TARGET).runtime_id, KELP_BLOCK)
+        self.assertTrue(self.wire.outgoing.empty())
+
+    async def test_kelp_water_alone_and_water_with_another_item_are_never_counted(self):
+        bot = await self.kelp_bot()
+        for extra in ((), (self.drop(), self.take(), self.slot(2, DIRT, 1))):
+            await self.emit(self.block(KELP_BLOCK))
+            batch = asyncio.create_task(bot.collect_targets(
+                [TARGET, SECOND_TARGET], ticks=0, search_radius=0, timeout=0.15,
+            ))
+            await self.expect_batch_start(TARGET)
+            self.wire.emit(self.block(SOURCE_WATER), self.block(SOURCE_WATER), *extra)
+            self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+            step, = (await batch).results
+            self.assertEqual((step.status, step.timed_out, step.pickup_confirmed), ("drop_unobserved", True, False))
+            self.assertEqual(step.block_after.runtime_id, SOURCE_WATER)
+            self.assertTrue(self.wire.outgoing.empty())
+
+    async def test_kelp_requires_a_direct_primary_layer_update_at_the_target(self):
+        bot = await self.kelp_bot()
+        task = asyncio.create_task(bot.collect_block(TARGET, ticks=0, search_radius=0, timeout=0.15))
+        await self.expect_batch_start(TARGET)
+        self.wire.emit(self.block(SOURCE_WATER, layer=1), self.block(SOURCE_WATER, position=SECOND_TARGET),
+                       self.block(1150386979),  # liquid_depth=1
+                       self.drop(item_id=KELP_ITEM), self.take(), self.slot(2, KELP_ITEM, 1))
+        result = await task
+        self.assertEqual((result.status, result.block_after, result.pickup_confirmed), ("break_unconfirmed", None, False))
+        self.assertTrue(result.timed_out)
+
+    async def test_kelp_that_changes_before_start_sends_no_mining_frame(self):
+        bot = await self.kelp_bot()
+        async with bot._blocks._mining_lock:
+            batch = asyncio.create_task(bot.collect_targets(
+                [TARGET, SECOND_TARGET], ticks=0, search_radius=0, timeout=1,
+            ))
+            equipment = await asyncio.wait_for(self.wire.outgoing.get(), 1)
+            self.assertIsInstance(equipment, self.b.MobEquipmentPacket)
+            await self.emit(self.block(SOURCE_WATER), self.block(SOURCE_WATER))
+        step, = (await batch).results
+        self.assertEqual((step.status, step.block_after, step.pickup_confirmed), ("target_changed", None, False))
+        self.assertTrue(self.wire.outgoing.empty())
+
+    async def test_kelp_age_one_with_source_water_and_pickup_keeps_the_ordinary_wait(self):
+        bot = await self.kelp_bot()
+        await self.emit(self.block(3595616771))  # kelp_age=1
+        task = asyncio.create_task(bot.collect_block(TARGET, ticks=0, search_radius=0, timeout=0.15))
+        await self.expect_batch_start(TARGET)
+        self.wire.emit(self.block(SOURCE_WATER), self.drop(item_id=KELP_ITEM), self.take(), self.slot(2, KELP_ITEM, 1))
+        result = await task
+        self.assertEqual((result.status, result.block_after, result.pickup_confirmed), ("break_unconfirmed", None, False))
+        self.assertTrue(result.timed_out)
+
+    async def test_kelp_cancellation_after_source_water_keeps_unconfirmed_pickup_progress(self):
+        bot = await self.kelp_bot()
+        batch = asyncio.create_task(bot.collect_targets(
+            [TARGET, SECOND_TARGET], ticks=0, search_radius=0, timeout=1,
+        ))
+        await self.expect_batch_start(TARGET)
+        self.wire.emit(self.block(SOURCE_WATER))
+        self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+        batch.cancel()
+        with self.assertRaises(asyncio.CancelledError) as interruption:
+            await batch
+        progress = interruption.exception.collection_progress
+        self.assertEqual(progress.results, ())
+        self.assertEqual((progress.active.status, progress.active.block_after.runtime_id, progress.active.pickup_confirmed),
+                         ("drop_unobserved", SOURCE_WATER, False))
+        self.assertTrue(self.wire.outgoing.empty())
+
+    async def test_public_mining_on_kelp_still_requires_air_and_emits_only_air_completion(self):
+        bot = await self.kelp_bot()
+        events = []
+        self.addCleanup(bot.subscribe_mining_events(events.append))
+        task = asyncio.create_task(bot.mine_block(TARGET, face=4, timeout=1))
+        await self.expect_batch_start(TARGET)
+        await self.emit(self.block(SOURCE_WATER))
+        self.assertFalse(task.done())
+        self.assertFalse(events)
+        await self.emit(self.block(HASHED_AIR_RUNTIME_ID))
+        self.assertEqual((await task).runtime_id, HASHED_AIR_RUNTIME_ID)
+        self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+        event, = events
+        self.assertEqual((event.kind, event.block.runtime_id), ("completed", HASHED_AIR_RUNTIME_ID))
 
     async def refill_bot(self, *, chest=REFILL_CHEST, additional_chests=(), item_names=None):
         bot = await self.public_bot(item_names=item_names)

@@ -127,6 +127,13 @@ settings, as in `collect_block`. The first result with a status other than
 results of the attempted targets. When an exception interrupts collection,
 read `collection_progress` on the original exception for any known progress.
 
+On protocol 2225 with hashed block states, `collect_block` and `collect_targets`
+can collect observed kelp with `kelp_age=0` when the same cell becomes
+main-layer source water. The SDK still requires a matching kelp drop, pickup
+by this player, and a confirmed main-inventory gain before reporting `collected`.
+In this case `block_after` describes the water. `mine_block` on a hashed world
+and completed mining events still require observed main-layer air.
+
 Pass a fresh `CollectionTargetQueue` as `additions` to append targets while
 `collect_targets` is active. Call `additions.extend(positions)` synchronously
 on the same event loop. The returned tuple contains the newly admitted
