@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from math import isfinite
 import re
 import secrets
+from typing import Literal
 import uuid
 
 from bedrock_protocol import CommandBlockMode, DecodeError, TextPacketType, nbt
@@ -59,6 +60,15 @@ type _EnumRef = tuple[str, ...] | int
 type _CompletionPrefix = tuple[_EnumRef | None, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _ChainedOverload:
+    parameters: tuple[_EnumRef, ...]
+    continuation: int | Literal["command"] | None
+
+
+type _ChainedGroups = dict[int, tuple[_ChainedOverload, ...]]
+
+
 @dataclass(slots=True)
 class _CommandAdvertisement:
     catalog: CommandCatalog
@@ -66,6 +76,7 @@ class _CommandAdvertisement:
     soft_enums: list[tuple[str, tuple[str, ...]]]
     player_target_commands: set[str]
     scoreboard_player_overloads: dict[str, list[_CompletionPrefix]]
+    chained_overloads: dict[str, list[_ChainedGroups]]
 
     def enum_values(self, ref: _EnumRef) -> tuple[str, ...]:
         return self.soft_enums[ref][1] if isinstance(ref, int) else ref
@@ -74,6 +85,31 @@ class _CommandAdvertisement:
         if ref is None:
             return all(character.isalnum() or character == "_" for character in argument)
         return argument in self.enum_values(ref)
+
+    def complete_chained(self, name: str, arguments: list[str], prefix: str) -> Iterable[str]:
+        end = len(arguments)
+        for groups in self.chained_overloads.get(name, ()):
+            pending = [(0, overload) for group in reversed(groups) for overload in reversed(groups[group])]
+            reached = {(0, group) for group in groups}
+            while pending:
+                start, overload = pending.pop()
+                for position, ref in enumerate(overload.parameters, start):
+                    values = self.enum_values(ref)
+                    if position == end:
+                        yield from (value for value in values if value.startswith(prefix))
+                        break
+                    if arguments[position] not in values:
+                        break
+                else:
+                    position = start + len(overload.parameters)
+                    continuation = overload.continuation
+                    if isinstance(continuation, int):
+                        state = (position, continuation)
+                        if state not in reached and continuation in groups:
+                            reached.add(state)
+                            pending.extend((position, branch) for branch in reversed(groups[continuation]))
+                    elif continuation == "command" and position == end and not prefix.startswith("/"):
+                        yield from _command_names(self.catalog, prefix)
 
     def complete_quoted_scoreboard_target(
         self, name: str, text: str, player_names: Iterable[str],
@@ -127,23 +163,72 @@ class _CommandAdvertisement:
             self.soft_enums[index] = (name, updated)
 
 
+def _parameter_enum(symbol: int, hard_enums: tuple[tuple[str, ...], ...], soft_enum_count: int) -> _EnumRef | None:
+    # Command registry enum symbols use the low 20 bits for the index.
+    kind, index = symbol & 0xFFF00000, symbol & 0xFFFFF
+    if kind == 0x00300000 and index < len(hard_enums):
+        return hard_enums[index]
+    if kind == 0x04100000 and index < soft_enum_count:
+        return index
+    return None
+
+
 def _completion_prefix(params, hard_enums: tuple[tuple[str, ...], ...], soft_enum_count: int) -> _CompletionPrefix:
     result = []
     for param in params:
-        symbol = param.parse_symbol
-        # Command registry enum symbols use the low 20 bits for the index.
-        kind, index = symbol & 0xFFF00000, symbol & 0xFFFFF
-        if kind == 0x00300000 and index < len(hard_enums):
-            result.append(hard_enums[index])
-        elif kind == 0x04100000 and index < soft_enum_count:
-            result.append(index)
-        elif symbol == 0x0010000A and not param.optional:
+        if (ref := _parameter_enum(param.parse_symbol, hard_enums, soft_enum_count)) is not None:
+            result.append(ref)
+        elif param.parse_symbol == 0x0010000A and not param.optional:
             # The Target grammar also accepts selectors and quoted names.
             result.append(None)
         else:
             # Later parameters cannot be reached through an unsupported parameter.
             break
     return tuple(result)
+
+
+def _chained_groups(packet, record, hard_enums, soft_enum_count: int) -> _ChainedGroups:
+    groups = {}
+    for index in dict.fromkeys(record.chained_subcommand_indexes):
+        if not 0 <= index < len(packet.chained_subcommands):
+            continue
+        values = packet.chained_subcommand_values
+        by_enum = {}
+        for relation in packet.chained_subcommands[index].values:
+            value_index = relation.sub_command_first_value
+            if 0 <= value_index < len(values):
+                by_enum.setdefault(relation.sub_command_second_value, set()).add(values[value_index])
+
+        overloads = []
+        for overload in record.overloads:
+            if not overload.is_chaining or not overload.params:
+                continue
+            first, *rest = overload.params
+            symbol = first.parse_symbol
+            enum_values = _parameter_enum(symbol, hard_enums, soft_enum_count)
+            if first.optional or not isinstance(enum_values, tuple):
+                continue
+            allowed = by_enum.get(symbol & 0xFFFFF, ())
+            first_values = tuple(value for value in enum_values if value in allowed)
+            if not first_values:
+                continue
+            parameters = [first_values]
+            continuation = None
+            for position, param in enumerate(rest):
+                symbol = param.parse_symbol
+                if (ref := _parameter_enum(symbol, hard_enums, soft_enum_count)) is not None:
+                    parameters.append(ref)
+                    continue
+                if position == len(rest) - 1:
+                    if symbol & 0xFFF00000 == 0x08100000:
+                        continuation = symbol & 0xFFFFF
+                    elif symbol == 0x0010005A:  # Protocol 2225's embedded command parameter.
+                        continuation = "command"
+                break
+            overloads.append(_ChainedOverload(tuple(parameters), continuation))
+        if overloads:
+            groups[index] = tuple(overloads)
+    return groups
 
 
 def _command_advertisement(packet) -> _CommandAdvertisement:
@@ -157,6 +242,7 @@ def _command_advertisement(packet) -> _CommandAdvertisement:
     overloads = {}
     player_target_commands = set()
     scoreboard_player_overloads = {}
+    chained_overloads = {}
     for record in packet.commands:
         alias_enum = record.alias_enum
         aliases = hard_enums[alias_enum] if 0 <= alias_enum < len(hard_enums) else ()
@@ -173,7 +259,8 @@ def _command_advertisement(packet) -> _CommandAdvertisement:
             if not overload.is_chaining
             and (prefix := _completion_prefix(overload.params, hard_enums, len(soft_enums)))
         )
-        if prefixes:
+        groups = _chained_groups(packet, record, hard_enums, len(soft_enums))
+        if prefixes or groups:
             scoreboard_targets = tuple(
                 prefix for prefix in prefixes
                 if record.name == "scoreboard" and len(prefix) >= 3 and prefix[2] is None
@@ -181,12 +268,15 @@ def _command_advertisement(packet) -> _CommandAdvertisement:
             )
             for name in dict.fromkeys((record.name, *aliases)):
                 if name:
-                    overloads.setdefault(name, []).extend(prefixes)
+                    if prefixes:
+                        overloads.setdefault(name, []).extend(prefixes)
                     if scoreboard_targets:
                         scoreboard_player_overloads.setdefault(name, []).extend(scoreboard_targets)
+                    if groups:
+                        chained_overloads.setdefault(name, []).append(groups)
     return _CommandAdvertisement(
         CommandCatalog(tuple(commands)), {name: tuple(items) for name, items in overloads.items()}, soft_enums,
-        player_target_commands, scoreboard_player_overloads,
+        player_target_commands, scoreboard_player_overloads, chained_overloads,
     )
 
 
@@ -361,6 +451,8 @@ class Commands:
                     matches.extend(_player_tokens(target[1:], player_names))
             elif position == 0 and target == prefix:
                 matches.extend(_player_tokens(prefix, player_names))
+        if start == end - len(prefix):
+            matches.extend(advertisement.complete_chained(name, arguments, prefix))
         return CommandCompletion(start, end, tuple(dict.fromkeys(matches)))
 
     def _on_packet(self, raw: RawPacket) -> None:

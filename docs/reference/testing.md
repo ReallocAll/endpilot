@@ -79,6 +79,13 @@ completion uses the objective enum advertised for that overload. Soft enum
 updates become visible in subsequent queries. Objective completion also supports
 unquoted, single-word player names.
 
+For advertised command chains, completion follows the published subcommand
+relationships and enum parameters. On a server that advertises `/execute`,
+`/execute in n` can return `nether`, `/execute in overworld r` can return
+`rotated` and `run`, and `/execute run sa` can include `say` from the
+advertised command names. Completion stops along a branch when an earlier argument
+requires unsupported parsing, such as a target selector or coordinates.
+
 `bot.complete_command_with_span(text)` returns an immutable
 `endpilot.commands.CommandCompletion` with `start`, `end`, and `tokens`.
 Use `text[:result.start] + token + text[result.end:]` to apply a candidate.

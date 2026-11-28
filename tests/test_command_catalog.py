@@ -444,6 +444,78 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.complete_command("/configure choose Another "), ("live", "shared"))
         self.assertEqual(self.bot.complete_command("/configure choose @s "), ())
 
+    async def test_chained_completion_uses_only_declared_groups_and_live_references(self):
+        b = self.b
+        packet = b.AvailableCommandsPacket
+        names = ("route", "pick", "phantom", "finish", "loop", "stop", "opaque", "hidden", "speak")
+        hard = {name: 0x00300000 + index for index, name in enumerate(names)}
+        soft, embedded, target = 0x04100000, 0x0010005A, 0x00100008
+
+        def group(name, members):
+            return packet.ChainedSubcommandData(name=name, values=[
+                packet.ChainedSubcommandRelationship(sub_command_first_value=names.index(value),
+                                                     sub_command_second_value=names.index(enum))
+                for value, enum in members
+            ])
+
+        def advertise(order, alias, initial):
+            indexes = {name: order.index(name) for name in order}
+            chain = {name: 0x08100000 + index for name, index in indexes.items()}
+            groups = {
+                "entry": group("entry", [(name, name) for name in ("pick", "stop", "opaque")] + [("phantom", "pick")]),
+                "next": group("next", [("finish", "finish"), ("loop", "loop")]),
+                "decoy": group("decoy", [("hidden", "hidden")]),
+            }
+            overloads = [
+                self.overload(hard["pick"], soft, chain["next"], chaining=True),
+                self.overload(hard["stop"], chain["decoy"], chaining=True),
+                self.overload(hard["opaque"], target, chain["next"], chaining=True),
+                self.overload(hard["phantom"], embedded, chaining=True),
+                self.overload(hard["finish"], embedded, chaining=True),
+                self.overload(hard["loop"], chain["next"], chaining=True),
+                self.overload(hard["hidden"], embedded, chaining=True),
+            ]
+            return packet(
+                enum_values=(*names, alias), chained_subcommand_values=names,
+                enums=[packet.EnumData(name=name, values=(index,) if name != "route" else (len(names),))
+                       for index, name in enumerate(names)],
+                chained_subcommands=[groups[name] for name in order],
+                soft_enums=[packet.SoftEnumData(name="Routes", values=initial)],
+                commands=[
+                    packet.CommandData(name="route", alias_enum=0, overloads=overloads,
+                                       chained_subcommand_indexes=(indexes["entry"], 100, indexes["next"])),
+                    packet.CommandData(name="unlinked", alias_enum=-1, overloads=overloads),
+                    packet.CommandData(name="say", alias_enum=names.index("speak")),
+                ],
+            )
+
+        await self.join(advertise(("decoy", "entry", "next"), "nav", ("ridge", "river")), enabled=False)
+
+        def query(text, prefix, expected):
+            with self.subTest(text=text[:125]):
+                sent = list(self.wire.sent)
+                self.assertEqual(self.bot.complete_command(text), expected)
+                self.assertEqual(self.bot.complete_command_with_span(text),
+                                 CommandCompletion(len(text) - len(prefix), len(text), expected))
+                self.assertEqual(self.wire.sent, sent)
+
+        query(" \t/nav pick ri", "ri", ("ridge", "river"))
+        query("nav pick ridge ", "", ("finish", "loop"))
+        query("nav pick ridge loop finish s", "s", ("say", "speak"))
+        query("nav pick ridge " + "loop " * 1500 + "f", "f", ("finish",))
+        for text in ("nav ph", "nav h", "unlinked pick ri", "nav stop h", "nav opaque @a[ f",
+                     "nav opaque Player f", "nav pick unknown f", "nav finish say x"):
+            query(text, text.split()[-1], ())
+
+        await self.deliver(b.UpdateSoftEnumPacket(enum_name="Routes", type=b.SoftEnumUpdateType.REMOVE,
+                                                  values=("ridge",)))
+        query("nav pick ridge f", "f", ())
+        query("nav pick river f", "f", ("finish",))
+        await self.deliver(advertise(("next", "decoy", "entry"), "way", ("harbor",)))
+        query("nav pick river f", "f", ())
+        query("way pick river f", "f", ())
+        query("way pick harbor f", "f", ("finish",))
+
     async def test_soft_enum_updates_follow_catalog_and_spawn_in_wire_order(self):
         packet = self.b.AvailableCommandsPacket
         enum_name = "ScoreboardObjectives"
