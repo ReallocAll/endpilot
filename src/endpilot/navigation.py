@@ -4,7 +4,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from fractions import Fraction
 from heapq import heappop, heappush
-from itertools import count
 import math
 from typing import Literal
 
@@ -590,6 +589,28 @@ def _block_face_cells(position: Cell):
         yield x + dx, y, z + dz
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class _RouteRank:
+    cost: Fraction
+    parent: "_RouteRank | None"
+    move: int
+
+    def __lt__(self, other: "_RouteRank") -> bool:
+        # Dijkstra enqueues equal-cost routes in predecessor settlement
+        # order, then move order. Walk linked ranks without recursion.
+        ordered = False
+        left, right = self, other
+        while left is not right:
+            if left.cost != right.cost:
+                return left.cost < right.cost
+            if left.move != right.move:
+                ordered = left.move < right.move
+            if left.parent is None or right.parent is None:
+                break
+            left, right = left.parent, right.parent
+        return ordered
+
+
 class _StandingGraph:
     def __init__(self, blocks, start: Cell, rules: NavigationRules, *, allow_vertical: bool,
                  allow_gap: bool = False, allow_stone_ledge_drop: bool = False, allow_ladder: bool = False,
@@ -807,9 +828,14 @@ class _StandingGraph:
         if self.allow_ladder:
             steps.extend(((4, _LADDER_STRIDE, 4 * up), (6, _LADDER_STRIDE, 6 * up)))
             steps.extend((-height, _LADDER_STRIDE, height * down) for height in _LADDER_DESCENT_HEIGHTS)
-        order = count()
         uncertain = stance is None
         water_steps = (*steps, (0, _WATER_STRIDE, _WATER_STRIDE * walk))
+        if isinstance(goal.goal, FootGoal):
+            goal_xz = (goal.goal.position[0], goal.goal.position[2])
+        elif isinstance(goal.goal, XZGoal):
+            goal_xz = goal.goal.position
+        else:
+            goal_xz = None
         searches = [(False, False)]
         if self.allow_water:
             searches.append((False, True))
@@ -821,12 +847,24 @@ class _StandingGraph:
                 continue
             if optimistic and not uncertain:
                 break
-            queue = [(Fraction(0), next(order), start)]
+            moves = water_steps if water else steps
+            # Each edge covers its horizontal stride along one axis. The
+            # cheapest cost per block is a lower bound even for longer moves
+            # and custom costs; ignoring elevation cannot overestimate.
+            cost_per_block = min(cost / stride for _, stride, cost in moves) if goal_xz is not None else 0
+
+            def lower_bound(cell):
+                if goal_xz is None:
+                    return 0
+                return cost_per_block * (abs(cell[0] - goal_xz[0]) + abs(cell[2] - goal_xz[1]))
+
+            start_rank = _RouteRank(Fraction(0), None, -1)
+            queue = [(lower_bound(start), start_rank, start)]
             previous = {start: None}
-            distances = {start: Fraction(0)}
+            ranks = {start: start_rank}
             while queue:
-                distance, _, cell = heappop(queue)
-                if distance != distances[cell]:
+                _, rank, cell = heappop(queue)
+                if rank is not ranks[cell]:
                     continue
                 if (limit is not None and expanded >= limit) or (expired is not None and expired()):
                     return NavigationPlan(*args, "budget", expanded=expanded)
@@ -845,21 +883,25 @@ class _StandingGraph:
                     while cell is not None:
                         path.append(cell)
                         cell = previous[cell]
-                    return NavigationPlan(*args, "found", tuple(reversed(path)), faces, distance, expanded)
+                    return NavigationPlan(*args, "found", tuple(reversed(path)), faces, rank.cost, expanded)
                 x, y, z = cell
-                for dx, dz in _HORIZONTAL_STEPS:
-                    for dy, stride, cost in water_steps if water else steps:
+                for i, (dx, dz) in enumerate(_HORIZONTAL_STEPS):
+                    for j, (dy, stride, cost) in enumerate(moves):
                         neighbor = (x + stride * dx, y + dy, z + stride * dz)
                         if dy == 1 and (cell, neighbor) in used_ascents:
                             continue
-                        candidate = distance + cost
-                        if neighbor in distances and candidate >= distances[neighbor]:
+                        candidate = rank.cost + cost
+                        old_rank = ranks.get(neighbor)
+                        if old_rank is not None and candidate > old_rank.cost:
+                            continue
+                        next_rank = _RouteRank(candidate, rank, i * len(moves) + j)
+                        if old_rank is not None and not next_rank < old_rank:
                             continue
                         edge = self.edge(cell, neighbor)
                         uncertain |= edge is None
                         if edge is False or (edge is None and not optimistic):
                             continue
                         previous[neighbor] = cell
-                        distances[neighbor] = candidate
-                        heappush(queue, (candidate, next(order), neighbor))
+                        ranks[neighbor] = next_rank
+                        heappush(queue, (candidate + lower_bound(neighbor), next_rank, neighbor))
         return NavigationPlan(*args, "unreachable", expanded=expanded)
