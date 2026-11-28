@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 import unittest
 from unittest.mock import patch
 
-from endpilot import CreativeArmorClearResult, CreativeCraftingGridClearResult
+from endpilot import CreativeArmorClearResult, CreativeCraftingGridClearResult, CreativeOffhandClearResult
 from endpilot.protocol import RawPacket
 
 import test_creative_inventory as creative
@@ -137,6 +137,44 @@ class CreativeGridClearTests(unittest.IsolatedAsyncioTestCase):
                          [(28, "cleared"), (29, "already_empty"), (30, "rejected"), (31, "already_empty")])
         self.assertFalse(result.complete)
         self.assertEqual(changes, [])
+        self.assertTrue(self.transport.sent.empty())
+
+    async def test_offhand_is_last_and_partial_progress_retains_all_selected_domains(self):
+        offhand = "OFFHAND_CONTAINER"
+        await self.ready(self.observed_slot(5, 7), self.item_slot("OFFHAND", 0, 99), self.item_slot("ARMOR", 0, 25),
+                         *(self.item_slot("ARMOR", i, None) for i in (1, 2, 3)))
+        task = asyncio.create_task(self.bot.clear_creative_inventory(
+            [5, 0], include_armor=True, include_crafting_grid=True, include_offhand=True,
+        ))
+        main = await self.request_for(task)
+        self.check_action(main, "DestroyActionData", PLAYER, 5, 22, 3)
+        await self.deliver(self.response(main, (PLAYER, 5, 0, None)))
+        take = await self.request_for(task)
+        self.check_action(take, "TakeActionData", "ARMOR_CONTAINER", 0, 25)
+        await self.deliver(self.transfer_reply(take))
+        armor = await self.request_for(task)
+        self.check_action(armor, "DestroyActionData", PLAYER, 0, 51)
+        await self.deliver(self.response(armor, (PLAYER, 0, 0, None)))
+        grid = await self.request_for(task)
+        self.check_action(grid, "DestroyActionData", GRID, 28, 22, 3)
+        await self.deliver(self.response(grid, result="ERROR"))
+        hand = await self.request_for(task)
+        self.check_action(hand, "DestroyActionData", offhand, 1, 99)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError) as caught:
+            await task
+        progress = caught.exception.creative_progress
+        result = progress.clear_result
+        self.assertIs(type(result), CreativeOffhandClearResult)
+        self.assertEqual([(row.slot, row.status) for row in result.slots], [(5, "cleared"), (0, "already_empty")])
+        self.assertEqual([row.status for row in result.armor], ["cleared"] + ["already_empty"] * 3)
+        self.assertEqual([row.status for row in result.crafting_grid], ["rejected", "already_empty", "unknown", "already_empty"])
+        self.assertEqual((result.offhand.slot, result.offhand.status, result.complete), (1, "unconfirmed", False))
+        self.assertEqual([(row.slot, row.action, row.submitted) for row in progress.requests], [
+            (5, "destroy", True), (0, "take", True), (0, "destroy", True), (28, "destroy_grid", True),
+            (1, "destroy_offhand", True),
+        ])
+        self.assertEqual(self.bot.inventory_slots[1].id, 7)
         self.assertTrue(self.transport.sent.empty())
 
     async def test_success_requires_matching_grid_evidence_and_preserves_trusted_replacement(self):

@@ -569,7 +569,7 @@ Pass `include_armor=True` to clear head, chest, legs and feet after the selected
 main inventory slots. Pass `[]` to select armor only. Each equipped piece is
 moved to a confirmed empty main inventory slot, which may be outside the
 selection. The server's receipt must identify that moved stack before the SDK
-destroys it. The operation leaves the offhand untouched.
+destroys it. Clearing the offhand requires a separate opt-in.
 
 With this option, `result.armor` reports the four armor outcomes in order.
 `result.slots` still reports the selected main inventory slots. Each armor
@@ -594,14 +594,29 @@ requires each selected grid slot to be observed empty. If a planned grid
 destroy reaches the write with a changed slot or a request already in flight
 for that slot, it raises `RuntimeError` before sending.
 
+Pass `include_offhand=True` to check the offhand after the selected main
+inventory, armor and crafting slots. Use
+`await bot.clear_creative_inventory(slots=(), include_offhand=True)` for just
+the offhand. `CreativeOffhandClearResult.offhand` reports the native request
+slot 1 separately from `result.slots`, with the same statuses and verdict as
+the other single-slot results. Unselected armor and crafting results are
+empty tuples. The SDK destroys the latest fully observed offhand stack in
+one request, directly in the offhand. A confirmed empty or unobserved
+offhand requires no request. `result.complete` also requires the offhand to
+be confirmed empty. The offhand requires a current personal inventory window
+on protocol 2225. The SDK rechecks that window and the bulk clear's deadline
+at submission. A clear requires both the matching zero-quantity verdict
+and a full server observation of the empty offhand by return. A success
+verdict without that evidence reports `"unconfirmed"`.
+
 Timeout, disconnect and other interruptions of a started fill or bulk clear
 preserve the original exception. Read `error.creative_progress.requests` for
 the slot, action, request ID, submission and any confirmed verdict of each
 prepared request. `submitted` is `True` after a transport send or server
 verdict, `False` before any transport attempt, or `None` when a transport
 attempt began without confirmation. Grid destroy requests use the
-`"destroy_grid"` action to distinguish them from main inventory slots with
-the same number. A step absent from the list was never
+`"destroy_grid"` action and offhand destroy requests use `"destroy_offhand"`
+to identify their slots independently of the main inventory. A step absent from the list was never
 prepared. An interrupted bulk clear also includes `creative_progress.clear_result`
 with partial slot results and pending slots. Use these results and reconcile
 the current inventory before retrying an interrupted operation.

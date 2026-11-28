@@ -2072,7 +2072,7 @@ class Bot:
 
     async def clear_creative_inventory(
         self, slots: Iterable[int] | None = None, *, include_armor: bool = False,
-        include_crafting_grid: bool = False, timeout: float = 15,
+        include_crafting_grid: bool = False, include_offhand: bool = False, timeout: float = 15,
     ) -> CreativeClearResult:
         """Clear selected observed slots, defaulting to all main inventory slots.
 
@@ -2080,12 +2080,15 @@ class Bot:
         four additional results report armor clearing after the main inventory.
         With include_crafting_grid, four results report the personal crafting
         grid (slots 28–31) after the main inventory and any selected armor.
+        With include_offhand, the separate offhand result is checked last.
+        Pass slots=() to select just the offhand.
         If interrupted, the original exception's creative_progress carries the
         partial result.
         """
         return await self._require_creative_inventory().clear_inventory(
             slots, include_armor=include_armor, timeout=timeout,
             crafting=self._recipes if include_crafting_grid else None,
+            include_offhand=include_offhand,
         )
 
     @property

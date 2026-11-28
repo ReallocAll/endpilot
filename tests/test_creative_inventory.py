@@ -3,8 +3,8 @@ from dataclasses import replace
 import unittest
 from unittest.mock import patch
 
-from endpilot import Bot, CreativeArmorClearResult, CreativeClearResult
-from endpilot.protocol import read_batch
+from endpilot import Bot, CreativeArmorClearResult, CreativeClearResult, CreativeOffhandClearResult
+from endpilot.protocol import RawPacket, read_batch
 
 from test_boss_bars import BatchTransport
 
@@ -203,6 +203,237 @@ class CreativeInventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.complete)
         self.assertEqual(self.bot.offhand_item.net_id_variant, 99)
         self.assertTrue(self.transport.sent.empty())
+
+    def offhand_reply(self, request, result="SUCCESS", *, domain="OFFHAND_CONTAINER", amount=0, net_id=None):
+        b = self.b
+        return b.ItemStackResponsePacket(responses=[b.ItemStackResponseInfo(
+            client_request_id=request.client_request_id, result=b.ItemStackNetResult[result],
+            containers=[b.ItemStackResponseContainerInfo(
+                full_container_name=b.FullContainerName(name=b.ContainerEnumName[domain]),
+                slots=[b.ItemStackResponseSlotInfo(
+                    requested_slot=1, slot=1, amount=amount,
+                    item_stack_net_id=None if net_id is None else b.ItemStackNetId(raw_id=net_id),
+                )],
+            )] if result == "SUCCESS" else None,
+        )])
+
+    def clear_offhand(self, **kwargs):
+        return self.bot.clear_creative_inventory(slots=(), include_offhand=True, **kwargs)
+
+    async def test_offhand_requires_the_players_own_inventory_window(self):
+        await self.join(self.mode.CREATIVE)
+        foreign = self.open()
+        foreign.entity_unique_id = 99
+        await self.deliver(foreign, self.item_slot("OFFHAND", 0, 99))
+        self.assertIs(type(await self.bot.clear_creative_inventory(())), CreativeClearResult)
+        with self.assertRaisesRegex(RuntimeError, "own inventory window") as caught:
+            await self.clear_offhand(timeout=0.05)
+        progress = caught.exception.creative_progress
+        self.assertEqual(progress.requests, ())
+        self.assertEqual(progress.clear_result.offhand.status, "pending")
+        self.assertEqual(self.bot.offhand_item.net_id_variant, 99)
+        self.assertTrue(self.transport.sent.empty())
+
+    async def test_offhand_zero_timeout_expires_before_preparing_destroy(self):
+        await self.join(self.mode.CREATIVE)
+        await self.deliver(self.open(), self.item_slot("OFFHAND", 0, 99))
+        with self.assertRaises(TimeoutError) as caught:
+            await self.clear_offhand(timeout=0)
+        progress = caught.exception.creative_progress
+        self.assertEqual(progress.requests, ())
+        self.assertEqual(progress.clear_result.offhand.status, "pending")
+        self.assertEqual(self.bot.offhand_item.net_id_variant, 99)
+        self.assertTrue(self.transport.sent.empty())
+
+    async def test_offhand_write_deadline_preserves_earlier_main_confirmation(self):
+        await self.join(self.mode.CREATIVE)
+        await self.deliver(self.open(), self.observed_slot(5, 7), self.item_slot("OFFHAND", 0, 99))
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        start = clock()
+        elapsed = 0
+        send = self.bot.packets.send
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def write(packet, **kwargs):
+            if isinstance(packet, self.b.ItemStackRequestPacket) and packet.requests[0].actions[0].source.slot == 1:
+                entered.set()
+                await release.wait()
+                # Reach the write hook after expiry while the timer callback is still pending.
+                with patch.object(loop, "time", return_value=start + 31):
+                    await send(packet, **kwargs)
+            else:
+                await send(packet, **kwargs)
+
+        with patch.object(self.bot.packets, "send", write), patch.object(loop, "time", lambda: clock() + elapsed):
+            pending = asyncio.create_task(self.bot.clear_creative_inventory((5,), include_offhand=True, timeout=30))
+            try:
+                main = await self.request()
+                elapsed = 20
+                await self.deliver(self.reply(main, 0, slot=5))
+                await asyncio.wait_for(entered.wait(), 1)
+                release.set()
+                with self.assertRaises(TimeoutError) as caught:
+                    await asyncio.wait_for(pending, 1)
+            finally:
+                release.set()
+        self.assertTrue(self.transport.sent.empty())
+        progress = caught.exception.creative_progress
+        self.assertEqual([(step.action, step.submitted) for step in progress.requests], [("destroy", True), ("destroy_offhand", False)])
+        self.assertEqual(progress.clear_result.slots[0].status, "cleared")
+        self.assertEqual(progress.clear_result.offhand.status, "unconfirmed")
+        self.assertEqual(self.bot.offhand_item.net_id_variant, 99)
+
+    async def test_offhand_only_distinguishes_empty_unknown_and_full_descriptor(self):
+        await self.join(self.mode.CREATIVE)
+        await self.deliver(self.open(), self.observed_slot(1, 7), self.item_slot("ARMOR", 0, 25))
+        result = await self.clear_offhand()
+        self.assertIs(type(result), CreativeOffhandClearResult)
+        self.assertEqual((result.slots, result.armor, result.crafting_grid, result.offhand.status, result.complete),
+                         ((), (), (), "unknown", False))
+        await self.deliver(self.item_slot("OFFHAND", 0, None))
+        result = await self.clear_offhand()
+        self.assertEqual((result.offhand.slot, result.offhand.status, result.complete), (1, "already_empty", True))
+        self.assertTrue(self.transport.sent.empty())
+
+        stocked = self.item_slot("OFFHAND", 0, 99)
+        stocked.item.stack_size = 16
+        await self.deliver(stocked)
+        pending = asyncio.create_task(self.clear_offhand(timeout=1))
+        request = await self.request()
+        self.check_armor_action(request, "DestroyActionData", "OFFHAND_CONTAINER", 1, 99, 16)
+        await self.deliver(self.item_slot("OFFHAND", 0, None), self.offhand_reply(request))
+        result = await pending
+        self.assertEqual((result.offhand.status, result.complete), ("cleared", True))
+        self.assertEqual(result.offhand.verdict.client_request_id.raw_id, request.client_request_id.raw_id)
+        self.assertEqual(self.bot.inventory_slots[1].stack_size, 3)
+        self.assertEqual(self.bot.armor_slots[0].net_id_variant, 25)
+        self.assertTrue(self.transport.sent.empty())
+
+    async def test_offhand_rejects_a_stack_reconstructed_only_from_an_equip_verdict(self):
+        await self.join(self.mode.CREATIVE)
+        await self.deliver(self.open(), self.item_slot("INVENTORY", 6, 99), self.item_slot("OFFHAND", 0, None))
+        equip = asyncio.create_task(self.bot.equip_offhand(6, timeout=1))
+        request = await self.request()
+        response = self.offhand_reply(request, amount=1, net_id=99).responses[0]
+        response.containers = [*response.containers, *self.reply(request, 0, slot=6).responses[0].containers]
+        await self.deliver(self.b.ItemStackResponsePacket(responses=[response]))
+        self.assertEqual((await equip).result.name, "SUCCESS")
+        self.assertEqual(self.bot.offhand_item.net_id_variant, 99)
+        result = await self.clear_offhand()
+        self.assertEqual((result.offhand.status, result.complete), ("unknown", False))
+        self.assertTrue(self.transport.sent.empty())
+
+    async def test_offhand_requires_a_full_observation_and_matching_offhand_receipt(self):
+        for mode in ("missing empty", "wrong domain", "rejected"):
+            with self.subTest(mode=mode):
+                await self.join(self.mode.CREATIVE)
+                await self.deliver(self.open(), self.item_slot("OFFHAND", 0, 99), self.observed_slot(1, 7))
+                pending = asyncio.create_task(self.clear_offhand(timeout=1))
+                request = await self.request()
+                if mode == "wrong domain":
+                    await self.deliver(self.item_slot("OFFHAND", 0, None), self.offhand_reply(request, domain="HOTBAR_CONTAINER"))
+                else:
+                    await self.deliver(self.offhand_reply(request, "ERROR" if mode == "rejected" else "SUCCESS"))
+                    self.assertIsNone(self.bot.offhand_item)
+                    self.assertEqual((await self.clear_offhand()).offhand.status, "unconfirmed")
+                    await self.deliver(self.item_slot("OFFHAND", 0, None))
+                    self.assertEqual((await self.clear_offhand()).offhand.status, "already_empty")
+                result = await pending
+                self.assertEqual(result.offhand.status, "rejected" if mode == "rejected" else "unconfirmed")
+                self.assertFalse(result.complete)
+                self.assertEqual(self.bot.inventory_slots[1].stack_size, 3)
+                self.assertTrue(self.transport.sent.empty())
+                await self.bot.close()
+
+    async def test_offhand_cancellation_records_a_matching_verdict_without_copying_an_old_slot(self):
+        for matched in (False, True):
+            with self.subTest(matched=matched):
+                await self.join(self.mode.CREATIVE)
+                await self.deliver(self.open(), self.item_slot("OFFHAND", 0, 99), self.observed_slot(1, 7))
+                pending = asyncio.create_task(self.clear_offhand(timeout=1))
+                request = await self.request()
+                if matched:
+                    stop = self.bot.packets.subscribe_raw(
+                        lambda raw: pending.cancel() if raw.packet_id == self.b.ItemStackResponsePacket.ID else None)
+                    try:
+                        await self.deliver(self.item_slot("OFFHAND", 0, None), self.offhand_reply(request))
+                    finally:
+                        stop()
+                else:
+                    pending.cancel()
+                with self.assertRaises(asyncio.CancelledError) as caught:
+                    await pending
+                progress = caught.exception.creative_progress
+                step, = progress.requests
+                self.assertEqual((step.slot, step.action, step.submitted), (1, "destroy_offhand", True))
+                self.assertEqual(progress.clear_result.offhand.status, "cleared" if matched else "unconfirmed")
+                self.assertEqual(step.verdict is not None, matched)
+                if not matched:
+                    await self.deliver(self.item_slot("OFFHAND", 0, 101))
+                    self.assertEqual((await self.clear_offhand()).offhand.status, "unconfirmed")
+                    await self.deliver(self.offhand_reply(request))
+                    self.assertEqual(self.bot.offhand_item.net_id_variant, 101)
+                self.assertEqual(self.bot.inventory_slots[1].stack_size, 3)
+                self.assertTrue(self.transport.sent.empty())
+                await self.bot.close()
+
+    async def test_offhand_rechecks_window_mode_and_stack_before_and_after_writing(self):
+        for event in ("reopen", "foreign", "mode", "stack"):
+            for deferred in (False, True):
+                with self.subTest(event=event, deferred=deferred):
+                    await self.join(self.mode.CREATIVE)
+                    await self.deliver(self.open(), self.item_slot("OFFHAND", 0, 99))
+                    send = self.bot.packets.send
+                    entered, release = asyncio.Event(), asyncio.Event()
+
+                    async def hold(packet, **kwargs):
+                        if isinstance(packet, self.b.ItemStackRequestPacket):
+                            entered.set()
+                            await release.wait()
+                        await send(packet, **kwargs)
+
+                    with patch.object(self.bot.packets, "send", hold if deferred else send):
+                        pending = asyncio.create_task(self.clear_offhand(timeout=1))
+                        if deferred:
+                            await asyncio.wait_for(entered.wait(), 1)
+                        else:
+                            request = await self.request()
+                        if event in ("reopen", "foreign"):
+                            window = self.open()
+                            if event == "foreign":
+                                window.entity_unique_id = 80
+                            await self.deliver(self.close(), window)
+                        elif event == "mode":
+                            await self.deliver(self.b.SetPlayerGameTypePacket(player_game_type=self.mode.SURVIVAL),
+                                               self.b.SetPlayerGameTypePacket(player_game_type=self.mode.CREATIVE))
+                        else:
+                            await self.deliver(self.item_slot("OFFHAND", 0, 101))
+                        release.set()
+                        if deferred:
+                            with self.assertRaisesRegex(RuntimeError, "window|mode|stack") as caught:
+                                await pending
+                            step, = caught.exception.creative_progress.requests
+                            self.assertFalse(step.submitted)
+                            self.assertEqual(self.bot.offhand_item.net_id_variant, 101 if event == "stack" else 99)
+                        else:
+                            await self.deliver(self.item_slot("OFFHAND", 0, None), self.offhand_reply(request))
+                            self.assertEqual((await pending).offhand.status, "unconfirmed")
+                            self.assertEqual(self.bot.offhand_item.id, 0)
+                    self.assertTrue(self.transport.sent.empty())
+                    await self.bot.close()
+
+    async def test_offhand_keeps_newer_observed_stack_on_an_undecodable_receipt(self):
+        await self.join(self.mode.CREATIVE)
+        await self.deliver(self.open(), self.item_slot("OFFHAND", 0, 99))
+        writing = asyncio.create_task(self.clear_offhand(timeout=1))
+        await self.request()
+        await self.deliver(self.item_slot("OFFHAND", 0, 101))
+        await self.deliver(RawPacket(self.b.ItemStackResponsePacket.ID, b""))
+        with self.assertRaisesRegex(ValueError, "could not decode item-stack response") as caught:
+            await writing
+        self.assertEqual(caught.exception.creative_progress.clear_result.offhand.status, "unconfirmed")
+        self.assertEqual(self.bot.offhand_item.net_id_variant, 101)
 
     async def test_armor_without_empty_staging_slot_preserves_original_runtime_error(self):
         for count, message in ((35, "no empty main inventory slot is confirmed"), (36, "the main inventory is full")):

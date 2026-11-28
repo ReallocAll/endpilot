@@ -10,7 +10,8 @@ from bedrock_protocol import GameType
 from ._armor_values_2225 import ARMOR_VALUES
 from .compression import PacketConnection
 from .inventory import (
-    _ARMOR_SLOT_NAMES, _CraftingGridEndpoint, _correct_observed_item, _exchange_receipt, _response_item, _stack_snapshot,
+    _ARMOR_SLOT_NAMES, _DAMAGE_OFFHAND_SLOT, _CraftingGridEndpoint, _correct_observed_item, _exchange_receipt,
+    _response_item, _stack_snapshot, _valid_transfer_stack,
 )
 from .item_user_data import read_item_user_data
 
@@ -18,6 +19,7 @@ from .item_user_data import read_item_user_data
 _INVENTORY = "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
 _PLAYER_CONTAINERS = (_INVENTORY, "HOTBAR_CONTAINER", "INVENTORY_CONTAINER")
 _ARMOR = "ARMOR_CONTAINER"
+_OFFHAND, _OFFHAND_REQUEST_SLOT = _DAMAGE_OFFHAND_SLOT[0], 1
 _IRON_ARMOR_ITEMS = ("minecraft:iron_helmet", "minecraft:iron_chestplate", "minecraft:iron_leggings", "minecraft:iron_boots")
 _ARMOR_SUFFIXES = ("_helmet", "_chestplate", "_leggings", "_boots")
 
@@ -60,7 +62,7 @@ class CreativeCatalog:
 @dataclass(frozen=True, slots=True)
 class CreativeRequestProgress:
     slot: int
-    action: Literal["take", "destroy", "destroy_grid"]
+    action: Literal["take", "destroy", "destroy_grid", "destroy_offhand"]
     request_id: int
     submitted: bool | None
     verdict: object | None = None
@@ -112,6 +114,16 @@ class CreativeCraftingGridClearResult(CreativeArmorClearResult):
         return super(CreativeCraftingGridClearResult, self).complete and all(
             slot.status in ("already_empty", "cleared") for slot in self.crafting_grid
         )
+
+
+@dataclass(frozen=True, slots=True)
+class CreativeOffhandClearResult(CreativeCraftingGridClearResult):
+    offhand: CreativeClearSlot
+
+    @property
+    def complete(self) -> bool:
+        return (super(CreativeOffhandClearResult, self).complete
+                and self.offhand.status in ("already_empty", "cleared"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -508,7 +520,7 @@ class CreativeInventory:
             for outcome in results.values()
         ))
 
-    async def clear_inventory(self, slots, *, timeout, include_armor=False, crafting=None):
+    async def clear_inventory(self, slots, *, timeout, include_armor=False, crafting=None, include_offhand=False):
         window = self._window()
         slots = tuple(range(36) if slots is None else slots)
         for slot in slots:
@@ -516,12 +528,13 @@ class CreativeInventory:
         results = {slot: CreativeClearSlot(slot, "pending") for slot in slots}
         armor = [CreativeArmorClearSlot(slot, "pending") for slot in _ARMOR_SLOT_NAMES] if include_armor else []
         grid = {slot: CreativeClearSlot(slot, "pending") for slot in range(28, 32)} if crafting is not None else {}
+        offhand = CreativeClearSlot(_OFFHAND_REQUEST_SLOT, "pending")
         progress = _Progress()
         main_finished = False
 
         def result():
             main = self._clear_result(results)
-            if not include_armor and crafting is None:
+            if not include_armor and crafting is None and not include_offhand:
                 return main
             armor_result = tuple(
                 replace(outcome, status="unconfirmed")
@@ -529,18 +542,25 @@ class CreativeInventory:
                 else outcome
                 for index, outcome in enumerate(armor)
             )
-            if crafting is None:
+            if crafting is None and not include_offhand:
                 return CreativeArmorClearResult(main.slots, armor_result)
-            return CreativeCraftingGridClearResult(main.slots, armor_result, tuple(
+            grid_result = tuple(
                 replace(outcome, status="unconfirmed")
                 if outcome.status in ("cleared", "already_empty")
                 and not self._grid_empty(crafting._grid_slot(window, slot))
                 else outcome
                 for slot, outcome in grid.items()
-            ))
+            )
+            if include_offhand:
+                return CreativeOffhandClearResult(main.slots, armor_result, grid_result, offhand)
+            return CreativeCraftingGridClearResult(main.slots, armor_result, grid_result)
+
+        def record_offhand(outcome):
+            nonlocal offhand
+            offhand = outcome
 
         try:
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout(timeout) as budget:
                 for slot in results:
                     self._require_window(window)
                     observed = self._inventory.slots.get(slot)
@@ -584,6 +604,20 @@ class CreativeInventory:
                                 elif self._grid_empty(crafting._grid_slot(window, slot)):
                                     status = "cleared"
                             grid[slot] = CreativeClearSlot(slot, status, verdict)
+                if include_offhand:
+                    deadline = budget.when()
+                    self._require_offhand_action(window, deadline)
+                    inventory = self._inventory
+                    observed = self._observed_offhand()
+                    if (inventory._swap_slots_need_observation((_DAMAGE_OFFHAND_SLOT,))
+                            or inventory._requests_for_endpoints((_DAMAGE_OFFHAND_SLOT,))):
+                        offhand = replace(offhand, status="unconfirmed")
+                    elif observed is None:
+                        offhand = replace(offhand, status="unknown")
+                    elif not observed.id:
+                        offhand = replace(offhand, status="already_empty")
+                    else:
+                        await self._destroy_offhand(window, observed, progress, record_offhand, deadline=deadline)
         except (Exception, asyncio.CancelledError) as error:
             if not main_finished:
                 for request in progress.requests:
@@ -592,6 +626,102 @@ class CreativeInventory:
             progress.attach(error, result())
             raise
         return result()
+
+    def _require_offhand_action(self, window, deadline):
+        # The send task can reach the write hook before the timeout callback runs.
+        if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+            raise TimeoutError("the creative offhand action reached the clear deadline before submission")
+        self._require_window(window)
+        if not self._containers._is_personal_inventory_window(window):
+            raise RuntimeError("the creative offhand action requires the player's own inventory window")
+        if self._containers._window_close_requested:
+            raise RuntimeError("the creative action's inventory window is closing")
+
+    def _observed_offhand(self):
+        inventory = self._inventory
+        observed = inventory._damage_descriptors.get(_DAMAGE_OFFHAND_SLOT)
+        if _valid_transfer_stack(observed) and _stack_snapshot(inventory.offhand_item) == _stack_snapshot(observed):
+            return observed
+        return None
+
+    async def _destroy_offhand(self, window, item, progress, record, *, deadline):
+        inventory = self._inventory
+        b = self._binding
+        slot = _OFFHAND_REQUEST_SLOT
+        request_id = inventory._allocate_request_id()
+        request = b.ItemStackRequestPacketData.RequestData(
+            client_request_id=b.ItemStackRequestId(raw_id=request_id),
+            actions=[b.ItemStackRequestCereal.DestroyActionData(
+                amount=int(item.stack_size), source=self._slot_info(_OFFHAND, slot, int(item.net_id_variant)),
+            )],
+            strings_to_filter=[], strings_to_filter_origin=b.TextProcessingEventOrigin.UNKNOWN,
+        )
+        endpoints = frozenset((_DAMAGE_OFFHAND_SLOT,))
+        update_progress = progress.start(slot, "destroy_offhand", request_id)
+        expected = _stack_snapshot(item)
+        verdict = None
+        invalidated = False
+        observed_empty = False
+
+        def invalidate():
+            nonlocal invalidated
+            invalidated = True
+
+        def on_mode(mode):
+            if mode != b.GameType.CREATIVE:
+                invalidate()
+
+        def observe(_, observed):
+            nonlocal observed_empty
+            if not _valid_transfer_stack(observed):
+                invalidate()
+            elif not observed.id:
+                observed_empty = True
+            elif observed_empty or _stack_snapshot(observed) != expected:
+                invalidate()
+
+        def at_write():
+            self._require_offhand_action(window, deadline)
+            if invalidated:
+                raise RuntimeError("the creative offhand action's mode changed before submission")
+            own = inventory._pending_requests[request_id]
+            if any(other is not own for other in inventory._requests_for_endpoints(endpoints)):
+                raise RuntimeError("the offhand has an unsettled item-stack request")
+            if self._observed_offhand() is not item:
+                raise RuntimeError("the creative offhand stack changed before submission")
+            # A verdict alone cannot replace this with an observed empty stack.
+            inventory._set_offhand_slot(None)
+            inventory._unconfirmed_swap_slots.add(_DAMAGE_OFFHAND_SLOT)
+            update_progress(None)
+
+        def apply(reply):
+            nonlocal verdict
+            verdict = reply
+            update_progress(True, reply)
+
+        unsubscribe = self.subscribe_game_mode(on_mode)
+        try:
+            await inventory._request_item_stack(
+                request, apply, timeout=None, _endpoints=endpoints, _at_write=at_write,
+                _exclusive_exchange=True, _on_unconfirmed=invalidate, _on_slot_observed=observe,
+                after_send=lambda: update_progress(True),
+            )
+        finally:
+            unsubscribe()
+            status = "unconfirmed"
+            if verdict is not None:
+                if verdict.result.name != "SUCCESS":
+                    status = "rejected"
+                elif (not invalidated and not inventory._request_stream_ended and self.game_mode == b.GameType.CREATIVE
+                      and self._containers.window is window and self._containers._is_personal_inventory_window(window)
+                      and not self._containers._window_close_requested):
+                    receipt = _exchange_receipt(verdict, (_OFFHAND,), slot)
+                    observed = self._observed_offhand()
+                    if (receipt is not None and not receipt.amount and receipt.item_stack_net_id is None
+                            and not inventory._swap_slots_need_observation(endpoints)
+                            and observed is not None and not observed.id):
+                        status = "cleared"
+            record(CreativeClearSlot(slot, status, verdict))
 
     @staticmethod
     def _grid_empty(item):
