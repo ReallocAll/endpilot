@@ -1439,14 +1439,15 @@ class Blocks:
             return False
         return True if body is True and extra is True else None
 
-    def _acacia_door(self, cell: tuple[int, int, int]) -> bool:
+    def _door(self, cell: tuple[int, int, int]) -> bool:
         block = self.observed_block(cell)
         state = None if block is None else self._vanilla_state(block.runtime_id)
-        return state is not None and state.name == "minecraft:acacia_door"
+        return state is not None and state.name.endswith("_door")
 
-    def _open_acacia_panel(self, cell: tuple[int, int, int]) -> tuple[int, bool] | Literal[False] | None:
+    def _open_door_panel(self, cell: tuple[int, int, int]) -> tuple[int, bool] | Literal[False] | None:
         x, y, z = cell
         parts = []
+        lower_name = None
         for height in (0, 1):
             half = (x, y + height, z)
             block = self.observed_block(half)
@@ -1456,8 +1457,10 @@ class Blocks:
             state = None if block is None else self._vanilla_state(block.runtime_id)
             if state is None:
                 return None
-            if state.name != "minecraft:acacia_door":
+            if not state.name.endswith("_door") or (height and state.name != lower_name):
                 return False
+            if height == 0:
+                lower_name = state.name
             props = _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids)
             if props["upper_block_bit"] != height or (height == 0 and not props["open_bit"]):
                 return False
@@ -1470,7 +1473,7 @@ class Blocks:
         low_side = (facing in ("east", "south")) != bool(parts[1]["door_hinge_bit"])
         return axis, low_side
 
-    def _acacia_walk_support(self, cell: tuple[int, int, int]) -> bool | None:
+    def _door_walk_support(self, cell: tuple[int, int, int]) -> bool | None:
         x, y, z = cell
         floor = (x, y - 1, z)
         block = self.observed_block(floor)
@@ -1481,7 +1484,9 @@ class Blocks:
             return None
         # These full-height dry supports use the measured ground friction.
         if state.name not in (
-            "minecraft:grass_block", "minecraft:stone", "minecraft:acacia_planks", "minecraft:acacia_wood",
+            "minecraft:grass_block", "minecraft:stone", "minecraft:cobblestone",
+            "minecraft:acacia_wood", "minecraft:acacia_planks", "minecraft:oak_log",
+            "minecraft:oak_planks", "minecraft:spruce_planks",
         ):
             return False
         return self._stance_air(self.observed_block(floor, layer=1))

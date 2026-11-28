@@ -30,7 +30,7 @@ _GROUND_FRICTION = 0.546
 _GROUND_ACCELERATION = 0.16277136 / _GROUND_FRICTION**3
 _REST_SPEED = 0.003
 _PLAYER_HALF_WIDTH = 0.30
-_ACACIA_PANEL_INSET = 3 / 16 + _PLAYER_HALF_WIDTH
+_DOOR_PANEL_INSET = 3 / 16 + _PLAYER_HALF_WIDTH
 _DROP_PICKUP_RADIUS = 1.2
 _DROP_DIRECT_PROBE_RADIUS = NavigationRules().search_radius
 _FLIGHT_HORIZONTAL_ACCELERATION = 0.049
@@ -2421,7 +2421,7 @@ class Movement:
                                allow_gap=calibrated, allow_stone_ledge_drop=calibrated, allow_ladder=calibrated,
                                allow_lower_slab_lane=calibrated,
                                allow_short_descent=calibrated and isinstance(goal, FootGoal),
-                               allow_acacia_door=calibrated and isinstance(goal, FootGoal),
+                               allow_door=calibrated and isinstance(goal, FootGoal),
                                allow_water=calibrated and rules.allow_swimming and self._water_ready(),
                                grass_path_walking=grass_path_walking, carpet_walking=carpets)
         current_goal = self._navigation_goal(blocks, goal, visibility_budget=_VisibilityScanBudget(rules.max_expansions))
@@ -2587,7 +2587,7 @@ class Movement:
                                allow_gap=calibrated, allow_stone_ledge_drop=calibrated, allow_ladder=calibrated,
                                allow_lower_slab_lane=calibrated,
                                allow_short_descent=calibrated and isinstance(goal, FootGoal),
-                               allow_acacia_door=calibrated and isinstance(goal, FootGoal),
+                               allow_door=calibrated and isinstance(goal, FootGoal),
                                allow_water=calibrated and rules.allow_swimming and self._water_ready(),
                                grass_path_walking=grass_path_walking,
                                carpet_walking=not legacy and self._carpet_walking(blocks, goal, rules))
@@ -2735,9 +2735,9 @@ class Movement:
                    for i in (0, 2)):
                 raise _StraightWalkUnsafe
             for cell in (source, destination):
-                if not graph.is_acacia_door(cell):
+                if not graph.is_door(cell):
                     continue
-                axis, low_side = blocks._open_acacia_panel(cell)
+                axis, low_side = blocks._open_door_panel(cell)
                 along = 2 - axis
                 low = cell[along] - _PLAYER_HALF_WIDTH
                 high = cell[along] + 1 + _PLAYER_HALF_WIDTH
@@ -2747,8 +2747,8 @@ class Movement:
                 enter, leave = (0, 1) if a == b else sorted(((low - a) / (b - a), (high - a) / (b - a)))
                 x0 = origin[axis] + (end[axis] - origin[axis]) * max(0, enter)
                 x1 = origin[axis] + (end[axis] - origin[axis]) * min(1, leave)
-                clear = (min(x0, x1) >= cell[axis] + _ACACIA_PANEL_INSET if low_side
-                         else max(x0, x1) <= cell[axis] + 1 - _ACACIA_PANEL_INSET)
+                clear = (min(x0, x1) >= cell[axis] + _DOOR_PANEL_INSET if low_side
+                         else max(x0, x1) <= cell[axis] + 1 - _DOOR_PANEL_INSET)
                 if not clear:
                     raise _StraightWalkUnsafe
 
@@ -4280,12 +4280,12 @@ class Movement:
                         if use_ground_velocity:
                             # Keep the observed ground velocity through steering and braking.
                             dx, dz = cell_x + 0.5 - x, cell_z + 0.5 - z
-                            door_exit = graph.is_acacia_door(anchor)
-                            door_entry = graph.is_acacia_door(route[0])
+                            door_exit = graph.is_door(anchor)
+                            door_entry = graph.is_door(route[0])
                             if door_entry and not door_exit and current == anchor:
-                                axis, low_side = blocks._open_acacia_panel(route[0])
+                                axis, low_side = blocks._open_door_panel(route[0])
                                 offset = self._input_position[axis] - (anchor[axis] + .5)
-                                if (-offset if low_side else offset) > .5 - _ACACIA_PANEL_INSET:
+                                if (-offset if low_side else offset) > .5 - _DOOR_PANEL_INSET:
                                     # First steer away from the panel while still outside the doorway.
                                     dx, dz = (-offset, 0) if axis == 0 else (0, -offset)
                             yaw = math.atan2(-dx, dz)

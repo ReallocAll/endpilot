@@ -413,6 +413,24 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(self.stream.sent, [])
         self.assertEqual(result.stand_position, goal.position)
 
+    async def test_open_oak_door_requires_matching_halves_and_dry_floor(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        ids = self.prepare_vegetation_corridor(hashed=True)
+        self.set_position(0.5, 0.5, on_ground=True)
+        self.set_block((1, 99, 0), 1921718966)  # Oak planks.
+        self.set_block((1, 100, 0), 1649868947)  # Open north-facing oak door.
+        upper, goal = (1, 101, 0), FootGoal((2, 100, 0))
+        self.set_block(upper, 1568108985)  # Mismatched iron upper half.
+        self.assertEqual((await self.bot.navigate(goal)).status, "unreachable")
+        self.set_block(upper, 1706008891)
+        self.set_block((1, 99, 0), ids["unknown"], layer=1)
+        self.assertEqual((await self.bot.navigate(goal)).status, "unknown")
+        self.assertEqual(self.stream.sent, [])
+        self.set_block((1, 99, 0), ids["air"], layer=1)
+        result = await self.bot.navigate(goal)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+
     async def test_dry_carpet_uses_raised_feet_on_entry_and_low_feet_on_exit(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True

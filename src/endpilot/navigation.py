@@ -594,7 +594,7 @@ class _StandingGraph:
     def __init__(self, blocks, start: Cell, rules: NavigationRules, *, allow_vertical: bool,
                  allow_gap: bool = False, allow_stone_ledge_drop: bool = False, allow_ladder: bool = False,
                  allow_water: bool = False, allow_lower_slab_lane: bool = False,
-                 allow_short_descent: bool = False, allow_acacia_door: bool = False,
+                 allow_short_descent: bool = False, allow_door: bool = False,
                  grass_path_walking: Callable[[], bool] | None = None, carpet_walking: bool = False):
         self.blocks = blocks
         self.origin = start
@@ -604,19 +604,19 @@ class _StandingGraph:
         self.allow_stone_ledge_drop = allow_stone_ledge_drop
         self.allow_ladder = allow_ladder
         self.allow_short_descent = allow_short_descent
-        self.allow_acacia_door = allow_acacia_door
+        self.allow_door = allow_door
         self.allow_water = allow_water
         self.allow_lower_slab_lane = allow_lower_slab_lane
         self.grass_path_walking = grass_path_walking
         self.carpet_walking = carpet_walking
 
-    def is_acacia_door(self, cell: Cell) -> bool:
-        return self.allow_acacia_door and self.blocks._acacia_door(cell)
+    def is_door(self, cell: Cell) -> bool:
+        return self.allow_door and self.blocks._door(cell)
 
     def walk_stance(self, cell: Cell) -> bool | None:
-        if self.is_acacia_door(cell):
-            panel = self.blocks._open_acacia_panel(cell)
-            support = self.blocks._acacia_walk_support(cell)
+        if self.is_door(cell):
+            panel = self.blocks._open_door_panel(cell)
+            support = self.blocks._door_walk_support(cell)
             if panel is False or support is False:
                 return False
             return None if panel is None else support
@@ -648,14 +648,14 @@ class _StandingGraph:
     def edge(self, source: Cell, destination: Cell, *, check_descent_source: bool = True) -> bool | None:
         if not self.in_bounds(destination):
             return False
-        if self.is_acacia_door(source) or self.is_acacia_door(destination):
+        if self.is_door(source) or self.is_door(destination):
             if source[1] != destination[1] or abs(source[0] - destination[0]) + abs(source[2] - destination[2]) != 1:
                 return False
             checks = [self.walk_stance(source), self.walk_stance(destination)]
             for cell in (source, destination):
-                checks.append(self.blocks._acacia_walk_support(cell))
-                if self.is_acacia_door(cell):
-                    panel = self.blocks._open_acacia_panel(cell)
+                checks.append(self.blocks._door_walk_support(cell))
+                if self.is_door(cell):
+                    panel = self.blocks._open_door_panel(cell)
                     checks.append(panel if not isinstance(panel, tuple) else source[panel[0]] == destination[panel[0]])
             return False if False in checks else True if all(checks) else None
         if self.carpet_walking and (self.blocks._walking_carpet(source) or self.blocks._walking_carpet(destination)):
