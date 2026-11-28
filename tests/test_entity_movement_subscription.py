@@ -318,6 +318,48 @@ class EntityMovementSubscriptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(current[9].reported_velocity, (0, 0, 0))
         self.assertEqual(peer.reported_velocity, (1.25, -.5, .75))
 
+    async def test_reported_motion_waits_for_matching_player_identity(self):
+        b = self.b
+        uuid = UUID(int=8)
+
+        def listed(entity_id):
+            return b.PlayerListPacket(entries=[b.PlayerListPacket.AddEntry(
+                action=b.PlayerListPacketType.ADD, uuid=uuid, id=entity_id, name="Peer",
+            )])
+
+        def spawn(entity_id, velocity):
+            return b.AddPlayerPacket(uuid=uuid, runtime_id=8, name="Peer", velocity=b.Vec3(x=velocity),
+                                     abilities_data=b.SerializedAbilitiesData(target_player=entity_id))
+
+        def motion(velocity):
+            return b.SetActorMotionPacket(runtime_id=8, motion=b.Vec3(x=velocity))
+
+        for conflict_at_join in (True, False):
+            with self.subTest(conflict_at_join=conflict_at_join):
+                await self.join(listed(109 if conflict_at_join else 108), spawn(108, .25), motion(.5))
+                initial, = self.bot.observed_entities
+                if not conflict_at_join:
+                    self.assertEqual((initial.entity_id, initial.reported_velocity), (108, (.5, 0, 0)))
+                    await self.deliver(listed(109))
+                conflicted, = self.bot.observed_entities
+                self.assertEqual(conflicted.entity_id, 109)
+                self.assertIsNone(conflicted.reported_velocity)
+                await self.deliver(motion(.75), motion(1))
+                self.assertIsNone(self.bot.observed_entities[0].reported_velocity)
+                self.assertIs(self.bot.observed_entities[0], conflicted)
+                if not conflict_at_join:
+                    self.assertEqual(initial.reported_velocity, (.5, 0, 0))
+
+                await self.deliver(listed(108), motion(1.25))
+                self.assertIsNone(self.bot.observed_entities[0].reported_velocity)
+                await self.deliver(spawn(108, 1.5))
+                restored, = self.bot.observed_entities
+                self.assertEqual((restored.entity_id, restored.reported_velocity), (108, (1.5, 0, 0)))
+                await self.deliver(motion(2))
+                self.assertEqual(self.bot.observed_entities[0].reported_velocity, (2, 0, 0))
+                self.assertEqual(restored.reported_velocity, (1.5, 0, 0))
+            await self.bot.close()
+
     async def test_subscription_spans_dimensions_and_runtime_reuse_but_ends_on_disconnect(self):
         old, new = [], []
         with self.assertRaisesRegex(RuntimeError, "player has not joined"):

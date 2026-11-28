@@ -2388,12 +2388,17 @@ class Entities:
             motion = self.packets.protocol.decode(raw)
             runtime_id = int(motion.runtime_id)
             state = self._by_runtime.get(runtime_id)
-            if state is not None:
+            if state is None:
+                return
+            updates_report = self._is_confirmed_remote_entity(runtime_id)
+            # Opening replay records observations without seeding boat prediction.
+            updates_boat = not startup and state.boat_rotation is not None
+            if updates_report or updates_boat:
                 velocity = float(motion.motion.x), float(motion.motion.y), float(motion.motion.z)
-                # Opening motion was not used by boat prediction before entity replay supported it.
-                boat_velocity = velocity if not startup and state.boat_rotation is not None else state.boat_velocity
                 self._by_runtime[runtime_id] = replace(
-                    state, reported_velocity=velocity, boat_velocity=boat_velocity,
+                    state,
+                    reported_velocity=velocity if updates_report else state.reported_velocity,
+                    boat_velocity=velocity if updates_boat else state.boat_velocity,
                 )
         elif packet_id in (b.MoveActorAbsolutePacket.ID, b.MoveActorDeltaPacket.ID):
             move = self.packets.protocol.decode(raw).move_data
