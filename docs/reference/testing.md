@@ -92,7 +92,7 @@ For advertised position parameters, completion continues after all three
 coordinate components. Both `/execute positioned ~ ~ ~ r` and
 `/execute positioned ~~~r` can return `rotated` and `run`. In either form,
 the replacement covers `r`. Completion stops along a branch when an earlier
-argument requires unsupported parsing, such as a selector with filters.
+argument requires unsupported parsing.
 
 A complete, unquoted `@s` followed by a separator can fill an advertised target
 argument before the position being completed. For example, `/execute as @s r`
@@ -101,8 +101,13 @@ advertised objective enum. The advertised native `/execute as`, `at`,
 `if entity` and `unless entity` chains also accept complete, unquoted `@p`,
 `@r`, `@a` and `@e` before a separator. For example,
 `/execute as @p run sa` completes the embedded command name at `sa`. These
-selectors let completion move to the next argument. The server resolves
-targets and checks execution permissions.
+target positions also accept a closed selector with one `type` filter, one
+`tag` filter, or both in either order. A `type` is supported on `@e`, `@r`
+and `@s` and must appear in the advertised selector-type enum. A `tag` can
+be an unquoted name made of ASCII letters, digits and underscores. Spaces
+inside the brackets may surround the filters and their separators. In
+`/execute as @e[type=minecraft:cow, tag=herd] run sa`, only `sa` is replaced.
+The server resolves targets and checks execution permissions.
 
 `bot.complete_command_with_span(text)` returns an immutable
 `endpilot.commands.CommandCompletion` with `start`, `end`, and `tokens`.

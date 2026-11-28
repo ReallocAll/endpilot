@@ -32,6 +32,12 @@ _LITERAL_PLAYER_NAME = re.compile(r"[A-Za-z0-9_]+(?: +[A-Za-z0-9_]+)*")
 _COMMAND_WORD = re.compile(r"\S+")
 _TARGET_SYMBOLS = (0x00100008, 0x0010000A)
 _BARE_ENTITY_SELECTORS = frozenset(("@s", "@p", "@r", "@a", "@e"))
+_SELECTOR_TYPE_FILTER = r"type *= *([a-z0-9_.-]+(?::[a-z0-9_./-]+)?)"
+_SELECTOR_TAG_FILTER = r"tag *= *[A-Za-z0-9_]+"
+_ENTITY_SELECTOR_FILTERS = re.compile(
+    rf"\[ *(?:{_SELECTOR_TYPE_FILTER}(?: *, *{_SELECTOR_TAG_FILTER})?"
+    rf"|{_SELECTOR_TAG_FILTER}(?: *, *{_SELECTOR_TYPE_FILTER})?) *\]"
+)
 _POSITION_SYMBOLS = (0x00100040, 0x00100041)
 _DECIMAL_COORDINATE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
 _COORDINATE_EXPONENT = re.compile(r"[eE][+-]?[0-9]")
@@ -64,7 +70,7 @@ class CommandCompletion:
 # A parameter refers to an enum, target, or three-word position. None also
 # accepts a plain literal name where the existing positional grammar supports one.
 type _EnumRef = tuple[str, ...] | int
-type _CompletionRef = _EnumRef | Literal["@s", "bare-selector", "position"] | None
+type _CompletionRef = _EnumRef | Literal["@s", "entity-selector", "position"] | None
 type _CompletionPrefix = tuple[_CompletionRef, ...]
 type _WordPosition = tuple[int, int]
 
@@ -87,6 +93,7 @@ class _CommandAdvertisement:
     scoreboard_player_overloads: dict[str, list[_CompletionPrefix]]
     chained_overloads: dict[str, list[_ChainedGroups]]
     unique_command_names: set[str]
+    entity_selector_types: frozenset[str]
 
     def enum_values(self, ref: _CompletionRef) -> tuple[str, ...]:
         if isinstance(ref, int):
@@ -98,12 +105,10 @@ class _CommandAdvertisement:
             return argument == "@s" or all(character.isalnum() or character == "_" for character in argument)
         if ref == "@s":
             return argument == "@s"
-        if ref == "bare-selector":
-            return argument in _BARE_ENTITY_SELECTORS
         return argument in self.enum_values(ref)
 
     def complete_parameters(
-        self, parameters: _CompletionPrefix, words: list[str], start: _WordPosition, prefix: str,
+        self, parameters: _CompletionPrefix, words: list[str], spans: list[re.Match[str]], start: _WordPosition, prefix: str,
         prefix_start: int, matches: dict[int, list[str]],
     ) -> _WordPosition | None:
         position, offset = start
@@ -121,6 +126,12 @@ class _CommandAdvertisement:
                 if candidates:
                     matches.setdefault(prefix_start + offset, []).extend(candidates)
                 return None
+            if ref == "entity-selector":
+                next_word = _consume_entity_selector(spans, position, offset, end, self.entity_selector_types)
+                if next_word is None:
+                    return None
+                position, offset = next_word, 0
+                continue
             if not self.matches_argument(ref, words[position][offset:]):
                 return None
             position += 1
@@ -128,7 +139,7 @@ class _CommandAdvertisement:
         return position, offset
 
     def complete_chained(
-        self, name: str, words: list[str], first_argument: _WordPosition, prefix: str,
+        self, name: str, words: list[str], spans: list[re.Match[str]], first_argument: _WordPosition, prefix: str,
         prefix_start: int, matches: dict[int, list[str]],
     ) -> set[_WordPosition]:
         end = len(words)
@@ -138,7 +149,7 @@ class _CommandAdvertisement:
             reached = {(first_argument, group) for group in groups}
             while pending:
                 start, overload = pending.pop()
-                position = self.complete_parameters(overload.parameters, words, start, prefix, prefix_start, matches)
+                position = self.complete_parameters(overload.parameters, words, spans, start, prefix, prefix_start, matches)
                 if position is None:
                     continue
                 continuation = overload.continuation
@@ -208,7 +219,7 @@ class _CommandAdvertisement:
         start = end - len(prefix)
         matches: dict[int, list[str]] = {}
         for overload in self.overloads.get(name, ()):
-            self.complete_parameters(overload, words, (first, 0), prefix, start, matches)
+            self.complete_parameters(overload, words, spans, (first, 0), prefix, start, matches)
         if name in self.player_target_commands:
             target_start = spans[command_word].end()
             while target_start < end and text[target_start] in " \t":
@@ -223,7 +234,7 @@ class _CommandAdvertisement:
                 names = tuple(_player_tokens(prefix, player_names))
                 if names:
                     matches.setdefault(start, []).extend(names)
-        embedded = self.complete_chained(name, words, (first, 0), prefix, start, matches)
+        embedded = self.complete_chained(name, words, spans, (first, 0), prefix, start, matches)
         start = next(iter(matches), start)
         return CommandCompletion(start, end, tuple(dict.fromkeys(matches.get(start, ())))), embedded
 
@@ -252,6 +263,32 @@ def _parameter_enum(symbol: int, hard_enums: tuple[tuple[str, ...], ...], soft_e
         return hard_enums[index]
     if kind == 0x04100000 and index < soft_enum_count:
         return index
+    return None
+
+
+def _consume_entity_selector(
+    spans: list[re.Match[str]], position: int, offset: int, end: int, entity_types: frozenset[str],
+) -> int | None:
+    first = spans[position]
+    target = first.group()[offset:]
+    selector = target[:2]
+    if selector not in _BARE_ENTITY_SELECTORS:
+        return None
+    if len(target) == 2:
+        return position + 1
+    filters = _ENTITY_SELECTOR_FILTERS.match(first.string, first.start() + offset + 2)
+    if filters is None:
+        return None
+    entity_type = filters[1] or filters[2]
+    # Bedrock rejects type filters on @p and @a, even for the player type.
+    if entity_type is not None and (selector in ("@p", "@a") or entity_type not in entity_types):
+        return None
+    # The closing bracket must end a consumed word, even if whitespace divides the filters.
+    selector_end = filters.end()
+    for index in range(position, end):
+        word_end = spans[index].end()
+        if word_end >= selector_end:
+            return index + 1 if word_end == selector_end else None
     return None
 
 
@@ -369,7 +406,7 @@ def _chained_groups(packet, record, hard_enums, soft_enum_count: int) -> _Chaine
                     and all(value in ("if", "unless") for value in first_values)
                 )
                 if target.parse_symbol == 0x00100008 and not target.optional and (origin_branch or entity_branch):
-                    parameters[-1] = "bare-selector"
+                    parameters[-1] = "entity-selector"
             overloads.append(_ChainedOverload(tuple(parameters), continuation))
         if overloads:
             groups[index] = tuple(overloads)
@@ -382,6 +419,7 @@ def _command_advertisement(packet) -> _CommandAdvertisement:
         tuple(dict.fromkeys(values[index] for index in enum.values if 0 <= index < len(values)))
         for enum in packet.enums
     )
+    selector_types = [values for enum, values in zip(packet.enums, hard_enums) if enum.name == "EntityTypeSelector"]
     soft_enums = [(enum.name, tuple(dict.fromkeys(enum.values))) for enum in packet.soft_enums]
     commands = []
     overloads = {}
@@ -425,6 +463,7 @@ def _command_advertisement(packet) -> _CommandAdvertisement:
         CommandCatalog(tuple(commands)), {name: tuple(items) for name, items in overloads.items()}, soft_enums,
         player_target_commands, scoreboard_player_overloads, chained_overloads,
         {name for name, count in name_counts.items() if count == 1},
+        frozenset(selector_types[0]) if len(selector_types) == 1 else frozenset(),
     )
 
 

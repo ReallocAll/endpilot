@@ -527,13 +527,13 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("way pick river f", "f", ())
         query("way pick harbor f", "f", ("finish",))
 
-    async def test_bare_selectors_require_the_advertised_native_execute_branch(self):
+    async def test_selectors_require_the_advertised_native_execute_branch(self):
         packet = self.b.AvailableCommandsPacket
-        values = ("at", "if", "entity", "as", "unless", "run", "score", "flow", "fixed")
+        values = ("at", "if", "entity", "as", "unless", "run", "score", "flow", "fixed", "minecraft:cow", "cow")
         enums = ((0,), (1, 4), (2,), (3,), (5,), (6,), (7,), (8,))
         at, condition, entity, as_, run, score, _, fixed = (0x00300000 + i for i in range(len(enums)))
 
-        def advertise(*, index=0, target=0x00100008, as_relation=True, native_continuation=True):
+        def advertise(*, index=0, target=0x00100008, as_relation=True, native_continuation=True, selector_types=(9, 10)):
             members = [(0, 0), (1, 1), (4, 1), (5, 4)]
             if as_relation:
                 members.append((3, 3))
@@ -562,7 +562,10 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
             ]
             return packet(
                 enum_values=values, chained_subcommand_values=values,
-                enums=[packet.EnumData(name=f"Choices{number}", values=indices) for number, indices in enumerate(enums)],
+                enums=[
+                    *(packet.EnumData(name=f"Choices{number}", values=indices) for number, indices in enumerate(enums)),
+                    packet.EnumData(name="EntityTypeSelector", values=selector_types),
+                ],
                 chained_subcommands=groups,
                 commands=[
                     packet.CommandData(name="execute", alias_enum=6, chained_subcommand_indexes=(index,),
@@ -589,21 +592,43 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
             query(f"/execute {branch} {selector} r", "r", ("run",))
         query("/execute as @p", "@p", ())
         query("/flow as @r run execute at @e run say f", "f", ("fixed",))
+        query("/execute as @e[type=minecraft:cow, tag=Probe] run sa", "sa", ("say",))
+        query("/flow at @e[ tag = Probe , type = cow ] run execute if entity @s[tag=Probe] r", "r", ("run",))
+        query("/execute unless entity @e[tag=Missing] r", "r", ("run",))
+        query("/execute as @r[type=cow, tag=Probe] r", "r", ("run",))
+        query("/execute as @s[type=cow] r", "r", ("run",))
+        query("/execute as @p[tag=Probe] r", "r", ("run",))
+        query("/execute as @a[tag=Probe] r", "r", ("run",))
+        query("/execute as @e[type=cow, tag=Probe]", "tag=Probe]", ())
+        query("/execute as @e[type=cow, tag=Probe] ", "", ("as", "at", "if", "unless", "run"))
         for selector in ("@", "@px", "@p[", "@p[r=1]", '"@p"'):
             query(f"/execute as {selector} r", "r", ())
+        for selector in (
+            "@e[type=missing]", "@e[type=minecraft:]", "@e[unknown=Probe]", "@e[type=cow tag=Probe]",
+            "@e[type=cow,,tag=Probe]", "@e[tag=Probe,]", "@e[type=cow, tag=Probe", '@e[tag="Probe]',
+            '"@e[tag=Probe]"', "@e[tag=Probe]run", "@p[type=cow]", "@a[type=cow, tag=Probe]",
+        ):
+            query(f"/execute as {selector} r", "r", ())
         query("/execute if score @e r", "r", ())
+        query("/execute if score @e[tag=Probe] r", "r", ())
         query("/execute if score @s r", "r", ("run",))
         query("/route as @a r", "r", ())
+        query("/route as @e[tag=Probe] r", "r", ())
         query("/route as @s r", "r", ("run",))
         query("/teleport @a f", "f", ())
+        query("/teleport @e[type=cow] f", "f", ())
         query("/teleport @s f", "f", ("fixed",))
 
-        await self.deliver(advertise(index=1))
+        await self.deliver(advertise(index=1, selector_types=(10,)))
         query("/execute as @a r", "r", ("run",))
+        query("/execute as @e[type=cow] r", "r", ("run",))
+        query("/execute as @e[type=minecraft:cow] r", "r", ())
+        query("/execute as @e[tag=Probe] r", "r", ("run",))
         for replacement in (advertise(target=0x0010000A), advertise(as_relation=False),
                             advertise(native_continuation=False)):
             await self.deliver(replacement)
             query("/execute as @a r", "r", ())
+            query("/execute as @e[type=cow, tag=Probe] r", "r", ())
 
     async def test_embedded_arguments_require_a_unique_advertised_command_and_start(self):
         packet = self.b.AvailableCommandsPacket
