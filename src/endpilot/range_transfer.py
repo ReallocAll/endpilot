@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Literal
 
 from ._stack_limits_2225 import STACK_LIMITS
 from .containers import (
-    _ENDER_CHEST, _PACK_ANIMALS, _PACK_ANIMAL_SLOT_COUNT, _PLAYER_CONTAINERS, _SHULKER_BOXES,
+    _ENDER_CHEST, _LLAMA, _PACK_ANIMALS, _PLAYER_CONTAINERS, _SHULKER_BOXES,
     _SHULKER_CONTAINER, _same_slot, _storage_window_domain,
 )
 from .inventory import HeldItemStack, _InventoryMoveNotSubmitted, _stack_snapshot, _valid_transfer_stack
@@ -430,6 +430,8 @@ async def transfer_range(
     requires a matching 5-slot window and an observed powered state.
     A tracked chested donkey or mule needs its full 16-slot equipment window
     on protocol 2225. Only cargo slots in range(1, 16) are transferable.
+    A chested llama needs its full observed strength-based layout. Its cargo
+    starts at slot 1 and ends before the window size.
     Optional match is a pure synchronous predicate on immutable source stacks
     with the requested item ID. It can run again before planning each step.
     A window change during matching stops the transfer before the next send.
@@ -458,7 +460,7 @@ async def transfer_item(
 
     Use the same storage windows as transfer_range. Wait for the open window's
     contents, then use its full slot range and all 36 main inventory slots.
-    For a chested donkey or mule the usable range excludes the saddle slot.
+    Animal cargo starts at slot 1, after the saddle or decor slot.
     The timeout covers the content wait and all item requests. A replacement
     window stops the operation, and a zero count completes immediately.
     The optional match and server-confirmed result follow transfer_range.
@@ -510,15 +512,17 @@ async def _transfer_range(
             raise RuntimeError("open a supported storage container before transferring items")
         containers, inventory = bot._containers, bot._inventory
         entity = containers._entity_container
-        pack_animal = window.container_type == "HORSE"
+        animal_cargo = window.container_type == "HORSE"
         entity_slot_count = None if entity is None else entity.slot_count(window)
-        if pack_animal:
-            if (entity is None or entity.actor_type not in _PACK_ANIMALS or entity.entity_id != window.entity_unique_id
-                    or bot.protocol.number != 2225):
+        if animal_cargo:
+            if (entity is None or entity.actor_type not in (*_PACK_ANIMALS, _LLAMA)
+                    or entity.entity_id != window.entity_unique_id or bot.protocol.number != 2225):
                 raise RuntimeError("open a supported storage container before transferring items")
             if not entity.is_visible() or containers._window_close_requested:
                 return result("window_changed")
-            entity_slot_count = _PACK_ANIMAL_SLOT_COUNT
+            entity_slot_count = containers._animal_cargo_slot_count(window, entity)
+            if entity_slot_count is None:
+                return result("unobserved")
         utility_layout = _UTILITY_BLOCK_LAYOUTS.get(window.container_type)
         if window.container_type == "HOPPER" and window.entity_unique_id != -1:
             if entity_slot_count is None:
@@ -608,15 +612,15 @@ async def _transfer_range(
             if entity_slot_count is None:
                 raise RuntimeError("open an ordinary chest or barrel, or a bound chest minecart, hopper minecart, or chest boat")
             if not whole_window:
-                _check_range(block_slots, entity_slot_count, container_range_name, start=1 if pack_animal else 0)
+                _check_range(block_slots, entity_slot_count, container_range_name, start=1 if animal_cargo else 0)
             if slot_count is None:
                 return result("unobserved")
             if slot_count != entity_slot_count:
                 raise RuntimeError("the active entity container has an unsupported slot count")
-            if pack_animal and not containers._equipment_layout_is_known(_PACK_ANIMAL_SLOT_COUNT):
+            if animal_cargo and not containers._equipment_layout_is_known(entity_slot_count):
                 return result("unobserved")
         if whole_window:
-            block_slots, player_slots = range(1 if pack_animal else 0, slot_count), range(_PLAYER_SIZE)
+            block_slots, player_slots = range(1 if animal_cargo else 0, slot_count), range(_PLAYER_SIZE)
             source_slots, destination_slots = (
                 (player_slots, block_slots) if into_container else (block_slots, player_slots)
             )
@@ -636,8 +640,8 @@ async def _transfer_range(
                                                    and containers._storage_window_is_current(window, guarded_block)))
                     and (not tracked_pair or containers._paired_chest_window_is_current(window))
                     and (utility_layout is None or utility_is_current())
-                    and (not pack_animal or (not containers._window_close_requested
-                                             and containers._equipment_layout_is_known(_PACK_ANIMAL_SLOT_COUNT)))
+                    and (not animal_cargo or (containers._animal_cargo_slot_count(window, entity) == entity_slot_count
+                                               and containers._equipment_layout_is_known(entity_slot_count)))
                     and (entity is None or (containers._entity_container is entity and entity.is_visible())))
 
         registry = bot.item_registry
@@ -649,8 +653,8 @@ async def _transfer_range(
         limit = STACK_LIMITS.get(item) if bot.protocol.number == 2225 else None
         if deadline is None:
             deadline = loop.time() + timeout
-        exclusive_only = guarded_block is None and not pack_animal
-        strict_receipts = shulker is not None or pack_animal
+        exclusive_only = guarded_block is None and not animal_cargo
+        strict_receipts = shulker is not None or animal_cargo
 
         def check_cargo_write(request_id: int):
             if loop.time() >= deadline:
@@ -669,7 +673,7 @@ async def _transfer_range(
             player = {index: stack for index, stack in player.items()
                       if not inventory._swap_slots_need_observation(((None, index),))
                       and _same_slot(stack, predicted.get(index))
-                      and (not pack_animal or containers._equipment_player_slot_is_known(index, stack))}
+                      and (not animal_cargo or containers._equipment_player_slot_is_known(index, stack))}
             block = _known_slots(block, block_slots)
             if entity is None and inventory._unconfirmed_swap_slots:
                 block = {index: stack for index, stack in block.items() if not inventory._swap_slots_need_observation(
@@ -752,7 +756,7 @@ async def _transfer_range(
                                               or utility_layout is not None or entity is not None
                                               or match is not None or before_write is not None) else None
                     ),
-                    _before_range_write=check_cargo_write if pack_animal else before_write,
+                    _before_range_write=check_cargo_write if animal_cargo else before_write,
                     _on_range_confirmed=confirm_range_step if strict_receipts else None,
                 )
             except _InventoryMoveNotSubmitted as stopped:

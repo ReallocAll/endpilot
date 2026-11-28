@@ -104,8 +104,11 @@ for the contents and consider the full transferable ranges.
 On protocol 2225, a tracked chested donkey or mule must report a full 16-slot
 equipment window. Use `range(1, 16)` for its cargo and `range(36)` for main
 inventory. `transfer_item` chooses these ranges automatically and leaves the
-saddle slot untouched. If the animal loses its chest, open a new window and
-wait for its full cargo contents before transferring again.
+saddle slot untouched. For a tracked chested llama with a complete
+strength-based layout, use `range(1, width)` with the reported window width.
+`transfer_item` uses that range automatically and leaves the carpet slot
+untouched. If the animal loses its chest, open a new window and wait for its
+full cargo contents before transferring again.
 
 These methods accept `timeout` and use the SDK's default matching with
 `match=None`. The proxy rejects Python predicate callbacks before sending
@@ -313,7 +316,7 @@ equipment window available for saddle transfers.
 
 Use `await bot.close_container()` to wait for the server to confirm closure.
 
-## Move llama carpet
+## Move llama carpet and cargo
 
 For an observed adult, tamed llama, stand on foot, leave the main hand empty
 and call `await bot.set_sneaking(True)`. Open its equipment window with
@@ -327,8 +330,16 @@ Use `await bot.put_into_container(player_slot, 0)` to equip one of the
 sixteen ordinary carpet colors in the declared, empty decor slot. Use
 `await bot.take_from_container(0, player_slot)` to return the carpet to an
 observed empty main inventory slot. Both calls return the matching server
-verdict. Cargo is available for reading. If the reported llama state or the
-window layout changes, open a fresh window before transferring.
+verdict.
+
+On protocol 2225, a chested llama with a complete observed layout also
+supports `take_from_container(cargo_slot, player_slot, amount)` and
+`put_into_container(player_slot, cargo_slot, amount)` at slots `1` through
+the last reported slot. Use an observed empty destination or one with the
+same item type. The server decides how many items it can move. Range
+transfers use those cargo slots and leave the carpet equipped. If the
+reported llama state or the window layout changes, open a fresh window
+before transferring.
 
 ## Unequip armor
 

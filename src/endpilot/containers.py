@@ -436,6 +436,25 @@ class Containers:
         return (self._window_slot_count == size and self._slots is not None
                 and len(self._slots) == size and all(self._slots.get(index) is not None for index in range(size)))
 
+    def _current_llama_equipment_layout(self, entity: _EntityContainer) -> _LlamaInventory | None:
+        layout = self._llama_equipment_layout
+        if layout is not None and entity.entities._observed_llama_inventory(entity.runtime_id) is layout:
+            return layout
+        return None
+
+    def _animal_cargo_slot_count(self, window: ContainerWindow | None, entity: _EntityContainer) -> int | None:
+        if (window is None or self.window is not window or self._entity_container is not entity or self._window_close_requested
+                or window.container_type != "HORSE" or window.entity_unique_id != entity.entity_id
+                or self.packets.protocol.number != 2225 or not entity.is_visible()):
+            return None
+        if entity.actor_type in _PACK_ANIMALS:
+            return _PACK_ANIMAL_SLOT_COUNT
+        if entity.actor_type == _LLAMA:
+            layout = self._current_llama_equipment_layout(entity)
+            if layout is not None and layout.chested:
+                return layout.slot_count()
+        return None
+
     def _equipment_player_slot_is_known(self, index: int, item, *, correction=None) -> bool:
         held = self.inventory._damage_descriptors.get((None, index))
         return (item is not None and index not in self.inventory._count_observation_gaps
@@ -777,7 +796,9 @@ class Containers:
             ):
                 return
             if entity.actor_type == _LLAMA and index != 0:
-                return
+                count = self._animal_cargo_slot_count(self.window, entity)
+                if count is None or self._window_slot_count != count or not 1 <= index < count:
+                    return
             if entity.actor_type == _CHEST_BOAT:
                 count = entity.slot_count(self.window)
                 if count is None or self._window_slot_count != count or not 0 <= index < count:
@@ -1918,7 +1939,7 @@ class Containers:
             entity_container is None or entity_container.actor_type not in _EQUIPMENT_ANIMALS
             or window.entity_unique_id != entity_container.entity_id or self.packets.protocol.number != 2225
             or block_container is not None
-            or (not pack_animal and (_expected_slots is not None or _range_window_current is not None))
+            or (not exact_animal and (_expected_slots is not None or _range_window_current is not None))
         ):
             raise RuntimeError("this horse equipment window is read-only")
         horse = kind == _HORSE
@@ -1959,12 +1980,9 @@ class Containers:
             raise ValueError("item-stack request amount must be between 1 and 255")
         chest_slot, player_slot = (destination_slot, source_slot) if into_container else (source_slot, destination_slot)
         pack_saddle = pack_animal and type(chest_slot) is int and chest_slot == 0
-        cargo = pack_animal and not pack_saddle
-        llama_layout = self._llama_equipment_layout if llama else None
-
-        def llama_layout_is_current():
-            return (llama_layout is not None and self._llama_equipment_layout is llama_layout
-                    and entity_container.entities._observed_llama_inventory(entity_container.runtime_id) is llama_layout)
+        llama_decor = llama and type(chest_slot) is int and chest_slot == 0
+        cargo = exact_animal and not (pack_saddle or llama_decor)
+        llama_layout = self._current_llama_equipment_layout(entity_container) if llama else None
 
         if horse:
             if (type(chest_slot) is not int or chest_slot not in _HORSE_SLOT_ITEMS
@@ -1981,19 +1999,25 @@ class Containers:
             if not self._pack_animal_saddle or observed_slot_count not in _PACK_ANIMAL_EQUIPMENT_SIZES:
                 raise RuntimeError(f"the active {animal} window does not confirm a complete saddle layout")
             strict_slot_count = observed_slot_count
-        elif llama:
-            if (type(chest_slot) is not int or chest_slot != 0 or type(amount) is not int or amount != 1
+        elif llama_decor:
+            if _expected_slots is not None or _range_window_current is not None:
+                raise ValueError("llama decor transfers require a single-item call")
+            if (type(amount) is not int or amount != 1
                     or type(player_slot) is not int or not 0 <= player_slot < _MAIN_INVENTORY_SIZE):
                 raise ValueError("llama transfers require one carpet between equipment slot 0 and main inventory")
-            if not llama_layout_is_current():
+            if llama_layout is None:
                 raise RuntimeError("the active llama window does not confirm its decor layout")
             strict_slot_count = llama_layout.slot_count()
         elif cargo:
-            if (type(chest_slot) is not int or not 1 <= chest_slot < _PACK_ANIMAL_SLOT_COUNT
+            strict_slot_count = (self._animal_cargo_slot_count(window, entity_container) if llama
+                                 else _PACK_ANIMAL_SLOT_COUNT)
+            if strict_slot_count is None:
+                raise RuntimeError("the active llama window does not confirm a chested cargo layout")
+            if (type(chest_slot) is not int or not 1 <= chest_slot < strict_slot_count
                     or type(amount) is not int or type(player_slot) is not int
                     or not 0 <= player_slot < _MAIN_INVENTORY_SIZE):
-                raise ValueError(f"{animal} transfers require a cargo slot within 1..15 and a main inventory slot")
-            strict_slot_count = _PACK_ANIMAL_SLOT_COUNT
+                raise ValueError(f"{animal} transfers require a cargo slot within 1..{strict_slot_count - 1} "
+                                 "and a main inventory slot")
         if strict_slot_count is not None:
             if not 0 <= chest_slot < strict_slot_count:
                 raise ValueError(f"the entity container slot must be in range({strict_slot_count})")
@@ -2029,7 +2053,7 @@ class Containers:
                 if observed_slot_count != 27:
                     raise RuntimeError("the active shulker box has an unsupported slot count")
 
-        if horse or pack_saddle or llama:
+        if horse or pack_saddle or llama_decor:
             container_name = _HORSE_EQUIP_CONTAINER
         elif cargo:
             container_name = "LEVEL_ENTITY_CONTAINER"
@@ -2122,7 +2146,8 @@ class Containers:
         def equipment_layout_is_known():
             return (self._equipment_layout_is_known(strict_slot_count)
                     and (not exact_animal or not self._window_close_requested)
-                    and (not llama or llama_layout_is_current()))
+                    and (not cargo or self._animal_cargo_slot_count(window, entity_container) == strict_slot_count)
+                    and (not llama_decor or self._current_llama_equipment_layout(entity_container) is llama_layout))
 
         def equipment_source_name(item):
             if item is not None and int(item.id) != 0 and int(item.stack_size) == 1 and item.net_id_variant:
@@ -2610,14 +2635,14 @@ class Containers:
                         stop_watching()
                 return
             check_range_window()
-            if (exclusive_range or pack_animal) and self.inventory._has_submitted_request(
+            if (exclusive_range or cargo) and self.inventory._has_submitted_request(
                 endpoints, except_request=self.inventory._pending_requests[request_id],
             ):
                 raise _InventoryMoveNotSubmitted("unconfirmed")
             if _before_range_write is not None:
                 _before_range_write(request_id)
             original_chest, original_player = expected_endpoints()
-            if pack_animal and not self._equipment_player_slot_is_known(player_slot, original_player):
+            if cargo and not self._equipment_player_slot_is_known(player_slot, original_player):
                 raise _InventoryMoveNotSubmitted("unobserved")
 
         def before_send():

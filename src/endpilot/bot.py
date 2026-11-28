@@ -2459,7 +2459,8 @@ class Bot:
         For a chested donkey or mule, take up to amount from observed cargo
         slot 1 through 15 into a main inventory slot that is empty or contains
         the same item type. The server decides stack compatibility and how
-        many items fit.
+        many items fit. A chested llama uses the same rules for slots 1 through
+        the last slot of its complete observed cargo layout.
         """
         if self._containers is None:
             raise RuntimeError("player has not joined")
@@ -2585,7 +2586,9 @@ class Bot:
         For a chested donkey or mule, put up to amount from an observed main
         inventory slot into cargo slot 1 through 15. The cargo slot must be
         empty or contain the same item type. The server decides stack
-        compatibility and how many items fit.
+        compatibility and how many items fit. A chested llama uses the same
+        rules for slots 1 through the last slot of its complete observed cargo
+        layout.
         """
         if self._containers is None:
             raise RuntimeError("player has not joined")
@@ -2828,7 +2831,9 @@ class Bot:
         or mule with a chest allow splitting or merging stacks between cargo
         slots 1–15 and main inventory through those same methods.
         A complete llama window with a declared carpet slot supports single-carpet
-        transfers through those methods at slot 0. Llama cargo is read-only.
+        transfers through those methods at slot 0. A chested llama with a
+        complete strength-based layout also supports transfers at cargo slots
+        1 through the last observed slot.
         Chest watercraft and hopper minecart transfers require matching
         27-slot and 5-slot windows, respectively.
         """

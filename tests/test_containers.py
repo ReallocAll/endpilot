@@ -476,7 +476,7 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
             lambda packet_id: sent.set() if packet_id == self.b.ItemStackRequestPacket.ID else None,
         )
         try:
-            task = self.start(operation)
+            task = None if operation is None else self.start(operation)
             await asyncio.wait_for(sent.wait(), 1)
             request, = self.wire.sent[-1].requests
             return task, request
@@ -766,7 +766,7 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
                  for index, name in enumerate(self.LLAMA_CARPETS)]
         names.extend((b.ItemData(id=793, name="minecraft:carpet"), b.ItemData(id=-335, name="minecraft:moss_carpet"),
                       b.ItemData(id=-1010, name="minecraft:pale_moss_carpet"),
-                      b.ItemData(id=999, name="custom:blue_carpet")))
+                      b.ItemData(id=999, name="custom:blue_carpet"), b.ItemData(id=306, name="minecraft:paper")))
         await self.deliver(b.ItemRegistryPacket(items=names), actor, self.position(), self.main_slot(),
                            self.main_slot(9, self.carpet()), self.sneak_pose(False))
         await self.bot.set_sneaking(True)
@@ -825,11 +825,11 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
                 if boxed:
                     self.assertEqual(self.bot.container_slots[width - 1].net_id_variant, 41)
                     sent = list(self.wire.sent)
-                    with self.assertRaisesRegex(ValueError, "equipment slot 0"):
-                        await self.bot.take_from_container(width - 1, 9)
-                    with self.assertRaisesRegex(RuntimeError, "supported storage container"):
+                    with self.assertRaisesRegex(ValueError, "cargo slot"):
+                        await self.bot.take_from_container(width, 9)
+                    with self.assertRaisesRegex(ValueError, "source_slots"):
                         await transfer_range(self.bot, direction="take", item="minecraft:paper", count=1,
-                                             source_slots=range(1, width), destination_slots=range(9, 10))
+                                             source_slots=range(width), destination_slots=range(9, 10))
                     self.assertEqual(self.wire.sent, sent)
                 await self.deliver(self.horse_closed())
 
@@ -870,8 +870,108 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
             sent = list(self.wire.sent)
             with self.assertRaisesRegex(RuntimeError, "does not confirm its decor layout"):
                 await self.bot.put_into_container(9, 0)
+            with self.assertRaisesRegex(RuntimeError, "does not confirm a chested cargo layout"):
+                await self.bot.take_from_container(3, 9)
+            self.assertEqual((await transfer_item(self.bot, direction="take", item="minecraft:paper",
+                                                  count=1)).stop_reason, "unobserved")
             self.assertEqual(self.wire.sent, sent)
             await self.deliver(self.horse_closed())
+
+    async def test_llama_cargo_uses_distinct_same_index_domains_and_needs_both_receipts(self):
+        cargo, main = "LEVEL_ENTITY_CONTAINER", "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
+        await self.prepare_llama(self.llama(strength=1, chested=True))
+        await self.open_llama(self.storage_content(4, (1, 7, 31), (3, 2, 32)))
+        await self.deliver(self.main_slot(1, self.storage_item(3, 41)),
+                           self.b.InventorySlotPacket(inventory_id=2, slot=0, item=self.carpet(net=51)))
+        take, request = await self.submit_stack(self.bot.take_from_container(1, 1, 3))
+        action, = request.actions
+        self.assertEqual([(end.full_container_name.name.name, end.slot, end.net_id_variant)
+                          for end in (action.source, action.destination)], [(cargo, 1, 31), (main, 1, 41)])
+        # The server may move less than requested. Only the matched delta applies.
+        await self.reply_stack(request, (cargo, 1, 5, 31), (main, 1, 5, 41))
+        self.assertEqual((await take).result.name, "SUCCESS")
+        self.assertEqual((self.bot.container_slots[1].stack_size, self.bot.inventory_slots[1].stack_size), (5, 5))
+
+        put, request = await self.submit_stack(self.bot.put_into_container(1, 1, 2))
+        action, = request.actions
+        self.assertEqual([(end.full_container_name.name.name, end.slot, end.net_id_variant)
+                          for end in (action.source, action.destination)], [(main, 1, 41), (cargo, 1, 31)])
+        await self.reply_stack(request, (main, 1, 3, 41), ("HORSE_EQUIP_CONTAINER", 1, 7, 31))
+        self.assertEqual((await put).result.name, "SUCCESS")
+        self.assertEqual([self.bot.container_slots[i].net_id_variant for i in (0, 1, 3)], [51, 31, 32])
+        self.assertEqual((self.bot.container_slots[1].stack_size, self.bot.inventory_slots[1].stack_size), (5, 5))
+        sent = list(self.wire.sent)
+        with self.assertRaisesRegex(RuntimeError, "fresh server observation"):
+            await self.bot.take_from_container(1, 1, 3)
+        self.assertEqual(self.wire.sent, sent)
+
+    async def test_llama_cargo_late_receipts_do_not_cross_layouts_or_reopen(self):
+        cargo, main = "LEVEL_ENTITY_CONTAINER", "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
+        await self.prepare_llama(self.llama(strength=1))
+        await self.deliver(self.main_slot(1), self.main_slot(3))
+        await self.open_llama(self.storage_content(1))
+        sent = list(self.wire.sent)
+        with self.assertRaisesRegex(RuntimeError, "chested cargo layout"):
+            await self.bot.take_from_container(1, 1)
+        self.assertEqual(self.wire.sent, sent)
+        await self.deliver(self.horse_closed(), self.llama_metadata(chested=True))
+        old = await self.open_llama(self.storage_content(4, (1, 7, 31), (3, 2, 32)))
+
+        take, request = await self.submit_stack(self.bot.take_from_container(1, 1, 3))
+        await self.deliver(self.llama_metadata(strength=2), self.llama_metadata(strength=1),
+                           self.storage_content(4, (1, 7, 31), (3, 2, 32)), self.main_slot(1))
+        await self.reply_stack(request, (cargo, 1, 4, 31), (main, 1, 3, 41))
+        self.assertEqual((await take).result.name, "SUCCESS")
+        self.assertEqual((self.bot.container_slots[1].stack_size, self.bot.inventory_slots[1].stack_size), (7, 0))
+        sent = list(self.wire.sent)
+        with self.assertRaisesRegex(RuntimeError, "chested cargo layout"):
+            await self.bot.take_from_container(3, 3, 2)
+        self.assertEqual(self.wire.sent, sent)
+
+        await self.deliver(self.horse_closed())
+        reopened = await self.open_llama(self.storage_content(4, (1, 7, 31), (3, 2, 32)))
+        take, request = await self.submit_stack(self.bot.take_from_container(3, 3, 2))
+        await self.deliver(self.horse_closed())
+        new = await self.open_llama(self.storage_content(4, (3, 8, 53)))
+        await self.deliver(self.main_slot(3, self.storage_item(1, 54)))
+        self.assertEqual(new, old)
+        self.assertIsNot(new, reopened)
+        await self.reply_stack(request, (cargo, 3, 0, 0), (main, 3, 2, 32))
+        self.assertEqual((await take).result.name, "SUCCESS")
+        self.assertEqual([(item.stack_size, item.net_id_variant) for item in
+                          (self.bot.container_slots[3], self.bot.inventory_slots[3])], [(8, 53), (1, 54)])
+
+    async def test_llama_range_uses_confirmed_cargo_moves_and_leaves_unobserved_slots_alone(self):
+        cargo, main = "LEVEL_ENTITY_CONTAINER", "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
+        await self.prepare_llama(self.llama(strength=1, chested=True))
+        await self.open_llama(self.storage_content(4, (1, 3, 31), (3, 4, 32)))
+        await self.deliver(self.main_slot(9, self.storage_item(63, 41)), self.main_slot(11),
+                           self.b.InventorySlotPacket(inventory_id=2, slot=0, item=self.carpet(net=51)))
+        take, first = await self.submit_stack(transfer_range(
+            self.bot, direction="take", item="minecraft:paper", count=8,
+            source_slots=range(1, 4), destination_slots=range(9, 12), timeout=2,
+        ))
+        next_request = self.start(self.submit_stack(None))
+        await self.reply_stack(first, (cargo, 1, 2, 31), (main, 9, 64, 41))
+        _, second = await next_request
+        next_request = self.start(self.submit_stack(None))
+        await self.reply_stack(second, (cargo, 1, 0, 0), (main, 11, 2, 31))
+        _, third = await next_request
+        await self.reply_stack(third, (cargo, 3, 0, 0), (main, 11, 6, 31))
+        result = await take
+        self.assertEqual([(step.source_slot, step.destination_slot, step.confirmed) for step in result.steps],
+                         [(1, 9, 1), (1, 11, 2), (3, 11, 4)])
+        for request in (first, second, third):
+            action, = request.actions
+            self.assertEqual((action.source.full_container_name.name.name, action.destination.full_container_name.name.name),
+                             (cargo, main))
+        self.assertEqual((result.confirmed_count, result.stop_reason), (7, "source_exhausted"))
+        self.assertNotIn(10, self.bot.inventory_slots)
+        self.assertEqual(self.bot.container_slots[0].net_id_variant, 51)
+        sent = list(self.wire.sent)
+        all_cargo = await transfer_item(self.bot, direction="take", item="minecraft:blue_carpet", count=1)
+        self.assertEqual((all_cargo.confirmed_count, all_cargo.stop_reason, all_cargo.steps), (0, "source_exhausted", ()))
+        self.assertEqual(self.wire.sent, sent)
 
     async def test_llama_pending_receipt_cannot_write_after_strength_chest_or_actor_changes(self):
         b = self.b
