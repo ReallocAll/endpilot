@@ -22,6 +22,7 @@ _RECIPE_KINDS = (
     "smithing_transform_recipes", "smithing_trim_recipes",
 )
 _CRAFTING_GRID_KINDS = ("shaped_recipes", "shapeless_recipes", "user_data_shapeless_recipes")
+_PERSONAL_GRID_SLOTS = range(28, 32)
 _ANY_AUX_VALUE = 32767
 
 
@@ -111,9 +112,13 @@ def _validate_multi_result_slots(recipe, slots):
 
 def _empty_result_destinations(carried, slots):
     destinations = {slot: carried.get(slot) for slot in slots}
-    if any(item is None or item.id or item.stack_size or item.net_id_variant for item in destinations.values()):
+    if not all(_observed_empty(item) for item in destinations.values()):
         raise ValueError("result destinations must be observed empty")
     return destinations
+
+
+def _observed_empty(item):
+    return item is not None and not (item.id or item.stack_size or item.net_id_variant)
 
 
 def _craft_result_actions(binding, recipe, times, destinations, request_id, slot_info):
@@ -145,7 +150,7 @@ def _craft_result_actions(binding, recipe, times, destinations, request_id, slot
 
 class Recipes:
     def __init__(self, packets, item_names: dict[int, str], initial_packets=(), inventory=None, containers=None,
-                 *, environment=None, vanilla_recipe_tags=False):
+                 *, environment=None, vanilla_recipe_tags=False, initial_inventory_packets=()):
         self.packets = packets
         self.item_names = item_names
         self.inventory = inventory
@@ -157,7 +162,12 @@ class Recipes:
         # A semantic change still supersedes a receipt if the slot later returns to its original value.
         self._grid_versions: dict[int, int] = {}
         self._unconfirmed_grid_slots: set[int] = set()
+        # Old empty descriptors still support legacy slot reconciliation, but a
+        # pending write can make them insufficient evidence for automatic craft.
+        self._uncertain_empty_grid_slots: set[int] = set()
         self._grid_window = None if containers is None else containers.window
+        self._first_personal_grid_seed = (getattr(packets.protocol, "number", None) == 2225
+                                         and self._grid_window is None and initial_inventory_packets is not None)
         self._by_id: dict[str, Recipe] = {}
         self._by_net_id: dict[int, Recipe] = {}
         timeline = getattr(packets, "_timeline", None)
@@ -168,14 +178,36 @@ class Recipes:
         # Process login-time packets before switching to the live subscriber.
         for raw in initial_packets:
             self._on_packet(raw)
+        if self._first_personal_grid_seed:
+            for raw in initial_inventory_packets:
+                if raw.packet_id in (packets.protocol.binding.InventoryContentPacket.ID,
+                                     packets.protocol.binding.InventorySlotPacket.ID):
+                    self._on_packet(raw)
         self._unsubscribe = packets.subscribe_raw(self._on_packet)
+
+    def _clear_grid_observations(self):
+        self._grid_slots.clear()
+        self._grid_versions.clear()
+        self._unconfirmed_grid_slots.clear()
+        self._uncertain_empty_grid_slots.clear()
+
+    def _has_observed_empty_personal_grid(self):
+        slots = _PERSONAL_GRID_SLOTS
+        return (self._unconfirmed_grid_slots.isdisjoint(slots) and self._uncertain_empty_grid_slots.isdisjoint(slots)
+                and all(_observed_empty(self._grid_slots.get(slot)) for slot in slots))
 
     def _sync_grid_window(self):
         window = None if self.containers is None else self.containers.window
         if self._grid_window is not window:
-            self._grid_slots.clear()
-            self._grid_versions.clear()
-            self._unconfirmed_grid_slots.clear()
+            # Stock BDS can send the only full personal-grid snapshot before the first open.
+            if (self._first_personal_grid_seed and window is not None and window.container_type == "INVENTORY"
+                    and self._has_observed_empty_personal_grid()):
+                empty = {slot: self._grid_slots[slot] for slot in _PERSONAL_GRID_SLOTS}
+                self._clear_grid_observations()
+                self._grid_slots.update(empty)
+            else:
+                self._clear_grid_observations()
+            self._first_personal_grid_seed = False
             self._grid_window = window
         return window
 
@@ -188,6 +220,7 @@ class Recipes:
         else:
             self._grid_slots[slot] = item
             self._unconfirmed_grid_slots.discard(slot)
+            self._uncertain_empty_grid_slots.discard(slot)
 
     def _grid_slot(self, window, slot):
         if self._sync_grid_window() is window:
@@ -264,8 +297,11 @@ class Recipes:
                         and int(source.container_id) == 124 and 28 <= int(action.slot) <= 40):
                     self._sync_grid_window()
                     self._set_grid_slot(int(action.slot), action.to_item_descriptor)
-        elif raw.packet_id in (b.ContainerOpenPacket.ID, b.ContainerClosePacket.ID,
-                               b.ChangeDimensionPacket.ID, b.DisconnectPacket.ID):
+        elif raw.packet_id in (b.ChangeDimensionPacket.ID, b.DisconnectPacket.ID):
+            self._first_personal_grid_seed = False
+            self._clear_grid_observations()
+            self._sync_grid_window()
+        elif raw.packet_id in (b.ContainerOpenPacket.ID, b.ContainerClosePacket.ID):
             self._sync_grid_window()
 
     def _refresh_result_names(self):
@@ -823,13 +859,10 @@ class Recipes:
         )
 
     def _require_empty_personal_grid(self, window):
-        if self._sync_grid_window() is not window:
+        if self._sync_grid_window() is not window or self.containers.movement._changing_dimension:
             raise RuntimeError("the crafting window changed before submission")
-        slots = range(28, 32)
-        if (not self._unconfirmed_grid_slots.isdisjoint(slots)
-                or any(slot in slots and (item.id or item.stack_size or item.net_id_variant)
-                       for slot, item in self._grid_slots.items())):
-            raise RuntimeError("multiple automatic results require an empty personal crafting grid")
+        if not self._has_observed_empty_personal_grid():
+            raise RuntimeError("multiple automatic results require an observed empty personal crafting grid")
 
     async def _submit_auto_multiple(self, recipe, window, request, carried, consumes, outputs, *, timeout, queued):
         inventory = self.inventory
@@ -840,13 +873,27 @@ class Recipes:
             consumed[int(action.source.slot)] += int(action.amount)
         touched = consumed.keys() | outputs.keys()
         expected = {slot: _stack_snapshot(carried[slot]) for slot in touched}
+        # An automatic request reserves the grid but its actions mutate only main inventory.
         endpoints = frozenset({(None, slot) for slot in touched}
-                              | {_CraftingGridEndpoint(id(window), slot, personal=True) for slot in range(28, 32)})
+                              | {_CraftingGridEndpoint(id(window), slot) for slot in _PERSONAL_GRID_SLOTS})
+        observed = set()
         changed = set()
+        unconfirmed_grid = False
 
-        def observe(change):
-            if change.slot in expected:
-                changed.add(change.slot)
+        def observe(endpoint, item):
+            if isinstance(endpoint, _CraftingGridEndpoint):
+                return
+            _, slot = endpoint
+            observed.add(slot)
+            if _stack_snapshot(item) != expected[slot]:
+                changed.add(slot)
+
+        def unconfirmed():
+            nonlocal unconfirmed_grid
+            unconfirmed_grid = True
+            for slot in touched - observed:
+                self._apply_multi_craft_slot(slot, None)
+            changed.update(touched)
 
         def at_write():
             self._require_empty_personal_grid(window)
@@ -858,28 +905,29 @@ class Recipes:
             if any(_stack_snapshot(inventory._known_main_transfer_slot(slot)) != stack
                    for slot, stack in expected.items()):
                 raise RuntimeError("crafting materials or destinations changed before submission")
-            unsubscribe = inventory.subscribe_inventory_changes(observe)
-            owner.reply.add_done_callback(lambda _: unsubscribe())
+            self._uncertain_empty_grid_slots.update(_PERSONAL_GRID_SLOTS)
 
         def apply(reply):
-            if reply.result.name != "SUCCESS":
-                return
-            for slot, amount in consumed.items():
-                if slot in changed or not self._material_slot_is_observed(slot):
-                    continue
-                row = _exchange_receipt(reply, _PLAYER_CONTAINERS, slot)
-                remaining = expected[slot].count - amount
-                item = None if row is None or row.amount != remaining else _correct_observed_item(binding, carried[slot], row)
-                self._apply_multi_craft_slot(slot, item)
-            catalog_current = self.get(recipe.recipe_id) == recipe
-            for slot, output in outputs.items():
-                if slot not in changed and self._material_slot_is_observed(slot):
-                    row = _exchange_receipt(reply, _PLAYER_CONTAINERS, slot) if catalog_current else None
-                    self._apply_multi_craft_result(slot, carried[slot], output, row)
+            if reply.result.name == "SUCCESS":
+                for slot, amount in consumed.items():
+                    if slot in changed or not self._material_slot_is_observed(slot):
+                        continue
+                    row = _exchange_receipt(reply, _PLAYER_CONTAINERS, slot)
+                    remaining = expected[slot].count - amount
+                    item = (_correct_observed_item(binding, carried[slot], row)
+                            if row is not None and row.amount == remaining else None)
+                    self._apply_multi_craft_slot(slot, item)
+                catalog_current = self.get(recipe.recipe_id) == recipe
+                for slot, output in outputs.items():
+                    if slot not in changed and self._material_slot_is_observed(slot):
+                        row = _exchange_receipt(reply, _PLAYER_CONTAINERS, slot) if catalog_current else None
+                        self._apply_multi_craft_result(slot, carried[slot], output, row)
+            if not unconfirmed_grid and self._sync_grid_window() is window:
+                self._uncertain_empty_grid_slots.difference_update(_PERSONAL_GRID_SLOTS)
 
         return await inventory._request_item_stack(
             request, apply, timeout=timeout, queued=queued, _endpoints=endpoints,
-            _at_write=at_write, _exclusive_exchange=True,
+            _at_write=at_write, _exclusive_exchange=True, _on_unconfirmed=unconfirmed, _on_slot_observed=observe,
         )
 
     def _apply_multi_craft_slot(self, slot, item):
@@ -958,9 +1006,12 @@ class Recipes:
         grid_endpoint = _CraftingGridEndpoint(id(window), grid_slot, personal=personal)
         player_endpoint = (None, player_slot)
         expected_grid = {grid_slot: self._grid_state(grid_slot)}
+        stages_into_observed_empty = personal and into_grid and _observed_empty(original_grid)
 
         def apply(reply):
             grid_is_current = self._grid_state_is_current(window, grid_slot, expected_grid[grid_slot])
+            check_empty_proof = (grid_is_current and stages_into_observed_empty
+                                 and grid_slot in self._uncertain_empty_grid_slots)
 
             def correct(current, slot):
                 previous = current or inventory.item_or_empty(-1)
@@ -981,6 +1032,10 @@ class Recipes:
                     elif name == grid_label and index == grid_slot and grid_is_current:
                         current = self._grid_slots.get(index)
                         self._set_grid_slot(index, correct(current, slot))
+            if check_empty_proof:
+                row = _exchange_receipt(reply, (grid_label,), grid_slot)
+                if row is None or (reply.result.name == "SUCCESS" and not row.amount):
+                    self._uncertain_empty_grid_slots.add(grid_slot)
 
         def check_return_window():
             if self.containers.window is not window:
@@ -994,6 +1049,8 @@ class Recipes:
             if personal:
                 self._require_grid_state(window, expected_grid)
                 self._require_no_grid_destroy((grid_endpoint,))
+                if stages_into_observed_empty:
+                    self._uncertain_empty_grid_slots.add(grid_slot)
             if not public_return:
                 return
             check_return_window()

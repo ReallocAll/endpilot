@@ -242,9 +242,10 @@ for a recipe that fits that screen. The destination is a main inventory
 slot with room for the output. The call returns the server's item-stack
 verdict. Check the verdict and the observed destination stack.
 
-On protocol 2225, to craft a recipe with multiple results, use an empty
-personal crafting grid and one distinct, confirmed empty main inventory
-slot per result. Supply slots in the order of `recipe.results`. This form
+On protocol 2225, to craft a recipe with multiple results, the SDK needs
+all four slots of the personal crafting grid observed empty and one distinct,
+confirmed empty main inventory slot per result. Supply slots in the order
+of `recipe.results`. This form
 crafts once. For a honey bottle carried in the main inventory, the following
 call requests sugar in slot 9 and a glass bottle in slot 10.
 

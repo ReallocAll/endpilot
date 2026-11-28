@@ -511,7 +511,6 @@ class Bot:
         self._inventory = Inventory(session.packets, session.player_id)
         for raw in session.inventory_packets:
             self._inventory._on_packet(raw)
-        session.inventory_packets.clear()
         self._books = Books(self._inventory, session.item_names, identity.name, _xuid=xuid)
         self._item_use = ItemUse(session.packets, self._movement, self._inventory, session.player_id,
                                  initial_packets=session.item_use_packets)
@@ -592,6 +591,9 @@ class Bot:
         )
         for raw in session.movement_packets:
             self._movement._on_packet(raw, startup=True)
+        dimension_packet_id = session.packets.protocol.binding.ChangeDimensionPacket.ID
+        initial_grid_packets = (None if any(raw.packet_id == dimension_packet_id for raw in session.movement_packets)
+                                else session.inventory_packets)
         player_state._replay_collision_size(session.movement_packets)
         session.movement_packets.clear()
         session.player_state_packets.clear()
@@ -601,9 +603,10 @@ class Bot:
         self._recipes = Recipes(
             session.packets, session.item_names, session.crafting_data_packets,
             inventory=self._inventory, containers=self._containers, environment=self._environment,
-            vanilla_recipe_tags=session.vanilla_recipe_tags,
+            vanilla_recipe_tags=session.vanilla_recipe_tags, initial_inventory_packets=initial_grid_packets,
         )
         session.crafting_data_packets.clear()
+        session.inventory_packets.clear()
         self._scoreboard = Scoreboard(session.packets, session.scoreboard_packets)
         session.scoreboard_packets.clear()
 
