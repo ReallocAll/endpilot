@@ -20,6 +20,7 @@ IRON_ORE = 0x79275ADE
 DEEPSLATE_IRON_ORE = 0x3E6F3450
 DIRT = 0x824EEF86
 NETHERRACK = 0x803389C0
+CRIMSON_NYLIUM = 0x0E516AB9
 STONE = 0x80310E21
 WATER = 0x483B8B2A
 OAK_LOG = 0xF253CAD8
@@ -204,6 +205,60 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.best_harvest_tool(POSITION), HarvestTool(12, "minecraft:iron_pickaxe", 6))
         self.block(0x80310E21)  # Stone admits the faster gold tool.
         self.assertEqual(bot.best_harvest_tool(POSITION), HarvestTool(0, "minecraft:golden_pickaxe", 12))
+
+    async def test_no_effect_netherrack_retains_a_first_tick_pickaxe_and_replaces_a_slower_one(self):
+        bot = await self.connect()
+        self.ordinary_pose()
+        self.block(NETHERRACK)
+        efficient = enchantment_data(self.binding, 2)
+        self.inventory_slot(3, 1205, user_data=efficient)
+        self.inventory_slot(7, 1200, user_data=enchantment_data(self.binding, 1))
+        self.inventory_slot(8, 1201, user_data=efficient)
+        await bot.select_hotbar(3)
+        self.stream.sent.clear()
+        diamond = HarvestTool(3, "minecraft:diamond_pickaxe", 8)
+        gold = HarvestTool(7, "minecraft:golden_pickaxe", 12)
+
+        self.assertEqual(bot.best_harvest_tool(POSITION), diamond)
+        self.assertEqual(self.stream.sent, [])
+        self.assertEqual(await bot.equip_harvest_tool(POSITION), diamond)
+        self.assertEqual(self.stream.sent, [])
+
+        await bot.select_hotbar(8)
+        self.stream.sent.clear()
+        self.assertEqual(bot.best_harvest_tool(POSITION), gold)
+        self.assertEqual(self.stream.sent, [])
+        self.assertEqual(await bot.equip_harvest_tool(POSITION), gold)
+        packet, = self.stream.sent
+        self.assertIsInstance(packet, self.binding.MobEquipmentPacket)
+        self.assertEqual((packet.selected_slot, packet.item.id), (7, 1200))
+
+    async def test_no_effect_netherrack_tie_requires_the_observed_block_and_ordinary_stance(self):
+        bot = await self.connect()
+        self.ordinary_pose()
+        self.block(NETHERRACK)
+        self.inventory_slot(0, 1205, user_data=enchantment_data(self.binding, 2))
+        self.inventory_slot(1, 1200, user_data=enchantment_data(self.binding, 1))
+        await bot.select_hotbar(0)
+        self.stream.sent.clear()
+        diamond = HarvestTool(0, "minecraft:diamond_pickaxe", 8)
+        gold = HarvestTool(1, "minecraft:golden_pickaxe", 12)
+        self.assertEqual(bot.best_harvest_tool(POSITION), diamond)
+
+        self.block(CRIMSON_NYLIUM)  # Same hardness as netherrack.
+        self.assertEqual(bot.best_harvest_tool(POSITION), gold)
+        self.block(NETHERRACK)
+        self.effect(effect_id=4)
+        self.assertEqual(bot.best_harvest_tool(POSITION), gold)
+        self.effect(effect_id=4, remove=True)
+        self.ordinary_pose(on_ground=False)
+        self.assertEqual(bot.best_harvest_tool(POSITION), gold)
+        self.ordinary_pose()
+        self.world_block((0, 101, 0), WATER, layer=1)
+        self.assertEqual(bot.best_harvest_tool(POSITION), gold)
+        self.world_block((0, 101, 0), HASHED_AIR_RUNTIME_ID, layer=1)
+        self.assertEqual(bot.best_harvest_tool(POSITION), diamond)
+        self.assertEqual(self.stream.sent, [])
 
     async def test_haste_retains_the_confirmed_eligible_current_first_tick_tool(self):
         bot = await self.connect()

@@ -31,15 +31,15 @@ can include updates caused by other players or game actions.
 
 ## Choose a tool for a specific drop
 
-The ordinary tool ranking can retain a confirmed held pickaxe or shovel in
-dry, grounded survival with Haste I when it and the best eligible tool both
-cross the known vanilla block's first-tick threshold. For oak leaves under
-the same standing conditions with no active effect observed, the ranking can
-also retain confirmed held shears when both shears cross that threshold.
-White wool continues to use the normal speed ranking. If a required
-observation is unavailable, the normal speed ranking applies. Equipping an
-ordinary selection that already matches the full confirmed hand stack sends no
-equipment packet.
+On protocol 2225 in dry, grounded survival, the ordinary ranking can retain a
+confirmed held tool when it and the best eligible tool both reach the first-tick
+threshold. This applies to two pickaxes or two shovels with Haste I on known
+vanilla blocks. With no active effect observed, it applies to pickaxes on
+netherrack and shears on oak leaves. White wool uses the normal speed ranking.
+A held tool below the threshold or a missing required observation leaves the
+choice to the normal speed ranking.
+Equipping an ordinary selection that already matches the full confirmed hand
+stack sends no equipment packet.
 
 Pass `requested_drop_id` to `bot.best_harvest_tool(position)` or
 `await bot.equip_harvest_tool(position)` to choose for an observed block and a

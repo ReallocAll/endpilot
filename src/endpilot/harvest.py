@@ -273,7 +273,11 @@ class HarvestTools:
                 return None
         else:
             family = name.rpartition("_")[2]
-            if effect != "haste_i" or family not in ("pickaxe", "shovel") or not best.item_name.endswith("_" + family):
+            if family not in ("pickaxe", "shovel") or not best.item_name.endswith("_" + family):
+                return None
+            if effect != "haste_i" and not (
+                effect == "no_observed_effect" and family == "pickaxe" and state.name == "minecraft:netherrack"
+            ):
                 return None
         known = vanilla_blocks().get(state.name)
         if known is None or not isfinite(known.hardness) or known.hardness <= 0:
