@@ -27,12 +27,13 @@ returns the unsigned ID used on the wire. An unknown ID, an unverified
 sequential palette, an unsupported protocol or an inactive session yields
 `None`.
 
-Both state snapshots include optional `light_emission`, the integer light
-level from `0` to `15` emitted by that exact state in the verified protocol
-2225 vanilla palette. A server-confirmed empty layer has emission `0`. An
-explicit ID on an unverified palette has `light_emission=None` even when
-the name and properties are available. `light_emission` describes the block
-itself. Ambient light, sky light and light attenuation are separate.
+Both state snapshots include optional `light_emission` and `light_filter`.
+They give the exact state's emitted light level and its palette `light`
+value, respectively, as integers from `0` to `15` from the verified protocol
+2225 vanilla palette. A server-confirmed empty layer has `0` for both. An
+explicit ID on an unverified palette has `None` for both even when the name
+and properties are available. These are static state values. Ambient light,
+sky light and propagation through the current world are separate.
 
 ## Read observed block collision boxes
 

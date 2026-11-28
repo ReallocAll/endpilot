@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from bisect import bisect_left
 from dataclasses import dataclass
 from functools import cache
 from importlib.resources import files
@@ -125,8 +126,9 @@ def _state_lookup():
     emissions = bytearray()
     for last, value in data["light_emission"]:
         emissions.extend(bytes((value,)) * (last + 1 - len(emissions)))
+    filter_ends, filter_values = zip(*data["light_filter"], strict=True)
     return (lookup["version"], by_name, tuple(hash_id for hash_id, _ in data["palette"]), bytes(emissions),
-            frozenset(data.get("observed_survival_breaks", ())))
+            frozenset(data.get("observed_survival_breaks", ())), (filter_ends, bytes(filter_values)))
 
 
 def _vanilla_state_properties(name: str, runtime_id: int, *, hashed: bool) -> dict[str, int | str]:
@@ -142,10 +144,13 @@ def _vanilla_state_properties(name: str, runtime_id: int, *, hashed: bool) -> di
     return properties
 
 
-def _vanilla_state_light_emission(runtime_id: int, *, hashed: bool) -> int | None:
+def _vanilla_state_light(runtime_id: int, *, hashed: bool) -> tuple[int | None, int | None]:
     index = _catalog()[1].get(runtime_id, -1) if hashed else runtime_id
-    emissions = _state_lookup()[3]
-    return emissions[index] if 0 <= index < len(emissions) else None
+    _, _, _, emissions, _, (filter_ends, filter_values) = _state_lookup()
+    if not 0 <= index < len(emissions):
+        return None, None
+    run = bisect_left(filter_ends, index)
+    return emissions[index], filter_values[run]
 
 
 def _vanilla_state_survival_break_observed(runtime_id: int, *, hashed: bool) -> bool:
@@ -160,7 +165,7 @@ def lookup_vanilla_block_state(state: nbt.CompoundTag) -> tuple[int, int] | None
     name, properties, version = state["name"], state["states"], state["version"]
     if type(name) is not nbt.StringTag or type(properties) is not nbt.CompoundTag or type(version) is not nbt.IntTag:
         return None
-    expected_version, by_name, hashes, _, _ = _state_lookup()
+    expected_version, by_name, hashes, *_ = _state_lookup()
     block = by_name.get(name.value)
     if version.value != expected_version or block is None:
         return None

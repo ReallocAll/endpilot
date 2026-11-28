@@ -129,6 +129,18 @@ def state_lookup(states, names):
     return {"version": STATE_VERSION, "layouts": list(layouts), "layout_ids": layout_ids}
 
 
+def light_runs(blocks, field):
+    values = [block.get(field) for block in blocks]
+    if any(type(value) is not int or not 0 <= value <= 15 for value in values):
+        raise ValueError(f"expected {field} between 0 and 15 for every palette state")
+    runs = []
+    last = -1
+    for value, group in groupby(values):
+        last += sum(1 for _ in group)
+        runs.append((last, value))
+    return runs
+
+
 def palette_metadata(blocks, block_types):
     """Build the state table sections independently of mining observations."""
     if len(blocks) != STATE_COUNT:
@@ -150,22 +162,14 @@ def palette_metadata(blocks, block_types):
     if len(palette_names) != len(names) or len(declared) != len(block_types) or declared != palette_names:
         raise ValueError("block types and contiguous state name ranges disagree")
 
-    emissions = [block.get("light_emission") for block in blocks]
-    if any(type(value) is not int or not 0 <= value <= 15 for value in emissions):
-        raise ValueError("expected light_emission between 0 and 15 for every palette state")
-    light_emission = []
-    last = -1
-    for value, group in groupby(emissions):
-        last += sum(1 for _ in group)
-        light_emission.append((last, value))
-
     states = [parse_properties(block["states"]) for block in blocks]
     return hashes, {
         "terrain": terrain_indices(blocks, block_types),
         "bed_states": bed_states(blocks, states),
         "block_names": names,
         "state_lookup": state_lookup(states, names),
-        "light_emission": light_emission,
+        "light_emission": light_runs(blocks, "light_emission"),
+        "light_filter": light_runs(blocks, "light"),
     }
 
 
@@ -255,12 +259,14 @@ def generate(source: Path) -> str:
     beds = compact(metadata["bed_states"])
     lookup = compact(metadata["state_lookup"])
     light_emission = compact(metadata["light_emission"])
+    light_filter = compact(metadata["light_filter"])
     catalog = compact(block_catalog_metadata(blocks, names, qualification))
     survival_breaks = compact(observed_survival_breaks(blocks, hashes))
     return (
         f'{{\n  "terrain": {terrain},\n  "bed_states": {beds},\n  "rules": [\n{rule_rows}\n  ],\n'
         f'  "block_names": [\n{name_rows}\n  ],\n  "palette": [\n{state_rows}\n  ],\n'
-        f'  "state_lookup": {lookup},\n  "light_emission": {light_emission},\n  "block_catalog": {catalog},\n'
+        f'  "state_lookup": {lookup},\n  "light_emission": {light_emission},\n  "light_filter": {light_filter},\n'
+        f'  "block_catalog": {catalog},\n'
         f'  "observed_survival_breaks": {survival_breaks}\n}}\n'
     )
 

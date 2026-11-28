@@ -158,8 +158,10 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
                 ))
                 for key, value in properties.items():
                     self.assertIs(type(snapshot.properties[key]), type(value))
-                self.assertEqual(self.bot.observed_block_state(position, layer=1),
-                                 BlockStateObservation(position, water_id, 1, "minecraft:water", {"liquid_depth": 2}))
+                extra = self.bot.observed_block_state(position, layer=1)
+                self.assertEqual(extra, BlockStateObservation(position, water_id, 1, "minecraft:water",
+                                                              {"liquid_depth": 2}))
+                self.assertEqual((snapshot.light_filter, extra.light_filter), (0, 1))
                 with self.assertRaises(TypeError):
                     snapshot.properties["weirdo_direction"] = 0
                 with self.assertRaises(FrozenInstanceError):
@@ -230,14 +232,15 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
         properties["facing_direction"] = 4
         self.assertEqual(snapshot.properties, {"facing_direction": 2})
 
-    async def test_block_state_light_emission_uses_prewarmed_vanilla_state_in_both_id_modes(self):
+    async def test_block_state_light_uses_prewarmed_vanilla_state_in_both_id_modes(self):
         cases = (
-            (4, -74933263, "blue_candle", 0), (8, -1130239834, "blue_candle", 9),
-            (10521, 40859174, "copper_bulb", 0), (10522, 1229100855, "copper_bulb", 15),
-            (10523, 1096165745, "copper_bulb", 0), (10524, 173794284, "copper_bulb", 15),
-            (15559, 845428104, "sea_pickle", 6), (15561, 570293998, "sea_pickle", 12),
-            (15565, 1625600569, "sea_pickle", 0),
-            (17896, 927668178, "glass", 0), (16408, 2136584036, "tinted_glass", 0),
+            (4, -74933263, "blue_candle", 0, 0), (8, -1130239834, "blue_candle", 9, 0),
+            (10521, 40859174, "copper_bulb", 0, 15), (10522, 1229100855, "copper_bulb", 15, 15),
+            (10523, 1096165745, "copper_bulb", 0, 15), (10524, 173794284, "copper_bulb", 15, 15),
+            (15559, 845428104, "sea_pickle", 6, 0), (15561, 570293998, "sea_pickle", 12, 0),
+            (15565, 1625600569, "sea_pickle", 0, 0),
+            (17896, 927668178, "glass", 0, 0), (16408, 2136584036, "tinted_glass", 0, 15),
+            (21769, 1215540999, "cauldron", 0, 3), (21776, -428171865, "cauldron", 15, 14),
         )
         position = (3, 64, 7)
         for hashed in (False, True):
@@ -248,24 +251,29 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
                 pos = self.b.BlockPos(x=3, y=64, z=7)
                 received = []
                 with patch("endpilot.block_data.files", side_effect=AssertionError("unexpected palette I/O")):
-                    for sequential, network_hash, name, emission in cases:
+                    for sequential, network_hash, name, emission, light_filter in cases:
                         runtime_id = network_hash & 0xffffffff if hashed else sequential
                         await self.deliver(self.b.UpdateBlockPacket(pos=pos, runtime_id=runtime_id))
                         observed = self.bot.observed_block_state(position)
                         direct = self.bot.block_state_by_id(network_hash if hashed else sequential)
-                        self.assertEqual((observed.runtime_id, observed.name, observed.light_emission),
-                                         (runtime_id, f"minecraft:{name}", emission))
-                        self.assertEqual((direct.runtime_id, direct.light_emission), (runtime_id, emission))
+                        self.assertEqual((observed.runtime_id, observed.name), (runtime_id, f"minecraft:{name}"))
+                        self.assertEqual((observed.light_emission, observed.light_filter), (emission, light_filter))
+                        self.assertEqual((direct.runtime_id, direct.name), (runtime_id, observed.name))
+                        self.assertEqual((direct.light_emission, direct.light_filter), (emission, light_filter))
                         self.assertEqual(observed.properties, direct.properties)
                         received.append(observed)
                     if hashed:
                         signed = self.bot.block_state_by_id(-1130239834)
                         self.assertEqual(signed.runtime_id, 3164727462)
-                        self.assertEqual(self.bot.block_state_by_id(3164727462).light_emission, 9)
-                    self.assertEqual(tuple(state.light_emission for state in received),
-                                     tuple(emission for _, _, _, emission in cases))
+                        unsigned = self.bot.block_state_by_id(3164727462)
+                        self.assertEqual((signed.light_emission, signed.light_filter), (9, 0))
+                        self.assertEqual((unsigned.light_emission, unsigned.light_filter), (9, 0))
+                    self.assertEqual([(state.light_emission, state.light_filter) for state in received],
+                                     [(emission, light_filter) for _, _, _, emission, light_filter in cases])
                     self.assertEqual(received[0].properties, {"candles": 2, "lit": 0})
                     self.assertEqual(received[1].properties, {"candles": 2, "lit": 1})
+                    self.assertEqual(received[-2].properties, {"cauldron_liquid": "water", "fill_level": 1})
+                    self.assertEqual(received[-1].properties, {"cauldron_liquid": "lava", "fill_level": 1})
                 self.assertEqual(self.transport.sent, [])
                 await self.bot.close()
 
@@ -284,12 +292,13 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
         extra = self.bot.observed_block_state(position, layer=1)
         self.assertEqual((primary.name, primary.runtime_id, primary.light_emission), ("minecraft:blue_candle", 8, 9))
         self.assertEqual((extra.name, extra.runtime_id, extra.light_emission), ("minecraft:air", None, 0))
+        self.assertEqual((primary.light_filter, extra.light_filter), (0, 0))
         for layer in (-1, -2):
             with self.subTest(layer=layer):
                 self.assertIsNone(self.bot.observed_block_state(position, layer=layer))
         self.assertEqual(self.transport.sent, [])
 
-    def test_light_emission_preserves_existing_state_snapshot_construction_and_equality(self):
+    def test_light_values_preserve_existing_state_snapshot_construction_and_equality(self):
         for kind, args, match_args in (
             (BlockState, (3164727462, "minecraft:blue_candle", {"lit": 1}),
              ("runtime_id", "name", "properties")),
@@ -299,15 +308,21 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(snapshot=kind.__name__):
                 legacy = kind(*args)
                 lit = kind(*args, light_emission=9)
-                self.assertIsNone(legacy.light_emission)
+                filtered = kind(*args, light_filter=15)
+                self.assertEqual((legacy.light_emission, legacy.light_filter), (None, None))
+                self.assertIsNone(lit.light_filter)
+                self.assertIsNone(filtered.light_emission)
                 self.assertEqual(legacy, lit)
+                self.assertEqual(legacy, filtered)
                 self.assertEqual(kind.__match_args__, match_args)
                 with self.assertRaises(TypeError):
                     kind(*args, 9)
                 with self.assertRaises(FrozenInstanceError):
                     lit.light_emission = 7
+                with self.assertRaises(FrozenInstanceError):
+                    filtered.light_filter = 7
 
-    async def test_light_emission_rejects_unverified_hashes_including_explicit_air(self):
+    async def test_light_values_reject_unverified_hashes_including_explicit_air(self):
         self.bot = Bot("Coverage")
         self.addAsyncCleanup(self.bot.close)
         self.b = self.bot.protocol.binding
@@ -325,19 +340,21 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNone(state())
         await receive(self.air(4))
-        self.assertEqual(state().light_emission, 0)
-        self.assertEqual(state(1).light_emission, 0)
+        for layer in (0, 1):
+            self.assertEqual((state(layer).light_emission, state(layer).light_filter), (0, 0))
         self.assertEqual(state().runtime_id, 0xDBF44120)
         await receive(self.b.UpdateBlockPacket(pos=pos, runtime_id=0xDBF44120),
                       self.b.UpdateBlockPacket(pos=pos, runtime_id=0xDBF44120, layer=1))
         for layer in (0, 1):
             self.assertEqual(state(layer).name, "minecraft:air")
-            self.assertIsNone(state(layer).light_emission)
-        self.assertIsNone(self.bot.block_state_by_id(0xDBF44120).light_emission)
+            self.assertEqual((state(layer).light_emission, state(layer).light_filter), (None, None))
+        air = self.bot.block_state_by_id(0xDBF44120)
+        self.assertEqual((air.light_emission, air.light_filter), (None, None))
         await receive(self.b.UpdateBlockPacket(pos=pos, runtime_id=3164727462))
         self.assertEqual(state().properties, {"candles": 2, "lit": 1})
-        self.assertIsNone(state().light_emission)
-        self.assertIsNone(self.bot.block_state_by_id(-1130239834).light_emission)
+        self.assertEqual((state().light_emission, state().light_filter), (None, None))
+        candle = self.bot.block_state_by_id(-1130239834)
+        self.assertEqual((candle.light_emission, candle.light_filter), (None, None))
         self.assertEqual(len(self.transport.sent), sent_at_join)
 
     async def test_observed_block_state_distinguishes_known_air_from_unknown_cells_and_ids(self):
@@ -355,6 +372,8 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
                                  BlockStateObservation(position, None, 1, "minecraft:air", {}))
                 self.assertEqual(self.bot.observed_block_state(position).light_emission, 0)
                 self.assertEqual(self.bot.observed_block_state(position, layer=1).light_emission, 0)
+                self.assertEqual(self.bot.observed_block_state(position).light_filter, 0)
+                self.assertEqual(self.bot.observed_block_state(position, layer=1).light_filter, 0)
 
                 b = self.b
                 pos = b.BlockPos(x=3, y=64, z=7)
@@ -362,6 +381,7 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.bot.observed_block_state(position),
                                  BlockStateObservation(position, air_id, 0, "minecraft:air", {}))
                 self.assertEqual(self.bot.observed_block_state(position).light_emission, 0)
+                self.assertEqual(self.bot.observed_block_state(position).light_filter, 0)
                 for runtime_id in (unknown_id, 0xFFFFFFFF):
                     await self.deliver(b.UpdateBlockPacket(pos=pos, runtime_id=runtime_id))
                     self.assertEqual(self.bot.observed_block(position).runtime_id, runtime_id)
@@ -386,6 +406,7 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.observed_block_state(position, layer=1),
                          BlockStateObservation(position, None, 1, "minecraft:air", {}))
         self.assertEqual(self.bot.observed_block_state(position, layer=1).light_emission, 0)
+        self.assertEqual(self.bot.observed_block_state(position, layer=1).light_filter, 0)
         self.assertIsNone(self.bot.observed_block_collision_boxes(position))
         self.assertEqual(self.bot.observed_block_collision_boxes(position, layer=1), ())
         self.assertEqual(len(self.transport.sent), sent_at_join)

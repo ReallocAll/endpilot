@@ -37,11 +37,12 @@ collision table takes the ordered `collision_shapes` arrays for its supported
 states from `block_palette.json`, including boxes that extend outside a block.
 Both block network ID modes use the same palette entries.
 
-The harvest table also uses the mining observations included in the source
-distribution. The data records tool qualification and survival crack progress
-from Windows vanilla Bedrock Dedicated Server `1.26.66.1`, build `53696234`,
-and per-state mining speeds from Linux vanilla Bedrock Dedicated Server
-`1.26.66.1`, build `53696239`. Both builds use protocol `2225`.
+The harvest table packages each state's `light_emission` and `light` values
+from `block_palette.json`. It also uses the mining observations included in
+the source distribution. The data records tool qualification and survival
+crack progress from Windows vanilla Bedrock Dedicated Server `1.26.66.1`,
+build `53696234`, and per-state mining speeds from Linux vanilla Bedrock
+Dedicated Server `1.26.66.1`, build `53696239`. Both builds use protocol `2225`.
 [Packaged mining observations](../../scripts/mining-observations-2225.json)
 
 The same table packages exact block states observed to break in stock

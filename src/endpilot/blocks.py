@@ -13,7 +13,7 @@ from bedrock_protocol import DecodeError, nbt
 
 from .block_catalog import _blocks_2225, vanilla_blocks
 from .block_data import (
-    BlockCollisionBoxes, VanillaBlockState, _catalog, _state_lookup, _vanilla_state_light_emission,
+    BlockCollisionBoxes, VanillaBlockState, _catalog, _state_lookup, _vanilla_state_light,
     _vanilla_state_properties, _vanilla_state_survival_break_observed, vanilla_block_state,
 )
 from .block_raycast import (
@@ -106,6 +106,7 @@ class BlockStateObservation:
     name: str
     properties: Mapping[str, int | str]
     light_emission: int | None = field(default=None, kw_only=True, compare=False)
+    light_filter: int | None = field(default=None, kw_only=True, compare=False)
 
     def __post_init__(self):
         object.__setattr__(self, "position", tuple(self.position))
@@ -120,6 +121,7 @@ class BlockState:
     name: str
     properties: Mapping[str, int | str]
     light_emission: int | None = field(default=None, kw_only=True, compare=False)
+    light_filter: int | None = field(default=None, kw_only=True, compare=False)
 
     def __post_init__(self):
         object.__setattr__(self, "properties", MappingProxyType(dict(self.properties)))
@@ -1022,13 +1024,18 @@ class Blocks:
             empty = runtime_id is None or (
                 (x, y, z, layer) not in self._updates and self._sub_chunks.get((x >> 4, y >> 4, z >> 4), False) is None
             )
-            return BlockStateObservation(position, runtime_id, layer, "minecraft:air", {},
-                                         light_emission=0 if empty else self._state_light_emission(runtime_id))
+            emission, light_filter = (0, 0) if empty else self._state_light(runtime_id)
+            return BlockStateObservation(
+                position, runtime_id, layer, "minecraft:air", {}, light_emission=emission, light_filter=light_filter,
+            )
         if runtime_id is None:
             return None
         state = self._block_state_details(runtime_id)
-        return None if state is None else BlockStateObservation(
-            position, runtime_id, layer, *state, light_emission=self._state_light_emission(runtime_id),
+        if state is None:
+            return None
+        emission, light_filter = self._state_light(runtime_id)
+        return BlockStateObservation(
+            position, runtime_id, layer, *state, light_emission=emission, light_filter=light_filter,
         )
 
     def block_state_by_id(self, runtime_id: int) -> BlockState | None:
@@ -1039,14 +1046,15 @@ class Blocks:
         if not 0 <= runtime_id <= 0xFFFFFFFF:
             return None
         state = self._block_state_details(runtime_id)
-        return None if state is None else BlockState(
-            runtime_id, *state, light_emission=self._state_light_emission(runtime_id),
-        )
-
-    def _state_light_emission(self, runtime_id: int) -> int | None:
-        if self._custom_blocks:
+        if state is None:
             return None
-        return _vanilla_state_light_emission(runtime_id, hashed=self.hashed_runtime_ids)
+        emission, light_filter = self._state_light(runtime_id)
+        return BlockState(runtime_id, *state, light_emission=emission, light_filter=light_filter)
+
+    def _state_light(self, runtime_id: int) -> tuple[int | None, int | None]:
+        if self._custom_blocks:
+            return None, None
+        return _vanilla_state_light(runtime_id, hashed=self.hashed_runtime_ids)
 
     def _block_state_details(self, runtime_id: int) -> tuple[str, dict[str, int | str]] | None:
         state = self._vanilla_state(runtime_id)

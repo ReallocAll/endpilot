@@ -74,6 +74,7 @@ async def main(bot, expected_host_pid, label):
     assert block.runtime_id == 42
     candle = bot.observed_block_state((1, 100, 3))
     assert candle.name == 'minecraft:blue_candle' and candle.light_emission == 9
+    assert candle.light_filter == 0
     print('first', label)
     logging.warning('script log')
     sys.stderr.write('script stderr')
