@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Literal
 
 from ._stack_limits_2225 import STACK_LIMITS
 from .containers import (
-    _ENDER_CHEST, _PLAYER_CONTAINERS, _SHULKER_CONTAINER, _UNDYED_SHULKER_BOX, _same_slot, _storage_window_domain,
+    _ENDER_CHEST, _PLAYER_CONTAINERS, _SHULKER_BOXES, _SHULKER_CONTAINER, _same_slot, _storage_window_domain,
 )
 from .inventory import HeldItemStack, _InventoryMoveNotSubmitted, _stack_snapshot
 
@@ -324,7 +324,7 @@ async def transfer_range(
     """Move a registered item between the open storage window and main inventory.
 
     A double chest uses the 54-slot order reported by its active window.
-    On protocol 2225, ender chests and undyed shulker boxes need an observed
+    On protocol 2225, ender chests and vanilla shulker boxes need an observed
     block at open and all 27 slots.
     Chest minecarts and chest watercraft require matching 27-slot windows.
     Hopper minecarts require matching 5-slot windows.
@@ -448,8 +448,8 @@ async def _transfer_range(
                     and (utility_name != "minecraft:hopper" or observed.properties.get("toggle_bit") == 1))
 
         ender = containers._tracks_ender_chest(window)
-        shulker = containers._tracks_storage_block(window, _UNDYED_SHULKER_BOX)
-        guarded_block = _ENDER_CHEST if ender else _UNDYED_SHULKER_BOX if shulker else None
+        shulker = containers._tracked_shulker_name(window)
+        guarded_block = _ENDER_CHEST if ender else shulker
         if guarded_block is not None and (containers._storage_block_replaced or containers._window_close_requested):
             return result("window_changed")
         slot_count = containers._observed_window_slot_count(window)
@@ -479,17 +479,17 @@ async def _transfer_range(
             block_name = containers._observed_window_block_name(window)
             if block_name is None or slot_count is None:
                 return result("unobserved")
-            if block_name in (_ENDER_CHEST, _UNDYED_SHULKER_BOX):
+            if block_name == _ENDER_CHEST or block_name in _SHULKER_BOXES:
                 if block_name != guarded_block:
                     return result("unobserved")
                 if containers._storage_block_replaced:
                     return result("window_changed")
                 if slot_count != _SINGLE_CONTAINER_SIZE:
-                    storage = "ender chest" if ender else "undyed shulker box"
+                    storage = "ender chest" if ender else "shulker box"
                     raise RuntimeError(f"the active {storage} must report all 27 slots")
             elif block_name not in _TRANSFER_BLOCKS:
                 raise RuntimeError("the active window must be an ordinary chest or barrel, "
-                                   "or an observed ender chest or undyed shulker box")
+                                   "or an observed ender chest or vanilla shulker box")
             elif slot_count != _SINGLE_CONTAINER_SIZE and (block_name != "minecraft:chest"
                                                             or slot_count != _DOUBLE_CHEST_SIZE):
                 raise RuntimeError("the active chest or barrel has an unsupported slot count")

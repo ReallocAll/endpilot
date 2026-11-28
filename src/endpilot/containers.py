@@ -162,7 +162,6 @@ _SHULKER_BOXES = frozenset(
 
 
 _ENDER_CHEST = "minecraft:ender_chest"
-_UNDYED_SHULKER_BOX = "minecraft:undyed_shulker_box"
 _SHULKER_CONTAINER = "SHULKER_BOX_CONTAINER"
 
 
@@ -573,6 +572,12 @@ class Containers:
     def _ender_window_is_current(self, window):
         return self._storage_window_is_current(window, _ENDER_CHEST)
 
+    def _tracked_shulker_name(self, window) -> str | None:
+        name = self._window_open_block_name
+        if name in _SHULKER_BOXES and self._tracks_storage_block(window, name):
+            return name
+        return None
+
     def _tracks_storage_block(self, window, name):
         return (self.window is window and self._window_open_block_name == name
                 and self._storage_block_replaced is not None)
@@ -631,8 +636,8 @@ class Containers:
                 self._dimension, self._layout_token, index, index, None, frozenset(),
                 ender_session=self._ender_session, ender_known=True,
             )
-        if (self._tracks_storage_block(window, _UNDYED_SHULKER_BOX)
-                and not self._storage_window_is_current(window, _UNDYED_SHULKER_BOX)):
+        shulker_name = self._tracked_shulker_name(window)
+        if shulker_name is not None and not self._storage_window_is_current(window, shulker_name):
             return None
         position = window.position
         local_slot = index
@@ -746,7 +751,7 @@ class Containers:
             if _storage_window_domain(block_name) is not None and self.packets.protocol.number == 2225:
                 self._storage_block_replaced = False
 
-                if block_name in (_ENDER_CHEST, _UNDYED_SHULKER_BOX):
+                if block_name == _ENDER_CHEST or block_name in _SHULKER_BOXES:
                     opening_id = self._blocks.observed_block(window.position).runtime_id
 
                     def observe_storage(block):
@@ -821,7 +826,8 @@ class Containers:
                     if self._window_slot_count == 54 and self._window_chest_halves is not None:
                         self._window_chest_pair_changed = True
                     if (self._window_slot_count == 27
-                            and self._window_open_block_name in (_ENDER_CHEST, _UNDYED_SHULKER_BOX)
+                            and (self._window_open_block_name == _ENDER_CHEST
+                                 or self._window_open_block_name in _SHULKER_BOXES)
                             and self._storage_block_replaced is not None):
                         self._storage_block_replaced = True
                     self._layout_token = object()
@@ -1786,17 +1792,17 @@ class Containers:
         observed_slot_count = self._observed_window_slot_count(window)
         opening_pair = self._observed_paired_chest_halves(window)
         tracked_ender = self._tracks_ender_chest(window)
-        tracked_shulker = self._tracks_storage_block(window, _UNDYED_SHULKER_BOX)
+        shulker_name = self._tracked_shulker_name(window)
         shulker_range = block_container == _SHULKER_CONTAINER and _on_shulker_confirmed is not None
         if (self._ordinary_chest_replaced()
                 or (opening_pair is not None and not self._paired_chest_window_is_current(window))
                 or (tracked_ender and not self._ender_window_is_current(window))
-                or (tracked_shulker and self._storage_block_replaced)):
+                or (shulker_name is not None and self._storage_block_replaced)):
             if _range_window_current is not None:
                 raise _InventoryMoveNotSubmitted("window_changed")
             if _expected_slots is not None:
                 return None
-            if tracked_shulker and self._storage_block_replaced:
+            if shulker_name is not None and self._storage_block_replaced:
                 raise RuntimeError("the target block no longer matches the active window")
             raise RuntimeError("container transfer endpoint changed before submission")
         if _expected_slot_count is not None and observed_slot_count != _expected_slot_count:
@@ -1834,7 +1840,7 @@ class Containers:
                 raise RuntimeError("the active entity container has an unsupported slot count")
         if block_container is not None and (
             (block_container not in ("LEVEL_ENTITY_CONTAINER", "BARREL_CONTAINER") and not (
-                shulker_range and self._storage_window_is_current(window, _UNDYED_SHULKER_BOX)
+                shulker_range and shulker_name is not None and self._storage_window_is_current(window, shulker_name)
             ))
             or window.container_type != "CONTAINER" or window.position is None
         ):
@@ -2102,7 +2108,7 @@ class Containers:
                     and not self._ordinary_chest_replaced()
                     and (opening_pair is None or self._paired_chest_window_is_current(window))
                     and (not tracked_ender or self._ender_window_is_current(window))
-                    and (not tracked_shulker or self._storage_window_is_current(window, _UNDYED_SHULKER_BOX))
+                    and (shulker_name is None or self._storage_window_is_current(window, shulker_name))
                     and (entity_container is None or
                          (self._entity_container is entity_container and entity_container.is_visible())))
 
@@ -2352,7 +2358,7 @@ class Containers:
                     if entity_container is not None:
                         entity_container.require_visible()
                     if self.window is window and (self._ordinary_chest_replaced()
-                                                  or (tracked_shulker and self._storage_block_replaced)):
+                                                  or (shulker_name is not None and self._storage_block_replaced)):
                         raise RuntimeError("the target block no longer matches the active window")
                     if not window_is_current():
                         raise RuntimeError("container transfer endpoint changed before submission")

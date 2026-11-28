@@ -1,6 +1,8 @@
 import asyncio
 from contextlib import ExitStack
 from copy import copy
+from itertools import product
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -21,6 +23,8 @@ CHEST = "LEVEL_ENTITY_CONTAINER"
 BARREL = "BARREL_CONTAINER"
 SHULKER = "SHULKER_BOX_CONTAINER"
 UNDYED_SHULKER = "minecraft:undyed_shulker_box"
+RED_SHULKER = "minecraft:red_shulker_box"
+BLUE_SHULKER = "minecraft:blue_shulker_box"
 PLAYER = "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
 PAPER = 1230
 SNOWBALL = 1231
@@ -835,7 +839,7 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
         self.open_chest(self.stack(PAPER, 5, 31), position=EAST, width=26)
         with self.assertRaisesRegex(RuntimeError, "27 slots"):
             await self.transfer(1)
-        self.observe_block("minecraft:red_shulker_box", EAST)
+        self.observe_block("minecraft:stone", EAST)
         self.open_chest(self.stack(PAPER, 5, 31), position=EAST)
         with self.assertRaisesRegex(RuntimeError, "ordinary chest or barrel"):
             await self.transfer(1)
@@ -1418,7 +1422,8 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_transfers_across_multiple_sources_merge_before_empty_in_both_directions(self):
         original_send = self.stream.send
-        for block, address in (("minecraft:chest", CHEST), ("minecraft:barrel", BARREL), (UNDYED_SHULKER, SHULKER)):
+        for block, address in (("minecraft:chest", CHEST), ("minecraft:barrel", BARREL), (UNDYED_SHULKER, SHULKER),
+                               (RED_SHULKER, SHULKER), (BLUE_SHULKER, SHULKER)):
             with self.subTest(block=block):
                 self.stream.send = original_send
                 self.stream.sent.clear()
@@ -1453,13 +1458,56 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([self.action_addresses(request) for request in self.outgoing()],
                          [(address, PLAYER)] * 3 + [(PLAYER, address)] * 3)
 
-    async def test_undyed_shulker_whole_range_waits_for_full_layout_and_uses_both_domains(self):
+    async def test_colored_shulker_ranges_send_native_slots_for_all_16_colors(self):
+        colors = ("black", "blue", "brown", "cyan", "gray", "green", "light_blue", "light_gray",
+                  "lime", "magenta", "orange", "pink", "purple", "red", "white", "yellow")
+        pending = self.hold_requests()
+        for color in colors:
+            with self.subTest(color=color):
+                self.observe_block(f"minecraft:{color}_shulker_box")
+                self.open_chest(self.stack(PAPER, 5, 31))
+                self.player_slot(9, self.stack(PAPER, 2, 41))
+                taking = self.start(self.transfer(1, chest=range(1), player=range(9, 10)))
+                take = await asyncio.wait_for(pending.get(), 1)
+                self.reply(take, [(SHULKER, 0, 4, 31), (PLAYER, 9, 3, 41)])
+                end = await taking
+                self.assertEqual((end.stop_reason, end.confirmed_count), ("complete", 1))
+
+                putting = self.start(transfer_item(self.bot, direction="put", item="minecraft:paper", count=1))
+                put = await asyncio.wait_for(pending.get(), 1)
+                self.reply(put, [(PLAYER, 9, 2, 41), (SHULKER, 0, 5, 31)])
+                end = await putting
+                self.assertEqual((end.stop_reason, end.confirmed_count), ("complete", 1))
+
+                for request, expected in ((take, ((30, 0, 31), (12, 9, 41))), (put, ((12, 9, 41), (30, 0, 31)))):
+                    encoded = self.bot.protocol.encode(self.b.ItemStackRequestPacket(requests=[request]))
+                    action, = self.bot.protocol.decode(encoded).requests[0].actions
+                    self.assertEqual(tuple((int(part.full_container_name.name), part.slot, part.net_id_variant)
+                                           for part in (action.source, action.destination)), expected)
+                self.assertEqual((self.bot.container_slots[0].stack_size, self.bot.inventory_slots[9].stack_size), (5, 2))
+
+    async def test_colored_shulker_range_rejects_lookalike_names_and_other_protocols(self):
+        self.player_slot(9, self.stack())
+        for name in ("custom:red_shulker_box", "minecraft:future_shulker_box", "minecraft:shulker_box"):
+            with self.subTest(name=name), patch.object(self.bot._blocks, "_vanilla_state",
+                                                        return_value=SimpleNamespace(name=name)):
+                self.open_chest(self.stack(PAPER, 5, 31))
+                with self.assertRaisesRegex(RuntimeError, "active window must be"):
+                    await self.transfer(1)
+        self.observe_block(RED_SHULKER)
+        # Isolate the version guard while this stream retains the 2225 codec.
+        with patch.object(self.bot.protocol, "number", 2193):
+            self.open_chest(self.stack(PAPER, 5, 31))
+            self.assertEqual(await self.transfer(1), RangeTransferResult(1, (), "unobserved"))
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_shulker_whole_range_waits_for_full_layout_and_uses_both_domains(self):
         self.open_chest(self.stack(PAPER, 5, 31), position=EAST)
-        self.observe_block(UNDYED_SHULKER, EAST)
+        self.observe_block(RED_SHULKER, EAST)
         self.player_slot(9, self.stack(PAPER, 10, 41))
         self.assertEqual(await self.transfer(1), RangeTransferResult(1, (), "unobserved"))
         self.open_chest(self.stack(PAPER, 5, 31), width=26, position=EAST)
-        with self.assertRaisesRegex(RuntimeError, "undyed shulker box must report all 27 slots"):
+        with self.assertRaisesRegex(RuntimeError, "shulker box must report all 27 slots"):
             await self.transfer(1)
         self.open_chest(width=None, position=EAST)
         pending = self.hold_requests()
@@ -1480,11 +1528,12 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
         self.reply(put, [(PLAYER, 9, 10, 41), (SHULKER, 0, 5, 31)])
         self.assertEqual((await moving).confirmed_count, 2)
 
-    async def test_undyed_shulker_at_write_rejects_replacement_close_and_same_id_reopen(self):
+    async def test_shulker_at_write_rejects_replacement_close_and_same_id_reopen(self):
         send = self.stream.send
-        for change in ("recolor", "unknown", "width", "close_requested", "reopen"):
-            with self.subTest(change=change):
-                self.observe_block(UNDYED_SHULKER)
+        for block, change in product((UNDYED_SHULKER, RED_SHULKER),
+                                     ("recolor", "unknown", "width", "close_requested", "reopen")):
+            with self.subTest(block=block, change=change):
+                self.observe_block(block)
                 self.open_chest(self.stack(PAPER, 5, 31))
                 self.player_slot(9, self.stack())
                 closing = None
@@ -1498,11 +1547,11 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
                             close_sent.set()
                         return
                     if change == "recolor":
-                        self.observe_block("minecraft:red_shulker_box")
-                        self.observe_block(UNDYED_SHULKER)
+                        self.observe_block(RED_SHULKER if block == UNDYED_SHULKER else BLUE_SHULKER)
+                        self.observe_block(block)
                     elif change == "unknown":
                         self.observe_block(None, runtime_id=123456789)
-                        self.observe_block(UNDYED_SHULKER)
+                        self.observe_block(block)
                     elif change == "width":
                         self.content(width=26)
                         self.content(self.stack(PAPER, 5, 31), width=27)
@@ -1523,22 +1572,28 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
                 if closing is not None:
                     self.emit(self.b.ContainerClosePacket(container_id=2, container_type=self.b.ContainerType.CONTAINER))
                     await closing
+        self.observe_block(BLUE_SHULKER)
+        self.open_chest(self.stack(PAPER, 5, 51))
+        self.answer(((0, 9, 1, 51, 0), [(SHULKER, 0, 4, 51), (PLAYER, 9, 1, 61)]))
+        self.assertEqual((await self.transfer(1, chest=range(1), player=range(9, 10))).confirmed_count, 1)
+        self.assertEqual(self.action_addresses(self.outgoing()[0]), (SHULKER, PLAYER))
 
-    async def test_undyed_shulker_late_reply_preserves_same_value_and_reopened_observations(self):
+    async def test_shulker_late_reply_preserves_same_value_and_reopened_observations(self):
         pending = self.hold_requests()
-        for direction, chest_after, player_after in (("take", 4, 11), ("put", 6, 9)):
+        for (direction, chest_after, player_after), block in product((("take", 4, 11), ("put", 6, 9)),
+                                                                     (UNDYED_SHULKER, RED_SHULKER)):
             for new_position, player_observation, missing in (
                 (POSITION, "same", None), (EAST, "full", None), (EAST, "different", None), (EAST, None, None),
                 (POSITION, "same", SHULKER), (POSITION, "same", PLAYER), (EAST, None, PLAYER),
             ):
-                with self.subTest(direction=direction, new_position=new_position,
+                with self.subTest(block=block, direction=direction, new_position=new_position,
                                   player_observation=player_observation, missing=missing):
-                    self.observe_block(UNDYED_SHULKER)
+                    self.observe_block(block)
                     self.open_chest(self.stack(PAPER, 5, 31))
                     self.player_slot(9, self.stack(PAPER, 10, 41))
                     moving = self.start(self.transfer(1, direction=direction, chest=range(1), player=range(9, 10)))
                     request = await asyncio.wait_for(pending.get(), 1)
-                    self.observe_block(UNDYED_SHULKER, new_position)
+                    self.observe_block(UNDYED_SHULKER if block == UNDYED_SHULKER else BLUE_SHULKER, new_position)
                     self.open_chest(self.stack(PAPER, 7, 51), position=new_position)
                     newer = 20 if player_observation == "different" else 10
                     if player_observation == "full":
@@ -1565,11 +1620,12 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(await self.transfer(1, direction="put", chest=range(1), player=range(9, 10)),
                                          RangeTransferResult(1, (), "unconfirmed"))
 
-    async def test_undyed_shulker_requires_two_strict_receipts_for_updates_and_progress(self):
-        self.observe_block(UNDYED_SHULKER)
+    async def test_shulker_requires_two_strict_receipts_for_updates_and_progress(self):
         pending = self.hold_requests()
-        for issue in ("dynamic_id", "requested_slot", "missing_target_id", "zero_target_id", "nonconserving", None):
-            with self.subTest(issue=issue):
+        for block, issue in product((UNDYED_SHULKER, RED_SHULKER),
+                                    ("dynamic_id", "requested_slot", "missing_target_id", "zero_target_id", "nonconserving", None)):
+            with self.subTest(block=block, issue=issue):
+                self.observe_block(block)
                 self.open_chest(self.stack(PAPER, 5, 31))
                 self.player_slot(9, self.stack())
                 moving = self.start(self.transfer(1, chest=range(1), player=range(9, 10)))
@@ -1598,11 +1654,12 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await self.transfer(1, chest=range(1), player=range(9, 10)),
                                      RangeTransferResult(1, (), "unconfirmed"))
 
-    async def test_undyed_shulker_repeated_original_contents_are_fresh_but_a_matching_echo_confirms(self):
-        self.observe_block(UNDYED_SHULKER)
+    async def test_shulker_repeated_original_contents_are_fresh_but_a_matching_echo_confirms(self):
         pending = self.hold_requests()
-        for packet, observed in (("slot", 5), ("full", 5), ("slot", 4), (None, None)):
-            with self.subTest(packet=packet, observed=observed):
+        for block, (packet, observed) in product((UNDYED_SHULKER, BLUE_SHULKER),
+                                                 (("slot", 5), ("full", 5), ("slot", 4), (None, None))):
+            with self.subTest(block=block, packet=packet, observed=observed):
+                self.observe_block(block)
                 self.open_chest(self.stack(PAPER, 5, 31))
                 self.player_slot(9, self.stack())
                 moving = self.start(self.transfer(1, chest=range(1), player=range(9, 10)))
@@ -1734,38 +1791,40 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(self.bot._inventory._pending_requests)
                 self.assertEqual((self.bot.container_slots[0].stack_size, self.bot.inventory_slots[9].stack_size), (5, 0))
 
-    async def test_undyed_shulker_cancelled_range_reserves_physical_box_and_player_slot_independently(self):
-        self.observe_block(UNDYED_SHULKER)
-        self.open_chest(self.stack(PAPER, 5, 31))
-        self.player_slot(9, self.stack(PAPER, 62, 41))
-        self.player_slot(10, self.stack())
-        self.player_slot(11, self.stack())
+    async def test_shulker_cancelled_range_reserves_physical_box_and_player_slot_independently(self):
         pending = self.hold_requests()
-        moving = self.start(self.transfer(5, chest=range(1), player=range(9, 11)))
-        merged = await asyncio.wait_for(pending.get(), 1)
-        self.reply(merged, [(SHULKER, 0, 3, 31), (PLAYER, 9, 64, 41)])
-        written = await asyncio.wait_for(pending.get(), 1)
-        self.assertEqual(self.action(written), (0, 10, 3, 31, 0))
-        moving.cancel()
-        with self.assertRaises(asyncio.CancelledError) as stopped:
-            await moving
-        progress = stopped.exception.transfer_progress
-        self.assertEqual((progress.stop_reason, progress.confirmed_count), ("cancelled", 2))
-        self.assertEqual((progress.steps[-1].request_id, progress.steps[-1].confirmed),
-                         (written.client_request_id.raw_id, None))
-        self.open_chest(self.stack(PAPER, 8, 51))
-        self.assertEqual((await self.transfer(1, chest=range(1), player=range(11, 12))).stop_reason, "unconfirmed")
-        self.observe_block(UNDYED_SHULKER, EAST)
-        self.open_chest(self.stack(PAPER, 7, 52), position=EAST)
-        self.assertEqual((await self.transfer(1, chest=range(1), player=range(10, 11))).stop_reason, "unconfirmed")
-        independent = self.start(self.transfer(1, chest=range(1), player=range(11, 12)))
-        request = await asyncio.wait_for(pending.get(), 1)
-        self.reply(written, [(SHULKER, 0, 0, None), (PLAYER, 10, 3, 61)])
-        self.assertEqual(self.bot.container_slots[0].stack_size, 7)
-        self.assertEqual(self.bot.inventory_slots[10].stack_size, 3)
-        self.reply(request, [(SHULKER, 0, 6, 52), (PLAYER, 11, 1, 62)])
-        self.assertEqual((await independent).confirmed_count, 1)
-        self.assertEqual(progress.confirmed_count, 2)
+        for block, neighbor in ((UNDYED_SHULKER, UNDYED_SHULKER), (RED_SHULKER, BLUE_SHULKER)):
+            with self.subTest(block=block, neighbor=neighbor):
+                self.observe_block(block)
+                self.open_chest(self.stack(PAPER, 5, 31))
+                self.player_slot(9, self.stack(PAPER, 62, 41))
+                self.player_slot(10, self.stack())
+                self.player_slot(11, self.stack())
+                moving = self.start(self.transfer(5, chest=range(1), player=range(9, 11)))
+                merged = await asyncio.wait_for(pending.get(), 1)
+                self.reply(merged, [(SHULKER, 0, 3, 31), (PLAYER, 9, 64, 41)])
+                written = await asyncio.wait_for(pending.get(), 1)
+                self.assertEqual(self.action(written), (0, 10, 3, 31, 0))
+                moving.cancel()
+                with self.assertRaises(asyncio.CancelledError) as stopped:
+                    await moving
+                progress = stopped.exception.transfer_progress
+                self.assertEqual((progress.stop_reason, progress.confirmed_count), ("cancelled", 2))
+                self.assertEqual((progress.steps[-1].request_id, progress.steps[-1].confirmed),
+                                 (written.client_request_id.raw_id, None))
+                self.open_chest(self.stack(PAPER, 8, 51))
+                self.assertEqual((await self.transfer(1, chest=range(1), player=range(11, 12))).stop_reason, "unconfirmed")
+                self.observe_block(neighbor, EAST)
+                self.open_chest(self.stack(PAPER, 7, 52), position=EAST)
+                self.assertEqual((await self.transfer(1, chest=range(1), player=range(10, 11))).stop_reason, "unconfirmed")
+                independent = self.start(self.transfer(1, chest=range(1), player=range(11, 12)))
+                request = await asyncio.wait_for(pending.get(), 1)
+                self.reply(written, [(SHULKER, 0, 0, None), (PLAYER, 10, 3, 61)])
+                self.assertEqual(self.bot.container_slots[0].stack_size, 7)
+                self.assertEqual(self.bot.inventory_slots[10].stack_size, 3)
+                self.reply(request, [(SHULKER, 0, 6, 52), (PLAYER, 11, 1, 62)])
+                self.assertEqual((await independent).confirmed_count, 1)
+                self.assertEqual(progress.confirmed_count, 2)
 
     async def test_undyed_shulker_late_additional_correction_matches_only_the_same_physical_slot(self):
         pending = self.hold_requests()
@@ -1791,13 +1850,12 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual((newest.stop_reason, newest.steps[0].confirmed), ("complete", 1))
 
-    async def test_undyed_shulker_ranges_interlock_with_exact_inside_and_main_in_both_orders(self):
-        self.observe_block(UNDYED_SHULKER)
+    async def test_shulker_ranges_interlock_with_exact_inside_and_main_in_both_orders(self):
         pending = self.hold_requests()
 
-        def other(kind):
+        def other(kind, *, timeout=1):
             if kind == "exact":
-                return self.bot.take_from_container(0, 9, 1, timeout=.05)
+                return self.bot.take_from_container(0, 9, 1, timeout=timeout)
             if kind == "inside":
                 return self.within_chest(1, source=range(1), destination=range(1, 2))
             return self.bot.move_inventory_item(9, 10, 1)
@@ -1807,8 +1865,9 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
             ("inside", [(SHULKER, 0, 4, 31), (SHULKER, 1, 1, 51)]),
             ("main", [(PLAYER, 9, 9, 41), (PLAYER, 10, 1, 52)]),
         ):
-            for range_first in (False, True):
-                with self.subTest(kind=kind, range_first=range_first):
+            for block, range_first in product((UNDYED_SHULKER, RED_SHULKER), (False, True)):
+                with self.subTest(block=block, kind=kind, range_first=range_first):
+                    self.observe_block(block)
                     self.open_chest(self.stack(PAPER, 5, 31))
                     self.player_slot(9, self.stack(PAPER, 10, 41))
                     self.player_slot(10, self.stack())
@@ -1822,7 +1881,7 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(await ranged(), RangeTransferResult(1, (), "unconfirmed"))
                     elif kind == "exact":
                         with self.assertRaises(TimeoutError):
-                            await other(kind)
+                            await other(kind, timeout=.05)
                     elif kind == "inside":
                         self.assertEqual(await other(kind), RangeTransferResult(1, (), "unconfirmed"))
                     else:

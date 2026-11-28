@@ -46,18 +46,19 @@ Script results are JSON. To return the bytes from a script, use
 The built-in JSON `place_block` tool continues to report its inventory
 change with `user_data_hex` on each observed stack.
 
-## Move items between an ender chest or undyed shulker box and main inventory
+## Move items between an ender chest or shulker box and main inventory
 
-On protocol 2225, observe the ender chest or undyed shulker box block before
+On protocol 2225, observe the ender chest or vanilla shulker box block before
 opening it and wait for the current window's full 27-slot contents. Use `transfer_range()`
 with `direction="take"` or `direction="put"` to move items between the
 storage block and main inventory, including the hotbar. Use `transfer_item()` to
 wait for the contents and consider all slots in both inventories. Both
 helpers fill compatible stacks before using observed empty slots.
 
-An undyed shulker box uses the observed block's slots. Reopen after an
-observed replacement or layout change. Check the result before reusing a slot
-with a pending transfer.
+Shulker box transfers support the undyed box and all 16 vanilla colors. The
+window uses the slots of the exact block observed when it opened. Reopen after
+an observed replacement, color change, or layout change. Check the result
+before reusing a slot with a pending transfer.
 
 An ender chest reads the player's personal storage. Opening another ender
 chest reads the same storage, including across dimensions. A request still
