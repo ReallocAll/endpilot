@@ -49,15 +49,22 @@ class SessionBiomeTests(unittest.IsolatedAsyncioTestCase):
     async def test_login_snapshot_uses_exact_names_and_tag_order_without_numeric_ids(self):
         self.assertIsNone(self.bot.biome_definitions)
         await self.join(self.packet(("cold", "test:Blue", "wet", "test:blue"), {
-            1: self.row(id=65535, temperature=-0.25, downfall=0.75, rain=True, tag_indices=(2, 0, 2)),
-            3: self.row(id=65535, temperature=0.25, downfall=0.0, rain=False),
+            1: self.row(id=65535, temperature=-0.25, downfall=0.75, rain=True, tag_indices=(2, 0, 2),
+                        map_water_color_argb=0xA51787D4 - (1 << 32)),
+            3: self.row(id=65535, temperature=0.25, downfall=0.0, rain=False, map_water_color_argb=0),
         }))
         sent = list(self.wire.sent)
         snapshot = self.bot.biome_definitions
+        legacy = BiomeDefinition("test:Blue", -0.25, 0.75, True, ("wet", "cold", "wet"))
         self.assertEqual(snapshot, {
-            "test:Blue": BiomeDefinition("test:Blue", -0.25, 0.75, True, ("wet", "cold", "wet")),
+            "test:Blue": legacy,
             "test:blue": BiomeDefinition("test:blue", 0.25, 0.0, False, ()),
         })
+        self.assertIsNone(legacy.map_water_color_argb)
+        self.assertEqual(hash(snapshot["test:Blue"]), hash(legacy))
+        self.assertEqual(BiomeDefinition.__match_args__, ("name", "temperature", "downfall", "rain", "tags"))
+        self.assertEqual(snapshot["test:Blue"].map_water_color_argb, 0xA51787D4)
+        self.assertEqual(snapshot["test:blue"].map_water_color_argb, 0)
         for missing in ("test:BLUE", "minecraft:ocean", 1, 65535):
             self.assertIsNone(snapshot.get(missing))
         self.assertFalse(self.bot.weather.raining)
@@ -78,10 +85,17 @@ class SessionBiomeTests(unittest.IsolatedAsyncioTestCase):
         await self.join(*invalid)
         self.assertIsNone(self.bot.biome_definitions)
         sent = list(self.wire.sent)
-        await self.deliver(self.packet(("test:first",), {0: self.row(temperature=1.0)}))
+        await self.deliver(self.packet(("test:first",), {0: self.row(temperature=1.0, map_water_color_argb=-1)}))
         first = self.bot.biome_definitions
         await self.deliver(*invalid)
         self.assertIs(self.bot.biome_definitions, first)
+        self.assertEqual(first["test:first"].map_water_color_argb, 0xFFFFFFFF)
+
+        await self.deliver(self.packet(("test:first",), {0: self.row(temperature=1.0, map_water_color_argb=0)}))
+        updated = self.bot.biome_definitions
+        self.assertEqual(first, updated)
+        self.assertIsNot(first, updated)
+        self.assertEqual(updated["test:first"].map_water_color_argb, 0)
 
         await self.deliver(self.packet((), {}))
         empty = self.bot.biome_definitions
@@ -90,11 +104,12 @@ class SessionBiomeTests(unittest.IsolatedAsyncioTestCase):
         await self.deliver(self.packet(("test:replacement",), {0: self.row(temperature=0.5)}))
         self.assertEqual(tuple(self.bot.biome_definitions), ("test:replacement",))
         self.assertEqual(first["test:first"].temperature, 1.0)
+        self.assertEqual(first["test:first"].map_water_color_argb, 0xFFFFFFFF)
         self.assertEqual(empty, {})
         self.assertEqual(self.wire.sent, sent)
 
     async def test_disconnect_and_reader_failure_end_snapshot_without_changing_saved_values(self):
-        original = self.packet(("test:old",), {0: self.row(temperature=1.0)})
+        original = self.packet(("test:old",), {0: self.row(temperature=1.0, map_water_color_argb=-1)})
         fresh = self.packet(("test:new",), {0: self.row(temperature=0.0)})
         await self.join(original)
         before = self.bot.biome_definitions
@@ -110,5 +125,16 @@ class SessionBiomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.bot.wait_for_session_end(timeout=1)).kind, "reader_end")
         self.assertIsNone(self.bot.biome_definitions)
         self.assertEqual((before["test:old"].temperature, current["test:new"].temperature), (1.0, 0.0))
+        self.assertEqual((before["test:old"].map_water_color_argb, current["test:new"].map_water_color_argb),
+                         (0xFFFFFFFF, 0))
         with self.assertRaisesRegex(ConnectionError, "transport lost"):
             await self.bot.close()
+
+    async def test_legacy_protocol_keeps_biome_definitions_unavailable(self):
+        self.bot = Bot("LegacyBiome", protocol=2193)
+        self.addAsyncCleanup(self.bot.close)
+        self.b = self.bot.protocol.binding
+        await self.join(self.packet(("test:legacy",), {0: self.row(map_water_color_argb=-1)}))
+        sent = list(self.wire.sent)
+        self.assertIsNone(self.bot.biome_definitions)
+        self.assertEqual(self.wire.sent, sent)

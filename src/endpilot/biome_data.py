@@ -1,7 +1,7 @@
 """Versioned vanilla biome definitions and server-advertised session values."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 from importlib.resources import files
 import json
@@ -22,13 +22,14 @@ class VanillaBiome:
 
 @dataclass(frozen=True, slots=True)
 class BiomeDefinition:
-    """Climate and tags advertised for a named biome in this session."""
+    """Climate, tags and map water color advertised for a biome in this session."""
 
     name: str
     temperature: float
     downfall: float
     rain: bool
     tags: tuple[str, ...]
+    map_water_color_argb: int | None = field(default=None, kw_only=True, compare=False)
 
 
 def _read_biome_definitions(packet) -> Mapping[str, BiomeDefinition] | None:
@@ -45,6 +46,7 @@ def _read_biome_definitions(packet) -> Mapping[str, BiomeDefinition] | None:
             return None
         definitions[name] = BiomeDefinition(
             name, data.temperature, data.downfall, data.rain, tuple(strings[index] for index in tag_indices),
+            map_water_color_argb=data.map_water_color_argb & 0xFFFFFFFF,
         )
     return MappingProxyType(definitions)
 

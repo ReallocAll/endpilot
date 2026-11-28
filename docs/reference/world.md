@@ -400,17 +400,34 @@ the catalog, pass the pinned EndstoneMC/bedrock-data checkout to
 
 On protocol 2225, `bot.biome_definitions` is a read-only mapping keyed by the
 exact names advertised by the current server, such as `"minecraft:ocean"`.
-Each `BiomeDefinition` gives its name, temperature, downfall, rain flag, and
-ordered tags. The property sends no packets. It returns `None` until the
-current session receives a valid advertisement and an empty mapping for an
-explicitly empty advertisement. A later valid advertisement replaces the
-mapping. Malformed advertisements leave the last valid mapping available.
+Each `BiomeDefinition` gives its name, temperature, downfall, rain flag,
+ordered tags, and `map_water_color_argb` as an unsigned 32-bit ARGB value.
+`0` is a valid color. Constructing a `BiomeDefinition` without the optional
+color keyword gives it a value of `None`. Equality and hashing use the five
+original fields. Reading `bot.biome_definitions` sends no packets. It returns
+`None` until the current session receives a valid advertisement and an empty
+mapping for an explicitly empty advertisement. A later valid advertisement
+replaces the mapping. Malformed advertisements leave the last valid mapping available.
 Previously saved snapshots remain readable after a new advertisement or
 disconnect.
 
 Use `bot.weather` for current weather and `bot.observed_biome(position)` for a
 coordinate's numeric biome ID. The advertisement's string indices do not map
 those numeric IDs to names.
+
+In a known vanilla world, combine the observed ID, the bundled catalog's name,
+and the current session definition to choose a water color for your own map.
+The value is biome palette data. The official client's rendered pixel depends
+on its rendering pipeline.
+
+```python
+from endpilot import vanilla_biomes
+
+biome = vanilla_biomes().get(bot.observed_biome((x, y, z)))
+definitions = bot.biome_definitions
+definition = definitions.get(biome.name) if biome is not None and definitions is not None else None
+water_color_argb = definition.map_water_color_argb if definition is not None else None
+```
 
 ## Check whether the world is hardcore
 
