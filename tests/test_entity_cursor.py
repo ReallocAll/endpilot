@@ -33,7 +33,7 @@ class EntityCursorGeometryTests(unittest.TestCase):
 
         return trace_entities(pose, targets, unresolved, max_distance=max_distance, trace_blocks=blocks)
 
-    def test_narrow_side_uses_nominal_box_for_eligibility(self):
+    def test_parallel_side_uses_nominal_box_for_eligibility(self):
         near = self.actor(2)
         far = self.actor(3)
         far_box = ((5.30, 0, 0.2), (5.90, 1.80, 0.80))
@@ -55,6 +55,18 @@ class EntityCursorGeometryTests(unittest.TestCase):
         self.assertEqual(self.trace(((actor, boundary),), max_distance=4)[0], "hit")
         outside = ((math.nextafter(4.5, math.inf), 1.0, 0), boundary[1])
         self.assertEqual(self.trace(((actor, outside),), max_distance=4)[0], "miss")
+
+    def test_full_segment_bounds_admit_a_glancing_hit_before_a_block(self):
+        pig = self.actor(7, kind="minecraft:pig")
+        box = ((0.05, 0, 3.05), (0.95, 0.9, 3.95))
+        pose = ((0.5, 1.02, 0.5), (1.1, 0))
+        targets = ((pig, box),)
+        for reach in (3, 6.3, 6.99):
+            self.assertEqual(self.trace(targets, pose=pose, max_distance=reach), ("miss", None, None))
+        status, entity, distance = self.trace(targets, pose=pose, max_distance=7, obstacle=3.7)
+        self.assertEqual((status, entity), ("hit", pig))
+        self.assertAlmostEqual(distance, 2.450451589, places=6)
+        self.assertEqual(self.trace(targets, pose=pose, max_distance=7, obstacle=2.4), ("miss", None, None))
 
     def test_cow_reported_distance_uses_vertical_expansion_in_both_directions(self):
         cow = self.actor(7, kind="minecraft:cow")
@@ -145,13 +157,14 @@ class EntityCursorPacketTests(unittest.IsolatedAsyncioTestCase):
     def vec(self, x, y, z):
         return self.b.Vec3(x=x, y=y, z=z)
 
-    def metadata(self, *, width=None, height=None, low=0, high=0):
+    def metadata(self, *, width=None, height=None, scale=None, low=0, high=0):
         b = self.b
         return b.SynchedActorData.CopyableDataList(data=[
             b.DataItemEntry(id=index, payload=payload(value=value))
             for index, payload, value in (
                 (0, b.DataItemInt64Payload, low), (92, b.DataItemInt64Payload, high),
-                (53, b.DataItemFloatPayload, width), (54, b.DataItemFloatPayload, height),
+                (38, b.DataItemFloatPayload, scale), (53, b.DataItemFloatPayload, width),
+                (54, b.DataItemFloatPayload, height),
             ) if value is not None
         ])
 
@@ -189,21 +202,21 @@ class EntityCursorPacketTests(unittest.IsolatedAsyncioTestCase):
         ))
 
     def spawn_actor(self, runtime_id=8, entity_id=108, *, x=7.5, y=221, z=8.5,
-            width=0.9, height=1.3, low=0, actor_type="minecraft:cow"):
+            width=0.9, height=1.3, scale=None, low=0, high=0, actor_type="minecraft:cow"):
         self.deliver(self.b.AddActorPacket(
             runtime_id=runtime_id, entity_id=entity_id, actor_type=actor_type, pos=self.vec(x, y, z),
-            data=self.metadata(width=width, height=height, low=low),
+            data=self.metadata(width=width, height=height, scale=scale, low=low, high=high),
         ))
 
     def put_block(self, runtime_id):
         b = self.b
         self.deliver(b.UpdateBlockPacket(pos=b.BlockPos(x=6, y=221, z=8), runtime_id=runtime_id, layer=0))
 
-    def delta(self, runtime_id=8, *, x=None, y=None, z=None, force_move=False):
+    def delta(self, runtime_id=8, *, x=None, y=None, z=None, force_move=False, on_ground=True, **flags):
         b = self.b
         self.deliver(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(
-            runtime_id=runtime_id, new_position_x=x, new_position_y=y, new_position_z=z, is_on_ground=True,
-            force_move=force_move,
+            runtime_id=runtime_id, new_position_x=x, new_position_y=y, new_position_z=z, is_on_ground=on_ground,
+            force_move=force_move, **flags,
         )))
 
     def query(self, **options):
@@ -316,6 +329,76 @@ class EntityCursorPacketTests(unittest.IsolatedAsyncioTestCase):
         self.deliver(self.b.RemoveActorPacket(entity_id=109))
         self.assertEqual(self.query(), EntityCursorResult("miss", 0))
         self.assertEqual(initial.entity.entity_id, 108)
+
+    async def test_ground_actors_need_observed_default_geometry_and_keep_their_view_unknown(self):
+        await self.view()
+        b = self.b
+        unknown = EntityCursorResult("unknown", 0)
+        for name, width, height in (("pig", 0.9, 0.9), ("mooshroom", 0.9, 1.3), ("iron_golem", 1.4, 2.9)):
+            with self.subTest(name=name):
+                kind = f"minecraft:{name}"
+                spawn = dict(actor_type=kind, width=width, height=height)
+                self.spawn_actor(**spawn)
+                self.assertEqual(self.query(), unknown)
+                self.deliver(b.SetActorDataPacket(id=8, packed_items=self.metadata(scale=1.0, low=None, high=None)))
+                self.assertEqual(self.query().entity.actor_type, kind)
+                self.assertIsNone(self.entities.entity_view_pose(8))
+                for scale in (0.5, math.nan):
+                    self.deliver(b.SetActorDataPacket(
+                        id=8, packed_items=self.metadata(scale=scale, low=None, high=None),
+                    ))
+                    self.assertEqual(self.query(), unknown)
+                self.spawn_actor(actor_type=kind, width=width, height=None, scale=1.0)
+                self.assertEqual(self.query(), unknown)
+                self.spawn_actor(actor_type=kind, width=width + 0.05, height=height, scale=1.0)
+                self.assertEqual(self.query(), unknown)
+                self.spawn_actor(**spawn, scale=1.0, high=None)
+                self.assertEqual(self.query(), unknown)
+                self.spawn_actor(**spawn, scale=1.0, low=1 << int(b.ActorFlags.BABY))
+                self.assertEqual(self.query(), unknown)
+                self.spawn_actor(**spawn, scale=1.0)
+                self.assertEqual(self.query().entity.actor_type, kind)
+
+    async def test_ground_actor_anchor_survives_walk_and_landing_but_requires_verified_relocation(self):
+        await self.view()
+        b = self.b
+        spawn = dict(actor_type="minecraft:iron_golem", width=1.4, height=2.9, scale=1.0)
+        unknown = EntityCursorResult("unknown", 0)
+        self.spawn_actor(**spawn)
+        before = self.query(max_distance=8)
+        self.assertAlmostEqual(before.distance, 2.2)
+        self.delta(x=8.5)
+        self.assertAlmostEqual(self.query(max_distance=8).distance, 3.2)
+        self.delta(x=8.75, force_move=True)
+        self.assertEqual(self.query(max_distance=8), unknown)
+        self.delta(x=8.0, y=221, z=8.5)
+        self.assertEqual(self.query(max_distance=8), unknown)
+        self.delta(x=8.0, y=221, z=8.5, force_move=True)
+        self.assertAlmostEqual(self.query(max_distance=8).distance, 2.7)
+        self.delta(y=220.5, on_ground=False)
+        self.assertEqual(self.query(max_distance=8), unknown)
+        self.delta(y=220, on_ground=True)
+        self.assertEqual(self.query(max_distance=8).entity.position, (8.0, 220, 8.5))
+        self.delta(x=8.0, y=221, z=8.5, force_move=True, force_completion=True)
+        self.assertEqual(self.query(max_distance=8), unknown)
+        self.delta(x=8.0, y=221, z=8.5, force_move=True)
+        self.assertEqual(self.query(max_distance=8).entity.runtime_id, 8)
+        riding = b.PassengerOfBlockArguments(block_pos=b.BlockPos(x=8, y=220, z=8))
+        self.deliver(b.SetPassengerOfBlockPacket(passenger=108, passenger_of_block_data=riding))
+        self.delta(x=8.0, y=221, z=8.5, force_move=True)
+        self.assertEqual(self.query(max_distance=8), unknown)
+        self.deliver(b.SetPassengerOfBlockPacket(passenger=108))
+        self.assertEqual(self.query(max_distance=8), unknown)
+        self.delta(x=8.0, y=221, z=8.5, force_move=True)
+        self.assertEqual(self.query(max_distance=8).entity.runtime_id, 8)
+        self.deliver(b.MoveActorAbsolutePacket(move_data=b.MoveActorAbsoluteData(
+            runtime_id=8, pos=self.vec(7.5, 221, 8.5),
+        )))
+        self.assertEqual(self.query(max_distance=8), unknown)
+        self.deliver(b.RemoveActorPacket(entity_id=108))
+        self.assertEqual(self.query(max_distance=8), EntityCursorResult("miss", 0))
+        self.spawn_actor(**spawn)
+        self.assertEqual(self.query(max_distance=8), before)
 
     async def test_drop_blocks_cursor_only_if_its_observed_bounds_could_intervene(self):
         await self.view()

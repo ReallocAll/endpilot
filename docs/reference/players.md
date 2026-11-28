@@ -611,10 +611,18 @@ filters the candidates, and ties use the smaller `entity_id`. The query returns
 the cache. A `"hit"` gives the actor and hit distance, `"miss"` reports that no
 supported actor was hit, and `"unknown"` means missing or ambiguous pose,
 terrain, or actor geometry could affect the result. Both queries send no packets.
-Adult cows and sheep with observed dimensions can be selected when their upright
-feet position is known. For sheep, spawn and verified position updates establish
-the feet position. Juvenile sheep and sheep in an unverified pose can leave the
-result unknown.
+Adult cows, sheep, pigs, mooshrooms, and iron golems can be selected with
+observed dimensions, upright posture, and a verified feet position. Pigs,
+mooshrooms, and iron golems require observed default dimensions and scale.
+Spawn and verified three-axis teleports establish their feet position. Ordinary
+movement updates that position along the reported axes. Juveniles, reported
+airborne movement, and unverified position references can leave the result
+unknown.
+
+The query checks the bounding box of the full view segment at the integer part
+of `max_distance` against each actor's observed box. The returned distance is
+the ray's first entry into the box extended by 0.10 blocks on every side, subject
+to observed block occlusion.
 
 `await bot.interact_entity(runtime_id, hit_height=0.5)` submits a right-click
 at a height above the tracked actor position. To supply a specific point, use

@@ -5,6 +5,7 @@ import math
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from struct import pack, unpack
 from typing import Literal
 from uuid import UUID
 
@@ -12,6 +13,7 @@ from bedrock_protocol import ActorSwingSource, DecodeError, GameType, HandSlot, 
 
 from .block_raycast import _direction
 from .entity_cursor import Box, expanded_box, trace_entities
+from .entity_registry import vanilla_entity_dimensions
 from .expression import animation
 from .inventory import HeldItemStack
 from .player_state import PlayerEffect, _effect_from_packet
@@ -442,10 +444,14 @@ _SHEEP = "minecraft:sheep"
 _VILLAGER = "minecraft:villager_v2"
 _FIREWORK = "minecraft:fireworks_rocket"
 _WOLF = "minecraft:wolf"
-_ACTOR_SPAWN_FEET_TYPES = frozenset((_COW, _SHEEP, _VILLAGER))
-_CURSOR_BODY_TYPES = frozenset((_COW, _SHEEP))
-# Default standing sheep dimensions in the protocol 2225 float fields.
-_SHEEP_STANDING_SIZE = (0.8999999761581421, 1.2999999523162842)
+# Compare the measured defaults to the actual binary32 metadata.
+_STANDING_CURSOR_SIZES = {
+    name: unpack("<ff", pack("<ff", *vanilla_entity_dimensions()[name]))
+    for name in (_SHEEP, "minecraft:pig", "minecraft:mooshroom", "minecraft:iron_golem")
+}
+_GROUND_CURSOR_TYPES = frozenset(_STANDING_CURSOR_SIZES) - {_SHEEP}
+_CURSOR_BODY_TYPES = _STANDING_CURSOR_SIZES.keys() | {_COW}
+_ACTOR_SPAWN_FEET_TYPES = _CURSOR_BODY_TYPES | {_VILLAGER}
 _UNBOUNDED_BOX: Box = ((-math.inf,) * 3, (math.inf,) * 3)
 _EXPLICIT_GAME_MODES = frozenset((GameType.SURVIVAL, GameType.CREATIVE, GameType.ADVENTURE, GameType.SPECTATOR))
 
@@ -471,7 +477,8 @@ class _CursorBody:
     size: tuple[float | None, float | None] = (None, None)
     flags: _PlayerFlagWords = (None, None)
     scale: float | None = None
-    on_ground: bool = False
+    on_ground: bool | None = None
+    riding_block: bool = False
 
 
 def _cursor_body(metadata, binding, previous: _CursorBody = _CursorBody()) -> _CursorBody:
@@ -589,10 +596,11 @@ def _unsupported_view_pose(words: _PlayerFlagWords, binding) -> bool:
 def _adult_cursor_pose(body: _CursorBody, actor_type: str, binding) -> bool:
     flags = binding.ActorFlags
     words = body.flags
-    if None in words or _player_flag(words, flags.BABY) or _unsupported_view_pose(words, binding):
+    if body.riding_block or None in words or _player_flag(words, flags.BABY) or _unsupported_view_pose(words, binding):
         return False
-    return actor_type != _SHEEP or not any(_player_flag(words, flag)
-                                           for flag in (flags.SNEAKING, flags.SITTING, flags.LAYING_DOWN))
+    return actor_type not in _STANDING_CURSOR_SIZES or not any(
+        _player_flag(words, flag) for flag in (flags.SNEAKING, flags.SITTING, flags.LAYING_DOWN)
+    )
 
 
 def _actor_angle(value: int) -> float:
@@ -1576,6 +1584,13 @@ class Entities:
                 if feet is None or not all(map(math.isfinite, feet)):
                     unresolved.append(_UNBOUNDED_BOX)
                     continue
+                if state.actor_type in _GROUND_CURSOR_TYPES:
+                    assert body is not None
+                    if body.scale != 1.0:
+                        width, height = None, None
+                    # Spawn reports establish the feet; an explicit airborne update limits selection.
+                    supported = (supported and body.on_ground is not False
+                                 and body.size == _STANDING_CURSOR_SIZES[state.actor_type] and body.scale == 1.0)
                 box = _upright_box(feet, width, height)
                 if supported and width is not None and height is not None:
                     candidates.append((state, box))
@@ -1638,7 +1653,7 @@ class Entities:
 
         binding = self.packets.protocol.binding
         body = self._cursor_bodies.get(runtime_id)
-        if (body is None or not body.on_ground or body.size != _SHEEP_STANDING_SIZE or body.scale != 1.0
+        if (body is None or not body.on_ground or body.size != _STANDING_CURSOR_SIZES[_SHEEP] or body.scale != 1.0
                 or _player_flag(body.flags, binding.ActorFlags.EATING)):
             return None
         feet, supported = self._cursor_feet(state, binding)
@@ -2169,7 +2184,7 @@ class Entities:
                     self._cursor_bodies.pop(runtime_id)
                 else:
                     self._cursor_bodies[runtime_id] = body
-                    if actor_type == _SHEEP and not _adult_cursor_pose(body, actor_type, b):
+                    if actor_type in _STANDING_CURSOR_SIZES and not _adult_cursor_pose(body, actor_type, b):
                         self._actor_instances[runtime_id].feet_known = False
             view = self._player_views.get(runtime_id)
             if view is not None:
@@ -2318,12 +2333,15 @@ class Entities:
                     attached_firework = state
                     firework_observers = tuple(self._attached_firework_observers)
             self._record(state, lifecycle_events=lifecycle_events)
-            if (actor.actor_type in _ACTOR_SPAWN_FEET_TYPES
-                    and getattr(actor, "passenger_of_block_data", None) is not None):
+            riding_block = getattr(actor, "passenger_of_block_data", None) is not None
+            if actor.actor_type in _ACTOR_SPAWN_FEET_TYPES and riding_block:
                 self._actor_instances[runtime_id].feet_known = False
             if actor.actor_type in _CURSOR_BODY_TYPES and getattr(self.packets.protocol, "number", None) == 2225:
-                body = self._cursor_bodies[runtime_id] = _cursor_body(actor.data.data, b)
-                if actor.actor_type == _SHEEP and not _adult_cursor_pose(body, actor.actor_type, b):
+                body = self._cursor_bodies[runtime_id] = _cursor_body(
+                    actor.data.data, b, _CursorBody(riding_block=riding_block and actor.actor_type in _GROUND_CURSOR_TYPES),
+                )
+                if (actor.actor_type in _STANDING_CURSOR_SIZES
+                        and not _adult_cursor_pose(body, actor.actor_type, b)):
                     self._actor_instances[runtime_id].feet_known = False
             for link in actor.links:
                 self._observe_link(link)
@@ -2335,12 +2353,17 @@ class Entities:
             runtime_id = self._runtime_by_id.get(entity_id)
             if runtime_id is None:
                 runtime_id = self._unlisted_player_runtime_by_id.get(entity_id)
+            riding_block = packet.passenger_of_block_data is not None
             view = self._player_views.get(runtime_id)
             if view is not None:
-                riding_block = packet.passenger_of_block_data is not None
                 self._player_views[runtime_id] = replace(view, riding_block=riding_block)
                 if riding_block:
                     self._player_feet_by_runtime.pop(runtime_id, None)
+            elif ((body := self._cursor_bodies.get(runtime_id)) is not None
+                  and self._by_runtime[runtime_id].actor_type in _GROUND_CURSOR_TYPES):
+                self._cursor_bodies[runtime_id] = replace(body, riding_block=riding_block)
+                if riding_block:
+                    self._actor_instances[runtime_id].feet_known = False
         elif packet_id == b.AddItemActorPacket.ID:
             packet = self.packets.protocol.decode(raw)
             state = self._item_state(packet)
@@ -2501,16 +2524,16 @@ class Entities:
                 )
                 # A delta with omitted axes can only keep a previously verified feet position.
                 if instance is not None:
-                    if state.actor_type == _SHEEP:
+                    if state.actor_type in _STANDING_CURSOR_SIZES:
                         if not protocol_2225:
                             instance.feet_known = instance.feet_known and all(value is None for value in axes)
                         elif move.force_completion or move.force_move_local_entity:
                             instance.feet_known = False
                         elif move.force_move:
-                            # Stock sheep teleports supply all three feet coordinates in one forced delta.
+                            # Verified teleports supply all three feet coordinates in one forced delta.
                             body = self._cursor_bodies.get(runtime_id)
                             instance.feet_known = (all(value is not None for value in axes)
-                                                   and body is not None and _adult_cursor_pose(body, _SHEEP, b)
+                                                   and body is not None and _adult_cursor_pose(body, state.actor_type, b)
                                                    and state.entity_id not in self._rides)
                     elif all(value is not None for value in axes):
                         instance.feet_known = state.entity_id not in self._rides
@@ -2527,7 +2550,7 @@ class Entities:
             self._player_feet_by_runtime.pop(runtime_id, None)
             on_ground = (bool(getattr(move, "header", 0) & 1) if packet_id == b.MoveActorAbsolutePacket.ID
                          else bool(getattr(move, "is_on_ground", False)))
-            if (state.actor_type == _SHEEP and (body := self._cursor_bodies.get(runtime_id)) is not None
+            if (state.actor_type in _STANDING_CURSOR_SIZES and (body := self._cursor_bodies.get(runtime_id)) is not None
                     and body.on_ground != on_ground):
                 self._cursor_bodies[runtime_id] = replace(body, on_ground=on_ground)
             self._observe_movement(state, angles, on_ground)

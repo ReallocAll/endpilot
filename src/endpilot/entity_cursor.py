@@ -47,7 +47,7 @@ def trace_entities(
     max_distance: float,
     trace_blocks: Callable[[float], BlockRaycastResult],
 ) -> tuple[_Status, "EntityState | None", float | None]:
-    """Resolve known nominal boxes and potential envelopes on a single view ray."""
+    """Select by full segment bounds, then report distance along the view ray."""
     _validate_distance(max_distance)
     miss = ("miss", None, None)
     unknown = ("unknown", None, None)
@@ -56,16 +56,21 @@ def trace_entities(
     eye, rotation = pose
     direction = _direction(rotation)
     reach = floor(max_distance)
+    endpoint = tuple(origin + slope * reach for origin, slope in zip(eye, direction, strict=True))
+    segment_low = tuple(map(min, eye, endpoint))
+    segment_high = tuple(map(max, eye, endpoint))
     first_unresolved = inf
     best = None
     best_key = (inf, 0)
 
     for state, box in candidates:
-        nominal = _entry(eye, direction, box)
-        if nominal is None or nominal > reach:
+        low, high = box
+        if any(end < lower or start > upper
+               for start, end, lower, upper in zip(segment_low, segment_high, low, high, strict=True)):
             continue
         reported = _entry(eye, direction, expanded_box(box))
-        assert reported is not None
+        if reported is None:
+            continue
         key = reported, state.runtime_id
         if key < best_key:
             best, best_key = state, key
