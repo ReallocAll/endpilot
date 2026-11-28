@@ -5,7 +5,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, Protocol
 
 from bedrock_protocol import (
     ChangeEntityScore,
@@ -106,6 +106,19 @@ class ScoreboardSnapshot:
         scores = self.objectives[display.objective_name].scores
         return tuple(sorted(scores, key=lambda entry: entry.value,
                             reverse=display.sort_order == ObjectiveSortOrder.DESCENDING))
+
+
+class ScoreboardHandler(Protocol):
+    """Synchronous scoreboard handler for one Bot connection."""
+
+    def snapshot(self) -> ScoreboardSnapshot: ...
+
+    def subscribe(self, callback: ScoreboardObserver, /) -> Callable[[], None]: ...
+
+    def close(self) -> None: ...
+
+
+type ScoreboardFactory = Callable[[PacketConnection, tuple[RawPacket, ...]], ScoreboardHandler]
 
 
 @dataclass(slots=True)

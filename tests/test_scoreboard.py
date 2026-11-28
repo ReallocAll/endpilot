@@ -5,10 +5,43 @@ from unittest.mock import AsyncMock, patch
 from weakref import ref
 
 from endpilot import Bot
-from endpilot.protocol import write_batch
+from endpilot.protocol import read_batch, write_batch
 from endpilot.scoreboard import (
-    ScoreboardDisplayChange, ScoreboardIdentityChange, ScoreboardObjectiveChange, ScoreboardScoreChange,
+    SCOREBOARD_PACKET_IDS, Scoreboard, ScoreboardDisplayChange, ScoreboardIdentityChange, ScoreboardObjectiveChange,
+    ScoreboardScoreChange,
 )
+
+
+class _RecordingScoreboard:
+    def __init__(self, packets, startup, *, close_error=None):
+        self.packets = packets
+        self.startup = startup
+        self.live = []
+        self._handler = Scoreboard(packets, startup)
+        self._unsubscribe = packets.subscribe_raw(self._on_raw)
+        self.snapshot_count = 0
+        self.subscribe_count = 0
+        self.close_count = 0
+        self._close_error = close_error
+
+    def snapshot(self):
+        self.snapshot_count += 1
+        return self._handler.snapshot()
+
+    def subscribe(self, callback):
+        self.subscribe_count += 1
+        return self._handler.subscribe(callback)
+
+    def close(self):
+        self.close_count += 1
+        self._unsubscribe()
+        self._handler.close()
+        if self._close_error is not None:
+            raise self._close_error
+
+    def _on_raw(self, raw):
+        if raw.packet_id in SCOREBOARD_PACKET_IDS:
+            self.live.append(raw)
 
 
 class ScoreboardTests(unittest.IsolatedAsyncioTestCase):
@@ -20,18 +53,44 @@ class ScoreboardTests(unittest.IsolatedAsyncioTestCase):
     def batch(self, *packets):
         return write_batch(map(self.bot.protocol.encode, packets))
 
-    async def join(self, *before_spawn):
+    async def join(self, *before_spawn, after_spawn=(), backend="nethernet", before_connect=None):
         b = self.binding
         self.incoming = asyncio.Queue()
-        transport = SimpleNamespace(recv=self.incoming.get, send=AsyncMock(), close=AsyncMock())
+        self.transport = SimpleNamespace(recv=self.incoming.get, send=AsyncMock(), close=AsyncMock())
         self.incoming.put_nowait(self.batch(b.NetworkSettingsPacket(compression_algorithm=65535)))
         self.incoming.put_nowait(self.batch(
             b.StartGamePacket(runtime_id=7, entity_id=17),
             *before_spawn,
             b.PlayStatusPacket(status=b.PlayStatus.PLAYER_SPAWN),
+            *after_spawn,
         ))
-        with patch("endpilot.transport.nethernet.connect", return_value=transport):
-            await self.bot.join_nethernet("http://127.0.0.1:19132")
+        transport = "nethernet" if backend == "address" else backend
+
+        async def connect(*args, **kwargs):
+            if before_connect is not None:
+                await before_connect()
+            return self.transport
+
+        with patch(f"endpilot.transport.{transport}.connect", side_effect=connect):
+            if backend == "raknet":
+                await self.bot.join_raknet("127.0.0.1", timeout=1)
+            elif backend == "address":
+                await self.bot.join_address("http://127.0.0.1:19132", timeout=1)
+            else:
+                await self.bot.join_nethernet("http://127.0.0.1:19132", timeout=1)
+
+    def configure(self, factory):
+        self.bot = Bot("ScoreboardObserver", protocol=2225, scoreboard_factory=factory)
+        self.addAsyncCleanup(self.bot.close)
+
+    def check_unavailable(self, message):
+        with self.assertRaisesRegex(RuntimeError, f"^{message}$"):
+            _ = self.bot.scoreboard
+        with self.assertRaisesRegex(RuntimeError, f"^{message}$"):
+            self.bot.subscribe_scoreboard(lambda _: None)
+
+    def sent_ids(self):
+        return [raw.packet_id for call in self.transport.send.await_args_list for raw in read_batch(call.args[0])]
 
     async def deliver(self, *packets):
         marker = self.binding.SetTimePacket()
@@ -56,12 +115,22 @@ class ScoreboardTests(unittest.IsolatedAsyncioTestCase):
         await self.join(
             b.SetScorePacket(score_info=[self.fake_score("initial", 18, 3)]),
             self.display("sidebar", "initial"),
+            b.SetScorePacket(score_info=[self.fake_score("initial", 18, 3)]),
             b.SetScorePacket(score_info=[self.fake_score("initial", 18, -9)]),
         )
         seen = self.bot.scoreboard
         self.assertEqual(seen.objectives["initial"].display_name, "initial points")
         self.assertEqual(seen.objectives["initial"].criteria_name, "dummy")
         self.assertEqual([(entry.value, entry.fake_player_name) for entry in seen.scores_in_slot("sidebar")], [(-9, "Fake18")])
+        changes = []
+        self.bot.subscribe_scoreboard(changes.append)
+        await self.deliver(
+            b.SetScorePacket(score_info=[self.fake_score("initial", 18, -9)]),
+            b.SetScorePacket(score_info=[self.fake_score("initial", 18, 6)]),
+            b.SetScorePacket(score_info=[self.fake_score("initial", 18, 6)]),
+        )
+        ((change,),) = changes
+        self.assertEqual((change.before.value, change.after.value), (-9, 6))
 
         await self.bot.close()
         with self.assertRaises(RuntimeError):
@@ -71,6 +140,300 @@ class ScoreboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.bot.scoreboard.display_slots)
         self.assertFalse(self.bot.scoreboard.player_identities)
         self.assertEqual(seen.scores_in_slot("sidebar")[0].value, -9)
+
+    async def test_factory_receives_startup_raw_packets_and_reconnects_with_fresh_handler(self):
+        b = self.binding
+        handlers = []
+        spawned = []
+
+        def factory(packets, startup):
+            self.assertEqual(len(handlers), len(spawned))
+            handler = _RecordingScoreboard(packets, startup)
+            handlers.append(handler)
+            return handler
+
+        self.configure(factory)
+        self.bot.subscribe_spawns(spawned.append)
+        opening = (
+            b.SetScorePacket(score_info=[self.fake_score("initial", 18, 3)]),
+            self.display("sidebar", "initial"),
+            b.SetScorePacket(score_info=[self.fake_score("initial", 18, 3)]),
+            b.SetScorePacket(score_info=[self.fake_score("initial", 18, -9)]),
+        )
+        live = opening[-1]
+        await self.join(*opening[:2], b.SetTimePacket(time=32), *opening[2:], after_spawn=(live,))
+        (first,) = handlers
+        self.assertIs(first.packets, self.bot.packets)
+        self.assertIsInstance(first.startup, tuple)
+        self.assertEqual(first.startup, tuple(self.bot.protocol.encode(packet) for packet in opening))
+        self.assertEqual(spawned, ["initial"])
+        sent = self.sent_ids()
+        seen = self.bot.scoreboard
+        changes = []
+        unsubscribe = self.bot.subscribe_scoreboard(changes.append)
+        self.assertEqual((first.snapshot_count, first.subscribe_count), (1, 1))
+        self.assertEqual(seen.scores_in_slot("sidebar")[0].value, -9)
+        self.assertEqual(self.sent_ids(), sent)
+
+        changed = b.SetScorePacket(score_info=[self.fake_score("initial", 18, 6)])
+        await self.deliver(changed, changed)
+        self.assertEqual(first.live, [self.bot.protocol.encode(packet) for packet in (live, changed, changed)])
+        ((change,),) = changes
+        self.assertEqual((change.before.value, change.after.value), (-9, 6))
+        self.assertEqual(self.sent_ids(), sent)
+
+        self.incoming.put_nowait(self.batch(b.DisconnectPacket(reason=b.DisconnectFailReason.KICKED)))
+        self.assertEqual((await self.bot.wait_for_session_end(timeout=1)).kind, "server_disconnect")
+        self.assertEqual(self.bot.scoreboard.scores_in_slot("sidebar")[0].value, 6)
+        self.assertEqual(first.close_count, 0)
+        first_transport = self.transport
+        await self.bot.close()
+        self.check_unavailable("player has not joined")
+        self.assertEqual(first.close_count, 1)
+        first_transport.close.assert_awaited_once()
+
+        await self.join(backend="raknet")
+        _, second = handlers
+        self.assertIsNot(second.packets, first.packets)
+        self.assertIs(second.packets, self.bot.packets)
+        self.assertEqual(second.startup, ())
+        self.assertEqual(spawned, ["initial", "initial"])
+        self.assertFalse(self.bot.scoreboard.objectives)
+        other_changes = []
+        self.bot.subscribe_scoreboard(other_changes.append)
+        unsubscribe()
+        await self.deliver(changed)
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(len(other_changes), 1)
+        await self.bot.close()
+        self.assertEqual(second.close_count, 1)
+        self.transport.close.assert_awaited_once()
+
+    async def test_disabling_scoreboard_keeps_command_completion_and_ordinary_inputs(self):
+        self.configure(None)
+        self.check_unavailable("player has not joined")
+        b = self.binding
+        catalog = b.AvailableCommandsPacket(commands=[b.AvailableCommandsPacket.CommandData(name="say", alias_enum=-1)])
+        await self.join(b.SetScorePacket(score_info=[self.fake_score("initial", 18, 3)]), catalog)
+        self.check_unavailable("scoreboard is disabled")
+        sent = self.sent_ids()
+        self.assertEqual(self.bot.complete_command("/sa"), ("say",))
+        self.assertEqual(self.sent_ids(), sent)
+        await self.bot.swing()
+        self.assertEqual(self.sent_ids()[len(sent):], [b.AnimatePacket.ID])
+        await self.bot.close()
+        self.check_unavailable("player has not joined")
+
+    async def test_factory_failure_keeps_error_and_allows_rejoin(self):
+        failure = ValueError("factory failed")
+        tries = 0
+
+        def factory(packets, startup):
+            nonlocal tries
+            tries += 1
+            if tries == 1:
+                self.transport.close.side_effect = OSError("transport close failed")
+                raise failure
+            return Scoreboard(packets, startup)
+
+        self.configure(factory)
+        spawned = []
+        self.bot.subscribe_spawns(spawned.append)
+        with self.assertRaises(ValueError) as error:
+            await self.join()
+        self.assertIs(error.exception, failure)
+        self.assertIn("transport close failed", " ".join(failure.__notes__))
+        self.transport.close.assert_awaited_once()
+        self.check_unavailable("player has not joined")
+        self.assertEqual(spawned, [])
+        self.assertIsNone(self.bot.session_end)
+        await self.join()
+        self.assertEqual(tries, 2)
+        self.assertEqual(spawned, ["initial"])
+
+    async def test_handler_close_failure_drains_transport_and_allows_rejoin(self):
+        failure = ValueError("handler close failed")
+        handlers = []
+
+        def factory(packets, startup):
+            handler = _RecordingScoreboard(packets, startup, close_error=None if handlers else failure)
+            handlers.append(handler)
+            return handler
+
+        self.configure(factory)
+        await self.join()
+        self.transport.close.side_effect = OSError("transport close failed")
+        with self.assertRaises(ValueError) as error:
+            await self.bot.close()
+        self.assertIs(error.exception, failure)
+        self.assertIn("transport close failed", " ".join(failure.__notes__))
+        self.transport.close.assert_awaited_once()
+        self.check_unavailable("player has not joined")
+        await self.join()
+        self.assertEqual(len(handlers), 2)
+        await self.bot.close()
+        self.assertEqual([handler.close_count for handler in handlers], [1, 1])
+
+    async def test_later_assembly_failure_closes_returned_handler_and_keeps_primary_error(self):
+        assembly_error = ValueError("later assembly failed")
+        handlers = []
+
+        def factory(packets, startup):
+            handler = _RecordingScoreboard(
+                packets, startup, close_error=OSError("handler cleanup failed") if not handlers else None,
+            )
+            handlers.append(handler)
+            return handler
+
+        self.configure(factory)
+        spawned = []
+        self.bot.subscribe_spawns(spawned.append)
+        with patch("endpilot.bot.Trading", side_effect=assembly_error):
+            with self.assertRaises(ValueError) as error:
+                await self.join()
+        self.assertIs(error.exception, assembly_error)
+        self.assertIn("handler cleanup failed", " ".join(assembly_error.__notes__))
+        (retired,) = handlers
+        self.assertEqual(retired.close_count, 1)
+        self.transport.close.assert_awaited_once()
+        self.assertEqual(spawned, [])
+        self.check_unavailable("player has not joined")
+        await self.join()
+        self.assertEqual(len(handlers), 2)
+        self.assertEqual(spawned, ["initial"])
+
+    async def test_factory_self_cancellation_keeps_payload_and_cleans_up_before_spawn(self):
+        for backend, rearmed in (("address", False), ("address", True), ("nethernet", False), ("nethernet", True)):
+            with self.subTest(backend=backend, rearmed=rearmed):
+                handlers = []
+                message = "new" if rearmed else "during factory"
+
+                def factory(packets, startup):
+                    handler = _RecordingScoreboard(
+                        packets, startup, close_error=OSError("handler cleanup failed") if not handlers else None,
+                    )
+                    if not handlers:
+                        task = asyncio.current_task()
+                        if rearmed:
+                            self.assertEqual(task.cancelling(), 1)
+                            self.assertEqual(task.uncancel(), 0)
+                        task.cancel(message)
+                    handlers.append(handler)
+                    return handler
+
+                self.configure(factory)
+                spawned = []
+                self.bot.subscribe_spawns(spawned.append)
+                before_connect = self.handle_cancellation_before_assembly if rearmed else None
+                with self.assertRaises(asyncio.CancelledError) as error:
+                    await asyncio.create_task(self.join(backend=backend, before_connect=before_connect))
+
+                self.assertEqual(error.exception.args, (message,))
+                self.assertIn("handler cleanup failed", " ".join(getattr(error.exception, "__notes__", ())))
+                (cancelled,) = handlers
+                self.assertEqual(cancelled.close_count, 1)
+                self.transport.close.assert_awaited_once()
+                self.assertEqual(spawned, [])
+                self.check_unavailable("player has not joined")
+
+                await self.join(backend=backend)
+                self.assertEqual(spawned, ["initial"])
+                self.assertIs(handlers[-1].packets, self.bot.packets)
+                await self.bot.close()
+                self.assertEqual([handler.close_count for handler in handlers], [1, 1])
+
+    async def test_ordinary_close_queued_in_factory_runs_before_initial(self):
+        for backend, abort in (("address", asyncio.CancelledError), ("nethernet", ConnectionError)):
+            with self.subTest(backend=backend):
+                handlers = []
+                closing = []
+
+                def factory(packets, startup):
+                    handler = _RecordingScoreboard(packets, startup)
+                    if not handlers:
+                        closing.append(asyncio.create_task(self.bot.close()))
+                    handlers.append(handler)
+                    return handler
+
+                self.configure(factory)
+                spawned = []
+                self.bot.subscribe_spawns(spawned.append)
+                try:
+                    with self.assertRaises(abort):
+                        await self.join(backend=backend)
+                finally:
+                    await asyncio.gather(*closing)
+
+                (closed,) = handlers
+                self.assertEqual(closed.close_count, 1)
+                self.transport.close.assert_awaited_once()
+                self.assertEqual(spawned, [])
+                self.check_unavailable("player has not joined")
+
+                await self.join(backend=backend)
+                self.assertEqual(spawned, ["initial"])
+                self.assertIs(handlers[-1].packets, self.bot.packets)
+                await self.bot.close()
+                self.assertEqual([handler.close_count for handler in handlers], [1, 1])
+
+    async def test_eager_close_in_factory_discards_the_returned_handler(self):
+        loop = asyncio.get_running_loop()
+        previous_task_factory = loop.get_task_factory()
+        self.addCleanup(loop.set_task_factory, previous_task_factory)
+        loop.set_task_factory(asyncio.eager_task_factory)
+        for backend in ("address", "nethernet"):
+            with self.subTest(backend=backend):
+                handlers = []
+                closing = []
+
+                def factory(packets, startup):
+                    handler = _RecordingScoreboard(
+                        packets, startup, close_error=OSError("discarded handler cleanup failed") if not handlers else None,
+                    )
+                    if not handlers:
+                        closing.append(asyncio.create_task(self.bot.close()))
+                    handlers.append(handler)
+                    return handler
+
+                self.configure(factory)
+                spawned = []
+                self.bot.subscribe_spawns(spawned.append)
+                try:
+                    with self.assertRaisesRegex(ConnectionError, "^player closed while joining$") as error:
+                        await self.join(backend=backend)
+                    self.assertIn("discarded handler cleanup failed", " ".join(error.exception.__notes__))
+                finally:
+                    await asyncio.gather(*closing)
+
+                (discarded,) = handlers
+                self.assertEqual(discarded.close_count, 1)
+                self.transport.close.assert_awaited_once()
+                self.assertEqual(spawned, [])
+                self.check_unavailable("player has not joined")
+
+                await self.join(backend=backend)
+                self.assertEqual(spawned, ["initial"])
+                self.assertIs(handlers[-1].packets, self.bot.packets)
+                await self.bot.close()
+                self.assertEqual([handler.close_count for handler in handlers], [1, 1])
+
+    async def test_handled_cancellation_does_not_invalidate_factory_join(self):
+        for backend in ("address", "nethernet"):
+            with self.subTest(backend=backend):
+                self.configure(_RecordingScoreboard)
+
+                await asyncio.create_task(self.join(backend=backend, before_connect=self.handle_cancellation_before_assembly))
+                self.assertFalse(self.bot.scoreboard.objectives)
+                await self.bot.close()
+
+    async def handle_cancellation_before_assembly(self):
+        task = asyncio.current_task()
+        task.cancel("already handled")
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError as error:
+            self.assertEqual(error.args, ("already handled",))
+        self.assertEqual(task.cancelling(), 1)
 
     async def test_mixed_scores_identity_updates_and_display_sort_and_removal(self):
         b = self.binding

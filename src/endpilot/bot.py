@@ -15,6 +15,7 @@ from bedrock_protocol import GameType, GeneratorType, nbt
 from bedrock_protocol.v712 import CommandOutputPacket
 
 from ._join_address import _parse_join_address
+from ._join_failure import _note_join_cleanup_failure
 from .anvil import AnvilPreview
 from .authentication import (
     BedrockCredentialProvider, DEFAULT_LOCALE, OfflineIdentity, SubmittedClientSettings, _OnlineIdentity,
@@ -80,7 +81,7 @@ from .range_transfer import RangeTransferResult, _transfer_cursor
 from .recipes import Recipe, RecipeDeltaPlan, Recipes
 from .recoverable_error import RecoverableError
 from .resource_packs import PackDecisionHandler, ResourcePackIndex
-from .scoreboard import Scoreboard, ScoreboardObserver, ScoreboardSnapshot
+from .scoreboard import Scoreboard, ScoreboardFactory, ScoreboardHandler, ScoreboardObserver, ScoreboardSnapshot
 from .signs import SignEditor, SignObservation, SignSide, Signs
 from .skin import PlayerSkinSnapshot, Skin
 from .terrain_storage import TerrainColumnSnapshot, TerrainStorage, _TerrainWriter, _validate_column
@@ -89,6 +90,10 @@ from .trading import TradeManyResult, TradeOffers, Trading
 from .protocol import DEFAULT_PROTOCOL, Protocol, RawPacket
 from .world_environment import Weather, WorldEnvironment, WorldRule, WorldSpawn, WorldTime
 from .world_feedback import BlockEvent, ParticleEvent, SoundEvent, SoundKind, WorldFeedback
+
+
+def _default_scoreboard(packets: PacketConnection, startup: tuple[RawPacket, ...]) -> ScoreboardHandler:
+    return Scoreboard(packets, startup)
 
 
 def _client_option(enum_type, name):
@@ -122,7 +127,8 @@ class Bot:
                  input_source: Callable[[], ForwardInput] | None = None,
                  on_input_sent: Callable[[int, int], None] | None = None,
                  auto_respawn: bool = False, skin: Skin | None = None,
-                 chat_languages: Mapping[str, bytes] | None = None):
+                 chat_languages: Mapping[str, bytes] | None = None,
+                 scoreboard_factory: ScoreboardFactory | None = _default_scoreboard):
         """Create a bot with an optional classic skin for each login.
 
         Pass protocol=None to use the target's protocol advertisement at each join.
@@ -133,9 +139,18 @@ class Bot:
         receives the client tick and monotonic nanoseconds. Explicit player
         actions use the same lock.
         Supply local Bedrock .lang bytes by locale to render translated chat.
+        Pass scoreboard_factory=None to disable scoreboard observation. A custom
+        factory runs synchronously during each session's assembly. It receives
+        the borrowed packet connection and an immutable tuple of startup
+        scoreboard packets in wire order, including repeated reports. Return a
+        handler with synchronous snapshot, subscribe, and close methods. Use
+        packet subscriptions for live observations. Bot closes the handler and
+        connection. The factory handles cleanup of side effects if it raises.
         """
         if skin is not None and not isinstance(skin, Skin):
             raise TypeError("skin must be a Skin")
+        if scoreboard_factory is not None and not callable(scoreboard_factory):
+            raise TypeError("scoreboard_factory must be callable or None")
         self._skin = skin
         self._chat_languages = dict(chat_languages or {})
         self._offline_identity = OfflineIdentity(name)
@@ -178,7 +193,8 @@ class Bot:
         self._player_state: PlayerState | None = None
         self._trading: Trading | None = None
         self._recipes: Recipes | None = None
-        self._scoreboard: Scoreboard | None = None
+        self._scoreboard_factory = scoreboard_factory
+        self._scoreboard: ScoreboardHandler | None = None
         self._environment: WorldEnvironment | None = None
         self._feedback: WorldFeedback | None = None
 
@@ -379,6 +395,7 @@ class Bot:
         clock = ClientClock()
         self._clock = clock
         start_complete = asyncio.Event()
+        custom_scoreboard = self._scoreboard_factory is not None and self._scoreboard_factory is not _default_scoreboard
 
         if on_world_start is not None:
             caller = asyncio.current_task()
@@ -426,6 +443,9 @@ class Bot:
                 session.packets._defer_receiving_until(start_complete)
                 self._start_session(session, locale=locale, load_announced_terrain=load_announced_terrain,
                                     terrain_storage=terrain_storage)
+                if custom_scoreboard and self._session is session and self._scoreboard is not None:
+                    # Let a cancellation or close queued by the factory run before publishing spawn.
+                    await asyncio.sleep(0)
             except BaseException as error:
                 if self._session is session:
                     await _close_after_failed_join(self, error, "session cleanup after failed join")
@@ -636,7 +656,23 @@ class Bot:
         )
         session.crafting_data_packets.clear()
         session.inventory_packets.clear()
-        self._scoreboard = Scoreboard(session.packets, session.scoreboard_packets)
+        scoreboard_factory = self._scoreboard_factory
+        if scoreboard_factory is not None:
+            pending_join = self._online_join
+            scoreboard = scoreboard_factory(session.packets, tuple(session.scoreboard_packets))
+            if scoreboard is None or isawaitable(scoreboard):
+                if iscoroutine(scoreboard):
+                    scoreboard.close()
+                raise TypeError("scoreboard_factory must synchronously return a scoreboard handler")
+            if (self._session is not session or self._clock is not session.clock
+                    or self._online_join is not pending_join):
+                error = ConnectionError("player closed while joining")
+                try:
+                    scoreboard.close()
+                except BaseException as cleanup_error:
+                    _note_join_cleanup_failure(error, cleanup_error, "scoreboard cleanup after invalidated join")
+                raise error
+            self._scoreboard = scoreboard
         session.scoreboard_packets.clear()
 
         def block_id_mode() -> Literal["hashed", "sequential"] | None:
@@ -744,9 +780,7 @@ class Bot:
     @property
     def scoreboard(self) -> ScoreboardSnapshot:
         """Take an independent snapshot of this session's observed scoreboard."""
-        if self._scoreboard is None:
-            raise RuntimeError("player has not joined")
-        return self._scoreboard.snapshot()
+        return self._require_scoreboard().snapshot()
 
     def subscribe_scoreboard(self, callback: ScoreboardObserver) -> Callable[[], None]:
         """Observe future scoreboard changes in this session and return an unsubscribe function.
@@ -756,9 +790,16 @@ class Bot:
         A batch goes to the observers registered when its delivery begins. Any
         subscription changes made by a callback take effect with the next batch.
         """
-        if self._scoreboard is None:
-            raise RuntimeError("player has not joined")
-        return self._scoreboard.subscribe(callback)
+        return self._require_scoreboard().subscribe(callback)
+
+    def _require_scoreboard(self) -> ScoreboardHandler:
+        scoreboard = self._scoreboard
+        if scoreboard is not None:
+            return scoreboard
+        session = self._session
+        if self._scoreboard_factory is None and session is not None and self._session_end_state is session._end_state:
+            raise RuntimeError("scoreboard is disabled")
+        raise RuntimeError("player has not joined")
 
     @property
     def world_time(self) -> WorldTime:
