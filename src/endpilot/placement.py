@@ -102,6 +102,11 @@ _TALL_STONE_TOP_SPAWN_EGGS_2225 = {
     "minecraft:ravager_spawn_egg": ("minecraft:ravager", 1),
     "minecraft:wither_skeleton_spawn_egg": ("minecraft:wither_skeleton", 0),
 }
+_FISH_STONE_TOP_SPAWN_EGGS_2225 = {
+    "minecraft:cod_spawn_egg": "minecraft:cod",
+    "minecraft:salmon_spawn_egg": "minecraft:salmon",
+    "minecraft:tropical_fish_spawn_egg": "minecraft:tropicalfish",
+}
 _EGG_TOP_SURFACES = ("minecraft:stone", "minecraft:grass_block", "minecraft:dirt", "minecraft:oak_planks")
 
 
@@ -181,6 +186,19 @@ def _is_water_source(state: BlockStateObservation | None) -> bool:
         return False
     depth = state.properties.get("liquid_depth")
     return type(depth) is int and depth == 0
+
+
+def _fish_egg_water_cells(
+    blocks: Blocks, adjacent: tuple[int, int, int], head: tuple[int, int, int], *, allow_flow: bool,
+) -> tuple[tuple[int, int, int], ...]:
+    bottom = blocks.observed_block_state(adjacent)
+    if _is_water_source(bottom):
+        return (adjacent, head) if _is_water_source(blocks.observed_block_state(head)) else (adjacent,)
+    if allow_flow and bottom is not None and bottom.name == "minecraft:water":
+        depth = bottom.properties.get("liquid_depth")
+        if type(depth) is int and depth == 1:
+            return (adjacent,)
+    return ()
 
 
 def _is_minecart_rail(state: BlockStateObservation) -> bool:
@@ -600,11 +618,13 @@ async def observe_entity_placement[Result: EntityPlacementResult](
     egg_actor = _SPAWN_EGGS.get(item_name)
     egg_surfaces = _EGG_TOP_SURFACES if egg_actor is not None and face == 1 else ("minecraft:stone",)
     tall_egg_radius = None
+    fish_actor = None
     if egg_actor is None and face == 1 and packets.protocol.number == 2225:
         if tall_egg := _TALL_STONE_TOP_SPAWN_EGGS_2225.get(item_name):
             egg_actor, tall_egg_radius = tall_egg
         else:
-            egg_actor = _STONE_TOP_SPAWN_EGGS_2225.get(item_name)
+            fish_actor = _FISH_STONE_TOP_SPAWN_EGGS_2225.get(item_name)
+            egg_actor = fish_actor or _STONE_TOP_SPAWN_EGGS_2225.get(item_name)
     legacy_oak_boat = result_type is BoatPlacementResult
     if legacy_oak_boat and item_name != "minecraft:oak_boat":
         return result("precondition_failed")
@@ -651,18 +671,25 @@ async def observe_entity_placement[Result: EntityPlacementResult](
             adjacent = (x + dx, y + dy, z + dz)
             head = (x + dx, y + dy + 1, z + dz)
             clearance_cells = (adjacent, head)
+            water_cells = ()
             if tall_egg_radius is not None:
                 clearance_cells = tuple(product(
                     range(x - tall_egg_radius, x + tall_egg_radius + 1),
                     range(y + 1, y + 4),
                     range(z - tall_egg_radius, z + tall_egg_radius + 1),
                 ))
+            elif fish_actor is not None:
+                water_cells = _fish_egg_water_cells(blocks, adjacent, head, allow_flow=fish_actor == "minecraft:cod")
+                if not water_cells:
+                    return result("precondition_failed")
+                clearance_cells = ((x, y + len(water_cells) + 1, z),)
             clearance = (
                 *(blocks.observed_block(cell) for cell in clearance_cells),
-                *(blocks.observed_block(cell, layer=1) for cell in (position, *clearance_cells)),
+                *(blocks.observed_block(cell, layer=1) for cell in (position, *clearance_cells, *water_cells)),
             )
             if any(block is None or block.is_air is not True for block in clearance):
                 return result("precondition_failed")
+            clearance += tuple(blocks.observed_block(cell) for cell in water_cells)
             click_pos = None  # Use the shared encoder's face center.
             spawn_offset = (0.5 + dx, dy, 0.5 + dz)
 

@@ -241,6 +241,7 @@ precondition before submission. The face must be an integer from `0` through
 | `minecraft:villager_spawn_egg` | Spawn egg surfaces below | Face center | `minecraft:villager_v2` |
 | Additional spawn eggs below | Stone top with clearance | `(0.5, 1.0, 0.5)` | The corresponding vanilla actor below |
 | Tall spawn eggs below | Stone top with clearance for the actor's full spawn bounds | `(0.5, 1.0, 0.5)` | The corresponding vanilla actor below |
+| Fish spawn eggs below | Stone top beneath the observed water column | `(0.5, 1.0, 0.5)` | `minecraft:cod`, `minecraft:salmon`, or `minecraft:tropicalfish` |
 
 The 22 watercraft use the `minecraft:` namespace and the item names in this
 table.
@@ -304,6 +305,14 @@ cells must be air in both layers. The stone's second layer must also be
 air. A low ceiling can shift the spawn. For an actor with the wider footprint, a neighboring
 stone can also shift the spawn. These obstructions fail the SDK
 precondition before sending a click.
+
+Pass the coordinates of the stone under the water when holding
+`minecraft:cod_spawn_egg`, `minecraft:salmon_spawn_egg`, or
+`minecraft:tropical_fish_spawn_egg`. On protocol 2225 the stone's top face
+supports one or two source-water cells capped by observed air. Cod also
+supports one cell of `minecraft:water` with `liquid_depth=1` capped by air.
+Layer 1 must be air at the stone, the water cells, and the air cap. The
+matching first spawn is at the center of the stone's upper face.
 
 For other eggs, armor stands, and end crystals, the SDK checks the cell
 adjacent to the clicked face and the cell above it for observed air. It also

@@ -418,6 +418,7 @@ class PlacementTests(_PlacementHarness):
 
 
 WATER, FLOWING_WATER = 0x483B8B2A, 1334811448
+WATER_DEPTH_ONE = 1150386979
 BOAT_ITEM, BOAT_SLOT = 496, 8
 BOAT_POSITION = (4.5, 90.875, 7.5)
 
@@ -1103,6 +1104,86 @@ class EntityPlacementTests(_EntityPlacementHarness):
         actor_type = "minecraft:villager_v2"
         await self.deliver(self.spawn(-91, position=position, actor_type=actor_type))
         self.assert_entity_placement_completed(await pending, EntitySpawn(-91, 91, actor_type, position))
+
+    async def prepare_fish_egg(self, species="cod", *, bottom=WATER, top=HASHED_AIR_RUNTIME_ID):
+        x, y, z = SUPPORT
+        upper = (x, y + 2, z)
+        await self.deliver(
+            self.registry_packet(f"minecraft:{species}_spawn_egg"), self.boat_slot(2),
+            self.block(SUPPORT, STONE), self.block(TARGET, bottom), self.block(upper, top),
+            *(self.block(cell, layer=1) for cell in (SUPPORT, TARGET, upper)),
+        )
+
+    async def test_fish_eggs_require_stone_top_and_an_observed_water_column(self):
+        x, y, z = SUPPORT
+        upper, cap = (x, y + 2, z), (x, y + 3, z)
+        await self.prepare_fish_egg(top=WATER)
+        await self.assert_entity_placement_rejected()  # Unknown cap.
+        await self.deliver(self.block(cap))
+        await self.assert_entity_placement_rejected()  # Unknown second layer of the cap.
+        await self.deliver(self.block(cap, layer=1), self.block(cap, WATER))
+        await self.assert_entity_placement_rejected()  # Three cells of water.
+        await self.deliver(self.block(cap))
+        for layer_cell in (SUPPORT, TARGET, upper, cap):
+            await self.deliver(self.block(layer_cell, WATER, layer=1))
+            await self.assert_entity_placement_rejected()
+            await self.deliver(self.block(layer_cell, layer=1))
+        await self.assert_entity_placement_rejected(face=5)
+        with patch.object(self.bot.protocol, "number", 2193):
+            await self.assert_entity_placement_rejected()
+        await self.deliver(self.block(SUPPORT, WATER))
+        await self.assert_entity_placement_rejected()
+
+    async def test_fish_egg_flow_water_scope_uses_only_the_observed_cod_case(self):
+        for species, bottom, top in (
+            ("salmon", WATER_DEPTH_ONE, HASHED_AIR_RUNTIME_ID),
+            ("tropical_fish", WATER_DEPTH_ONE, HASHED_AIR_RUNTIME_ID),
+            ("cod", FLOWING_WATER, HASHED_AIR_RUNTIME_ID),
+            ("cod", WATER_DEPTH_ONE, WATER),
+            ("cod", WATER, WATER_DEPTH_ONE),
+            ("pufferfish", WATER, HASHED_AIR_RUNTIME_ID),
+        ):
+            with self.subTest(species=species, bottom=bottom, top=top):
+                await self.prepare_fish_egg(species, bottom=bottom, top=top)
+                await self.assert_entity_placement_rejected()
+
+    async def test_fish_eggs_recheck_the_water_and_held_stack_before_writing(self):
+        for update in (self.block(TARGET, WATER_DEPTH_ONE), self.boat_slot(1)):
+            await self.prepare_fish_egg()
+
+            async def change(*, timeout):
+                await self.deliver(update)
+
+            self.movement.wait_for_position_sync.side_effect = change
+            await self.assert_entity_placement_rejected()
+            self.assert_observers_restored()
+
+    async def test_fish_egg_ignores_existing_or_wrong_fish_and_an_unmatched_debit(self):
+        await self.prepare_fish_egg("tropical_fish")
+        x, y, z = SUPPORT
+        center = (x + .5, y + 1., z + .5)
+        outside = (center[0] + .125, center[1], center[2])
+        actor = "minecraft:tropicalfish"
+        await self.deliver(self.spawn(-330, position=outside, actor_type=actor))
+        pending = await self.arm_click(self.bot.place_entity(SUPPORT, timeout=1))
+        await self.deliver(
+            self.boat_slot(1, item_id=378), self.boat_slot(1, slot=1),
+            self.spawn(-330, position=center, actor_type=actor),
+            self.spawn(-331, position=center, actor_type="minecraft:tropical_fish"),
+            self.spawn(-332, position=outside, actor_type=actor),
+            self.b.MoveActorDeltaPacket(move_data=self.b.MoveActorDeltaData(runtime_id=332, new_position_x=center[0])),
+        )
+        self.assertFalse(pending.done())
+        await self.deliver(self.boat_slot(2), self.boat_slot(1))
+        self.assertFalse(pending.done())
+        await self.deliver(self.spawn(-333, position=center, actor_type=actor))
+        result = await pending
+        self.assertEqual((result.submitted, result.reason), (True, "observations_complete"))
+        self.assertEqual(result.spawn, EntitySpawn(-333, 333, actor, center))
+        debit = result.inventory_change
+        self.assertEqual((debit.before.item_id, debit.before.count, debit.after.item_id, debit.after.count),
+                         (BOAT_ITEM, 2, BOAT_ITEM, 1))
+        self.assert_observers_restored()
 
     async def test_catalog_egg_requires_a_clear_stone_top_and_the_announced_actor(self):
         x, y, z = SUPPORT
