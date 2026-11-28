@@ -142,7 +142,7 @@ def _estimate_sourceless_explosion_damage(
     damage = _base_damage(target, bot._blocks, center, radius)
     if raw or damage is None or damage == 0:
         return damage
-    if (not local or bot.game_mode != binding.GameType.SURVIVAL or bot.world_difficulty not in (2, 3)
+    if (not local or bot.game_mode != binding.GameType.SURVIVAL or bot.world_difficulty not in (0, 1, 2, 3)
             or state.health is None or not isfinite(state.health) or state.health <= 0
             or state.absorption != 0 or state.status_effects()):
         return None

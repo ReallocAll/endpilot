@@ -139,11 +139,11 @@ raw_damage = bot.estimate_sourceless_explosion_damage(center, 2.25, raw=True)
 ```
 
 The default estimates the damage after the local player's observed armor.
-In range, it requires positive observed health, survival mode, normal or hard
-difficulty, zero observed absorption, no active observed effects, and complete
-unenchanted equipment with neither hand holding a shield. The estimate is
-independent of the remaining health. Read `bot.health` to observe an actual
-health change.
+In range, it requires positive observed health, survival mode, a known vanilla
+difficulty (Peaceful, Easy, Normal, or Hard), zero observed absorption, no
+active observed effects, and complete unenchanted equipment with neither hand
+holding a shield. The estimate is independent of the remaining health. Read
+`bot.health` to observe an actual health change.
 
 `raw=True` uses distance and terrain exposure. Pass another observed standing
 player's integer runtime ID as `target_runtime_id`, or omit it to select the

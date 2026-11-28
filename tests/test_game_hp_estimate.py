@@ -164,8 +164,18 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.estimate(target_runtime_id=1), self.estimate())
         b = self.b
         await self.apply(b.InventorySlotPacket(inventory_id=b.ContainerID.ARMOR, slot=1, item=self.stack(50)))
-        self.assertAlmostEqual(self.estimate(), 7.278402328491211, delta=0.00002)
-        self.assertAlmostEqual(self.estimate(raw=True), 7.92434024810791, delta=0.00002)
+        for difficulty in (b.Difficulty.PEACEFUL, b.Difficulty.EASY, b.Difficulty.NORMAL, b.Difficulty.HARD):
+            with self.subTest(difficulty=difficulty):
+                await self.apply(b.SetDifficultyPacket(difficulty=difficulty))
+                self.assertEqual(self.bot.world_difficulty, int(difficulty))
+                self.assertAlmostEqual(self.estimate(), 7.278402328491211, delta=0.00002)
+                self.assertAlmostEqual(self.estimate(raw=True), 7.92434024810791, delta=0.00002)
+        for difficulty in (b.Difficulty.COUNT, b.Difficulty.UNKNOWN):
+            with self.subTest(difficulty=difficulty):
+                await self.apply(b.SetDifficultyPacket(difficulty=difficulty))
+                self.assertEqual(self.bot.world_difficulty, int(difficulty))
+                self.assertIsNone(self.estimate())
+                self.assertAlmostEqual(self.estimate(raw=True), 7.92434024810791, delta=0.00002)
 
     async def test_archived_equality_and_outside_do_not_require_equipment(self):
         await self.join()
@@ -265,7 +275,7 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_absorption_effects_and_incomplete_or_shield_equipment_are_unknown(self):
         b = self.b
-        await self.join(*self.equipment(), self.attributes(health=20))
+        await self.join(*self.equipment(), self.attributes(health=20), difficulty=1)
         await self.apply(self.terrain())
         self.assertIsNone(self.estimate())
         await self.apply(self.attributes(actor=2, absorption=0))
@@ -278,11 +288,6 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.estimate())
         await self.apply(b.MobEffectPacket(runtime_id=1, event_id=b.MobEffectPacket.Event.REMOVE, effect_id=11))
         self.assertAlmostEqual(self.estimate(), 7.92434024810791, delta=0.00002)
-        await self.apply(b.SetDifficultyPacket(difficulty=b.Difficulty(3)))
-        self.assertAlmostEqual(self.estimate(), 7.92434024810791, delta=0.00002)
-        await self.apply(b.SetDifficultyPacket(difficulty=b.Difficulty(1)))
-        self.assertIsNone(self.estimate())
-        await self.apply(b.SetDifficultyPacket(difficulty=b.Difficulty(2)))
 
         # BDS item-stack verdicts can transfer a known type and net ID with no item data.
         await self.apply(b.InventorySlotPacket(inventory_id=b.ContainerID.ARMOR, slot=1, item=self.stack(50, b"")))
