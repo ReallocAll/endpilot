@@ -1648,6 +1648,18 @@ class Bot:
             raise RuntimeError("player has not joined")
         return blocks._raycast_view(entities.player_view_pose(runtime_id), max_distance)
 
+    def raycast_entity_view(self, runtime_id: int, *, max_distance: float = 5.0) -> BlockRaycastResult:
+        """Trace a visible remote player or a supported vanilla sheep's observed view.
+
+        The finite, nonnegative distance uses world-block units. The query
+        returns unknown when the current pose or cached outlines are insufficient
+        and sends no packets.
+        """
+        blocks, entities = self._blocks, self._entities
+        if blocks is None or entities is None:
+            raise RuntimeError("player has not joined")
+        return blocks._raycast_view(entities.entity_view_pose(runtime_id), max_distance)
+
     def raycast_block_towards(
         self, point: tuple[float, float, float], *, max_distance: float = 5.0,
     ) -> BlockRaycastResult:

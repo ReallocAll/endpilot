@@ -53,14 +53,18 @@ class DirectedBlockRayTests(unittest.IsolatedAsyncioTestCase):
             pos=self.b.BlockPos(x=x, y=y, z=z), runtime_id=runtime_id, layer=0,
         ))
 
-    async def test_remote_view_waits_for_ground_after_unlisted_rider_unlinks(self):
-        self.prepare()
-        b = self.b
+    def track_entities(self):
         self.stream._reader_task = None
         entities = Entities(self.stream, own_runtime_id=7, own_entity_id=107)
         self.bot._entities = entities
         entities.start()
         self.addCleanup(entities.close)
+        return entities
+
+    async def test_remote_view_waits_for_ground_after_unlisted_rider_unlinks(self):
+        self.prepare()
+        b = self.b
+        entities = self.track_entities()
 
         def flags():
             return b.SynchedActorData.CopyableDataList(data=[
@@ -94,9 +98,11 @@ class DirectedBlockRayTests(unittest.IsolatedAsyncioTestCase):
         other = self.bot.raycast_player_view(108)
         self.assertEqual((initial.status, initial.position, initial.face), ("hit", self.BARREL, 4))
         self.assertEqual((other.status, other.position, other.face), ("hit", other_barrel, 4))
+        self.assertEqual(self.bot.raycast_entity_view(8), initial)
 
         link(b.ActorLinkType.RIDING)
         self.assertEqual(self.bot.raycast_player_view(8).status, "unknown")
+        self.assertEqual(self.bot.raycast_entity_view(8).status, "unknown")
         self.assertEqual(self.bot.raycast_player_view(108), other)
         move()  # The authoritative seat link still applies to this rider.
         self.assertEqual(self.bot.raycast_player_view(8).status, "unknown")
@@ -111,6 +117,7 @@ class DirectedBlockRayTests(unittest.IsolatedAsyncioTestCase):
         recovered = self.bot.raycast_player_view(8)
         self.assertEqual((recovered.status, recovered.position, recovered.face), ("hit", self.BARREL, 4))
         self.assertEqual((initial.distance, recovered.distance), (3.5, 2.5))
+        self.assertEqual(self.bot.raycast_entity_view(8), recovered)
         self.assertEqual(self.bot.raycast_player_view(108), other)
         self.assertEqual(self.bot.observed_players, ())
 
@@ -120,6 +127,111 @@ class DirectedBlockRayTests(unittest.IsolatedAsyncioTestCase):
         link(b.ActorLinkType.NONE)
         self.assertEqual(self.bot.raycast_player_view(8), initial)
         self.assertEqual(self.bot.raycast_player_view(108), other)
+
+    def sheep_metadata(self, *, width=0.9, height=1.3, scale=1.0, low=0, high=0):
+        b = self.b
+        reports = (
+            (((0, low), (92, high)), b.DataItemInt64Payload),
+            (((38, scale), (53, width), (54, height)), b.DataItemFloatPayload),
+        )
+        return b.SynchedActorData.CopyableDataList(data=[
+            b.DataItemEntry(id=field, payload=kind(value=value))
+            for fields, kind in reports
+            for field, value in fields if value is not None
+        ])
+
+    def sheep(self, *, pitch=0.0, yaw=-90.0, head_yaw=0.0, **metadata):
+        b = self.b
+        self.deliver(b.AddActorPacket(
+            runtime_id=8, entity_id=108, actor_type="minecraft:sheep",
+            pos=b.Vec3(x=-14.5, y=220, z=-10.25), rot=b.Vec2(x=pitch, y=yaw),
+            y_head_rotation=head_yaw, data=self.sheep_metadata(**metadata),
+        ))
+
+    def sheep_move(self, **fields):
+        self.deliver(self.b.MoveActorDeltaPacket(move_data=self.b.MoveActorDeltaData(runtime_id=8, **fields)))
+
+    async def test_sheep_view_uses_head_offset_main_yaw_and_cached_euclidean_range(self):
+        self.prepare()
+        self.track_entities()
+        target = (-11, 221, -10)
+        self.update(target, 2150698529)  # Stone along the main yaw from the offset head.
+        self.update((-11, 221, -11), 2150698529)  # Stone along that yaw from the feet column.
+        self.update((-15, 221, -8), 2150698529)  # Stone along the head yaw.
+        self.sheep()
+        self.assertEqual(self.bot.raycast_entity_view(8), BlockRaycastResult("unknown", 0))
+        self.sheep_move(is_on_ground=True, rot_x=0)
+        hit = self.bot.raycast_entity_view(8)
+        self.assertEqual((hit.status, hit.position, hit.face, hit.distance), ("hit", target, 4, 3.5))
+        self.assertAlmostEqual(hit.click_pos[1], .105)
+        self.assertAlmostEqual(hit.click_pos[2], .515)
+        self.assertEqual(self.bot.raycast_entity_view(8, max_distance=3.5), hit)
+        self.assertEqual(self.bot.raycast_entity_view(8, max_distance=nextafter(3.5, -inf)).status, "miss")
+        self.sheep_move(is_on_ground=True, rot_y=0)
+        self.assertEqual(self.bot.raycast_entity_view(8).position, (-15, 221, -8))
+        self.sheep_move(is_on_ground=True, rot_y=-64)
+        self.update((-13, 221, -10), 2667808960)  # Position-dependent unknown outline.
+        self.assertEqual(self.bot.raycast_entity_view(8), BlockRaycastResult("unknown", 0, (-13, 221, -10)))
+
+    async def test_sheep_view_requires_current_ground_pose_size_scale_anchor_and_angles(self):
+        self.prepare()
+        entities = self.track_entities()
+        b = self.b
+        target = (-11, 221, -10)
+        self.update(target, 2150698529)
+        unknown = BlockRaycastResult("unknown", 0)
+        for metadata in (
+            {"head_yaw": float("nan")}, {"width": None}, {"height": 1.2}, {"scale": None},
+            {"scale": 0.5}, {"scale": inf}, {"low": None}, {"low": 1 << int(b.ActorFlags.BABY)},
+        ):
+            with self.subTest(metadata=metadata):
+                self.sheep(**metadata)
+                self.sheep_move(is_on_ground=True, rot_x=0)
+                self.assertEqual(self.bot.raycast_entity_view(8), unknown)
+        self.sheep()
+        self.sheep_move(is_on_ground=True, rot_x=0)
+        hit = self.bot.raycast_entity_view(8)
+        self.assertEqual(hit.position, target)
+        self.sheep_move(is_on_ground=False, rot_x=0)
+        self.assertEqual(self.bot.raycast_entity_view(8), unknown)
+        self.sheep_move(is_on_ground=True, rot_x=0)
+        self.assertEqual(self.bot.raycast_entity_view(8), hit)
+        for scale, expected in ((0.5, unknown), (float("nan"), unknown), (1.0, hit)):
+            self.deliver(b.SetActorDataPacket(id=8, packed_items=self.sheep_metadata(
+                width=None, height=None, scale=scale, low=None, high=None,
+            )))
+            self.assertEqual(self.bot.raycast_entity_view(8), expected)
+
+        eating = int(b.ActorFlags.EATING)
+        mask = 1 << (eating % 64)
+        if mask == 1 << 63:
+            mask = -mask  # Wire flag words are signed.
+        eating_words = (mask, 0) if eating < 64 else (0, mask)
+        for low, high, expected in ((*eating_words, unknown), (0, 0, hit)):
+            self.deliver(b.SetActorDataPacket(id=8, packed_items=self.sheep_metadata(
+                width=None, height=None, scale=None, low=low, high=high,
+            )))
+            self.assertEqual(self.bot.raycast_entity_view(8), expected)
+        self.sheep_move(is_on_ground=True, new_position_x=-14.5, force_move=True)
+        self.assertEqual(self.bot.raycast_entity_view(8), unknown)
+        self.sheep_move(is_on_ground=True, new_position_x=-14.5, new_position_y=220., new_position_z=-10.25,
+                        force_move=True)
+        self.assertEqual(self.bot.raycast_entity_view(8), hit)
+        self.deliver(b.RemoveActorPacket(entity_id=108))
+        self.assertEqual(self.bot.raycast_entity_view(8), unknown)
+        self.sheep(scale=None)
+        self.sheep_move(is_on_ground=True, rot_x=0)
+        self.assertEqual(self.bot.raycast_entity_view(8), unknown)
+        self.sheep()
+        self.assertEqual(self.bot.raycast_entity_view(8), unknown)
+        self.sheep_move(is_on_ground=True, rot_x=0)
+        self.assertEqual(self.bot.raycast_entity_view(8), hit)
+        self.assertEqual(self.bot.raycast_entity_view(7), unknown)
+        self.assertEqual(self.bot.raycast_player_view(8), unknown)
+        entities.close()
+        self.assertEqual(self.bot.raycast_entity_view(8), unknown)
+        with self.assertRaises(ValueError):
+            self.bot.raycast_entity_view(8, max_distance=inf)
 
     async def test_button_and_barrel_use_the_target_ray_without_turning(self):
         self.prepare()

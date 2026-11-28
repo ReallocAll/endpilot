@@ -10,6 +10,7 @@ from uuid import UUID
 
 from bedrock_protocol import ActorSwingSource, DecodeError, GameType, HandSlot, PlayerListPacketType
 
+from .block_raycast import _direction
 from .entity_cursor import Box, expanded_box, trace_entities
 from .expression import animation
 from .inventory import HeldItemStack
@@ -443,6 +444,8 @@ _FIREWORK = "minecraft:fireworks_rocket"
 _WOLF = "minecraft:wolf"
 _ACTOR_SPAWN_FEET_TYPES = frozenset((_COW, _SHEEP, _VILLAGER))
 _CURSOR_BODY_TYPES = frozenset((_COW, _SHEEP))
+# Default standing sheep dimensions in the protocol 2225 float fields.
+_SHEEP_STANDING_SIZE = (0.8999999761581421, 1.2999999523162842)
 _UNBOUNDED_BOX: Box = ((-math.inf,) * 3, (math.inf,) * 3)
 _EXPLICIT_GAME_MODES = frozenset((GameType.SURVIVAL, GameType.CREATIVE, GameType.ADVENTURE, GameType.SPECTATOR))
 
@@ -467,22 +470,29 @@ class _PlayerView:
 class _CursorBody:
     size: tuple[float | None, float | None] = (None, None)
     flags: _PlayerFlagWords = (None, None)
+    scale: float | None = None
+    on_ground: bool = False
 
 
 def _cursor_body(metadata, binding, previous: _CursorBody = _CursorBody()) -> _CursorBody:
-    # Protocol 2225 metadata 53 and 54 are separate width and height writes.
+    # Protocol 2225 reports scale, width and height independently.
     width, height = previous.size
+    scale = previous.scale
     for item in metadata:
-        if int(item.id) not in (53, 54):
+        field = int(item.id)
+        if field not in (38, 53, 54):
             continue
         value = float(item.payload.value) if isinstance(item.payload, binding.DataItemFloatPayload) else None
         if value is not None and (not math.isfinite(value) or value <= 0):
             value = None
-        if int(item.id) == 53:
+        if field == 38:
+            scale = value
+        elif field == 53:
             width = value
         else:
             height = value
-    return replace(previous, size=(width, height), flags=_player_flag_words(metadata, binding, previous.flags))
+    return replace(previous, size=(width, height), scale=scale,
+                   flags=_player_flag_words(metadata, binding, previous.flags))
 
 
 def _upright_box(feet, width: float | None, height: float | None) -> Box:
@@ -1614,6 +1624,32 @@ class Entities:
         height = 1.17 if _player_flag(view.flags, sneaking) else 1.52
         return (feet[0], feet[1] + height, feet[2]), view.rotation
 
+    def entity_view_pose(self, runtime_id: int) -> tuple[tuple[float, float, float], _PlayerRotation] | None:
+        """Return the view supported by the current remote entity observations."""
+        self._sync_reader_end()
+        state = self._by_runtime.get(runtime_id)
+        if (self._closed or state is None or state.entity_id == self._own_entity_id
+                or not self._is_confirmed_remote_entity(runtime_id)):
+            return None
+        if state.actor_type == _PLAYER:
+            return self.player_view_pose(runtime_id)
+        if state.actor_type != _SHEEP or self.packets.protocol.number != 2225:
+            return None
+
+        binding = self.packets.protocol.binding
+        body = self._cursor_bodies.get(runtime_id)
+        if (body is None or not body.on_ground or body.size != _SHEEP_STANDING_SIZE or body.scale != 1.0
+                or _player_flag(body.flags, binding.ActorFlags.EATING)):
+            return None
+        feet, supported = self._cursor_feet(state, binding)
+        pitch, yaw, head_yaw = state.pitch, state.yaw, state.head_yaw
+        if not supported or feet is None or pitch is None or yaw is None or head_yaw is None:
+            return None
+        # The head offset follows the head yaw. The view itself uses the main yaw.
+        head_x, _, head_z = _direction((0.0, head_yaw))
+        x, y, z = feet
+        return (x + 0.765 * head_x, y + 1.105, z + 0.765 * head_z), (pitch, yaw)
+
     def nearest_player(
         self, origin: tuple[float, float, float] | None, match: Callable[[EntityState], bool] | None = None,
     ) -> EntityState | None:
@@ -2491,6 +2527,9 @@ class Entities:
             self._player_feet_by_runtime.pop(runtime_id, None)
             on_ground = (bool(getattr(move, "header", 0) & 1) if packet_id == b.MoveActorAbsolutePacket.ID
                          else bool(getattr(move, "is_on_ground", False)))
+            if (state.actor_type == _SHEEP and (body := self._cursor_bodies.get(runtime_id)) is not None
+                    and body.on_ground != on_ground):
+                self._cursor_bodies[runtime_id] = replace(body, on_ground=on_ground)
             self._observe_movement(state, angles, on_ground)
 
         # Other packet observers may already have changed the subscriptions.

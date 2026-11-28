@@ -364,6 +364,25 @@ packet reader stops, or the bot closes. Registration raises `RuntimeError`
 before joining or after closing the bot, and `ConnectionError` after the
 joined connection ends.
 
+## Trace a visible entity's view
+
+Use `bot.raycast_entity_view(runtime_id, max_distance=5.0)` to trace a visible
+remote player's view or the view of a supported adult sheep. For players it
+uses the same pose as `bot.raycast_player_view()`. On vanilla protocol 2225,
+the sheep must have a trusted feet position, a grounded movement report,
+adult standing pose, and the observed default width, height and scale.
+The eye offset follows the reported head yaw. The ray follows the reported
+main yaw and pitch. The query uses the last observed pose and sends no
+packets.
+
+`max_distance` is a finite, nonnegative Euclidean length in world blocks.
+The immutable `BlockRaycastResult` uses the SDK's cached selection outlines.
+A `hit` provides the first block surface, face, local point and distance.
+A `miss` means the cached geometry clears the full segment. An unsupported
+or unobserved entity pose, or insufficient terrain data, yields `unknown`.
+Bedrock's Script API can return no block along an oblique ray that reaches
+a surface within the same Euclidean distance.
+
 ## Observe remote player equipment
 
 `bot.observed_player_equipment(runtime_id)` reads the latest immutable
