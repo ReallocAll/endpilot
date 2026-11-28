@@ -2357,6 +2357,8 @@ class Bot:
         For a horse opened with open_entity_container(), take one saddle from
         slot 0 or one piece of horse armor from slot 1 into a confirmed empty
         main inventory slot.
+        For a chested donkey or mule, take a whole stack from an observed cargo
+        slot 1 through 15 into a confirmed empty main inventory slot.
         """
         if self._containers is None:
             raise RuntimeError("player has not joined")
@@ -2446,6 +2448,8 @@ class Bot:
         For a horse opened with open_entity_container(), put one saddle into
         slot 0 or one piece of horse armor into slot 1 from main inventory.
         The equipment slot must be confirmed empty.
+        For a chested donkey or mule, put a whole stack from main inventory
+        into a confirmed empty cargo slot 1 through 15.
         """
         if self._containers is None:
             raise RuntimeError("player has not joined")
@@ -2661,20 +2665,20 @@ class Bot:
         return await self._containers.open(position, self._blocks, face=face, timeout=timeout, _observe_target=True)
 
     async def open_entity_container(self, runtime_id: int, *, timeout: float = 15) -> ContainerWindow:
-        """Open an observed chest minecart, hopper minecart, chest watercraft, horse, or donkey.
+        """Open an observed chest minecart, hopper minecart, chest watercraft, horse, donkey, or mule.
 
-        For chest watercraft, horses, and donkeys, submit set_sneaking(True)
+        For chest watercraft, horses, donkeys, and mules, submit set_sneaking(True)
         and keep the observed main hand empty.
-        Open horse and donkey equipment on foot.
+        Open horse, donkey, and mule equipment on foot.
         The click waits for server-reported sneaking within the same timeout.
         The method leaves your pose alone.
         Return the matching server-opened window. Use wait_for_container_slots
         for its contents. A horse opened through this method supports single-item
         transfers of a saddle in slot 0 or horse armor in slot 1. Equipment transfers
         use take_from_container() or put_into_container().
-        Donkey slot 0 reports the saddle. A chested donkey's full 16-slot
-        contents allow whole-stack transfers between cargo slots 1–15 and
-        main inventory. The destination must be confirmed empty.
+        Slot 0 of a donkey or mule window reports the saddle. Full 16-slot contents on
+        a donkey or mule with a chest allow whole-stack transfers between cargo
+        slots 1–15 and main inventory. The destination must be confirmed empty.
         Chest watercraft and hopper minecart transfers require matching
         27-slot and 5-slot windows, respectively.
         """

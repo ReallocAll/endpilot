@@ -206,22 +206,26 @@ copper, or netherite horse armor for slot `1`. Equipment moves use the
 single-item calls. Horse windows that arrive outside a matching
 `open_entity_container` call support observation only.
 
-## Read donkey equipment and storage
+## Read donkey and mule equipment and storage
 
-Stand near a tamed donkey on foot with an empty main hand and submit
-`await bot.set_sneaking(True)`. Call `await bot.open_entity_container(donkey.runtime_id)`
+Stand near a tamed donkey or mule on foot with an empty main hand and submit
+`await bot.set_sneaking(True)`. Call `await bot.open_entity_container(animal.runtime_id)`
 and wait for `await bot.wait_for_container_slots()`. The server reports both
-forms as a `HORSE` window. The full contents have only the saddle slot `0`
-on a donkey without a chest, or the saddle slot and storage slots `1`–`15`
-on a donkey with a chest. Wait for the current window's full snapshot each
+animals' equipment as a `HORSE` window. The full contents have only the saddle
+slot `0` for an animal without a chest, or the saddle slot and storage slots
+`1`–`15` for an animal with a chest. Wait for the current window's full snapshot each
 time it opens.
 
-For a chested donkey, pass the entire observed stack count to
+For a chested donkey or mule, pass the entire observed stack count to
 `await bot.take_from_container(cargo_slot, player_slot, count)` or
 `await bot.put_into_container(player_slot, cargo_slot, count)`. Cargo slots
 are `1`–`15`, and the other endpoint is a main inventory slot (`0`–`35`).
 The destination must be confirmed empty. Slot `0` is available for observation.
 Both calls return the matching server verdict.
+
+When the server reports that a mule has lost its chest, the current window
+becomes read-only. Reopen the window and wait for complete contents before
+moving cargo again.
 
 Use `await bot.close_container()` to wait for the server to confirm closure.
 
