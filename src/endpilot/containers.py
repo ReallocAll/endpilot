@@ -1993,6 +1993,7 @@ class Containers:
         anvil_observation = None
         observed_quantities: dict[_TransferEndpoint, int] = {}
         observed_changes: dict[_TransferEndpoint, object] = {}
+        observed_player = None
         ender_range = tracked_ender and _range_window_current is not None
         protect_range_observations = ender_range or (_range_window_current is not None and entity_container is not None)
         brewing_slot_changed = False
@@ -2003,7 +2004,10 @@ class Containers:
             equipment_overlap = True
 
         def observe_pending_slot(endpoint, current):
-            nonlocal brewing_slot_changed
+            nonlocal brewing_slot_changed, observed_player
+            if ender_range and endpoint == player_endpoint:
+                # A server description can repeat the pre-request value.
+                observed_player = current if _valid_transfer_stack(current) else None
             original = original_player if endpoint == player_endpoint else original_chest
             if equipment:
                 if endpoint in observed_changes:
@@ -2133,6 +2137,7 @@ class Containers:
             before = {} if self._slot_observers and window_is_current() else None
             empty = self.inventory.item_or_empty(-1)
             player_slots = self.inventory.slots
+            fresh_player = observed_player is not None and _same_slot(observed_player, player_slots.get(player_slot))
             success = response.result.name == "SUCCESS"
             chest_receipts = player_receipts = 0
 
@@ -2150,8 +2155,10 @@ class Containers:
                     corrected = _correct_observed_item(b, current, slot)
                 return current if stale_endpoint and corrected is None else corrected
 
-            def preserve_observed_endpoint(endpoint, current, original, slot):
-                if not protect_range_observations or (endpoint not in observed_changes and _same_slot(original, current)):
+            def preserve_observed_endpoint(endpoint, current, original, slot, *, fresh=False):
+                if not protect_range_observations or (
+                    not fresh and endpoint not in observed_changes and _same_slot(original, current)
+                ):
                     return False
                 expected = _response_item(b, original or empty, source, slot)
                 if not _same_slot(expected, current):
@@ -2182,7 +2189,7 @@ class Containers:
                         player_receipts += 1
                         check_receipt_echo(player_endpoint, original_player, slot)
                         preserve_player_slot = preserve_observed_endpoint(
-                            player_endpoint, player_slots.get(index), original_player, slot,
+                            player_endpoint, player_slots.get(index), original_player, slot, fresh=fresh_player,
                         )
                     if matches_window and self._slots is not None and window_is_current():
                         if preserve_window_slot:
@@ -2227,7 +2234,7 @@ class Containers:
                     else:
                         self._mark_transfer_slot_unconfirmed(chest_slot, block_endpoint,
                                                              window_current=window_is_current())
-                if player_receipts != 1:
+                if player_receipts != 1 and not fresh_player:
                     self.inventory._unconfirmed_transfer_slots.add(player_slot)
             self._notify_slot_changes(window, before)
 

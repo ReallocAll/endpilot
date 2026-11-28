@@ -951,6 +951,67 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         self.assertEqual(caught.exception.transfer_progress, expected)
 
+    async def test_late_ender_range_separates_fresh_main_packets_from_value_changes(self):
+        pending = self.hold_requests()
+        dimension = 0
+        for direction, chest_after, player_after in (("take", 4, 11), ("put", 6, 9)):
+            for packet, count, complete in (
+                ("slot", 10, True), ("full", 10, True),
+                ("slot", 20, False), ("full", 10, False),
+                (None, None, False), (None, None, True),
+            ):
+                with self.subTest(direction=direction, packet=packet, count=count, complete=complete):
+                    self.observe_block("minecraft:ender_chest")
+                    self.open_chest(self.stack(PAPER, 5, 31))
+                    self.player_slot(9, self.stack(PAPER, 10, 41))
+                    moving = self.start(self.transfer(1, direction=direction, chest=range(1), player=range(9, 10)))
+                    old = await asyncio.wait_for(pending.get(), 1)
+                    dimension = 1 - dimension
+                    self.emit(self.b.ChangeDimensionPacket(dimension_id=dimension))
+                    self.observe_block("minecraft:ender_chest", EAST)
+                    self.open_chest(self.stack(PAPER, 7, 51), position=EAST)
+                    if packet == "slot":
+                        self.player_slot(9, self.stack(PAPER, count, 41))
+                    elif packet == "full":
+                        main = [self.stack() for _ in range(10)]
+                        main[9] = self.stack(PAPER, count, 41)
+                        self.content(*main, width=36, inventory_id=self.b.ContainerID.INVENTORY, name=PLAYER)
+
+                    corrections = [(CHEST, 0, chest_after, 31)]
+                    if complete:
+                        corrections.append((PLAYER, 9, player_after, 41))
+                    self.reply(old, corrections)
+                    result = await moving
+                    confirmed = complete and packet is None
+                    self.assertEqual((result.confirmed_count, result.stop_reason), (
+                        (1, "complete") if confirmed else (0, "unconfirmed")
+                    ))
+                    self.assertEqual((result.steps[0].request_id, result.steps[0].verdict, result.steps[0].confirmed),
+                                     (old.client_request_id.raw_id, "SUCCESS", 1 if confirmed else None))
+                    self.assertEqual((self.bot.container_slots[0].stack_size,
+                                      self.bot.container_slots[0].net_id_variant), (7, 51))
+                    player = self.bot.inventory_slots[9]
+                    expected = player_after if confirmed else (10 if count is None else count)
+                    self.assertEqual((player.stack_size, player.net_id_variant), (expected, 41))
+
+                    if complete:
+                        continue
+                    retry = self.transfer(1, direction="put", chest=range(1), player=range(9, 10))
+                    if packet is None:
+                        self.assertEqual(await retry, RangeTransferResult(1, (), "unconfirmed"))
+                        continue
+                    moving = self.start(retry)
+                    written = self.start(pending.get())
+                    await asyncio.wait((moving, written), return_when=asyncio.FIRST_COMPLETED, timeout=1)
+                    if not written.done():
+                        written.cancel()
+                        self.assertTrue(moving.done())
+                        self.fail(f"the latest main slot was not writable: {moving.result()}")
+                    request = written.result()
+                    self.assertEqual(self.action(request), (9, 0, 1, 41, 51))
+                    self.reply(request, [(PLAYER, 9, count - 1, 41), (CHEST, 0, 8, 51)])
+                    self.assertEqual((await moving).confirmed_count, 1)
+
     async def test_cancelled_ender_range_keeps_prefix_and_isolates_old_slot_across_dimensions(self):
         self.observe_block("minecraft:ender_chest")
         self.open_chest(self.stack(PAPER, 5, 31), self.stack(PAPER, 8, 32))
