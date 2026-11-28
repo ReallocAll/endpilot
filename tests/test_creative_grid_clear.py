@@ -21,6 +21,8 @@ class CreativeGridClearTests(unittest.IsolatedAsyncioTestCase):
     close = creative.CreativeInventoryTests.close
     observed_slot = creative.CreativeInventoryTests.observed_slot
     item_slot = creative.CreativeInventoryTests.item_slot
+    catalog = creative.CreativeInventoryTests.catalog
+    registry = creative.CreativeInventoryTests.registry
     request = creative.CreativeInventoryTests.request
     transfer_reply = creative.CreativeInventoryTests.transfer_reply
     check_action = creative.CreativeInventoryTests.check_armor_action
@@ -103,6 +105,177 @@ class CreativeGridClearTests(unittest.IsolatedAsyncioTestCase):
             if not wire.done():
                 wire.cancel()
                 await asyncio.gather(wire, return_exceptions=True)
+
+    async def catalog_grid_ready(self, *packets):
+        names = {5: "minecraft:oak_planks", **{i: f"minecraft:test_{i}" for i in (7, 8, 9)}}
+        registry = self.b.ItemRegistryPacket(items=[self.b.ItemData(id=i, name=name) for i, name in names.items()])
+        await self.ready(registry, self.catalog(5), self.grid_slot(30), *packets)
+        return self.bot.creative_catalog.entries[0]
+
+    async def test_catalog_grid_rejects_wrong_target_stack_and_amount(self):
+        entry = await self.catalog_grid_ready(self.observed_slot(29, 7))
+        for slot, amount, reason in ((1, 1, "between 28 and 31"), (32, 1, "between 28 and 31"),
+                                     (29.0, 1, "between 28 and 31"), (29, 0, "amount"),
+                                     (29, True, "amount"), (29, 65, "amount"), (28, 1, "observed empty")):
+            with self.subTest(slot=slot, amount=amount), self.assertRaisesRegex(ValueError, reason):
+                await self.bot.take_creative_item_to_grid(entry, slot, amount)
+        await self.deliver(self.close(), self.open())
+        with self.assertRaisesRegex(ValueError, "observed empty"):
+            await self.bot.take_creative_item_to_grid(entry, 29)
+        foreign = self.b.ContainerOpenPacket(container_id=4, type=self.b.ContainerType.INVENTORY, entity_unique_id=99)
+        await self.deliver(foreign, self.grid_slot(29))
+        with self.assertRaisesRegex(RuntimeError, "player's own inventory window"):
+            await self.bot.take_creative_item_to_grid(entry, 29)
+        self.assertTrue(self.transport.sent.empty())
+
+    async def test_catalog_grid_rechecks_window_mode_entry_and_deadline_at_write(self):
+        entry = await self.catalog_grid_ready()
+        with self.assertRaises(TimeoutError):
+            await self.bot.take_creative_item_to_grid(entry, 29, timeout=0)
+        b = self.b
+        for updates, expected in (
+            ((self.close(), self.open(), self.grid_slot(29)), "window changed"),
+            ((b.SetPlayerGameTypePacket(player_game_type=self.mode.SURVIVAL),
+              b.SetPlayerGameTypePacket(player_game_type=self.mode.CREATIVE)), "mode changed"),
+            ((self.grid_slot(29, 5), self.grid_slot(29)), "inputs changed"),
+            ((self.catalog(5),), "current creative catalog"),
+        ):
+            async with self.hold_next_write() as (held, release):
+                task = asyncio.create_task(self.bot.take_creative_item_to_grid(entry, 29))
+                await asyncio.wait_for(held.wait(), 1)
+                await self.deliver(*updates)
+                release.set()
+                with self.assertRaisesRegex((RuntimeError, ValueError), expected):
+                    await task
+        await self.deliver(self.registry(5, "test:unknown_stack_capacity"))
+        with self.assertRaisesRegex(ValueError, "known stack limit"):
+            await self.bot.take_creative_item_to_grid(self.bot.creative_catalog.entries[0], 29)
+        self.assertTrue(self.transport.sent.empty())
+
+    async def test_catalog_grid_owns_pending_slot_against_staging_and_both_crafts(self):
+        entry = await self.catalog_grid_ready()
+        task = asyncio.create_task(self.bot.take_creative_item_to_grid(entry, 29, 3))
+        request = await self.request_for(task)
+        self.assertEqual(len(request.actions), 2)
+        craft, place = request.actions
+        self.assertIsInstance(craft, self.b.ItemStackRequestCereal.CraftCreativeActionData)
+        self.assertIsInstance(place, self.b.ItemStackRequestCereal.PlaceActionData)
+        self.assertEqual((craft.creative_item_net_id, craft.num_crafts), (entry.net_id, 1))
+        self.assertEqual((place.amount, place.source.full_container_name.name.name, place.source.slot,
+                          place.source.net_id_variant, place.destination.full_container_name.name.name,
+                          place.destination.slot, place.destination.net_id_variant),
+                         (3, "CREATED_OUTPUT_CONTAINER", 50, request.client_request_id.raw_id, GRID, 29, 0))
+        await self.deliver(self.grid_slot(29))
+        for operation in (lambda: self.edit("stage", 29), lambda: self.edit("single craft"),
+                          lambda: self.edit("multi craft"), lambda: self.bot.craft_recipe_auto(11, 2),
+                          lambda: self.bot.take_creative_item_to_grid(entry, 29)):
+            with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                await operation()
+        # The same endpoint number in main inventory remains independent.
+        await self.deliver(self.observed_slot(29, 7))
+        ordinary = asyncio.create_task(self.bot.destroy_creative_item(29, 1))
+        other = await self.request_for(ordinary)
+        self.check_action(other, "DestroyActionData", PLAYER, 29, 22, 1)
+        await self.deliver(self.response(other, (PLAYER, 29, 2, 22)))
+        self.assertEqual((await ordinary).result.name, "SUCCESS")
+        await self.deliver(self.response(request, (GRID, 29, 3, 51)))
+        self.assertEqual((await task).result.name, "SUCCESS")
+        self.assertIsNone(self.bot._recipes._grid_slot(self.bot.open_window, 29))
+        self.assertEqual(self.bot.inventory_slots[29].stack_size, 2)
+        self.assertTrue(self.transport.sent.empty())
+
+    async def test_catalog_grid_yields_to_submitted_legacy_grid_requests(self):
+        entry = await self.catalog_grid_ready()
+        for operation in (lambda: self.edit("stage", 29), lambda: self.edit("single craft"),
+                          lambda: self.edit("multi craft"), lambda: self.bot.craft_recipe_auto(11, 2)):
+            task = asyncio.create_task(operation())
+            request = await self.request_for(task)
+            await self.deliver(self.grid_slot(29))
+            with self.assertRaisesRegex(RuntimeError, "pending item-stack request"):
+                await self.bot.take_creative_item_to_grid(entry, 29)
+            await self.deliver(self.response(request, result="ERROR"))
+            self.assertEqual((await task).result.name, "ERROR")
+        await self.deliver(self.grid_slot(28), self.grid_slot(29))
+        task = asyncio.create_task(self.bot.craft_recipe_auto(12, 2, additional_destination_slots=(3,)))
+        request = await self.request_for(task)
+        await self.deliver(self.grid_slot(29))
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+            await self.bot.take_creative_item_to_grid(entry, 29)
+        await self.deliver(self.response(request, result="ERROR"))
+        self.assertEqual((await task).result.name, "ERROR")
+        self.assertTrue(self.transport.sent.empty())
+
+    async def test_grid_clear_rechecks_earlier_slot_for_later_catalog_request(self):
+        for settled in (False, True):
+            with self.subTest(settled=settled):
+                entry = await self.catalog_grid_ready(self.grid_slot(28), self.grid_slot(29, 7))
+                clearing = asyncio.create_task(self.clear())
+                deletion = await self.request_for(clearing)
+                self.check_action(deletion, "DestroyActionData", GRID, 29, 22, 3)
+
+                placing = asyncio.create_task(self.bot.take_creative_item_to_grid(entry, 28, 3))
+                placement = await self.request_for(placing)
+                await self.deliver(self.grid_slot(28))
+                if settled:
+                    await self.deliver(self.response(placement, result="ERROR"))
+                    self.assertEqual((await placing).result.name, "ERROR")
+                await self.deliver(self.response(deletion, (GRID, 29, 0, None)))
+                result = await clearing
+
+                if not settled:
+                    await self.deliver(self.response(placement, (GRID, 28, 3, 51)), self.grid_slot(28, 5, net_id=51))
+                    self.assertEqual((await placing).result.name, "SUCCESS")
+                    followup = asyncio.create_task(self.clear())
+                    deletion = await self.request_for(followup)
+                    self.check_action(deletion, "DestroyActionData", GRID, 28, 51, 3)
+                    await self.deliver(self.response(deletion, (GRID, 28, 0, None)))
+                    self.assertTrue((await followup).complete)
+
+                status = "already_empty" if settled else "unconfirmed"
+                self.assertTrue(self.transport.sent.empty())
+                await self.bot.close()
+                self.assertEqual([row.status for row in result.crafting_grid],
+                                 [status, "cleared", "already_empty", "already_empty"])
+                self.assertEqual(result.crafting_grid[1].verdict.result.name, "SUCCESS")
+                self.assertEqual(result.complete, settled)
+
+    async def test_catalog_grid_late_success_and_observations(self):
+        for case in ("timeout", "cancel", "malformed", "reopened", "observed occupied then empty"):
+            with self.subTest(case=case):
+                entry = await self.catalog_grid_ready(self.grid_slot(28))
+                task = asyncio.create_task(self.bot.take_creative_item_to_grid(
+                    entry, 29, timeout=0.12 if case == "timeout" else 1,
+                ))
+                request = await self.request_for(task)
+                if case == "malformed":
+                    await self.deliver(RawPacket(self.b.ItemStackResponsePacket.ID, b""))
+                    with self.assertRaisesRegex(ValueError, "could not decode"):
+                        await task
+                elif case == "timeout":
+                    with self.assertRaises(TimeoutError):
+                        await task
+                else:
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                if case == "reopened":
+                    await self.deliver(self.close(), self.open())
+                if case == "observed occupied then empty":
+                    await self.deliver(self.grid_slot(29, 5, net_id=51))
+                await self.deliver(self.grid_slot(29))
+                if case in ("timeout", "cancel", "malformed"):
+                    self.assertEqual((await self.clear()).crafting_grid[1].status, "unconfirmed")
+                await self.deliver(self.response(request, (GRID, 29, 1, 51)))
+                if case in ("timeout", "cancel", "malformed"):
+                    with self.assertRaisesRegex(ValueError, "observed empty"):
+                        await self.bot.take_creative_item_to_grid(entry, 29)
+                    await self.deliver(self.grid_slot(29))
+                retry = asyncio.create_task(self.bot.take_creative_item_to_grid(entry, 29))
+                second = await self.request_for(retry)
+                await self.deliver(self.response(second, result="ERROR"))
+                self.assertEqual((await retry).result.name, "ERROR")
+                self.assertTrue(self.transport.sent.empty())
+                await self.bot.close()
 
     async def test_main_armor_grid_order_and_slot_domains(self):
         await self.ready(self.grid_slot(30, 9), self.observed_slot(28, 7),

@@ -2051,6 +2051,17 @@ class Bot:
         """Take from the current catalog into a player inventory slot and await BDS's verdict."""
         return await self._require_creative_inventory().take(entry, slot, amount, timeout=timeout)
 
+    async def take_creative_item_to_grid(
+        self, entry: CreativeEntry, slot: int, amount: int = 1, *, timeout: float = 15,
+    ):
+        """Place a catalog item in an observed empty personal crafting slot (28–31).
+
+        Return BDS's matching verdict. The stack itself needs a complete server slot observation.
+        """
+        return await self._require_creative_inventory().take_to_grid(
+            entry, slot, amount, crafting=self._recipes, timeout=timeout,
+        )
+
     async def equip_creative_armor(
         self, entry: CreativeEntry, armor_slot: int, *, replace: bool = False, timeout: float = 15,
     ):

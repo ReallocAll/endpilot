@@ -227,6 +227,20 @@ class Recipes:
             return self._grid_slots.get(slot)
         return None
 
+    def _has_observed_empty_grid_slot(self, window, slot):
+        item = self._grid_slot(window, slot)
+        return (slot not in self._unconfirmed_grid_slots and slot not in self._uncertain_empty_grid_slots
+                and _observed_empty(item))
+
+    def _invalidate_grid_slot(self, slot):
+        self._set_grid_slot(slot, None)
+        self._unconfirmed_grid_slots.add(slot)
+
+    def _observe_grid_slot(self, window, slot, item):
+        self._set_grid_slot(slot, item)
+        if self.inventory is not None and window is not None:
+            self.inventory._observe_transfer_slot(_CraftingGridEndpoint(id(window), slot), item)
+
     def _grid_state(self, slot):
         return _stack_snapshot(self._grid_slots.get(slot)), self._grid_versions.get(slot, 0)
 
@@ -261,8 +275,7 @@ class Recipes:
                     self._set_grid_slot(slot, corrected)
                     return
         if reply.result.name == "SUCCESS":
-            self._set_grid_slot(slot, None)
-            self._unconfirmed_grid_slots.add(slot)
+            self._invalidate_grid_slot(slot)
 
     def _on_packet(self, raw) -> None:
         b = self.packets.protocol.binding
@@ -275,18 +288,18 @@ class Recipes:
         elif raw.packet_id == b.InventoryContentPacket.ID:
             packet = self.packets.protocol.decode(raw)
             if int(packet.inventory_id) == 124:  # Player-only UI container.
-                self._sync_grid_window()
+                window = self._sync_grid_window()
                 slots = {
                     slot: item for slot, item in enumerate(packet.slots)
                     if 28 <= slot <= 40
                 }
                 for slot in self._grid_slots.keys() | slots.keys():
-                    self._set_grid_slot(slot, slots.get(slot))
+                    self._observe_grid_slot(window, slot, slots.get(slot))
         elif raw.packet_id == b.InventorySlotPacket.ID:
             packet = self.packets.protocol.decode(raw)
             if int(packet.inventory_id) == 124 and 28 <= int(packet.slot) <= 40:
-                self._sync_grid_window()
-                self._set_grid_slot(int(packet.slot), packet.item)
+                window = self._sync_grid_window()
+                self._observe_grid_slot(window, int(packet.slot), packet.item)
         elif raw.packet_id == b.InventoryTransactionPacket.ID:
             packet = self.packets.protocol.decode(raw)
             transaction = getattr(packet.variant_transaction, "transaction", None)
@@ -295,8 +308,8 @@ class Recipes:
                 if (source.type.name == "CONTAINER_INVENTORY"
                         and source.container_id is not None
                         and int(source.container_id) == 124 and 28 <= int(action.slot) <= 40):
-                    self._sync_grid_window()
-                    self._set_grid_slot(int(action.slot), action.to_item_descriptor)
+                    window = self._sync_grid_window()
+                    self._observe_grid_slot(window, int(action.slot), action.to_item_descriptor)
         elif raw.packet_id in (b.ChangeDimensionPacket.ID, b.DisconnectPacket.ID):
             self._first_personal_grid_seed = False
             self._clear_grid_observations()
@@ -854,8 +867,20 @@ class Recipes:
                         fallback = output_descriptor
                     inventory._set_slot(index, _response_item(b, previous, fallback, slot))
 
+        endpoints = None
+        at_write = None
+        if self.containers is not None and self.containers._is_personal_inventory_window(window):
+            # A personal automatic craft uses the grid even though its item actions address main inventory.
+            endpoints = (inventory._request_player_endpoints(request)
+                         | {_CraftingGridEndpoint(id(window), slot) for slot in _PERSONAL_GRID_SLOTS})
+
+            def at_write():
+                if self.containers.window is not window or self.containers._window_close_requested:
+                    raise RuntimeError("the crafting window changed before submission")
+
         return await inventory._request_item_stack(
             request, apply, timeout=timeout, queued=_queued, before_send=before_send if planned_slots is not None else None,
+            _endpoints=endpoints, _at_write=at_write,
         )
 
     def _require_empty_personal_grid(self, window):
@@ -1048,6 +1073,8 @@ class Recipes:
             nonlocal original_player
             if personal:
                 self._require_grid_state(window, expected_grid)
+                if grid_slot in self._unconfirmed_grid_slots:
+                    raise RuntimeError("unconfirmed crafting inputs require a new observation")
                 self._require_no_grid_destroy((grid_endpoint,))
                 if stages_into_observed_empty:
                     self._uncertain_empty_grid_slots.add(grid_slot)
@@ -1173,17 +1200,24 @@ class Recipes:
 
         personal = window.container_type == "INVENTORY"
         grid_endpoints = {_CraftingGridEndpoint(id(window), slot, personal=personal) for slot in grid}
+        reserved_grid = grid_endpoints
+        if personal:
+            reserved_grid = grid_endpoints | {_CraftingGridEndpoint(id(window), slot) for slot in grid_slots if slot not in grid}
         player_endpoints = {(None, slot) for slot in destination_slots}
         expected_grid = {slot: self._grid_state(slot) for slot in grid}
 
         def check_personal_grid_write():
             self._require_grid_state(window, expected_grid)
+            if not self._unconfirmed_grid_slots.isdisjoint(grid_slots):
+                raise RuntimeError("unconfirmed crafting inputs require a new observation")
+            if observed_grid().keys() != grid.keys():
+                raise RuntimeError("crafting inputs changed before submission")
             self._require_no_grid_destroy(grid_endpoints)
 
         if not multiple:
             return await inventory._request_item_stack(
                 request, apply, timeout=timeout, queued=_queued,
-                _endpoints=frozenset(player_endpoints | grid_endpoints),
+                _endpoints=frozenset(player_endpoints | reserved_grid),
                 _at_write=check_personal_grid_write if personal else None,
             )
 
@@ -1263,7 +1297,7 @@ class Recipes:
 
         return await inventory._request_item_stack(
             request, apply_multiple, timeout=timeout, queued=_queued,
-            _endpoints=frozenset(protected_endpoints | grid_endpoints), _at_write=at_write,
+            _endpoints=frozenset(protected_endpoints | reserved_grid), _at_write=at_write,
         )
 
     def close(self) -> None:

@@ -447,6 +447,8 @@ class Inventory:
                 if pending.reply.done():
                     # An ambiguous send or decode error can leave only the grid reservation.
                     self._pending_requests.pop(request_id)
+                    if pending.exclusive_exchange and response.result.name == "SUCCESS":
+                        pending.on_unconfirmed()
                     continue
                 try:
                     if pending.exclusive_exchange and any(

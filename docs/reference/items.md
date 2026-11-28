@@ -576,6 +576,15 @@ returns the ordered verdicts. A replacement can clear the existing stack
 before requesting a different one. Check all returned verdicts and the final
 observed slot. The server determines item stack limits and acceptance.
 
+On protocol 2225, `await bot.take_creative_item_to_grid(entry, 28, amount=3)`
+places a current creative catalog item directly in an observed empty slot of
+the player's open 2×2 crafting grid. The grid uses native slots 28–31,
+independent of the same-numbered main inventory slots. The item must have a
+known stack limit and the amount must fit within it. The method returns the
+matching item-stack verdict. If the server sends only a verdict, call
+`refresh_personal_inventory()` to request complete slot observations before
+using the newly staged stack in a grid operation.
+
 `await bot.equip_creative_armor(helmet, 0)` equips a current catalog item
 directly in its observed empty armor slot, including with a full main
 inventory. Use 0 for head, 1 for chest, 2 for legs, or 3 for feet. On
