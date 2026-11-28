@@ -301,7 +301,8 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         sent = list(self.wire.sent)
         set_query = "/scoreboard players set Pilot_1 ep_"
         reset_query = "/scoreboard players reset Pilot_1 ep_"
-        for query in (set_query, reset_query):
+        queries = (set_query, reset_query, "/scoreboard players set @s ep_", "/scoreboard players reset @s ep_")
+        for query in queries:
             self.assertEqual(self.bot.complete_command(query), ("ep_alpha",))
             self.assertEqual(self.bot.complete_command_with_span(query),
                              CommandCompletion(len(query) - 3, len(query), ("ep_alpha",)))
@@ -314,7 +315,7 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
             await self.deliver(self.b.UpdateSoftEnumPacket(
                 enum_name="ScoreboardObjectives", type=operation, values=(value,),
             ))
-            for query in (set_query, reset_query):
+            for query in queries:
                 self.assertEqual(self.bot.complete_command(query), expected)
 
         self.assertEqual(self.bot.complete_command("/scoreboard players set Pilot_1 "), ("ep_beta",))
@@ -325,7 +326,8 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.complete_command("/scoreboard players set Pilot_1 ep_beta "), ())
         self.assertEqual(self.bot.complete_command("/scoreboard players Set Pilot_1 ep_"), ())
         self.assertEqual(self.bot.complete_command("/scoreboard players list Pilot_1 ep_"), ())
-        for target_token in ("@s", "@a[tag=probe]", '*', '"Pilot_1"', '"Pilot 1"', "Pilot[one]"):
+        for target_token in ("@", "@s[", "@sx", "@S", '"@s"', "@a[tag=probe]", '*', '"Pilot_1"', '"Pilot 1"',
+                             "Pilot[one]"):
             with self.subTest(target=target_token):
                 self.assertEqual(self.bot.complete_command(f"/scoreboard players set {target_token} ep_"), ())
         self.assertEqual(self.wire.sent, sent)
@@ -432,17 +434,23 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
                 packet.EnumData(name="Hidden", values=(4,)),
             ],
             soft_enums=[packet.SoftEnumData(name="Live", values=("live", "shared"))],
-            commands=[packet.CommandData(name="configure", alias_enum=-1, overloads=[
-                self.overload(choose, named_target, fixed_choice),
-                self.overload(choose, target, objectives),
-                self.overload(choose, 0x00100001, hidden_choice),
-                self.overload(choose, target, hidden_choice, chaining=True),
-            ])],
+            commands=[
+                packet.CommandData(name="configure", alias_enum=-1, overloads=[
+                    self.overload(choose, named_target, fixed_choice),
+                    self.overload(choose, target, objectives),
+                    self.overload(choose, 0x00100001, hidden_choice),
+                    self.overload(choose, target, hidden_choice, chaining=True),
+                ]),
+                packet.CommandData(name="origin", alias_enum=-1, overloads=[self.overload(0x00100008, fixed_choice)]),
+            ],
         ))
         self.assertEqual(self.bot.complete_command("/configure choose "), ("Named",))
         self.assertEqual(self.bot.complete_command("/configure choose Named "), ("shared", "fixed", "live"))
         self.assertEqual(self.bot.complete_command("/configure choose Another "), ("live", "shared"))
-        self.assertEqual(self.bot.complete_command("/configure choose @s "), ())
+        self.assertEqual(self.bot.complete_command("/configure choose @s "), ("live", "shared"))
+        self.assertEqual(self.bot.complete_command("/origin @s f"), ("fixed",))
+        self.assertEqual(self.bot.complete_command("/origin Another f"), ())
+        self.assertEqual(self.bot.complete_command('/origin "@s" f'), ())
 
     async def test_chained_completion_uses_only_declared_groups_and_live_references(self):
         b = self.b
@@ -503,7 +511,10 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("nav pick ridge ", "", ("finish", "loop"))
         query("nav pick ridge loop finish s", "s", ("say", "speak"))
         query("nav pick ridge " + "loop " * 1500 + "f", "f", ("finish",))
+        query("nav opaque @s f", "f", ("finish",))
+        query("nav opaque @s", "@s", ())
         for text in ("nav ph", "nav h", "unlinked pick ri", "nav stop h", "nav opaque @a[ f",
+                     "nav opaque @s[ f", "nav opaque @sx f", 'nav opaque "@s" f', "nav pick @s f",
                      "nav opaque Player f", "nav pick unknown f", "nav finish say x"):
             query(text, text.split()[-1], ())
 

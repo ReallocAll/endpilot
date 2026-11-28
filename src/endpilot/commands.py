@@ -30,6 +30,7 @@ _COMMAND_BLOCK_TYPES = {
 _COMMAND_BLOCK_MODES = dict(_COMMAND_BLOCK_TYPES.values())
 _LITERAL_PLAYER_NAME = re.compile(r"[A-Za-z0-9_]+(?: +[A-Za-z0-9_]+)*")
 _COMMAND_WORD = re.compile(r"\S+")
+_TARGET_SYMBOLS = (0x00100008, 0x0010000A)
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,15 +57,16 @@ class CommandCompletion:
     tokens: tuple[str, ...]
 
 
-# A parameter holds hard enum values, an index into the live soft enums, or
-# None for a player target that can be crossed using a plain literal name.
+# A parameter refers to an enum or represents a target. None also accepts a
+# plain literal name where the existing positional grammar supports one.
 type _EnumRef = tuple[str, ...] | int
-type _CompletionPrefix = tuple[_EnumRef | None, ...]
+type _CompletionRef = _EnumRef | Literal["@s"] | None
+type _CompletionPrefix = tuple[_CompletionRef, ...]
 
 
 @dataclass(frozen=True, slots=True)
 class _ChainedOverload:
-    parameters: tuple[_EnumRef, ...]
+    parameters: _CompletionPrefix
     continuation: int | Literal["command"] | None
 
 
@@ -81,12 +83,16 @@ class _CommandAdvertisement:
     chained_overloads: dict[str, list[_ChainedGroups]]
     unique_command_names: set[str]
 
-    def enum_values(self, ref: _EnumRef) -> tuple[str, ...]:
-        return self.soft_enums[ref][1] if isinstance(ref, int) else ref
+    def enum_values(self, ref: _CompletionRef) -> tuple[str, ...]:
+        if isinstance(ref, int):
+            return self.soft_enums[ref][1]
+        return ref if isinstance(ref, tuple) else ()
 
-    def matches_argument(self, ref: _EnumRef | None, argument: str) -> bool:
+    def matches_argument(self, ref: _CompletionRef, argument: str) -> bool:
         if ref is None:
-            return all(character.isalnum() or character == "_" for character in argument)
+            return argument == "@s" or all(character.isalnum() or character == "_" for character in argument)
+        if ref == "@s":
+            return argument == "@s"
         return argument in self.enum_values(ref)
 
     def complete_chained(
@@ -101,11 +107,10 @@ class _CommandAdvertisement:
             while pending:
                 start, overload = pending.pop()
                 for position, ref in enumerate(overload.parameters, start):
-                    values = self.enum_values(ref)
                     if position == end:
-                        matches.extend(value for value in values if value.startswith(prefix))
+                        matches.extend(value for value in self.enum_values(ref) if value.startswith(prefix))
                         break
-                    if words[position] not in values:
+                    if not self.matches_argument(ref, words[position]):
                         break
                 else:
                     position = start + len(overload.parameters)
@@ -174,11 +179,11 @@ class _CommandAdvertisement:
         for overload in self.overloads.get(name, ()):
             if count >= len(overload):
                 continue
-            ref = overload[count]
-            if ref is not None and all(
+            values = self.enum_values(overload[count])
+            if values and all(
                 self.matches_argument(overload[offset], words[first + offset]) for offset in range(count)
             ):
-                matches.extend(value for value in self.enum_values(ref) if value.startswith(prefix))
+                matches.extend(value for value in values if value.startswith(prefix))
         if name in self.player_target_commands:
             target_start = spans[command_at].end()
             while target_start < end and text[target_start] in " \t":
@@ -229,8 +234,9 @@ def _completion_prefix(params, hard_enums: tuple[tuple[str, ...], ...], soft_enu
         if (ref := _parameter_enum(param.parse_symbol, hard_enums, soft_enum_count)) is not None:
             result.append(ref)
         elif param.parse_symbol == 0x0010000A and not param.optional:
-            # The Target grammar also accepts selectors and quoted names.
             result.append(None)
+        elif param.parse_symbol in _TARGET_SYMBOLS:
+            result.append("@s")
         else:
             # Later parameters cannot be reached through an unsupported parameter.
             break
@@ -262,12 +268,15 @@ def _chained_groups(packet, record, hard_enums, soft_enum_count: int) -> _Chaine
             first_values = tuple(value for value in enum_values if value in allowed)
             if not first_values:
                 continue
-            parameters = [first_values]
+            parameters: list[_CompletionRef] = [first_values]
             continuation = None
             for position, param in enumerate(rest):
                 symbol = param.parse_symbol
                 if (ref := _parameter_enum(symbol, hard_enums, soft_enum_count)) is not None:
                     parameters.append(ref)
+                    continue
+                if symbol in _TARGET_SYMBOLS:
+                    parameters.append("@s")
                     continue
                 if position == len(rest) - 1:
                     if symbol & 0xFFF00000 == 0x08100000:
@@ -317,7 +326,7 @@ def _command_advertisement(packet) -> _CommandAdvertisement:
             scoreboard_targets = tuple(
                 prefix for prefix in prefixes
                 if record.name == "scoreboard" and len(prefix) >= 3 and prefix[2] is None
-                and all(ref is not None for ref in prefix[:2])
+                and all(isinstance(ref, (int, tuple)) for ref in prefix[:2])
             )
             for name in names:
                 if prefixes:

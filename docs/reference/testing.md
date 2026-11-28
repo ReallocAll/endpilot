@@ -87,8 +87,13 @@ advertised command names. After an unambiguous advertised command name or
 alias and a separator, completion continues with that command's arguments.
 For example, `/execute run scoreboard players set "Dm P` can return `"Dm Peer"`
 and replace the quoted target in the original text. Completion stops along a
-branch when an earlier argument requires unsupported parsing, such as a target
-selector or coordinates.
+branch when an earlier argument requires unsupported parsing, such as coordinates
+or a selector with filters.
+
+A complete, unquoted `@s` followed by a separator can fill an advertised target
+argument before the position being completed. For example, `/execute as @s r`
+can return `rotated` and `run`, and `/scoreboard players set @s sq_` uses the
+advertised objective enum. Completion leaves permission checks to the server.
 
 `bot.complete_command_with_span(text)` returns an immutable
 `endpilot.commands.CommandCompletion` with `start`, `end`, and `tokens`.
