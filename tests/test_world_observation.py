@@ -434,6 +434,8 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
         north = ((0.375, 0, 0, 0.625, 1.5, 0.625),)
         east = ((0.375, 0, 0.375, 1, 1.5, 0.625),)
         connected = ((0.375, 0, 0, 0.625, 1.5, 1), (0, 0, 0.375, 1, 1.5, 0.625))
+        bed = ((0, 0, 0, 1, 0.5625, 1),)
+        straw_bed = ((0, 0, 0, 1, 0.25, 1),)
         cases = (
             (18894, 0xDBF44120, ()),  # Air
             (3317, 2150698529, ((0, 0, 0, 1, 1, 1),)),  # Stone
@@ -450,6 +452,10 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
             (307, 3477230987, ()),  # Open gate
             (5277, 2977869888, ((0.25, 0, 0.25, 0.75, 1.5, 0.75),)),  # Wall
             (1858, 4172483059, (*bottom, (0.5, 0.5, 0, 1, 1, 1))),  # Stairs
+            (18895, 313457523, bed),  # Ordinary bed foot
+            (18903, 2268230312, bed),  # Ordinary bed head
+            (18866, 1601900097, straw_bed),  # Straw bed foot
+            (18868, 1033695406, straw_bed),  # Straw bed head
             (7400, 650702320, None),  # Door
             (4127, 1899755433, None),  # Piston
             (14586, 3651099133, None),  # Moving block

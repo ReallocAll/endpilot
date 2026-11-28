@@ -46,7 +46,7 @@ def collision_shape(row):
     if name in _SOLID_BLOCKS or name.endswith(_SOLID_FAMILIES):
         if row["collision_shapes"] != _UNIT_COLLISION:
             raise ValueError(f"expected full collision geometry for {row['name']}")
-    elif name not in ("air", "fence_gate") and not name.endswith(_COLLISION_FAMILIES):
+    elif name not in ("air", "fence_gate", "bed", "straw_bed") and not name.endswith(_COLLISION_FAMILIES):
         return None
     shape = tuple(tuple(box) for box in row["collision_shapes"])
     if any(len(box) != 6 or not all(isfinite(value) for value in box)
