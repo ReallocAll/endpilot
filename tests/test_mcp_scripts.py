@@ -25,7 +25,7 @@ import test_placement
 import test_recipe_auto_tags
 import test_scheduled_input
 import test_trading
-from test_world_feedback import vibration_payload
+from test_world_feedback import CREAKING_CRUMBLE, vibration_payload
 
 
 class MCPScriptTests(unittest.IsolatedAsyncioTestCase):
@@ -942,6 +942,71 @@ async def main(bot):
                   ["smoke", [1, 100, 2], 0, 16389, -2147483648, None, None, None]]
         self.assertEqual(status["result"], {"waits": expected, "level_waits": levels,
                                              "notifications": expected + levels})
+
+    async def test_unnamed_particles_preserve_opt_in_and_name_filters_in_the_worker(self):
+        run = await self.start("""
+import asyncio
+
+def fields(event):
+    assert not hasattr(event, "packet")
+    return [event.name, event.event_id, event.data, event.position, event.dimension_id]
+
+async def main(bot):
+    default, inclusive, named = [], [], []
+    delivered = asyncio.Event()
+    def collect(events, event):
+        if event.name == "unnamed.done":
+            if events is inclusive:
+                delivered.set()
+        else:
+            events.append(fields(event))
+
+    stops = (
+        bot.subscribe_particle(lambda event: collect(default, event)),
+        bot.subscribe_particle(lambda event: collect(inclusive, event), include_unnamed=True),
+        bot.subscribe_particle(lambda event: collect(named, event), name="creakingcrumble", include_unnamed=True),
+    )
+    waits = asyncio.gather(bot.wait_for_particle(timeout=4), bot.wait_for_particle(include_unnamed=True, timeout=4),
+                           bot.wait_for_particle("creakingcrumble", include_unnamed=True, timeout=4))
+    try:
+        await asyncio.sleep(0)
+        bot.get_tick()
+        print("unnamed ready")
+        await asyncio.wait_for(delivered.wait(), 4)
+        return [default, inclusive, named, list(map(fields, await waits))]
+    finally:
+        for stop in stops:
+            stop()
+        waits.cancel()
+        await asyncio.gather(waits, return_exceptions=True)
+""")
+        await self.wait_for(run, lambda status: "unnamed ready" in self.text(status))
+        b, encode = self.bot.protocol.binding, self.bot.protocol.encode
+        pos = b.Vec3(x=-1.25, y=220.5, z=3.75)
+        self.wire.incoming.put_nowait(write_batch((
+            encode(b.LevelEventPacket(event_id=0x4000, pos=pos)),
+            encode(b.LevelEventGenericPacket(event_id=3616)),
+            encode(b.LevelEventPacket(event_id=16474, pos=pos, data=-2147483648)),
+            encode(b.ChangeDimensionPacket(dimension_id=1)),
+            encode(b.LevelEventPacket(event_id=3615, pos=pos, data=-37)),
+            CREAKING_CRUMBLE,
+            encode(b.ChangeDimensionPacket(dimension_id=2)),
+            encode(b.LevelEventPacket(event_id=3616, pos=pos, data=2147483647)),
+            encode(b.LevelEventPacket(event_id=2015, pos=pos, data=5)),
+            encode(b.SpawnParticleEffectPacket(effect_name="unnamed.done")),
+        )))
+        status = await self.completed(run)
+        self.assertEqual(status["state"], "succeeded", status)
+        position = [-1.25, 220.5, 3.75]
+        named = ["creakingcrumble", 16478, 0, [24.5, 221.35000610351562, 21.5], 1]
+        bubble = ["particle_bubble", 2015, 5, position, 2]
+        first = [None, 16474, -2147483648, position, 0]
+        self.assertEqual(status["result"], [
+            [named, bubble],
+            [first, [None, 3615, -37, position, 1], named, [None, 3616, 2147483647, position, 2], bubble],
+            [named],
+            [named, first, named],
+        ])
 
     async def test_vibration_paths_keep_numeric_data_and_target_type_in_the_worker(self):
         source = """

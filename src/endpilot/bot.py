@@ -897,19 +897,24 @@ class Bot:
             raise RuntimeError("player has not joined")
         return self._feedback.subscribe_sound(callback, name=name, kind=kind)
 
-    async def wait_for_particle(self, name: str | None = None, *, timeout: float = 15) -> ParticleEvent:
-        """Wait for the next matching named particle packet."""
+    async def wait_for_particle(
+        self, name: str | None = None, *, include_unnamed: bool = False, timeout: float = 15,
+    ) -> ParticleEvent:
+        """Wait for the next matching particle. Opt in to unnamed events when no name is specified."""
         if self._feedback is None:
             raise RuntimeError("player has not joined")
-        return await self._feedback.wait_for_particle(name, timeout)
+        return await self._feedback.wait_for_particle(name, timeout, include_unnamed=include_unnamed)
 
     def subscribe_particle(
-        self, callback: Callable[[ParticleEvent], None], *, name: str | None = None,
+        self, callback: Callable[[ParticleEvent], None], *, name: str | None = None, include_unnamed: bool = False,
     ) -> Callable[[], None]:
-        """Call a synchronous observer for each future matching particle and return an unsubscribe function."""
+        """Call a synchronous observer for each future matching particle and return an unsubscribe function.
+
+        Set ``include_unnamed=True`` to also receive classified unnamed events when no name is specified.
+        """
         if self._feedback is None:
             raise RuntimeError("player has not joined")
-        return self._feedback.subscribe_particle(callback, name=name)
+        return self._feedback.subscribe_particle(callback, name=name, include_unnamed=include_unnamed)
 
     async def wait_for_block_event(
         self, position: tuple[float, float, float] | None = None, *, kind: str | None = None, timeout: float = 15,

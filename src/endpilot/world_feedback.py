@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from math import isfinite
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
@@ -209,6 +210,8 @@ _LEVEL_EVENT_PARTICLES_2225 = MappingProxyType({
     0x4068: "yellowpoplarleaves",
     0x4069: "iceballbreak",
 })
+# Known LevelEvent particle IDs with conflicting names in the fixed 2225 sources.
+_UNNAMED_LEVEL_EVENT_PARTICLES_2225 = frozenset((3615, 3616, 16474))
 _BLOCK_PARTICLE_EVENTS_2225 = frozenset((2001, 3603, 3604, 3605, 3606, 3607, 3608))
 _PISTON_STATES = {0: "piston_retracted", 1: "piston_extending", 2: "piston_extended", 3: "piston_retracting"}
 _PAIRABLE_CHESTS = frozenset((
@@ -331,10 +334,10 @@ class BlockExplosionParticles:
 
 @dataclass(frozen=True, slots=True)
 class ParticleEvent:
-    """A named particle spawn or classified level event with its decoded packet."""
+    """A particle spawn or classified level event with its decoded packet."""
 
     dimension_id: int
-    name: str
+    name: str | None
     position: _Position
     packet: object
     vibration: VibrationPath | None = None
@@ -566,12 +569,13 @@ class WorldFeedback:
     ) -> Callable[[], None]:
         return self._subscribe(self._sound_ids, self._sound, callback, name=name, kind=kind)
 
-    def _particle(self, packet, dimension: int) -> ParticleEvent | None:
+    def _particle(self, packet, dimension: int, *, include_unnamed: bool) -> ParticleEvent | None:
         b = self.binding
         if packet.ID == b.SpawnParticleEffectPacket.ID:
             return ParticleEvent(dimension, packet.effect_name, _xyz(packet.pos), packet)
         name = _LEVEL_EVENT_PARTICLES_2225.get(packet.event_id)
-        if name is None:
+        if name is None and not (include_unnamed and packet.ID == b.LevelEventPacket.ID
+                                 and packet.event_id in _UNNAMED_LEVEL_EVENT_PARTICLES_2225):
             return None
         if packet.ID == b.LevelEventGenericPacket.ID:
             if packet.event_id == 2026:
@@ -581,13 +585,15 @@ class WorldFeedback:
             return None
         return ParticleEvent(dimension, name, _xyz(packet.pos), packet)
 
-    async def wait_for_particle(self, name: str | None, timeout: float) -> ParticleEvent:
-        return await self._wait(self._particle_ids, self._particle, timeout, name=name)
+    async def wait_for_particle(self, name: str | None, timeout: float, *, include_unnamed: bool = False) -> ParticleEvent:
+        project = partial(self._particle, include_unnamed=include_unnamed)
+        return await self._wait(self._particle_ids, project, timeout, name=name)
 
     def subscribe_particle(
-        self, callback: Callable[[ParticleEvent], None], *, name: str | None = None,
+        self, callback: Callable[[ParticleEvent], None], *, name: str | None = None, include_unnamed: bool = False,
     ) -> Callable[[], None]:
-        return self._subscribe(self._particle_ids, self._particle, callback, name=name)
+        project = partial(self._particle, include_unnamed=include_unnamed)
+        return self._subscribe(self._particle_ids, project, callback, name=name)
 
     def _block_state(self, position: _Cell):
         block = self.blocks.observed_block(position)

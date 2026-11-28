@@ -505,8 +505,16 @@ combining `0x4000` with a known particle type. Use
 `await bot.wait_for_particle("bubble")` for ID `16385` or
 `await bot.wait_for_particle("smoke")` for ID `16389`. The ordinary event
 `2015` still uses `"particle_bubble"`. These legacy names come from the
-protocol 2225 Bedrock particle type catalog. The empty marker and unknown or
-ambiguous type IDs produce no observation.
+protocol 2225 Bedrock particle type catalog. The empty marker and unknown
+type IDs produce no observation.
+
+Particle waits and subscriptions deliver named events by default. Pass
+`include_unnamed=True` to `wait_for_particle` or `subscribe_particle` to
+also receive the protocol 2225 `LevelEventPacket` particle IDs `3615`,
+`3616`, and `16474`, whose names are ambiguous. Their `name` is `None`
+and the event carries its full `event_id`, signed `data`, position, and
+receiving dimension. An explicit name filter still matches only events
+with that name. The same option and fields are available to MCP scripts.
 
 In protocol 2225, `wait_for_particle("particle_vibration_signal")` and the
 matching subscription also receive a valid generic LevelEvent with ID

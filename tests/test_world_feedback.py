@@ -12,6 +12,10 @@ from endpilot.block_data import vanilla_block_state
 from endpilot.protocol import RawPacket, write_batch
 
 
+# Stock 2225, received by the survival member after breaking the creaking heart.
+CREAKING_CRUMBLE = RawPacket(25, bytes.fromhex("bc81020000c4419a595d430000ac4100"))
+
+
 def vibration_payload(**overrides):
     def vec3(x, y, z):
         return nbt.CompoundTag({"type": nbt.StringTag("vec3"), "x": nbt.FloatTag(x),
@@ -232,6 +236,57 @@ class WorldFeedbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((bubble.result(), smoke.result()), (seen[1], seen[2]))
         self.assertEqual(non_particles + sent, [])
 
+    async def test_unnamed_particles_are_opt_in_without_loosening_name_filters(self):
+        b = self.b
+        position = (-1.25, 220.5, 3.75)
+        pos = b.Vec3(x=position[0], y=position[1], z=position[2])
+        named_position = (24.5, 221.35000610351562, 21.5)
+        default, inclusive, named, sent = [], [], [], []
+        self.addCleanup(self.bot.subscribe_particle(default.append))
+        self.addCleanup(self.bot.subscribe_particle(inclusive.append, include_unnamed=True))
+        self.addCleanup(self.bot.subscribe_particle(named.append, name="creakingcrumble", include_unnamed=True))
+        self.addCleanup(self.bot.packets.subscribe_sent(sent.append))
+
+        async with asyncio.TaskGroup() as group:
+            default_wait = group.create_task(self.bot.wait_for_particle(timeout=1))
+            inclusive_wait = group.create_task(self.bot.wait_for_particle(include_unnamed=True, timeout=1))
+            named_wait = group.create_task(self.bot.wait_for_particle("creakingcrumble", include_unnamed=True, timeout=1))
+            barrier = group.create_task(self.bot.packets.wait_for_packet(b.SetTimePacket.ID, timeout=1))
+            await asyncio.sleep(0)
+            ignored = (3001, 3002, 3600, 3601, 3602, 3617, 0x4000, 0x4018, 0x406A, 0xC05A)
+            self.push(*(b.LevelEventPacket(event_id=event_id, pos=pos) for event_id in ignored),
+                      *(b.LevelEventGenericPacket(event_id=event_id) for event_id in (3615, 3616, 16474)),
+                      b.SetTimePacket(time=50))
+            await barrier
+            self.assertFalse(default_wait.done() or inclusive_wait.done() or named_wait.done())
+            self.assertEqual(default + inclusive + named, [])
+
+            self.push(b.LevelEventPacket(event_id=16474, pos=pos, data=-2147483648))
+            self.assertEqual(await inclusive_wait, inclusive[0])
+            self.assertFalse(default_wait.done() or named_wait.done())
+            self.assertEqual(default + named, [])
+
+            codec = self.bot.protocol
+            self.incoming.put_nowait(write_batch((
+                codec.encode(b.ChangeDimensionPacket(dimension_id=1)),
+                codec.encode(b.LevelEventPacket(event_id=3615, pos=pos, data=-37)),
+                CREAKING_CRUMBLE,
+                codec.encode(b.LevelEventPacket(event_id=3616, pos=pos, data=2147483647)),
+                codec.encode(b.ChangeDimensionPacket(dimension_id=2)),
+                codec.encode(b.LevelEventPacket(event_id=2015, pos=pos, data=5)),
+            )))
+
+        self.assertEqual([(event.name, event.event_id, event.data, event.position, event.dimension_id)
+                          for event in inclusive],
+                         [(None, 16474, -2147483648, position, 0), (None, 3615, -37, position, 1),
+                          ("creakingcrumble", 16478, 0, named_position, 1),
+                          (None, 3616, 2147483647, position, 1), ("particle_bubble", 2015, 5, position, 2)])
+        self.assertEqual(default, [inclusive[2], inclusive[4]])
+        self.assertEqual(named, [inclusive[2]])
+        self.assertEqual(default_wait.result(), named_wait.result())
+        self.assertEqual(codec.encode(named_wait.result().packet), CREAKING_CRUMBLE)
+        self.assertEqual(sent, [])
+
     async def test_amethyst_resonance_is_a_level_event_sound_in_the_receiving_dimension(self):
         b = self.b
         name = "sound_amethyst_resonate"
@@ -329,11 +384,11 @@ class WorldFeedbackTests(unittest.IsolatedAsyncioTestCase):
         await self.join()
         sounds, particles = [], []
         self.bot.subscribe_sound(sounds.append)
-        self.bot.subscribe_particle(particles.append)
+        self.bot.subscribe_particle(particles.append, include_unnamed=True)
         spawn = self.b.SpawnParticleEffectPacket(effect_name="fixture.done")
-        pending = asyncio.create_task(self.bot.wait_for_particle("fixture.done", timeout=1))
+        pending = asyncio.create_task(self.bot.wait_for_particle(include_unnamed=True, timeout=1))
         await asyncio.sleep(0)
-        event_ids = (1005, 1067, 2025, 2026, 2027, 0x4001, 0x4005)
+        event_ids = (1005, 1067, 2025, 2026, 2027, 3615, 3616, 0x4001, 0x4005, 16474)
         self.push(*(self.b.LevelEventPacket(event_id=event_id) for event_id in event_ids),
                   self.b.LevelEventGenericPacket(event_id=2026, data=block_explosion_payload()),
                   self.b.LevelEventGenericPacket(event_id=2027, data=vibration_payload()), spawn)
