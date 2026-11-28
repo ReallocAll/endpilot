@@ -743,14 +743,15 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
         await self.bot.set_sneaking(True)
         await self.deliver(self.sneak_pose(True))
 
-    def pack_animal_equipment(self, *, window_id=2):
+    def pack_animal_equipment(self, *, window_id=2, accepted_saddle=True):
         b = self.b
+        item = nbt.CompoundTag({"Name": nbt.StringTag("minecraft:saddle"), "Aux": nbt.ShortTag(32767)})
+        declaration = {"slotNumber": nbt.IntTag(0), "item": item}
+        if accepted_saddle:
+            declaration["acceptedItems"] = nbt.ListTag([nbt.CompoundTag({"slotItem": item})])
         return b.UpdateEquipPacket(
             container_id=window_id, type=b.ContainerType.HORSE, size=0, entity_unique_id=-206,
-            data=nbt.CompoundTag({"slots": nbt.ListTag([nbt.CompoundTag({
-                "slotNumber": nbt.IntTag(0),
-                "item": nbt.CompoundTag({"Name": nbt.StringTag("minecraft:saddle")}),
-            })])}),
+            data=nbt.CompoundTag({"slots": nbt.ListTag([nbt.CompoundTag(declaration)])}),
         )
 
     async def test_donkey_window_reads_only_the_current_full_layout_and_restricts_transfers(self):
@@ -791,8 +792,7 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((slots[15].id, slots[15].stack_size), (523, 7))
 
         sent = list(self.wire.sent)
-        for operation in (self.bot.take_from_container(0, 0), self.bot.take_from_container(16, 0),
-                          self.bot.put_into_container(1, 0), self.bot.put_into_container(1, 16),
+        for operation in (self.bot.take_from_container(16, 0), self.bot.put_into_container(1, 16),
                           self.bot.take_from_container(15, 36, 7)):
             with self.assertRaisesRegex(ValueError, "cargo slot within 1..15 and a main inventory slot"):
                 await operation
@@ -1143,7 +1143,7 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(self.bot.container_slots[15].net_id_variant, 23 if replacement == "window" else 13)
                 sent = list(self.wire.sent)
-                with self.assertRaisesRegex(RuntimeError, "fresh server observation|no longer observed|unsupported slot count"):
+                with self.assertRaisesRegex(RuntimeError, "fresh server observation|no longer observed|read-only"):
                     await self.bot.take_from_container(15, 9, 7)
                 self.assertEqual(self.wire.sent, sent)
 
@@ -1181,13 +1181,15 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
             b.DataItemEntry(id=index, payload=payload) for index, payload in entries
         ]))
 
-    def pack_animal_chested(self, chested, *, runtime_id=36):
+    def pack_animal_chested(self, chested, *, runtime_id=36, saddled=None):
         b = self.b
-        bit = int(b.ActorFlags.CHESTED)
-        return self.pack_animal_metadata(
-            ((0, 92)[bit // 64], b.DataItemInt64Payload(value=(1 << (bit % 64)) if chested else 0)),
-            runtime_id=runtime_id,
-        )
+        words = {}
+        for flag, enabled in ((b.ActorFlags.CHESTED, chested), (b.ActorFlags.SADDLED, saddled)):
+            if enabled is not None:
+                word, bit = divmod(int(flag), 64)
+                words[word] = words.get(word, 0) | ((1 << bit) if enabled else 0)
+        return self.pack_animal_metadata(*(((0, 92)[word], b.DataItemInt64Payload(value=value))
+                                            for word, value in words.items()), runtime_id=runtime_id)
 
     async def open_full_pack_animal(self, animal):
         await self.prepare_pack_animal(animal=animal)
@@ -1277,6 +1279,188 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.bot.packets, "send", lose_chest_before_write):
             with self.assertRaisesRegex(RuntimeError, "endpoint changed before submission"):
                 await self.bot.take_from_container(15, 9, 7, timeout=.2)
+        self.assertEqual(self.wire.sent, sent)
+
+    async def open_pack_saddle(self, animal, width, *, accepted_saddle=True):
+        b = self.b
+        await self.prepare_pack_animal(animal=animal)
+        registry = b.ItemRegistryPacket(items=[b.ItemData(id=self.SADDLE_ID, name="minecraft:saddle")])
+        await self.deliver(registry, self.main_slot(9, self.saddle()), self.main_slot(14, self.storage_item(4, 64)))
+        slots = [b.SerializedNetworkItemStackDescriptor() for _ in range(width)]
+        if width == 16:
+            slots[14], slots[15] = self.storage_item(5, 65), self.saddle(net=77)
+        opened = await self.start_open(36)
+        await self.deliver(self.pack_animal_equipment(accepted_saddle=accepted_saddle),
+                           self.pack_animal_chested(width == 16, saddled=False),
+                           b.InventoryContentPacket(inventory_id=2, slots=slots))
+        return await opened
+
+    async def test_donkey_saddle_round_trip_in_the_same_plain_and_boxed_windows(self):
+        await self.check_pack_saddle_round_trip("donkey")
+
+    async def test_mule_saddle_round_trip_in_the_same_plain_and_boxed_windows(self):
+        await self.check_pack_saddle_round_trip("mule")
+
+    async def check_pack_saddle_round_trip(self, animal):
+        equip, player = "HORSE_EQUIP_CONTAINER", "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
+        for width in (1, 16):
+            with self.subTest(width=width):
+                window = await self.open_pack_saddle(animal, width)
+                old_cargo = self.bot.container_slots
+                old_main = self.bot.inventory_slots
+                old_cursor = self.bot.last_cursor_observation
+                for putting in (True, False):
+                    operation = (self.bot.put_into_container(9, 0) if putting else self.bot.take_from_container(0, 9))
+                    transfer, request = await self.submit_stack(operation)
+                    action, = request.actions
+                    self.assertEqual(type(action).__name__, "PlaceActionData" if putting else "TakeActionData")
+                    source = (12, 9, 70) if putting else (27, 0, 70)
+                    destination = (27, 0, 0) if putting else (12, 9, 0)
+                    self.assertEqual(action.amount, 1)
+                    self.assertEqual([(int(part.full_container_name.name), part.slot, part.net_id_variant)
+                                      for part in (action.source, action.destination)], [source, destination])
+                    if not putting:
+                        # A benign flags report can also precede the receipt.
+                        await self.deliver(self.pack_animal_chested(width == 16, saddled=False))
+                    await self.reply_stack(request, (equip, 0, int(putting), 70 if putting else 0),
+                                           (player, 9, int(not putting), 0 if putting else 70))
+                    self.assertEqual((await transfer).result.name, "SUCCESS")
+                    equipment, inventory = self.bot.container_slots[0], self.bot.inventory_slots[9]
+                    self.assertEqual((equipment.id, equipment.stack_size, equipment.net_id_variant or 0),
+                                     (self.SADDLE_ID, 1, 70) if putting else (0, 0, 0))
+                    self.assertEqual((inventory.id, inventory.stack_size, inventory.net_id_variant or 0),
+                                     (0, 0, 0) if putting else (self.SADDLE_ID, 1, 70))
+                    await self.deliver(self.pack_animal_chested(width == 16, saddled=putting))
+                    self.assertIs(self.bot.open_window, window)
+                    self.assertEqual({index: item for index, item in self.bot.container_slots.items() if index},
+                                     {index: item for index, item in old_cargo.items() if index})
+                    self.assertEqual({index: item for index, item in self.bot.inventory_slots.items() if index != 9},
+                                     {index: item for index, item in old_main.items() if index != 9})
+                    self.assertIs(self.bot.last_cursor_observation, old_cursor)
+                await self.deliver(self.horse_closed())
+
+    async def test_pack_saddle_requires_declared_slot_and_registered_single_stack_into_empty_destination(self):
+        await self.open_pack_saddle("mule", 16, accepted_saddle=False)
+        sent = list(self.wire.sent)
+        with self.assertRaisesRegex(RuntimeError, "complete saddle layout"):
+            await self.bot.put_into_container(9, 0)
+        self.assertEqual(self.wire.sent, sent)
+        await self.deliver(self.horse_closed())
+        await self.open_pack_saddle("mule", 16)
+        sent = list(self.wire.sent)
+        with self.assertRaisesRegex(ValueError, "one item"):
+            await self.bot.put_into_container(9, 0, 2)
+        for item in (self.saddle(item_id=374), self.saddle(net=None), self.saddle(count=2)):
+            await self.deliver(self.main_slot(9, item))
+            with self.assertRaisesRegex(ValueError, "one server-registered saddle"):
+                await self.bot.put_into_container(9, 0)
+        await self.deliver(self.horse_content(self.saddle(net=71), count=16), self.main_slot(9, self.saddle()))
+        with self.assertRaisesRegex(ValueError, "observed empty slot"):
+            await self.bot.take_from_container(0, 9)
+        with self.assertRaisesRegex(ValueError, "observed empty slot"):
+            await self.bot.put_into_container(9, 0)
+        self.assertEqual(self.wire.sent, sent)
+
+    async def test_pack_saddle_requires_matching_receipt_domains_and_both_stack_ids(self):
+        player, equip = "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER", "HORSE_EQUIP_CONTAINER"
+        cases = (
+            ((player, 9, 0, 0),),
+            ((player, 9, 0, 0), ("LEVEL_ENTITY_CONTAINER", 0, 1, 70)),
+            ((player, 9, 0, 0), (equip, 0, 1, 77)),
+        )
+        for corrections in cases:
+            with self.subTest(corrections=corrections):
+                await self.open_pack_saddle("mule", 16)
+                transfer, request = await self.submit_stack(self.bot.put_into_container(9, 0))
+                await self.reply_stack(request, *corrections)
+                self.assertEqual((await transfer).result.name, "SUCCESS")
+                self.assertEqual(self.bot.container_slots[0].id, 0)
+                self.assertEqual((self.bot.inventory_slots[9].net_id_variant,
+                                  self.bot.container_slots[15].net_id_variant), (70, 77))
+                sent = list(self.wire.sent)
+                with self.assertRaisesRegex(RuntimeError, "fresh server observation"):
+                    await self.bot.put_into_container(9, 0)
+                self.assertEqual(self.wire.sent, sent)
+                await self.deliver(self.horse_closed())
+
+    async def test_pack_saddle_reserves_slot_zero_and_preserves_competing_server_observations(self):
+        player, equip = "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER", "HORSE_EQUIP_CONTAINER"
+        b = self.b
+        await self.open_pack_saddle("donkey", 16)
+        await self.deliver(self.main_slot(10, self.saddle(net=71)))
+        put, request = await self.submit_stack(self.bot.put_into_container(9, 0))
+        sent = list(self.wire.sent)
+        with self.assertRaisesRegex(RuntimeError, "no pending item request"):
+            await self.bot.put_into_container(10, 0)
+        self.assertEqual(self.wire.sent, sent)
+        await self.deliver(b.InventorySlotPacket(inventory_id=2, slot=0, item=self.saddle(net=79)),
+                           b.InventorySlotPacket(inventory_id=2, slot=0, item=self.main_slot().item))
+        await self.reply_stack(request, (player, 9, 0, 0), (equip, 0, 1, 70))
+        self.assertEqual((await put).result.name, "SUCCESS")
+        self.assertEqual(self.bot.container_slots[0].id, 0)
+        self.assertEqual((self.bot.inventory_slots[9].net_id_variant, self.bot.inventory_slots[10].net_id_variant,
+                          self.bot.container_slots[15].net_id_variant), (70, 71, 77))
+
+    async def test_pack_saddle_ignores_late_receipts_after_layout_flags_reverse_until_fresh_window(self):
+        player, equip = "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER", "HORSE_EQUIP_CONTAINER"
+        for width in (1, 16):
+            with self.subTest(width=width):
+                old = await self.open_pack_saddle("mule", width)
+                put, request = await self.submit_stack(self.bot.put_into_container(9, 0))
+                await self.deliver(self.pack_animal_chested(width == 1), self.pack_animal_chested(width == 16),
+                                   self.horse_content(count=width))
+                await self.reply_stack(request, (player, 9, 0, 0), (equip, 0, 1, 70))
+                self.assertEqual((await put).result.name, "SUCCESS")
+                self.assertIs(self.bot.open_window, old)
+                self.assertEqual(self.bot.container_slots[0].id, 0)
+                self.assertEqual(self.bot.inventory_slots[9].net_id_variant, 70)
+                sent = list(self.wire.sent)
+                with self.assertRaisesRegex(RuntimeError, "read-only"):
+                    await self.bot.put_into_container(9, 0)
+                self.assertEqual(self.wire.sent, sent)
+                await self.deliver(self.horse_closed())
+                new = await self.open_pack_saddle("mule", width)
+                self.assertIsNot(new, old)
+                put, request = await self.submit_stack(self.bot.put_into_container(9, 0))
+                await self.reply_stack(request, (player, 9, 0, 0), (equip, 0, 1, 70))
+                self.assertEqual((await put).result.name, "SUCCESS")
+                self.assertEqual(self.bot.container_slots[0].net_id_variant, 70)
+                await self.deliver(self.horse_closed())
+
+    async def test_pack_saddle_late_receipt_cannot_touch_matching_id_reopen_or_replacement(self):
+        player, equip = "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER", "HORSE_EQUIP_CONTAINER"
+        b = self.b
+        for replaced_actor in (False, True):
+            with self.subTest(replaced_actor=replaced_actor):
+                original = await self.open_pack_saddle("donkey", 1)
+                put, request = await self.submit_stack(self.bot.put_into_container(9, 0))
+                await self.deliver(self.horse_closed())
+                if replaced_actor:
+                    await self.deliver(b.RemoveActorPacket(entity_id=-206))
+                new = await self.open_pack_saddle("donkey", 1)
+                # A newer server description owns both endpoints, including an identical address.
+                await self.deliver(self.horse_content(self.saddle(net=79), count=1), self.main_slot(9, self.saddle(net=78)))
+                await self.reply_stack(request, (player, 9, 0, 0), (equip, 0, 1, 70))
+                self.assertEqual((await put).result.name, "SUCCESS")
+                self.assertIsNot(original, new)
+                self.assertEqual((self.bot.container_slots[0].net_id_variant,
+                                  self.bot.inventory_slots[9].net_id_variant), (79, 78))
+                await self.deliver(self.horse_closed())
+
+    async def test_pack_saddle_rejects_first_contents_when_chest_flag_disagrees(self):
+        b = self.b
+        await self.prepare_pack_animal()
+        await self.deliver(b.ItemRegistryPacket(items=[b.ItemData(id=self.SADDLE_ID, name="minecraft:saddle")]),
+                           self.main_slot(9, self.saddle()))
+        opening = await self.start_open(36)
+        await self.deliver(self.pack_animal_equipment(), self.pack_animal_chested(False), self.horse_content(count=16))
+        original = await opening
+        await self.deliver(self.pack_animal_chested(True), self.horse_content(count=16))
+        self.assertIs(self.bot.open_window, original)
+        self.assertEqual(len(self.bot.container_slots), 16)
+        sent = list(self.wire.sent)
+        with self.assertRaisesRegex(RuntimeError, "read-only"):
+            await self.bot.put_into_container(9, 0)
         self.assertEqual(self.wire.sent, sent)
 
     def saddle(self, *, count=1, net=70, item_id=SADDLE_ID):

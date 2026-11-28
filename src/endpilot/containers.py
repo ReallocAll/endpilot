@@ -85,6 +85,7 @@ _PACK_ANIMALS = ("minecraft:donkey", "minecraft:mule")
 _EQUIPMENT_ANIMALS = (_HORSE, *_PACK_ANIMALS)
 _HORSE_SLOT_COUNT = 2
 _PACK_ANIMAL_SLOT_COUNT = 16
+_PACK_ANIMAL_EQUIPMENT_SIZES = (1, _PACK_ANIMAL_SLOT_COUNT)
 _HORSE_EQUIP_CONTAINER = "HORSE_EQUIP_CONTAINER"
 # Canonical item registry names from the stock protocol 2225 horse slot declarations.
 _HORSE_SLOT_ITEMS = {
@@ -136,6 +137,26 @@ def _observed_entity_container(entities: Entities, actor: EntityState | None) ->
     if instance is None:
         return None
     return _EntityContainer(entities, actor.runtime_id, actor.entity_id, actor.actor_type, instance)
+
+
+def _declares_pack_animal_saddle(data) -> bool:
+    def compound_field(tag, key):
+        return tag[key] if isinstance(tag, nbt.CompoundTag) and key in tag else None
+
+    slots = compound_field(data, "slots")
+    if not isinstance(slots, nbt.ListTag) or len(slots) != 1:
+        return False
+    slot = slots[0]
+    number = compound_field(slot, "slotNumber")
+    accepted = compound_field(slot, "acceptedItems")
+    if (not isinstance(number, nbt.IntTag) or number.value != 0
+            or not isinstance(accepted, nbt.ListTag) or len(accepted) != 1):
+        return False
+    return all(
+        isinstance(name, nbt.StringTag) and name.value in _HORSE_SLOT_ITEMS[0]
+        for name in (compound_field(compound_field(slot, "item"), "Name"),
+                     compound_field(compound_field(accepted[0], "slotItem"), "Name"))
+    )
 
 
 _FURNACE_SLOTS = {
@@ -233,6 +254,8 @@ class Containers:
         self._owned_block_opening = False
         self._entity_opening = False
         self._entity_container: _EntityContainer | None = None
+        self._pack_animal_saddle = False
+        self._pack_animal_chested_before_contents: bool | None = None
         self._unsubscribe = packets.subscribe_raw(self._on_packet)
         subscribe_reader_end = getattr(packets, "subscribe_reader_end", None)
         self._unsubscribe_reader_end = (
@@ -284,6 +307,8 @@ class Containers:
         self._window_chest_pair_changed = False
         self._window_slot_count = None
         self._entity_container = None
+        self._pack_animal_saddle = False
+        self._pack_animal_chested_before_contents = None
         self._slots = None
         self._unconfirmed_transfer_slots.clear()
         self._anvil_origins.clear()
@@ -713,10 +738,12 @@ class Containers:
             return
         entity = self._entity_container
         if entity is not None:
-            if entity.actor_type in _PACK_ANIMALS and (
-                self._window_slot_count != _PACK_ANIMAL_SLOT_COUNT or not 1 <= index < _PACK_ANIMAL_SLOT_COUNT
-            ):
-                return
+            if entity.actor_type in _PACK_ANIMALS:
+                if index == 0:
+                    if not self._pack_animal_saddle or self._window_slot_count not in _PACK_ANIMAL_EQUIPMENT_SIZES:
+                        return
+                elif self._window_slot_count != _PACK_ANIMAL_SLOT_COUNT or not 1 <= index < _PACK_ANIMAL_SLOT_COUNT:
+                    return
             if entity.actor_type == _HORSE and (
                 self._window_slot_count != _HORSE_SLOT_COUNT or index not in _HORSE_SLOT_ITEMS
             ):
@@ -819,6 +846,8 @@ class Containers:
                     actor = self._entities._get_by_unique_id(window.entity_unique_id)
                     if actor is not None and actor.actor_type in _PACK_ANIMALS:
                         self._entity_container = _observed_entity_container(self._entities, actor)
+                        self._pack_animal_saddle = (self.packets.protocol.number == 2225
+                                                    and _declares_pack_animal_saddle(packet.data))
         elif raw.packet_id == b.SetActorDataPacket.ID:
             entity = self._entity_container
             if entity is None or entity.actor_type not in _PACK_ANIMALS or self.packets.protocol.number != 2225:
@@ -828,8 +857,13 @@ class Containers:
                 return
             bit = int(b.ActorFlags.CHESTED)
             word = _player_flag_words(packet.packed_items.data, b)[bit // 64]
-            if word is not None and not word & (1 << (bit % 64)):
-                # Keep the window observable. Only a new equipment window can bind it for writes again.
+            if word is None:
+                return
+            chested = bool(word & (1 << (bit % 64)))
+            if self._window_slot_count is None:
+                self._pack_animal_chested_before_contents = chested
+            elif chested != (self._window_slot_count == _PACK_ANIMAL_SLOT_COUNT):
+                # Keep the window readable until a fresh equipment announcement matches the new layout.
                 self._entity_container = None
         elif raw.packet_id == b.InventoryContentPacket.ID:
             packet = self.packets.protocol.decode(raw)
@@ -846,9 +880,15 @@ class Containers:
             elif window is not None and int(packet.inventory_id) == window.container_id:
                 count = len(packet.slots)
                 # The native equipment announcement has size zero with or without a chest.
-                if (self._entity_container is not None and self._entity_container.actor_type in _PACK_ANIMALS
-                        and count not in (1, _PACK_ANIMAL_SLOT_COUNT)):
-                    return
+                if self._entity_container is not None and self._entity_container.actor_type in _PACK_ANIMALS:
+                    if count not in _PACK_ANIMAL_EQUIPMENT_SIZES:
+                        return
+                    previous_width = self._window_slot_count
+                    reported_chested = self._pack_animal_chested_before_contents
+                    if ((previous_width is not None and previous_width != count)
+                            or (reported_chested is not None and reported_chested != (count == _PACK_ANIMAL_SLOT_COUNT))):
+                        self._entity_container = None
+                    self._pack_animal_chested_before_contents = None
                 before = (self._slots or {}) if self._slot_observers else None
                 if self._window_slot_count != count:
                     if (self._window_slot_count is not None and window.container_type == "CONTAINER"
@@ -1873,13 +1913,24 @@ class Containers:
         if not 1 <= amount <= 255:
             raise ValueError("item-stack request amount must be between 1 and 255")
         chest_slot, player_slot = (destination_slot, source_slot) if into_container else (source_slot, destination_slot)
+        pack_saddle = pack_animal and type(chest_slot) is int and chest_slot == 0
+        cargo = pack_animal and not pack_saddle
         if horse:
             if (type(chest_slot) is not int or chest_slot not in _HORSE_SLOT_ITEMS
                     or type(amount) is not int or amount != 1 or type(player_slot) is not int
                     or not 0 <= player_slot < _MAIN_INVENTORY_SIZE):
                 raise ValueError("horse transfers require one item between equipment slot 0 or 1 and a main inventory slot")
             strict_slot_count = _HORSE_SLOT_COUNT
-        elif pack_animal:
+        elif pack_saddle:
+            if _expected_slots is not None or _range_window_current is not None:
+                raise ValueError(f"{animal} saddle transfers require a single-item call")
+            if (type(amount) is not int or amount != 1 or type(player_slot) is not int
+                    or not 0 <= player_slot < _MAIN_INVENTORY_SIZE):
+                raise ValueError(f"{animal} saddle transfers require one item between equipment slot 0 and main inventory")
+            if not self._pack_animal_saddle or observed_slot_count not in _PACK_ANIMAL_EQUIPMENT_SIZES:
+                raise RuntimeError(f"the active {animal} window does not confirm a complete saddle layout")
+            strict_slot_count = observed_slot_count
+        elif cargo:
             if (type(chest_slot) is not int or not 1 <= chest_slot < _PACK_ANIMAL_SLOT_COUNT
                     or type(amount) is not int or type(player_slot) is not int
                     or not 0 <= player_slot < _MAIN_INVENTORY_SIZE):
@@ -1920,9 +1971,9 @@ class Containers:
                 if observed_slot_count != 27:
                     raise RuntimeError("the active shulker box has an unsupported slot count")
 
-        if horse:
+        if horse or pack_saddle:
             container_name = _HORSE_EQUIP_CONTAINER
-        elif pack_animal:
+        elif cargo:
             container_name = "LEVEL_ENTITY_CONTAINER"
         elif shulker or shulker_range:
             container_name = _SHULKER_CONTAINER
@@ -2008,20 +2059,20 @@ class Containers:
             strings_to_filter=[],
             strings_to_filter_origin=b.TextProcessingEventOrigin.UNKNOWN,
         )
-        source = original_chest = original_player = original_horse_item_name = None
+        source = original_chest = original_player = original_equipment_item_name = None
 
         def equipment_layout_is_known():
             return (self._equipment_layout_is_known(strict_slot_count)
                     and (not pack_animal or not self._window_close_requested))
 
-        def horse_source_name(item):
+        def equipment_source_name(item):
             if item is not None and int(item.id) != 0 and int(item.stack_size) == 1 and item.net_id_variant:
                 name = self._item_names.get(int(item.id))
-                if name in _HORSE_SLOT_ITEMS[chest_slot]:
+                if name in _HORSE_SLOT_ITEMS[chest_slot] and (not pack_saddle or _valid_transfer_stack(item)):
                     return name
 
         def prepare_request():
-            nonlocal source, original_chest, original_player, original_horse_item_name
+            nonlocal source, original_chest, original_player, original_equipment_item_name
             original_chest = self._slots.get(chest_slot)
             original_player = self.inventory.slots.get(player_slot)
             if into_container:
@@ -2038,7 +2089,7 @@ class Containers:
                 observed_destination = original_chest if into_container else original_player
                 if not equipment_layout_is_known() or not self._equipment_player_slot_is_known(player_slot, original_player):
                     raise RuntimeError(f"{animal} transfer requires observed {animal} equipment and main inventory slots")
-                if pack_animal:
+                if cargo:
                     if not _valid_transfer_stack(source) or not source.id or amount > source.stack_size:
                         raise ValueError(f"{animal} transfers require no more than the observed source stack")
                     if not _valid_transfer_stack(observed_destination):
@@ -2048,10 +2099,10 @@ class Containers:
                     if observed_destination.net_id_variant == source.net_id_variant:
                         raise RuntimeError(f"{animal} transfer requires distinct stack network IDs")
                 else:
-                    original_horse_item_name = horse_source_name(source)
-                    if original_horse_item_name is None:
+                    original_equipment_item_name = equipment_source_name(source)
+                    if original_equipment_item_name is None:
                         item_kind = "saddle" if chest_slot == 0 else "piece of horse armor"
-                        raise ValueError(f"horse transfer source must be one server-registered {item_kind}")
+                        raise ValueError(f"{animal} transfer source must be one server-registered {item_kind}")
                     if observed_destination is None or (observed_destination.id or observed_destination.stack_size
                                                         or observed_destination.net_id_variant):
                         raise ValueError(f"{animal} transfer destination must be an observed empty slot")
@@ -2235,7 +2286,9 @@ class Containers:
                 receipts = (_exchange_receipt(response, (container_name,), chest_slot),
                             _exchange_receipt(response, (player_name,), player_slot))
                 moved = confirmed_pack_animal_move(receipts)
-                confirmed = moved is not None
+                confirmed = moved is not None and (
+                    not pack_saddle or equipment_source_name(source) == original_equipment_item_name
+                )
             else:
                 def horse_receipt(name, index):
                     slots = [slot for container in response.containers or ()
@@ -2251,7 +2304,7 @@ class Containers:
                     return not count or (net_id is not None and int(net_id.raw_id) != 0)
 
                 receipts = (horse_receipt(container_name, chest_slot), horse_receipt(player_name, player_slot))
-                confirmed = (horse_source_name(source) == original_horse_item_name
+                confirmed = (equipment_source_name(source) == original_equipment_item_name
                              and receipt_matches(receipts[0], chest_slot, amount if into_container else 0)
                              and receipt_matches(receipts[1], player_slot, 0 if into_container else amount))
 
@@ -2276,7 +2329,7 @@ class Containers:
                         self._slots_updated.set()
                     if not _same_slot(known[1], corrected[1]):
                         self.inventory._set_slot(player_slot, corrected[1])
-                    if pack_animal and _on_range_confirmed is not None:
+                    if cargo and _on_range_confirmed is not None:
                         _on_range_confirmed(moved, receipts[0] if into_container else receipts[1])
                     self._notify_slot_changes(window, before)
                     return
@@ -2476,7 +2529,7 @@ class Containers:
                         own_request = self.inventory._pending_requests[request_id]
                         current_player = self.inventory.slots.get(player_slot)
                         if (not equipment_layout_is_known() or slots_unconfirmed()
-                                or (horse and horse_source_name(source) != original_horse_item_name)
+                                or ((horse or pack_saddle) and equipment_source_name(source) != original_equipment_item_name)
                                 or not _same_slot(original_chest, self._slots.get(chest_slot))
                                 or not _same_slot(original_player, current_player)
                                 or not self._equipment_player_slot_is_known(player_slot, current_player)

@@ -276,7 +276,7 @@ copper, or netherite horse armor for slot `1`. Equipment moves use the
 single-item calls. Horse windows that arrive outside a matching
 `open_entity_container` call support observation only.
 
-## Read donkey and mule equipment and storage
+## Move donkey and mule equipment and storage
 
 Stand near a tamed donkey or mule on foot with an empty main hand and submit
 `await bot.set_sneaking(True)`. Call `await bot.open_entity_container(animal.runtime_id)`
@@ -286,6 +286,14 @@ slot `0` for an animal without a chest, or the saddle slot and storage slots
 `1`–`15` for an animal with a chest. Wait for the current window's full snapshot each
 time it opens.
 
+With either complete layout, move a single registered saddle from an observed
+main inventory slot into the declared empty saddle slot with
+`await bot.put_into_container(player_slot, 0)`. Use
+`await bot.take_from_container(0, player_slot)` to remove it into a confirmed
+empty main inventory slot. The matching server verdict can arrive before the
+server reports the animal's saddle flag. Range transfers cover only cargo
+slots `1`–`15`.
+
 For a chested donkey or mule, request up to the observed source count with
 `await bot.take_from_container(cargo_slot, player_slot, count)` or
 `await bot.put_into_container(player_slot, cargo_slot, count)`. Cargo slots
@@ -294,11 +302,12 @@ Both slots must be observed. The destination can be empty or contain the same
 item type. The server decides whether the stacks can merge, including stacks
 with custom names, and can move fewer items when capacity is limited. Both
 calls return the matching server verdict. Check its two slot counts for the
-actual move. Slot `0` is available for observation.
+actual move.
 
-When the server reports that a donkey or mule has lost its chest, the current
-window becomes read-only. Reopen the window and wait for complete contents
-before moving cargo again.
+When the server reports a chest state that conflicts with the open layout,
+the current window becomes read-only. Reopen it and wait for complete contents
+before moving items again. Repeated unchested reports leave an open one-slot
+equipment window available for saddle transfers.
 
 Use `await bot.close_container()` to wait for the server to confirm closure.
 
