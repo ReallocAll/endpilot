@@ -879,7 +879,7 @@ async def main(bot):
     notifications = []
     def report(project, event):
         notifications.append(project(event))
-        if len(notifications) == 6:
+        if len(notifications) == 8:
             delivered.set()
 
     stop_sound = bot.subscribe_sound(lambda event: report(sound, event), name='fixture.pop', kind='play')
@@ -888,10 +888,13 @@ async def main(bot):
     stop_tuning = bot.subscribe_block_events(lambda event: report(block, event), kind='note_tuning')
     stop_level_sound = bot.subscribe_sound(lambda event: report(level_sound, event), kind='level_event')
     stop_level_particle = bot.subscribe_particle(lambda event: report(level_particle, event), name='particle_explosion')
+    stop_bubble = bot.subscribe_particle(lambda event: report(level_particle, event), name='bubble')
+    stop_smoke = bot.subscribe_particle(lambda event: report(level_particle, event), name='smoke')
     waits = asyncio.gather(bot.wait_for_sound('fixture.pop', kind='play'), bot.wait_for_particle('fixture.flame'),
                            bot.wait_for_block_event(kind='note'), bot.wait_for_block_event(kind='note_tuning'),
                            bot.wait_for_sound('sound_anvil_use', kind='level_event'),
-                           bot.wait_for_particle('particle_explosion'))
+                           bot.wait_for_particle('particle_explosion'), bot.wait_for_particle('bubble'),
+                           bot.wait_for_particle('smoke'))
     await asyncio.sleep(0)
     bot.get_tick()   # Wait for admission of preceding requests before triggering the fixture.
     print('feedback ready')
@@ -903,8 +906,10 @@ async def main(bot):
     stop_tuning()
     stop_level_sound()
     stop_level_particle()
+    stop_bubble()
+    stop_smoke()
     return {'waits': [sound(results[0]), particle(results[1]), block(results[2]), block(results[3])],
-            'level_waits': [level_sound(results[4]), level_particle(results[5])], 'notifications': notifications}
+            'level_waits': [level_sound(results[4]), *map(level_particle, results[5:])], 'notifications': notifications}
 """)
         await self.wait_for(run, lambda status: "feedback ready" in self.text(status))
         b = self.bot.protocol.binding
@@ -918,7 +923,9 @@ async def main(bot):
         tuning = RawPacket(26, bytes.fromhex("05b803222a04"))
         anvil = RawPacket(25, bytes.fromhex("fa0f0000204100005c430000004100"))
         explosion = self.bot.protocol.encode(b.LevelEventPacket(event_id=2025, pos=spot, data=-23))
-        self.wire.incoming.put_nowait(write_batch((note, tuning, anvil, explosion)))
+        masked = tuple(self.bot.protocol.encode(b.LevelEventPacket(event_id=event_id, pos=spot, data=data))
+                       for event_id, data in ((0x4001, -17), (0x405A, 21), (0x4005, -2147483648)))
+        self.wire.incoming.put_nowait(write_batch((note, tuning, anvil, explosion, *masked)))
         status = await self.completed(run)
         self.assertEqual(status["state"], "succeeded", status)
         expected = [["fixture.pop", [1, 100, 2], 0.75, 1.25, 3],
@@ -926,7 +933,9 @@ async def main(bot):
                     ["note", [-3, 220, 17], 9, None, 21, 5385, "note.skeleton", None, None],
                     ["note_tuning", [-3, 220, 17], None, 2, 21, None, "note.skeleton", 21, 2]]
         levels = [["level_event", "sound_anvil_use", [10, 220, 8], 0, 1021, 0, None, None],
-                  ["particle_explosion", [1, 100, 2], 0, 2025, -23, None, None, None]]
+                  ["particle_explosion", [1, 100, 2], 0, 2025, -23, None, None, None],
+                  ["bubble", [1, 100, 2], 0, 16385, -17, None, None, None],
+                  ["smoke", [1, 100, 2], 0, 16389, -2147483648, None, None, None]]
         self.assertEqual(status["result"], {"waits": expected, "level_waits": levels,
                                              "notifications": expected + levels})
 

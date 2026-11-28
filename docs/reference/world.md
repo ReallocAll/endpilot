@@ -499,6 +499,14 @@ signed `data`, and floating-point position. Level event sounds have
 waits and callbacks. Unknown IDs and control events produce no sound or
 particle observation. Separate effect packets each produce their own event.
 
+Protocol 2225 also classifies the legacy `LevelEventPacket` IDs formed by
+combining `0x4000` with a known particle type. Use
+`await bot.wait_for_particle("bubble")` for ID `16385` or
+`await bot.wait_for_particle("smoke")` for ID `16389`. The ordinary event
+`2015` still uses `"particle_bubble"`. These legacy names come from the
+protocol 2225 Bedrock particle type catalog. The empty marker and unknown or
+ambiguous type IDs produce no observation.
+
 `await bot.wait_for_block_event(position, kind="chest_open")` can filter by
 position and kind. Supported feedback includes raw block events, note sounds,
 chest lid changes, piston arm states and start, progress and end of cracking.

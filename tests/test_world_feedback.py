@@ -168,6 +168,49 @@ class WorldFeedbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((event.name, event.event_id, event.data), ("particle_explosion", 2025, 4))
         self.assertEqual((ordered[3].kind, ordered[3].event_id, ordered[3].data), ("level", None, -1))
 
+    async def test_masked_particles_keep_names_wire_fields_and_dimension(self):
+        b = self.b
+        position = (-1.5, 220.25, 4.5)
+        pos = b.Vec3(x=position[0], y=position[1], z=position[2])
+        seen, bubbles, non_particles, sent = [], [], [], []
+        self.bot.subscribe_particle(seen.append)
+        self.bot.subscribe_particle(bubbles.append, name="bubble")
+        self.bot.subscribe_sound(non_particles.append)
+        self.bot.subscribe_block_events(non_particles.append)
+        self.addCleanup(self.bot.packets.subscribe_sent(sent.append))
+
+        async with asyncio.TaskGroup() as group:
+            bubble = group.create_task(self.bot.wait_for_particle("bubble", timeout=1))
+            smoke = group.create_task(self.bot.wait_for_particle("smoke", timeout=1))
+            marker = group.create_task(self.bot.packets.wait_for_packet(b.SetTimePacket.ID, timeout=1))
+            await asyncio.sleep(0)
+            ignored = (3001, 3002, 3500, 0x3FFF, 0x4000, 0x4018, 0x405A, 0x406A, 0xC005, -16379)
+            self.push(*(b.LevelEventPacket(event_id=event_id, pos=pos) for event_id in ignored),
+                      b.LevelEventGenericPacket(event_id=0x4005),
+                      b.LevelEventPacket(event_id=2015, pos=pos, data=6), b.SetTimePacket(time=22))
+            await marker
+            self.assertFalse(bubble.done() or smoke.done())
+            self.assertEqual([event.name for event in seen], ["particle_bubble"])
+            self.assertEqual(bubbles, [])
+
+            native = (
+                b.LevelEventPacket(event_id=0x4001, pos=pos, data=-17),
+                b.LevelEventPacket(event_id=0x4005, pos=pos, data=-2147483648),
+                b.LevelEventPacket(event_id=0x4069, pos=pos, data=21),
+                b.LevelEventPacket(event_id=0x4001, pos=pos, data=7),
+            )
+            self.push(native[0], b.ChangeDimensionPacket(dimension_id=1, pos=pos), *native[1:])
+
+        self.assertEqual([event.packet for event in seen[1:]], list(native))
+        self.assertEqual([(event.name, event.event_id, event.data, event.dimension_id) for event in seen],
+                         [("particle_bubble", 2015, 6, 0), ("bubble", 16385, -17, 0),
+                          ("smoke", 16389, -2147483648, 1), ("iceballbreak", 16489, 21, 1),
+                          ("bubble", 16385, 7, 1)])
+        self.assertEqual([event.position for event in seen], [position] * 5)
+        self.assertEqual(bubbles, [seen[1], seen[4]])
+        self.assertEqual((bubble.result(), smoke.result()), (seen[1], seen[2]))
+        self.assertEqual(non_particles + sent, [])
+
     async def test_classified_level_events_are_only_added_for_protocol_2225(self):
         await self.bot.close()
         self.bot = Bot("OlderFeedbackObserver", protocol=2193)
@@ -180,7 +223,7 @@ class WorldFeedbackTests(unittest.IsolatedAsyncioTestCase):
         spawn = self.b.SpawnParticleEffectPacket(effect_name="fixture.done")
         pending = asyncio.create_task(self.bot.wait_for_particle("fixture.done", timeout=1))
         await asyncio.sleep(0)
-        self.push(self.b.LevelEventPacket(event_id=1005), self.b.LevelEventPacket(event_id=2025), spawn)
+        self.push(*(self.b.LevelEventPacket(event_id=event_id) for event_id in (1005, 2025, 0x4001, 0x4005)), spawn)
         self.assertEqual((await pending).packet, spawn)
         self.assertEqual([event.packet for event in particles], [spawn])
         self.assertEqual(sounds, [])
