@@ -580,6 +580,57 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/shell run test:probe g", "g", ())
         query("/shell run shared g", "g", ("guard",))
 
+    async def test_position_parameters_consume_three_complete_words_per_position(self):
+        packet = self.b.AvailableCommandsPacket
+        position, block_position = 0x00100041, 0x00100040
+        first, second, label = 0x00300000, 0x00300001, 0x00300002
+        await self.join(packet(
+            enum_values=("map", "mark", "merge", "area~name"),
+            enums=[packet.EnumData(name="First", values=(0, 1)), packet.EnumData(name="Second", values=(1, 2)),
+                   packet.EnumData(name="Label", values=(3,))],
+            commands=[
+                packet.CommandData(name="region", alias_enum=-1, overloads=[
+                    self.overload(position, block_position, first),
+                    self.overload(position, block_position, second),
+                ]),
+                packet.CommandData(name="lookup", alias_enum=-1, overloads=[self.overload(label, first)]),
+            ],
+        ))
+
+        def query(text, active, expected):
+            with self.subTest(text=text):
+                sent = list(self.wire.sent)
+                self.assertEqual(self.bot.complete_command(text), expected)
+                self.assertEqual(self.bot.complete_command_with_span(text),
+                                 CommandCompletion(len(text) - len(active), len(text), expected))
+                self.assertEqual(self.wire.sent, sent)
+
+        candidates = ("map", "mark", "merge")
+        query("\t /region 1 -2.5 +3.125 0 ~-64 ~ m", "m", candidates)
+        query("/region ~ ~-0.25 ~1.75 0 64 2 ma", "ma", ("map", "mark"))
+        query("/region ^ ^0.5 ^-0.25 1 ~0 ~ m", "m", candidates)
+        query("/region 0 0 0 ^0.5 ^ ^ m", "m", candidates)
+        query("/region 0 0 0 ~0.5 ~ 8.5 m", "m", candidates)
+        query("/region -.5 2 3. ^.5 ^ ^ m", "m", candidates)
+        query("/region ~.5 ~ ~ 0 0 ~.25 m", "m", candidates)
+        query("/region ~ ~ ~ 1 64 2\t", "", candidates)
+        query("/region ~1~2 ~3 0~~m", "m", candidates)
+        query("/region ~~~^^^1ma", "ma", ("map", "mark"))
+        query("/region +.5 0 0 ~ ~1~m", "m", candidates)
+        query("/lookup area~n", "area~n", ("area~name",))
+        query("/lookup area~name m", "m", ("map", "mark"))
+        for arguments, active in (
+            ("~ ~ ~ 1 64 2", "2"), ("~ ~ ~ 1 64m", "64m"), ("1 2 0 ~ ~ m", "m"),
+            ('"1" 2 3 0 ~ ~ m', "m"), ('1 2 3 0 "~" ~ m', "m"),
+            ("^ ^0.5 ~ 0 ~ ~ m", "m"), ("~ ~ ^ 0 ~ ~ m", "m"),
+            ("0 0 0 ^ ~ ^ m", "m"), ("0 0 0 ^ 64 ^ m", "m"),
+            (".5 2 3 0 ~ ~ m", "m"), ("1 2 3 .5 ~ ~ m", "m"), ("1 2 3 0 ~1e0 ~ m", "m"),
+            ("+. 2 3 0~~m", "0~~m"), ("1+2+3 0~~m", "0~~m"), ("~1~2~3 0 64 2m", "2m"),
+            ("~1~2~3 0~~", "0~~"), ("~1~2~3 0~^m", "0~^m"),
+            ("NaN 2 3 0 ~ ~ m", "m"), ("1 2 3e1 0 ~ ~ m", "m"),
+        ):
+            query(f"/region {arguments}", active, ())
+
     async def test_soft_enum_updates_follow_catalog_and_spawn_in_wire_order(self):
         packet = self.b.AvailableCommandsPacket
         enum_name = "ScoreboardObjectives"

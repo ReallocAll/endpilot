@@ -31,6 +31,9 @@ _COMMAND_BLOCK_MODES = dict(_COMMAND_BLOCK_TYPES.values())
 _LITERAL_PLAYER_NAME = re.compile(r"[A-Za-z0-9_]+(?: +[A-Za-z0-9_]+)*")
 _COMMAND_WORD = re.compile(r"\S+")
 _TARGET_SYMBOLS = (0x00100008, 0x0010000A)
+_POSITION_SYMBOLS = (0x00100040, 0x00100041)
+_DECIMAL_COORDINATE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
+_COORDINATE_EXPONENT = re.compile(r"[eE][+-]?[0-9]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,11 +60,12 @@ class CommandCompletion:
     tokens: tuple[str, ...]
 
 
-# A parameter refers to an enum or represents a target. None also accepts a
-# plain literal name where the existing positional grammar supports one.
+# A parameter refers to an enum, target, or three-word position. None also
+# accepts a plain literal name where the existing positional grammar supports one.
 type _EnumRef = tuple[str, ...] | int
-type _CompletionRef = _EnumRef | Literal["@s"] | None
+type _CompletionRef = _EnumRef | Literal["@s", "position"] | None
 type _CompletionPrefix = tuple[_CompletionRef, ...]
+type _WordPosition = tuple[int, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,36 +99,59 @@ class _CommandAdvertisement:
             return argument == "@s"
         return argument in self.enum_values(ref)
 
-    def complete_chained(
-        self, name: str, words: list[str], first_argument: int, prefix: str,
-    ) -> tuple[list[str], set[int]]:
+    def complete_parameters(
+        self, parameters: _CompletionPrefix, words: list[str], start: _WordPosition, prefix: str,
+        prefix_start: int, matches: dict[int, list[str]],
+    ) -> _WordPosition | None:
+        position, offset = start
         end = len(words)
-        matches = []
+        for ref in parameters:
+            if ref == "position":
+                consumed = _consume_position(words, prefix, position, offset)
+                if consumed is None:
+                    return None
+                position, offset = consumed
+                continue
+            if position == end:
+                active = prefix[offset:]
+                candidates = [value for value in self.enum_values(ref) if value.startswith(active)]
+                if candidates:
+                    matches.setdefault(prefix_start + offset, []).extend(candidates)
+                return None
+            if not self.matches_argument(ref, words[position][offset:]):
+                return None
+            position += 1
+            offset = 0
+        return position, offset
+
+    def complete_chained(
+        self, name: str, words: list[str], first_argument: _WordPosition, prefix: str,
+        prefix_start: int, matches: dict[int, list[str]],
+    ) -> set[_WordPosition]:
+        end = len(words)
         embedded = set()
         for groups in self.chained_overloads.get(name, ()):
             pending = [(first_argument, overload) for group in reversed(groups) for overload in reversed(groups[group])]
             reached = {(first_argument, group) for group in groups}
             while pending:
                 start, overload = pending.pop()
-                for position, ref in enumerate(overload.parameters, start):
-                    if position == end:
-                        matches.extend(value for value in self.enum_values(ref) if value.startswith(prefix))
-                        break
-                    if not self.matches_argument(ref, words[position]):
-                        break
-                else:
-                    position = start + len(overload.parameters)
-                    continuation = overload.continuation
-                    if isinstance(continuation, int):
-                        state = (position, continuation)
-                        if state not in reached and continuation in groups:
-                            reached.add(state)
-                            pending.extend((position, branch) for branch in reversed(groups[continuation]))
-                    elif continuation == "command":
-                        if position == end and position not in embedded and not prefix.startswith("/"):
-                            matches.extend(_command_names(self.catalog, prefix))
-                        embedded.add(position)
-        return matches, embedded
+                position = self.complete_parameters(overload.parameters, words, start, prefix, prefix_start, matches)
+                if position is None:
+                    continue
+                continuation = overload.continuation
+                if isinstance(continuation, int):
+                    state = (position, continuation)
+                    if state not in reached and continuation in groups:
+                        reached.add(state)
+                        pending.extend((position, branch) for branch in reversed(groups[continuation]))
+                elif continuation == "command":
+                    index, offset = position
+                    if index == end and position not in embedded and not prefix.startswith("/", offset):
+                        names = _command_names(self.catalog, prefix[offset:])
+                        if names:
+                            matches.setdefault(prefix_start + offset, []).extend(names)
+                    embedded.add(position)
+        return embedded
 
     def complete_quoted_scoreboard_target(
         self, name: str, text: str, category: str, action: str, target_start: int, player_names: Iterable[str],
@@ -161,11 +188,12 @@ class _CommandAdvertisement:
         return CommandCompletion(end - len(prefix), end, values)
 
     def complete_arguments(
-        self, name: str, text: str, spans: list[re.Match[str]], words: list[str], command_at: int,
+        self, name: str, text: str, spans: list[re.Match[str]], words: list[str], command_at: _WordPosition,
         prefix: str, player_names: Iterable[str],
-    ) -> tuple[CommandCompletion, set[int]]:
+    ) -> tuple[CommandCompletion, set[_WordPosition]]:
         end = len(text)
-        first = command_at + 1
+        command_word, _ = command_at
+        first = command_word + 1
         count = len(words) - first
         if count >= 2 and first + 2 < len(spans):
             quoted = self.complete_quoted_scoreboard_target(
@@ -175,30 +203,26 @@ class _CommandAdvertisement:
                 return quoted, set()
 
         start = end - len(prefix)
-        matches = []
+        matches: dict[int, list[str]] = {}
         for overload in self.overloads.get(name, ()):
-            if count >= len(overload):
-                continue
-            values = self.enum_values(overload[count])
-            if values and all(
-                self.matches_argument(overload[offset], words[first + offset]) for offset in range(count)
-            ):
-                matches.extend(value for value in values if value.startswith(prefix))
+            self.complete_parameters(overload, words, (first, 0), prefix, start, matches)
         if name in self.player_target_commands:
-            target_start = spans[command_at].end()
+            target_start = spans[command_word].end()
             while target_start < end and text[target_start] in " \t":
                 target_start += 1
             if text.startswith('"', target_start) and text.find('"', target_start + 1) < 0:
-                if not matches or target_start == start:
-                    start = target_start
-                    matches.extend(_player_tokens(text[target_start + 1:], player_names))
+                if not matches or target_start == next(iter(matches)):
+                    names = _player_tokens(text[target_start + 1:], player_names)
+                    matches.setdefault(target_start, []).extend(names)
+                    if target_start != start:
+                        return CommandCompletion(target_start, end, tuple(dict.fromkeys(matches[target_start]))), set()
             elif count == 0 and target_start == start:
-                matches.extend(_player_tokens(prefix, player_names))
-        embedded = set()
-        if start == end - len(prefix):
-            chained, embedded = self.complete_chained(name, words, first, prefix)
-            matches.extend(chained)
-        return CommandCompletion(start, end, tuple(dict.fromkeys(matches))), embedded
+                names = tuple(_player_tokens(prefix, player_names))
+                if names:
+                    matches.setdefault(start, []).extend(names)
+        embedded = self.complete_chained(name, words, (first, 0), prefix, start, matches)
+        start = next(iter(matches), start)
+        return CommandCompletion(start, end, tuple(dict.fromkeys(matches.get(start, ())))), embedded
 
     def update_soft_enum(self, packet, update_type) -> None:
         name, operation = packet.enum_name, packet.type
@@ -228,6 +252,47 @@ def _parameter_enum(symbol: int, hard_enums: tuple[tuple[str, ...], ...], soft_e
     return None
 
 
+def _consume_position(words: list[str], prefix: str, position: int, offset: int) -> _WordPosition | None:
+    end = len(words)
+    word = words[position] if position < end else prefix
+    if offset == len(word):
+        return None
+    local = word[offset] == "^"
+    for axis in range(3):
+        if offset == len(word):
+            if position == end:
+                return None
+            position += 1
+            offset = 0
+            word = words[position] if position < end else prefix
+            if not word:
+                return None
+        marker = word[offset]
+        marked = marker in "~^"
+        if (marker == "^") != local or marker == ".":
+            return None
+        if marked:
+            offset += 1
+        number = _DECIMAL_COORDINATE.match(word, offset)
+        if number is not None:
+            offset = number.end()
+        elif not marked or (offset < len(word) and word[offset] in "+-.0123456789"):
+            return None
+        if offset < len(word):
+            following = word[offset]
+            if _COORDINATE_EXPONENT.match(word, offset):
+                return None
+            if axis < 2 and following not in "~^":
+                return None
+            if axis == 2 and following not in "~^" and (not marked or following in '+-.0123456789"\''):
+                return None
+    if offset < len(word):
+        return position, offset
+    if position < end:
+        return position + 1, 0
+    return None  # The final axis is still the active word.
+
+
 def _completion_prefix(params, hard_enums: tuple[tuple[str, ...], ...], soft_enum_count: int) -> _CompletionPrefix:
     result = []
     for param in params:
@@ -237,6 +302,8 @@ def _completion_prefix(params, hard_enums: tuple[tuple[str, ...], ...], soft_enu
             result.append(None)
         elif param.parse_symbol in _TARGET_SYMBOLS:
             result.append("@s")
+        elif param.parse_symbol in _POSITION_SYMBOLS:
+            result.append("position")
         else:
             # Later parameters cannot be reached through an unsupported parameter.
             break
@@ -277,6 +344,9 @@ def _chained_groups(packet, record, hard_enums, soft_enum_count: int) -> _Chaine
                     continue
                 if symbol in _TARGET_SYMBOLS:
                     parameters.append("@s")
+                    continue
+                if symbol in _POSITION_SYMBOLS:
+                    parameters.append("position")
                     continue
                 if position == len(rest) - 1:
                     if symbol & 0xFFF00000 == 0x08100000:
@@ -489,7 +559,7 @@ class Commands:
             prefix = words.pop()
         else:
             prefix = ""
-        command_at = 0
+        command_at = (0, 0)
         name = words[0].removeprefix("/")
         names = tuple(player_names)
         matches = {}
@@ -503,9 +573,10 @@ class Commands:
                 break
             # The matched overload consumed at least one argument before this slot.
             command_at, = embedded
-            if command_at == len(words):
+            command_word, offset = command_at
+            if command_word == len(words):
                 break
-            name = words[command_at]
+            name = words[command_word][offset:]
             if name.startswith("/") or name not in advertisement.unique_command_names:
                 break
         return CommandCompletion(start, end, tuple(matches))

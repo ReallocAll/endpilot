@@ -86,9 +86,13 @@ relationships and enum parameters. On a server that advertises `/execute`,
 advertised command names. After an unambiguous advertised command name or
 alias and a separator, completion continues with that command's arguments.
 For example, `/execute run scoreboard players set "Dm P` can return `"Dm Peer"`
-and replace the quoted target in the original text. Completion stops along a
-branch when an earlier argument requires unsupported parsing, such as coordinates
-or a selector with filters.
+and replace the quoted target in the original text.
+
+For advertised position parameters, completion continues after all three
+coordinate components. Both `/execute positioned ~ ~ ~ r` and
+`/execute positioned ~~~r` can return `rotated` and `run`. In either form,
+the replacement covers `r`. Completion stops along a branch when an earlier
+argument requires unsupported parsing, such as a selector with filters.
 
 A complete, unquoted `@s` followed by a separator can fill an advertised target
 argument before the position being completed. For example, `/execute as @s r`
