@@ -166,6 +166,24 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
             ("cfg start ", ()),
             ("cfg Star ", ()),
             ("cfg anything ", ()),
+            ("cfg 5 h", ("hidden",)),
+            ("cfg 0 h", ("hidden",)),
+            ("cfg -0 h", ("hidden",)),
+            ("cfg 0005 h", ("hidden",)),
+            ("cfg " + "0" * 4500 + "5 h", ("hidden",)),
+            ("cfg 2147483647 h", ("hidden",)),
+            ("cfg -2147483648 h", ("hidden",)),
+            ("cfg 5", ()),
+            ("cfg -", ()),
+            ("cfg +5 h", ()),
+            ("cfg 2147483648 h", ()),
+            ("cfg -2147483649 h", ()),
+            ("cfg 5.0 h", ()),
+            ("cfg 5e0 h", ()),
+            ("cfg ５ h", ()),
+            ('cfg "5" h', ()),
+            ("cfg ~5 h", ()),
+            ("cfg - 5 h", ()),
             ("cfg postfix ", ()),
             ("cfg confirm ", ()),
             ("cfg Start fast confirm ", ()),
@@ -457,7 +475,7 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         packet = b.AvailableCommandsPacket
         names = ("route", "pick", "phantom", "finish", "loop", "stop", "opaque", "hidden", "speak")
         hard = {name: 0x00300000 + index for index, name in enumerate(names)}
-        soft, embedded, target = 0x04100000, 0x0010005A, 0x00100008
+        soft, embedded, target, integer = 0x04100000, 0x0010005A, 0x00100008, 0x00100001
 
         def group(name, members):
             return packet.ChainedSubcommandData(name=name, values=[
@@ -478,6 +496,7 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
                 self.overload(hard["pick"], soft, chain["next"], chaining=True),
                 self.overload(hard["stop"], chain["decoy"], chaining=True),
                 self.overload(hard["opaque"], target, chain["next"], chaining=True),
+                self.overload(hard["opaque"], target, integer, chain["next"], chaining=True),
                 self.overload(hard["phantom"], embedded, chaining=True),
                 self.overload(hard["finish"], embedded, chaining=True),
                 self.overload(hard["loop"], chain["next"], chaining=True),
@@ -513,6 +532,10 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("nav pick ridge " + "loop " * 1500 + "f", "f", ("finish",))
         query("nav opaque @s f", "f", ("finish",))
         query("nav opaque @s", "@s", ())
+        query("nav opaque @s -2147483648 f", "f", ("finish",))
+        query("nav opaque @s -2147483649 f", "f", ())
+        query("nav opaque @s -5 finish s", "s", ("say", "speak"))
+        query("nav opaque @s 5", "5", ())
         for text in ("nav ph", "nav h", "unlinked pick ri", "nav stop h", "nav opaque @a[ f",
                      "nav opaque @s[ f", "nav opaque @sx f", 'nav opaque "@s" f', "nav pick @s f",
                      "nav opaque Player f", "nav pick unknown f", "nav finish say x"):
@@ -685,7 +708,7 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_position_parameters_consume_three_complete_words_per_position(self):
         packet = self.b.AvailableCommandsPacket
-        position, block_position = 0x00100041, 0x00100040
+        position, block_position, float_value, wildcard_integer = 0x00100041, 0x00100040, 0x00100002, 0x00100005
         first, second, label = 0x00300000, 0x00300001, 0x00300002
         await self.join(packet(
             enum_values=("map", "mark", "merge", "area~name"),
@@ -697,6 +720,8 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
                     self.overload(position, block_position, second),
                 ]),
                 packet.CommandData(name="lookup", alias_enum=-1, overloads=[self.overload(label, first)]),
+                packet.CommandData(name="floatvalue", alias_enum=-1, overloads=[self.overload(float_value, first)]),
+                packet.CommandData(name="wildcard", alias_enum=-1, overloads=[self.overload(wildcard_integer, first)]),
             ],
         ))
 
@@ -722,6 +747,8 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/region +.5 0 0 ~ ~1~m", "m", candidates)
         query("/lookup area~n", "area~n", ("area~name",))
         query("/lookup area~name m", "m", ("map", "mark"))
+        query("/floatvalue 5 m", "m", ())
+        query("/wildcard 5 m", "m", ())
         for arguments, active in (
             ("~ ~ ~ 1 64 2", "2"), ("~ ~ ~ 1 64m", "64m"), ("1 2 0 ~ ~ m", "m"),
             ('"1" 2 3 0 ~ ~ m', "m"), ('1 2 3 0 "~" ~ m', "m"),

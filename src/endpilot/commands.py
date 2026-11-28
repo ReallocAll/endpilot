@@ -31,6 +31,8 @@ _COMMAND_BLOCK_MODES = dict(_COMMAND_BLOCK_TYPES.values())
 _LITERAL_PLAYER_NAME = re.compile(r"[A-Za-z0-9_]+(?: +[A-Za-z0-9_]+)*")
 _COMMAND_WORD = re.compile(r"\S+")
 _TARGET_SYMBOLS = (0x00100008, 0x0010000A)
+_INTEGER_SYMBOL = 0x00100001
+_INTEGER_ARGUMENT = re.compile(r"-?[0-9]+")
 _BARE_ENTITY_SELECTORS = frozenset(("@s", "@p", "@r", "@a", "@e"))
 _SELECTOR_TYPE_FILTER = r"type *= *([a-z0-9_.-]+(?::[a-z0-9_./-]+)?)"
 _SELECTOR_TAG_FILTER = r"tag *= *[A-Za-z0-9_]+"
@@ -70,7 +72,7 @@ class CommandCompletion:
 # A parameter refers to an enum, target, or three-word position. None also
 # accepts a plain literal name where the existing positional grammar supports one.
 type _EnumRef = tuple[str, ...] | int
-type _CompletionRef = _EnumRef | Literal["@s", "entity-selector", "position"] | None
+type _CompletionRef = _EnumRef | Literal["@s", "entity-selector", "integer", "position"] | None
 type _CompletionPrefix = tuple[_CompletionRef, ...]
 type _WordPosition = tuple[int, int]
 
@@ -105,6 +107,8 @@ class _CommandAdvertisement:
             return argument == "@s" or all(character.isalnum() or character == "_" for character in argument)
         if ref == "@s":
             return argument == "@s"
+        if ref == "integer":
+            return _matches_integer_argument(argument)
         return argument in self.enum_values(ref)
 
     def complete_parameters(
@@ -256,7 +260,13 @@ class _CommandAdvertisement:
             self.soft_enums[index] = (name, updated)
 
 
-def _parameter_enum(symbol: int, hard_enums: tuple[tuple[str, ...], ...], soft_enum_count: int) -> _EnumRef | None:
+def _parameter_ref(symbol: int, hard_enums: tuple[tuple[str, ...], ...], soft_enum_count: int) -> _CompletionRef:
+    if symbol == _INTEGER_SYMBOL:
+        return "integer"
+    if symbol in _TARGET_SYMBOLS:
+        return "@s"
+    if symbol in _POSITION_SYMBOLS:
+        return "position"
     # Command registry enum symbols use the low 20 bits for the index.
     kind, index = symbol & 0xFFF00000, symbol & 0xFFFFF
     if kind == 0x00300000 and index < len(hard_enums):
@@ -264,6 +274,15 @@ def _parameter_enum(symbol: int, hard_enums: tuple[tuple[str, ...], ...], soft_e
     if kind == 0x04100000 and index < soft_enum_count:
         return index
     return None
+
+
+def _matches_integer_argument(argument: str) -> bool:
+    if _INTEGER_ARGUMENT.fullmatch(argument) is None:
+        return False
+    # Compare the significant digits to the signed 32-bit limit without converting a long input.
+    digits = argument.removeprefix("-").lstrip("0")
+    limit = "2147483648" if argument.startswith("-") else "2147483647"
+    return len(digits) < len(limit) or (len(digits) == len(limit) and digits <= limit)
 
 
 def _consume_entity_selector(
@@ -336,14 +355,10 @@ def _consume_position(words: list[str], prefix: str, position: int, offset: int)
 def _completion_prefix(params, hard_enums: tuple[tuple[str, ...], ...], soft_enum_count: int) -> _CompletionPrefix:
     result = []
     for param in params:
-        if (ref := _parameter_enum(param.parse_symbol, hard_enums, soft_enum_count)) is not None:
-            result.append(ref)
-        elif param.parse_symbol == 0x0010000A and not param.optional:
+        if param.parse_symbol == 0x0010000A and not param.optional:
             result.append(None)
-        elif param.parse_symbol in _TARGET_SYMBOLS:
-            result.append("@s")
-        elif param.parse_symbol in _POSITION_SYMBOLS:
-            result.append("position")
+        elif (ref := _parameter_ref(param.parse_symbol, hard_enums, soft_enum_count)) is not None:
+            result.append(ref)
         else:
             # Later parameters cannot be reached through an unsupported parameter.
             break
@@ -370,7 +385,7 @@ def _chained_groups(packet, record, hard_enums, soft_enum_count: int) -> _Chaine
                 continue
             first, *rest = overload.params
             symbol = first.parse_symbol
-            enum_values = _parameter_enum(symbol, hard_enums, soft_enum_count)
+            enum_values = _parameter_ref(symbol, hard_enums, soft_enum_count)
             if first.optional or not isinstance(enum_values, tuple):
                 continue
             allowed = by_enum.get(symbol & 0xFFFFF, ())
@@ -381,14 +396,8 @@ def _chained_groups(packet, record, hard_enums, soft_enum_count: int) -> _Chaine
             continuation = None
             for position, param in enumerate(rest):
                 symbol = param.parse_symbol
-                if (ref := _parameter_enum(symbol, hard_enums, soft_enum_count)) is not None:
+                if (ref := _parameter_ref(symbol, hard_enums, soft_enum_count)) is not None:
                     parameters.append(ref)
-                    continue
-                if symbol in _TARGET_SYMBOLS:
-                    parameters.append("@s")
-                    continue
-                if symbol in _POSITION_SYMBOLS:
-                    parameters.append("position")
                     continue
                 if position == len(rest) - 1:
                     if symbol & 0xFFF00000 == 0x08100000:

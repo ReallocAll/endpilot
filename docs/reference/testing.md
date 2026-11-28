@@ -63,6 +63,12 @@ enums, including optional enum parameters. Earlier positions must match their
 advertised parameter in the same overload. Trailing whitespace starts a new
 token outside an open player target quote.
 
+An advertised `Int` accepts a complete signed 32-bit decimal word with an
+optional leading minus, followed by a separator. For example,
+`/replaceitem block 6 215 8 slot.container 5 minecraft:diamond_pick` completes
+the item name after the slot number. The same applies inside `/execute run`.
+Integer arguments themselves have no generated candidates.
+
 When the catalog advertises the standard `/tell` target, the first argument
 also completes ordinary names from the current server player list. The same
 applies to `/w` and `/msg` when they are advertised as aliases of `/tell`.
