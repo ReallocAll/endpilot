@@ -138,9 +138,9 @@ the required evidence, wait for fresh descriptions of affected slots before
 retrying. A timeout or cancellation after submission can still be followed by
 a server verdict.
 
-## Move items through the workbench or chest cursor
+## Move items through the cursor
 
-With a protocol 2225 crafting table or ordinary chest window open, call
+With a protocol 2225 crafting table, ordinary chest or personal inventory window open, call
 `await bot.take_inventory_to_cursor(12)` to pick up the entire observed stack
 in main inventory slot 12. The current window must have reported an empty
 cursor, and the source needs a known stack network ID.
@@ -189,9 +189,28 @@ The SDK checks the current window and slots before every write. The same
 [`transfer_progress` rules](#move-ranges-from-mcp-scripts) apply to timeouts
 and local cancellation. Close with `await bot.close_container()` when done.
 
-### Swap a workbench cursor stack with main inventory
+### Refresh a personal inventory window
 
-With an observed protocol 2225 crafting table open, call
+In Python or an MCP script, open your personal inventory with
+`await bot.open_inventory_screen()`. The server can open it without describing
+the cursor. Call `await bot.refresh_personal_inventory(timeout=15)` in the
+open protocol 2225 window to request inventory content without moving items.
+It returns `None` after receiving all 36 main inventory slots and a complete
+cursor description after submission in that window. The two reports can
+arrive in either order, alongside other normal inventory updates.
+
+Only one refresh can be pending for the window. A close request, another
+window, a dimension change, or disconnection ends the wait. The timeout covers
+submission and receiving both reports. Refresh again when you need fresh
+reports after opening a new window.
+
+Once the relevant slots and cursor are observed, the personal window supports
+`take_inventory_to_cursor`, `place_one_from_cursor`,
+`swap_cursor_with_inventory`, and `return_cursor_to_inventory`.
+
+### Swap a cursor stack with main inventory
+
+With an observed protocol 2225 crafting table or personal inventory window open, call
 `await bot.swap_cursor_with_inventory(11)` in Python or an MCP script to
 swap the whole cursor stack with main inventory slot 11. Both slots must have
 confirmed, occupied stacks of different item types with distinct stack

@@ -256,6 +256,12 @@ class Containers:
         # BDS can reply with NONE even when the request names the horse window type.
         return packet.container_type in (types.HORSE, types.NONE)
 
+    def _is_personal_inventory_window(self, window: ContainerWindow | None) -> bool:
+        return (window is not None and window.container_type == "INVENTORY" and window.position is not None
+                and getattr(self.packets.protocol, "number", None) == 2225 and (window.entity_unique_id == -1 or (
+                    self._entities is not None and window.entity_unique_id == self._entities._own_entity_id
+                )))
+
     def _set_window(self, window: ContainerWindow | None) -> None:
         for stop in tuple(self._transfer_block_watches):
             stop()
@@ -265,7 +271,8 @@ class Containers:
             workbench = (window is not None and window.container_type == "WORKBENCH"
                          and window.position is not None and window.entity_unique_id == -1
                          and self.packets.protocol.number == 2225)
-            self.inventory._set_cursor_window(window if workbench else None)
+            cursor_window = workbench or self._is_personal_inventory_window(window)
+            self.inventory._set_cursor_window(window if cursor_window else None)
         self._slot_observers.clear()
         self._furnace_progress_observers.clear()
         self._layout_token = object()
@@ -1401,6 +1408,13 @@ class Containers:
             finally:
                 self._inventory_open = None
                 request.completion.set_result(confirmed)
+
+    async def refresh_personal_inventory(self, *, timeout: float = 15) -> None:
+        window = self.window
+        if (self.inventory is None or self._window_close_requested
+                or not self._is_personal_inventory_window(window)):
+            raise RuntimeError("open a current protocol 2225 personal inventory window before refreshing")
+        await self.inventory._refresh_personal_inventory(window, timeout=timeout)
 
     async def wait_for_close(self, *, timeout: float = 15, _expected_window: ContainerWindow | None = None):
         """Await the active window's server close packet, without requesting a close.

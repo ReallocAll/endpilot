@@ -1428,6 +1428,32 @@ async def main(bot):
         self.assertEqual(final["result"], [4, 1])
         self.assertTrue(sent.empty())
 
+    async def test_personal_inventory_refresh_crosses_the_worker(self):
+        b = self.bot.protocol.binding
+        self.wire.push(b.ContainerOpenPacket(container_id=2, type=b.ContainerType.INVENTORY,
+                                             pos=b.BlockPos(x=1, y=100, z=2), entity_unique_id=-1))
+        sent = asyncio.Event()
+        self.addCleanup(self.bot.packets.subscribe_sent(
+            lambda packet_id: sent.set() if packet_id == b.InventoryTransactionPacket.ID else None,
+        ))
+        run = await self.start("""
+async def main(bot):
+    assert (await bot.take_inventory_to_cursor(12)).stop_reason == 'unobserved'
+    assert await bot.refresh_personal_inventory(timeout=5) is None
+    return bot.last_cursor_observation.count, len(bot.inventory_slots)
+""")
+        await asyncio.wait_for(sent.wait(), 5)
+        requests = [packet for packet in self.wire.sent if isinstance(packet, b.InventoryTransactionPacket)]
+        self.assertEqual(len(requests), 1)
+        self.assertIsInstance(requests[0].variant_transaction, b.InventoryMismatchData)
+        self.wire.push(b.InventoryContentPacket(inventory_id=b.ContainerID.INVENTORY,
+                       slots=[b.SerializedNetworkItemStackDescriptor() for _ in range(36)]))
+        self.wire.push(b.InventoryContentPacket(inventory_id=b.ContainerID.PLAYER_ONLY_UI,
+                       slots=[b.SerializedNetworkItemStackDescriptor()]))
+        final = await self.completed(run)
+        self.assertEqual(final["state"], "succeeded", final)
+        self.assertEqual(final["result"], [0, 36])
+
     async def test_chest_cursor_take_and_return_cross_the_worker(self):
         from endpilot.block_data import _catalog
 

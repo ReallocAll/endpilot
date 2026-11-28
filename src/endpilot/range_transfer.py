@@ -185,9 +185,11 @@ async def _transfer_cursor(
     chest = (window is not None and window.container_type == "CONTAINER" and containers is not None
              and containers._window_open_block_name == "minecraft:chest")
     workbench = window is not None and window.container_type == "WORKBENCH" and not to_chest_slot
-    if (inventory is None or not (chest or workbench)
-            or window.position is None or window.entity_unique_id != -1 or bot.protocol.number != 2225):
-        raise RuntimeError("open a protocol 2225 workbench or observed ordinary chest for cursor transfers")
+    personal = not to_chest_slot and containers is not None and containers._is_personal_inventory_window(window)
+    block_window = ((chest or workbench) and window.position is not None
+                    and window.entity_unique_id == -1 and bot.protocol.number == 2225)
+    if inventory is None or not (personal or block_window):
+        raise RuntimeError("open a protocol 2225 workbench, observed ordinary chest or personal inventory for cursor transfers")
     chest_width = containers._ordinary_chest_width(window) if chest else None
     layout = containers._layout_token if chest else None
     if to_chest_slot and chest_width is not None:

@@ -97,7 +97,7 @@ _MEMBERS = {
             swap_inventory_items swap_cursor_with_inventory equip_armor unequip_armor equip_offhand unequip_offhand
             drop_inventory_item drop_selected_item use_item consume release_using_item
             wait_for_container_slots wait_for_furnace_progress wait_for_brewing_progress take_from_container
-            put_into_container swap_container_items open_inventory_screen close_container open_container
+            put_into_container swap_container_items open_inventory_screen refresh_personal_inventory close_container open_container
             open_entity_container craft_recipe_auto open_trade trade_many
             use_item_on place_block place_against place_entity place_oak_boat
             start_mining continue_mining stop_mining finish_mining

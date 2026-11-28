@@ -46,6 +46,25 @@ class CursorInventoryTests(unittest.IsolatedAsyncioTestCase):
         return b.ContainerOpenPacket(container_id=2, type=b.ContainerType.WORKBENCH,
                                      pos=b.BlockPos(x=8, y=220, z=9), entity_unique_id=-1)
 
+    def personal_window(self, owner=-1):
+        b = self.b
+        return b.ContainerOpenPacket(container_id=2, type=b.ContainerType.INVENTORY,
+                                     pos=b.BlockPos(x=8, y=220, z=9), entity_unique_id=owner)
+
+    def personal_contents(self):
+        main = [self.apple() for _ in range(36)]
+        main[12] = self.apple(5, 1)
+        return self.content(*main), self.content(self.apple(), container="PLAYER_ONLY_UI")
+
+    @property
+    def refreshes(self):
+        return [packet for packet in self.wire.sent if isinstance(packet, self.b.InventoryTransactionPacket)]
+
+    async def wait_for_refresh(self, count):
+        async with asyncio.timeout(1):
+            while len(self.refreshes) < count:
+                await asyncio.sleep(0)
+
     def cursor(self, item):
         return self.slot(0, item, "PLAYER_ONLY_UI")
 
@@ -107,6 +126,319 @@ class CursorInventoryTests(unittest.IsolatedAsyncioTestCase):
 
         self.enterContext(patch.object(self.bot.packets, "send", pause))
         return entered, release
+
+    async def test_explicit_personal_refresh_waits_for_both_full_contents(self):
+        main, cursor = self.personal_contents()
+        await self.deliver(main, cursor, self.personal_window(owner=17))
+        self.assertEqual(self.bot.last_cursor_observation.count, 0)
+        self.assertEqual((await self.bot.take_inventory_to_cursor(12, half=True)).stop_reason, "unobserved")
+        self.assertEqual((await self.bot.place_one_from_cursor(14)).stop_reason, "unobserved")
+        self.assertEqual((await self.bot.return_cursor_to_inventory(range(12, 15))).stop_reason, "unobserved")
+        with self.assertRaisesRegex(RuntimeError, "observed occupied"):
+            await self.bot.swap_cursor_with_inventory(12)
+        with self.assertRaisesRegex(RuntimeError, "cursor transfers"):
+            await self.bot.place_one_from_cursor(14, destination_area="container")
+        self.assertEqual((self.refreshes, self.requests), ([], []))
+
+        refreshing = self.start(self.bot.refresh_personal_inventory())
+        await self.wait_for_refresh(1)
+        packet, = self.refreshes
+        self.assertIsInstance(packet.variant_transaction, self.b.InventoryMismatchData)
+        self.assertEqual(self.bot.protocol.encode(packet).body.hex(), "00000100")
+        with self.assertRaisesRegex(RuntimeError, "already in progress"):
+            await self.bot.refresh_personal_inventory()
+        await self.deliver(cursor, self.slot(12, self.apple(5, 1)), self.content(self.apple()))
+        self.assertFalse(refreshing.done())
+        await self.deliver(main)
+        self.assertIsNone(await refreshing)
+
+        refreshing = self.start(self.bot.refresh_personal_inventory())
+        await self.wait_for_refresh(2)
+        await self.deliver(main, self.cursor(self.apple()), self.content(container="PLAYER_ONLY_UI"),
+                           self.content(self.apple(2), container="PLAYER_ONLY_UI"))
+        self.assertFalse(refreshing.done())
+        await self.deliver(cursor)
+        self.assertIsNone(await refreshing)
+
+    async def test_personal_refresh_requires_latest_valid_full_report_from_each_domain(self):
+        await self.deliver(self.personal_window())
+        main, cursor = self.personal_contents()
+        short_main = self.content(*main.slots[:1])
+        missing_cursor = self.content(container="PLAYER_ONLY_UI")
+        unknown_main = list(main.slots)
+        unknown_main[12] = self.apple(5)
+        cases = (
+            ("main shrinks", (main, short_main, cursor), main),
+            ("UI omits cursor", (cursor, missing_cursor, main), cursor),
+            ("occupied main slot lacks a stack ID",
+             (self.content(*unknown_main), self.slot(12, self.apple(5, 1)), cursor), main),
+            ("same batch supersedes both reports", (main, cursor, short_main), main),
+        )
+        count = 0
+        for name, reports, repair in cases:
+            for recover in (True, False):
+                with self.subTest(name=name, recover=recover):
+                    count += 1
+                    refreshing = self.start(self.bot.refresh_personal_inventory(timeout=2 if recover else .2))
+                    await self.wait_for_refresh(count)
+                    await self.deliver(*reports)
+                    await asyncio.sleep(0)
+                    if recover:
+                        self.assertFalse(refreshing.done())
+                        await self.deliver(repair)
+                        self.assertIsNone(await refreshing)
+                    else:
+                        with self.assertRaises(TimeoutError):
+                            await refreshing
+                    self.assertEqual(len(self.refreshes), count)
+
+    async def test_personal_refresh_rechecks_slots_updated_since_the_full_report(self):
+        await self.deliver(self.personal_window())
+        main, cursor = self.personal_contents()
+        b = self.b
+        source = b.InventorySource(type=b.InventorySourceType.CONTAINER_INVENTORY, container_id=b.ContainerID.INVENTORY)
+
+        def transaction(before, after):
+            action = b.InventoryAction(source=source, slot=12, from_item_descriptor=before, to_item_descriptor=after)
+            return b.InventoryTransactionPacket(legacy_request_id=b.ItemStackLegacyRequestId(raw_id=0),
+                variant_transaction=b.NormalTransactionData(transaction=b.InventoryTransaction(actions=[action])))
+
+        cases = (
+            ((main, self.slot(12, self.apple(5)), cursor), self.slot(12, self.apple(5, 1))),
+            ((cursor, self.cursor(self.apple(1)), main), self.cursor(self.apple())),
+            ((main, cursor, self.slot(12, self.apple(5))), self.slot(12, self.apple(5, 1))),
+            ((main, transaction(self.apple(5, 1), self.apple(4)), cursor),
+             transaction(self.apple(4), self.apple(4, 1))),
+        )
+        for index, (reports, repair) in enumerate(cases, 1):
+            refreshing = self.start(self.bot.refresh_personal_inventory())
+            await self.wait_for_refresh(index)
+            await self.deliver(*reports)
+            await asyncio.sleep(0)
+            self.assertFalse(refreshing.done())
+            await self.deliver(repair)
+            self.assertIsNone(await asyncio.wait_for(refreshing, 1))
+            self.assertEqual(len(self.refreshes), index)
+
+    async def test_personal_refresh_respects_unconfirmed_slots_and_cursor_ownership(self):
+        main, cursor = self.personal_contents()
+        await self.deliver(self.personal_window(), main, cursor)
+        refreshing = self.start(self.bot.refresh_personal_inventory())
+        await self.wait_for_refresh(1)
+        await self.deliver(main)
+        taking = self.start(self.bot.take_inventory_to_cursor(12, half=True))
+        request = await self.request()
+        await self.deliver(cursor)
+        await asyncio.sleep(0)
+        self.assertFalse(refreshing.done())
+        self.assertEqual((await self.bot.take_inventory_to_cursor(12, half=True)).stop_reason, "unconfirmed")
+        await self.verdict(request, (_CURSOR, 0, 3, 5))
+        self.assertEqual((await taking).stop_reason, "unconfirmed")
+        self.assertFalse(refreshing.done())
+        self.assertEqual((await self.bot.take_inventory_to_cursor(12, half=True)).stop_reason, "unobserved")
+        self.assertEqual(len(self.requests), 1)
+        await self.deliver(self.slot(12, self.apple(2, 1)))
+        self.assertIsNone(await asyncio.wait_for(refreshing, 1))
+        self.assertEqual(len(self.refreshes), 1)
+
+    async def test_personal_refresh_rejects_other_windows_and_late_prewrite_evidence(self):
+        for window in (None, self.window(), self.personal_window(owner=19)):
+            if window is not None:
+                await self.deliver(window)
+            with self.assertRaisesRegex(RuntimeError, "personal inventory window"):
+                await self.bot.refresh_personal_inventory()
+        self.assertEqual(self.refreshes, [])
+
+        await self.deliver(self.personal_window())
+        reached, release = asyncio.Event(), asyncio.Event()
+        send = self.bot.packets.send
+
+        async def delay_refresh(packet, **kwargs):
+            if isinstance(packet, self.b.InventoryTransactionPacket):
+                reached.set()
+                await release.wait()
+            return await send(packet, **kwargs)
+
+        with patch.object(self.bot.packets, "send", delay_refresh):
+            main, cursor = self.personal_contents()
+            refreshing = self.start(self.bot.refresh_personal_inventory())
+            await asyncio.wait_for(reached.wait(), 1)
+            await self.deliver(main, cursor)
+            release.set()
+            await self.wait_for_refresh(1)
+            await self.deliver(main)
+            self.assertFalse(refreshing.done())
+            await self.deliver(cursor)
+            await refreshing
+
+            reached.clear()
+            release.clear()
+            stale = self.start(self.bot.refresh_personal_inventory())
+            await asyncio.wait_for(reached.wait(), 1)
+            original = self.bot.open_window
+            await self.deliver(self.personal_window())
+            self.assertEqual(self.bot.open_window, original)
+            self.assertIsNot(self.bot.open_window, original)
+            release.set()
+            with self.assertRaisesRegex(RuntimeError, "window changed"):
+                await stale
+            self.assertEqual(len(self.refreshes), 1)
+
+    async def test_personal_refresh_never_combines_contents_across_window_generations(self):
+        main, cursor = self.personal_contents()
+        await self.deliver(self.personal_window())
+        stale = self.start(self.bot.refresh_personal_inventory())
+        await self.wait_for_refresh(1)
+        await self.deliver(main, self.personal_window(), cursor)
+        with self.assertRaisesRegex(RuntimeError, "window changed"):
+            await stale
+        refreshing = self.start(self.bot.refresh_personal_inventory())
+        await self.wait_for_refresh(2)
+        await self.deliver(main)
+        self.assertFalse(refreshing.done())
+        await self.deliver(cursor)
+        self.assertIsNone(await refreshing)
+
+    async def test_personal_refresh_does_not_own_slots_or_consume_move_verdicts(self):
+        main, cursor = self.personal_contents()
+        await self.deliver(self.personal_window())
+        refreshing = self.start(self.bot.refresh_personal_inventory())
+        await self.wait_for_refresh(1)
+        await self.deliver(main)
+        moving = self.start(self.bot.move_inventory_item(12, 14, 1))
+        request = await self.request()
+        await self.verdict(request, (_MAIN, 12, 4, 1), (_MAIN, 14, 1, 2))
+        self.assertEqual((await moving).result.name, "SUCCESS")
+        self.assertEqual(self.read_counts(12, 14), (4, 1))
+        self.assertFalse(refreshing.done())
+        await self.deliver(cursor)
+        self.assertIsNone(await refreshing)
+        self.assertEqual(self.read_counts(12, 14), (4, 1))
+
+    async def test_personal_refresh_buffers_reports_while_the_write_finishes(self):
+        await self.deliver(self.personal_window())
+        release = asyncio.Event()
+        send = self.wire.send
+
+        async def paused_transport(batch):
+            await send(batch)
+            await release.wait()
+
+        with patch.object(self.wire, "send", paused_transport):
+            refreshing = self.start(self.bot.refresh_personal_inventory())
+            await self.wait_for_refresh(1)
+            await self.deliver(*self.personal_contents())
+            self.assertFalse(refreshing.done())
+            release.set()
+            self.assertIsNone(await asyncio.wait_for(refreshing, 1))
+
+    async def test_personal_refresh_close_start_dimension_and_disconnect_terminate_wait(self):
+        await self.deliver(self.personal_window())
+        stale = self.start(self.bot.refresh_personal_inventory())
+        await self.wait_for_refresh(1)
+        closing = self.start(self.bot.close_container())
+        with self.assertRaisesRegex(RuntimeError, "window changed"):
+            await asyncio.wait_for(stale, 1)
+        self.assertIsNotNone(self.bot.open_window)
+        with self.assertRaisesRegex(RuntimeError, "personal inventory window"):
+            await self.bot.refresh_personal_inventory()
+        await self.deliver(self.b.ContainerClosePacket(container_id=2, container_type=self.b.ContainerType.INVENTORY,
+                                                       server_initiated_close=True), self.personal_window())
+        await closing
+
+        stale = self.start(self.bot.refresh_personal_inventory())
+        await self.wait_for_refresh(2)
+        await self.deliver(self.b.ChangeDimensionPacket(dimension_id=1), self.personal_window())
+        with self.assertRaisesRegex(RuntimeError, "window changed"):
+            await stale
+        stale = self.start(self.bot.refresh_personal_inventory())
+        await self.wait_for_refresh(3)
+        await self.deliver(self.b.DisconnectPacket())
+        with self.assertRaises(ConnectionError):
+            await stale
+        self.assertEqual(len(self.refreshes), 3)
+
+    async def test_personal_refresh_cancel_and_deadline_cover_send_and_receive(self):
+        await self.deliver(self.personal_window())
+        with self.assertRaises(TimeoutError):
+            await self.bot.refresh_personal_inventory(timeout=0)
+        self.assertEqual(self.refreshes, [])
+        send_entered, release = asyncio.Event(), asyncio.Event()
+        send = self.bot.packets.send
+        loop = asyncio.get_running_loop()
+
+        async def expire_at_write(packet, *, _before_send):
+            def after_deadline():
+                with patch.object(loop, "time", return_value=loop.time() + 2):
+                    _before_send()
+
+            await send(packet, _before_send=after_deadline)
+
+        with patch.object(self.bot.packets, "send", expire_at_write):
+            with self.assertRaises(TimeoutError):
+                await self.bot.refresh_personal_inventory(timeout=1)
+        self.assertEqual(self.refreshes, [])
+
+        async def blocked(packet, **kwargs):
+            if isinstance(packet, self.b.InventoryTransactionPacket):
+                send_entered.set()
+                await release.wait()
+            return await send(packet, **kwargs)
+
+        with patch.object(self.bot.packets, "send", blocked):
+            stale = self.start(self.bot.refresh_personal_inventory())
+            await asyncio.wait_for(send_entered.wait(), 1)
+            release.set()
+            stale.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await stale
+            release.clear()
+            with self.assertRaises(TimeoutError):
+                await self.bot.refresh_personal_inventory(timeout=.03)
+        self.assertEqual(self.refreshes, [])
+
+        stale = self.start(self.bot.refresh_personal_inventory())
+        await self.wait_for_refresh(1)
+        main, cursor = self.personal_contents()
+        await self.deliver(main)
+        stale.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await stale
+        await self.deliver(cursor)
+        with self.assertRaises(TimeoutError):
+            await self.bot.refresh_personal_inventory(timeout=.03)
+        refreshing = self.start(self.bot.refresh_personal_inventory())
+        await self.wait_for_refresh(3)
+        await self.deliver(main, cursor)
+        self.assertIsNone(await refreshing)
+        self.assertEqual(len(self.refreshes), 3)
+
+    async def test_personal_cursor_rejects_main_aliases_and_keeps_fresh_observations(self):
+        main, cursor = self.personal_contents()
+        await self.deliver(self.personal_window(), main, cursor)
+        for index, domains in enumerate((("INVENTORY_CONTAINER",), ("HOTBAR_CONTAINER",),
+                                         (_MAIN, "HOTBAR_CONTAINER"), (_MAIN,))):
+            taking = self.start(self.bot.take_inventory_to_cursor(12, half=True))
+            request = await self.request(index)
+            self.assert_request(request, "Take", (_MAIN, 12, 1), (_CURSOR, 0, 0), 3)
+            if domains == (_MAIN,):
+                # A fresh unchanged source and cursor arriving during the write disagree with the old reply.
+                await self.deliver(main, cursor)
+            await self.verdict(request, (_CURSOR, 0, 3, 5), *((domain, 12, 2, 1) for domain in domains))
+            result = await taking
+            self.assertEqual((result.confirmed_count, result.stop_reason), (0, "unconfirmed"))
+            self.assertEqual(self.read_counts(12), (5,))
+            self.assertEqual(self.bot.last_cursor_observation, CursorObservation("item_stack_response", 3, 5, None))
+            if domains != (_MAIN,):
+                self.assertEqual((await self.bot.take_inventory_to_cursor(12, half=True)).stop_reason, "unobserved")
+                self.assertEqual(len(self.requests), index + 1)
+                await self.deliver(main, cursor)
+
+        taking = self.start(self.bot.take_inventory_to_cursor(12))
+        request = await self.request(4)
+        self.assert_request(request, "Take", (_MAIN, 12, 1), (_CURSOR, 0, 0), 5)
+        await self.verdict(request, (_MAIN, 12, 0, 0), (_CURSOR, 0, 5, 1))
+        self.assertEqual((await taking).confirmed_count, 5)
 
     async def test_half_take_rounds_up_the_observed_source_quantity(self):
         await self.seed()

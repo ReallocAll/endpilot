@@ -2416,7 +2416,7 @@ class Bot:
         return await _transfer_cursor(self, destination_slots, mode="return", area="container", timeout=timeout)
 
     async def swap_cursor_with_inventory(self, slot: int, *, timeout: float = 15):
-        """Swap different occupied stacks on the workbench cursor and in main inventory.
+        """Swap different occupied cursor and main-inventory stacks in a workbench or personal window.
 
         Return the matching BDS item-stack verdict. Both endpoint corrections
         must corroborate the exchange before it updates the slot descriptions.
@@ -2477,6 +2477,12 @@ class Bot:
         if self._containers is None:
             raise RuntimeError("bot is not joined")
         return await self._containers.open_inventory_screen(timeout=timeout)
+
+    async def refresh_personal_inventory(self, *, timeout: float = 15) -> None:
+        """Request fresh main inventory and cursor content for the current protocol 2225 personal window."""
+        if self._containers is None:
+            raise RuntimeError("bot is not joined")
+        await self._containers.refresh_personal_inventory(timeout=timeout)
 
     async def close_container(self, *, timeout: float = 15) -> ContainerWindow | None:
         """Close the active window; wait for the matching server close packet."""

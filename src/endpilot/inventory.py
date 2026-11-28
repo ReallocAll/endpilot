@@ -223,6 +223,7 @@ class Inventory:
         self._last_cursor_observation: CursorObservation | None = None
         self._cursor_window: object | None = None
         self._cursor_item = None
+        self._personal_inventory_refresh: asyncio.Future[None] | None = None
         self._damage_descriptors = {}
         self._next_request_id = -1
         self._selected_slot = 0
@@ -300,8 +301,104 @@ class Inventory:
         self._changed.set()
 
     def _set_cursor_window(self, window: object | None) -> None:
+        if window is not self._cursor_window and self._personal_inventory_refresh is not None:
+            refresh = self._personal_inventory_refresh
+            self._personal_inventory_refresh = None
+            if not refresh.done():
+                error = (ConnectionError("connection ended during personal inventory refresh")
+                         if self._request_stream_ended else RuntimeError("personal inventory window changed during refresh"))
+                self._fail_request(refresh, error)
         self._cursor_window = window
         self._cursor_item = None
+
+    async def _refresh_personal_inventory(self, window, *, timeout: float) -> None:
+        if not isfinite(timeout) or timeout < 0:
+            raise ValueError("timeout must be finite and nonnegative")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+
+        def check_window():
+            if self._request_stream_ended:
+                raise ConnectionError("connection ended during personal inventory refresh")
+            if self._cursor_window is not window:
+                raise RuntimeError("personal inventory window changed during refresh")
+
+        check_window()
+        if self._personal_inventory_refresh is not None:
+            raise RuntimeError("personal inventory refresh already in progress")
+
+        b = self.packets.protocol.binding
+        request = b.InventoryTransactionPacket(
+            legacy_request_id=b.ItemStackLegacyRequestId(raw_id=0),
+            variant_transaction=b.InventoryMismatchData(transaction=b.InventoryTransaction(actions=[])),
+        )
+        updated = loop.create_future()
+        self._personal_inventory_refresh = updated
+        submitted = sent = main_complete = cursor_complete = False
+
+        def wake_if_observed():
+            if sent and main_complete and cursor_complete and not updated.done():
+                updated.set_result(None)
+
+        def observe(raw):
+            nonlocal main_complete, cursor_complete
+            if not submitted or self._cursor_window is not window:
+                return
+            if raw.packet_id == b.InventoryContentPacket.ID:
+                packet = self.packets.protocol.decode(raw)
+                inventory_id = int(packet.inventory_id)
+                if inventory_id == int(b.ContainerID.INVENTORY):
+                    main_complete = len(packet.slots) == _MAIN_INVENTORY_SIZE and all(map(_valid_transfer_stack, packet.slots))
+                elif inventory_id == int(b.ContainerID.PLAYER_ONLY_UI):
+                    cursor_complete = bool(packet.slots) and _valid_transfer_stack(packet.slots[0])
+                else:
+                    return
+            elif raw.packet_id not in (b.InventorySlotPacket.ID, b.InventoryTransactionPacket.ID,
+                                       b.ItemStackResponsePacket.ID):
+                return
+            wake_if_observed()
+
+        def before_send():
+            nonlocal submitted
+            check_window()
+            if updated.cancelled():
+                raise asyncio.CancelledError
+            if loop.time() >= deadline:
+                raise TimeoutError
+            submitted = True
+
+        async def send():
+            nonlocal sent
+            try:
+                await self.packets.send(request, _before_send=before_send)
+            except Exception as error:
+                if not updated.done():
+                    self._fail_request(updated, error)
+            else:
+                sent = True
+                wake_if_observed()
+
+        unsubscribe = self.packets.subscribe_raw(observe)
+        sending = asyncio.create_task(send())
+        try:
+            async with asyncio.timeout_at(deadline):
+                while True:
+                    await updated
+                    check_window()
+                    if loop.time() >= deadline:
+                        raise TimeoutError
+                    # A later packet can supersede a report before this waiter resumes.
+                    if (main_complete and cursor_complete and _valid_transfer_stack(self._cursor_item)
+                            and all(self._known_main_transfer_slot(slot) is not None for slot in range(_MAIN_INVENTORY_SIZE))):
+                        return
+                    updated = self._personal_inventory_refresh = loop.create_future()
+        finally:
+            unsubscribe()
+            if self._personal_inventory_refresh is updated:
+                self._personal_inventory_refresh = None
+            if not sending.done():
+                sending.cancel()
+                await asyncio.gather(sending, return_exceptions=True)
 
     def _observe_cursor_item(self, source: Literal["inventory_content", "inventory_slot"], item) -> None:
         if self._cursor_window is not None:
@@ -1381,11 +1478,13 @@ class Inventory:
             raise ValueError("slot must be a main inventory slot within 0..35")
         if not isfinite(timeout) or timeout < 0:
             raise ValueError("timeout must be finite and nonnegative")
-        if (self.packets.protocol.number != 2225 or window is None or window.container_type != "WORKBENCH"
-                or window.position is None or window.entity_unique_id != -1):
-            raise RuntimeError("open an observed protocol 2225 workbench before swapping the cursor")
+        workbench = (window is not None and window.container_type == "WORKBENCH"
+                     and window.position is not None and window.entity_unique_id == -1)
+        personal = window is not None and window.container_type == "INVENTORY" and self._cursor_window is window
+        if self.packets.protocol.number != 2225 or not (workbench or personal):
+            raise RuntimeError("open an observed protocol 2225 workbench or personal inventory before swapping the cursor")
         if self._cursor_window is not window:
-            raise RuntimeError("cursor swap workbench is no longer current")
+            raise RuntimeError("cursor swap window is no longer current")
 
         cursor_endpoint, main_endpoint = (id(window), 0), (None, slot)
         endpoints = (cursor_endpoint, main_endpoint)
@@ -1418,7 +1517,7 @@ class Inventory:
 
         def at_write():
             if self._cursor_window is not window:
-                raise _InventoryMoveNotSubmitted("cursor swap workbench changed before submission")
+                raise _InventoryMoveNotSubmitted("cursor swap window changed before submission")
             own = self._pending_requests[request_id]
             if any(pending is not own for pending in self._requests_for_endpoints(endpoints)):
                 raise _InventoryMoveNotSubmitted("a cursor swap slot has an unsettled item-stack request")
@@ -1484,6 +1583,8 @@ class Inventory:
         endpoints = frozenset((peer_endpoint, cursor_endpoint))
         expected = {peer_endpoint: _stack_snapshot(peer_item), cursor_endpoint: _stack_snapshot(cursor_item)}
         peer_domains = _PLAYER_CONTAINERS if containers is None else ("LEVEL_ENTITY_CONTAINER",)
+        personal = window.container_type == "INVENTORY"
+        required_peer_domain = _PLAYER_CONTAINERS[0] if personal else None
         known_peer = self._known_main_transfer_slot if containers is None else containers._known_container_cursor_slot
         changed = set()
         overlapped = False
@@ -1534,7 +1635,7 @@ class Inventory:
             on_submitted(request_id)
 
         def observe(endpoint, item):
-            if _stack_snapshot(item) != expected[endpoint]:
+            if personal or _stack_snapshot(item) != expected[endpoint]:
                 changed.add(endpoint)
 
         def mark_overlap():
@@ -1547,8 +1648,9 @@ class Inventory:
             if not is_current():
                 return
             observed_cursor = self._cursor_item
-            self._cursor_item = None
-            peer_receipt = _exchange_receipt(response, peer_domains, index)
+            if not personal:
+                self._cursor_item = None
+            peer_receipt = _exchange_receipt(response, peer_domains, index, required_name=required_peer_domain)
             if response.result.name != "SUCCESS":
                 # A rejection alone does not verify the cached peer slot.
                 # A full description received while pending has already cleared the mark.
