@@ -721,6 +721,232 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
         return b.AddActorPacket(runtime_id=runtime_id, entity_id=unique, actor_type="minecraft:horse",
                                 pos=b.Vec3(x=1.5, y=100, z=0.5))
 
+    LLAMA_CARPETS = (
+        "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
+        "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
+    )
+
+    def llama_metadata(self, *, strength=None, chested=None, tamed=True, baby=False, runtime_id=38):
+        b = self.b
+        fields = []
+        if chested is not None:
+            word = sum(1 << int(flag) for flag, enabled in (
+                (b.ActorFlags.CHESTED, chested), (b.ActorFlags.TAMED, tamed), (b.ActorFlags.BABY, baby),
+            ) if enabled)
+            fields.append((0, b.DataItemInt64Payload(value=word)))
+        if strength is not None:
+            fields.append((int(b.ActorDataIDs.STRENGTH), b.DataItemIntPayload(value=strength)))
+        return self.pack_animal_metadata(*fields, runtime_id=runtime_id)
+
+    def llama(self, *, strength=2, chested=False, tamed=True, baby=False, kind="llama"):
+        data = self.llama_metadata(strength=strength, chested=chested, tamed=tamed, baby=baby).packed_items
+        return self.b.AddActorPacket(runtime_id=38, entity_id=-208, actor_type=f"minecraft:{kind}",
+                                    pos=self.b.Vec3(x=1.5, y=100, z=0.5), data=data)
+
+    def llama_equipment(self, *, unique=-208, declared_slot=1, family="minecraft:carpet", accepted_aux=32767, duplicate=False):
+        b = self.b
+        accepted = {"Name": nbt.StringTag(family)}
+        if accepted_aux is not None:
+            accepted["Aux"] = nbt.ShortTag(accepted_aux)
+        entry = nbt.CompoundTag({"slotItem": nbt.CompoundTag(accepted)})
+        slot = nbt.CompoundTag({
+            "slotNumber": nbt.IntTag(declared_slot),
+            "item": nbt.CompoundTag({"Name": nbt.StringTag("minecraft:carpet"), "Aux": nbt.ShortTag(32767)}),
+            "acceptedItems": nbt.ListTag([entry, entry] if duplicate else [entry]),
+        })
+        return b.UpdateEquipPacket(container_id=2, type=b.ContainerType.HORSE, size=0, entity_unique_id=unique,
+                                   data=nbt.CompoundTag({"slots": nbt.ListTag([slot])}))
+
+    def carpet(self, item_id=-607, *, count=1, net=70):
+        return self.b.SerializedNetworkItemStackDescriptor(id=item_id, stack_size=count, net_id_variant=net)
+
+    async def prepare_llama(self, actor):
+        b = self.b
+        names = [b.ItemData(id=(171 if index == 0 else -596 - index), name=f"minecraft:{name}_carpet")
+                 for index, name in enumerate(self.LLAMA_CARPETS)]
+        names.extend((b.ItemData(id=793, name="minecraft:carpet"), b.ItemData(id=-335, name="minecraft:moss_carpet"),
+                      b.ItemData(id=-1010, name="minecraft:pale_moss_carpet"),
+                      b.ItemData(id=999, name="custom:blue_carpet")))
+        await self.deliver(b.ItemRegistryPacket(items=names), actor, self.position(), self.main_slot(),
+                           self.main_slot(9, self.carpet()), self.sneak_pose(False))
+        await self.bot.set_sneaking(True)
+        await self.deliver(self.sneak_pose(True))
+
+    async def open_llama(self, contents, *, equip=None):
+        pending = await self.start_open(38)
+        await self.deliver(equip if equip is not None else self.llama_equipment())
+        window = await pending
+        if contents is not None:
+            await self.deliver(contents)
+        return window
+
+    async def test_llama_open_requires_known_adult_tamed_llama_and_a_matching_equipment_response(self):
+        await self.prepare_llama(self.llama(chested=None))
+        for actor in (self.llama(chested=None), self.llama(tamed=False), self.llama(baby=True),
+                      self.llama(kind="trader_llama")):
+            await self.deliver(actor)
+            sent = list(self.wire.sent)
+            with self.assertRaises(ValueError):
+                await self.bot.open_entity_container(38)
+            self.assertEqual(self.wire.sent, sent)
+        await self.deliver(self.llama())
+        opening = await self.start_open(38)
+        await self.deliver(self.llama_equipment(unique=-209))
+        with self.assertRaisesRegex(RuntimeError, "different container"):
+            await opening
+        await self.deliver(self.horse_closed(), self.llama_equipment(), self.storage_content(1))
+        self.assertEqual(len(self.bot.container_slots), 1)
+        sent = list(self.wire.sent)
+        with self.assertRaisesRegex(RuntimeError, "read-only"):
+            await self.bot.put_into_container(9, 0)
+        self.assertEqual(self.wire.sent, sent)
+
+    async def test_llama_uses_slot_zero_in_plain_and_each_complete_boxed_width(self):
+        equip, main = "HORSE_EQUIP_CONTAINER", "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
+        await self.prepare_llama(self.llama())
+        for strength, boxed, width in ((3, False, 1), (1, True, 4), (2, True, 7), (3, True, 10), (4, True, 13),
+                                       (5, True, 16)):
+            with self.subTest(strength=strength, width=width):
+                await self.deliver(self.llama_metadata(strength=strength, chested=boxed))
+                contents = self.storage_content(width, (width - 1, 5, 41)) if boxed else self.storage_content(width)
+                await self.open_llama(contents, equip=self.llama_equipment(accepted_aux=None))
+                for putting in (True, False):
+                    call = self.bot.put_into_container(9, 0) if putting else self.bot.take_from_container(0, 9)
+                    transfer, request = await self.submit_stack(call)
+                    action, = request.actions
+                    addresses = (12, 9, 27, 0) if putting else (27, 0, 12, 9)
+                    self.assertEqual((int(action.source.full_container_name.name), action.source.slot,
+                                      int(action.destination.full_container_name.name), action.destination.slot),
+                                     addresses)
+                    await self.reply_stack(request, (equip, 0, int(putting), 70 if putting else 0),
+                                           (main, 9, int(not putting), 0 if putting else 70))
+                    self.assertEqual((await transfer).result.name, "SUCCESS")
+                self.assertEqual(self.bot.inventory_slots[9].id, -607)
+                if boxed:
+                    self.assertEqual(self.bot.container_slots[width - 1].net_id_variant, 41)
+                    sent = list(self.wire.sent)
+                    with self.assertRaisesRegex(ValueError, "equipment slot 0"):
+                        await self.bot.take_from_container(width - 1, 9)
+                    with self.assertRaisesRegex(RuntimeError, "supported storage container"):
+                        await transfer_range(self.bot, direction="take", item="minecraft:paper", count=1,
+                                             source_slots=range(1, width), destination_slots=range(9, 10))
+                    self.assertEqual(self.wire.sent, sent)
+                await self.deliver(self.horse_closed())
+
+    async def test_llama_decor_uses_exact_registered_carpet_family_and_single_empty_endpoints(self):
+        equip, main = "HORSE_EQUIP_CONTAINER", "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
+        await self.prepare_llama(self.llama())
+        await self.open_llama(self.storage_content(1))
+        for item_id in (171, *range(-597, -612, -1)):
+            await self.deliver(self.main_slot(9, self.carpet(item_id)))
+            put, request = await self.submit_stack(self.bot.put_into_container(9, 0))
+            await self.reply_stack(request, (main, 9, 0, 0), (equip, 0, 1, 70))
+            self.assertEqual((await put).result.name, "SUCCESS")
+            self.assertEqual(self.bot.container_slots[0].id, item_id)
+            await self.deliver(self.horse_content(count=1))
+        sent = list(self.wire.sent)
+        for item in (self.carpet(793), self.carpet(-335), self.carpet(-1010), self.carpet(999), self.carpet(-1200),
+                     self.carpet(count=2), self.carpet(net=None)):
+            await self.deliver(self.main_slot(9, item))
+            with self.assertRaisesRegex(ValueError, "one server-registered ordinary carpet"):
+                await self.bot.put_into_container(9, 0)
+        await self.deliver(self.main_slot(9, self.carpet()), self.horse_content(self.carpet(171, net=71), count=1))
+        for call in (self.bot.take_from_container(0, 9), self.bot.put_into_container(9, 0)):
+            with self.assertRaisesRegex(ValueError, "observed empty slot"):
+                await call
+        with self.assertRaisesRegex(ValueError, "require one carpet"):
+            await self.bot.put_into_container(9, 0, 2)
+        self.assertEqual(self.wire.sent, sent)
+
+    async def test_llama_read_only_when_declaration_or_content_disagrees_with_metadata(self):
+        await self.prepare_llama(self.llama(chested=True))
+        cases = ((self.llama_equipment(declared_slot=0), 7), (self.llama_equipment(family="minecraft:blue_carpet"), 7),
+                 (self.llama_equipment(accepted_aux=0), 7), (self.llama_equipment(duplicate=True), 7),
+                 (self.llama_equipment(), 4))
+        for equipment, width in cases:
+            await self.open_llama(self.storage_content(width), equip=equipment)
+            self.assertEqual(len(self.bot.container_slots), width)
+            await self.deliver(self.storage_content(7))
+            sent = list(self.wire.sent)
+            with self.assertRaisesRegex(RuntimeError, "does not confirm its decor layout"):
+                await self.bot.put_into_container(9, 0)
+            self.assertEqual(self.wire.sent, sent)
+            await self.deliver(self.horse_closed())
+
+    async def test_llama_pending_receipt_cannot_write_after_strength_chest_or_actor_changes(self):
+        b = self.b
+        equip, main = "HORSE_EQUIP_CONTAINER", "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
+        await self.prepare_llama(self.llama(chested=True))
+        for changes in ((self.llama_metadata(strength=3), self.llama_metadata(strength=2)),
+                        (self.llama_metadata(chested=False), self.llama_metadata(chested=True)),
+                        (b.RemoveActorPacket(entity_id=-208), self.llama(chested=True))):
+            await self.deliver(self.main_slot(9, self.carpet()))
+            window = await self.open_llama(self.storage_content(7))
+            put, request = await self.submit_stack(self.bot.put_into_container(9, 0))
+            await self.deliver(*changes, self.storage_content(7))
+            await self.reply_stack(request, (main, 9, 0, 0), (equip, 0, 1, 70))
+            self.assertEqual((await put).result.name, "SUCCESS")
+            self.assertIs(self.bot.open_window, window)
+            self.assertEqual((self.bot.container_slots[0].id, self.bot.inventory_slots[9].id), (0, -607))
+            sent = list(self.wire.sent)
+            with self.assertRaisesRegex(RuntimeError, "decor layout|no longer observed"):
+                await self.bot.put_into_container(9, 0)
+            self.assertEqual(self.wire.sent, sent)
+            await self.deliver(self.horse_closed())
+
+    async def test_llama_unknown_strength_needs_new_window_and_mismatched_receipt_preserves_both_slots(self):
+        equip, main = "HORSE_EQUIP_CONTAINER", "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
+        await self.prepare_llama(self.llama(strength=None))
+        await self.open_llama(self.storage_content(1))
+        await self.deliver(self.llama_metadata(strength=3), self.storage_content(1))
+        sent = list(self.wire.sent)
+        with self.assertRaisesRegex(RuntimeError, "does not confirm its decor layout"):
+            await self.bot.put_into_container(9, 0)
+        self.assertEqual(self.wire.sent, sent)
+        await self.deliver(self.horse_closed())
+        await self.open_llama(self.storage_content(1))
+        put, request = await self.submit_stack(self.bot.put_into_container(9, 0))
+        await self.reply_stack(request, (main, 9, 0, 0), (equip, 1, 1, 70))
+        self.assertEqual((await put).result.name, "SUCCESS")
+        self.assertEqual((self.bot.container_slots[0].id, self.bot.inventory_slots[9].id), (0, -607))
+        sent = list(self.wire.sent)
+        with self.assertRaisesRegex(RuntimeError, "fresh server observation"):
+            await self.bot.put_into_container(9, 0)
+        self.assertEqual(self.wire.sent, sent)
+
+    async def test_llama_stale_receipt_cannot_write_to_reopen_of_same_actor_and_window_number(self):
+        main, equip = "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER", "HORSE_EQUIP_CONTAINER"
+        await self.prepare_llama(self.llama())
+        old = await self.open_llama(self.storage_content(1))
+        put, request = await self.submit_stack(self.bot.put_into_container(9, 0))
+        await self.deliver(self.horse_closed())
+        new = await self.open_llama(self.horse_content(self.carpet(171, net=76), count=1))
+        await self.deliver(self.main_slot(9, self.carpet(-597, net=75)))
+        self.assertEqual(new, old)
+        self.assertIsNot(new, old)
+        await self.reply_stack(request, (main, 9, 0, 0), (equip, 0, 1, 70))
+        self.assertEqual((await put).result.name, "SUCCESS")
+        self.assertEqual((self.bot.container_slots[0].id, self.bot.container_slots[0].net_id_variant), (171, 76))
+        self.assertEqual((self.bot.inventory_slots[9].id, self.bot.inventory_slots[9].net_id_variant), (-597, 75))
+
+    async def test_llama_strength_change_at_transport_write_sends_no_item_request(self):
+        await self.prepare_llama(self.llama())
+        await self.open_llama(self.storage_content(1))
+        packet_send = self.bot.packets.send
+
+        async def change_strength(packet, **options):
+            if isinstance(packet, self.b.ItemStackRequestPacket):
+                # The plain width stays the same. Its actor observation still changed.
+                await self.deliver(self.llama_metadata(strength=3))
+            await packet_send(packet, **options)
+
+        sent = list(self.wire.sent)
+        with patch.object(self.bot.packets, "send", change_strength):
+            with self.assertRaisesRegex(RuntimeError, "slots changed before submission"):
+                await self.bot.put_into_container(9, 0)
+        self.assertEqual(self.wire.sent, sent)
+        self.assertEqual((self.bot.container_slots[0].id, self.bot.inventory_slots[9].id), (0, -607))
+
     def horse_equipment(self, unique=-205, *, window_id=2):
         b = self.b
         declarations = [nbt.CompoundTag({

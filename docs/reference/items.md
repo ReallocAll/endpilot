@@ -313,6 +313,23 @@ equipment window available for saddle transfers.
 
 Use `await bot.close_container()` to wait for the server to confirm closure.
 
+## Move llama carpet
+
+For an observed adult, tamed llama, stand on foot, leave the main hand empty
+and call `await bot.set_sneaking(True)`. Open its equipment window with
+`await bot.open_entity_container(llama.runtime_id)`, then call
+`await bot.wait_for_container_slots()` for the server's full contents.
+Slot `0` holds the carpet. A llama without a chest reports one slot. A
+llama with a chest reports that slot followed by three cargo slots per
+observed strength level.
+
+Use `await bot.put_into_container(player_slot, 0)` to equip one of the
+sixteen ordinary carpet colors in the declared, empty decor slot. Use
+`await bot.take_from_container(0, player_slot)` to return the carpet to an
+observed empty main inventory slot. Both calls return the matching server
+verdict. Cargo is available for reading. If the reported llama state or the
+window layout changes, open a fresh window before transferring.
+
 ## Unequip armor
 
 Use the numeric armor slot (`0`–`3`) or its name (`head`, `chest`, `legs`,

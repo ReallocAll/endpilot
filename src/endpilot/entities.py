@@ -446,6 +446,7 @@ _MOOSHROOM = "minecraft:mooshroom"
 _VILLAGER = "minecraft:villager_v2"
 _FIREWORK = "minecraft:fireworks_rocket"
 _WOLF = "minecraft:wolf"
+_LLAMA = "minecraft:llama"
 # Compare the measured defaults to the actual binary32 metadata.
 _STANDING_CURSOR_SIZES = {
     name: unpack("<ff", pack("<ff", *vanilla_entity_dimensions()[name]))
@@ -461,12 +462,26 @@ _UNBOUNDED_BOX: Box = ((-math.inf,) * 3, (math.inf,) * 3)
 _EXPLICIT_GAME_MODES = frozenset((GameType.SURVIVAL, GameType.CREATIVE, GameType.ADVENTURE, GameType.SPECTATOR))
 
 
+@dataclass(frozen=True, slots=True)
+class _LlamaInventory:
+    strength: int | None = None
+    chested: bool | None = None
+    tamed: bool | None = None
+    baby: bool | None = None
+
+    def slot_count(self) -> int | None:
+        if self.tamed is not True or self.baby is not False or self.strength is None or self.chested is None:
+            return None
+        return 1 + 3 * self.strength if self.chested else 1
+
+
 @dataclass(eq=False, slots=True)
 class _ActorInstance:
     feet_known: bool
     unlisted_game_mode: tuple[int, GameType] | None = None
     equipment: ActorEquipmentSnapshot | None = None
     cow_view_feet_known: bool = False
+    llama_inventory: _LlamaInventory | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -531,6 +546,28 @@ def _player_flag(words: _PlayerFlagWords, flag: int) -> bool:
     index = int(flag)
     word = words[index // 64]
     return word is not None and bool(word & (1 << (index % 64)))
+
+
+def _llama_inventory(metadata, binding, previous: _LlamaInventory = _LlamaInventory()) -> _LlamaInventory:
+    strength_fields = [item.payload for item in metadata if item.id == binding.ActorDataIDs.STRENGTH]
+    strength = previous.strength
+    if strength_fields:
+        strength = None
+        if len(strength_fields) == 1 and isinstance(strength_fields[0], binding.DataItemIntPayload):
+            value = int(strength_fields[0].value)
+            if 1 <= value <= 5:
+                strength = value
+    chested, tamed, baby = previous.chested, previous.tamed, previous.baby
+    flags = [item for item in metadata if item.id == 0]
+    if flags:
+        # Protocol 2225 reports these three flags in the same low word.
+        words = _player_flag_words(flags, binding) if len(flags) == 1 else (None, None)
+        chested, tamed, baby = (
+            None if words[0] is None else _player_flag(words, flag)
+            for flag in (binding.ActorFlags.CHESTED, binding.ActorFlags.TAMED, binding.ActorFlags.BABY)
+        )
+    updated = _LlamaInventory(strength, chested, tamed, baby)
+    return previous if updated == previous else updated
 
 
 def _player_posture(words: _PlayerFlagWords, binding) -> tuple[bool | None, bool | None]:
@@ -1521,6 +1558,10 @@ class Entities:
         self._sync_reader_end()
         return self._actor_instances.get(runtime_id)
 
+    def _observed_llama_inventory(self, runtime_id: int) -> _LlamaInventory | None:
+        instance = self._nonplayer_actor(runtime_id)
+        return None if instance is None else instance.llama_inventory
+
     def _bound_item(self, target: EntityState, instance: object) -> EntityState | None:
         current = self.get(target.runtime_id)
         if (current is not None and current.actor_type == "minecraft:item"
@@ -2180,6 +2221,10 @@ class Entities:
                 if tier != state.trade_tier or experience != state.trade_experience:
                     state = replace(state, trade_tier=tier, trade_experience=experience)
                     self._by_runtime[runtime_id] = state
+            elif (state is not None and state.actor_type == _LLAMA and confirmed_remote_entity
+                  and self.packets.protocol.number == 2225):
+                instance = self._actor_instances[runtime_id]
+                instance.llama_inventory = _llama_inventory(metadata, b, instance.llama_inventory or _LlamaInventory())
             visible_observers = ()
             if state is not None and confirmed_remote_entity:
                 visible_effects = _visible_effects_value(metadata, b)
@@ -2350,6 +2395,9 @@ class Entities:
                     attached_firework = state
                     firework_observers = tuple(self._attached_firework_observers)
             self._record(state, lifecycle_events=lifecycle_events)
+            if (actor.actor_type == _LLAMA and runtime_id != self._own_runtime_id
+                    and self.packets.protocol.number == 2225):
+                self._actor_instances[runtime_id].llama_inventory = _llama_inventory(actor.data.data, b)
             riding_block = getattr(actor, "passenger_of_block_data", None) is not None
             if actor.actor_type in _ACTOR_SPAWN_FEET_TYPES and riding_block:
                 self._actor_instances[runtime_id].feet_known = False

@@ -15,7 +15,7 @@ from .blocks import (
     FACE_OFFSETS, HASHED_UNKNOWN_RUNTIME_ID, BlockObservation, Blocks, BlockStateObservation, ColumnCoverageInvalidated,
 )
 from .compression import PacketConnection
-from .entities import Entities, EntityState, _player_flag_words
+from .entities import Entities, EntityState, _LLAMA, _LlamaInventory, _player_flag_words
 from .inventory import (
     HeldItemStack, _BlockTransferEndpoint, _InventoryMoveNotSubmitted, _MAIN_INVENTORY_SIZE, _PLAYER_CONTAINERS,
     _TransferEndpoint,
@@ -82,11 +82,17 @@ class _WindowChangedBeforeClose(RuntimeError):
 _CHEST_BOAT = "minecraft:chest_boat"
 _HORSE = "minecraft:horse"
 _PACK_ANIMALS = ("minecraft:donkey", "minecraft:mule")
-_EQUIPMENT_ANIMALS = (_HORSE, *_PACK_ANIMALS)
+_EQUIPMENT_ANIMALS = (_HORSE, *_PACK_ANIMALS, _LLAMA)
 _HORSE_SLOT_COUNT = 2
 _PACK_ANIMAL_SLOT_COUNT = 16
 _PACK_ANIMAL_EQUIPMENT_SIZES = (1, _PACK_ANIMAL_SLOT_COUNT)
 _HORSE_EQUIP_CONTAINER = "HORSE_EQUIP_CONTAINER"
+_LLAMA_CARPETS = frozenset({
+    "minecraft:white_carpet", "minecraft:orange_carpet", "minecraft:magenta_carpet", "minecraft:light_blue_carpet",
+    "minecraft:yellow_carpet", "minecraft:lime_carpet", "minecraft:pink_carpet", "minecraft:gray_carpet",
+    "minecraft:light_gray_carpet", "minecraft:cyan_carpet", "minecraft:purple_carpet", "minecraft:blue_carpet",
+    "minecraft:brown_carpet", "minecraft:green_carpet", "minecraft:red_carpet", "minecraft:black_carpet",
+})
 # Canonical item registry names from the stock protocol 2225 horse slot declarations.
 _HORSE_SLOT_ITEMS = {
     0: frozenset({"minecraft:saddle"}),
@@ -139,24 +145,43 @@ def _observed_entity_container(entities: Entities, actor: EntityState | None) ->
     return _EntityContainer(entities, actor.runtime_id, actor.entity_id, actor.actor_type, instance)
 
 
-def _declares_pack_animal_saddle(data) -> bool:
-    def compound_field(tag, key):
-        return tag[key] if isinstance(tag, nbt.CompoundTag) and key in tag else None
+def _compound_field(tag, key):
+    return tag[key] if isinstance(tag, nbt.CompoundTag) and key in tag else None
 
-    slots = compound_field(data, "slots")
+
+def _single_equipment_declaration(data, index):
+    slots = _compound_field(data, "slots")
     if not isinstance(slots, nbt.ListTag) or len(slots) != 1:
-        return False
+        return None
     slot = slots[0]
-    number = compound_field(slot, "slotNumber")
-    accepted = compound_field(slot, "acceptedItems")
-    if (not isinstance(number, nbt.IntTag) or number.value != 0
+    number = _compound_field(slot, "slotNumber")
+    accepted = _compound_field(slot, "acceptedItems")
+    if (not isinstance(number, nbt.IntTag) or number.value != index
             or not isinstance(accepted, nbt.ListTag) or len(accepted) != 1):
-        return False
-    return all(
+        return None
+    return _compound_field(slot, "item"), _compound_field(accepted[0], "slotItem")
+
+
+def _declares_pack_animal_saddle(data) -> bool:
+    items = _single_equipment_declaration(data, 0)
+    return items is not None and all(
         isinstance(name, nbt.StringTag) and name.value in _HORSE_SLOT_ITEMS[0]
-        for name in (compound_field(compound_field(slot, "item"), "Name"),
-                     compound_field(compound_field(accepted[0], "slotItem"), "Name"))
+        for name in (_compound_field(item, "Name") for item in items)
     )
+
+
+def _declares_llama_carpet(data) -> bool:
+    # The carpet declaration label is 1. The sole equipment slot uses index 0
+    # in both complete window contents and native stack requests.
+    items = _single_equipment_declaration(data, 1)
+    if items is None or not all(
+        isinstance(name, nbt.StringTag) and name.value == "minecraft:carpet"
+        for name in (_compound_field(item, "Name") for item in items)
+    ):
+        return False
+    display, accepted = (_compound_field(item, "Aux") for item in items)
+    return (isinstance(display, nbt.ShortTag) and display.value == 32767
+            and (accepted is None or (isinstance(accepted, nbt.ShortTag) and accepted.value == 32767)))
 
 
 _FURNACE_SLOTS = {
@@ -256,6 +281,7 @@ class Containers:
         self._entity_container: _EntityContainer | None = None
         self._pack_animal_saddle = False
         self._pack_animal_chested_before_contents: bool | None = None
+        self._llama_equipment_layout: _LlamaInventory | None = None
         self._unsubscribe = packets.subscribe_raw(self._on_packet)
         subscribe_reader_end = getattr(packets, "subscribe_reader_end", None)
         self._unsubscribe_reader_end = (
@@ -309,6 +335,7 @@ class Containers:
         self._entity_container = None
         self._pack_animal_saddle = False
         self._pack_animal_chested_before_contents = None
+        self._llama_equipment_layout = None
         self._slots = None
         self._unconfirmed_transfer_slots.clear()
         self._anvil_origins.clear()
@@ -551,8 +578,9 @@ class Containers:
                 self._set_anvil_slot(logical, item, before)
         elif int(inventory_id) == self.window.container_id:
             index = int(index)
-            if (self._entity_container is not None and self._entity_container.actor_type in _PACK_ANIMALS
-                    and index not in self._slots):
+            animal = self._entity_container
+            if index not in self._slots and (self._llama_equipment_layout is not None
+                    or animal is not None and animal.actor_type in (*_PACK_ANIMALS, _LLAMA)):
                 return
             self._record_slot_before(index, before)
             self._slots[index] = item
@@ -748,6 +776,8 @@ class Containers:
                 self._window_slot_count != _HORSE_SLOT_COUNT or index not in _HORSE_SLOT_ITEMS
             ):
                 return
+            if entity.actor_type == _LLAMA and index != 0:
+                return
             if entity.actor_type == _CHEST_BOAT:
                 count = entity.slot_count(self.window)
                 if count is None or self._window_slot_count != count or not 0 <= index < count:
@@ -848,6 +878,10 @@ class Containers:
                         self._entity_container = _observed_entity_container(self._entities, actor)
                         self._pack_animal_saddle = (self.packets.protocol.number == 2225
                                                     and _declares_pack_animal_saddle(packet.data))
+                    elif actor is not None and actor.actor_type == _LLAMA and _declares_llama_carpet(packet.data):
+                        state = self._entities._observed_llama_inventory(actor.runtime_id)
+                        if state is not None and state.slot_count() is not None:
+                            self._llama_equipment_layout = state
         elif raw.packet_id == b.SetActorDataPacket.ID:
             entity = self._entity_container
             if entity is None or entity.actor_type not in _PACK_ANIMALS or self.packets.protocol.number != 2225:
@@ -879,6 +913,8 @@ class Containers:
                 self._notify_slot_changes(window, before)
             elif window is not None and int(packet.inventory_id) == window.container_id:
                 count = len(packet.slots)
+                if self._llama_equipment_layout is not None and count != self._llama_equipment_layout.slot_count():
+                    self._llama_equipment_layout = None
                 # The native equipment announcement has size zero with or without a chest.
                 if self._entity_container is not None and self._entity_container.actor_type in _PACK_ANIMALS:
                     if count not in _PACK_ANIMAL_EQUIPMENT_SIZES:
@@ -1250,7 +1286,7 @@ class Containers:
         if target is None or (target.actor_type not in _ENTITY_CONTAINER_LAYOUTS
                               and target.actor_type not in _EQUIPMENT_ANIMALS):
             raise ValueError(
-                "an observed chest minecart, hopper minecart, chest boat, horse, donkey, or mule with a known identity is required"
+                "an observed chest minecart, hopper minecart, chest boat, horse, donkey, mule, or llama with a known identity is required"
             )
         b = self.packets.protocol.binding
         equipment = target.actor_type in _EQUIPMENT_ANIMALS
@@ -1264,6 +1300,10 @@ class Containers:
 
         def require_target():
             target.require_visible()
+            if target.actor_type == _LLAMA:
+                state = entities._observed_llama_inventory(runtime_id)
+                if state is None or state.tamed is not True or state.baby is not False:
+                    raise ValueError("the server must identify an adult tamed llama")
             if sneak_target and move._pose_generation != generation:
                 raise RuntimeError(f"player pose changed generation while opening the {sneak_target}")
 
@@ -1334,6 +1374,8 @@ class Containers:
                 self._entity_container = target
             return True
 
+        if target.actor_type == _LLAMA:
+            require_target()
         if sneak_target:
             require_sneak_input()
         packet_ids = (b.ContainerOpenPacket.ID, b.ChangeDimensionPacket.ID, b.DisconnectPacket.ID,
@@ -1369,12 +1411,12 @@ class Containers:
                 await asyncio.gather(*tasks, return_exceptions=True)
             finally:
                 self._entity_opening = False
-        # An unsolicited announcement remains observable. Bind the horse only
+        # An unsolicited announcement remains observable. Bind the equipment only
         # after the requested interaction and its matching open have completed.
         if self.window is not opened:
             raise RuntimeError("the entity container window closed or changed during open")
         require_target()
-        if target.actor_type == _HORSE:
+        if target.actor_type in (_HORSE, _LLAMA):
             self._entity_container = target
         return opened
 
@@ -1868,7 +1910,10 @@ class Containers:
         window = self.window
         equipment = window is not None and window.container_type == "HORSE"
         entity_container = self._entity_container
-        pack_animal = equipment and entity_container is not None and entity_container.actor_type in _PACK_ANIMALS
+        kind = entity_container.actor_type if equipment and entity_container is not None else None
+        pack_animal = kind in _PACK_ANIMALS
+        llama = kind == _LLAMA
+        exact_animal = pack_animal or llama
         if equipment and (
             entity_container is None or entity_container.actor_type not in _EQUIPMENT_ANIMALS
             or window.entity_unique_id != entity_container.entity_id or self.packets.protocol.number != 2225
@@ -1876,8 +1921,8 @@ class Containers:
             or (not pack_animal and (_expected_slots is not None or _range_window_current is not None))
         ):
             raise RuntimeError("this horse equipment window is read-only")
-        horse = equipment and not pack_animal
-        animal = entity_container.actor_type.removeprefix("minecraft:") if equipment else None
+        horse = kind == _HORSE
+        animal = kind.removeprefix("minecraft:") if equipment else None
         if window is None or self._slots is None:
             raise RuntimeError("container window or its server-reported slots are unavailable")
         layout = self._layout_token
@@ -1915,6 +1960,12 @@ class Containers:
         chest_slot, player_slot = (destination_slot, source_slot) if into_container else (source_slot, destination_slot)
         pack_saddle = pack_animal and type(chest_slot) is int and chest_slot == 0
         cargo = pack_animal and not pack_saddle
+        llama_layout = self._llama_equipment_layout if llama else None
+
+        def llama_layout_is_current():
+            return (llama_layout is not None and self._llama_equipment_layout is llama_layout
+                    and entity_container.entities._observed_llama_inventory(entity_container.runtime_id) is llama_layout)
+
         if horse:
             if (type(chest_slot) is not int or chest_slot not in _HORSE_SLOT_ITEMS
                     or type(amount) is not int or amount != 1 or type(player_slot) is not int
@@ -1930,6 +1981,13 @@ class Containers:
             if not self._pack_animal_saddle or observed_slot_count not in _PACK_ANIMAL_EQUIPMENT_SIZES:
                 raise RuntimeError(f"the active {animal} window does not confirm a complete saddle layout")
             strict_slot_count = observed_slot_count
+        elif llama:
+            if (type(chest_slot) is not int or chest_slot != 0 or type(amount) is not int or amount != 1
+                    or type(player_slot) is not int or not 0 <= player_slot < _MAIN_INVENTORY_SIZE):
+                raise ValueError("llama transfers require one carpet between equipment slot 0 and main inventory")
+            if not llama_layout_is_current():
+                raise RuntimeError("the active llama window does not confirm its decor layout")
+            strict_slot_count = llama_layout.slot_count()
         elif cargo:
             if (type(chest_slot) is not int or not 1 <= chest_slot < _PACK_ANIMAL_SLOT_COUNT
                     or type(amount) is not int or type(player_slot) is not int
@@ -1971,7 +2029,7 @@ class Containers:
                 if observed_slot_count != 27:
                     raise RuntimeError("the active shulker box has an unsupported slot count")
 
-        if horse or pack_saddle:
+        if horse or pack_saddle or llama:
             container_name = _HORSE_EQUIP_CONTAINER
         elif cargo:
             container_name = "LEVEL_ENTITY_CONTAINER"
@@ -2063,12 +2121,14 @@ class Containers:
 
         def equipment_layout_is_known():
             return (self._equipment_layout_is_known(strict_slot_count)
-                    and (not pack_animal or not self._window_close_requested))
+                    and (not exact_animal or not self._window_close_requested)
+                    and (not llama or llama_layout_is_current()))
 
         def equipment_source_name(item):
             if item is not None and int(item.id) != 0 and int(item.stack_size) == 1 and item.net_id_variant:
                 name = self._item_names.get(int(item.id))
-                if name in _HORSE_SLOT_ITEMS[chest_slot] and (not pack_saddle or _valid_transfer_stack(item)):
+                allowed = _LLAMA_CARPETS if llama else _HORSE_SLOT_ITEMS[chest_slot]
+                if name in allowed and (not exact_animal or _valid_transfer_stack(item)):
                     return name
 
         def prepare_request():
@@ -2101,7 +2161,10 @@ class Containers:
                 else:
                     original_equipment_item_name = equipment_source_name(source)
                     if original_equipment_item_name is None:
-                        item_kind = "saddle" if chest_slot == 0 else "piece of horse armor"
+                        if llama:
+                            item_kind = "ordinary carpet"
+                        else:
+                            item_kind = "saddle" if chest_slot == 0 else "piece of horse armor"
                         raise ValueError(f"{animal} transfer source must be one server-registered {item_kind}")
                     if observed_destination is None or (observed_destination.id or observed_destination.stack_size
                                                         or observed_destination.net_id_variant):
@@ -2132,7 +2195,7 @@ class Containers:
 
         def mark_equipment_overlap():
             nonlocal equipment_overlap
-            if pack_animal:
+            if exact_animal:
                 pending = self.inventory._pending_requests.get(request_id)
                 # The write hook revalidates unsent slots. A failed send can
                 # remove an already submitted request before notifying us.
@@ -2228,7 +2291,7 @@ class Containers:
             if current or self.inventory.slots.get(player_slot) is original_player:
                 self.inventory._unconfirmed_transfer_slots.add(player_slot)
 
-        def confirmed_pack_animal_move(receipts):
+        def confirmed_animal_move(receipts):
             if any(receipt is None for receipt in receipts):
                 return None
             source_receipt, destination_receipt = receipts[::-1] if into_container else receipts
@@ -2282,12 +2345,12 @@ class Containers:
 
             known = (self._slots[chest_slot], current_player)
             originals = (original_chest, original_player)
-            if pack_animal:
+            if exact_animal:
                 receipts = (_exchange_receipt(response, (container_name,), chest_slot),
                             _exchange_receipt(response, (player_name,), player_slot))
-                moved = confirmed_pack_animal_move(receipts)
+                moved = confirmed_animal_move(receipts)
                 confirmed = moved is not None and (
-                    not pack_saddle or equipment_source_name(source) == original_equipment_item_name
+                    cargo or equipment_source_name(source) == original_equipment_item_name
                 )
             else:
                 def horse_receipt(name, index):
@@ -2529,7 +2592,7 @@ class Containers:
                         own_request = self.inventory._pending_requests[request_id]
                         current_player = self.inventory.slots.get(player_slot)
                         if (not equipment_layout_is_known() or slots_unconfirmed()
-                                or ((horse or pack_saddle) and equipment_source_name(source) != original_equipment_item_name)
+                                or (not cargo and equipment_source_name(source) != original_equipment_item_name)
                                 or not _same_slot(original_chest, self._slots.get(chest_slot))
                                 or not _same_slot(original_player, current_player)
                                 or not self._equipment_player_slot_is_known(player_slot, current_player)
@@ -2595,7 +2658,7 @@ class Containers:
                 _endpoints=endpoints, _range_step=_expected_slots is not None,
                 _wait_for=blockers, _on_unconfirmed=mark_equipment_overlap if equipment else on_range_overlap,
                 _on_slot_observed=observe_pending_slot if equipment or brewing or _on_unconfirmed is not None else None,
-                _at_write=before_write if check_at_write else None, _exclusive_exchange=exclusive_range or pack_animal,
+                _at_write=before_write if check_at_write else None, _exclusive_exchange=exclusive_range or exact_animal,
             )
         finally:
             if stop_watching is not None:

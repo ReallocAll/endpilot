@@ -2811,11 +2811,12 @@ class Bot:
         return await self._containers.open(position, self._blocks, face=face, timeout=timeout, _observe_target=True)
 
     async def open_entity_container(self, runtime_id: int, *, timeout: float = 15) -> ContainerWindow:
-        """Open an observed chest minecart, hopper minecart, chest watercraft, horse, donkey, or mule.
+        """Open an observed chest minecart, hopper minecart, chest watercraft,
+        horse, donkey, mule, or adult tamed llama.
 
-        For chest watercraft, horses, donkeys, and mules, submit set_sneaking(True)
-        and keep the observed main hand empty.
-        Open horse, donkey, and mule equipment on foot.
+        For chest watercraft, horses, donkeys, mules, and llamas, submit
+        set_sneaking(True) and keep the observed main hand empty.
+        Open horse, donkey, mule, and llama equipment on foot.
         The click waits for server-reported sneaking within the same timeout.
         The method leaves your pose alone.
         Return the matching server-opened window. Use wait_for_container_slots
@@ -2826,6 +2827,8 @@ class Bot:
         single-item saddle transfers in slot 0. Full 16-slot contents on a donkey
         or mule with a chest allow splitting or merging stacks between cargo
         slots 1–15 and main inventory through those same methods.
+        A complete llama window with a declared carpet slot supports single-carpet
+        transfers through those methods at slot 0. Llama cargo is read-only.
         Chest watercraft and hopper minecart transfers require matching
         27-slot and 5-slot windows, respectively.
         """
