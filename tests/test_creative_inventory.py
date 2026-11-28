@@ -220,6 +220,238 @@ class CreativeInventoryTests(unittest.IsolatedAsyncioTestCase):
     def clear_offhand(self, **kwargs):
         return self.bot.clear_creative_inventory(slots=(), include_offhand=True, **kwargs)
 
+    def offhand_catalog(self, *, item_id=303, aux=0, block=0, data=bytes(10)):
+        b = self.b
+        return b.CreativeContentPacket(entries=[b.CreativeItemEntryPayload(
+            creative_item_net_id=73, group_index=0, item_descriptor=b.SerializedNetworkItemInstanceDescriptor(
+                id=item_id, stack_size=1, aux_value=aux, block_runtime_id=block, user_data_buffer=data,
+            ),
+        )])
+
+    async def ready_catalog_offhand(self, *, empty=True):
+        await self.join(self.mode.CREATIVE, self.registry(303, "minecraft:arrow"), self.offhand_catalog())
+        await self.deliver(self.open(), self.observed_slot(1, 7))
+        if empty:
+            await self.deliver(self.item_slot("OFFHAND", 0, None))
+        return self.bot.creative_catalog.entries[0]
+
+    async def test_catalog_offhand_amount_limit_and_full_observation(self):
+        entry = await self.ready_catalog_offhand()
+        for amount in (True, 1.5, 0, 65):
+            with self.assertRaisesRegex(ValueError, "amount"):
+                await self.bot.equip_creative_offhand(entry, amount)
+        with self.assertRaises(TimeoutError):
+            await self.bot.equip_creative_offhand(entry, timeout=0)
+        self.assertEqual(self.bot.offhand_item.id, 0)
+        self.assertTrue(self.transport.sent.empty())
+
+        pending = asyncio.create_task(self.bot.equip_creative_offhand(entry, 64, timeout=1))
+        request = await self.request()
+        craft, place = request.actions
+        self.assertEqual((craft.creative_item_net_id, craft.num_crafts, place.amount), (73, 1, 64))
+        self.assertEqual((place.source.full_container_name.name.name, place.source.slot, place.source.net_id_variant),
+                         ("CREATED_OUTPUT_CONTAINER", 50, request.client_request_id.raw_id))
+        self.assertEqual((place.destination.full_container_name.name.name, place.destination.slot, place.destination.net_id_variant),
+                         ("OFFHAND_CONTAINER", 1, 0))
+        self.assertIsNone(self.bot.offhand_item)
+        await self.deliver(self.item_slot("OFFHAND", 0, None))
+        await self.deliver(self.offhand_reply(request, amount=64, net_id=101))
+        self.assertEqual((await pending).result.name, "SUCCESS")
+        self.assertIsNone(self.bot.offhand_item)
+        with self.assertRaisesRegex(ValueError, "observed empty"):
+            await self.bot.equip_creative_offhand(entry)
+        full = self.item_slot("OFFHAND", 0, 101)
+        full.item.id, full.item.stack_size = 303, 64
+        await self.deliver(full)
+        self.assertEqual(self.bot.offhand_item.stack_size, 64)
+        self.assertEqual(self.bot.inventory_slots[1].stack_size, 3)
+        self.assertTrue(self.transport.sent.empty())
+
+    async def test_catalog_offhand_rejects_unsupported_variants_and_occupied_or_unknown_slot(self):
+        entry = await self.ready_catalog_offhand(empty=False)
+        with self.assertRaisesRegex(ValueError, "observed empty"):
+            await self.bot.equip_creative_offhand(entry)
+        await self.deliver(self.item_slot("OFFHAND", 0, 99))
+        with self.assertRaisesRegex(ValueError, "observed empty"):
+            await self.bot.equip_creative_offhand(entry)
+        await self.deliver(self.item_slot("OFFHAND", 0, None))
+        for variant in (self.offhand_catalog(aux=1), self.offhand_catalog(data=bytes(2) + b"\x01" + bytes(7)),
+                        self.offhand_catalog(block=1), self.offhand_catalog(data=_NBT)):
+            await self.deliver(variant)
+            with self.assertRaisesRegex(ValueError, "ordinary arrow"):
+                await self.bot.equip_creative_offhand(self.bot.creative_catalog.entries[0])
+        with self.assertRaisesRegex(ValueError, "current creative catalog"):
+            await self.bot.equip_creative_offhand(entry)
+        await self.deliver(self.registry(303, "minecraft:tipped_arrow"), self.offhand_catalog())
+        with self.assertRaisesRegex(ValueError, "ordinary arrow"):
+            await self.bot.equip_creative_offhand(self.bot.creative_catalog.entries[0])
+        await self.deliver(self.registry(358, "minecraft:shield"), self.offhand_catalog(item_id=358, data=bytes(18)))
+        with self.assertRaisesRegex(ValueError, "between 1 and 1"):
+            await self.bot.equip_creative_offhand(self.bot.creative_catalog.entries[0], 2)
+        self.assertEqual(self.bot.offhand_item.id, 0)
+        self.assertTrue(self.transport.sent.empty())
+
+    async def test_catalog_offhand_requires_real_empty_after_ordinary_unequip(self):
+        entry = await self.ready_catalog_offhand(empty=False)
+        await self.deliver(self.item_slot("OFFHAND", 0, 99), self.observed_slot(0))
+        moving = asyncio.create_task(self.bot.unequip_offhand(0, timeout=1))
+        request = await self.request()
+        reply = self.offhand_reply(request).responses[0]
+        reply.containers = [*reply.containers, *self.reply(request, 1, slot=0).responses[0].containers]
+        await self.deliver(self.b.ItemStackResponsePacket(responses=[reply]))
+        self.assertEqual((await moving).result.name, "SUCCESS")
+        self.assertEqual(self.bot.offhand_item.id, 0)
+        with self.assertRaisesRegex(ValueError, "observed empty"):
+            await self.bot.equip_creative_offhand(entry)
+        self.assertTrue(self.transport.sent.empty())
+
+    async def test_catalog_offhand_does_not_erase_a_later_observed_empty(self):
+        for result in ("SUCCESS", "ERROR"):
+            with self.subTest(result=result):
+                entry = await self.ready_catalog_offhand()
+                waiting = asyncio.create_task(self.bot.equip_creative_offhand(entry, timeout=1))
+                request = await self.request()
+                if result == "SUCCESS":
+                    full = self.item_slot("OFFHAND", 0, 101)
+                    full.item.id = 303
+                    await self.deliver(full)
+                await self.deliver(self.item_slot("OFFHAND", 0, None))
+                actual = self.bot.offhand_item
+                await self.deliver(self.offhand_reply(request, result, amount=1, net_id=101))
+                self.assertEqual((await waiting).result.name, result)
+                self.assertIs(self.bot.offhand_item, actual)
+                self.assertTrue(self.transport.sent.empty())
+                await self.bot.close()
+
+    async def test_catalog_offhand_rechecks_window_mode_catalog_stack_and_deadline_at_write(self):
+        for event in ("foreign window", "mode", "catalog", "offhand", "deadline"):
+            with self.subTest(event=event):
+                entry = await self.ready_catalog_offhand()
+                send = self.bot.packets.send
+                loop = asyncio.get_running_loop()
+                entered, release = asyncio.Event(), asyncio.Event()
+
+                async def hold(packet, **kwargs):
+                    if isinstance(packet, self.b.ItemStackRequestPacket):
+                        entered.set()
+                        await release.wait()
+                        if event == "deadline":
+                            with patch.object(loop, "time", return_value=loop.time() + 2):
+                                await send(packet, **kwargs)
+                            return
+                    await send(packet, **kwargs)
+
+                with patch.object(self.bot.packets, "send", hold):
+                    waiting = asyncio.create_task(self.bot.equip_creative_offhand(entry, timeout=1))
+                    try:
+                        await asyncio.wait_for(entered.wait(), 1)
+                        if event == "foreign window":
+                            foreign = self.open()
+                            foreign.entity_unique_id = 80
+                            await self.deliver(self.close(), foreign)
+                        elif event == "mode":
+                            await self.deliver(self.b.SetPlayerGameTypePacket(player_game_type=self.mode.SURVIVAL),
+                                               self.b.SetPlayerGameTypePacket(player_game_type=self.mode.CREATIVE))
+                        elif event == "catalog":
+                            await self.deliver(self.offhand_catalog(data=_NBT))
+                        elif event == "offhand":
+                            await self.deliver(self.item_slot("OFFHAND", 0, 101))
+                        release.set()
+                        error = TimeoutError if event == "deadline" else ValueError if event == "catalog" else RuntimeError
+                        with self.assertRaises(error):
+                            await waiting
+                    finally:
+                        release.set()
+                self.assertTrue(self.transport.sent.empty())
+                self.assertEqual(self.bot.offhand_item.net_id_variant or 0, 101 if event == "offhand" else 0)
+                await self.bot.close()
+
+    async def test_catalog_offhand_reserves_only_offhand_and_preserves_late_full_observations(self):
+        entry = await self.ready_catalog_offhand()
+        waiting = asyncio.create_task(self.bot.equip_creative_offhand(entry, timeout=.2))
+        equip = await self.request()
+        self.assertIsNone(self.bot.offhand_item)
+        await self.deliver(self.item_slot("OFFHAND", 0, None))
+        with self.assertRaisesRegex(RuntimeError, "unsettled"):
+            await self.bot.equip_creative_offhand(entry)
+        with self.assertRaises(RuntimeError):
+            await self.bot.equip_offhand(1)
+        self.assertEqual((await self.clear_offhand()).offhand.status, "unconfirmed")
+        self.assertTrue(self.transport.sent.empty())
+        # The main inventory slot with the same native index can finish independently.
+        clearing = asyncio.create_task(self.bot.clear_creative_slot(1, timeout=1))
+        main = await self.request()
+        self.check_armor_action(main, "DestroyActionData", "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER", 1, 22, 3)
+        await self.deliver(self.reply(main, 0, slot=1))
+        self.assertEqual((await clearing).result.name, "SUCCESS")
+        with self.assertRaises(TimeoutError):
+            await waiting
+        await self.deliver(self.close(), self.open(), self.offhand_catalog(data=_NBT), self.item_slot("OFFHAND", 0, 102))
+        actual = self.bot.offhand_item
+        await self.deliver(self.offhand_reply(equip, amount=1, net_id=101))
+        self.assertIs(self.bot.offhand_item, actual)
+        self.assertEqual(self.bot.offhand_item.net_id_variant, 102)
+        self.assertEqual(self.bot.inventory_slots[1].id, 0)
+        self.assertTrue(self.transport.sent.empty())
+
+    async def test_catalog_offhand_late_success_after_timeout_invalidates_conflicting_empty(self):
+        await self.check_catalog_offhand_late_success(cancel=False)
+
+    async def test_catalog_offhand_late_success_after_cancel_invalidates_conflicting_empty(self):
+        await self.check_catalog_offhand_late_success(cancel=True)
+
+    async def check_catalog_offhand_late_success(self, *, cancel):
+        entry = await self.ready_catalog_offhand()
+        pending = asyncio.create_task(self.bot.equip_creative_offhand(entry, timeout=1 if cancel else .2))
+        request = await self.request()
+        if cancel:
+            pending.cancel()
+        with self.assertRaises(asyncio.CancelledError if cancel else TimeoutError):
+            await pending
+
+        await self.deliver(self.item_slot("OFFHAND", 0, None))
+        self.assertEqual(self.bot.offhand_item.id, 0)
+        with self.assertRaisesRegex(RuntimeError, "unsettled"):
+            await self.bot.equip_creative_offhand(entry)
+        await self.deliver(self.offhand_reply(request, amount=1, net_id=101))
+        self.assertIsNone(self.bot.offhand_item)
+        with self.assertRaisesRegex(ValueError, "observed empty"):
+            await self.bot.equip_creative_offhand(entry)
+        self.assertEqual(self.bot.inventory_slots[1].stack_size, 3)
+        self.assertTrue(self.transport.sent.empty())
+
+        await self.deliver(self.item_slot("OFFHAND", 0, None))
+        next_equip = asyncio.create_task(self.bot.equip_creative_offhand(entry, timeout=1))
+        next_request = await self.request()
+        self.assertNotEqual(next_request.client_request_id.raw_id, request.client_request_id.raw_id)
+        full = self.item_slot("OFFHAND", 0, 102)
+        full.item.id = 303
+        await self.deliver(full, self.offhand_reply(next_request, amount=1, net_id=102))
+        self.assertEqual((await next_equip).result.name, "SUCCESS")
+        self.assertEqual(self.bot.offhand_item.net_id_variant, 102)
+        self.assertTrue(self.transport.sent.empty())
+
+    async def test_catalog_offhand_late_success_preserves_empty_in_new_window_or_mode(self):
+        for boundary in ("window", "mode"):
+            with self.subTest(boundary=boundary):
+                entry = await self.ready_catalog_offhand()
+                pending = asyncio.create_task(self.bot.equip_creative_offhand(entry, timeout=1))
+                request = await self.request()
+                pending.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await pending
+                if boundary == "window":
+                    await self.deliver(self.close(), self.open())
+                else:
+                    await self.deliver(self.b.SetPlayerGameTypePacket(player_game_type=self.mode.SURVIVAL),
+                                       self.b.SetPlayerGameTypePacket(player_game_type=self.mode.CREATIVE))
+                await self.deliver(self.item_slot("OFFHAND", 0, None))
+                actual = self.bot.offhand_item
+                await self.deliver(self.offhand_reply(request, amount=1, net_id=101))
+                self.assertIs(self.bot.offhand_item, actual)
+                self.assertTrue(self.transport.sent.empty())
+                await self.bot.close()
+
     async def test_offhand_requires_the_players_own_inventory_window(self):
         await self.join(self.mode.CREATIVE)
         foreign = self.open()

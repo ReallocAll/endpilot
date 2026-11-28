@@ -592,6 +592,17 @@ descriptions take precedence. An incomplete replacement receipt can leave
 the slot unknown until a new full description arrives. A second write to the
 same armor slot is rejected while a creative equip for it is in flight.
 
+On protocol 2225, `await bot.equip_creative_offhand(entry, amount=1)` equips
+one plain shield or up to 64 ordinary arrows from the current creative
+catalog. The player's own inventory window must be open, and the offhand
+must be observed empty. The SDK sends one native request directly to the
+offhand, even when the main inventory is full. The method returns the
+matching server verdict. `bot.offhand_item` is unknown after submission
+until a fresh full description arrives from the server. A late verdict can
+invalidate a conflicting empty observation for that same window after a
+timeout or cancellation. Replacing an occupied offhand requires a separate
+removal step.
+
 `await bot.clear_creative_inventory([0, 8, 17])` clears selected slots in
 order. Omit the list to check all 36 main inventory slots. Each result includes
 its slot, status and any server verdict. The status records an observed clear,

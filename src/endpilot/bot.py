@@ -2052,6 +2052,13 @@ class Bot:
         """Equip one catalog item and return BDS's verdict. Replace can destroy the observed old armor."""
         return await self._require_creative_inventory().equip_armor(entry, armor_slot, replace=replace, timeout=timeout)
 
+    async def equip_creative_offhand(self, entry: CreativeEntry, amount: int = 1, *, timeout: float = 15):
+        """Equip a plain catalog shield or ordinary arrows in an observed empty offhand.
+
+        Return BDS's matching verdict. Read offhand_item for the server-observed stack.
+        """
+        return await self._require_creative_inventory().equip_offhand(entry, amount, timeout=timeout)
+
     async def destroy_creative_item(self, slot: int, amount: int, *, timeout: float = 15):
         """Destroy a quantity in a player inventory slot and await BDS's verdict."""
         return await self._require_creative_inventory().destroy(slot, amount, timeout=timeout)

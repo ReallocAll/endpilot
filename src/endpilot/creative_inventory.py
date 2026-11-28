@@ -8,6 +8,7 @@ from typing import Literal
 from bedrock_protocol import GameType
 
 from ._armor_values_2225 import ARMOR_VALUES
+from ._stack_limits_2225 import STACK_LIMITS
 from .compression import PacketConnection
 from .inventory import (
     _ARMOR_SLOT_NAMES, _DAMAGE_OFFHAND_SLOT, _CraftingGridEndpoint, _correct_observed_item, _exchange_receipt,
@@ -20,6 +21,8 @@ _INVENTORY = "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
 _PLAYER_CONTAINERS = (_INVENTORY, "HOTBAR_CONTAINER", "INVENTORY_CONTAINER")
 _ARMOR = "ARMOR_CONTAINER"
 _OFFHAND, _OFFHAND_REQUEST_SLOT = _DAMAGE_OFFHAND_SLOT[0], 1
+# Plain protocol 2225 descriptors from the creative catalog. Shields include eight extra zero bytes.
+_OFFHAND_CATALOG_USER_DATA = {"minecraft:shield": bytes(18), "minecraft:arrow": bytes(10)}
 _IRON_ARMOR_ITEMS = ("minecraft:iron_helmet", "minecraft:iron_chestplate", "minecraft:iron_leggings", "minecraft:iron_boots")
 _ARMOR_SUFFIXES = ("_helmet", "_chestplate", "_leggings", "_boots")
 
@@ -196,6 +199,7 @@ class CreativeInventory:
         self._default_mode = None
         self._own_mode = None
         self._on_game_mode = on_game_mode
+        self._game_mode_generation = object()
         self._game_mode_observers: dict[object, Callable[[GameType | None], None]] = {}
         self._content = None
         self.catalog: CreativeCatalog | None = None
@@ -283,10 +287,12 @@ class CreativeInventory:
             self._apply(self._packets.protocol.decode(raw))
             mode = self.game_mode
             if mode != previous_mode:
+                self._game_mode_generation = object()
                 PacketConnection._notify(self._game_mode_observers.values(), mode)
 
     def _reset(self, _cause=None):
         self._own_mode = self._default_mode = None
+        self._game_mode_generation = object()
         self._content = self.catalog = None
         self._entries.clear()
         self._game_mode_observers.clear()
@@ -495,6 +501,79 @@ class CreativeInventory:
             _on_unconfirmed=uncertain, _creative_armor=True, _exclusive_exchange=replacing,
         )
 
+    async def equip_offhand(self, entry, amount, *, timeout):
+        window = self._window()
+        deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
+        self._require_offhand_action(window, deadline)
+        item = self._entry(entry)
+        plain_data = _OFFHAND_CATALOG_USER_DATA.get(item.name)
+        if (plain_data is None or not item.item_id or self._item_names.get(item.item_id) != item.name
+                or item.count != 1 or item.aux_value or item.block_runtime_id or item.user_data_buffer != plain_data):
+            raise ValueError("creative offhand equipment requires a plain shield or ordinary arrow from the catalog")
+        limit = STACK_LIMITS[item.name]
+        if type(amount) is not int or not 1 <= amount <= limit:
+            raise ValueError(f"amount must be between 1 and {limit} for this offhand item")
+
+        inventory = self._inventory
+        endpoints = frozenset((_DAMAGE_OFFHAND_SLOT,))
+        if inventory._requests_for_endpoints(endpoints):
+            raise RuntimeError("the offhand has an unsettled item-stack request")
+        original = self._observed_offhand()
+        if original is None or original.id or inventory._swap_slots_need_observation(endpoints):
+            raise ValueError("the offhand must be observed empty")
+
+        b = self._binding
+        cereal = b.ItemStackRequestCereal
+        request_id = inventory._allocate_request_id()
+        request = b.ItemStackRequestPacketData.RequestData(
+            client_request_id=b.ItemStackRequestId(raw_id=request_id),
+            actions=[cereal.CraftCreativeActionData(creative_item_net_id=entry.net_id, num_crafts=1),
+                     cereal.PlaceActionData(amount=amount,
+                                            source=self._slot_info("CREATED_OUTPUT_CONTAINER", 50, request_id),
+                                            destination=self._slot_info(_OFFHAND, _OFFHAND_REQUEST_SLOT, 0))],
+            strings_to_filter=[], strings_to_filter_origin=b.TextProcessingEventOrigin.UNKNOWN,
+        )
+        # A submitted request can settle after its caller stops waiting.
+        mode_generation = self._game_mode_generation
+        observed_occupied = False
+
+        def observe(_, item):
+            nonlocal observed_occupied
+            if _valid_transfer_stack(item) and item.id:
+                observed_occupied = True
+
+        def unconfirmed():
+            if (self._game_mode_generation is not mode_generation or observed_occupied or inventory._request_stream_ended
+                    or self._containers.window is not window or self._containers._window_close_requested):
+                return
+            # A repeated empty observation can still be from before the reported placement.
+            observed = self._observed_offhand()
+            if observed is not None and not observed.id:
+                self._invalidate_offhand_observation()
+
+        def apply(reply):
+            if reply.result.name == "SUCCESS":
+                unconfirmed()
+
+        def at_write():
+            self._require_offhand_action(window, deadline)
+            if self._game_mode_generation is not mode_generation:
+                raise RuntimeError("the creative offhand action's mode changed before submission")
+            self._entry(entry)
+            own = inventory._pending_requests[request_id]
+            if any(other is not own for other in inventory._requests_for_endpoints(endpoints)):
+                raise RuntimeError("the offhand has an unsettled item-stack request")
+            if self._observed_offhand() is not original:
+                raise RuntimeError("the creative offhand stack changed before submission")
+            self._invalidate_offhand_observation()
+
+        # The verdict reports the transaction. Only a full server observation can describe the item.
+        async with asyncio.timeout_at(deadline):
+            return await inventory._request_item_stack(
+                request, apply, timeout=None, _endpoints=endpoints, _at_write=at_write,
+                _exclusive_exchange=True, _on_unconfirmed=unconfirmed, _on_slot_observed=observe,
+            )
+
     async def clear(self, slot, *, timeout):
         self._window()
         self._check_slot(slot)
@@ -630,7 +709,7 @@ class CreativeInventory:
     def _require_offhand_action(self, window, deadline):
         # The send task can reach the write hook before the timeout callback runs.
         if deadline is not None and asyncio.get_running_loop().time() >= deadline:
-            raise TimeoutError("the creative offhand action reached the clear deadline before submission")
+            raise TimeoutError("the creative offhand action reached its deadline before submission")
         self._require_window(window)
         if not self._containers._is_personal_inventory_window(window):
             raise RuntimeError("the creative offhand action requires the player's own inventory window")
@@ -643,6 +722,10 @@ class CreativeInventory:
         if _valid_transfer_stack(observed) and _stack_snapshot(inventory.offhand_item) == _stack_snapshot(observed):
             return observed
         return None
+
+    def _invalidate_offhand_observation(self):
+        self._inventory._set_offhand_slot(None)
+        self._inventory._unconfirmed_swap_slots.add(_DAMAGE_OFFHAND_SLOT)
 
     async def _destroy_offhand(self, window, item, progress, record, *, deadline):
         inventory = self._inventory
@@ -690,8 +773,7 @@ class CreativeInventory:
             if self._observed_offhand() is not item:
                 raise RuntimeError("the creative offhand stack changed before submission")
             # A verdict alone cannot replace this with an observed empty stack.
-            inventory._set_offhand_slot(None)
-            inventory._unconfirmed_swap_slots.add(_DAMAGE_OFFHAND_SLOT)
+            self._invalidate_offhand_observation()
             update_progress(None)
 
         def apply(reply):
