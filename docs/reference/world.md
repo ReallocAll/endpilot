@@ -129,6 +129,7 @@ beyond its cell. The trace stops at entry and has no fixed reach limit.
 A confirmed blocker still yields `False` when another outline considered
 in the same traversed cell is unknown.
 The query keeps the current aim and sends no packets.
+MCP scripts can call `bot.can_see_block([x, y, z])` with the same integer coordinates.
 
 ## Observe block entity updates
 

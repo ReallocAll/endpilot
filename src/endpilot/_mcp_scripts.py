@@ -79,7 +79,7 @@ _MEMBERS = {
         "sync": """
             get_tick get_pending_form plan_navigation observed_block observed_block_state block_light observed_biome
             find_blocks find_block find_block_vein raycast_block raycast_player_view raycast_block_towards
-            column_coverage observed_bed inventory_count mining_face best_harvest_tool
+            can_see_block column_coverage observed_bed inventory_count mining_face best_harvest_tool
             observed_player_equipment entity_at_cursor nearest_player nearest_entity switch_follow_target
             complete_command_name complete_command recipes_all recipes_for plan_recipe_delta
         """,

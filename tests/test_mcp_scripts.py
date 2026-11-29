@@ -142,6 +142,37 @@ async def main(bot, host_pid):
         self.assertEqual([type(packet).__name__ for packet in self.wire.sent[sent:]
                           if not isinstance(packet, b.PlayerAuthInputPacket)], [])
 
+    async def test_can_see_block_uses_resident_terrain_and_preserves_three_results(self):
+        from test_block_light import STONE
+
+        b = self.bot.protocol.binding
+        fixture = test_scheduled_input.ScheduledInputTests()
+        fixture.teleport(self.wire, (6.5, 101.62, 8.5))
+        await fixture.observe(self.bot, self.wire, b.SubChunkPacket(
+            dimension_type=0, center_pos=b.SubChunkPos(x=0, y=6, z=0),
+            sub_chunk_data=[b.SubChunkPacket.SubChunkPacketData(
+                sub_chunk_pos_offset=b.SubChunkPacket.SubChunkPosOffset(x=0, y=0, z=0),
+                result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR,
+            )],
+        ))
+        await self.update_block((8, 101, 8), STONE[0])
+        rotation = self.bot.rotation
+        sent = len(self.wire.sent)
+        run = await self.start("""
+async def main(bot):
+    visible = bot.can_see_block([7, 101, 8])
+    blocked = bot.can_see_block(position=(10, 101, 8))
+    unknown = bot.can_see_block((20, 101, 8))
+    assert visible is True and blocked is False and unknown is None
+    return [visible, blocked, unknown]
+""")
+        final = await self.completed(run)
+        self.assertEqual(final["state"], "succeeded", final)
+        self.assertEqual(final["result"], [True, False, None])
+        self.assertEqual(self.bot.rotation, rotation)
+        self.assertEqual([packet for packet in self.wire.sent[sent:]
+                          if not isinstance(packet, b.PlayerAuthInputPacket)], [])
+
     async def test_world_entity_interaction_uses_the_resident_connection(self):
         b = self.bot.protocol.binding
         await test_scheduled_input.ScheduledInputTests().observe(
