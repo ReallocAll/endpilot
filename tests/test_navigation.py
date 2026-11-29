@@ -551,6 +551,39 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         result = await self.bot.navigate(goal, rules=rules)
         self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
 
+    async def test_consecutive_oak_stair_descent_turns_only_on_the_lower_floor(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.prepare_multilevel((4, 100, 3), ((0, 99, 0), (1, 99, 0), (2, 100, 0),
+                                                 (3, 101, 0), (0, 99, 1)), 5)
+        self.set_block((1, 100, 0), 4172483059)
+        self.set_block((2, 101, 0), 4172483059)
+        goal, rules = FootGoal((0, 100, 1)), NavigationRules(5, 2)
+        for eye in (101.62, 102.12):
+            with self.subTest(eye=eye):
+                self.set_position(3.5, .5, y=103.62, on_ground=True)
+                self.stream.sent.clear()
+                landed = None
+                events = []
+
+                def on_send():
+                    nonlocal landed
+                    f = self.stream.sent[-1]
+                    if landed is None and f.pos.x <= .8 and not (f.move.x or f.move.y):
+                        landed = len(self.stream.sent)
+                        self.correct_position(.12, eye, .5, on_ground=True, tick=f.client_tick)
+
+                self.stream.on_send = on_send
+                result = await self.bot.navigate(goal, rules=rules, on_event=lambda e: events.append(e.kind))
+                self.assertIsNotNone(landed)
+                if eye == 101.62:
+                    self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                    self.assertIn("transition_completed", events)
+                else:
+                    self.assertEqual(result.status, "unknown")
+                    self.assertNotIn("transition_completed", events)
+                    self.assertFalse(any(f.move.x or f.move.y for f in self.stream.sent[landed:]))
+
     async def test_dry_carpet_uses_raised_feet_on_entry_and_low_feet_on_exit(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True

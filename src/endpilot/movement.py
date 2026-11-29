@@ -3795,7 +3795,8 @@ class Movement:
         async def descend_stair(source, landing):
             nonlocal accepted_level, remaining, submitted, release_input, use_ground_velocity
             sx, sy, sz = source[0] + .5, source[1] + 1.62, source[2] + .5
-            dx, dz = (landing[0] - source[0]) / 2, (landing[2] - source[2]) / 2
+            span = abs(landing[0] - source[0]) + abs(landing[2] - source[2])
+            dx, dz = (landing[0] - source[0]) / span, (landing[2] - source[2]) / span
             x, y, z = self._input_position
             if (not reached_cell(source, x, z) or not self._at_standing_height(source[1], tolerance=.005)
                     or self._observed_ground is not True or self._teleport_pending is not None):
@@ -3803,7 +3804,7 @@ class Movement:
             self._rotation = (0., math.degrees(math.atan2(-dx, dz)))
             first_tick = self._tick
             braking = False
-            for _ in range(30):
+            for _ in range(40 if span == 3 else 30):
                 if (stop := interrupted()) is not None:
                     return stop
                 safe = graph.edge(source, landing)
@@ -3812,7 +3813,7 @@ class Movement:
                 x, y, z = self._input_position
                 along = (x - sx) * dx + (z - sz) * dz
                 across = (x - sx) * dz - (z - sz) * dx
-                if self._teleport_pending is not None or abs(across) > .10 or not -.12 <= along <= 2.48:
+                if self._teleport_pending is not None or abs(across) > .10 or not -.12 <= along <= span + .48:
                     return abandon("unknown", "position_changed")
                 ground = self._server_grounding
                 if ground is not None:
@@ -3826,7 +3827,7 @@ class Movement:
                             accepted_level = landing[1]
                             use_ground_velocity = True
                             return None
-                braking |= along >= 1.80
+                braking |= along >= span - (.30 if span == 3 else .20)
                 if remaining <= 0:
                     return outcome("budget")
                 await send_input(not braking)
@@ -4411,7 +4412,7 @@ class Movement:
 
                         if is_stair_ascent(anchor, route[0]):
                             transition = cross_stair
-                        elif anchor[1] - route[0][1] == 1 and is_stair_ascent(route[0], anchor):
+                        elif is_stair_ascent(route[0], anchor):
                             transition = descend_stair
                         elif _is_gap_jump(anchor, route[0]):
                             transition = cross_gap

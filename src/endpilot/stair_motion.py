@@ -72,17 +72,19 @@ def stair_edge(blocks, source, bank):
     bx, by, bz = bank
     rise = by - sy
     dx, dz = (bx - sx) // (rise + 1), (bz - sz) // (rise + 1)
-    for i in range(1, rise + 1):
-        observed = blocks.observed_block((sx + i * dx, sy + i - 1, sz + i * dz))
-        if observed is None:
-            return None
-        state = blocks._vanilla_state(observed.runtime_id)
-        if state is None or not state.name.endswith("_stairs") or state.unsafe_support:
-            return False
     stances = blocks._flat_stance(source), blocks._flat_stance(bank)
     if False in stances:
         return False
-    if None in stances:
+    unknown = None in stances
+    for i in range(1, rise + 1):
+        observed = blocks.observed_block((sx + i * dx, sy + i - 1, sz + i * dz))
+        if observed is None:
+            unknown = True
+            continue
+        state = blocks._vanilla_state(observed.runtime_id)
+        if state is None or not state.name.endswith("_stairs") or state.unsafe_support:
+            return False
+    if unknown:
         return None
     level = stair_height(blocks, (sx+.5,sy,sz+.5), (bx+.5,bz+.5), 0 if bx != sx else 2, rise=rise)
     return level if level is None or level is False else level == by
