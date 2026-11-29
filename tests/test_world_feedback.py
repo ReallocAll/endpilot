@@ -3,13 +3,14 @@ from dataclasses import FrozenInstanceError
 import unittest
 import weakref
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from bedrock_protocol import ServerBlockProperty, nbt
 
 from endpilot import BlockEvent, BlockExplosionParticles, Bot, ParticleEvent, VibrationPath, vanilla_note_instruments
 from endpilot.block_data import vanilla_block_state
 from endpilot.protocol import RawPacket, write_batch
+from endpilot.world_feedback import WorldFeedbackHandler
 
 
 # Stock 2225, received by the survival member after breaking the creaking heart.
@@ -73,13 +74,151 @@ class WorldFeedbackTests(unittest.IsolatedAsyncioTestCase):
     async def join(self, *before_spawn, hashed=True, block_properties=()):
         b = self.b
         self.incoming = asyncio.Queue()
-        transport = SimpleNamespace(recv=self.incoming.get, send=AsyncMock(), close=AsyncMock())
+        self.transport = SimpleNamespace(recv=self.incoming.get, send=AsyncMock(), close=AsyncMock())
         self.push(b.NetworkSettingsPacket(compression_algorithm=b.PacketCompressionAlgorithm.NONE))
         self.push(b.StartGamePacket(runtime_id=7, entity_id=4, block_network_ids_are_hashes=hashed,
                                    block_properties=list(block_properties)),
                   *before_spawn, b.PlayStatusPacket(status=b.PlayStatus.PLAYER_SPAWN))
-        with patch("endpilot.transport.nethernet.connect", return_value=transport):
+        with patch("endpilot.transport.nethernet.connect", return_value=self.transport):
             await self.bot.join_nethernet("http://127.0.0.1:19132")
+
+    async def test_disabled_world_feedback_is_distinct_from_an_offline_session(self):
+        async def require_unavailable(message):
+            for wait in (self.bot.wait_for_sound, self.bot.wait_for_particle, self.bot.wait_for_block_event):
+                with self.assertRaisesRegex(RuntimeError, f"^{message}$"):
+                    await wait()
+            for subscribe in (self.bot.subscribe_sound, self.bot.subscribe_particle, self.bot.subscribe_block_events):
+                with self.assertRaisesRegex(RuntimeError, f"^{message}$"):
+                    subscribe(self.fail)
+
+        await self.bot.close()
+        for option in (False, None):
+            with self.subTest(option=option):
+                self.bot = Bot("FeedbackObserver", builtin_handlers={"world_feedback": option})
+                self.addAsyncCleanup(self.bot.close)
+                await require_unavailable("player has not joined")
+                await self.join()
+                await require_unavailable("world feedback is disabled")
+                waiting = asyncio.create_task(self.bot.packets.wait_for_packet(self.b.StopSoundPacket.ID, timeout=1))
+                await asyncio.sleep(0)
+                packet = self.b.StopSoundPacket(name="still on wire")
+                self.push(packet)
+                self.assertEqual(self.bot.protocol.decode(await waiting), packet)
+                self.assertFalse(self.bot.scoreboard.objectives)
+                await self.bot.close()
+                await require_unavailable("player has not joined")
+
+    async def test_returning_borrowed_feedback_closes_it_once_after_disconnect(self):
+        calls = []
+
+        def factory(packets, default):
+            self.assertIs(default.packets, packets)
+            default.close = Mock(wraps=default.close)
+            calls.append(default)
+            return default
+
+        await self.bot.close()
+        self.bot = Bot(builtin_handlers={"world_feedback": factory})
+        self.addAsyncCleanup(self.bot.close)
+        await self.join()
+        self.bot.subscribe_sound(self.fail)
+        disconnect = asyncio.create_task(self.bot.wait_for_server_disconnect(timeout=1))
+        await asyncio.sleep(0)
+        self.push(self.b.DisconnectPacket(), self.b.StopSoundPacket(name="trailing"))
+        await disconnect
+        await self.bot.close()
+        (default,) = calls
+        default.close.assert_called_once_with()
+        self.transport.close.assert_awaited_once()
+
+    async def test_replacement_routes_all_feedback_and_keeps_sessions_separate(self):
+        instances, closed = [], []
+
+        def factory(packets, default):
+            self.assertIs(default.packets, packets)
+            self.assertEqual(self.bot.identity.name, "CustomFeedback")
+            handler = Mock(spec=WorldFeedbackHandler, wraps=default)
+            own_callback = Mock()
+            own_stop = default.subscribe_sound(own_callback)
+            close_default = default.close
+
+            def close_handler():
+                closed.append((handler, "replacement"))
+                own_stop()
+
+            def close_borrowed():
+                closed.append((handler, "default"))
+                close_default()
+
+            handler.close = close_handler
+            default.close = close_borrowed
+            instances.append((handler, default, own_callback))
+            return handler
+
+        await self.bot.close()
+        self.bot = Bot("CustomFeedback", builtin_handlers={"world_feedback": factory, "titles": False})
+        self.addAsyncCleanup(self.bot.close)
+        await self.join()
+        b = self.b
+        handler, default, own_callback = instances[0]
+        self.assertIs(self.bot.packets, default.packets)
+        with self.assertRaisesRegex(RuntimeError, "^titles are disabled$"):
+            self.bot.subscribe_titles(self.fail)
+
+        sounds, particles, blocks = [], [], []
+        stop_sound = self.bot.subscribe_sound(sounds.append, kind="stop")
+        self.bot.subscribe_particle(particles.append, name="spark", include_unnamed=True)
+        self.bot.subscribe_block_events(blocks.append, position=(1, 2, 3), kind="block")
+        handler.subscribe_sound.assert_called_once_with(sounds.append, name=None, kind="stop")
+        handler.subscribe_particle.assert_called_once_with(particles.append, name="spark", include_unnamed=True)
+        handler.subscribe_block_events.assert_called_once_with(blocks.append, position=(1, 2, 3), kind="block")
+
+        sound = b.StopSoundPacket(name="chime")
+        particle = b.SpawnParticleEffectPacket(effect_name="spark")
+        block = b.BlockEventPacket(pos=self.pos((1, 2, 3)))
+        async with asyncio.TaskGroup() as pending:
+            wait_sound = pending.create_task(self.bot.wait_for_sound("chime", kind="stop", timeout=1))
+            wait_particle = pending.create_task(self.bot.wait_for_particle("spark", include_unnamed=True, timeout=1))
+            wait_block = pending.create_task(self.bot.wait_for_block_event((1, 2, 3), kind="block", timeout=1))
+            await asyncio.sleep(0)
+            self.push(sound, particle, block)
+        handler.wait_for_sound.assert_awaited_once_with("chime", "stop", 1)
+        handler.wait_for_particle.assert_awaited_once_with("spark", 1, include_unnamed=True)
+        handler.wait_for_block_event.assert_awaited_once_with((1, 2, 3), "block", 1)
+        for events, wait, packet in ((sounds, wait_sound, sound), (particles, wait_particle, particle),
+                                     (blocks, wait_block, block)):
+            self.assertEqual(events, [wait.result()])
+            self.assertEqual(events[0].packet, packet)
+        own_callback.assert_called_once_with(sounds[0])
+
+        tail = asyncio.create_task(self.bot.wait_for_sound("tail", timeout=1))
+        old_wait = asyncio.create_task(self.bot.wait_for_sound("new", timeout=3))
+        await asyncio.sleep(0)
+        tail_packet = b.StopSoundPacket(name="tail")
+        self.push(b.DisconnectPacket(), particle, block, tail_packet)
+        self.assertEqual((await tail).packet, tail_packet)
+        with self.assertRaises(ConnectionError):
+            self.bot.subscribe_sound(self.fail)
+        self.assertEqual([len(sounds), len(particles), len(blocks), own_callback.call_count], [1, 1, 1, 1])
+        await self.bot.close()
+        self.transport.close.assert_awaited_once()
+        self.assertEqual(closed, [(handler, "replacement"), (handler, "default")])
+        with self.assertRaises(ConnectionError):
+            await asyncio.wait_for(old_wait, 1)
+
+        await self.join()
+        new_handler, new_default, new_own_callback = instances[1]
+        self.assertIsNot(new_handler, handler)
+        self.assertIsNot(new_default.packets, default.packets)
+        new = []
+        self.bot.subscribe_sound(new.append)
+        stop_sound()
+        self.push(b.StopSoundPacket(name="new"))
+        self.assertEqual(await self.bot.wait_for_sound("new", timeout=1), new[0])
+        new_own_callback.assert_called_once_with(new[0])
+        self.assertEqual(len(sounds), 1)
+        await self.bot.close()
+        self.assertEqual(closed[-2:], [(new_handler, "replacement"), (new_handler, "default")])
 
     async def test_sound_variants_keep_wire_fields_and_verified_position(self):
         b = self.b

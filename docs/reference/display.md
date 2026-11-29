@@ -239,15 +239,18 @@ A subscription ends when the bot closes.
 
 ## Configure display handlers
 
-Pass `display_handlers` to `Bot` to configure `scoreboard`, `boss_bars`, and `titles`
+Pass `builtin_handlers` to `Bot` to configure `scoreboard`, `boss_bars`, and `titles`
 independently. `True` selects the built-in handler, and `False` or `None`
 disables one. Omit a key to use its default. For example,
-`Bot(display_handlers={"titles": False})` disables `wait_for_title()` and `subscribe_titles()`.
+`Bot(builtin_handlers={"titles": False})` disables `wait_for_title()` and `subscribe_titles()`.
 Accessing a disabled display after joining raises `RuntimeError`. Raw packet
-subscriptions can still observe subsequent packets of that display.
+subscriptions can still observe subsequent packets of that display. The same
+mapping also accepts `world_feedback`. [World feedback configuration](world.md#configure-world-feedback)
 
-The older `scoreboard_factory` keyword still accepts a factory or `None`.
-Combining it with a named `scoreboard` setting raises `ValueError`.
+The existing `display_handlers` keyword accepts the three display names, and
+`scoreboard_factory` accepts a scoreboard factory or `None`. Setting the same
+name through two of these arguments raises `ValueError` when constructing the
+bot, even if the two values agree.
 
 A callable setting supplies a synchronous replacement factory. On each join a
 scoreboard or boss bar factory receives the borrowed `PacketConnection` and a

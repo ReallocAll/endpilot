@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from functools import partial
 from math import isfinite
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from bedrock_protocol import DecodeError, nbt
 
@@ -454,6 +454,27 @@ class BlockEvent:
         return None if instrument_id is None else _NOTE_INSTRUMENTS_2225.get(instrument_id)
 
 
+class WorldFeedbackHandler(Protocol):
+    """Sound, particle, and block feedback observations for one Bot connection."""
+
+    async def wait_for_sound(self, name: str | None, kind: SoundKind | None, timeout: float) -> SoundEvent: ...
+    def subscribe_sound(
+        self, callback: Callable[[SoundEvent], None], *, name: str | None, kind: SoundKind | None,
+    ) -> Callable[[], None]: ...
+    async def wait_for_particle(self, name: str | None, timeout: float, *, include_unnamed: bool) -> ParticleEvent: ...
+    def subscribe_particle(
+        self, callback: Callable[[ParticleEvent], None], *, name: str | None, include_unnamed: bool,
+    ) -> Callable[[], None]: ...
+    async def wait_for_block_event(self, position: _Position | None, kind: str | None, timeout: float) -> BlockEvent: ...
+    def subscribe_block_events(
+        self, callback: Callable[[BlockEvent], None], *, position: _Position | None, kind: str | None,
+    ) -> Callable[[], None]: ...
+    def close(self) -> None: ...
+
+
+type WorldFeedbackFactory = Callable[[PacketConnection, WorldFeedback], WorldFeedbackHandler]
+
+
 class WorldFeedback:
     def __init__(self, packets: PacketConnection, blocks: Blocks, end_state: "_SessionEndState"):
         self.packets = packets
@@ -477,6 +498,9 @@ class WorldFeedback:
         self._unsubscribe_reader_end: Callable[[], None] | None = None
 
     def close(self, _cause: BaseException | None = None) -> None:
+        self._close_subscriptions()
+
+    def _close_subscriptions(self, _cause: BaseException | None = None) -> None:
         self._closed = True
         if self._unsubscribe_reader_end is not None:
             self._unsubscribe_reader_end()
@@ -520,7 +544,7 @@ class WorldFeedback:
             if key not in registrations:
                 return
             if raw.packet_id == self.binding.DisconnectPacket.ID:
-                self.close()
+                self._close_subscriptions()
                 return
             if raw.packet_id not in packet_ids:
                 return
@@ -542,7 +566,7 @@ class WorldFeedback:
 
         registrations[key] = self.packets.subscribe_raw(observe)
         if self._unsubscribe_reader_end is None:
-            self._unsubscribe_reader_end = self.packets.subscribe_reader_end(self.close)
+            self._unsubscribe_reader_end = self.packets.subscribe_reader_end(self._close_subscriptions)
         return unsubscribe
 
     def _sound(self, packet, dimension: int) -> SoundEvent | None:

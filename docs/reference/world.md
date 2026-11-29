@@ -614,6 +614,9 @@ packets can update rain and thunder separately.
 
 ## Observe sounds, particles and block feedback
 
+`Bot(builtin_handlers={"world_feedback": False})` disables the waits and
+subscriptions in this section. [Configure world feedback](#configure-world-feedback)
+
 `await bot.wait_for_sound("random.pop", kind="play")` waits for a future sound
 packet. Use `kind="stop"`, `"level"` or `"update"` for named stop requests,
 level sound events or sound-handle updates. `event.packet` preserves the decoded
@@ -757,6 +760,28 @@ In observed vanilla 2225 moves, the source positions are reported on
 `piston_extending` and on `piston_retracting` when a sticky piston pulls blocks.
 The final `piston_extended` and `piston_retracted` packets report an empty list.
 Read block updates to confirm where the blocks finish.
+
+## Configure world feedback
+
+Set `world_feedback` in `Bot(builtin_handlers=...)` independently of the
+display settings. Omit the key or use `True` for the built-in handler.
+`False` and `None` disable all six feedback methods, which then raise
+`RuntimeError` after joining. Terrain observations and raw packet subscriptions
+remain available. [Display handler configuration](display.md#configure-display-handlers)
+
+A synchronous factory receives the session's borrowed `PacketConnection`
+and its default `WorldFeedback` handler before the initial spawn callback.
+Return that default handler or a fresh `WorldFeedbackHandler` implementation
+on each join. The protocol and factory type are available in
+`endpilot.world_feedback`. A replacement can delegate to the default's sound,
+particle, and block event waits and subscriptions to reuse its projections,
+filters, and terrain observations.
+
+The replacement provides synchronous subscriptions with idempotent unsubscribe
+functions and a synchronous `close()` to release its own subscriptions.
+Bot closes the replacement before the borrowed default, then closes the
+connection. When the factory returns the default, Bot closes it once. A
+factory that raises cleans up resources it acquired before returning.
 
 ## Read and edit signs
 

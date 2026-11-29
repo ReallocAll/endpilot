@@ -13,6 +13,7 @@ from endpilot.scoreboard import (
     SCOREBOARD_PACKET_IDS, Scoreboard, ScoreboardDisplayChange, ScoreboardIdentityChange, ScoreboardObjectiveChange,
     ScoreboardScoreChange,
 )
+from endpilot.world_feedback import WorldFeedbackHandler
 
 from test_skin import _jwt_claims
 
@@ -426,6 +427,142 @@ class ScoreboardTests(unittest.IsolatedAsyncioTestCase):
                 shared.wait_for_event.assert_not_called()
                 shared.close.assert_called_once_with()
                 self.transport.close.assert_awaited_once()
+
+    def test_builtin_options_reject_unknown_values_and_each_duplicate_entry(self):
+        with self.assertRaisesRegex(TypeError, "^builtin_handlers must be a mapping or None$"):
+            Bot(builtin_handlers=[("world_feedback", True)])
+        with self.assertRaisesRegex(ValueError, "^unknown built-in handler 'notices'$"):
+            Bot(builtin_handlers={"notices": True})
+        with self.assertRaisesRegex(ValueError, "^unknown display handler 'world_feedback'$"):
+            Bot(display_handlers={"world_feedback": True})
+        for name in ("scoreboard", "boss_bars", "titles", "world_feedback"):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(TypeError, "must be True, False, None, or callable"):
+                    Bot(builtin_handlers={name: 1})
+                if name != "world_feedback":
+                    with self.assertRaisesRegex(ValueError, "display_handlers.*builtin_handlers.*overlap"):
+                        Bot(display_handlers={name: None}, builtin_handlers={name: True})
+        for legacy in (None, _RecordingScoreboard):
+            with (self.subTest(legacy=legacy),
+                  self.assertRaisesRegex(ValueError, "scoreboard_factory.*builtin_handlers.*overlap")):
+                Bot(scoreboard_factory=legacy, builtin_handlers={"scoreboard": False})
+
+    async def test_feedback_and_display_names_cannot_share_owned_handlers(self):
+        for alias in ("earlier_display", "replacement", "borrowed_default"):
+            with self.subTest(alias=alias):
+                shared = Mock()
+                defaults = []
+
+                def factory(_packets, default):
+                    default.close = Mock(wraps=default.close)
+                    defaults.append(default)
+                    return shared
+
+                if alias == "earlier_display":
+                    display = {"titles": lambda _packets: shared}
+                else:
+                    display = {"scoreboard": lambda *_: defaults[0] if alias == "borrowed_default" else shared}
+                self.configure_bot(display_handlers=display, builtin_handlers={"world_feedback": factory})
+                spawns = []
+                self.bot.subscribe_spawns(spawns.append)
+                with self.assertRaisesRegex(TypeError, "independent handlers"):
+                    await self.join()
+                self.assertEqual(spawns, [])
+                (default,) = defaults
+                default.close.assert_called_once_with()
+                shared.close.assert_called_once_with()
+                self.transport.close.assert_awaited_once()
+
+    async def test_feedback_factory_failure_closes_its_default_and_keeps_primary_error(self):
+        for failure in ("raised", "missing", "async_subscription"):
+            with self.subTest(failure=failure):
+                closed = []
+                primary = OSError("feedback factory failed")
+                replacement = Mock(spec=WorldFeedbackHandler)
+                replacement.close.side_effect = lambda: closed.append("replacement")
+                if failure == "missing":
+                    replacement.wait_for_particle = None
+                elif failure == "async_subscription":
+                    replacement.subscribe_sound = AsyncMock()
+
+                def factory(_packets, default):
+                    close = default.close
+
+                    def close_default():
+                        closed.append("default")
+                        close()
+
+                    default.close = close_default
+                    default.subscribe_sound(self.fail)
+                    if failure == "raised":
+                        raise primary
+                    return replacement
+
+                self.configure_bot(builtin_handlers={"world_feedback": factory})
+                spawns = []
+                self.bot.subscribe_spawns(spawns.append)
+                if failure == "raised":
+                    with self.assertRaises(OSError) as caught:
+                        await self.join()
+                    self.assertIs(caught.exception, primary)
+                    self.assertEqual(closed, ["default"])
+                    replacement.close.assert_not_called()
+                else:
+                    with self.assertRaisesRegex(TypeError, "world_feedback_factory must synchronously return"):
+                        await self.join()
+                    self.assertEqual(closed, ["replacement", "default"])
+                    replacement.close.assert_called_once_with()
+                self.assertEqual(spawns, [])
+                self.transport.close.assert_awaited_once()
+
+    async def test_feedback_factory_cancel_or_reentrant_close_aborts_before_spawn(self):
+        for failure in ("cancel", "queued_close", "eager_close", "eager_default"):
+            with self.subTest(failure=failure):
+                closing, owned, closed, spawns = [], [], [], []
+
+                def factory(_packets, default):
+                    close = default.close
+
+                    def close_default():
+                        closed.append("default")
+                        close()
+
+                    default.close = close_default
+                    replacement = Mock(spec=WorldFeedbackHandler)
+                    replacement.close.side_effect = lambda: closed.append("replacement")
+                    owned.append(default)
+                    if len(owned) == 1:
+                        if failure == "cancel":
+                            asyncio.current_task().cancel("feedback factory cancelled")
+                        else:
+                            closing.append(asyncio.create_task(self.bot.close()))
+                    return default if failure == "eager_default" else replacement
+
+                self.configure_bot(builtin_handlers={"world_feedback": factory})
+                self.bot.subscribe_spawns(spawns.append)
+                loop = asyncio.get_running_loop()
+                previous = loop.get_task_factory()
+                if failure.startswith("eager_"):
+                    loop.set_task_factory(asyncio.eager_task_factory)
+                try:
+                    if failure == "cancel":
+                        with self.assertRaisesRegex(asyncio.CancelledError, "feedback factory cancelled"):
+                            await asyncio.create_task(self.join())
+                    else:
+                        with self.assertRaisesRegex(ConnectionError, "^player closed while joining$"):
+                            await self.join()
+                finally:
+                    loop.set_task_factory(previous)
+                    await asyncio.gather(*closing)
+                expected = ["default"] if failure == "eager_default" else ["replacement", "default"]
+                self.assertEqual(closed, expected)
+                self.assertEqual(spawns, [])
+                self.transport.close.assert_awaited_once()
+                await self.join()
+                self.assertEqual(spawns, ["initial"])
+                self.assertIsNot(owned[0], owned[1])
+                await self.bot.close()
+                self.assertEqual(closed, expected * 2)
 
     async def check_titles_unavailable(self, message):
         with self.assertRaisesRegex(RuntimeError, f"^{message}$"):

@@ -96,7 +96,9 @@ from .trading import TradeManyResult, TradeOffers, Trading
 from .transport import MessageTransport
 from .protocol import DEFAULT_PROTOCOL, Protocol, RawPacket
 from .world_environment import Weather, WorldEnvironment, WorldRule, WorldSpawn, WorldTime
-from .world_feedback import BlockEvent, ParticleEvent, SoundEvent, SoundKind, WorldFeedback
+from .world_feedback import (
+    BlockEvent, ParticleEvent, SoundEvent, SoundKind, WorldFeedback, WorldFeedbackFactory, WorldFeedbackHandler,
+)
 
 
 def _default_scoreboard(packets: PacketConnection, startup: tuple[RawPacket, ...]) -> ScoreboardHandler:
@@ -144,7 +146,10 @@ class Bot:
                  chat_languages: Mapping[str, bytes] | None = None,
                  scoreboard_factory: ScoreboardFactory | None | _DefaultDisplayHandler = _DEFAULT_DISPLAY_HANDLER,
                  display_handlers: Mapping[str, bool | None | ScoreboardFactory | BossBarsFactory | TitlesFactory]
-                 | None = None):
+                 | None = None,
+                 builtin_handlers: Mapping[
+                     str, bool | None | ScoreboardFactory | BossBarsFactory | TitlesFactory | WorldFeedbackFactory,
+                 ] | None = None):
         """Create a bot with an optional classic skin for each login.
 
         Pass protocol=None to use the target's protocol advertisement at each join.
@@ -155,11 +160,12 @@ class Bot:
         receives the client tick and monotonic nanoseconds. Explicit player
         actions use the same lock.
         Supply local Bedrock .lang bytes by locale to render translated chat.
-        Configure scoreboard, boss_bars, and titles with display_handlers. A value of
-        True selects the built-in handler, False or None disables it, and a
-        callable supplies a fresh handler for each connection. Missing keys
-        keep their defaults. The older scoreboard_factory argument is also
-        accepted when display_handlers omits scoreboard.
+        Configure scoreboard, boss_bars, titles, and world_feedback with builtin_handlers.
+        True selects the built-in handler, False or None disables it, and a callable
+        supplies a fresh handler for each connection. Missing keys keep their defaults.
+        The world_feedback factory borrows the connection and the default feedback
+        handler for that session. Each name can be configured through one argument,
+        including the existing display_handlers and scoreboard_factory arguments.
         """
         if skin is not None and not isinstance(skin, Skin):
             raise TypeError("skin must be a Skin")
@@ -171,16 +177,28 @@ class Bot:
                 raise ValueError(f"unknown display handler {handler_name!r}")
             if option is not None and type(option) is not bool and not callable(option):
                 raise TypeError(f"display_handlers[{handler_name!r}] must be True, False, None, or callable")
-        if scoreboard_factory is _DEFAULT_DISPLAY_HANDLER:
-            scoreboard = options.get("scoreboard", True)
-        else:
+        if scoreboard_factory is not _DEFAULT_DISPLAY_HANDLER:
             if "scoreboard" in options:
                 raise ValueError("scoreboard_factory and display_handlers['scoreboard'] overlap")
             if scoreboard_factory is not None and not callable(scoreboard_factory):
                 raise TypeError("scoreboard_factory must be callable or None")
-            scoreboard = scoreboard_factory
+        if builtin_handlers is not None and not isinstance(builtin_handlers, Mapping):
+            raise TypeError("builtin_handlers must be a mapping or None")
+        if builtin_handlers is not None:
+            for handler_name, option in builtin_handlers.items():
+                if handler_name not in ("scoreboard", "boss_bars", "titles", "world_feedback"):
+                    raise ValueError(f"unknown built-in handler {handler_name!r}")
+                if option is not None and type(option) is not bool and not callable(option):
+                    raise TypeError(f"builtin_handlers[{handler_name!r}] must be True, False, None, or callable")
+                if handler_name in options:
+                    raise ValueError(f"display_handlers[{handler_name!r}] and builtin_handlers[{handler_name!r}] overlap")
+                if handler_name == "scoreboard" and scoreboard_factory is not _DEFAULT_DISPLAY_HANDLER:
+                    raise ValueError("scoreboard_factory and builtin_handlers['scoreboard'] overlap")
+                options[handler_name] = option
+        scoreboard = options.get("scoreboard", True) if scoreboard_factory is _DEFAULT_DISPLAY_HANDLER else scoreboard_factory
         boss_bars = options.get("boss_bars", True)
         titles = options.get("titles", True)
+        feedback = options.get("world_feedback", True)
         self._skin = skin
         self._chat_languages = dict(chat_languages or {})
         self._offline_identity = OfflineIdentity(name)
@@ -235,7 +253,11 @@ class Bot:
                                     else cast(ScoreboardFactory, scoreboard) if callable(scoreboard) else None)
         self._scoreboard: ScoreboardHandler | None = None
         self._environment: WorldEnvironment | None = None
-        self._feedback: WorldFeedback | None = None
+        self._feedback_factory: Literal[True] | WorldFeedbackFactory | None = (
+            True if feedback is True else cast(WorldFeedbackFactory, feedback) if callable(feedback) else None
+        )
+        self._feedback: WorldFeedbackHandler | None = None
+        self._default_feedback: WorldFeedback | None = None
 
     def load_plugin(self, plugin: Callable[["Bot"], object]) -> None:
         """Run a synchronous plugin on this Bot once, including before joining.
@@ -497,6 +519,7 @@ class Bot:
         custom_scoreboard = self._scoreboard_factory is not None and self._scoreboard_factory is not _default_scoreboard
         custom_boss_bars = callable(self._boss_bars_factory)
         custom_titles = callable(self._titles_factory)
+        custom_feedback = callable(self._feedback_factory)
         if self._boss_bars_factory is not _DEFAULT_DISPLAY_HANDLER:
             kwargs["_raw_boss_bars"] = True
 
@@ -550,7 +573,7 @@ class Bot:
                 session.packets._defer_receiving_until(start_complete)
                 self._start_session(session, locale=locale, load_announced_terrain=load_announced_terrain,
                                     terrain_storage=terrain_storage)
-                if (custom_scoreboard or custom_boss_bars or custom_titles) and self._session is session:
+                if (custom_scoreboard or custom_boss_bars or custom_titles or custom_feedback) and self._session is session:
                     # Let a cancellation or close queued by the factory run before publishing spawn.
                     await asyncio.sleep(0)
             except BaseException as error:
@@ -657,22 +680,30 @@ class Bot:
         if self._terrain is None:
             self._terrain = _TerrainObserver(self._blocks)
 
-    def _create_display_handler[Handler: (ScoreboardHandler, BossBarsHandler, TitlesHandler)](
-        self, session: JoinSession, create: Callable[[], Handler], name: str,
+    def _create_builtin_handler[Handler: (ScoreboardHandler, BossBarsHandler, TitlesHandler, WorldFeedbackHandler)](
+        self, session: JoinSession, create: Callable[[], Handler], name: str, *,
+        borrowed_feedback: WorldFeedback | None = None,
     ) -> Handler:
         pending_join = self._online_join
         # A factory can close the Bot reentrantly and then return a detached handler.
         owned = (self._scoreboard, self._boss_bars, self._titles)
-        handler = create()
-        if handler is not None and any(handler is component for component in owned):
-            raise TypeError("display factories must return independent handlers")
-        first, extra = {
+        owned_feedback = (self._feedback, self._default_feedback)
+        method_names = {
             "scoreboard": ("snapshot", "subscribe"),
             "boss_bars": ("snapshot", "wait_for_event"),
             "titles": ("subscribe", "wait_for_event"),
+            "world_feedback": (
+                "wait_for_sound", "subscribe_sound", "wait_for_particle", "subscribe_particle",
+                "wait_for_block_event", "subscribe_block_events",
+            ),
         }[name]
+        if name == "world_feedback":
+            required_methods = f"{', '.join(method_names)}, and close"
+        else:
+            first, extra = method_names
+            required_methods = f"{first}, close, and {extra}"
         message = (f"{name}_factory must synchronously return a {name.replace('_', ' ')} handler "
-                   f"with callable {first}, close, and {extra}")
+                   f"with callable {required_methods}")
 
         def synchronous(method):
             return callable(method) and not any(
@@ -682,25 +713,36 @@ class Bot:
 
         close = None
         try:
+            handler = create()
+            if handler is not None:
+                if any(handler is component for component in owned_feedback):
+                    raise TypeError("built-in factories must return independent handlers")
+                if any(handler is component for component in owned):
+                    label = "built-in" if name == "world_feedback" else "display"
+                    raise TypeError(f"{label} factories must return independent handlers")
             try:
                 closer = getattr(handler, "close", None)
-                if synchronous(closer):
+                valid_close = synchronous(closer)
+                if valid_close and handler is not borrowed_feedback:
                     close = closer
-                read = getattr(handler, first, None)
-                observe = getattr(handler, extra, None)
+                methods = tuple(getattr(handler, method_name, None) for method_name in method_names)
             except Exception as lookup_error:
                 raise TypeError(message) from lookup_error
-            if (handler is None or isawaitable(handler) or close is None
-                    or not callable(read) or not callable(observe)
-                    or name == "titles" and not synchronous(read)):
+            if (handler is None or isawaitable(handler) or not valid_close
+                    or not all(callable(method) for method in methods)
+                    or name == "titles" and not synchronous(methods[0])
+                    or name == "world_feedback" and not all(synchronous(method) for method in methods[1::2])):
                 raise TypeError(message)
             if (self._session is not session or self._clock is not session.clock
                     or self._online_join is not pending_join):
                 raise ConnectionError("player closed while joining")
         except BaseException as error:
-            if close is not None:
+            # The default is still local until the replacement has been validated.
+            for closer in (close, None if borrowed_feedback is None else borrowed_feedback.close):
+                if closer is None:
+                    continue
                 try:
-                    close()
+                    closer()
                 except BaseException as cleanup_error:
                     _note_join_cleanup_failure(error, cleanup_error, f"{name} cleanup after failed handoff")
             raise
@@ -780,7 +822,7 @@ class Bot:
         if boss_bars_factory is _DEFAULT_DISPLAY_HANDLER:
             self._boss_bars = BossBars(session.packets, session.boss_bar_packets)
         elif callable(boss_bars_factory):
-            self._boss_bars = self._create_display_handler(
+            self._boss_bars = self._create_builtin_handler(
                 session, partial(boss_bars_factory, session.packets, tuple(session.boss_bar_raw_packets)), "boss_bars",
             )
         session.boss_bar_packets.clear()
@@ -804,7 +846,7 @@ class Bot:
         if titles_factory is _DEFAULT_DISPLAY_HANDLER:
             self._titles = Titles(session.packets, session._end_state, _publish_error=publish_error)
         elif callable(titles_factory):
-            self._titles = self._create_display_handler(session, partial(titles_factory, session.packets), "titles")
+            self._titles = self._create_builtin_handler(session, partial(titles_factory, session.packets), "titles")
         self._commands = Commands(
             session.packets, session.identity.uuid, session.player_unique_id,
             initial_catalog_packets=session.command_catalog_packets,
@@ -843,7 +885,18 @@ class Bot:
         session.player_state_packets.clear()
         self._environment = WorldEnvironment(session.packets, session.environment_packets)
         session.environment_packets.clear()
-        self._feedback = WorldFeedback(session.packets, self._blocks, session._end_state)
+        feedback_factory = self._feedback_factory
+        if feedback_factory is not None:
+            default_feedback = WorldFeedback(session.packets, self._blocks, session._end_state)
+            if feedback_factory is True:
+                self._feedback = default_feedback
+            else:
+                self._feedback = self._create_builtin_handler(
+                    session, partial(feedback_factory, session.packets, default_feedback), "world_feedback",
+                    borrowed_feedback=default_feedback,
+                )
+                if self._feedback is not default_feedback:
+                    self._default_feedback = default_feedback
         self._recipes = Recipes(
             session.packets, session.item_names, session.crafting_data_packets,
             inventory=self._inventory, containers=self._containers, environment=self._environment,
@@ -854,7 +907,7 @@ class Bot:
         session.inventory_packets.clear()
         scoreboard_factory = self._scoreboard_factory
         if scoreboard_factory is not None:
-            self._scoreboard = self._create_display_handler(
+            self._scoreboard = self._create_builtin_handler(
                 session, partial(scoreboard_factory, session.packets, tuple(session.scoreboard_packets)), "scoreboard",
             )
         session.scoreboard_packets.clear()
@@ -1075,25 +1128,19 @@ class Bot:
         self, name: str | None = None, *, kind: SoundKind | None = None, timeout: float = 15,
     ) -> SoundEvent:
         """Wait for the next matching server sound packet."""
-        if self._feedback is None:
-            raise RuntimeError("player has not joined")
-        return await self._feedback.wait_for_sound(name, kind, timeout)
+        return await self._require_feedback().wait_for_sound(name, kind, timeout)
 
     def subscribe_sound(
         self, callback: Callable[[SoundEvent], None], *, name: str | None = None, kind: SoundKind | None = None,
     ) -> Callable[[], None]:
         """Call a synchronous observer for each future matching sound and return an unsubscribe function."""
-        if self._feedback is None:
-            raise RuntimeError("player has not joined")
-        return self._feedback.subscribe_sound(callback, name=name, kind=kind)
+        return self._require_feedback().subscribe_sound(callback, name=name, kind=kind)
 
     async def wait_for_particle(
         self, name: str | None = None, *, include_unnamed: bool = False, timeout: float = 15,
     ) -> ParticleEvent:
         """Wait for the next matching particle. Opt in to unnamed events when no name is specified."""
-        if self._feedback is None:
-            raise RuntimeError("player has not joined")
-        return await self._feedback.wait_for_particle(name, timeout, include_unnamed=include_unnamed)
+        return await self._require_feedback().wait_for_particle(name, timeout, include_unnamed=include_unnamed)
 
     def subscribe_particle(
         self, callback: Callable[[ParticleEvent], None], *, name: str | None = None, include_unnamed: bool = False,
@@ -1102,26 +1149,28 @@ class Bot:
 
         Set ``include_unnamed=True`` to also receive classified unnamed events when no name is specified.
         """
-        if self._feedback is None:
-            raise RuntimeError("player has not joined")
-        return self._feedback.subscribe_particle(callback, name=name, include_unnamed=include_unnamed)
+        return self._require_feedback().subscribe_particle(callback, name=name, include_unnamed=include_unnamed)
 
     async def wait_for_block_event(
         self, position: tuple[float, float, float] | None = None, *, kind: str | None = None, timeout: float = 15,
     ) -> BlockEvent:
         """Wait for the next matching block feedback event in the server stream."""
-        if self._feedback is None:
-            raise RuntimeError("player has not joined")
-        return await self._feedback.wait_for_block_event(position, kind, timeout)
+        return await self._require_feedback().wait_for_block_event(position, kind, timeout)
 
     def subscribe_block_events(
         self, callback: Callable[[BlockEvent], None], *,
         position: tuple[float, float, float] | None = None, kind: str | None = None,
     ) -> Callable[[], None]:
         """Call a synchronous observer for each future matching block event and return an unsubscribe function."""
-        if self._feedback is None:
-            raise RuntimeError("player has not joined")
-        return self._feedback.subscribe_block_events(callback, position=position, kind=kind)
+        return self._require_feedback().subscribe_block_events(callback, position=position, kind=kind)
+
+    def _require_feedback(self) -> WorldFeedbackHandler:
+        if self._feedback is not None:
+            return self._feedback
+        session = self._session
+        if self._feedback_factory is None and session is not None and self._session_end_state is session._end_state:
+            raise RuntimeError("world feedback is disabled")
+        raise RuntimeError("player has not joined")
 
     @property
     def recipes(self) -> tuple[Recipe, ...]:
@@ -4953,7 +5002,8 @@ class Bot:
         close_component(scoreboard)
         environment, self._environment = self._environment, None
         feedback, self._feedback = self._feedback, None
-        for component in (feedback, environment, recipes, player_state, entities, item_use):
+        default_feedback, self._default_feedback = self._default_feedback, None
+        for component in (feedback, default_feedback, environment, recipes, player_state, entities, item_use):
             close_component(component)
         # Cancel the input ticker before draining another component can yield to it.
         movement_errors: list[BaseException] = []
