@@ -7,7 +7,7 @@ from itertools import product
 from math import ceil, floor, hypot, isclose, isfinite
 from typing import Literal
 
-from .block_raycast import _float32
+from .block_raycast import _float32, trace_blocks_towards
 from .blocks import FACE_OFFSETS, BlockChange, BlockStateObservation, Blocks
 from .containers import Containers
 from .creative_inventory import CreativeInventory
@@ -230,6 +230,45 @@ def _is_minecart_rail(state: BlockStateObservation) -> bool:
     if type(power) is not int:
         return False
     return power == 0 or (power == 1 and state.name != "minecraft:detector_rail")
+
+
+def _open_dry_oak_boat_site(
+    blocks: Blocks, position: tuple[int, int, int], origin: tuple[float, float, float] | None,
+) -> bool:
+    eye, _ = blocks.movement.raycast_pose
+    if origin is None or eye != origin:
+        return False
+    x, y, z = position
+    for dx, dz in product((0, 1), repeat=2):
+        floor = (x + dx, y, z + dz)
+        above = (x + dx, y + 1, z + dz)
+        support = blocks.observed_block_state(floor)
+        if (support is None or support.name not in ("minecraft:stone", "minecraft:packed_ice")
+            or blocks.observed_block_collision_boxes(floor) != ((0, 0, 0, 1, 1, 1),)):
+            return False
+        for cell, layer in ((floor, 1), (above, 0), (above, 1)):
+            block = blocks.observed_block(cell, layer=layer)
+            if block is None or block.is_air is not True:
+                return False
+
+    width, height = vanilla_entity_dimensions()["minecraft:boat"]
+    # The physical hull starts at the support corner. The spawn packet's Y is higher than its feet.
+    # Include nearby cells so unresolved or protruding shapes cannot certify open clearance.
+    for dx, dy, dz, layer in product(range(-1, 3), range(3), range(-1, 3), (0, 1)):
+        boxes = blocks.observed_block_collision_boxes((x + dx, y + dy, z + dz), layer=layer)
+        if boxes is None or any(
+            dx + box[0] < width and dx + box[3] > 0
+            and dy + box[1] < 1 + height and dy + box[4] > 1
+            and dz + box[2] < width and dz + box[5] > 0
+            for box in boxes
+        ):
+            return False
+    # The wire transaction encodes its origin as a Vec3. Rounding can cross the reach boundary.
+    ox, oy, oz = origin
+    from_pos = blocks.packets.protocol.binding.Vec3(x=ox, y=oy, z=oz)
+    ray = trace_blocks_towards((from_pos.x, from_pos.y, from_pos.z), (x + .5, y + 1, z + .5),
+                               dimension_id=blocks.dimension_id, max_distance=4.25, outline_at=blocks._outline_at)
+    return (ray.status, ray.position, ray.face, ray.click_pos) == ("hit", position, 1, (.5, 1, .5))
 
 
 def _covered_sniffer_spawn(
@@ -717,14 +756,21 @@ async def observe_entity_placement[Result: EntityPlacementResult](
     clearance = ()
     spawn_tolerance = 0.0
     needs_trusted_stack = in_creative
+    dry_oak_boat = False
     match item_name:
         case _ if item_name in _WATERCRAFT:
-            if not _is_water_source(clicked):
-                return result("precondition_failed")
             actor_type, hull_variant = _WATERCRAFT[item_name]
             if not legacy_oak_boat:
                 variant = hull_variant
-            click_pos = spawn_offset = (0.5, 0.875, 0.5)
+            if _is_water_source(clicked):
+                click_pos = spawn_offset = (0.5, 0.875, 0.5)
+            else:
+                if (item_name != "minecraft:oak_boat" or legacy_oak_boat or in_creative
+                    or packets.protocol.number != 2225
+                    or not _open_dry_oak_boat_site(blocks, position, movement.input_position)):
+                    return result("precondition_failed")
+                dry_oak_boat = True
+                click_pos, spawn_offset = (0.5, 1.0, 0.5), (0.7, 1.375, 0.7)
         case _ if item_name in _MINECARTS:
             if not _is_minecart_rail(clicked):
                 return result("precondition_failed")
@@ -897,6 +943,8 @@ async def observe_entity_placement[Result: EntityPlacementResult](
             or current.slot != slot or current.observed_item != before or current.predicted_count is not None
             or registry_name(before.item_id) != item_name or blocks.observed_block_state(position) != clicked
             or any(blocks.observed_block(block.position, layer=block.layer) != block for block in clearance)):
+            raise _PreconditionChanged
+        if dry_oak_boat and (movement.input_position != origin or not _open_dry_oak_boat_site(blocks, position, origin)):
             raise _PreconditionChanged
         if covered_sniffer:
             displaced = _covered_sniffer_spawn(blocks, position, origin, movement)

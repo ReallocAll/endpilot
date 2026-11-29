@@ -3169,6 +3169,11 @@ class Bot:
         In Survival, plain, chest, and hopper minecarts use ordinary, powered,
         activator, or inactive detector rails.
 
+        In Survival on protocol 2225, an oak boat also uses the center of an
+        open, dry stone or packed ice top. The boat needs an observed level
+        2-by-2 floor extending east and south from the clicked block, air
+        in both layers directly above it, and clear surrounding collision.
+
         Cow, pig, zombie, and villager eggs use stone, grass block, dirt, or
         oak plank tops, or horizontal stone faces with observed clearance.
         Ordinary protocol 2225 land eggs on stone tops check two air cells

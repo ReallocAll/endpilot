@@ -2,6 +2,7 @@ import asyncio
 from dataclasses import FrozenInstanceError
 from enum import IntEnum
 from itertools import product
+from math import dist
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -912,6 +913,145 @@ class EntityPlacementTests(_EntityPlacementHarness):
         self.assertEqual((before.item_id, before.count, after.item_id, after.count), (BOAT_ITEM, 1, 0, 0))
         self.assertEqual(len(self.wire.sent), 1)
         self.assert_observers_restored()
+
+    async def prepare_open_dry_oak_boat(self, support=STONE):
+        x, y, z = SUPPORT
+        await self.deliver(
+            self.registry_packet("minecraft:oak_boat"), self.boat_slot(1),
+            *(self.block((x + dx, y + dy, z + dz), layer=layer)
+              for dx, dy, dz, layer in product(range(-2, 4), range(-1, 4), range(-4, 4), (0, 1))),
+            *(self.block((x + dx, y, z + dz), support) for dx, dz in product((0, 1), repeat=2)),
+        )
+        self.movement.input_position = (x + .5, y + 2.62, z - 2.5)
+        self.movement.raycast_pose = (self.movement.input_position, (28.37, 0.0))
+
+    async def test_open_dry_oak_boat_requires_exact_new_boat_variant_and_position(self):
+        _, ice = lookup_vanilla_block_state(vanilla_state_tag("minecraft:packed_ice", {}))
+        position = (4.699999809265137, 91.375, 7.699999809265137)
+        for support, old_id in ((STONE, -240), (ice, -250)):
+            with self.subTest(support=support):
+                self.wire.sent.clear()
+                self.completions.clear()
+                await self.prepare_open_dry_oak_boat(support)
+                payload = self.b.DataItemIntPayload
+                old = self.spawn_with_variant(old_id, payload(value=0), position=position)
+                await self.deliver(old)
+                pending = await self.arm_entity(surface=support, click_height=1.0)
+                await self.deliver(
+                    self.boat_slot(0), self.b.RemoveActorPacket(entity_id=old_id), old,
+                    self.spawn_with_variant(old_id - 1, payload(value=0), position=position, actor_type="minecraft:chest_boat"),
+                    self.spawn_with_variant(old_id - 2, payload(value=1), position=position),
+                    self.spawn_with_variant(old_id - 3, payload(value=0), position=BOAT_POSITION),
+                )
+                self.assertFalse(pending.done())
+                entity_id = old_id - 4
+                await self.deliver(self.spawn_with_variant(entity_id, payload(value=0), position=position))
+                self.assert_entity_placement_completed(await pending, EntitySpawn(entity_id, -entity_id, "minecraft:boat", position))
+
+    async def test_open_dry_oak_boat_rejects_incomplete_and_obstructed_geometry(self):
+        await self.prepare_open_dry_oak_boat()
+        x, y, z = SUPPORT
+        floor, above, neighbor = (x + 1, y, z + 1), (x + 1, y + 1, z + 1), (x + 2, y + 1, z)
+        for obstacle, restore in (
+            (self.block(floor, 123456789), self.block(floor, STONE)),
+            (self.block(floor, WATER, layer=1), self.block(floor, layer=1)),
+            (self.block(above, STONE), self.block(above)),
+            (self.block(above, WATER, layer=1), self.block(above, layer=1)),
+            (self.block(neighbor, 123456789), self.block(neighbor)),
+        ):
+            await self.deliver(obstacle)
+            await self.assert_entity_placement_rejected()
+            await self.deliver(restore)
+        original = self.blocks.observed_block_collision_boxes
+
+        def protruding_box(position, *, layer=0):
+            return ((-.75, 0, 0, 1, 1, 1),) if (position, layer) == (neighbor, 0) else original(position, layer=layer)
+
+        with patch.object(self.blocks, "observed_block_collision_boxes", side_effect=protruding_box):
+            await self.assert_entity_placement_rejected()
+        await self.deliver(self.block((x, y + 1, z - 1), STONE))
+        await self.assert_entity_placement_rejected()
+
+    async def test_open_dry_oak_boat_rechecks_footprint_and_ray_before_sending(self):
+        await self.prepare_open_dry_oak_boat()
+        x, y, z = SUPPORT
+        blocking = (x + 1, y + 1, z)
+
+        async def obstruct_during_sync(*, timeout):
+            await self.deliver(self.block(blocking, STONE))
+
+        self.movement.wait_for_position_sync.side_effect = obstruct_during_sync
+        await self.assert_entity_placement_rejected()
+        self.movement.wait_for_position_sync.assert_awaited_once()
+        await self.deliver(self.block(blocking))
+        self.movement.wait_for_position_sync.reset_mock()
+
+        async def lose_pose_during_sync(*, timeout):
+            self.movement.raycast_pose = (None, (0, 0))
+
+        self.movement.wait_for_position_sync.side_effect = lose_pose_during_sync
+        await self.assert_entity_placement_rejected()
+        self.movement.wait_for_position_sync.assert_awaited_once()
+        self.assert_observers_restored()
+
+    async def test_open_dry_oak_boat_ray_uses_the_transaction_origin_at_both_checks(self):
+        await self.prepare_open_dry_oak_boat()
+        x, y, z = SUPPORT
+        await self.deliver(*(self.block((x + dx, y + dy, z - 5), layer=layer)
+                             for dx, dy, layer in product(range(-2, 4), range(-1, 4), (0, 1))))
+        center = (x + .5, y + 1, z + .5)
+        rounds_out = (4.5, 92.6200001, 3.5708652864253567)
+        rounds_in = (4.5, 92.61999, 3.570861102164652)
+
+        def set_eye(eye):
+            self.movement.input_position = eye
+            self.movement.raycast_pose = (eye, (0.0, 0.0))
+            vec = self.b.Vec3(x=eye[0], y=eye[1], z=eye[2])
+            return vec.x, vec.y, vec.z
+
+        encoded_outside = set_eye(rounds_out)
+        self.assertLess(dist(rounds_out, center), 4.25)
+        self.assertGreater(dist(encoded_outside, center), 4.25)
+        await self.assert_entity_placement_rejected()
+        self.movement.wait_for_position_sync.assert_not_awaited()
+
+        encoded_inside = set_eye(rounds_in)
+        self.assertGreater(dist(rounds_in, center), 4.25)
+        self.assertLess(dist(encoded_inside, center), 4.25)
+
+        async def move_out_during_sync(*, timeout):
+            set_eye(rounds_out)
+
+        self.movement.wait_for_position_sync.side_effect = move_out_during_sync
+        await self.assert_entity_placement_rejected()
+        self.movement.wait_for_position_sync.assert_awaited_once()
+
+        self.movement.wait_for_position_sync.side_effect = None
+        set_eye(rounds_in)
+        pending = await self.arm_entity(surface=STONE, click_height=1.0)
+        tx = self.wire.sent[0].variant_transaction
+        self.assertEqual((tx.from_pos.x, tx.from_pos.y, tx.from_pos.z), encoded_inside)
+        position = (4.699999809265137, 91.375, 7.699999809265137)
+        await self.deliver(self.boat_slot(0),
+                           self.spawn_with_variant(-260, self.b.DataItemIntPayload(value=0), position=position))
+        self.assert_entity_placement_completed(await pending, EntitySpawn(-260, 260, "minecraft:boat", position))
+
+    async def test_open_dry_placement_is_limited_to_public_survival_oak_boats_on_2225(self):
+        await self.prepare_open_dry_oak_boat()
+        legacy = await self.bot.place_oak_boat(SUPPORT, timeout=.1)
+        self.assertEqual((legacy.reason, legacy.submitted), ("precondition_failed", False))
+        await self.assert_entity_placement_rejected(face=5)
+        with patch.object(self.bot.protocol, "number", 2193):
+            await self.assert_entity_placement_rejected()
+        await self.deliver(self.registry_packet("minecraft:spruce_boat"))
+        await self.assert_entity_placement_rejected()
+        b = self.b
+        slots = [b.SerializedNetworkItemStackDescriptor()] * 36
+        slots[BOAT_SLOT] = self.boat_slot(1).item
+        await self.deliver(self.registry_packet("minecraft:oak_boat"),
+                           b.InventoryContentPacket(inventory_id=b.ContainerID.INVENTORY, slots=slots))
+        self.bot._creative = SimpleNamespace(game_mode=b.GameType.CREATIVE, _game_mode_generation=0)
+        await self.assert_entity_placement_rejected()
 
     async def test_unsolicited_entity_is_visible_without_a_placement_completion(self):
         events = []
