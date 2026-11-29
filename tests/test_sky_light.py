@@ -4,7 +4,10 @@ import unittest
 
 from endpilot import Bot
 from endpilot.protocol import write_batch
-from test_block_light import AIR, COBBLESTONE, GLASS, GLOWSTONE, OAK_PLANKS, SOURCE_WATER, STONE, TINTED_GLASS
+from test_block_light import (
+    AIR, COBBLESTONE, GLASS, GLASS_PANE_ALL_CONNECTED, GLASS_PANE_NORTH_SOUTH, GLOWSTONE,
+    OAK_PLANKS, SOURCE_WATER, STONE, TINTED_GLASS, WHITE_STAINED_GLASS_PANE,
+)
 import test_world_observation as world
 
 
@@ -81,7 +84,9 @@ class SkyLightTests(unittest.IsolatedAsyncioTestCase):
 
                 await self.deliver(self.air(19, column=(1, 0)))
                 for material, levels in (
-                    (GLASS, [14, 15]), (OAK_PLANKS, [0, 0]), (COBBLESTONE, [0, 0]), (TINTED_GLASS, [0, 0]),
+                    (GLASS, [14, 15]), (GLASS_PANE_NORTH_SOUTH, [14, 15]), (GLASS_PANE_ALL_CONNECTED, [14, 15]),
+                    (OAK_PLANKS, [0, 0]), (COBBLESTONE, [0, 0]), (TINTED_GLASS, [0, 0]),
+                    (WHITE_STAINED_GLASS_PANE, [None, None]),
                 ):
                     await self.deliver(self.update(window, material, hashed=hashed))
                     self.assertEqual(self.query(target, window), levels)

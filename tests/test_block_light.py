@@ -23,6 +23,9 @@ SOUL_LANTERN = (14823, 3342854247)
 SOUL_LANTERN_HANGING = (14824, 2287547676)
 SOURCE_WATER = (14122, 1211861802)
 GLASS = (17896, 927668178)
+GLASS_PANE_NORTH_SOUTH = (13151, 1445861692)
+GLASS_PANE_ALL_CONNECTED = (13161, 4268983066)
+WHITE_STAINED_GLASS_PANE = (10800, 2934867107)
 TINTED_GLASS = (16408, 2136584036)
 SOUL_TORCH_TOP = (11711, 2855573232)
 SOUL_TORCH_WEST = (11707, 995435893)
@@ -162,8 +165,15 @@ class BlockLightTests(unittest.IsolatedAsyncioTestCase):
                 for material in (GRANITE, WHITE_WOOL, TINTED_GLASS, COBBLESTONE):
                     await self.deliver(self.update(wall, material, hashed=hashed))
                     self.assertEqual([self.query(cell) for cell in (target, wall, source)], [0, 0, 0])
+                for material in (GLASS, GLASS_PANE_NORTH_SOUTH, GLASS_PANE_ALL_CONNECTED):
+                    await self.deliver(self.update(wall, material, hashed=hashed))
+                    self.assertEqual([self.query(cell) for cell in (target, wall, source)], [13, 14, 0])
+                await self.deliver(self.update(wall, SOURCE_WATER, hashed=hashed, layer=1))
+                self.assertEqual([self.query(cell) for cell in (target, wall)], [None, None])
+                await self.deliver(self.update(wall, WHITE_STAINED_GLASS_PANE, hashed=hashed),
+                                   self.update(wall, AIR, hashed=hashed, layer=1))
+                self.assertEqual([self.query(cell) for cell in (target, wall)], [None, None])
                 await self.deliver(self.update(wall, GLASS, hashed=hashed))
-                self.assertEqual([self.query(cell) for cell in (target, wall, source)], [13, 14, 0])
                 for bulb, wanted in ((COPPER_BULB_ON, [13, 14, 0]), (COPPER_BULB_OFF, [0, 0, 0]),
                                      (COPPER_BULB_POWERED, [None, None, None])):
                     await self.deliver(self.update(source, bulb, hashed=hashed))

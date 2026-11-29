@@ -92,8 +92,9 @@ The query is synchronous and sends no packets.
 MCP scripts can call `bot.block_light([x, y, z])` with the same integer coordinates.
 
 The calculation uses verified dry states from the protocol 2225 vanilla palette.
-Air, ordinary glass, standard upright or wall torches, upright soul torches,
-and end rods in all six orientations transmit light. Standing and hanging
+Air, ordinary glass blocks, clear glass panes, standard upright or wall
+torches, upright soul torches, and end rods in all six orientations transmit
+light. Standing and hanging
 lanterns and soul lanterns also transmit light. Ordinary lanterns emit `15`,
 and soul lanterns emit `10`. Stone, cobblestone, vertical deepslate, dirt,
 oak planks, granite, white wool, and tinted glass block propagation.
@@ -119,8 +120,9 @@ coordinates in a verified protocol 2225 Overworld with block Y from `-64`
 through `319`.
 MCP scripts can call `bot.sky_light([x, y, z])` with the same integer coordinates.
 
-The target needs known air in its extra layer. A column of dry air or default
-ordinary glass open through Y319 receives `15` at every directly exposed cell.
+The target needs known air in its extra layer. Dry air, default ordinary glass,
+and clear glass panes preserve `15` in a column open through Y319. Each
+propagated step into a clear pane costs one level.
 Dry upper and lower oak slabs, default powder snow and oak leaves with
 `persistent_bit=1, update_bit=0` pass light with a one-level loss, even on a
 downward step from direct light. A primary-layer `minecraft:water` source

@@ -1197,6 +1197,8 @@ class Blocks:
         if state is None:
             return None
         name, properties = state
+        if name == "minecraft:glass_pane" and self._state_light(primary.runtime_id) == (0, 0):
+            return 1, 0, 0
         if name == "minecraft:cauldron" and properties == {"cauldron_liquid": "lava", "fill_level": 6}:
             # Its own light already dominates every path through the cell, whatever the entry cost.
             return None, _MAX_LIGHT, _MAX_LIGHT
@@ -1266,6 +1268,8 @@ class Blocks:
         if state is None:
             return None
         name, properties = state
+        if name == "minecraft:glass_pane" and self._state_light(primary.runtime_id) == (0, 0):
+            return 0
         for cost, supported in _SKY_LIGHT_MATERIALS.get(name, ()):
             if properties == supported:
                 return cost
