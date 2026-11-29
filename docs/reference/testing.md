@@ -94,11 +94,12 @@ end when the target is closed or the input moves to the message.
 
 When the catalog advertises the player target for `/scoreboard players set`
 or `reset`, an open double quote completes names from the current player list.
-For example, `/scoreboard players set "Dm P` can return `"Dm Peer"`. After a
-closed quoted name that matches an online player and a separating space,
-completion uses the objective enum advertised for that overload. Soft enum
-updates become visible in subsequent queries. Objective completion also supports
-unquoted, single-word player names.
+The same applies to `add` and `remove` when the server advertises the native
+numeric scoreboard overload. For example, `/scoreboard players set "Dm P` can
+return `"Dm Peer"`. After a closed quoted name that matches an online player
+and a separating space, completion uses the objective enum advertised for
+that overload. Soft enum updates become visible in subsequent queries.
+Objective completion also supports unquoted, single-word player names.
 
 For advertised command chains, completion follows the published subcommand
 relationships and enum parameters. On a server that advertises `/execute`,

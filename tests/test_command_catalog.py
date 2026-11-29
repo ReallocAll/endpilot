@@ -441,6 +441,83 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.complete_command(partial), ())
         self.assertEqual(self.bot.complete_command('/scores players reset "Dm Pa'), ())
 
+    async def test_quoted_scoreboard_numeric_actions_require_the_native_overload(self):
+        b = self.b
+        packet = b.AvailableCommandsPacket
+        players, numeric_actions, generic_actions, fallback = (0x00300000 + i for i in range(4))
+        target, objectives, other_objectives, count = 0x0010000A, 0x04100000, 0x04100001, 0x00100001
+        peer_id = UUID(int=1)
+
+        def advertisement(*overloads):
+            return packet(
+                enum_values=("players", "set", "add", "remove", "sq_wrong"),
+                enums=[
+                    packet.EnumData(name=name, values=indexes)
+                    for name, indexes in (
+                        ("ScoreboardPlayersCategory", (0,)), ("ScoreboardPlayersNumAction", (1, 2, 3)),
+                        ("Actions", (2, 3)), ("Fallback", (4,)),
+                    )
+                ],
+                soft_enums=[
+                    packet.SoftEnumData(name="ScoreboardObjectives", values=("sq_alpha",)),
+                    packet.SoftEnumData(name="OtherObjectives", values=("sq_wrong",)),
+                ],
+                commands=[packet.CommandData(name="scoreboard", alias_enum=-1, overloads=overloads)],
+            )
+
+        native = self.overload(players, numeric_actions, target, objectives, count)
+        decoys = (
+            self.overload(players, generic_actions, target, objectives, count),
+            self.overload(players, numeric_actions, target, other_objectives, count),
+            self.overload(players, numeric_actions, target, objectives),
+            self.overload(players, numeric_actions, target, objectives, count, optional_from=4),
+            self.overload(players, numeric_actions, target, objectives, 0x00100003),
+            self.overload(players, numeric_actions, target, fallback, count),
+        )
+        await self.join(advertisement(native, *decoys), b.PlayerListPacket(entries=[
+            b.PlayerListPacket.AddEntry(action=b.PlayerListPacketType.ADD, uuid=peer_id, name="Dm Peer"),
+        ]))
+        sent = list(self.wire.sent)
+
+        def query(text, tokens, start=None):
+            with self.subTest(text=text):
+                self.assertEqual(self.bot.complete_command(text), tokens)
+                result = self.bot.complete_command_with_span(text)
+                self.assertEqual(result.tokens, tokens)
+                if start is not None:
+                    self.assertEqual(result, CommandCompletion(start, len(text), tokens))
+                self.assertEqual(self.wire.sent, sent)
+
+        for action, start in (("add", 34), ("remove", 37)):
+            base = f'/scoreboard players {action} '
+            query(base + '"Dm P', ('"Dm Peer"',), len(base))
+            query(base + '"Dm Peer" sq_', ("sq_alpha",), start)
+            for malformed in ('"Dm Peer sq_', '"Dm Peer"sq_', '"Dm Peer" sq_ 1'):
+                query(base + malformed, ())
+
+        for operation, value, tokens in (
+            (b.SoftEnumUpdateType.ADD, "sq_beta", ("sq_alpha", "sq_beta")),
+            (b.SoftEnumUpdateType.REMOVE, "sq_alpha", ("sq_beta",)),
+        ):
+            await self.deliver(b.UpdateSoftEnumPacket(
+                enum_name="ScoreboardObjectives", type=operation, values=(value,),
+            ))
+            query('/scoreboard players add "Dm Peer" sq_', tokens, 34)
+            query('/scoreboard players remove "Dm Peer" sq_', tokens, 37)
+
+        await self.deliver(b.PlayerListPacket(entries=[
+            b.PlayerListPacket.RemoveEntry(action=b.PlayerListPacketType.REMOVE, uuid=peer_id),
+        ]))
+        query('/scoreboard players add "Dm Peer" sq_', (), 34)
+        query('/scoreboard players remove "Dm Peer" sq_', (), 37)
+
+        await self.deliver(advertisement(*decoys), b.PlayerListPacket(entries=[
+            b.PlayerListPacket.AddEntry(action=b.PlayerListPacketType.ADD, uuid=peer_id, name="Dm Peer"),
+        ]))
+        for action in ("add", "remove"):
+            query(f'/scoreboard players {action} "Dm P', ())
+            query(f'/scoreboard players {action} "Dm Peer" sq_', ())
+
     async def test_literal_target_keeps_overlapping_enum_overloads_independent(self):
         packet = self.b.AvailableCommandsPacket
         choose, named_target, fixed_choice, hidden_choice = (0x00300000 + i for i in range(4))

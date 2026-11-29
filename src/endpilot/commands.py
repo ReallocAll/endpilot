@@ -97,7 +97,7 @@ class _CommandAdvertisement:
     overloads: dict[str, tuple[_CompletionPrefix, ...]]
     soft_enums: list[tuple[str, tuple[str, ...]]]
     player_target_commands: set[str]
-    scoreboard_player_overloads: dict[str, list[_CompletionPrefix]]
+    scoreboard_player_overloads: dict[str, list[tuple[_CompletionPrefix, bool]]]
     chained_overloads: dict[str, list[_ChainedGroups]]
     unique_command_names: set[str]
     entity_selector_types: frozenset[str]
@@ -189,10 +189,14 @@ class _CommandAdvertisement:
         overloads = self.scoreboard_player_overloads.get(name)
         if not overloads:
             return None
-        if category != "players" or action not in ("set", "reset") or text[target_start] != '"':
+        if category != "players" or action not in ("set", "reset", "add", "remove") or text[target_start] != '"':
             return None
-        matched = [overload for overload in overloads
-                   if self.matches_argument(overload[0], category) and self.matches_argument(overload[1], action)]
+        requires_numeric_overload = action in ("add", "remove")
+        matched = [
+            overload for overload, numeric_overload in overloads
+            if (not requires_numeric_overload or numeric_overload)
+            and self.matches_argument(overload[0], category) and self.matches_argument(overload[1], action)
+        ]
         if not matched:
             return None
 
@@ -438,6 +442,19 @@ def _completion_prefix(
     return tuple(result)
 
 
+def _is_scoreboard_numeric_overload(packet, params, prefix: _CompletionPrefix) -> bool:
+    # Protocol 2225 shares this native overload across set, add, and remove.
+    if len(params) != 5 or len(prefix) != 5 or any(param.optional for param in params):
+        return False
+    category, action, target, objective, count = prefix
+    return (
+        isinstance(category, tuple) and packet.enums[params[0].parse_symbol & 0xFFFFF].name == "ScoreboardPlayersCategory"
+        and isinstance(action, tuple) and packet.enums[params[1].parse_symbol & 0xFFFFF].name == "ScoreboardPlayersNumAction"
+        and target is None and isinstance(objective, int) and packet.soft_enums[objective].name == "ScoreboardObjectives"
+        and count == "integer"
+    )
+
+
 def _chained_groups(packet, record, hard_enums, soft_enum_count: int) -> _ChainedGroups:
     groups = {}
     for index in dict.fromkeys(record.chained_subcommand_indexes):
@@ -522,18 +539,23 @@ def _command_advertisement(packet) -> _CommandAdvertisement:
             for overload in record.overloads
         ):
             player_target_commands.update({"tell", *aliases} & {"tell", "w", "msg"})
-        prefixes = tuple(
-            prefix for overload in record.overloads
-            if not overload.is_chaining
-            and (prefix := _completion_prefix(overload.params, hard_enums, len(soft_enums), use_roster=record.name != "tell"))
-        )
+        prefixes = []
+        scoreboard_targets = []
+        for overload in record.overloads:
+            if overload.is_chaining:
+                continue
+            params = overload.params
+            prefix = _completion_prefix(params, hard_enums, len(soft_enums), use_roster=record.name != "tell")
+            if not prefix:
+                continue
+            prefixes.append(prefix)
+            if (
+                record.name == "scoreboard" and len(prefix) >= 3 and prefix[2] is None
+                and all(isinstance(ref, (int, tuple)) for ref in prefix[:2])
+            ):
+                scoreboard_targets.append((prefix, _is_scoreboard_numeric_overload(packet, params, prefix)))
         groups = _chained_groups(packet, record, hard_enums, len(soft_enums))
         if prefixes or groups:
-            scoreboard_targets = tuple(
-                prefix for prefix in prefixes
-                if record.name == "scoreboard" and len(prefix) >= 3 and prefix[2] is None
-                and all(isinstance(ref, (int, tuple)) for ref in prefix[:2])
-            )
             for name in names:
                 if prefixes:
                     overloads.setdefault(name, []).extend(prefixes)
