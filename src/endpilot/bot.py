@@ -1548,23 +1548,44 @@ class Bot:
             raise RuntimeError("player has not joined")
         self._movement.set_rotation(pitch, yaw)
 
-    async def look_at(self, target: tuple[float, float, float]) -> tuple[float, float]:
-        """Aim toward a world-space eye-height target on subsequent input frames."""
-        if self._movement is None:
-            raise RuntimeError("player has not joined")
-        return await self._movement.look_at(target)
+    def _look_origin(
+        self, movement: Movement, source: Literal["input", "head"],
+    ) -> tuple[float, float, float] | None:
+        if source == "input":
+            return None
+        pose = self._own_view_pose(movement, source)
+        if pose is None:
+            raise RuntimeError("observed head position is unavailable")
+        return pose[0]
 
-    async def look_at_and_wait(self, target: tuple[float, float, float], *,
-                               timeout: float | None = 15) -> int | None:
-        """Aim at a world-space point and wait for a movement input carrying that aim.
+    async def look_at(
+        self, target: tuple[float, float, float], *, source: Literal["input", "head"] = "input",
+    ) -> tuple[float, float]:
+        """Aim at a world point on subsequent input frames and return (pitch, yaw).
+
+        The default uses the movement input position. Use source="head" for the
+        observed head of a grounded standing or sneaking player. If that pose is
+        unavailable, raise RuntimeError before changing the aim.
+        """
+        movement = self._movement
+        if movement is None:
+            raise RuntimeError("player has not joined")
+        return await movement.look_at(target, origin=self._look_origin(movement, source))
+
+    async def look_at_and_wait(
+        self, target: tuple[float, float, float], *, source: Literal["input", "head"] = "input",
+        timeout: float | None = 15,
+    ) -> int | None:
+        """Aim using the same sources as look_at and wait for the input submission.
 
         Return its submitted client tick, not server receipt. Return None if the aim
         is replaced first, for example by navigation or teleport. A timeout raises
         TimeoutError and stops waiting, without undoing the local aim.
         """
-        if self._movement is None:
+        movement = self._movement
+        if movement is None:
             raise RuntimeError("player has not joined")
-        return await self._movement.look_at_and_wait(target, timeout=timeout)
+        return await movement.look_at_and_wait(target, timeout=timeout, origin=self._look_origin(movement, source))
 
     async def walk_forward(self, ticks: int = 24) -> int:
         if self._movement is None:
@@ -2031,17 +2052,17 @@ class Bot:
             position, max_blocks=max_blocks, max_distance=max_distance, flood_radius=flood_radius,
         )
 
-    def _own_block_ray_pose(
-        self, blocks: Blocks, source: Literal["input", "head"],
+    def _own_view_pose(
+        self, movement: Movement, source: Literal["input", "head"],
     ) -> tuple[tuple[float, float, float] | None, tuple[float, float]] | None:
         if source == "input":
-            return blocks.movement.raycast_pose
+            return movement.raycast_pose
         if source != "head":
             raise ValueError("source must be 'input' or 'head'")
         state = self._player_state
         if state is None or state.abilities.flying is not False:
             return None
-        return blocks.movement._entity_cursor_pose()
+        return movement._entity_cursor_pose()
 
     def raycast_block(
         self, *, max_distance: float = 5.0, source: Literal["input", "head"] = "input",
@@ -2056,7 +2077,7 @@ class Bot:
         blocks = self._blocks
         if blocks is None:
             raise RuntimeError("player has not joined")
-        return blocks._raycast_public_view(self._own_block_ray_pose(blocks, source), max_distance)
+        return blocks._raycast_public_view(self._own_view_pose(blocks.movement, source), max_distance)
 
     def estimate_sourceless_explosion_damage(
         self, center: tuple[float, float, float], radius: float, *,
@@ -2143,7 +2164,7 @@ class Bot:
         blocks = self._blocks
         if blocks is None:
             raise RuntimeError("player has not joined")
-        pose = self._own_block_ray_pose(blocks, source)
+        pose = self._own_view_pose(blocks.movement, source)
         return blocks._raycast_public_towards(None if pose is None else pose[0], point, max_distance)
 
     def can_see_block(self, position: tuple[int, int, int], *,

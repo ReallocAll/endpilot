@@ -151,8 +151,18 @@ async def main(bot):
         raise AssertionError("the cancelled look unexpectedly returned")
     assert tuple(bot.rotation) == (0, 90)
 
-    tick = await bot.look_at_and_wait((x + 2, y - 2, z), timeout=5)
-    return dict(superseded=superseded, timed_out=timed_out, cancelled=cancelled, tick=tick)
+    head_errors = []
+    for look in (bot.look_at, bot.look_at_and_wait):
+        try:
+            await look((x, y, z + 2), source="head")
+        except RuntimeError as error:
+            head_errors.append(str(error))
+        else:
+            raise AssertionError("head origin unexpectedly available")
+    assert tuple(bot.rotation) == (0, 90)
+
+    tick = await bot.look_at_and_wait((x + 2, y - 2, z), source="input", timeout=5)
+    return dict(superseded=superseded, timed_out=timed_out, cancelled=cancelled, tick=tick, head_errors=head_errors)
 """)
                 await self.wait_for(run, lambda _: self.bot.rotation == (45, -90))
                 await clock.wake_at(50)
@@ -166,6 +176,7 @@ async def main(bot):
                 self.assertEqual(final["result"], {
                     "superseded": None, "timed_out": "TimeoutError",
                     "cancelled": ["CancelledError", "worker cancelled look"], "tick": frame.client_tick,
+                    "head_errors": ["observed head position is unavailable"] * 2,
                 })
             finally:
                 gate.set()

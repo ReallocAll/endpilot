@@ -200,6 +200,70 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
                 gate.set()
                 await bot.close()
 
+    async def test_head_aim_uses_observed_pose_and_rejected_calls_keep_the_pending_aim(self):
+        clock, bot = ManualClock(), Bot("HeadLook")
+        b = bot.protocol.binding
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            try:
+                eye = await bot.wait_for_position_sync()
+                point = (eye[0] + 2, 101.3, eye[2])
+                metadata = b.SynchedActorData.CopyableDataList(data=[
+                    b.DataItemEntry(id=word, payload=b.DataItemInt64Payload(value=0)) for word in (0, 92)
+                ])
+                await self.observe(bot, wire, b.SetActorDataPacket(id=1, packed_items=metadata))
+                self.assertIsNotNone(bot._movement._entity_cursor_pose())
+                self.assertIsNone(bot.abilities.flying)
+                start = asyncio.create_task(bot.look_at_and_wait(point))
+                await asyncio.sleep(0)
+                input_angles = bot.rotation
+
+                for method in (bot.look_at, bot.look_at_and_wait):
+                    with self.assertRaisesRegex(RuntimeError, "observed head position is unavailable"):
+                        await method(point, source="head")
+                    with self.assertRaisesRegex(ValueError, "source must be"):
+                        await method(point, source="other")
+                self.assertFalse(start.done())
+                self.assertEqual(bot.rotation, input_angles)
+                self.assertEqual(wire.sent, [])
+                await clock.wake_at(50)
+                self.assertEqual(await asyncio.wait_for(start, 1), wire.sent[-1].client_tick)
+
+                abilities = b.SerializedAbilitiesData
+                flight = 1 << int(b.AbilitiesIndex.FLYING)
+
+                async def report_flying(flying):
+                    layer = abilities.SerializedLayer(
+                        serialized_layer=abilities.SerializedAbilitiesLayer.BASE,
+                        abilities_set=flight, ability_values=flight if flying else 0,
+                    )
+                    await self.observe(bot, wire, b.UpdateAbilitiesPacket(data=abilities(target_player=1, layers=[layer])))
+
+                await report_flying(False)
+                self.assertEqual(await bot.look_at(point, source="input"), input_angles)
+                head_angles = await bot.look_at(point, source="head")
+                self.assertAlmostEqual(head_angles[0], math.degrees(math.atan2(eye[1] - .10 - point[1], 2)))
+                self.assertEqual(head_angles[1], -90)
+                self.assertEqual(len(wire.sent), 1)
+
+                head_wait = asyncio.create_task(bot.look_at_and_wait(point, source="head"))
+                await asyncio.sleep(0)
+                await report_flying(True)
+                self.assertIs(bot.abilities.flying, True)
+                for method in (bot.look_at, bot.look_at_and_wait):
+                    with self.assertRaisesRegex(RuntimeError, "observed head position is unavailable"):
+                        await method((eye[0], eye[1], eye[2] + 2), source="head")
+                self.assertFalse(head_wait.done())
+                self.assertEqual(bot.rotation, head_angles)
+                self.assertEqual(len(wire.sent), 1)
+                await clock.wake_at(100)
+                frame = wire.sent[-1]
+                self.assertEqual(await asyncio.wait_for(head_wait, 1), frame.client_tick)
+                self.assertAlmostEqual(frame.rot.x, head_angles[0], places=5)
+                self.assertEqual(frame.rot.y, -90)
+            finally:
+                await bot.close()
+
     async def test_steering_and_local_teleport_supersede_a_pending_look(self):
         clock, bot = ManualClock(), Bot("SupersedeLook")
         with clock.patch_scheduler():

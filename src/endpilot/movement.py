@@ -831,14 +831,18 @@ class Movement:
             raise ValueError("pitch and yaw must be finite")
         self._set_facing(pitch, yaw)
 
-    async def look_at(self, target: tuple[float, float, float]) -> tuple[float, float]:
+    async def look_at(
+        self, target: tuple[float, float, float], *, origin: tuple[float, float, float] | None = None,
+    ) -> tuple[float, float]:
         """Set the facing direction for subsequent input; return (pitch, yaw)."""
         if self._input_position is None:
             await self.wait_for_position_sync()
-        return self._aim_at(target)
+        return self._aim_at(target, origin)
 
-    async def look_at_and_wait(self, target: tuple[float, float, float], *,
-                               timeout: float | None = 15) -> int | None:
+    async def look_at_and_wait(
+        self, target: tuple[float, float, float], *, timeout: float | None = 15,
+        origin: tuple[float, float, float] | None = None,
+    ) -> int | None:
         """Return the submitted input tick, or None if another action superseded the aim."""
         ticker = self._ticker
         if ticker is None:
@@ -848,7 +852,7 @@ class Movement:
             if self._input_position is None:
                 await self.wait_for_position_sync(timeout=None)
             self._require_input()
-            self._aim_at(target)
+            self._aim_at(target, origin)
             waiter = self._look_submission = asyncio.get_running_loop().create_future()
             try:
                 await asyncio.wait((waiter, ticker), return_when=asyncio.FIRST_COMPLETED)
@@ -862,8 +866,10 @@ class Movement:
                     self._look_submission = None
                 waiter.cancel()
 
-    def _aim_at(self, target: tuple[float, float, float]) -> tuple[float, float]:
-        x, y, z = self._input_position
+    def _aim_at(
+        self, target: tuple[float, float, float], origin: tuple[float, float, float] | None,
+    ) -> tuple[float, float]:
+        x, y, z = self._input_position if origin is None else origin
         dx, dy, dz = (target[0] - x, target[1] - y, target[2] - z)
         yaw = math.degrees(math.atan2(-dx, dz))
         pitch = math.degrees(-math.atan2(dy, math.hypot(dx, dz)))
