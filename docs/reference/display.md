@@ -168,9 +168,12 @@ A synchronous factory borrows `packets` and receives the keyword arguments
 fresh `IncomingChat` from `endpilot` or an instance of a subclass. Pass those
 arguments to its constructor to retain the built-in translation behavior.
 The two context values can be `None`. The bot owns the selected handler
-and closes it when the session ends. The bot also owns reading and closing
-the connection. An extension can release resources it owns in `close()`
-and call `super().close()`.
+and calls its `close()` when `Bot.close()` tears down the session or when
+a join fails after the bot adopts the handler. A server disconnect or
+reader exit ends subscriptions. Direct text and chat waits can still
+match a packet after a disconnect in the same batch. The bot owns reading
+and closing the connection. An extension can release resources it owns
+in `close()` and call `super().close()`.
 
 ```python
 from dataclasses import replace
