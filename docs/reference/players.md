@@ -20,9 +20,12 @@ python examples/walk.py raknet://127.0.0.1:19132
 On protocol 2225, `await bot.set_horse_input("forward")` and
 `await bot.set_horse_input("backward")` hold a direction on scheduled input
 frames for the observed driver of a saddled, tamed adult horse. Use
-`await bot.set_horse_input()` to release it while mounted. `stop_moving()`
-also releases it. Losing the seat or the observed saddle discards input.
-Observe the horse's position to confirm movement and stopping.
+`await bot.set_horse_input(strafe="left")` for lateral movement or
+`await bot.set_horse_input("backward", strafe="right")` to combine both axes.
+The directions apply at full strength relative to the current view. Each call
+replaces both axes and leaves the view in place. `await bot.set_horse_input()`
+or `stop_moving()` releases both axes. Losing the seat or the observed saddle
+discards input. Observe the horse's position to confirm movement and stopping.
 
 ## Switch flight on or off
 

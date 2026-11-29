@@ -4784,17 +4784,21 @@ class Bot:
             raise RuntimeError("player has not joined")
         await self._movement.set_boat_input(forward=forward, turn=turn)
 
-    async def set_horse_input(self, direction: Literal["forward", "backward"] | None = None) -> None:
-        """Hold a direction on scheduled frames for an observed saddled adult horse on protocol 2225.
+    async def set_horse_input(
+        self, direction: Literal["forward", "backward"] | None = None, *,
+        strafe: Literal["left", "right"] | None = None,
+    ) -> None:
+        """Hold full-strength riding input for an observed saddled adult horse on protocol 2225.
 
         The local player must occupy the driver's seat of a tamed ordinary
-        horse. Pass ``None`` to release the direction while still mounted.
-        A loss of the seat or the horse's saddled state discards the input.
+        horse. Both axes are relative to the current view, which the call
+        leaves in place. Each call replaces both axes. Omit both to release
+        them while still mounted. Losing the seat or saddle discards both.
         The call sets future input. Observe the horse to confirm its motion.
         """
         if self._movement is None:
             raise RuntimeError("player has not joined")
-        await self._movement.set_horse_input(direction)
+        await self._movement.set_horse_input(direction, strafe=strafe)
 
     @property
     def trade_offers(self) -> TradeOffers | None:

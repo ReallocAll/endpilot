@@ -214,7 +214,7 @@ class _BoatInput:
 class _HorseInput:
     entity_id: int
     runtime_id: int
-    direction: int
+    directions: tuple[int, int]
     unsubscribe: tuple[Callable[[], None], ...]
 
 
@@ -444,15 +444,15 @@ class Movement:
             for stop in controls.unsubscribe:
                 stop()
 
-    def _horse_direction(self) -> int:
+    def _horse_directions(self) -> tuple[int, int] | None:
         controls = self._horse_input
         if controls is None:
-            return 0
+            return None
         horse = self._observed_driver_horse()
         if horse is None or (horse.entity_id, horse.runtime_id) != (controls.entity_id, controls.runtime_id):
             self._clear_horse_input()
-            return 0
-        return controls.direction
+            return None
+        return controls.directions
 
     def _on_horse_lifecycle(self, event: EntityLifecycleEvent) -> None:
         controls = self._horse_input
@@ -1067,9 +1067,10 @@ class Movement:
             # authoritative boat pose and velocity independently of the camera.
             next_pos = boat.position
             dx, dy, dz = boat.boat_velocity
-        if horse_direction := self._horse_direction():
+        if (horse_directions := self._horse_directions()) is not None:
             # The server drives the horse from the input vectors. Keep the ordinary player pose and delta.
-            scale, strafe, direction = 1.0, 0, horse_direction
+            scale = 1.0
+            strafe, direction = horse_directions
             forward, backward = direction > 0, direction < 0
         movement = b.Vec2(x=scale * strafe, y=scale * direction)
         flags = ([b.PlayerAuthInputPacket.InputData.UP] if forward else
@@ -1527,9 +1528,13 @@ class Movement:
             else:
                 self._boat_input.directions = directions
 
-    async def set_horse_input(self, direction: Literal["forward", "backward"] | None) -> None:
+    async def set_horse_input(
+        self, direction: Literal["forward", "backward"] | None, *, strafe: Literal["left", "right"] | None,
+    ) -> None:
         if direction not in (None, "forward", "backward"):
             raise ValueError("horse direction must be forward, backward, or None")
+        if strafe not in (None, "left", "right"):
+            raise ValueError("horse strafe must be left, right, or None")
         async with self._action_lock:
             self._require_input()
             if self._input_source is not None:
@@ -1538,22 +1543,23 @@ class Movement:
             if horse is None:
                 self._clear_horse_input()
                 raise RuntimeError("horse input requires an observed saddled adult horse driver seat")
-            if direction is None:
+            if direction is None and strafe is None:
                 self._clear_horse_input()
                 return
-            value = 1 if direction == "forward" else -1
-            if self._horse_direction():
-                self._horse_input.direction = value
+            directions = (1 if strafe == "left" else -1 if strafe == "right" else 0,
+                          1 if direction == "forward" else -1 if direction == "backward" else 0)
+            if self._horse_directions() is not None:
+                self._horse_input.directions = directions
                 return
             stop_metadata = self._entities.subscribe_entity_metadata_updates(
-                lambda _update: self._horse_direction(), runtime_id=horse.runtime_id,
+                lambda _update: self._horse_directions(), runtime_id=horse.runtime_id,
             )
             stop_links = self._entities.subscribe_vehicle_links(
                 self._clear_horse_input, rider_entity_id=self._entities._own_entity_id, vehicle_entity_id=None,
             )
             stop_lifecycle = self._entities.subscribe_entity_lifecycle(self._on_horse_lifecycle)
             self._clear_manual_input()
-            self._horse_input = _HorseInput(horse.entity_id, horse.runtime_id, value,
+            self._horse_input = _HorseInput(horse.entity_id, horse.runtime_id, directions,
                                             (stop_metadata, stop_links, stop_lifecycle))
 
     async def move_to(self, position: tuple[float, float, float]) -> None:

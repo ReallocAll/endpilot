@@ -93,13 +93,17 @@ class VehicleTests(unittest.IsolatedAsyncioTestCase):
         ))
         await self.deliver(b.MovePlayerPacket(player_id=9, pos=b.Vec3(x=4, y=81, z=7)))
 
-    def assert_horse_frame(self, frame, movement):
+    def assert_horse_frame(self, frame, movement, *, strafe=0):
         b = self.binding
         for vector in (frame.move, frame.raw_move_vector, frame.analog_move_vector):
-            self.assertEqual((vector.x, vector.y), (0, movement))
+            self.assertEqual((vector.x, vector.y), (strafe, movement))
         directions = b.PlayerAuthInputPacket.InputData
         self.assertEqual(directions.UP in frame.input_data, movement > 0)
         self.assertEqual(directions.DOWN in frame.input_data, movement < 0)
+        self.assertEqual(directions.LEFT in frame.input_data, strafe > 0)
+        self.assertEqual(directions.RIGHT in frame.input_data, strafe < 0)
+        self.assertFalse({directions.UP_LEFT, directions.UP_RIGHT, directions.DOWN_LEFT, directions.DOWN_RIGHT}
+                         .intersection(frame.input_data))
         self.assertNotIn(directions.IS_IN_CLIENT_PREDICTED_VEHICLE, frame.input_data)
         self.assertIsNone(frame.vehicle_rot)
         self.assertIsNone(frame.client_predicted_vehicle)
@@ -111,15 +115,21 @@ class VehicleTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(clock.patch_scheduler())
         await self.join_on_horse()
         b = self.binding
-        for moment, direction, expected in ((50, "forward", 1), (100, "backward", -1), (150, None, 0)):
+        await self.bot.set_rotation(12, -37)
+        states = (("forward", None, 0, 1), ("backward", None, 0, -1), (None, "left", 1, 0),
+                  (None, "right", -1, 0), ("backward", "right", -1, -1), ("forward", "left", 1, 1),
+                  ("forward", None, 0, 1), (None, None, 0, 0))
+        for index, (direction, strafe, x, y) in enumerate(states, 1):
             start = len(self.outgoing)
-            await self.bot.set_horse_input(direction)
+            await self.bot.set_horse_input(direction, strafe=strafe)
             self.assertEqual(len(self.outgoing), start)
-            await clock.wake_at(moment)
-            self.assert_horse_frame(self.sent(b.PlayerAuthInputPacket)[-1], expected)
-        await self.bot.set_horse_input("forward")
+            await clock.wake_at(50 * index)
+            frame = self.sent(b.PlayerAuthInputPacket)[-1]
+            self.assert_horse_frame(frame, y, strafe=x)
+            self.assertEqual((frame.rot.x, frame.rot.y), (12, -37))
+        await self.bot.set_horse_input("forward", strafe="right")
         await self.bot.stop_moving()
-        await clock.wake_at(200)
+        await clock.wake_at(50 * (len(states) + 1))
         self.assert_horse_frame(self.sent(b.PlayerAuthInputPacket)[-1], 0)
         self.assertEqual(self.bot.vehicle.vehicle_entity_id, -4001)
 
@@ -140,6 +150,8 @@ class VehicleTests(unittest.IsolatedAsyncioTestCase):
             await self.bot.set_horse_input("forward")
         with self.assertRaises(ValueError):
             await self.bot.set_horse_input("left")
+        with self.assertRaises(ValueError):
+            await self.bot.set_horse_input(strafe="forward")
         await clock.wake_at(50)
         self.assert_horse_frame(self.sent(b.PlayerAuthInputPacket)[-1], 0)
 
@@ -148,17 +160,17 @@ class VehicleTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(clock.patch_scheduler())
         b = self.binding
         await self.join_on_horse()
-        await self.bot.set_horse_input("forward")
+        await self.bot.set_horse_input("forward", strafe="left")
         await self.deliver(b.SetActorDataPacket(id=50, packed_items=self.horse_flags("TAMED")),
                            b.SetActorDataPacket(id=50, packed_items=self.horse_flags("TAMED", "SADDLED")))
         await clock.wake_at(50)
         self.assert_horse_frame(self.sent(b.PlayerAuthInputPacket)[-1], 0)
-        await self.bot.set_horse_input("backward")
+        await self.bot.set_horse_input("backward", strafe="right")
         await self.deliver(b.SetActorLinkPacket(link=self.link(-4001, -2001, "NONE")),
                            b.SetActorLinkPacket(link=self.link(-4001, -2001, "RIDING")))
         await clock.wake_at(100)
         self.assert_horse_frame(self.sent(b.PlayerAuthInputPacket)[-1], 0)
-        await self.bot.set_horse_input("backward")
+        await self.bot.set_horse_input("backward", strafe="left")
         await self.deliver(b.AddActorPacket(
             entity_id=-4001, runtime_id=50, actor_type="minecraft:horse",
             pos=b.Vec3(x=4, y=80, z=7), data=self.horse_flags("TAMED", "SADDLED"),
@@ -166,7 +178,7 @@ class VehicleTests(unittest.IsolatedAsyncioTestCase):
         ))
         await clock.wake_at(150)
         self.assert_horse_frame(self.sent(b.PlayerAuthInputPacket)[-1], 0)
-        await self.bot.set_horse_input("backward")
+        await self.bot.set_horse_input("backward", strafe="right")
         await self.deliver(b.RemoveActorPacket(entity_id=-4001), b.AddActorPacket(
             entity_id=-4002, runtime_id=50, actor_type="minecraft:boat",
             pos=b.Vec3(x=4, y=80, z=7), links=[self.link(-4002, -2001, "RIDING")],

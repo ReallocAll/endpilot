@@ -95,7 +95,11 @@ async def main(bot):
 async def main(bot):
     await bot.set_horse_input("forward")
     await bot.wait_ticks(4)
-    await bot.set_horse_input(direction="backward")
+    await bot.set_horse_input(direction="backward", strafe="left")
+    await bot.wait_ticks(4)
+    await bot.set_horse_input(strafe="right")
+    await bot.wait_ticks(4)
+    await bot.set_horse_input("forward", strafe="right")
     await bot.wait_ticks(4)
     await bot.set_horse_input()
     await bot.wait_ticks(4)
@@ -107,15 +111,19 @@ async def main(bot):
         for frame in self.wire.sent[start:]:
             if not isinstance(frame, b.PlayerAuthInputPacket):
                 continue
-            direction = frame.move.y
+            axes = (frame.move.x, frame.move.y)
             for vector in (frame.move, frame.analog_move_vector, frame.raw_move_vector):
-                self.assertEqual((vector.x, vector.y), (0, direction))
-            self.assertEqual(directions.UP in frame.input_data, direction > 0)
-            self.assertEqual(directions.DOWN in frame.input_data, direction < 0)
+                self.assertEqual((vector.x, vector.y), axes)
+            self.assertEqual(directions.UP in frame.input_data, axes[1] > 0)
+            self.assertEqual(directions.DOWN in frame.input_data, axes[1] < 0)
+            self.assertEqual(directions.LEFT in frame.input_data, axes[0] > 0)
+            self.assertEqual(directions.RIGHT in frame.input_data, axes[0] < 0)
             self.assertIsNone(frame.client_predicted_vehicle)
-            if not phases or phases[-1] != direction:
-                phases.append(direction)
-        self.assertIn(phases, ([1, -1, 0], [0, 1, -1, 0]))
+            if not phases or phases[-1] != axes:
+                phases.append(axes)
+        if phases and phases[0] == (0, 0):
+            del phases[0]
+        self.assertEqual(phases, [(0, 1), (1, -1), (-1, 0), (-1, 1), (0, 0)])
 
     async def test_position_observation_returns_one_detached_snapshot(self):
         await self.bot.close()
