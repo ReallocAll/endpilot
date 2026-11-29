@@ -1,17 +1,19 @@
-"""RakNet envelope and encryption contracts against the transport's wire boundary."""
+"""RakNet discovery, envelope, and encryption at the transport's wire boundary."""
 
 import asyncio
+from dataclasses import FrozenInstanceError
 import socket
 import threading
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import raknet.asyncio
 from raknet import _peer
 
 from endpilot import Bot
 from endpilot.protocol import Protocol, read_batch, write_batch
-from endpilot.transport.raknet import RakNetTransport, advertised_protocol, connect
+from endpilot.transport.raknet import RakNetServerStatus, RakNetTransport, advertised_protocol, connect, query_server_status
 
 
 class Peer:
@@ -41,7 +43,7 @@ class RakNetTests(unittest.IsolatedAsyncioTestCase):
         original_init = _peer.Peer.__init__
         original_close = raknet.asyncio.Peer.close
         loop = asyncio.get_running_loop()
-        for operation in (advertised_protocol, connect):
+        for operation in (advertised_protocol, connect, query_server_status):
             with self.subTest(operation=operation.__name__):
                 startup_entered, constructed, close_entered = asyncio.Event(), asyncio.Event(), asyncio.Event()
                 resume_startup, resume_close = threading.Event(), asyncio.Event()
@@ -128,6 +130,86 @@ class RakNetTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(joining, return_exceptions=True)
                 for peer, _ in peers:
                     await peer.close(0)
+
+    async def test_server_status_reads_native_pongs_without_connecting(self):
+        motd = "地底世界" * 11
+        announcement = f"MCPE;{motd};3100;10.2.3;0;7;123;World;Survival;1;24800;24801;0;0;".encode()
+        self.assertGreaterEqual(len(announcement), 128)
+        self.assertLess(len(announcement), 256)
+        framed = len(announcement).to_bytes(2, "big") + announcement
+        async with asyncio.timeout(10), await raknet.asyncio.create_server(
+            ("127.0.0.1", 0), offline_ping_response=framed,
+        ) as server:
+            address = server.local_address
+            with patch.object(raknet.asyncio.Peer, "connect", side_effect=AssertionError("status attempted login")) as dial:
+                status = await query_server_status(*address)
+                self.assertEqual(status, RakNetServerStatus(motd, 3100, "10.2.3", 0, 7, 24800, 24801))
+                with self.assertRaises(FrozenInstanceError):
+                    status.online_players = 1
+                self.assertEqual(await advertised_protocol(*address), 3100)
+                server.raw.set_offline_ping_response(b"MCPE;Local;2225;1.26.60;1;7;")
+                self.assertEqual(await query_server_status(*address), RakNetServerStatus("Local", 2225, "1.26.60", 1, 7))
+                server.raw.set_offline_ping_response(b"")
+                self.assertIsNone(await query_server_status(*address))
+                with self.assertRaisesRegex(ValueError, "has no valid protocol"):
+                    await advertised_protocol(*address)
+                dial.assert_not_awaited()
+
+    async def test_status_validation_does_not_expand_protocol_only_requirements(self):
+        address = ("127.0.0.1", 20000)
+        complete = b"MCPE;World;2225;1.26.60;0;7"
+        invalid = (
+            b"MCPE;World;2193",
+            b"\x00\x06" + complete,
+            b"\xff" + complete,
+            b"MCPE;World;0;1.26.60;0;7",
+            b"MCPE;World;2225;1.26.60;unknown;7",
+            b"MCPE;World;2225;1.26.60;0;-7",
+            complete + b";123;World;Survival;1;65536;24801;",
+        )
+        ping = AsyncMock()
+        peer = SimpleNamespace(ping=ping, close=AsyncMock())
+        with patch("endpilot.transport.raknet._create_peer", return_value=peer):
+            for payload in invalid:
+                with self.subTest(payload=payload):
+                    ping.reset_mock()
+                    peer.close.reset_mock()
+                    ping.return_value = SimpleNamespace(data=payload)
+                    with self.assertRaisesRegex(ValueError, "Invalid RakNet server status advertisement"):
+                        await query_server_status(*address)
+                    ping.assert_awaited_once_with(address)
+                    peer.close.assert_awaited_once_with(0)
+            ping.return_value = SimpleNamespace(data=invalid[0])
+            self.assertEqual(await advertised_protocol(*address), 2193)
+            ping.return_value = SimpleNamespace(data=complete + b";123;World;Survival;1;;24801;")
+            self.assertEqual(await query_server_status(*address), RakNetServerStatus("World", 2225, "1.26.60", 0, 7, None, 24801))
+            ping.return_value = SimpleNamespace(data=b"\x00\x00")
+            self.assertIsNone(await query_server_status(*address))
+            ping.side_effect = TimeoutError
+            peer.close.reset_mock()
+            with self.assertRaisesRegex(TimeoutError, "RakNet status query timed out"):
+                await query_server_status(*address)
+            peer.close.assert_awaited_once_with(0)
+
+    async def test_protocol_discovery_finds_its_marker_in_legacy_and_binary_prefixes(self):
+        address = ("127.0.0.1", 20000)
+        # The first two bytes happen to equal the remaining length, but the
+        # second byte belongs to the legacy MCPE marker.
+        legacy = b"\x00MCPE;World;2225;1.26.60;0;7;".ljust(79, b"x")
+        self.assertEqual(int.from_bytes(legacy[:2], "big"), len(legacy) - 2)
+        ping = AsyncMock()
+        peer = SimpleNamespace(ping=ping, close=AsyncMock())
+        with patch("endpilot.transport.raknet._create_peer", return_value=peer):
+            ping.return_value = SimpleNamespace(data=legacy)
+            self.assertEqual(await advertised_protocol(*address), 2225)
+            with self.assertRaisesRegex(ValueError, "Invalid RakNet server status advertisement"):
+                await query_server_status(*address)
+
+            ping.return_value = SimpleNamespace(data=b"\xff\x80MCPE;World;2193")
+            self.assertEqual(await advertised_protocol(*address), 2193)
+            ping.return_value = SimpleNamespace(data=b"OTHER;World;2225;1.26.60;0;7")
+            with self.assertRaisesRegex(ValueError, "has no valid protocol"):
+                await advertised_protocol(*address)
 
     async def test_native_loopback_transfer_gives_transport_ownership_of_dial_peer(self):
         announcement = b"MCPE;Loopback;2193;1.26.52"

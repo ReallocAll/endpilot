@@ -1,6 +1,7 @@
 """A RakNet message transport with the Bedrock 0xFE envelope and post-login cipher."""
 
 import asyncio
+from dataclasses import dataclass
 import hashlib
 import struct
 
@@ -12,6 +13,19 @@ from .._join_failure import (
     _cleanup_failed_candidate, _join_progress, _mark_candidate_cleanup_failed, _record_connection_failure,
     _record_join_failure, _symbol_code,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class RakNetServerStatus:
+    """The fields advertised by a Bedrock server in one unconnected Pong."""
+
+    motd: str
+    protocol: int
+    game_version: str
+    online_players: int
+    max_players: int
+    ipv4_port: int | None = None
+    ipv6_port: int | None = None
 
 
 def _checksum(counter: int, payload: bytes, key: bytes) -> bytes:
@@ -137,25 +151,74 @@ async def connect(host: str, port: int) -> RakNetTransport:
     return RakNetTransport(connection, peer=peer)
 
 
+async def _ping_data(host: str, port: int, timeout: float) -> bytes:
+    async with asyncio.timeout(timeout):
+        peer = await _create_peer()
+        try:
+            pong = await peer.ping((host, port))
+        except BaseException as error:
+            await _cleanup_failed_candidate(_close_peer(peer, 0), error, "RakNet cleanup after failed discovery")
+            raise
+        await _close_peer(peer, 0)
+    return pong.data
+
+
+def _advertisement_body(data: bytes) -> bytes:
+    # raknet 0.4.0 exposes everything after the Pong's magic, including the
+    # network-order length when the server supplies one.
+    if not data.startswith(b"MCPE;") and len(data) >= 2 and int.from_bytes(data[:2], "big") == len(data) - 2:
+        return data[2:]
+    return data
+
+
+def _advertised_port(columns: list[str], index: int) -> int | None:
+    if index >= len(columns) or not columns[index]:
+        return None
+    port = int(columns[index])
+    if not 0 <= port <= 65535:
+        raise ValueError("invalid port")
+    return port or None
+
+
+async def query_server_status(host: str, port: int, *, timeout: float = 5) -> RakNetServerStatus | None:
+    """Query one endpoint without joining, returning None for an empty Pong.
+
+    Raises TimeoutError for an elapsed query deadline or ValueError for an
+    invalid advertisement. Peer cleanup can outlast the timeout.
+    """
+    try:
+        data = await _ping_data(host, port, timeout)
+    except TimeoutError as error:
+        raise TimeoutError(f"RakNet status query timed out after {timeout:g}s for {host}:{port}") from error
+
+    body = _advertisement_body(data)
+    if not body:
+        return None
+    try:
+        columns = body.decode("utf-8").split(";")
+        edition, motd, protocol, game_version, online, maximum = columns[:6]
+        number, online_players, max_players = int(protocol), int(online), int(maximum)
+        if edition != "MCPE" or not game_version or number <= 0 or min(online_players, max_players) < 0:
+            raise ValueError("invalid Bedrock status fields")
+        return RakNetServerStatus(motd, number, game_version, online_players, max_players,
+                                  _advertised_port(columns, 10), _advertised_port(columns, 11))
+    except ValueError as error:
+        raise ValueError(f"Invalid RakNet server status advertisement from {host}:{port}") from error
+
+
 async def advertised_protocol(host: str, port: int, *, timeout: float = 5) -> int:
     """Read the protocol from an unconnected pong. Peer cleanup can outlast the timeout."""
     try:
-        async with asyncio.timeout(timeout):
-            peer = await _create_peer()
-            try:
-                pong = await peer.ping((host, port))
-            except BaseException as error:
-                await _cleanup_failed_candidate(_close_peer(peer, 0), error, "RakNet cleanup after failed discovery")
-                raise
-            await _close_peer(peer, 0)
+        data = await _ping_data(host, port, timeout)
     except TimeoutError as error:
         raise TimeoutError(f"RakNet protocol discovery timed out after {timeout:g}s for {host}:{port}") from error
 
     try:
-        _, identifier, advertisement = pong.data.decode("utf-8").partition("MCPE;")
+        # Protocol selection historically accepts prefixes outside a status frame.
+        _, identifier, advertisement = data.partition(b"MCPE;")
         if not identifier:
             raise ValueError("missing MCPE identifier")
-        protocol = int(advertisement.split(";", 2)[1])
+        protocol = int(advertisement.split(b";", 2)[1].decode("utf-8"))
         if protocol <= 0:
             raise ValueError("nonpositive protocol")
     except (IndexError, ValueError) as error:

@@ -28,6 +28,30 @@ version string as sent in the active session's `StartGame`, or `None` if
 unavailable. RakNet startup and shutdown cleanup can extend the time
 before a cancelled or timed-out join returns.
 
+## Query a RakNet server's status
+
+With the `raknet` extra installed, use `query_server_status(host, port, *, timeout=5)`
+from `endpilot.transport.raknet`. The query sends an unconnected RakNet ping to
+the specified endpoint and requires no `Bot` or login.
+
+```python
+from endpilot.transport.raknet import query_server_status
+
+status = await query_server_status("127.0.0.1", 19132)
+if status is not None:
+    print(status.motd, status.game_version, status.online_players, status.max_players)
+```
+
+The returned `RakNetServerStatus` is immutable. It contains `motd`, `protocol`,
+`game_version`, `online_players`, and `max_players` from the advertisement.
+`ipv4_port` and `ipv6_port` contain the advertised ports when present. An omitted,
+empty, or zero port yields `None`. An advertised player count of zero is valid.
+
+An empty Pong returns `None`. An elapsed deadline raises `TimeoutError`, and a
+malformed advertisement raises `ValueError`. RakNet peer cleanup can extend the
+time before cancellation or a timeout returns. This query leaves protocol
+selection and the game version reported by a joined session independent.
+
 ## Inspect the world before spawn
 
 `join_address`, `join_nethernet`, and `join_raknet` accept a synchronous
