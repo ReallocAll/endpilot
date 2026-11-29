@@ -234,6 +234,17 @@ Use `button="right"` for a right-click. In an observed single or paired double
 chest, pass `area="container"` to click a chest slot. The chest layout and
 both participating slots need current server observations.
 
+In survival, use `await bot.click_window_slot(1, area="container")` for the
+fuel slot of an observed ordinary unlit furnace. The protocol 2225 window
+needs all three furnace slots and a cursor description received since it
+opened. With an empty cursor, left-click takes the full stack and right-click
+takes half rounded up. With an occupied cursor, left-click places up to the
+available capacity and right-click places one. With two occupied stacks,
+the item and its metadata must match. An empty fuel slot with an empty
+cursor or a compatible full stack is a no-op. The server decides whether an
+item can be used as fuel. The matching verdict, including a rejection, is
+returned to the caller.
+
 In your own protocol 2225 survival inventory, use
 `await bot.click_window_slot(28, area="crafting")` to click the personal
 2×2 crafting input grid. The native input slots are 28–31. At an open
@@ -255,12 +266,12 @@ request. Refresh the personal inventory to get current descriptions.
 An empty cursor picks up the entire stack with a left-click, or half rounded
 up with a right-click. An occupied cursor left-click fills a compatible slot
 up to its stack limit, or places the entire stack in an empty slot. A
-right-click places one item. Both buttons swap entire incompatible stacks
-when the item types differ or when two otherwise identical name-only
-descriptions have different custom names in the main inventory or ordinary
-chests. In a crafting grid or armor slot, exchange requires different item
-IDs. Compatible stacks have matching
-item IDs, auxiliary values, block runtime IDs and serialized item data.
+right-click places one item. In the main inventory or an ordinary chest,
+either button swaps entire stacks with different item types or different
+custom names on otherwise identical name-only descriptions. In a crafting
+grid or armor slot, exchange requires different item IDs. Compatible stacks
+have matching item IDs, auxiliary values, block runtime IDs and serialized
+item data.
 
 The call returns `None` for two observed empty slots or a compatible full slot.
 Each other supported click submits a single request and returns its matching

@@ -191,7 +191,11 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
 
     if (inventory is None or window is None or inventory._cursor_window is not window
             or bot.protocol.number != 2225):
-        raise RuntimeError("open a protocol 2225 personal inventory, workbench or observed ordinary chest before clicking")
+        raise RuntimeError("open a supported protocol 2225 inventory or container window before clicking")
+    furnace = window.container_type == "FURNACE"
+    if furnace and (not chest_slot or slot != 1 or bot.game_mode != GameType.SURVIVAL
+                    or not containers._furnace_fuel_window_is_current(window)):
+        raise RuntimeError("clicking furnace fuel requires slot 1 of a current ordinary furnace in survival mode")
     crafting = bot._recipes if crafting_slot else None
     if crafting_slot:
         if not (containers._is_personal_inventory_window(window) or containers._is_workbench_window(window)):
@@ -201,25 +205,26 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
     if armor_slot:
         if not containers._is_personal_inventory_window(window) or bot.game_mode != GameType.SURVIVAL:
             raise RuntimeError("clicking armor requires an open personal inventory in survival mode")
-    if crafting_slot or armor_slot:
+    mode_sensitive = crafting_slot or armor_slot or furnace
+    if mode_sensitive:
         creative = bot._creative
         mode_generation = creative._game_mode_generation
     chest = window.container_type == "CONTAINER"
-    if chest_slot and not chest:
-        raise RuntimeError("open an observed ordinary chest before clicking a container slot")
+    if chest_slot and not (chest or furnace):
+        raise RuntimeError("open an observed ordinary chest or furnace before clicking a container slot")
     width = containers._ordinary_chest_width(window) if chest else None
     if chest and width is None:
         raise RuntimeError("clicking requires a current ordinary chest and its complete slot layout")
-    if chest_slot and slot >= width:
+    if chest_slot and chest and slot >= width:
         raise ValueError(f"slot must be within 0..{width - 1} for this chest")
     layout = containers._layout_token if chest else None
 
     def window_is_current():
         return (inventory._cursor_window is window
-                and (not (crafting_slot or armor_slot) or creative._game_mode_generation is mode_generation)
+                and (not mode_sensitive or creative._game_mode_generation is mode_generation)
                 and (not chest or (
                     containers._layout_token is layout and containers._ordinary_chest_width(window) == width
-                )))
+                )) and (not furnace or containers._furnace_fuel_window_is_current(window)))
 
     if crafting_slot:
         peer_endpoint = _CraftingGridEndpoint(id(window), slot, personal=not workbench)
@@ -275,6 +280,8 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
     else:
         source_key, target_key = _merge_key(cursor), _merge_key(peer)
         if source_key != target_key:
+            if furnace:
+                raise ValueError("clicking furnace fuel cannot swap incompatible stacks")
             same_item = cursor.id == peer.id
             if same_item:
                 if crafting_slot or armor_slot:

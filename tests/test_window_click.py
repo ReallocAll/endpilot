@@ -2,6 +2,7 @@ import asyncio
 import unittest
 from unittest.mock import patch
 
+from endpilot import ItemRegistrySnapshot
 from endpilot.protocol import RawPacket
 
 import test_cursor_inventory as cursor_tests
@@ -11,6 +12,8 @@ import test_range_transfer as ranges
 CURSOR = "CURSOR_CONTAINER"
 GRID = "CRAFTING_INPUT_CONTAINER"
 ARMOR = "ARMOR_CONTAINER"
+FUEL = "FURNACE_FUEL_CONTAINER"
+COAL = 304
 IRON_HELMET, GOLD_HELMET, IRON_CHEST, GOLD_CHEST = 346, 354, 347, 355
 
 
@@ -60,6 +63,262 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def address(part):
         return part.full_container_name.name.name, part.slot, int(part.net_id_variant or 0)
+
+    def open_furnace(self, *slots, window_type="FURNACE", width=3):
+        self.observe_block("minecraft:furnace")
+        self.game_mode("SURVIVAL")
+        self.open_window(window_type, *slots, width=width)
+
+    async def test_click_furnace_takes_half_or_all_and_preserves_the_early_slot_report(self):
+        self.content(self.stack(), self.stack(ranges.PAPER, 2, 8), width=36, inventory_id=self.b.ContainerID.INVENTORY)
+        main = self.bot.inventory_slots
+        pending = self.hold_requests()
+        for button, moved, remaining, cursor_id in (("right", 3, 2, 4), ("left", 5, 0, 3)):
+            self.open_furnace(self.stack(), self.stack(COAL, 5, 3))
+            self.content(width=57, inventory_id=self.b.ContainerID.PLAYER_ONLY_UI)
+            click = self.start(self.bot.click_window_slot(1, area="container", button=button))
+            request = await asyncio.wait_for(pending.get(), 1)
+            action, = request.actions
+            self.assertIsInstance(action, self.b.ItemStackRequestCereal.TakeActionData)
+            self.assertEqual(action.amount, moved)
+            self.assertEqual(self.address(action.source), (FUEL, 1, 3))
+            self.assertEqual(self.address(action.destination), (CURSOR, 0, 0))
+            self.set_slot(2, 1, self.stack(COAL, remaining, 3) if remaining else self.stack())
+            reported = self.bot.container_slots[1]
+            self.assertIsNone(self.bot._inventory._cursor_item)
+            self.reply(request, [(FUEL, 1, remaining, 3 if remaining else None), (CURSOR, 0, moved, cursor_id)])
+            self.assertEqual((await click).result.name, "SUCCESS")
+            self.assertIs(self.bot.container_slots[1], reported)
+            self.assertEqual((self.bot._inventory._cursor_item.stack_size, self.bot._inventory._cursor_item.net_id_variant),
+                             (moved, cursor_id))
+            self.assertEqual(self.bot.inventory_slots, main)
+        self.assertEqual(len(self.outgoing()), 2)
+
+    async def test_click_furnace_requires_complete_current_binding_and_cursor(self):
+        click = self.bot.click_window_slot
+        self.open_furnace(self.stack(), self.stack(COAL, 5, 3), width=2)
+        self.cursor()
+        with self.assertRaisesRegex(RuntimeError, "current ordinary furnace"):
+            await click(1, area="container")
+        self.open_furnace(self.stack(), self.stack(COAL, 5, 3))
+        with self.assertRaisesRegex(RuntimeError, "observed cursor"):
+            await click(1, area="container")
+        self.cursor()
+        for slot, area in ((0, "container"), (2, "container"), (1, "inventory")):
+            with self.subTest(slot=slot, area=area), self.assertRaises(RuntimeError):
+                await click(slot, area=area)
+        with self.assertRaises(ValueError):
+            await click(range(1, 2), area="container")
+        self.game_mode("CREATIVE")
+        with self.assertRaisesRegex(RuntimeError, "survival"):
+            await click(1, area="container")
+        self.game_mode("SURVIVAL")
+        self.observe_block("minecraft:stone")
+        self.observe_block("minecraft:furnace")
+        self.cursor()
+        with self.assertRaises(RuntimeError):
+            await click(1, area="container")
+        for window_type in ("SMOKER", "BLAST_FURNACE"):
+            self.open_furnace(self.stack(), self.stack(COAL, 5, 3), window_type=window_type)
+            self.cursor()
+            with self.assertRaises(RuntimeError):
+                await click(1, area="container")
+        self.open_furnace()
+        self.cursor()
+        self.assertIsNone(await click(1, area="container"))
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_click_furnace_preserves_a_conflicting_report_and_ignores_a_receipt_after_reopen(self):
+        self.open_furnace(self.stack(), self.stack(COAL, 5, 3))
+        self.cursor()
+        pending = self.hold_requests()
+        click = self.start(self.bot.click_window_slot(1, area="container", button="right"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.set_slot(2, 1, self.stack(COAL, 7, 3))
+        reported = self.bot.container_slots[1]
+        self.reply(request, [(FUEL, 1, 2, 3), (CURSOR, 0, 3, 4)])
+        self.assertEqual((await click).result.name, "SUCCESS")
+        self.assertIs(self.bot.container_slots[1], reported)
+        self.assertIsNone(self.bot._inventory._cursor_item)
+
+        self.cursor()
+        click = self.start(self.bot.click_window_slot(1, area="container", button="right"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.emit(self.b.ContainerClosePacket(container_id=2, container_type=self.b.ContainerType.FURNACE))
+        self.open_furnace(self.stack(), self.stack(COAL, 8, 9))
+        self.cursor(ranges.PAPER, 3, 7)
+        current = self.bot.open_window
+        self.reply(request, [(FUEL, 1, 3, 3), (CURSOR, 0, 4, 4)])
+        self.assertEqual((await click).result.name, "SUCCESS")
+        self.assertIs(self.bot.open_window, current)
+        self.assertEqual(self.bot.container_slots[1].stack_size, 8)
+        self.assertEqual(self.bot._inventory._cursor_item.id, ranges.PAPER)
+
+    async def test_click_furnace_places_only_into_empty_or_compatible_fuel_slot(self):
+        self.bot._session.item_registry = ItemRegistrySnapshot({COAL: "minecraft:coal"})
+        pending = self.hold_requests()
+        click = self.bot.click_window_slot
+        for button, fuel, held, amount, new_id in (
+            ("right", 0, 5, 1, 4), ("left", 0, 5, 5, 3),
+            ("right", 2, 3, 1, 4), ("left", 2, 3, 3, 4), ("left", 63, 5, 1, 4),
+        ):
+            with self.subTest(button=button, fuel=fuel, held=held):
+                self.open_furnace(self.stack(), self.stack(COAL, fuel, 4) if fuel else self.stack())
+                self.cursor(COAL, held, 3)
+                placing = self.start(click(1, area="container", button=button))
+                request = await asyncio.wait_for(pending.get(), 1)
+                action, = request.actions
+                self.assertIsInstance(action, self.b.ItemStackRequestCereal.PlaceActionData)
+                self.assertEqual((action.amount, self.address(action.source), self.address(action.destination)),
+                                 (amount, (CURSOR, 0, 3), (FUEL, 1, 4 if fuel else 0)))
+                self.set_slot(2, 1, self.stack(COAL, fuel + amount, new_id))
+                reported = self.bot.container_slots[1]
+                self.reply(request, [(FUEL, 1, fuel + amount, new_id),
+                                     (CURSOR, 0, held - amount, 3 if held > amount else None)])
+                self.assertEqual((await placing).result.name, "SUCCESS")
+                self.assertIs(self.bot.container_slots[1], reported)
+                self.assertEqual(self.bot._inventory._cursor_item.stack_size, held - amount)
+
+        self.open_furnace(self.stack(), self.stack(COAL, 64, 4))
+        self.cursor(COAL, 4, 3)
+        for button in ("left", "right"):
+            self.assertIsNone(await click(1, area="container", button=button))
+        for variant in (self.stack(ranges.PAPER, 1, 3), self.stack(COAL, 1, 3, user_data=named("Coal"))):
+            self.set_slot(self.b.ContainerID.PLAYER_ONLY_UI, 0, variant)
+            with self.assertRaisesRegex(ValueError, "incompatible stacks"):
+                await click(1, area="container")
+        self.assertEqual(len(self.outgoing()), 5)
+
+    async def test_click_furnace_returns_the_server_nonfuel_rejection(self):
+        self.open_furnace()
+        stone = 1
+        self.cursor(stone, 1, 12)
+        last_cursor = self.bot.last_cursor_observation
+        pending = self.hold_requests()
+        placing = self.start(self.bot.click_window_slot(1, area="container"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        action, = request.actions
+        self.assertEqual((action.amount, self.address(action.source), self.address(action.destination)),
+                         (1, (CURSOR, 0, 12), (FUEL, 1, 0)))
+        self.reply(request, verdict="CANNOT_PLACE_ITEM")
+        verdict = await placing
+        self.assertEqual(verdict.client_request_id, request.client_request_id)
+        self.assertEqual(verdict.result.name, "CANNOT_PLACE_ITEM")
+        self.assertEqual(self.bot.container_slots[1].stack_size, 0)
+        self.assertIs(self.bot.last_cursor_observation, last_cursor)
+        self.assertIsNone(self.bot._inventory._cursor_item)
+        self.assertEqual(len(self.outgoing()), 1)
+
+    async def test_click_furnace_needs_both_matching_corrections_and_exact_stack_ids(self):
+        pending = self.hold_requests()
+        click = self.bot.click_window_slot
+        for corrections in (
+            [(FUEL, 1, 2, 3)],
+            [(ranges.CHEST, 1, 2, 3), (CURSOR, 0, 3, 4)],
+            [(FUEL, 2, 2, 3), (CURSOR, 0, 3, 4)],
+            [(FUEL, 1, 2, 3), (CURSOR, 0, 3, 3)],
+            [(FUEL, 1, 2, 4), (CURSOR, 0, 3, 5)],
+            [(FUEL, 1, 3, 3), (CURSOR, 0, 2, 4)],
+        ):
+            with self.subTest(corrections=corrections):
+                self.open_furnace(self.stack(), self.stack(COAL, 5, 3))
+                self.cursor()
+                take = self.start(click(1, area="container", button="right"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                self.reply(request, corrections)
+                self.assertEqual((await take).result.name, "SUCCESS")
+                self.assertEqual(self.bot.container_slots[1].stack_size, 5)
+                self.assertIsNone(self.bot._inventory._cursor_item)
+                self.cursor()
+                with self.assertRaisesRegex(RuntimeError, "observed cursor and slot"):
+                    await click(1, area="container", button="right")
+        self.assertEqual(len(self.outgoing()), 6)
+
+    async def test_furnace_partial_cursor_receipt_disproves_a_repeated_empty_cursor(self):
+        self.open_furnace(self.stack(), self.stack(COAL, 5, 3))
+        self.cursor()
+        pending = self.hold_requests()
+        click = self.bot.click_window_slot
+        taking = self.start(click(1, area="container", button="right"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.set_slot(2, 1, self.stack(COAL, 2, 3))
+        fuel = self.bot.container_slots[1]
+        self.cursor()
+        self.reply(request, [(CURSOR, 0, 3, 4)])
+        self.assertEqual((await taking).result.name, "SUCCESS")
+        self.assertEqual((self.bot.last_cursor_observation.count, self.bot.last_cursor_observation.stack_net_id), (3, 4))
+        self.assertIs(self.bot._containers._known_container_cursor_slot(1), fuel)
+        with self.assertRaisesRegex(RuntimeError, "observed cursor and slot"):
+            await click(1, area="container", button="right", timeout=.04)
+        self.assertEqual(len(self.outgoing()), 1)
+
+        self.cursor(COAL, 3, 4)
+        self.bot._session.item_registry = ItemRegistrySnapshot({COAL: "minecraft:coal"})
+        placing = self.start(click(1, area="container"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        action, = request.actions
+        self.assertIsInstance(action, self.b.ItemStackRequestCereal.PlaceActionData)
+        self.assertEqual((action.amount, self.address(action.source), self.address(action.destination)),
+                         (3, (CURSOR, 0, 4), (FUEL, 1, 3)))
+        self.reply(request, [(CURSOR, 0, 0, None), (FUEL, 1, 5, 3)])
+        self.assertEqual((await placing).result.name, "SUCCESS")
+
+    async def test_furnace_late_partial_fuel_receipt_disproves_a_repeated_old_fuel_stack(self):
+        self.open_furnace(self.stack(), self.stack(COAL, 5, 3))
+        self.cursor()
+        self.bot._session.item_registry = ItemRegistrySnapshot({COAL: "minecraft:coal"})
+        pending = self.hold_requests()
+        click = self.bot.click_window_slot
+        taking = self.start(click(1, area="container", button="right"))
+        first = await asyncio.wait_for(pending.get(), 1)
+        taking.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await taking
+        self.set_slot(2, 1, self.stack(COAL, 5, 3))
+        self.cursor(COAL, 3, 4)
+        observed_cursor = self.bot._inventory._cursor_item
+        self.reply(first, [(FUEL, 1, 2, 3)])
+        self.assertIs(self.bot._inventory._cursor_item, observed_cursor)
+        self.assertEqual(self.bot.container_slots[1].stack_size, 5)
+        with self.assertRaisesRegex(RuntimeError, "observed cursor and slot"):
+            await click(1, area="container", timeout=.04)
+        self.assertEqual(len(self.outgoing()), 1)
+
+        self.set_slot(2, 1, self.stack(COAL, 2, 3))
+        placing = self.start(click(1, area="container"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        action, = request.actions
+        self.assertEqual((action.amount, self.address(action.source), self.address(action.destination)),
+                         (3, (CURSOR, 0, 4), (FUEL, 1, 3)))
+        self.reply(request, [(CURSOR, 0, 0, None), (FUEL, 1, 5, 3)])
+        self.assertEqual((await placing).result.name, "SUCCESS")
+
+    async def test_furnace_partial_receipt_preserves_newer_observations_and_a_reopened_window(self):
+        pending = self.hold_requests()
+        click = self.bot.click_window_slot
+        for after in ("new cursor", "new fuel", "new fuel metadata", "reopened", "same count and stack ID"):
+            with self.subTest(after=after):
+                self.open_furnace(self.stack(), self.stack(COAL, 5, 3))
+                self.cursor()
+                taking = self.start(click(1, area="container", button="right"))
+                first = await asyncio.wait_for(pending.get(), 1)
+
+                if after == "reopened":
+                    self.emit(self.b.ContainerClosePacket(container_id=2, container_type=self.b.ContainerType.FURNACE))
+                    self.open_furnace(self.stack(), self.stack(COAL, 5, 3))
+                count, net_id = (7, 8) if after == "new fuel" else (5, 3)
+                user_data = named("new fuel") if after == "new fuel metadata" else b""
+                self.set_slot(2, 1, self.stack(COAL, count, net_id, user_data=user_data))
+                self.cursor(*((COAL, 6, 7) if after == "new cursor" else ()))
+                known_fuel = self.bot._containers._known_container_cursor_slot(1)
+                known_cursor = self.bot._inventory._cursor_item
+                correction = (FUEL, 1, 2, 3) if after in ("new fuel", "new fuel metadata") else (CURSOR, 0, 3, 4)
+                if after == "same count and stack ID":
+                    correction = (FUEL, 1, 5, 3)
+                self.reply(first, [correction])
+                self.assertEqual((await taking).result.name, "SUCCESS")
+                self.assertIs(self.bot._containers._known_container_cursor_slot(1), known_fuel)
+                self.assertIs(self.bot._inventory._cursor_item, known_cursor)
 
     async def test_click_take_place_and_merge_use_one_request_across_windows(self):
         pending = self.hold_requests()

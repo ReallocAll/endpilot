@@ -516,6 +516,12 @@ class Containers:
             return width
         return None
 
+    def _furnace_fuel_window_is_current(self, window: ContainerWindow) -> bool:
+        return (self.window is window and window.container_type == "FURNACE" and not self._window_close_requested
+                and self._window_open_block_name == "minecraft:furnace" and self._storage_block_replaced is False
+                and self._current_window_block_name(window) == "minecraft:furnace"
+                and self._equipment_layout_is_known(len(_FURNACE_SLOTS["FURNACE"])))
+
     def _fail_progress_waiters(
         self, error_type: type[Exception], message: str, cause: BaseException | None = None,
     ) -> None:
@@ -878,6 +884,23 @@ class Containers:
             window = self._decode_open(raw)
             self._set_window(window)
             block_name = self._window_open_block_name = self._observed_window_block_name(window)
+            if (window.container_type == "FURNACE" and self.packets.protocol.number == 2225
+                    and window.entity_unique_id == -1 and self.inventory is not None and self._blocks is not None
+                    and not self._blocks._custom_blocks
+                    and int(b.ContainerID.FIRST) <= window.container_id <= int(b.ContainerID.LAST)
+                    and self._current_window_block_name(window) == "minecraft:furnace"):
+                self._window_open_block_name = "minecraft:furnace"
+                self._storage_block_replaced = False
+                # The native cursor description can precede the furnace contents.
+                self.inventory._set_cursor_window(window)
+
+                def observe_furnace(name):
+                    if name is not None and name != "minecraft:furnace":
+                        self._storage_block_replaced = True
+                        if self.inventory._cursor_window is window:
+                            self.inventory._set_cursor_window(None)
+
+                self._watch_transfer_block(window.position, observe_furnace)
             if block_name == "minecraft:chest":
                 # The UI cursor may arrive before the chest's full layout.
                 if self.inventory is not None and self.packets.protocol.number == 2225:
@@ -990,7 +1013,7 @@ class Containers:
                     self._pack_animal_chested_before_contents = None
                 before = (self._slots or {}) if self._slot_observers else None
                 if self._window_slot_count != count:
-                    if (self._window_slot_count is not None and window.container_type == "CONTAINER"
+                    if (self._window_slot_count is not None and window.container_type in ("CONTAINER", "FURNACE")
                             and self.inventory is not None and self.inventory._cursor_window is window):
                         self.inventory._set_cursor_window(None)
                     if self._window_slot_count == 54 and self._window_chest_halves is not None:
