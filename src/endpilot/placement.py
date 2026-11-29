@@ -232,8 +232,8 @@ def _is_minecart_rail(state: BlockStateObservation) -> bool:
     return power == 0 or (power == 1 and state.name != "minecraft:detector_rail")
 
 
-def _open_dry_oak_boat_site(
-    blocks: Blocks, position: tuple[int, int, int], origin: tuple[float, float, float] | None,
+def _open_dry_watercraft_site(
+    blocks: Blocks, position: tuple[int, int, int], origin: tuple[float, float, float] | None, actor_type: str,
 ) -> bool:
     eye, _ = blocks.movement.raycast_pose
     if origin is None or eye != origin:
@@ -251,7 +251,7 @@ def _open_dry_oak_boat_site(
             if block is None or block.is_air is not True:
                 return False
 
-    width, height = vanilla_entity_dimensions()["minecraft:boat"]
+    width, height = vanilla_entity_dimensions()[actor_type]
     # The physical hull starts at the support corner. The spawn packet's Y is higher than its feet.
     # Include nearby cells so unresolved or protruding shapes cannot certify open clearance.
     for dx, dy, dz, layer in product(range(-1, 3), range(3), range(-1, 3), (0, 1)):
@@ -756,7 +756,7 @@ async def observe_entity_placement[Result: EntityPlacementResult](
     clearance = ()
     spawn_tolerance = 0.0
     needs_trusted_stack = in_creative
-    dry_oak_boat = False
+    dry_watercraft = False
     match item_name:
         case _ if item_name in _WATERCRAFT:
             actor_type, hull_variant = _WATERCRAFT[item_name]
@@ -765,11 +765,10 @@ async def observe_entity_placement[Result: EntityPlacementResult](
             if _is_water_source(clicked):
                 click_pos = spawn_offset = (0.5, 0.875, 0.5)
             else:
-                if (item_name != "minecraft:oak_boat" or legacy_oak_boat or in_creative
-                    or packets.protocol.number != 2225
-                    or not _open_dry_oak_boat_site(blocks, position, movement.input_position)):
+                if (legacy_oak_boat or in_creative or packets.protocol.number != 2225
+                    or not _open_dry_watercraft_site(blocks, position, movement.input_position, actor_type)):
                     return result("precondition_failed")
-                dry_oak_boat = True
+                dry_watercraft = True
                 click_pos, spawn_offset = (0.5, 1.0, 0.5), (0.7, 1.375, 0.7)
         case _ if item_name in _MINECARTS:
             if not _is_minecart_rail(clicked):
@@ -950,7 +949,8 @@ async def observe_entity_placement[Result: EntityPlacementResult](
             or registry_name(before.item_id) != item_name or blocks.observed_block_state(position) != clicked
             or any(blocks.observed_block(block.position, layer=block.layer) != block for block in clearance)):
             raise _PreconditionChanged
-        if dry_oak_boat and (movement.input_position != origin or not _open_dry_oak_boat_site(blocks, position, origin)):
+        if dry_watercraft and (movement.input_position != origin
+                               or not _open_dry_watercraft_site(blocks, position, origin, actor_type)):
             raise _PreconditionChanged
         if covered_sniffer:
             displaced = _covered_sniffer_spawn(blocks, position, origin, movement)

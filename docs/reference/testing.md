@@ -326,15 +326,16 @@ Armor stands use a dry `minecraft:stone` top face with observed clearance.
 On protocol 2225, Survival armor stands also use dry `minecraft:oak_planks`
 and `minecraft:dirt` tops. End crystals use obsidian or bedrock with
 observed clearance. All 22 watercraft listed below use
-source water. On protocol 2225, a Survival oak boat also supports an observed
+source water. In Survival on protocol 2225, all 22 also support an observed
 dry, level 2-by-2 stone or packed ice floor extending east and south from the
 clicked block. The four cells directly above the floor must be air in both
 layers. The floor's extra layer must be air and nearby collision must be
 resolved and clear. Any partial block in the four cells above the floor
-also fails this open-floor precondition. The SDK checks a 4.25-block ray to
-the clicked top-face center and rechecks geometry and the ray before sending. The click uses
-`(0.5, 1, 0.5)`. The first packet must match the oak variant and the
-float32 position at offset `(0.7, 1.375, 0.7)` from the clicked block.
+also fails this open-floor precondition. The SDK traces a 4.25-block ray
+from the transaction's float32 origin to the top-face center and rechecks
+geometry and the ray before sending. The click uses `(0.5, 1, 0.5)`. The first
+packet must match the corresponding actor type, hull variant, and float32
+position at offset `(0.7, 1.375, 0.7)` from the clicked block.
 `place_oak_boat` uses source water. In Creative, plain, chest, and hopper
 minecarts use ordinary straight `minecraft:rail` with `rail_direction` of
 `0` or `1`, or a powered east–west `minecraft:golden_rail` with
@@ -345,7 +346,7 @@ set of rail surfaces listed in the table.
 | --- | --- | --- | --- |
 | Plain watercraft below | Source water | `(0.5, 0.875, 0.5)` | `minecraft:boat` with the hull's integer `VARIANT` |
 | Chest watercraft below | Source water | `(0.5, 0.875, 0.5)` | `minecraft:chest_boat` with the hull's integer `VARIANT` |
-| `minecraft:oak_boat` in Survival | Open dry stone or packed ice floor described above | `(0.5, 1.0, 0.5)` | `minecraft:boat` with integer `VARIANT=0` |
+| All watercraft below in Survival | Open dry stone or packed ice floor described above | `(0.5, 1.0, 0.5)` | The same actor type and integer `VARIANT` as on source water |
 | `minecraft:minecart` | Ordinary, powered, activator, or inactive detector rail | `(0.5, 0.125, 0.5)` | `minecraft:minecart` |
 | `minecraft:chest_minecart` | Ordinary, powered, activator, or inactive detector rail | `(0.5, 0.125, 0.5)` | `minecraft:chest_minecart` |
 | `minecraft:hopper_minecart` | Ordinary, powered, activator, or inactive detector rail | `(0.5, 0.125, 0.5)` | `minecraft:hopper_minecart` |

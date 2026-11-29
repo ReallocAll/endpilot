@@ -914,10 +914,10 @@ class EntityPlacementTests(_EntityPlacementHarness):
         self.assertEqual(len(self.wire.sent), 1)
         self.assert_observers_restored()
 
-    async def prepare_open_dry_oak_boat(self, support=STONE):
+    async def prepare_open_dry_watercraft(self, support=STONE, *, item_name="minecraft:oak_boat"):
         x, y, z = SUPPORT
         await self.deliver(
-            self.registry_packet("minecraft:oak_boat"), self.boat_slot(1),
+            self.registry_packet(item_name), self.boat_slot(1),
             *(self.block((x + dx, y + dy, z + dz), layer=layer)
               for dx, dy, dz, layer in product(range(-2, 4), range(-1, 4), range(-4, 4), (0, 1))),
             *(self.block((x + dx, y, z + dz), support) for dx, dz in product((0, 1), repeat=2)),
@@ -925,31 +925,36 @@ class EntityPlacementTests(_EntityPlacementHarness):
         self.movement.input_position = (x + .5, y + 2.62, z - 2.5)
         self.movement.raycast_pose = (self.movement.input_position, (28.37, 0.0))
 
-    async def test_open_dry_oak_boat_requires_exact_new_boat_variant_and_position(self):
+    async def test_open_dry_watercraft_requires_exact_new_actor_variant_and_position(self):
         _, ice = lookup_vanilla_block_state(vanilla_state_tag("minecraft:packed_ice", {}))
         position = (4.699999809265137, 91.375, 7.699999809265137)
-        for support, old_id in ((STONE, -240), (ice, -250)):
-            with self.subTest(support=support):
+        cases = (
+            (STONE, -240, "minecraft:oak_boat", "minecraft:boat", "minecraft:chest_boat", 0),
+            (ice, -250, "minecraft:bamboo_chest_raft", "minecraft:chest_boat", "minecraft:boat", 7),
+        )
+        for support, old_id, item, actor_type, wrong_type, variant in cases:
+            with self.subTest(support=support, item=item):
                 self.wire.sent.clear()
                 self.completions.clear()
-                await self.prepare_open_dry_oak_boat(support)
-                payload = self.b.DataItemIntPayload
-                old = self.spawn_with_variant(old_id, payload(value=0), position=position)
+                await self.prepare_open_dry_watercraft(support, item_name=item)
+                valid = self.b.DataItemIntPayload(value=variant)
+                old = self.spawn_with_variant(old_id, valid, position=position, actor_type=actor_type)
                 await self.deliver(old)
                 pending = await self.arm_entity(surface=support, click_height=1.0)
                 await self.deliver(
                     self.boat_slot(0), self.b.RemoveActorPacket(entity_id=old_id), old,
-                    self.spawn_with_variant(old_id - 1, payload(value=0), position=position, actor_type="minecraft:chest_boat"),
-                    self.spawn_with_variant(old_id - 2, payload(value=1), position=position),
-                    self.spawn_with_variant(old_id - 3, payload(value=0), position=BOAT_POSITION),
+                    self.spawn_with_variant(old_id - 1, valid, position=position, actor_type=wrong_type),
+                    self.spawn_with_variant(old_id - 2, self.b.DataItemIntPayload(value=variant + 1),
+                                            position=position, actor_type=actor_type),
+                    self.spawn_with_variant(old_id - 3, valid, position=BOAT_POSITION, actor_type=actor_type),
                 )
                 self.assertFalse(pending.done())
                 entity_id = old_id - 4
-                await self.deliver(self.spawn_with_variant(entity_id, payload(value=0), position=position))
-                self.assert_entity_placement_completed(await pending, EntitySpawn(entity_id, -entity_id, "minecraft:boat", position))
+                await self.deliver(self.spawn_with_variant(entity_id, valid, position=position, actor_type=actor_type))
+                self.assert_entity_placement_completed(await pending, EntitySpawn(entity_id, -entity_id, actor_type, position))
 
-    async def test_open_dry_oak_boat_rejects_incomplete_and_obstructed_geometry(self):
-        await self.prepare_open_dry_oak_boat()
+    async def test_open_dry_watercraft_rejects_incomplete_and_obstructed_geometry(self):
+        await self.prepare_open_dry_watercraft(item_name="minecraft:spruce_chest_boat")
         x, y, z = SUPPORT
         floor, above, neighbor = (x + 1, y, z + 1), (x + 1, y + 1, z + 1), (x + 2, y + 1, z)
         for obstacle, restore in (
@@ -972,8 +977,8 @@ class EntityPlacementTests(_EntityPlacementHarness):
         await self.deliver(self.block((x, y + 1, z - 1), STONE))
         await self.assert_entity_placement_rejected()
 
-    async def test_open_dry_oak_boat_rechecks_footprint_and_ray_before_sending(self):
-        await self.prepare_open_dry_oak_boat()
+    async def test_open_dry_watercraft_rechecks_footprint_and_ray_before_sending(self):
+        await self.prepare_open_dry_watercraft(item_name="minecraft:bamboo_raft")
         x, y, z = SUPPORT
         blocking = (x + 1, y + 1, z)
 
@@ -994,8 +999,8 @@ class EntityPlacementTests(_EntityPlacementHarness):
         self.movement.wait_for_position_sync.assert_awaited_once()
         self.assert_observers_restored()
 
-    async def test_open_dry_oak_boat_ray_uses_the_transaction_origin_at_both_checks(self):
-        await self.prepare_open_dry_oak_boat()
+    async def test_open_dry_watercraft_ray_uses_the_transaction_origin_at_both_checks(self):
+        await self.prepare_open_dry_watercraft()
         x, y, z = SUPPORT
         await self.deliver(*(self.block((x + dx, y + dy, z - 5), layer=layer)
                              for dx, dy, layer in product(range(-2, 4), range(-1, 4), (0, 1))))
@@ -1036,19 +1041,21 @@ class EntityPlacementTests(_EntityPlacementHarness):
                            self.spawn_with_variant(-260, self.b.DataItemIntPayload(value=0), position=position))
         self.assert_entity_placement_completed(await pending, EntitySpawn(-260, 260, "minecraft:boat", position))
 
-    async def test_open_dry_placement_is_limited_to_public_survival_oak_boats_on_2225(self):
-        await self.prepare_open_dry_oak_boat()
+    async def test_open_dry_placement_is_limited_to_public_survival_watercraft_on_2225(self):
+        await self.prepare_open_dry_watercraft()
         legacy = await self.bot.place_oak_boat(SUPPORT, timeout=.1)
         self.assertEqual((legacy.reason, legacy.submitted), ("precondition_failed", False))
+        await self.deliver(self.registry_packet("minecraft:bamboo_chest_raft"))
         await self.assert_entity_placement_rejected(face=5)
         with patch.object(self.bot.protocol, "number", 2193):
             await self.assert_entity_placement_rejected()
-        await self.deliver(self.registry_packet("minecraft:spruce_boat"))
-        await self.assert_entity_placement_rejected()
+        for item in ("minecraft:boat", "minecraft:chest_boat"):
+            await self.deliver(self.registry_packet(item))
+            await self.assert_entity_placement_rejected()
         b = self.b
         slots = [b.SerializedNetworkItemStackDescriptor()] * 36
         slots[BOAT_SLOT] = self.boat_slot(1).item
-        await self.deliver(self.registry_packet("minecraft:oak_boat"),
+        await self.deliver(self.registry_packet("minecraft:bamboo_chest_raft"),
                            b.InventoryContentPacket(inventory_id=b.ContainerID.INVENTORY, slots=slots))
         self.bot._creative = SimpleNamespace(game_mode=b.GameType.CREATIVE, _game_mode_generation=0)
         await self.assert_entity_placement_rejected()
