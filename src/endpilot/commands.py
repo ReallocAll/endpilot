@@ -40,11 +40,8 @@ _DECIMAL_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
 _FLOAT32_ZERO_MIDPOINT = Decimal(f"{5 ** 150}e-150")
 _FLOAT32_OVERFLOW_MIDPOINT = Decimal((1 << 128) - (1 << 103))
 _BARE_ENTITY_SELECTORS = frozenset(("@s", "@p", "@r", "@a", "@e"))
-_SELECTOR_TYPE_FILTER = r"type *= *([a-z0-9_.-]+(?::[a-z0-9_./-]+)?)"
-_SELECTOR_TAG_NAME = r"[A-Za-z0-9_]+"
-_ENTITY_SELECTOR_FILTERS = re.compile(
-    rf"\[ *(?:{_SELECTOR_TYPE_FILTER}(?: *, *tag *= *{_SELECTOR_TAG_NAME})?"
-    rf"|tag *= *(?:{_SELECTOR_TAG_NAME}(?: *, *{_SELECTOR_TYPE_FILTER})?|!{_SELECTOR_TAG_NAME})) *\]"
+_ENTITY_SELECTOR_FILTER = re.compile(
+    r" *(?:type *= *([a-z0-9_.-]+(?::[a-z0-9_./-]+)?)|tag *= *!?[A-Za-z0-9_]+) *([,\]])"
 )
 _POSITION_SYMBOLS = (0x00100040, 0x00100041)
 _COORDINATE_EXPONENT = re.compile(r"[eE][+-]?[0-9]")
@@ -311,19 +308,28 @@ def _consume_entity_selector(
         return None
     if len(target) == 2:
         return position + 1
-    filters = _ENTITY_SELECTOR_FILTERS.match(first.string, first.start() + offset + 2)
-    if filters is None:
+    if target[2] != "[":
         return None
-    entity_type = filters[1] or filters[2]
-    # Bedrock rejects type filters on @p and @a, even for the player type.
-    if entity_type is not None and (selector in ("@p", "@a") or entity_type not in entity_types):
+    filter_end = first.start() + offset + 3
+    limit = spans[end - 1].end()
+    seen_type = False
+    while (field := _ENTITY_SELECTOR_FILTER.match(first.string, filter_end, limit)) is not None:
+        entity_type, separator = field.groups()
+        if entity_type is not None:
+            # Bedrock rejects type filters on @p and @a, even for the player type.
+            if seen_type or selector in ("@p", "@a") or entity_type not in entity_types:
+                return None
+            seen_type = True
+        filter_end = field.end()
+        if separator == "]":
+            break
+    else:
         return None
     # The closing bracket must end a consumed word, even if whitespace divides the filters.
-    selector_end = filters.end()
     for index in range(position, end):
         word_end = spans[index].end()
-        if word_end >= selector_end:
-            return index + 1 if word_end == selector_end else None
+        if word_end >= filter_end:
+            return index + 1 if word_end == filter_end else None
     return None
 
 

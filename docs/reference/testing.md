@@ -114,14 +114,14 @@ advertised objective enum. The advertised native `/execute as`, `at`,
 `if entity` and `unless entity` chains also accept complete, unquoted `@p`,
 `@r`, `@a` and `@e` before a separator. For example,
 `/execute as @p run sa` completes the embedded command name at `sa`. These
-target positions also accept a closed selector with one `type` filter, one
-`tag` filter, or both in either order. A `type` is supported on `@e`, `@r`
-and `@s` and must appear in the advertised selector-type enum. A `tag` can
-be an unquoted name made of ASCII letters, digits and underscores. A selector
-with only a `tag` filter can use one `!` immediately before the name to
-exclude targets with that tag. Spaces inside the brackets may surround the
-filters and their separators. In
-`/execute as @e[type=minecraft:cow, tag=herd] run sa`, only `sa` is replaced.
+target positions also accept a closed selector with comma-separated filters
+in any order. One `type` filter is supported on `@e`, `@r` and `@s`, and its
+value must appear in the advertised selector-type enum. A selector can have
+multiple `tag` filters. Each tag uses an unquoted name made of ASCII letters,
+digits and underscores, optionally preceded by `!` to exclude targets with
+that tag. Spaces inside the brackets may surround the filters and their
+separators. In `/execute as @e[type=cow, tag=herd, tag=!marked] run sa`, only
+`sa` is replaced.
 The server resolves targets and checks execution permissions.
 
 `bot.complete_command_with_span(text)` returns an immutable
