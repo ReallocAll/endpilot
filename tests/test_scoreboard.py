@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 from weakref import ref
 
-from endpilot import BossBar, BossBarEvent, Bot
+from endpilot import BossBar, BossBarEvent, Bot, TitleEvent
 from endpilot.boss_bars import BossBars
 from endpilot.protocol import RawPacket, read_batch, write_batch
 from endpilot.scoreboard import (
@@ -154,7 +154,7 @@ class ScoreboardTests(unittest.IsolatedAsyncioTestCase):
             Bot(display_handlers=[("scoreboard", True)])
         with self.assertRaisesRegex(ValueError, "unknown display handler"):
             Bot(display_handlers={"boss_barrs": True})
-        for name in ("scoreboard", "boss_bars"):
+        for name in ("scoreboard", "boss_bars", "titles"):
             for invalid in (0, 1, "default", object()):
                 with self.subTest(name=name, invalid=invalid), self.assertRaises(TypeError):
                     Bot(display_handlers={name: invalid})
@@ -412,15 +412,141 @@ class ScoreboardTests(unittest.IsolatedAsyncioTestCase):
         async_close.close.assert_not_called()
 
     async def test_two_names_cannot_adopt_the_same_handler_twice(self):
-        shared = SimpleNamespace(snapshot=Mock(), subscribe=Mock(), wait_for_event=AsyncMock(), close=Mock())
-        self.configure_bot(display_handlers={"scoreboard": lambda *_: shared, "boss_bars": lambda *_: shared})
-        with self.assertRaisesRegex(TypeError, "independent handlers"):
+        for pair in (("scoreboard", "boss_bars"), ("scoreboard", "titles"), ("boss_bars", "titles")):
+            with self.subTest(pair=pair):
+                shared = SimpleNamespace(snapshot=Mock(), subscribe=Mock(), wait_for_event=AsyncMock(), close=Mock())
+                self.configure_bot(display_handlers={name: lambda *_: shared for name in pair})
+                spawned = []
+                self.bot.subscribe_spawns(spawned.append)
+                with self.assertRaisesRegex(TypeError, "independent handlers"):
+                    await self.join()
+                self.assertEqual(spawned, [])
+                shared.snapshot.assert_not_called()
+                shared.subscribe.assert_not_called()
+                shared.wait_for_event.assert_not_called()
+                shared.close.assert_called_once_with()
+                self.transport.close.assert_awaited_once()
+
+    async def check_titles_unavailable(self, message):
+        with self.assertRaisesRegex(RuntimeError, f"^{message}$"):
+            await self.bot.wait_for_title(timeout=0)
+        with self.assertRaisesRegex(RuntimeError, f"^{message}$"):
+            self.bot.subscribe_titles(lambda _: None)
+
+    async def test_disabled_titles_leave_raw_packets_and_other_displays_available(self):
+        for disabled in (False, None):
+            with self.subTest(disabled=disabled):
+                self.configure_bot(display_handlers={"titles": disabled})
+                await self.check_titles_unavailable("player has not joined")
+                await self.join(self.display("sidebar", "board"))
+                await self.check_titles_unavailable("titles are disabled")
+                self.assertEqual(self.bot.scoreboard.display_slots["sidebar"].objective_name, "board")
+                self.assertEqual(self.bot.boss_bars, ())
+                raw = self.bot.protocol.encode(self.binding.SetTitlePacket(title_text="Raw title"))
+                received = []
+                self.bot.packets.subscribe_raw(received.append)
+                await self.deliver(raw)
+                self.assertIn(raw, received)
+                await self.bot.close()
+                await self.check_titles_unavailable("player has not joined")
+
+    async def test_title_factory_delegates_to_a_fresh_handler_on_rejoin(self):
+        handlers = []
+        event = TitleEvent("actionbar", text="custom")
+
+        def factory(packets):
+            handler = SimpleNamespace(packets=packets, close=Mock(), wait_for_event=AsyncMock(return_value=event),
+                                      subscribe=Mock(return_value=Mock()))
+            handlers.append(handler)
+            return handler
+
+        self.configure_bot(display_handlers={"titles": factory})
+        for attempt in range(2):
             await self.join()
-        shared.snapshot.assert_not_called()
-        shared.subscribe.assert_not_called()
-        shared.wait_for_event.assert_not_called()
-        shared.close.assert_called_once_with()
-        self.transport.close.assert_awaited_once()
+            handler = handlers[attempt]
+            self.assertIs(handler.packets, self.bot.packets)
+            self.assertIs(await self.bot.wait_for_title(kind="actionbar", timeout=7), event)
+            handler.wait_for_event.assert_awaited_once_with(kind="actionbar", timeout=7)
+            callback = Mock()
+            self.assertIs(self.bot.subscribe_titles(callback, kind="title"), handler.subscribe.return_value)
+            handler.subscribe.assert_called_once_with(callback, kind="title")
+            await self.bot.close()
+            await self.bot.close()
+            handler.close.assert_called_once_with()
+            self.transport.close.assert_awaited_once()
+            await self.check_titles_unavailable("player has not joined")
+        self.assertEqual(len(handlers), 2)
+        self.assertIsNot(handlers[0].packets, handlers[1].packets)
+
+    async def test_invalid_title_handlers_close_synchronously_and_can_rejoin(self):
+        for invalid in (None, SimpleNamespace(close=Mock(), subscribe=Mock()),
+                        SimpleNamespace(close=Mock(), subscribe=AsyncMock(), wait_for_event=AsyncMock()),
+                        SimpleNamespace(close=AsyncMock(), subscribe=Mock(), wait_for_event=AsyncMock())):
+            with self.subTest(invalid=invalid):
+                valid = SimpleNamespace(close=Mock(), subscribe=Mock(), wait_for_event=AsyncMock())
+                self.configure_bot(display_handlers={"titles": Mock(side_effect=(invalid, valid))})
+                spawned = []
+                self.bot.subscribe_spawns(spawned.append)
+                with self.assertRaisesRegex(TypeError, "titles_factory must synchronously return"):
+                    await self.join()
+                self.assertEqual(spawned, [])
+                self.transport.close.assert_awaited_once()
+                await self.check_titles_unavailable("player has not joined")
+                await self.join()
+                self.assertEqual(spawned, ["initial"])
+                await self.bot.close()
+                valid.close.assert_called_once_with()
+                if invalid is not None:
+                    invalid.subscribe.assert_not_called()
+                    if isinstance(invalid.close, AsyncMock):
+                        invalid.close.assert_not_called()
+                    else:
+                        invalid.close.assert_called_once_with()
+
+    async def test_title_factory_cancellation_and_close_discard_before_spawn(self):
+        loop = asyncio.get_running_loop()
+        for abort in ("cancel", "close", "eager_close", "eager_alias"):
+            with self.subTest(abort=abort):
+                closed = []
+                boss = SimpleNamespace(snapshot=Mock(), wait_for_event=AsyncMock(), close=Mock(), subscribe=Mock())
+                titles = SimpleNamespace(wait_for_event=AsyncMock(), subscribe=Mock(), close=Mock())
+
+                def factory(packets):
+                    if abort == "cancel":
+                        asyncio.current_task().cancel("cancelled by title factory")
+                    else:
+                        closed.append(asyncio.create_task(self.bot.close()))
+                    return boss if abort == "eager_alias" else titles
+
+                options = {"titles": factory}
+                if abort == "eager_alias":
+                    options["boss_bars"] = lambda *_: boss
+                self.configure_bot(display_handlers=options)
+                spawns = []
+                self.bot.subscribe_spawns(spawns.append)
+                previous = loop.get_task_factory()
+                if abort.startswith("eager_"):
+                    loop.set_task_factory(asyncio.eager_task_factory)
+                try:
+                    if abort == "cancel":
+                        with self.assertRaisesRegex(asyncio.CancelledError, "cancelled by title factory"):
+                            await asyncio.create_task(self.join())
+                    elif abort == "eager_alias":
+                        with self.assertRaisesRegex(TypeError, "independent handlers"):
+                            await self.join()
+                    else:
+                        with self.assertRaisesRegex(ConnectionError, "player closed while joining"):
+                            await self.join()
+                finally:
+                    loop.set_task_factory(previous)
+                    await asyncio.gather(*closed)
+                self.assertEqual(spawns, [])
+                self.transport.close.assert_awaited_once()
+                if abort == "eager_alias":
+                    boss.close.assert_called_once_with()
+                else:
+                    titles.close.assert_called_once_with()
+                await self.check_titles_unavailable("player has not joined")
 
     async def test_cancellation_at_later_factory_closes_both_handlers_before_spawn(self):
         for backend in ("nethernet", "address"):

@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import Callable
 from copy import copy
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from bedrock_protocol import DecodeError, SetTitlePacket
 
@@ -56,6 +56,17 @@ class TitleEvent:
         if self.text_object:
             return _resolve_rawtext(self.text, locale, resource_pack_index)
         return self.text
+
+
+class TitlesHandler(Protocol):
+    """Title observations for one Bot connection."""
+
+    async def wait_for_event(self, *, kind: TitleKind | None, timeout: float) -> TitleEvent: ...
+    def subscribe(self, callback: Callable[[TitleEvent], None], *, kind: TitleKind | None) -> Callable[[], None]: ...
+    def close(self) -> None: ...
+
+
+type TitlesFactory = Callable[[PacketConnection], TitlesHandler]
 
 
 def _title_event(packet: SetTitlePacket) -> TitleEvent | None:
