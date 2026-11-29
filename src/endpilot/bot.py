@@ -1691,7 +1691,7 @@ class Bot:
         """
         if self._blocks is None:
             raise RuntimeError("player has not joined")
-        return self._blocks.raycast_block(max_distance)
+        return self._blocks._raycast_public_view(self._blocks.movement.raycast_pose, max_distance)
 
     def estimate_sourceless_explosion_damage(
         self, center: tuple[float, float, float], radius: float, *,
@@ -1727,7 +1727,7 @@ class Bot:
         blocks, entities = self._blocks, self._entities
         if blocks is None or entities is None:
             raise RuntimeError("player has not joined")
-        return blocks._raycast_view(entities.player_view_pose(runtime_id), max_distance)
+        return blocks._raycast_public_view(entities.player_view_pose(runtime_id), max_distance)
 
     def raycast_entity_view(self, runtime_id: int, *, max_distance: float = 5.0) -> BlockRaycastResult:
         """Trace the last observed view of a visible remote player or supported animal.
@@ -1744,7 +1744,7 @@ class Bot:
         blocks, entities = self._blocks, self._entities
         if blocks is None or entities is None:
             raise RuntimeError("player has not joined")
-        return blocks._raycast_view(entities.entity_view_pose(runtime_id), max_distance)
+        return blocks._raycast_public_view(entities.entity_view_pose(runtime_id), max_distance)
 
     def raycast_block_towards(
         self, point: tuple[float, float, float], *, max_distance: float = 5.0,
@@ -1755,7 +1755,7 @@ class Bot:
         """
         if self._blocks is None:
             raise RuntimeError("player has not joined")
-        return self._blocks.raycast_block_towards(point, max_distance)
+        return self._blocks._raycast_public_towards(point, max_distance)
 
     def column_coverage(self, column: tuple[int, int]) -> ColumnCoverage:
         """Read current coverage for one integer (chunk x, chunk z) without sending a packet."""

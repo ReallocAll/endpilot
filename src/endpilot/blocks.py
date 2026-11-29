@@ -38,6 +38,8 @@ _ORDINARY_FLUID_BLOCKS = frozenset({
     "minecraft:water", "minecraft:flowing_water", "minecraft:lava", "minecraft:flowing_lava",
 })
 _CREATIVE_MINING_OBSERVATION_TIMEOUT = 15
+# Pinned vanilla oak-door outline thickness, confirmed by stock ray hits on the high sides.
+_OAK_DOOR_OUTLINE_THICKNESS = 0.1825
 # Inclusive lower and exclusive upper section indices for vanilla dimensions.
 _VANILLA_SECTION_RANGES = {0: (-4, 20), 1: (0, 8), 2: (0, 16)}
 # Bedrock r26_u6 palette indices and collision boxes checked against vanilla explosion exposure.
@@ -1102,6 +1104,51 @@ class Blocks:
             return (), False
         state = self._vanilla_state(observation.runtime_id)
         return (None, True) if state is None else (state.outline, state.unresolved_overhang)
+
+    def _public_raycast_outline_at(self, position: tuple[int, int, int]) -> OutlineObservation:
+        outline = self._outline_at(position)
+        if outline != (None, False) or self._custom_blocks:
+            return outline
+        block = self.observed_block(position)
+        state = None if block is None else self._vanilla_state(block.runtime_id)
+        if state is None or state.name != "minecraft:wooden_door":
+            return outline
+        half = _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids)
+        x, y, z = position
+        other_position = (x, y - 1 if half["upper_block_bit"] else y + 1, z)
+        other = self.observed_block_state(other_position)
+        if other is None or other.name != state.name:
+            return outline
+        lower, upper = (other.properties, half) if half["upper_block_bit"] else (half, other.properties)
+        facing = lower["minecraft:cardinal_direction"]
+        if lower["upper_block_bit"] or not upper["upper_block_bit"] or upper["minecraft:cardinal_direction"] != facing:
+            return outline
+
+        east_west = facing in ("east", "west")
+        if lower["open_bit"]:
+            axis = 0 if east_west else 2
+            low_side = (facing in ("east", "south")) != bool(upper["door_hinge_bit"])
+        else:
+            axis = 2 if east_west else 0
+            low_side = facing in ("south", "west")
+        box = list(_UNIT_BOX)
+        if low_side:
+            box[axis + 3] = _OAK_DOOR_OUTLINE_THICKNESS
+        else:
+            box[axis] = 1 - _OAK_DOOR_OUTLINE_THICKNESS
+        return tuple(box), False
+
+    def _raycast_public_view(
+        self, pose: tuple[tuple[float, float, float] | None, tuple[float, float]] | None, max_distance: float,
+    ) -> BlockRaycastResult:
+        eye, rotation = (None, (0.0, 0.0)) if pose is None else pose
+        return trace_blocks(eye, rotation, dimension_id=self.dimension_id,
+                            max_distance=max_distance, outline_at=self._public_raycast_outline_at)
+
+    def _raycast_public_towards(self, point: tuple[float, float, float], max_distance: float) -> BlockRaycastResult:
+        eye, _ = self.movement.raycast_pose
+        return trace_blocks_towards(eye, point, dimension_id=self.dimension_id,
+                                    max_distance=max_distance, outline_at=self._public_raycast_outline_at)
 
     def _explosion_collision_at(
         self, position: tuple[int, int, int],

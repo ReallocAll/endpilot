@@ -135,6 +135,77 @@ class BlockRaycastTests(unittest.IsolatedAsyncioTestCase):
                     self.move((-14.5, 221.96, -8.5))
                     self.assertEqual(self.bot.raycast_block_towards((-11.5, 221.96, -8.5)).status, "miss")
 
+    async def test_paired_oak_door_selection_in_both_id_modes(self):
+        # Stock BDS first hits at the low, center and high lanes on +X and +Z.
+        cases = (
+            ("north", 0, (1424728638, 1649868947, 2480035209), (7402, 7406, 7410), "DDD SSD", "SSD DDD"),
+            ("north", 1, (1424728638, 1649868947, 3755645596), (7402, 7406, 7426), "DDD SSD", "DSS DDD"),
+            ("south", 0, (650702320, 2693415357, 1706008891), (7400, 7404, 7408), "DDD DSS", "DSS DDD"),
+            ("south", 1, (650702320, 2693415357, 4138541774), (7400, 7404, 7424), "DDD DSS", "SSD DDD"),
+            ("east", 0, (2818213227, 2640321750, 1762906656), (7403, 7407, 7411), "SSD DDD", "DDD DSS"),
+            ("east", 1, (2818213227, 2640321750, 673026855), (7403, 7407, 7427), "SSD DDD", "DDD SSD"),
+            ("west", 0, (3654233977, 3072172284, 2598927406), (7401, 7405, 7409), "DSS DDD", "DDD SSD"),
+            ("west", 1, (3654233977, 3072172284, 601105893), (7401, 7405, 7425), "DSS DDD", "DDD DSS"),
+        )
+        lower, upper = (-13, 220, -9), (-13, 221, -9)
+        for hashed, stone in ((True, 2150698529), (False, 17896)):
+            self.blocks.hashed_runtime_ids = hashed
+            self.air_section()
+            for height in (220, 221):
+                self.update((-11, height, -9), stone)
+                self.update((-13, height, -7), stone)
+            for facing, hinge, hashes, sequential, closed_hits, open_hits in cases:
+                closed, opened, top = hashes if hashed else sequential
+                self.update(upper, top)
+                for state, hit_groups in ((closed, closed_hits), (opened, open_hits)):
+                    self.update(lower, state)
+                    for door in (lower, upper):
+                        x, y, z = door
+                        for axis, face, hits in zip((0, 2), (4, 2), hit_groups.split(), strict=True):
+                            for lane, expected in zip((.09375, .5, .90625), hits, strict=True):
+                                with self.subTest(hashed=hashed, facing=facing, hinge=hinge, state=state,
+                                                  door=door, axis=axis, lane=lane):
+                                    eye = (x - 1.5, y + .5, z + lane) if axis == 0 else (x + lane, y + .5, z - 1.5)
+                                    backdrop = (x + 2, y, z) if axis == 0 else (x, y, z + 2)
+                                    point = (x + 2, y + .5, z + lane) if axis == 0 else (x + lane, y + .5, z + 2)
+                                    self.move(eye)
+                                    await self.bot.look_at(point)
+                                    for hit in (self.bot.raycast_block(), self.bot.raycast_block_towards(point)):
+                                        self.assertEqual((hit.status, hit.position, hit.face),
+                                                         ("hit", door if expected == "D" else backdrop, face))
+
+    async def test_oak_door_requires_a_current_matching_pair_on_a_verified_palette(self):
+        lower, upper = (-13, 220, -9), (-13, 221, -9)
+        ahead = (-11.5, 221.5, -8.5)
+        self.air_section()
+        self.move((-14.5, 220.5, -8.5))
+        self.update(lower, 1424728638)
+        self.assertEqual(self.bot.raycast_block_towards((-11.5, 220.5, -8.5)), BlockRaycastResult("unknown", 0, lower))
+        self.air_section()
+        self.move((-14.5, 221.5, -8.5))
+        await self.bot.look_at(ahead)
+        self.update(upper, 2480035209)  # North, upper, hinge 0.
+        unknown = BlockRaycastResult("unknown", 0, upper)
+        self.assertEqual(self.bot.raycast_block(), unknown)
+        for wrong in (2480035209, 650702320, 4093841938, 2150698529, 0xFFFFFFFE):
+            # Wrong half, facing or material, then an unresolved ID.
+            self.update(lower, wrong)
+            self.assertEqual(self.bot.raycast_block_towards(ahead).status, "unknown")
+        self.update(lower, 1424728638)  # North, closed lower.
+        hit = self.bot.raycast_block()
+        self.assertEqual((hit.status, hit.position, hit.face), ("hit", upper, 4))
+        self.assertAlmostEqual(hit.click_pos[0], .8175)
+        self.assertAlmostEqual(hit.distance, 2.3175)
+        self.assertEqual(self.blocks.raycast_block(5), unknown)
+        self.assertEqual(self.blocks.raycast_block_towards(ahead, 5), unknown)
+        self.assertIsNone(self.bot.observed_block_collision_boxes(upper))
+        self.blocks._custom_blocks = True
+        self.assertEqual(self.bot.raycast_block(), unknown)
+        self.blocks._custom_blocks = False
+        self.assertEqual(self.bot.raycast_block(), hit)
+        self.deliver(self.b.ChangeDimensionPacket(dimension_id=1))
+        self.assertEqual(self.bot.raycast_block(), BlockRaycastResult("unknown", 1))
+
     async def test_pending_pose_and_unknown_neighbors_are_conservative(self):
         self.assertEqual(self.bot.raycast_block(), BlockRaycastResult("unknown", 0))
         self.move((-14.5, 221.5, -8.5))

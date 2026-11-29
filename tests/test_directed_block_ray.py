@@ -61,6 +61,33 @@ class DirectedBlockRayTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(entities.close)
         return entities
 
+    async def test_remote_player_and_entity_views_trace_the_updated_door_pair(self):
+        self.prepare()
+        self.track_entities()
+        b = self.b
+        flags = b.SynchedActorData.CopyableDataList(data=[
+            b.DataItemEntry(id=word, payload=b.DataItemInt64Payload(value=0)) for word in (0, 92)
+        ])
+        self.deliver(b.AddPlayerPacket(
+            runtime_id=8, uuid=UUID(int=108), name="Observer",
+            pos=b.Vec3(x=-14.5, y=220, z=-8.5), rot=b.Vec2(x=0, y=-90), y_head_rot=-90,
+            unpack=flags, abilities_data=b.SerializedAbilitiesData(target_player=108),
+        ))
+        lower, upper = (-13, 220, -9), (-13, 221, -9)
+        self.update(upper, 2480035209)  # North, upper, hinge 0.
+        unknown = BlockRaycastResult("unknown", 0, upper)
+        self.assertEqual(self.bot.raycast_player_view(8), unknown)
+        self.assertEqual(self.bot.raycast_entity_view(8), unknown)
+        self.update(lower, 1424728638)
+        hit = self.bot.raycast_player_view(8)
+        self.assertEqual((hit.status, hit.position, hit.face), ("hit", upper, 4))
+        self.assertAlmostEqual(hit.click_pos[0], .8175)
+        self.assertEqual(self.bot.raycast_entity_view(8), hit)
+        self.update(lower, 1649868947)
+        hit = self.bot.raycast_player_view(8)
+        self.assertEqual((hit.status, hit.position, hit.face), ("hit", self.BARREL, 4))
+        self.assertEqual(self.bot.raycast_entity_view(8), hit)
+
     async def test_remote_view_waits_for_ground_after_unlisted_rider_unlinks(self):
         self.prepare()
         b = self.b
