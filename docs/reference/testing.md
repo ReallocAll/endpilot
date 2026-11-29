@@ -250,6 +250,10 @@ faces `2` through `5` on stone. An unsupported face or surface fails the
 precondition before submission. The face must be an integer from `0` through
 `5`. Booleans, floats, and out-of-range values raise `ValueError`.
 
+Creative on protocol 2225 supports cow spawn eggs and armor stands on a
+`minecraft:stone` top face. The same observed clearance and selected stack
+checks apply. The placements in the table below otherwise describe Survival.
+
 | Held item | Observed block | Local click point | Matching `AddActorPacket` |
 | --- | --- | --- | --- |
 | Plain watercraft below | Source water | `(0.5, 0.875, 0.5)` | `minecraft:boat` with the hull's integer `VARIANT` |
@@ -363,14 +367,26 @@ observed both a matching new spawn and a one-item decrease in the original
 selected slot after sending. These are independent server observations with
 no request ID linking them to the click.
 
+In Creative, `creative_observations_complete` means the SDK observed both a
+matching new spawn and a full main inventory packet describing the original
+selected slot after the send. The reported stack matches every field of the
+submitted stack, including the network ID and item data. The result stores
+the received description in `unchanged_stack_report` and leaves
+`inventory_change` empty. These observations can arrive in either order.
+Before sending, a newer report from the player's own main hand can disqualify
+the selected inventory stack. A fresh inventory report can restore it.
+
 The timeout covers position synchronization, submission, and observations.
 The result preserves either observation on timeout, dimension change, or
-disconnect. If the caller cancels after the action starts, the original
+disconnect. An effective game mode change ends a submitted Creative call
+with `game_mode_changed` and preserves observations already received.
+If the caller cancels after the action starts, the original
 `CancelledError` carries the partial result in `placement_progress`.
 [Placement tests](../../tests/test_placement.py)
 
 Call `bot.subscribe_entity_placement_completions(callback)` in a joined
-session to observe complete local `place_entity` and `place_oak_boat` calls.
+session to observe complete local Survival calls to `place_entity` and
+`place_oak_boat`. Pass `include_creative=True` to also receive Creative results.
 The synchronous callback receives the same immutable result once, immediately
 before the call returns. `place_oak_boat` still delivers a `BoatPlacementResult`.
 Call the returned function to unsubscribe. Registrations also expire when the
@@ -391,9 +407,11 @@ position. Use `place_entity` to require the oak `VARIANT` on that spawn.
 Connect a resident player over stdio and start an async `main(bot, ...)` with
 `run_script`. The worker's `bot` supports `await bot.place_entity(position)`,
 `await bot.place_oak_boat(position)`, and
-`bot.subscribe_entity_placement_completions(callback)`. Use `observe_script`
-to read the script result. The action reply and subscription callback receive
-separate snapshots with the placement reason, spawn and inventory observations.
+`bot.subscribe_entity_placement_completions(callback, include_creative=True)`.
+Omit `include_creative` to receive only Survival completions. Use
+`observe_script` to read the script result. The action reply and subscription
+callback receive separate snapshots with the placement reason, spawn and
+inventory observations, including `unchanged_stack_report` when available.
 Snapshot fields are accessible by attribute. Nested item snapshots expose
 the session item name, hex string and local bytes view.
 [Item snapshots in MCP scripts](items.md#read-item-snapshots-in-mcp-scripts)

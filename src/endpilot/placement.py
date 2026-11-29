@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Callable, Coroutine
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import product
 from math import isclose, isfinite
 from typing import Literal
@@ -11,14 +11,14 @@ from .blocks import FACE_OFFSETS, BlockChange, BlockStateObservation, Blocks
 from .containers import Containers
 from .creative_inventory import CreativeInventory
 from .entities import Entities, EntitySpawn
-from .inventory import HeldItemStack, InventorySlotChange, _MAIN_INVENTORY_SIZE
+from .inventory import HeldItemStack, InventorySlotChange, _MAIN_INVENTORY_SIZE, _stack_snapshot
 from .item_registry import ItemRegistrySnapshot
 from .protocol import RawPacket
 
 
 _PlacementReason = Literal[
     "observations_complete", "timed_out", "precondition_failed", "dimension_changed",
-    "disconnected", "send_failed", "cancelled",
+    "disconnected", "send_failed", "cancelled", "creative_observations_complete", "game_mode_changed",
 ]
 
 _WATERCRAFT = {
@@ -165,6 +165,7 @@ class EntityPlacementResult:
     reason: _PlacementReason
     spawn: EntitySpawn | None
     inventory_change: PlacementInventoryChange | None
+    unchanged_stack_report: HeldItemStack | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -602,25 +603,39 @@ async def observe_entity_placement[Result: EntityPlacementResult](
     spawn = None
     inventory_change = None
     inventory_baseline = None
+    unchanged_stack_report = None
 
     def result(reason: _PlacementReason) -> Result:
-        return result_type(dimension, position, slot, submitted, reason, spawn, inventory_change)
+        return result_type(dimension, position, slot, submitted, reason, spawn, inventory_change,
+                           unchanged_stack_report=unchanged_stack_report)
 
     def registry_name(item_id: int) -> str | None:
         registry = get_item_registry()
         return None if registry is None else registry.name_for_id(item_id)
 
+    def creative_stack_is_current() -> bool:
+        return (inventory._known_main_transfer_slot(slot) is not None
+                and inventory._main_slot_agrees_with_equipment(slot, before))
+
     if blocks._closed or packets._reader_end_result()[0]:
         return result("disconnected")
     if movement._changing_dimension:
         return result("dimension_changed")
-    if (creative.game_mode != binding.GameType.SURVIVAL
+    mode = creative.game_mode
+    in_creative = mode == binding.GameType.CREATIVE
+    if (mode not in (binding.GameType.SURVIVAL, binding.GameType.CREATIVE)
         or before is None or before.item_id == 0 or before.count <= 0 or held.predicted_count is not None):
         return result("precondition_failed")
 
     item_name = registry_name(before.item_id)
+    legacy_oak_boat = result_type is BoatPlacementResult
+    if in_creative and (packets.protocol.number != 2225 or legacy_oak_boat or face != 1
+                        or item_name not in ("minecraft:cow_spawn_egg", "minecraft:armor_stand")
+                        or not creative_stack_is_current()):
+        return result("precondition_failed")
+    mode_generation = creative._game_mode_generation if in_creative else None
     egg_actor = _SPAWN_EGGS.get(item_name)
-    egg_surfaces = _EGG_TOP_SURFACES if egg_actor is not None and face == 1 else ("minecraft:stone",)
+    egg_surfaces = _EGG_TOP_SURFACES if not in_creative and egg_actor is not None and face == 1 else ("minecraft:stone",)
     tall_egg_radius = None
     fish_actor = None
     if egg_actor is None and face == 1 and packets.protocol.number == 2225:
@@ -629,7 +644,6 @@ async def observe_entity_placement[Result: EntityPlacementResult](
         else:
             fish_actor = _FISH_STONE_TOP_SPAWN_EGGS_2225.get(item_name)
             egg_actor = fish_actor or _STONE_TOP_SPAWN_EGGS_2225.get(item_name)
-    legacy_oak_boat = result_type is BoatPlacementResult
     if legacy_oak_boat and item_name != "minecraft:oak_boat":
         return result("precondition_failed")
     if face == 0 or (face != 1 and egg_actor is None):
@@ -710,6 +724,17 @@ async def observe_entity_placement[Result: EntityPlacementResult](
         if not finished.done():
             finished.set_result(reason)
 
+    def on_mode_change(_mode) -> None:
+        finish("precondition_failed" if submitted is False else "game_mode_changed")
+
+    def finish_if_observed() -> None:
+        if spawn is None:
+            return
+        if unchanged_stack_report is not None:
+            finish("creative_observations_complete")
+        elif inventory_change is not None:
+            finish("observations_complete")
+
     def matches_variant(actor) -> bool:
         if variant is None:
             return True
@@ -726,15 +751,22 @@ async def observe_entity_placement[Result: EntityPlacementResult](
             and _item_identity(change.before) == _item_identity(inventory_baseline)
             and _one_item_decrease(change.before, change.after)):
             inventory_change = PlacementInventoryChange(change.before, change.after)
-            if spawn is not None:
-                finish("observations_complete")
+            finish_if_observed()
 
     def on_packet(raw: RawPacket) -> None:
-        nonlocal spawn
+        nonlocal spawn, unchanged_stack_report
         if raw.packet_id == binding.ChangeDimensionPacket.ID:
             finish("dimension_changed")
         elif raw.packet_id == binding.DisconnectPacket.ID:
             finish("disconnected")
+        elif (in_creative and submitted is True and not finished.done() and unchanged_stack_report is None
+              and raw.packet_id == binding.InventoryContentPacket.ID):
+            packet = packets.protocol.decode(raw)
+            if packet.inventory_id == binding.ContainerID.INVENTORY and len(packet.slots) == _MAIN_INVENTORY_SIZE:
+                stack = _stack_snapshot(packet.slots[slot])
+                if stack == before:
+                    unchanged_stack_report = stack
+                    finish_if_observed()
         elif raw.packet_id == binding.AddActorPacket.ID and not finished.done() and spawn is None:
             actor = packets.protocol.decode(raw)
             entity_id = int(actor.entity_id)
@@ -748,8 +780,7 @@ async def observe_entity_placement[Result: EntityPlacementResult](
                                        for actual, expected in zip(location, world_spawn))
                 if matches_position and matches_variant(actor):
                     spawn = EntitySpawn(entity_id, int(actor.runtime_id), actor.actor_type, location)
-                    if inventory_change is not None:
-                        finish("observations_complete")
+                    finish_if_observed()
 
     def before_send() -> None:
         nonlocal submitted
@@ -758,7 +789,9 @@ async def observe_entity_placement[Result: EntityPlacementResult](
         if blocks._closed:
             finish("disconnected")
         current = inventory.held_item
-        if (finished.done() or creative.game_mode != binding.GameType.SURVIVAL
+        if (finished.done() or creative.game_mode != mode
+            or (in_creative and (creative._game_mode_generation is not mode_generation
+                                 or not creative_stack_is_current()))
             or inventory.selection_revision != selection_revision
             or current.slot != slot or current.observed_item != before or current.predicted_count is not None
             or registry_name(before.item_id) != item_name or blocks.observed_block_state(position) != clicked
@@ -784,18 +817,22 @@ async def observe_entity_placement[Result: EntityPlacementResult](
             if packets._reader_end_result()[0]:
                 return "disconnected"
             raise
-        observed = inventory._observed_stack(slot)
-        if observed is not None and observed.count > 0 and _item_identity(observed) == _item_identity(before):
-            inventory_baseline = observed
+        if not in_creative:
+            observed = inventory._observed_stack(slot)
+            if observed is not None and observed.count > 0 and _item_identity(observed) == _item_identity(before):
+                inventory_baseline = observed
         submitted = True
         return None
 
-    try:
-        unsubscribe_inventory = inventory.subscribe_inventory_changes(on_inventory, slot=slot)
-    except ConnectionError:
-        return result("disconnected")
+    if in_creative:
+        unsubscribe_evidence = creative.subscribe_game_mode(on_mode_change)
+    else:
+        try:
+            unsubscribe_evidence = inventory.subscribe_inventory_changes(on_inventory, slot=slot)
+        except ConnectionError:
+            return result("disconnected")
     unsubscribe_packet = packets.subscribe_raw(on_packet)
     unsubscribe_end = packets.subscribe_reader_end(lambda _cause: finish("disconnected"))
     return await _wait_for_placement(
-        submit(), finished, timeout, result, unsubscribe_inventory, unsubscribe_packet, unsubscribe_end,
+        submit(), finished, timeout, result, unsubscribe_evidence, unsubscribe_packet, unsubscribe_end,
     )

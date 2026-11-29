@@ -15,6 +15,7 @@ from endpilot.block_data import lookup_vanilla_block_state
 from endpilot.blocks import BlockStateObservation, Blocks, HASHED_AIR_RUNTIME_ID
 from endpilot.compression import PacketConnection
 from endpilot.containers import Containers
+from endpilot.creative_inventory import CreativeInventory
 from endpilot.entities import Entities, EntitySpawn
 from endpilot.inventory import Inventory
 from endpilot.login import JoinSession
@@ -1570,3 +1571,274 @@ class EntityPlacementTests(_EntityPlacementHarness):
         self.assertFalse(pending.done())
         await self.deliver(self.spawn_with_variant(-102, b.DataItemIntPayload(value=7), actor_type=chest_boat))
         self.assert_entity_placement_completed(await pending, EntitySpawn(-102, 102, chest_boat, BOAT_POSITION))
+
+
+class CreativeEntityPlacementTests(_EntityPlacementHarness):
+    CENTER = (SUPPORT[0] + .5, SUPPORT[1] + 1, SUPPORT[2] + .5)
+    HEAD = (SUPPORT[0], SUPPORT[1] + 2, SUPPORT[2])
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.creative = self.bot._creative = CreativeInventory(
+            self.packets, self.inventory, self.containers, 7, {},
+            (self.b.StartGamePacket(entity_game_type=self.b.GameType.CREATIVE),),
+        )
+        self.addCleanup(self.creative.close)
+        self.subscribers = tuple(map(tuple, (
+            self.inventory._slot_observers, self.packets._subscribers, self.packets._reader_end_subscribers,
+        )))
+        self.creative_completions = []
+        self.bot.subscribe_entity_placement_completions(self.creative_completions.append, include_creative=True)
+        await self.prepare()
+
+    def report(self, *, size=36, container="INVENTORY", **changes):
+        b = self.b
+        fields = dict(id=BOAT_ITEM, stack_size=2, net_id_variant=21, aux_value=0,
+                      block_runtime_id=0, user_data_buffer=bytes(10))
+        fields.update(changes)
+        slots = [b.SerializedNetworkItemStackDescriptor()] * size
+        if len(slots) > BOAT_SLOT:
+            slots[BOAT_SLOT] = b.SerializedNetworkItemStackDescriptor(**fields)
+        return b.InventoryContentPacket(inventory_id=b.ContainerID[container], slots=slots)
+
+    async def prepare(self, item="minecraft:cow_spawn_egg"):
+        await self.deliver(self.registry_packet(item), self.report(), self.select(BOAT_SLOT),
+                           self.block(SUPPORT, STONE), self.block(TARGET), self.block(self.HEAD),
+                           *(self.block(cell, layer=1) for cell in (SUPPORT, TARGET, self.HEAD)))
+
+    def place(self, *, face=1, timeout=.6):
+        return self.bot.place_entity(SUPPORT, face=face, timeout=timeout)
+
+    def born(self, entity=-80, *, actor="minecraft:cow"):
+        return self.spawn(entity, position=self.CENTER, actor_type=actor)
+
+    def mode(self, name):
+        return self.b.SetPlayerGameTypePacket(player_game_type=self.b.GameType[name])
+
+    def assert_partial(self, result, reason, *, spawn=False, report=False, submitted=True):
+        self.assertEqual((result.reason, result.submitted), (reason, submitted))
+        self.assertEqual(result.spawn is not None, spawn)
+        self.assertEqual(result.unchanged_stack_report is not None, report)
+        self.assertIsNone(result.inventory_change)
+
+    def assert_creative_cleanup(self):
+        self.assert_observers_restored()
+        self.assertFalse(self.creative._game_mode_observers)
+
+    async def test_creative_observations_complete_in_either_order_for_both_items(self):
+        initial = self.inventory.held_item.observed_item
+        for ix, (actor, spawn_first) in enumerate((("minecraft:cow", True), ("minecraft:armor_stand", False))):
+            with self.subTest(actor=actor):
+                if ix:
+                    await self.prepare(actor)
+                self.wire.sent.clear()
+                pending = await self.arm_click(self.place())
+                self.assertFalse(self.inventory._slot_observers)
+                click, = self.wire.sent
+                tx = click.variant_transaction
+                self.assertEqual((tx.face, tx.slot, tx.target_block_id), (1, BOAT_SLOT, STONE))
+                self.assertEqual((tx.click_pos.x, tx.click_pos.y, tx.click_pos.z), (.5, 1., .5))
+                self.assertEqual((tx.item.stack_size, tx.item.net_id_variant), (2, 21))
+                spawn, report = self.born(-80 - ix, actor=actor), self.report()
+                first, second = (spawn, report) if spawn_first else (report, spawn)
+                await self.deliver(first)
+                self.assertFalse(pending.done())
+                self.assertEqual(len(self.creative_completions), ix)
+                await self.deliver(second, second)
+                result = await pending
+                self.assert_partial(result, "creative_observations_complete", spawn=True, report=True)
+                self.assertEqual(result.unchanged_stack_report, initial)
+                self.assertIsNot(result.unchanged_stack_report, initial)
+                self.assertIs(self.creative_completions[ix], result)
+                self.assertEqual(len(self.creative_completions), ix + 1)
+                self.assertEqual(self.completions, [])
+                self.assertEqual(len(self.wire.sent), 1)
+                self.assert_creative_cleanup()
+
+    async def test_creative_report_requires_the_full_primary_inventory_packet_and_stack(self):
+        pending = await self.arm_click(self.place(timeout=.15))
+        await self.deliver(self.born(), self.boat_slot(2), self.report(size=9),
+                           self.report(container="ARMOR"), self.report(net_id_variant=22),
+                           self.report(aux_value=1), self.report(block_runtime_id=1),
+                           self.report(user_data_buffer=bytes(11)), self.report(stack_size=1))
+        result = await pending
+        self.assert_partial(result, "timed_out", spawn=True)
+        await self.deliver(self.report())
+        self.assertEqual(self.creative_completions, [])
+        self.assert_creative_cleanup()
+
+    async def test_creative_report_only_progress_survives_timeout_and_cancellation(self):
+        pending = await self.arm_click(self.place(timeout=.10))
+        await self.deliver(self.report())
+        self.assert_partial(await pending, "timed_out", report=True)
+        self.assert_creative_cleanup()
+
+        pending = await self.arm_click(self.place())
+        await self.deliver(self.report())
+        pending.cancel("stop place")
+        with self.assertRaisesRegex(asyncio.CancelledError, "stop place") as caught:
+            await pending
+        self.assert_partial(caught.exception.placement_progress, "cancelled", report=True)
+        self.assertEqual(self.creative_completions, [])
+        self.assert_creative_cleanup()
+
+    async def test_creative_mode_round_trip_after_submit_preserves_only_earlier_observations(self):
+        for report_first in (False, True):
+            with self.subTest(report_first=report_first):
+                pending = await self.arm_click(self.place())
+                own = self.born(-91 - int(report_first))
+                relevant, later = (self.report(), own) if report_first else (own, self.report())
+                await self.deliver(relevant, self.mode("CREATIVE"), self.b.UpdatePlayerGameTypePacket(
+                    target_player=19, player_game_type=self.b.GameType.SURVIVAL,
+                ))
+                self.assertFalse(pending.done())
+                await self.deliver(self.mode("SURVIVAL"), self.mode("CREATIVE"), later)
+                self.assert_partial(await pending, "game_mode_changed", spawn=not report_first, report=report_first)
+                self.assertEqual(self.creative_completions, [])
+                self.assert_creative_cleanup()
+
+    async def test_creative_mode_and_original_input_are_rechecked_before_write(self):
+        corrections = (
+            (self.mode("SURVIVAL"), self.mode("CREATIVE")),
+            (self.select(2), self.select(BOAT_SLOT)),
+            (self.report(net_id_variant=19),),
+            (self.block(self.HEAD, STONE, layer=1),),
+        )
+        for packets in corrections:
+            with self.subTest(packets=packets):
+                await self.prepare()
+
+                async def wait(*, timeout):
+                    await self.deliver(*packets)
+
+                self.movement.wait_for_position_sync.side_effect = wait
+                self.assert_partial(await self.place(), "precondition_failed", submitted=False)
+                self.assertEqual(self.wire.sent, [])
+                self.assert_creative_cleanup()
+
+    async def test_creative_uses_fresh_main_hand_observations_at_admission_and_write(self):
+        b = self.b
+
+        def empty_hand(runtime_id):
+            return b.MobEquipmentPacket(
+                runtime_id=runtime_id, container_id=b.ContainerID.INVENTORY, slot=BOAT_SLOT,
+                selected_slot=BOAT_SLOT, item=b.SerializedNetworkItemStackDescriptor(),
+            )
+
+        before = self.inventory.held_item.observed_item
+        await self.deliver(empty_hand(7))
+        self.assertEqual(self.inventory.held_item.observed_item, before)
+        self.assert_partial(await self.place(), "precondition_failed", submitted=False)
+        self.movement.wait_for_position_sync.assert_not_awaited()
+        self.assertEqual(self.wire.sent, [])
+
+        await self.deliver(self.report())
+
+        async def sync(*, timeout):
+            await self.deliver(empty_hand(7))
+
+        self.movement.wait_for_position_sync.side_effect = sync
+        self.assert_partial(await self.place(), "precondition_failed", submitted=False)
+        self.movement.wait_for_position_sync.assert_awaited_once()
+        self.assertEqual(self.wire.sent, [])
+        self.assert_creative_cleanup()
+
+        await self.deliver(self.report())
+
+        async def sync_with_peer(*, timeout):
+            await self.deliver(empty_hand(17))
+
+        self.movement.wait_for_position_sync.side_effect = sync_with_peer
+        pending = await self.arm_click(self.place())
+        click, = self.wire.sent
+        self.assertEqual(click.variant_transaction.item.stack_size, 2)
+        await self.deliver(self.born(), self.report())
+        result = await pending
+        self.assert_partial(result, "creative_observations_complete", spawn=True, report=True)
+        self.assertEqual(result.unchanged_stack_report, before)
+        self.assertEqual(self.creative_completions, [result])
+        self.assertEqual(self.completions, [])
+        self.assert_creative_cleanup()
+
+    async def test_creative_finishes_at_reader_boundaries_and_keeps_the_report(self):
+        for end in (self.b.ChangeDimensionPacket(dimension_id=1), self.b.DisconnectPacket()):
+            with self.subTest(end=type(end).__name__):
+                await self.prepare()
+                pending = await self.arm_click(self.place())
+                await self.deliver(self.report(), end, self.born())
+                reason = "disconnected" if isinstance(end, self.b.DisconnectPacket) else "dimension_changed"
+                self.assert_partial(await pending, reason, report=True)
+                self.assertEqual(self.creative_completions, [])
+                if reason == "disconnected":
+                    self.assertFalse(self.inventory._slot_observers)
+                    self.assertFalse(self.creative._game_mode_observers)
+                    self.assertTrue(set(self.packets._subscribers).issubset(self.subscribers[1]))
+                    self.assertTrue(set(self.packets._reader_end_subscribers).issubset(self.subscribers[2]))
+                else:
+                    self.assert_creative_cleanup()
+
+    async def test_creative_observations_during_unconfirmed_write_are_not_reused(self):
+        stale = self.born()
+
+        async def during_write():
+            await self.deliver(self.report(), stale)
+
+        self.wire.before_send = during_write
+        pending = await self.arm_click(self.place())
+        await self.deliver(stale, self.born(-81))
+        self.assertFalse(pending.done())
+        await self.deliver(self.report())
+        result = await pending
+        self.assert_partial(result, "creative_observations_complete", spawn=True, report=True)
+        self.assertEqual(result.spawn.entity_id, -81)
+        self.assertEqual(len(self.wire.sent), 1)
+        self.assert_creative_cleanup()
+
+    async def test_creative_rejects_other_goods_surfaces_protocols_and_legacy_boat(self):
+        self.assert_partial(await self.place(face=5), "precondition_failed", submitted=False)
+        await self.deliver(self.block(SUPPORT, lookup_vanilla_block_state(vanilla_state_tag("minecraft:dirt", {}))[1]))
+        self.assert_partial(await self.place(), "precondition_failed", submitted=False)
+        await self.prepare("minecraft:pig_spawn_egg")
+        self.assert_partial(await self.place(), "precondition_failed", submitted=False)
+        await self.prepare("minecraft:oak_boat")
+        self.assert_partial(await self.place_boat(), "precondition_failed", submitted=False)
+        await self.prepare()
+        with patch.object(self.bot.protocol, "number", 2193):
+            self.assert_partial(await self.place(), "precondition_failed", submitted=False)
+        self.assertEqual(self.wire.sent, [])
+        self.assert_creative_cleanup()
+
+    async def test_creative_concurrent_calls_may_share_observations_and_emit_once_each(self):
+        first = await self.arm_click(self.place())
+        second = await self.arm_click(self.place())
+        received = self.born()
+        await self.deliver(self.report(), received, received)
+        a, b = await asyncio.gather(first, second)
+        self.assert_partial(a, "creative_observations_complete", spawn=True, report=True)
+        self.assertEqual(a, b)
+        self.assertIsNot(a, b)
+        self.assertCountEqual(map(id, self.creative_completions), (id(a), id(b)))
+        self.assertEqual(self.completions, [])
+        self.assertEqual(len(self.wire.sent), 2)
+        self.assert_creative_cleanup()
+
+    async def test_creative_opt_in_includes_unchanged_survival_notifications(self):
+        await self.deliver(self.mode("SURVIVAL"))
+        pending = await self.arm_click(self.place())
+        await self.deliver(self.report(stack_size=1, net_id_variant=22), self.born())
+        result = await pending
+        self.assertEqual(result.reason, "observations_complete")
+        self.assertIsNotNone(result.inventory_change)
+        self.assertIsNone(result.unchanged_stack_report)
+        self.assertIs(self.completions[0], result)
+        self.assertIs(self.creative_completions[0], result)
+        self.assertEqual(len(self.completions), 1)
+        self.assertEqual(len(self.creative_completions), 1)
+        self.assert_creative_cleanup()
+
+    def test_unchanged_stack_report_is_keyword_only(self):
+        fields = (0, SUPPORT, BOAT_SLOT, False, "precondition_failed", None, None)
+        result = EntityPlacementResult(*fields)
+        self.assertIsNone(result.unchanged_stack_report)
+        with self.assertRaises(TypeError):
+            EntityPlacementResult(*fields, None)

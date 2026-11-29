@@ -201,8 +201,10 @@ class Bot:
         self._creative: CreativeInventory | None = None
         self._enchanting: Enchanting | None = None
         self._blocks: Blocks | None = None
-        self._placement_completion_observers: dict[object, Callable[[PlacementResult], None]] = {}
-        self._entity_placement_completion_observers: dict[object, Callable[[EntityPlacementResult], None]] = {}
+        self._placement_completion_observers: dict[object, tuple[Callable[[PlacementResult], None], bool]] = {}
+        self._entity_placement_completion_observers: dict[
+            object, tuple[Callable[[EntityPlacementResult], None], bool]
+        ] = {}
         self._terrain: _TerrainObserver | None = None
         self._terrain_writer: _TerrainWriter | None = None
         self._beds: Beds | None = None
@@ -2820,16 +2822,17 @@ class Bot:
         return result
 
     def _notify_placement_completion[Result: PlacementResult | EntityPlacementResult](
-        self, result: Result, observers: dict[object, Callable[[Result], None]], error_message: str,
+        self, result: Result, observers: dict[object, tuple[Callable[[Result], None], bool]], error_message: str,
     ) -> None:
-        if result.reason != "observations_complete" or not observers:
+        creative = isinstance(result, EntityPlacementResult) and result.reason == "creative_observations_complete"
+        if not observers or (result.reason != "observations_complete" and not creative):
             return
         # The reader can finish before its done callback clears the observers.
         state = self._get_session_end_state()
         if state is None or state.result is not None:
             return
-        for key, callback in tuple(observers.items()):
-            if key not in observers:
+        for key, (callback, include_creative) in tuple(observers.items()):
+            if key not in observers or (creative and not include_creative):
                 continue
             try:
                 callback(result)
@@ -2850,7 +2853,9 @@ class Bot:
         return self._subscribe_placement_completion(callback, lambda bot: bot._placement_completion_observers)
 
     def _subscribe_placement_completion[Result](
-        self, callback: Callable[[Result], None], observers: Callable[["Bot"], dict[object, Callable[[Result], None]]],
+        self, callback: Callable[[Result], None],
+        observers: Callable[["Bot"], dict[object, tuple[Callable[[Result], None], bool]]],
+        *, include_creative: bool = False,
     ) -> Callable[[], None]:
         state = self._get_session_end_state()
         if self._session is None or state is None:
@@ -2858,7 +2863,7 @@ class Bot:
         if state.result is not None:
             raise ConnectionError("placement completion subscription stream is closed")
         key = object()
-        observers(self)[key] = callback
+        observers(self)[key] = (callback, include_creative)
         owner_ref = ref(self)
 
         def unsubscribe() -> None:
@@ -2890,9 +2895,14 @@ class Bot:
     async def place_entity(
         self, position: tuple[int, int, int], *, face: int = 1, timeout: float = 15,
     ) -> EntityPlacementResult:
-        """Place a supported held item with one click on observed terrain in Survival.
+        """Place a supported held item with one click on observed terrain.
 
-        Plain, chest, and hopper minecarts use ordinary, powered, activator, or inactive detector rails.
+        On protocol 2225, Creative supports only cow eggs and armor stands on
+        stone tops with observed clearance. Completion observes a matching
+        spawn and a full inventory packet repeating the submitted stack.
+
+        In Survival, plain, chest, and hopper minecarts use ordinary, powered,
+        activator, or inactive detector rails.
         Cow, pig, zombie, and villager eggs use stone, grass block, dirt, or
         oak plank tops, or horizontal stone faces with observed clearance.
         Ordinary protocol 2225 land eggs on stone tops check two air cells
@@ -2904,9 +2914,9 @@ class Bot:
         cells. Cod, salmon, and tropical fish eggs use a stone top under one
         or two cells of source water. Cod also accepts one cell of horizontally
         flowing water at liquid depth 1. The water column needs air above it
-        and a clear second layer throughout. The result records the matching
-        initial spawn position and a one-item decrease in the selected slot,
-        even if the actor moves before both observations arrive.
+        and a clear second layer throughout. Survival completion records the
+        matching initial spawn position and a one-item decrease in the selected
+        slot, even if the actor moves before both observations arrive.
         """
         return await self._place_entity(position, EntityPlacementResult, face=face, timeout=timeout)
 
@@ -2938,17 +2948,21 @@ class Bot:
         return result
 
     def subscribe_entity_placement_completions(
-        self, callback: Callable[[EntityPlacementResult], None],
+        self, callback: Callable[[EntityPlacementResult], None], *, include_creative: bool = False,
     ) -> Callable[[], None]:
         """Observe complete results from this Bot's entity placements in the joined session.
 
         The synchronous callback receives the same immutable result once before
-        a ``place_entity`` or ``place_oak_boat`` call returns with both observations.
-        The matching spawn and selected slot decrease carry no server attribution.
+        a ``place_entity`` or ``place_oak_boat`` call returns with a matching spawn
+        and a selected slot decrease. Set ``include_creative=True`` to also receive
+        completions with a matching spawn and a full inventory report of the
+        unchanged stack. The observations carry no server attribution.
         The returned unsubscriber can be called repeatedly. Registrations end
         with the session.
         """
-        return self._subscribe_placement_completion(callback, lambda bot: bot._entity_placement_completion_observers)
+        return self._subscribe_placement_completion(
+            callback, lambda bot: bot._entity_placement_completion_observers, include_creative=include_creative,
+        )
 
     async def open_container(
         self, position: tuple[int, int, int], *, face: int = 1, timeout: float = 15
