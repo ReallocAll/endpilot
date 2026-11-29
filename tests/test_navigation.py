@@ -840,6 +840,58 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.set_block(blocked, self.AIR)
         self.assertEqual((await self.bot.navigate(goal, rules=rules)).status, "reached")
 
+    async def test_dry_straight_walk_only_waits_for_a_fresh_vanilla_sprint_reset(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        for x in range(9):
+            for y in (99, 100, 101):
+                self.set_block((x, y, 0), self.STONE if y == 99 else self.AIR)
+                self.set_block((x, y, 0), self.AIR, layer=1)
+        b = self.binding
+        sprint = b.AttributeModifier(
+            id="d208fc00-42aa-4aad-9276-d5446530de43", name="Sprinting speed boost", amount=.30,
+            operation=b.AttributeModifierOperation.OPERATION_MULTIPLY_TOTAL,
+            operand=b.AttributeOperands.OPERAND_CURRENT,
+        )
+
+        def update(speed, tick, modifiers):
+            attr = b.AttributeData(name="minecraft:movement", current_value=speed,
+                                   default_value=.1, modifiers=modifiers)
+            msg = b.UpdateAttributesPacket(runtime_id=1, tick=tick, attribute_data=[attr])
+            self.movement._on_packet(self.stream.protocol.encode(msg))
+
+        for mode in ("reset", "persistent", "unmarked", "stale"):
+            with self.subTest(mode=mode):
+                self.set_position(.5, .5, on_ground=True)
+                self.stream.sent.clear()
+                started = released = None
+                update(.10, 0, [])
+
+                def report():
+                    nonlocal started, released
+                    frame = self.stream.sent[-1]
+                    tick = int(frame.client_tick)
+                    if started is None and frame.pos.x >= .90 and frame.move.y:
+                        started = len(self.stream.sent)
+                        update(.13, max(0, tick - (4 if mode == "stale" else 0)),
+                               [] if mode == "unmarked" else [sprint])
+                    elif started is not None and released is None and not (frame.move.x or frame.move.y):
+                        released = len(self.stream.sent)
+                        if mode != "persistent":
+                            update(.10, tick, [])
+
+                self.stream.on_send = report
+                result = await self.bot.navigate(FootGoal((7, 100, 0)))
+                self.assertIsNotNone(started)
+                self.assertIsNotNone(released)
+                self.assertEqual(released, started + 1)
+                if mode == "reset":
+                    self.assertEqual(result.status, "reached")
+                    self.assertTrue(any(f.move.y for f in self.stream.sent[released:]))
+                else:
+                    self.assertEqual(result.status, "unknown")
+                    self.assertFalse(any(f.move.x or f.move.y for f in self.stream.sent[started:]))
+
     async def test_dry_straight_walk_recentres_after_a_fresh_stationary_ground_correction(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True

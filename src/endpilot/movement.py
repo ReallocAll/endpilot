@@ -265,6 +265,7 @@ class Movement:
         self._manual_vector: tuple[float, float] | None = None
         self._move_target: tuple[float, float, float] | None = None
         self._movement_speed = 0.1 if movement_speed is None else movement_speed
+        self._observed_sprint_speed_at = None
         self._rotation = (0.0, 0.0)  # pitch, yaw in degrees
         self._ray_pose_current = False
         self._observed_feet_ride_epoch: int | None = None
@@ -544,6 +545,19 @@ class Movement:
                 speed = movement_speed_attribute(packet)
                 if speed is not None:
                     self._movement_speed = speed
+                    self._observed_sprint_speed_at = None
+                    if math.isclose(speed, .13, abs_tol=1e-6):
+                        attr = next(a for a in packet.attribute_data if str(a.name) == "minecraft:movement")
+                        mods = attr.modifiers
+                        if len(mods) == 1:
+                            mod = mods[0]
+                            if (str(mod.id) == "d208fc00-42aa-4aad-9276-d5446530de43"
+                                    and str(mod.name) == "Sprinting speed boost"
+                                    and mod.operation == b.AttributeModifierOperation.OPERATION_MULTIPLY_TOTAL
+                                    and mod.operand == b.AttributeOperands.OPERAND_CURRENT
+                                    and math.isclose(mod.amount, .30, abs_tol=1e-6)
+                                    and math.isclose(attr.default_value, .10, abs_tol=1e-6)):
+                                self._observed_sprint_speed_at = int(packet.tick), self._pose_generation
             return
         elif raw.packet_id == b.SetActorDataPacket.ID:
             packet = self.packets.protocol.decode(raw)
@@ -2613,6 +2627,7 @@ class Movement:
         release_sneak = False
         use_ground_velocity = not legacy and self._observed_ground is not False
         rolling = False
+        sprint_neutral_sent = False
         used_ascents = set()
         aimed_cell = None
         parked = False
@@ -2713,11 +2728,14 @@ class Movement:
             # Ordinary support wins until the whole footprint is on the lower path.
             return path[1] + 1.62 - (0 if full in footprint else 1 / 16)
 
-        def check_cruise_step(origin, proposal, corridor):
+        def check_cruise_step(origin, proposal, corridor, *, neutral_sprint=False):
             # Bound one proposed frame plus all subsequent neutral coasting,
             # not just the frame endpoint (or the feet centre).
+            eligible = (self._standard_motion(blocks, owns_sprint=True)
+                        and not (self._sprint_key or self._sprinting or self._swimming or self._incompatible_pose())
+                        if neutral_sprint else self._standard_ground_motion(blocks))
             if (proposal[1] != origin[1] or self._observed_ground is not True
-                    or not self._standard_ground_motion(blocks)):
+                    or not eligible):
                 raise _StraightWalkUnsafe
             bounds = []
             for axis in (0, 2):
@@ -4483,6 +4501,27 @@ class Movement:
                                 validate = lambda a, b: check_door_step(a, b, anchor, route[0])
                             elif rolling:
                                 validate = lambda a, b: check_cruise_step(a, b, (anchor, route[0], aim))
+                            # A server-side sprint burst can outlive local sprint state.
+                            # Give it one geometry-checked release, never a boosted drive.
+                            known_sprint = self._observed_sprint_speed_at
+                            if (rolling and not door_entry and not door_exit and not sprint_neutral_sent
+                                    and known_sprint is not None and known_sprint[1] == self._pose_generation
+                                    and 0 < self._tick - known_sprint[0] <= 2
+                                    and math.isclose(self._movement_speed, .13, abs_tol=1e-6)):
+                                try:
+                                    await send_input(False, move_vector=(0., 0.), **walk_args,
+                                        validate_step=lambda a, b: check_cruise_step(
+                                            a, b, (anchor, route[0], aim), neutral_sprint=True))
+                                except _StraightWalkUnsafe:
+                                    return abandon("unknown", "edge_unavailable")
+                                sprint_neutral_sent = True
+                                remaining -= 1
+                                release_input = True
+                                await asyncio.sleep(.05)
+                                # One more receive interval, without another input, for the server's reset.
+                                if self._observed_sprint_speed_at is not None:
+                                    await asyncio.sleep(.05)
+                                continue
                             try:
                                 await send_input(False, move_vector=directions, **walk_args, validate_step=validate)
                             except _StraightWalkUnsafe:
