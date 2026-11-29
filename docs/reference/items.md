@@ -247,11 +247,22 @@ cursor or a compatible full stack is a no-op. The server decides whether an
 item can be used as fuel. The matching verdict, including a rejection, is
 returned to the caller.
 
+Use `await bot.click_window_slot(0, area="container")` for the input slot of
+the same ordinary furnace. With an empty cursor, take the whole stack with
+a left-click or half rounded up with a right-click. With an item on the
+cursor, left-click to place the whole stack into an empty slot or compatible
+stack with enough room, and right-click to place one. Compatible stacks
+must match in item and metadata. An occupied incompatible input or a
+left-click that would only fit part of the held stack fails before sending a
+request. A compatible full input is a no-op. The furnace can accept an
+input item without having a recipe for it, as with paper. The server
+reports the click outcome and any subsequent smelting updates.
+
 Use `await bot.click_window_slot(2, area="container")` to left-click the result
 slot with an observed empty cursor. This takes the whole result stack or
-returns `None` if the result slot is already empty. Other result clicks and
-input-slot clicks are outside the supported gestures. The server determines
-any experience awarded for taking a result.
+returns `None` if the result slot is already empty. Other result clicks are
+outside the supported gestures. The server determines any experience
+awarded for taking a result.
 
 In your own protocol 2225 survival inventory, use
 `await bot.click_window_slot(28, area="crafting")` to click the personal

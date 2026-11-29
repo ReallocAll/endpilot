@@ -193,9 +193,10 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
             or bot.protocol.number != 2225):
         raise RuntimeError("open a supported protocol 2225 inventory or container window before clicking")
     furnace = window.container_type == "FURNACE"
-    if furnace and (not chest_slot or slot not in (1, 2) or bot.game_mode != GameType.SURVIVAL
+    if furnace and (not chest_slot or slot >= 3 or bot.game_mode != GameType.SURVIVAL
                     or not containers._ordinary_furnace_window_is_current(window)):
-        raise RuntimeError("clicking a furnace requires slot 1 or 2 of a current ordinary furnace in survival mode")
+        raise RuntimeError("clicking a furnace requires slot 0, 1 or 2 of a current ordinary furnace in survival mode")
+    furnace_input = furnace and slot == 0
     furnace_result = furnace and slot == 2
     if furnace_result and button != "left":
         raise ValueError("clicking a furnace result requires a left click with an empty cursor")
@@ -285,6 +286,8 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
     else:
         source_key, target_key = _merge_key(cursor), _merge_key(peer)
         if source_key != target_key:
+            if furnace_input:
+                raise ValueError("clicking a furnace input cannot swap incompatible stacks")
             if furnace:
                 raise ValueError("clicking furnace fuel cannot swap incompatible stacks")
             same_item = cursor.id == peer.id
@@ -311,6 +314,8 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
         amount = merge_amount()
         if not amount:
             return None
+        if furnace_input and not right and amount < cursor.stack_size:
+            raise ValueError("clicking a furnace input requires room for the entire stack")
 
         def check_merge_amount():
             if merge_amount() != amount:

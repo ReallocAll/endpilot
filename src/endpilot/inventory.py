@@ -1906,7 +1906,7 @@ class Inventory:
         b = self.packets.protocol.binding
         cereal = b.ItemStackRequestCereal
         loop = asyncio.get_running_loop()
-        furnace_slot = containers is not None and window.container_type == "FURNACE" and index in (1, 2)
+        furnace_slot = containers is not None and window.container_type == "FURNACE" and 0 <= index < 3
         if crafting is not None:
             peer_domains = ("CRAFTING_INPUT_CONTAINER",)
             peer_endpoint = _CraftingGridEndpoint(id(window), index, personal=window.container_type == "INVENTORY")
@@ -1935,6 +1935,8 @@ class Inventory:
         preserve_observations = window.container_type == "INVENTORY" or strict
         required_peer_domain = peer_domains[0] if preserve_observations else None
         observations = {}
+        observed_input_after_move = None
+        input_count_after_move = int(peer_item.stack_size) + (-amount if take else amount)
         overlapped = False
 
         def is_current():
@@ -1997,9 +1999,15 @@ class Inventory:
                 on_submitted(request_id)
 
         def observe(endpoint, item):
+            nonlocal observed_input_after_move
             # Keep unchanged reports for invalidation if the pair cannot be reconciled.
             observations[endpoint] = (observations.get(endpoint, False) or preserve_observations
                                       or _stack_snapshot(item) != expected[endpoint])
+            if furnace_slot and index == 0 and endpoint == peer_endpoint:
+                if not _valid_transfer_stack(item):
+                    observed_input_after_move = None
+                elif item.stack_size == input_count_after_move:
+                    observed_input_after_move = _stack_snapshot(item)
 
         def mark_overlap():
             nonlocal overlapped
@@ -2007,6 +2015,32 @@ class Inventory:
             if (not strict and is_current() and (cursor_endpoint not in observations
                     or _stack_snapshot(self._cursor_item) == expected[cursor_endpoint])):
                 self._cursor_item = None
+
+        def resolve_move(peer_receipt, cursor_receipt, groups):
+            if (peer_receipt is None or cursor_receipt is None
+                    or (strict and (len(groups) != 2 or any(len(group.slots) != 1 for group in groups)))):
+                return None
+            peer_delta = int(peer_receipt.amount) - int(peer_item.stack_size)
+            cursor_delta = int(cursor_receipt.amount) - int(cursor_item.stack_size)
+            moved = cursor_delta if take else peer_delta
+            if peer_delta + cursor_delta != 0 or not 0 < moved <= amount or (take and moved != amount):
+                return None
+            source_item = peer_item if take else cursor_item
+            if crafting is not None or armor or furnace_slot:
+                source_row, target_row = ((peer_receipt, cursor_receipt) if take else (cursor_receipt, peer_receipt))
+                target_item = cursor_item if take else peer_item
+                source_id = int(source_item.net_id_variant)
+                target_id = int(target_row.item_stack_net_id.raw_id)
+                if moved != amount or (source_row.amount and source_row.item_stack_net_id.raw_id != source_id):
+                    return None
+                if target_item.id:
+                    if target_id != target_item.net_id_variant:
+                        return None
+                elif (target_id == source_id) == bool(source_row.amount):
+                    # A whole move carries the old ID, while a split needs a distinct ID.
+                    return None
+            return (moved, _response_item(b, peer_item, source_item, peer_receipt),
+                    _response_item(b, cursor_item, source_item, cursor_receipt))
 
         def apply(response):
             if not is_current():
@@ -2025,52 +2059,44 @@ class Inventory:
                         write_peer(corrected)
                 return
             cursor_receipt = _exchange_receipt(response, (_CURSOR_CONTAINER,), 0)
+            move = resolve_move(peer_receipt, cursor_receipt, response.containers or ())
+            moved, peer_after, cursor_after = move if move is not None else (None, None, None)
+            current = (_stack_snapshot(observed_cursor), _stack_snapshot(observed_peer()))
+            confirmed = (_stack_snapshot(cursor_after), _stack_snapshot(peer_after))
+            # A complete verdict can identify an input state observed before a later report.
+            # Smelting can make that newer report look exactly like the pre-click stack.
+            retain_input = (not overlapped and observed_input_after_move is not None
+                            and observed_input_after_move == confirmed[1] and current[1] == originals[1])
             if furnace_slot:
                 # Smelting can change the peer count independently. A receipt row can still disprove a re-report.
                 disproved = set()
                 for endpoint, old, receipt in zip(endpoints, originals, (cursor_receipt, peer_receipt), strict=True):
-                    if receipt is None or not observations.get(endpoint):
+                    if not observations.get(endpoint):
+                        continue
+                    if receipt is None:
+                        # An input update can be from smelting; it cannot validate a repeated
+                        # pre-click description on the other end of a one-sided verdict.
+                        if index == 0:
+                            disproved.add(endpoint)
                         continue
                     net_id = receipt.item_stack_net_id
                     count_and_id = int(receipt.amount), 0 if net_id is None else int(net_id.raw_id)
                     if count_and_id != (old.count, old.net_id or 0):
                         disproved.add(endpoint)
+                if retain_input:
+                    disproved.discard(peer_endpoint)
                 if disproved:
-                    current = (_stack_snapshot(observed_cursor), _stack_snapshot(observed_peer()))
                     self._retire_disproved_cursor_observations(
                         endpoints, originals, current, (None, None), disproved, crafting=crafting,
                     )
-            groups = response.containers or ()
-            if (peer_receipt is None or cursor_receipt is None
-                    or (strict and (len(groups) != 2 or any(len(group.slots) != 1 for group in groups)))):
+            if move is None:
                 return
-            peer_delta = int(peer_receipt.amount) - int(peer_item.stack_size)
-            cursor_delta = int(cursor_receipt.amount) - int(cursor_item.stack_size)
-            moved = cursor_delta if take else peer_delta
-            if peer_delta + cursor_delta != 0 or not 0 < moved <= amount or (take and moved != amount):
-                return
-            source_item = peer_item if take else cursor_item
-            if crafting is not None or armor or furnace_slot:
-                source_row, target_row = ((peer_receipt, cursor_receipt) if take else (cursor_receipt, peer_receipt))
-                target_item = cursor_item if take else peer_item
-                source_id = int(source_item.net_id_variant)
-                target_id = int(target_row.item_stack_net_id.raw_id)
-                if moved != amount or (source_row.amount and source_row.item_stack_net_id.raw_id != source_id):
-                    return
-                if target_item.id:
-                    if target_id != target_item.net_id_variant:
-                        return
-                elif (target_id == source_id) == bool(source_row.amount):
-                    # A whole move carries the old ID, while a split needs a distinct ID.
-                    return
-            peer_after = _response_item(b, peer_item, source_item, peer_receipt)
-            cursor_after = _response_item(b, cursor_item, source_item, cursor_receipt)
-            current = (_stack_snapshot(observed_cursor), _stack_snapshot(observed_peer()))
-            confirmed = (_stack_snapshot(cursor_after), _stack_snapshot(peer_after))
+            reported = observations.keys() - {peer_endpoint} if retain_input else observations
             if overlapped or any(observations.get(endpoint) and latest != final
-                                 for endpoint, latest, final in zip(endpoints, current, confirmed, strict=True)):
+                                 for endpoint, latest, final in zip(endpoints, current, confirmed, strict=True)
+                                 if endpoint in reported):
                 self._retire_disproved_cursor_observations(
-                    endpoints, originals, current, confirmed, observations, crafting=crafting,
+                    endpoints, originals, current, confirmed, reported, crafting=crafting,
                 )
                 if (not preserve_observations and cursor_endpoint in observations
                         and current[0] != originals[0] and observed_cursor is not None):
