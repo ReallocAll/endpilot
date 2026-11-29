@@ -1,0 +1,129 @@
+import asyncio
+from itertools import product
+import unittest
+
+from endpilot import Bot
+from endpilot.protocol import write_batch
+from test_block_light import AIR, GLASS, SOURCE_WATER, STONE
+import test_world_observation as world
+
+
+class SkyLightTests(unittest.IsolatedAsyncioTestCase):
+    connect = world.WorldObservationTests.connect
+    deliver = world.WorldObservationTests.deliver
+    air = world.WorldObservationTests.air
+    dimension_data = world.WorldObservationTests.dimension_data
+    join_dimension_session = world.WorldObservationTests.join_dimension_session
+
+    def update(self, position, material, *, hashed=True, layer=0):
+        x, y, z = position
+        return self.b.UpdateBlockPacket(
+            pos=self.b.BlockPos(x=x, y=y, z=z), runtime_id=material[hashed], layer=layer,
+        )
+
+    def query(self, *points):
+        sent = len(self.transport.sent)
+        levels = [self.bot.sky_light(point) for point in points]
+        self.assertEqual(len(self.transport.sent), sent)
+        return levels
+
+    async def test_unattenuated_dry_air_and_current_both_layers(self):
+        point = (6, 300, 8)
+        for hashed in (False, True):
+            with self.subTest(hashed=hashed):
+                await self.connect(hashed_runtime_ids=hashed)
+                await self.deliver(self.update(point, AIR, hashed=hashed))
+                self.assertEqual(self.query(point), [None])
+                await self.deliver(self.air(18))
+                self.assertEqual(self.query(point), [None])
+                await self.deliver(self.air(19))
+                self.assertEqual(self.query(point, (6, 319, 8)), [15, 15])
+                await self.deliver(self.update(point, SOURCE_WATER, layer=1, hashed=hashed))
+                self.assertEqual(self.query(point, (6, 299, 8)), [None, None])
+                obvious_stone = (6, 301, 8)
+                await self.deliver(self.update(obvious_stone, STONE, hashed=hashed))
+                self.assertEqual(self.query(obvious_stone), [0])
+                await self.deliver(self.update(obvious_stone, GLASS, hashed=hashed))
+                self.assertEqual(self.query(obvious_stone), [None])
+                await self.bot.close()
+
+    async def test_single_passage_attenuates_side_and_down_to_distance_fourteen(self):
+        await self.connect(hashed_runtime_ids=True)
+        passage = {(x, 318, 8) for x in range(16)} | {(0, 319, 8), (1, 317, 8)}
+        shell = set(product(range(-1, 17), range(316, 320), range(7, 10))) - passage
+        await self.deliver(
+            *(self.air(19, column=(x, 0)) for x in (-1, 0, 1)),
+            *(self.update(point, STONE) for point in sorted(shell)),
+        )
+        self.assertEqual(self.query((0, 318, 8), (1, 318, 8), (1, 317, 8), (0, 317, 8)),
+                         [15, 14, 13, 0])
+        self.assertEqual(self.query((14, 318, 8), (15, 318, 8)), [1, 0])
+        await self.deliver(self.update((0, 319, 8), STONE))
+        self.assertEqual(self.query((0, 318, 8), (1, 317, 8), (14, 318, 8)), [0, 0, 0])
+
+    async def test_unknown_path_can_be_irrelevant_tied_or_brighter(self):
+        await self.connect(hashed_runtime_ids=True)
+        point, optional, opening = (7, 318, 8), (8, 318, 8), (6, 318, 8)
+        upper = (8, 319, 8)
+        cells = {point, optional, opening, (6, 319, 8)}
+        shell = set(product(range(5, 10), range(317, 320), range(7, 10))) - cells
+        await self.deliver(self.air(19), *(self.update(cell, STONE) for cell in sorted(shell)),
+                           self.update(optional, GLASS))
+        self.assertEqual(self.query(point), [14])
+        await self.deliver(self.update((6, 319, 8), STONE))
+        self.assertEqual(self.query(point), [0])
+        await self.deliver(self.update(upper, AIR))
+        self.assertEqual(self.query(point), [None])
+        await self.deliver(self.update((6, 319, 8), AIR))
+        self.assertEqual(self.query(point), [14])
+        await self.deliver(self.update((7, 319, 8), SOURCE_WATER, layer=1))
+        self.assertEqual(self.query(point), [None])
+        await self.deliver(self.update((7, 319, 8), AIR))
+        self.assertEqual(self.query(point), [None])
+        await self.deliver(self.update((7, 319, 8), AIR, layer=1))
+        self.assertEqual(self.query(point), [15])
+
+    async def test_world_bounds_unload_reentry_dimension_and_disconnect(self):
+        await self.connect(hashed_runtime_ids=True)
+        target = (16, 319, 8)
+        b = self.b
+
+        def publisher(radius):
+            return b.NetworkChunkPublisherUpdatePacket(position=b.BlockPos(x=7, y=319, z=8), radius=radius)
+
+        await self.deliver(publisher(32), self.air(19, column=(1, 0)))
+        self.assertEqual(self.query(target, (16, 320, 8), (16, -65, 8), (True, 319, 8),
+                                    (16, 319.0, 8), [16, 319, 8], (16, 319), None),
+                         [15, None, None, None, None, None, None, None])
+        await self.deliver(publisher(7), publisher(32))
+        self.assertEqual(self.query(target), [None])
+        await self.deliver(self.air(19, column=(1, 0)))
+        self.assertEqual(self.query(target), [15])
+        await self.deliver(b.ChangeDimensionPacket(dimension_id=1), self.air(19, column=(1, 0), dimension=1))
+        self.assertEqual(self.query(target), [None])
+        await self.deliver(b.ChangeDimensionPacket(dimension_id=0))
+        self.assertEqual(self.query(target), [None])
+        await self.deliver(self.air(19, column=(1, 0)))
+        self.assertEqual(self.query(target), [15])
+        await self.deliver(self.dimension_data(minimum=-64, height=400), self.air(19, column=(1, 0)))
+        self.assertEqual(self.query(target), [None])
+        await self.deliver(self.dimension_data(minimum=-64, height=384), self.air(19, column=(1, 0)))
+        self.assertEqual(self.query(target), [15])
+        await self.deliver(b.DisconnectPacket())
+        self.assertEqual(self.query(target), [None])
+
+    async def test_requires_a_live_verified_protocol_session(self):
+        point = (6, 319, 8)
+        self.bot = Bot("SkyUnverified")
+        self.addAsyncCleanup(self.bot.close)
+        self.b = self.bot.protocol.binding
+        self.assertIsNone(self.bot.sky_light(point))
+        await self.join_dimension_session(0, hashed_runtime_ids=True)
+        self.transport.incoming.put_nowait(write_batch((self.bot.protocol.encode(self.air(19)),)))
+        await asyncio.sleep(0)
+        self.assertTrue(self.bot.observed_block(point).is_air)
+        self.assertEqual(self.query(point), [None])
+        await self.bot.close()
+        await self.connect(protocol=2193, hashed_runtime_ids=True)
+        await self.deliver(self.air(19))
+        self.assertEqual(self.query(point), [None])

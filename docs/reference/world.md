@@ -83,6 +83,24 @@ could contribute more than the best known source, the result is `None`. A later
 query uses the terrain then in the cache. Sky light and live server lighting
 samples are separate.
 
+## Calculate structural sky light
+
+`bot.sky_light((x, y, z))` synchronously calculates structural sky light on a
+clear-noon scale. It sends no packets. Use a tuple of three integer block
+coordinates in a verified protocol 2225 Overworld with block Y from `-64`
+through `319`.
+
+The target needs known air in its extra layer. A dry air column open through
+Y319 receives `15` at every directly exposed cell. Light loses one level at
+each subsequent step through one of the six block faces. Default dry stone
+blocks propagation and returns `0` at its own position.
+
+The result is `None` for an unsupported target or if missing observations or
+other materials leave more than one possible light level. The query uses
+current terrain observations. Time and weather affect the server's live
+lighting readings. This structural result stays the same when the terrain
+stays the same.
+
 ## Read observed block collision boxes
 
 `bot.observed_block_collision_boxes((x, y, z), layer=0)` reads the cached

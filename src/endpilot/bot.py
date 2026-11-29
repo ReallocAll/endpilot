@@ -1741,6 +1741,13 @@ class Bot:
             return None
         return blocks.block_light(position)
 
+    def sky_light(self, position: tuple[int, int, int]) -> int | None:
+        """Calculate structural sky light from observed terrain on a clear-noon scale."""
+        blocks = self._blocks
+        if blocks is None or self._session_end_state is None or self.session_end is not None:
+            return None
+        return blocks.sky_light(position)
+
     async def terrain_column(self, column: tuple[int, int]) -> TerrainColumnSnapshot | None:
         """Read current and stored block layers for a column in the active dimension.
 

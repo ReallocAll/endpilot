@@ -4,6 +4,7 @@ import asyncio
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from functools import cache
 from heapq import nsmallest
 from itertools import product
 from math import atan2, ceil, degrees, dist, floor, hypot, isclose, isqrt, prod
@@ -66,7 +67,7 @@ _BLOCK_LIGHT_MATERIALS = {
     "minecraft:torch": (True, {"torch_facing_direction": {"top", "east", "west", "north", "south"}}),
     "minecraft:soul_torch": (True, {"torch_facing_direction": {"top"}}),
 }
-_MAX_BLOCK_LIGHT = 15
+_MAX_LIGHT = 15
 _CREATIVE_MINING_OBSERVATION_TIMEOUT = 15
 # Ordinary wood doors verified against protocol 2225 vanilla ray hits.
 _WOOD_DOOR_OUTLINE_NAMES = frozenset({
@@ -1170,8 +1171,8 @@ class Blocks:
         frontier = [position]
         seen = {position}
         unknown_bound = 0
-        for distance in range(1, _MAX_BLOCK_LIGHT):
-            upper = _MAX_BLOCK_LIGHT - distance
+        for distance in range(1, _MAX_LIGHT):
+            upper = _MAX_LIGHT - distance
             # A farther source cannot change the answer once it falls below an earlier unknown bound.
             if not frontier or best >= upper or unknown_bound > upper:
                 break
@@ -1192,6 +1193,96 @@ class Blocks:
                         next_frontier.append(neighbor)
             frontier = next_frontier
         return best if best >= unknown_bound else None
+
+    def _sky_light_material(self, position: tuple[int, int, int]) -> bool | None:
+        primary = self.observed_block(position)
+        if primary is None:
+            return None
+        extra = self.observed_block(position, layer=1)
+        if extra is None or extra.is_air is not True:
+            return None
+        if primary.is_air is True:
+            return True
+        if self._block_state_details(primary.runtime_id) == ("minecraft:stone", {}):
+            return False
+        return None
+
+    def sky_light(self, position: tuple[int, int, int]) -> int | None:
+        if (self._closed or self._protocol != 2225 or self._custom_blocks or self.dimension_id != 0
+                or not isinstance(position, tuple) or len(position) != 3
+                or any(type(axis) is not int for axis in position)):
+            return None
+        bounds = self.dimension_bounds
+        if bounds is None or (bounds.min_y, bounds.max_y_exclusive) != (-64, 320):
+            return None
+        if not bounds.min_y <= position[1] < bounds.max_y_exclusive:
+            return None
+        @cache
+        def material(point: tuple[int, int, int]) -> bool | None:
+            return self._sky_light_material(point)
+
+        target = material(position)
+        if target is not True:
+            return 0 if target is False else None
+
+        def distance_to_sky(allow_unknown: bool, limit: int) -> int | None:
+            vertical: dict[tuple[int, int, int], bool] = {}
+            top_y = bounds.max_y_exclusive - 1
+
+            def passes(point: tuple[int, int, int]) -> bool:
+                cell = material(point)
+                return cell is not False if allow_unknown else cell is True
+
+            def direct(point: tuple[int, int, int]) -> bool:
+                x, y, z = point
+                # A blocked top cell rules out the entire column, even across
+                # a long gap in the terrain observations below it.
+                top = (x, top_y, z)
+                reaches_top = vertical.get(top)
+                if reaches_top is None:
+                    vertical[top] = reaches_top = passes(top)
+                if not reaches_top:
+                    return False
+                ray = []
+                while True:
+                    above = (x, y, z)
+                    reaches_sky = vertical.get(above)
+                    if reaches_sky is not None:
+                        break
+                    if not passes(above):
+                        vertical[above] = reaches_sky = False
+                        break
+                    ray.append(above)
+                    y += 1
+                vertical.update(dict.fromkeys(ray, reaches_sky))
+                return reaches_sky
+
+            frontier = [position]
+            seen = {position}
+            for distance in range(limit + 1):
+                if any(direct(point) for point in frontier):
+                    return distance
+                if not frontier or distance == limit:
+                    break
+                following = []
+                for x, y, z in frontier:
+                    for dx, dy, dz in FACE_OFFSETS.values():
+                        neighbor = (x + dx, y + dy, z + dz)
+                        if neighbor in seen or not bounds.min_y <= neighbor[1] < bounds.max_y_exclusive:
+                            continue
+                        seen.add(neighbor)
+                        if passes(neighbor):
+                            following.append(neighbor)
+                frontier = following
+            return None
+
+        # Treat unobserved cells as open for the brightest possible result.
+        # Only a known path at the same distance can prove that result.
+        closest = distance_to_sky(True, _MAX_LIGHT - 1)
+        if closest is None:
+            return 0
+        known = distance_to_sky(False, closest)
+        return _MAX_LIGHT - closest if known == closest else None
 
     def observed_block_collision_boxes(
         self, position: tuple[int, int, int], *, layer: int = 0,
