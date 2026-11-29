@@ -37,13 +37,23 @@ _ORDINARY_MINING_REACH = 4.5
 _ORDINARY_FLUID_BLOCKS = frozenset({
     "minecraft:water", "minecraft:flowing_water", "minecraft:lava", "minecraft:flowing_lava",
 })
-_BLOCK_LIGHT_WALL_STATES = {
-    "minecraft:cobblestone": {},
-    "minecraft:deepslate": {"pillar_axis": "y"},
-    "minecraft:dirt": {},
-    "minecraft:oak_planks": {},
+# Transmission and allowed properties of the observed dry permutations.
+_BLOCK_LIGHT_MATERIALS = {
+    "minecraft:stone": (False, {}),
+    "minecraft:cobblestone": (False, {}),
+    "minecraft:deepslate": (False, {"pillar_axis": {"y"}}),
+    "minecraft:dirt": (False, {}),
+    "minecraft:oak_planks": (False, {}),
+    "minecraft:granite": (False, {}),
+    "minecraft:white_wool": (False, {}),
+    "minecraft:tinted_glass": (False, {}),
+    "minecraft:glass": (True, {}),
+    "minecraft:glowstone": (False, {}),
+    "minecraft:copper_bulb": (False, {"lit": {0, 1}, "powered_bit": {0}}),
+    "minecraft:torch": (True, {"torch_facing_direction": {"top", "east", "west", "north", "south"}}),
+    "minecraft:soul_torch": (True, {"torch_facing_direction": {"top"}}),
 }
-_BLOCK_LIGHT_TORCH_DIRECTIONS = frozenset({"top", "east", "west", "north", "south"})
+_MAX_BLOCK_LIGHT = 15
 _CREATIVE_MINING_OBSERVATION_TIMEOUT = 15
 # Ordinary wood doors verified against protocol 2225 vanilla ray hits.
 _WOOD_DOOR_OUTLINE_NAMES = frozenset({
@@ -1080,7 +1090,7 @@ class Blocks:
 
     def _block_light_material(
         self, position: tuple[int, int, int],
-    ) -> Literal["air", "opaque", "glowstone", "torch"] | None:
+    ) -> tuple[bool, int] | None:
         primary = self.observed_block(position)
         if primary is None:
             return None
@@ -1088,36 +1098,41 @@ class Blocks:
         if extra is None or extra.is_air is not True:
             return None
         if primary.is_air is True:
-            return "air"
+            return True, 0
         state = self._vanilla_state(primary.runtime_id)
         if state is None:
             return None
-        if state.name == "minecraft:stone":
-            return "opaque"
-        if state.name == "minecraft:glowstone":
-            return "glowstone"
-        if state.name == "minecraft:torch" or state.name in _BLOCK_LIGHT_WALL_STATES:
-            properties = _vanilla_state_properties(state.name, primary.runtime_id, hashed=self.hashed_runtime_ids)
-            if state.name == "minecraft:torch":
-                if len(properties) == 1 and properties.get("torch_facing_direction") in _BLOCK_LIGHT_TORCH_DIRECTIONS:
-                    return "torch"
-            elif properties == _BLOCK_LIGHT_WALL_STATES[state.name]:
-                return "opaque"
-        return None
+        material = _BLOCK_LIGHT_MATERIALS.get(state.name)
+        if material is None:
+            return None
+        transmits, allowed = material
+        properties = _vanilla_state_properties(state.name, primary.runtime_id, hashed=self.hashed_runtime_ids)
+        if properties.keys() != allowed.keys() or any(value not in allowed[key] for key, value in properties.items()):
+            return None
+        emission, _ = self._state_light(primary.runtime_id)
+        return None if emission is None else (transmits, emission)
 
     def block_light(self, position: tuple[int, int, int]) -> int | None:
         if (self._closed or self._protocol != 2225 or self._custom_blocks
                 or not isinstance(position, tuple) or len(position) != 3
-                or any(type(axis) is not int for axis in position)
-                or self._block_light_material(position) != "air"):
+                or any(type(axis) is not int for axis in position)):
             return None
+        target = self._block_light_material(position)
+        if target is None:
+            return None
+        transmits, best = target
+        if not transmits:
+            return 0
 
         frontier = [position]
         seen = {position}
-        for level in range(14, 0, -1):
+        unknown_bound = 0
+        for distance in range(1, _MAX_BLOCK_LIGHT):
+            upper = _MAX_BLOCK_LIGHT - distance
+            # A farther source cannot change the answer once it falls below an earlier unknown bound.
+            if not frontier or best >= upper or unknown_bound > upper:
+                break
             next_frontier = []
-            unknown = False
-            torch = False
             for x, y, z in frontier:
                 for dx, dy, dz in FACE_OFFSETS.values():
                     neighbor = (x + dx, y + dy, z + dz)
@@ -1125,25 +1140,15 @@ class Blocks:
                         continue
                     seen.add(neighbor)
                     material = self._block_light_material(neighbor)
-                    if material == "glowstone":
-                        # A nearer unknown would already have ended the search.
-                        # A source here attains this layer's upper bound.
-                        return level
-                    if material == "air":
+                    if material is None:
+                        unknown_bound = max(unknown_bound, upper)
+                        continue
+                    transmits, emission = material
+                    best = max(best, emission - distance)
+                    if transmits:
                         next_frontier.append(neighbor)
-                    elif material == "torch":
-                        torch = True
-                    elif material is None:
-                        unknown = True
-            if unknown:
-                return None
-            if torch:
-                # This layer is known. A torch ties the next layer's upper bound.
-                return level - 1
-            if not next_frontier:
-                break
             frontier = next_frontier
-        return 0
+        return best if best >= unknown_bound else None
 
     def observed_block_collision_boxes(
         self, position: tuple[int, int, int], *, layer: int = 0,

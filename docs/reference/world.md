@@ -60,20 +60,26 @@ sky light and propagation through the current world are separate.
 
 `bot.block_light((x, y, z))` calculates the settled block light from current
 terrain observations in the joined dimension. Use integer block coordinates.
-Both layers at the target must be observed air. The result is an integer from
-`0` to `14` when the available terrain determines it, or `None` when unknown.
+The target needs a supported primary block state and known air in its extra
+layer. The result is an integer from `0` to `14` when the available terrain
+determines it, or `None` when unknown.
 The query is synchronous and sends no packets.
 MCP scripts can call `bot.block_light([x, y, z])` with the same integer coordinates.
 
-The calculation uses the verified protocol 2225 vanilla palette and requires
-an observed empty extra layer. Stone, cobblestone, vertical deepslate, dirt,
-and oak planks block propagation. Glowstone emits level `15`, and upright
-torches and torches mounted in any of the four wall directions emit level `14`.
-Light loses one level per step through air, and the strongest contribution wins.
-Other block states and missing layer observations are unknown. If a reachable
-unknown cell could contribute more light than the best known source, the result
-is `None`. A later query uses the terrain then in the cache. This calculates
-block light only. Sky light and live server lighting samples are separate.
+The calculation uses verified dry states from the protocol 2225 vanilla palette.
+Air, ordinary glass, standard upright or wall torches, and upright soul torches
+transmit light. Stone, cobblestone, vertical deepslate, dirt, oak planks,
+granite, white wool, and tinted glass block propagation. Glowstone and the
+unpowered, unoxidized copper bulb also block propagation. They can light nearby
+cells, and querying their own cells returns `0` whether they emit light or are
+dark.
+
+Light loses one level per step. The strongest contribution wins, including
+light received by a transmitting source such as a soul torch. Other block
+states and missing layer observations are unknown. If a reachable unknown cell
+could contribute more than the best known source, the result is `None`. A later
+query uses the terrain then in the cache. Sky light and live server lighting
+samples are separate.
 
 ## Read observed block collision boxes
 

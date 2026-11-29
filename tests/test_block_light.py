@@ -13,6 +13,12 @@ AIR = (18894, 3690217760)
 STONE = (3317, 2150698529)
 GLOWSTONE = (9287, 2254044004)
 GLASS = (17896, 927668178)
+TINTED_GLASS = (16408, 2136584036)
+SOUL_TORCH_TOP = (11711, 2855573232)
+SOUL_TORCH_WEST = (11707, 995435893)
+COPPER_BULB_OFF = (10521, 40859174)
+COPPER_BULB_ON = (10522, 1229100855)
+COPPER_BULB_POWERED = (10524, 173794284)
 TORCH_TOP = (3876, 4090812401)
 TORCH_EAST = (3873, 1452174040)
 TORCH_UNKNOWN = (3871, 3106938104)
@@ -24,6 +30,8 @@ DEEPSLATE_Y = (1633, 994207970)
 DEEPSLATE_X = (1634, 2049514541)
 DIRT = (14825, 2186211206)
 OAK_PLANKS = (21899, 1921718966)
+GRANITE = (284, 3385275638)
+WHITE_WOOL = (13455, 2425811598)
 
 
 class BlockLightTests(unittest.IsolatedAsyncioTestCase):
@@ -54,7 +62,7 @@ class BlockLightTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(self.query(target))
                 await self.deliver(self.update(near, GLOWSTONE, hashed=hashed))
                 self.assertEqual(self.query(target), 14)
-                self.assertIsNone(self.query(near))
+                self.assertEqual(self.query(near), 0)
                 await self.deliver(self.update(near, AIR, hashed=hashed))
                 self.assertEqual(self.query(near), 14)
                 await self.bot.close()
@@ -91,9 +99,9 @@ class BlockLightTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(hashed=hashed):
                 await self.connect(hashed_runtime_ids=hashed)
                 await self.deliver(self.air(4), self.update(below, TORCH_TOP, hashed=hashed),
-                                   self.update(two_above, GLASS, hashed=hashed))
+                                   self.update(two_above, DEEPSLATE_X, hashed=hashed))
                 self.assertEqual(self.query(target), 13)
-                await self.deliver(self.update(above, GLASS, hashed=hashed))
+                await self.deliver(self.update(above, DEEPSLATE_X, hashed=hashed))
                 self.assertIsNone(self.query(target))
                 await self.deliver(self.update(east, GLOWSTONE, hashed=hashed))
                 self.assertEqual(self.query(target), 14)
@@ -103,9 +111,48 @@ class BlockLightTests(unittest.IsolatedAsyncioTestCase):
                 for torch in (TORCH_EAST, TORCH_WEST, TORCH_NORTH, TORCH_SOUTH):
                     await self.deliver(self.update(east, torch, hashed=hashed))
                     self.assertEqual(self.query(target), 13)
-                    self.assertIsNone(self.query(east))
+                    self.assertEqual(self.query(east), 14)
                 await self.deliver(self.update(east, STONE, hashed=hashed, layer=1))
                 self.assertIsNone(self.query(target))
+                await self.bot.close()
+
+    async def test_distant_strong_source_outshines_and_passes_through_a_near_weak_source(self):
+        target, soul, far, beyond_soul = (6, 70, 8), (5, 70, 8), (9, 70, 8), (4, 70, 8)
+        unknown, adjacent_glowstone = (6, 69, 8), (6, 71, 8)
+        for hashed in (False, True):
+            with self.subTest(hashed=hashed):
+                await self.connect(hashed_runtime_ids=hashed)
+                await self.deliver(self.air(4), self.update(soul, SOUL_TORCH_TOP, hashed=hashed))
+                self.assertEqual((self.query(target), self.query(soul)), (9, 10))
+                await self.deliver(self.update(far, GLOWSTONE, hashed=hashed))
+                self.assertEqual((self.query(target), self.query(soul), self.query(beyond_soul)), (12, 11, 10))
+                await self.deliver(self.update(unknown, DEEPSLATE_X, hashed=hashed))
+                self.assertIsNone(self.query(target))
+                await self.deliver(self.update(adjacent_glowstone, GLOWSTONE, hashed=hashed))
+                self.assertEqual(self.query(target), 14)
+                await self.deliver(self.update(unknown, AIR, hashed=hashed),
+                                   self.update(adjacent_glowstone, AIR, hashed=hashed),
+                                   self.update(soul, AIR, hashed=hashed))
+                self.assertEqual(self.query(target), 12)
+                await self.bot.close()
+
+    async def test_glass_transmission_and_opaque_targets_in_a_sealed_corridor(self):
+        target, wall, source = (6, 70, 8), (7, 70, 8), (8, 70, 8)
+        shell = set(product(range(5, 10), range(69, 72), range(7, 10))) - {target, wall, source}
+        for hashed in (False, True):
+            with self.subTest(hashed=hashed):
+                await self.connect(hashed_runtime_ids=hashed)
+                await self.deliver(self.air(4), *(self.update(cell, STONE, hashed=hashed) for cell in sorted(shell)))
+                await self.deliver(self.update(source, GLOWSTONE, hashed=hashed))
+                for material in (GRANITE, WHITE_WOOL, TINTED_GLASS, COBBLESTONE):
+                    await self.deliver(self.update(wall, material, hashed=hashed))
+                    self.assertEqual([self.query(cell) for cell in (target, wall, source)], [0, 0, 0])
+                await self.deliver(self.update(wall, GLASS, hashed=hashed))
+                self.assertEqual([self.query(cell) for cell in (target, wall, source)], [13, 14, 0])
+                for bulb, wanted in ((COPPER_BULB_ON, [13, 14, 0]), (COPPER_BULB_OFF, [0, 0, 0]),
+                                     (COPPER_BULB_POWERED, [None, None, None])):
+                    await self.deliver(self.update(source, bulb, hashed=hashed))
+                    self.assertEqual([self.query(cell) for cell in (target, wall, source)], wanted)
                 await self.bot.close()
 
     async def test_only_verified_wall_and_torch_permutations_determine_the_result(self):
@@ -126,7 +173,7 @@ class BlockLightTests(unittest.IsolatedAsyncioTestCase):
                 await self.deliver(self.update(west, STONE, layer=1))
                 self.assertIsNone(self.query(target))
         await self.deliver(self.update(west, AIR, layer=1))
-        for state in (DEEPSLATE_X, TORCH_UNKNOWN):
+        for state in (DEEPSLATE_X, TORCH_UNKNOWN, SOUL_TORCH_WEST):
             with self.subTest(runtime_id=state[True]):
                 await self.deliver(self.update(west, state))
                 self.assertIsNone(self.query(target))
@@ -190,4 +237,6 @@ class BlockLightTests(unittest.IsolatedAsyncioTestCase):
         await self.deliver(self.update((14, 0, 0), AIR), self.update((15, 0, 0), GLOWSTONE))
         self.assertEqual(self.query(target), 0)
         await self.deliver(self.update((14, 0, 0), GLASS))
+        self.assertEqual(self.query(target), 0)
+        await self.deliver(self.update((14, 0, 0), DEEPSLATE_X))
         self.assertIsNone(self.query(target))
