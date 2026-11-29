@@ -469,9 +469,12 @@ raise `ValueError`, as in `vanilla_blocks()`.
 The table covers verified single-item rules for 98 block types, including
 colored concrete and wool slabs and stairs, and shelf mushrooms. For
 example, a black concrete double slab yields `("minecraft:black_concrete_slab",)`
-with a copper pickaxe and `()` with bare hands. The result describes item
-names only. Counts, container contents, enchantments, and effects from
-other blocks are outside the scope of this query.
+with a copper pickaxe and `()` with bare hands. For wheat, `growth` values
+0 through 6 yield `("minecraft:wheat_seeds",)`. At `growth=7` the result is
+`("minecraft:wheat", "minecraft:wheat_seeds")`. Mature wheat can drop
+without seeds. Both rules cover bare hands and the same 48 supported
+unenchanted tools. Counts, probabilities, container contents, enchantments,
+and effects from other blocks are outside the scope of this query.
 
 ## Read a biome ID
 

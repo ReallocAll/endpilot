@@ -90,6 +90,42 @@ class BlockDropKindsTests(unittest.TestCase):
             self.assertEqual(vanilla_block_drops("minecraft:shelf_mushroom", state, tool="minecraft:shears"),
                              ("minecraft:shelf_mushroom",))
 
+    def test_wheat_drop_names_follow_exact_growth(self):
+        name = "minecraft:wheat"
+        for tool in (None, "minecraft:iron_hoe", "minecraft:shears"):
+            for growth in range(8):
+                with self.subTest(growth=growth, tool=tool):
+                    expected = ("minecraft:wheat_seeds",)
+                    if growth == 7:
+                        expected = ("minecraft:wheat", *expected)
+                    self.assertEqual(vanilla_block_drops(name, {"growth": growth}, tool=tool), expected)
+
+    def test_wheat_reuses_state_tool_and_protocol_validation(self):
+        name = "minecraft:wheat"
+        invalid = [None, [], {}, {"stage": 7}, {"growth": 7, "extra": 0}]
+        invalid.extend({"growth": growth} for growth in (-1, 8, True, 7.0, "7"))
+        for states in invalid:
+            with self.subTest(states=states):
+                self.assertIsNone(vanilla_block_drops(name, states))
+
+        state = BlockStateObservation((0, 0, 0), 1670228562, 0, name, {"growth": 7})
+        self.assertEqual(vanilla_block_drops(state.name, state.properties),
+                         ("minecraft:wheat", "minecraft:wheat_seeds"))
+        for tool in ("minecraft:stick", "shears", "custom:shears", 1):
+            with self.subTest(tool=tool):
+                self.assertIsNone(vanilla_block_drops(state.name, state.properties, tool=tool))
+        with self.assertRaisesRegex(ValueError, "unsupported vanilla block protocol"):
+            vanilla_block_drops(state.name, state.properties, protocol=2193)
+
+    def test_wheat_uses_the_growth_value_it_validated(self):
+        class StringIndex(dict):
+            def __getitem__(self, key):
+                return str(super().__getitem__(key))
+
+        states = StringIndex(growth=7)
+        self.assertEqual(vanilla_block_drops("minecraft:wheat", states),
+                         ("minecraft:wheat", "minecraft:wheat_seeds"))
+
     def test_rejects_missing_extra_wrong_type_and_out_of_range_state_values(self):
         mushroom = {"growth": 0, "minecraft:cardinal_direction": "north"}
         invalid = [None, [], {}, {"growth": 0}, {"growth": 0, "wrong": "north"},
@@ -109,7 +145,7 @@ class BlockDropKindsTests(unittest.TestCase):
             with self.subTest(tool=tool):
                 self.assertIsNone(vanilla_block_drops("minecraft:black_concrete_double_slab", states, tool=tool))
         for name, properties in (("black_concrete_double_slab", states), ("minecraft:unregistered", {}),
-                                 ("minecraft:glass", {}), ("minecraft:wheat", {"growth": 7})):
+                                 ("minecraft:glass", {}), ("custom:wheat", {"growth": 7})):
             with self.subTest(name=name):
                 self.assertIsNone(vanilla_block_drops(name, properties))
 

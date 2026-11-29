@@ -97,14 +97,16 @@ def vanilla_block_drops(
     _check_protocol(protocol)
     if type(name) is not str or (tool is not None and type(tool) is not str) or not isinstance(states, Mapping):
         return None
+    wheat = name == "minecraft:wheat"
     columns, blocks = _block_drops_2225()
     column, fact = columns.get(tool), blocks.get(name)
-    if column is None or fact is None:
+    if column is None or (fact is None and not wheat):
         return None
 
     _, layout = _state_lookup()[1][name]
     if len(states) != len(layout):
         return None
+    wheat_growth = None
     for key, kind, values in layout:
         value = states.get(key)
         if kind == "byte":
@@ -113,6 +115,13 @@ def vanilla_block_drops(
             valid_type = type(value) is (str if kind == "string" else int)
         if not valid_type or value not in values:
             return None
+        if wheat and key == "growth":
+            wheat_growth = value
+
+    if wheat:
+        if wheat_growth == 7:
+            return ("minecraft:wheat", "minecraft:wheat_seeds")
+        return ("minecraft:wheat_seeds",)
 
     items, profile = fact
     status = profile[column]
