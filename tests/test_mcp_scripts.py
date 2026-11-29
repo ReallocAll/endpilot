@@ -1953,6 +1953,68 @@ async def main(bot):
         self.assertEqual(final["result"], [2, 3, 0, -3])
         self.assertEqual(len(requests()), 2)
 
+    async def test_drop_cursor_item_projects_empty_success_and_rejection_in_the_worker(self):
+        b = self.bot.protocol.binding
+        fixture = test_scheduled_input.ScheduledInputTests()
+        await fixture.observe(self.bot, self.wire, b.SetPlayerGameTypePacket(player_game_type=b.GameType.SURVIVAL))
+        await fixture.observe(self.bot, self.wire, b.ContainerOpenPacket(
+            container_id=2, type=b.ContainerType.INVENTORY,
+            pos=b.BlockPos(x=0, y=-59, z=0), entity_unique_id=-1,
+        ))
+
+        async def cursor(item):
+            await fixture.observe(self.bot, self.wire, b.InventoryContentPacket(
+                inventory_id=b.ContainerID.PLAYER_ONLY_UI, slots=[item],
+            ))
+
+        def requests():
+            return [request for packet in self.wire.sent if isinstance(packet, b.ItemStackRequestPacket)
+                    for request in packet.requests]
+
+        await cursor(b.SerializedNetworkItemStackDescriptor())
+        run = await self.start("async def main(bot): return await bot.drop_cursor_item()")
+        empty = await self.completed(run)
+        self.assertEqual(empty["state"], "succeeded", empty)
+        self.assertIsNone(empty["result"])
+        self.assertEqual(requests(), [])
+
+        await cursor(b.SerializedNetworkItemStackDescriptor(id=883, stack_size=3, net_id_variant=40))
+        run = await self.start("""
+async def main(bot):
+    first = await bot.drop_cursor_item()
+    second = await bot.drop_cursor_item(whole_stack=True)
+    return [first, second]
+""")
+        await self.wait_for(run, lambda _: len(requests()) == 1)
+        first, = requests()
+        self.assertEqual(first.actions[0].amount, 1)
+        await fixture.observe(self.bot, self.wire, b.ItemStackResponsePacket(responses=[b.ItemStackResponseInfo(
+            client_request_id=first.client_request_id, result=b.ItemStackNetResult.SUCCESS, containers=[
+                b.ItemStackResponseContainerInfo(
+                    full_container_name=b.FullContainerName(name=b.ContainerEnumName.CURSOR_CONTAINER),
+                    slots=[b.ItemStackResponseSlotInfo(
+                        requested_slot=0, slot=0, amount=2, item_stack_net_id=b.ItemStackNetId(raw_id=40),
+                        custom_name=b.RedactableString(unredacted_string="", redacted_string=None),
+                        durability_correction=0,
+                    )],
+                ),
+            ],
+        )]))
+        await self.wait_for(run, lambda _: len(requests()) == 2)
+        second = requests()[1]
+        self.assertEqual((second.actions[0].amount, second.actions[0].source.net_id_variant), (2, 40))
+        await fixture.observe(self.bot, self.wire, b.ItemStackResponsePacket(responses=[b.ItemStackResponseInfo(
+            client_request_id=second.client_request_id, result=b.ItemStackNetResult.FAILED_TO_VALIDATE_SRC_SLOT,
+            containers=None,
+        )]))
+        final = await self.completed(run)
+        self.assertEqual(final["state"], "succeeded", final)
+        self.assertEqual(final["result"], [
+            {"result": {"name": "SUCCESS"}, "client_request_id": {"raw_id": -1}},
+            {"result": {"name": "FAILED_TO_VALIDATE_SRC_SLOT"}, "client_request_id": {"raw_id": -3}},
+        ])
+        self.assertEqual(len(requests()), 2)
+
     async def test_click_window_slot_projects_none_and_the_resident_verdict(self):
         b = self.bot.protocol.binding
         empty = b.SerializedNetworkItemStackDescriptor()

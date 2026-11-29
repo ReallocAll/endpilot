@@ -175,6 +175,31 @@ def _receipt_stack(stack: HeldItemStack, slot) -> HeldItemStack:
     return replace(stack, count=int(slot.amount), net_id=stack.net_id if net_id is None else int(net_id.raw_id))
 
 
+async def _drop_cursor_item(bot: Bot, *, whole_stack: bool, timeout: float):
+    if type(whole_stack) is not bool:
+        raise ValueError("whole_stack must be a boolean")
+    if not isfinite(timeout) or timeout < 0:
+        raise ValueError("timeout must be finite and nonnegative")
+    inventory, containers, window = bot._inventory, bot._containers, bot.open_window
+    if (inventory is None or containers is None or window is None or inventory._cursor_window is not window
+            or bot.protocol.number != 2225 or bot.game_mode != GameType.SURVIVAL):
+        raise RuntimeError("dropping the cursor requires a current protocol 2225 window in survival mode")
+    chest = window.container_type == "CONTAINER" and window.entity_unique_id == -1
+    width = containers._ordinary_chest_width(window) if chest else None
+    if width is None and not containers._is_personal_inventory_window(window):
+        raise RuntimeError("open your personal inventory or an observed ordinary chest before dropping the cursor")
+    layout = containers._layout_token
+
+    def window_is_current():
+        return (inventory._cursor_window is window and (not chest or (
+            containers._layout_token is layout and containers._ordinary_chest_width(window) == width
+        )))
+
+    return await inventory._drop_cursor_item(
+        window, whole_stack=whole_stack, timeout=timeout, window_is_current=window_is_current,
+    )
+
+
 async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, timeout: float):
     if area not in ("inventory", "container", "crafting", "armor", "offhand"):
         raise ValueError("area must be 'inventory', 'container', 'crafting', 'armor' or 'offhand'")

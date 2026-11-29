@@ -238,6 +238,18 @@ class CursorInventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.bot.take_inventory_to_cursor(12, half=True)).stop_reason, "unobserved")
         self.assertEqual(len(self.requests), 1)
         await self.deliver(self.slot(12, self.apple(2, 1)))
+        try:
+            retry = await self.bot.take_inventory_to_cursor(12, half=True, timeout=0.2)
+        finally:
+            if len(self.requests) > 1:
+                leaked = self.requests[-1]
+                action, = leaked.actions
+                await self.verdict(leaked, result="FAILED_TO_VALIDATE_DST_SLOT")
+                self.fail(f"stale Take after cursor proof: count={action.amount} "
+                          f"source={action.source.net_id_variant} cursor={action.destination.net_id_variant}")
+        self.assertEqual(retry.stop_reason, "unobserved")
+        self.assertFalse(refreshing.done())
+        await self.deliver(self.content(self.apple(3, 5), container="PLAYER_ONLY_UI"))
         self.assertIsNone(await asyncio.wait_for(refreshing, 1))
         self.assertEqual(len(self.refreshes), 1)
 

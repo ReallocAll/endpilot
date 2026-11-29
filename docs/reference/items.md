@@ -237,6 +237,16 @@ Once the relevant slots and cursor are observed, the personal window supports
 `take_inventory_to_cursor`, `place_one_from_cursor`,
 `swap_cursor_with_inventory`, and `return_cursor_to_inventory`.
 
+### Drop an observed cursor item
+
+Use `await bot.drop_cursor_item()` to drop one item from the cursor, or pass
+`whole_stack=True` to drop the entire observed stack. In protocol 2225 survival,
+open your personal inventory or an observed ordinary single or paired double
+chest. A confirmed empty cursor returns `None` and sends no
+request. A submitted drop returns the matching item-stack verdict, including
+a rejection. Use entity observations to confirm that the dropped item is
+visible in the world.
+
 ### Click one observed slot
 
 Use `await bot.click_window_slot(12)` to left-click a main inventory slot in

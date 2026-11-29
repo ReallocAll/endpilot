@@ -256,6 +256,14 @@ def _exchange_receipt(response, names, index, *, required_name=None):
     return None
 
 
+def _single_cursor_receipt(response):
+    groups = [group for group in response.containers or ()
+              if group.full_container_name.name.name == _CURSOR_CONTAINER]
+    if len(groups) != 1 or len(groups[0].slots) != 1:
+        return None
+    return _exchange_receipt(response, (_CURSOR_CONTAINER,), 0)
+
+
 class Inventory:
     def __init__(self, packets, player_id: int, *, game_mode_generation: Callable[[], object] | None = None):
         self.packets = packets
@@ -1746,6 +1754,22 @@ class Inventory:
         else:
             crafting._invalidate_grid_slot(endpoint.slot)
 
+    def _retire_repeated_cursor(self, window, before):
+        # A report can arrive after submission and still describe the old stack.
+        if self._cursor_window is window and _stack_snapshot(self._cursor_item) == before:
+            self._cursor_item = None
+
+    def _settle_cursor_verdict(self, window, before, response, apply_pair, disproves_cursor):
+        try:
+            apply_pair(response)
+        finally:
+            # A cursor correction can disprove a repeated report even when the
+            # peer can no longer settle. It cannot reconstruct either stack.
+            if self._cursor_window is window and response.result.name == "SUCCESS":
+                receipt = _single_cursor_receipt(response)
+                if receipt is not None and disproves_cursor(receipt):
+                    self._retire_repeated_cursor(window, before)
+
     def _retire_disproved_cursor_observations(self, endpoints, before, current, after, reported, *, crafting):
         # A report can arrive after submission and still describe the pre-request stack.
         cursor_stale, peer_stale = (
@@ -1903,7 +1927,7 @@ class Inventory:
                     return None
             return receipts
 
-        def apply(response):
+        def apply_pair(response):
             current_window = cursor_scope_is_current()
             if response.result.name != "SUCCESS" or (not current_window and not offhand):
                 return
@@ -1965,6 +1989,13 @@ class Inventory:
             self._unconfirmed_swap_slots.discard(peer_endpoint)
             if containers is not None:
                 containers._notify_slot_changes(window, before)
+
+        def disproves_cursor(receipt):
+            return (receipt.amount == snapshots[1].count and receipt.item_stack_net_id is not None
+                    and int(receipt.item_stack_net_id.raw_id) == snapshots[1].net_id)
+
+        def apply(response):
+            self._settle_cursor_verdict(window, snapshots[0], response, apply_pair, disproves_cursor)
 
         return await self._request_item_stack(
             request, apply, timeout=timeout if deadline is None else max(0, deadline - loop.time()),
@@ -2136,7 +2167,7 @@ class Inventory:
             return (moved, _response_item(b, peer_item, source_item, peer_receipt),
                     _response_item(b, cursor_item, source_item, cursor_receipt))
 
-        def apply(response):
+        def apply_pair(response):
             current_window = self._cursor_window is window if offhand else is_current()
             if not current_window and not offhand:
                 return
@@ -2209,6 +2240,21 @@ class Inventory:
                 write_peer(peer_after)
             if on_confirmed is not None:
                 on_confirmed(moved, _stack_snapshot(cursor_after))
+
+        def disproves_cursor(receipt):
+            before, peer_before = originals
+            delta = int(receipt.amount) - before.count
+            net_id = None if receipt.item_stack_net_id is None else int(receipt.item_stack_net_id.raw_id)
+            if not take:
+                return 0 < -delta <= amount and (not receipt.amount or net_id == before.net_id)
+            if delta != amount:
+                return False
+            if before.count:
+                return net_id == before.net_id
+            return (net_id == peer_before.net_id) == (amount == peer_before.count)
+
+        def apply(response):
+            self._settle_cursor_verdict(window, originals[0], response, apply_pair, disproves_cursor)
 
         return await self._request_item_stack(
             request, apply, timeout=timeout if deadline is None else max(0, deadline - loop.time()),
@@ -2450,6 +2496,80 @@ class Inventory:
                 _on_confirmed()
 
         return await self._request_item_stack(request, apply, timeout=timeout, queued=_queued, _at_write=_at_write)
+
+    async def _drop_cursor_item(self, window, *, whole_stack: bool, timeout: float, window_is_current):
+        endpoints = frozenset(((id(window), 0),))
+        if self._requests_for_endpoints(endpoints):
+            raise RuntimeError("the cursor has an unsettled item-stack request")
+        cursor = self._cursor_item
+        if not _valid_transfer_stack(cursor):
+            raise RuntimeError("dropping requires an observed cursor with a valid stack network ID")
+        if not cursor.id:
+            return None
+        original = _stack_snapshot(cursor)
+        amount = original.count if whole_stack else 1
+        remaining = original.count - amount
+        mode_generation = self._game_mode_generation()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+
+        b = self.packets.protocol.binding
+        cereal = b.ItemStackRequestCereal
+        source = cereal.SlotInfoData(
+            full_container_name=b.FullContainerName(name=b.ContainerEnumName.CURSOR_CONTAINER),
+            slot=0, net_id_variant=original.net_id,
+        )
+        request_id = self._allocate_request_id()
+        request = b.ItemStackRequestPacketData.RequestData(
+            client_request_id=b.ItemStackRequestId(raw_id=request_id),
+            actions=[cereal.DropActionData(amount=amount, source=source, randomly=False)],
+            strings_to_filter=[], strings_to_filter_origin=b.TextProcessingEventOrigin.UNKNOWN,
+        )
+        observed = False
+        uncertain = False
+
+        def at_write():
+            if loop.time() >= deadline:
+                raise TimeoutError
+            if not window_is_current() or self._game_mode_generation() is not mode_generation:
+                raise _InventoryMoveNotSubmitted("cursor drop window or game mode changed before submission")
+            own = self._pending_requests[request_id]
+            if any(pending is not own for pending in self._requests_for_endpoints(endpoints)):
+                raise _InventoryMoveNotSubmitted("the cursor has an unsettled item-stack request")
+            if _stack_snapshot(self._cursor_item) != original:
+                raise _InventoryMoveNotSubmitted("cursor changed before drop submission")
+            self._cursor_item = None
+
+        def observe(_endpoint, _item):
+            nonlocal observed
+            observed = True
+
+        def mark_uncertain():
+            nonlocal uncertain
+            uncertain = True
+            self._retire_repeated_cursor(window, original)
+
+        def apply(response):
+            # Layout and mode authorize the write. The resulting drop belongs
+            # to the cursor of the submitted window.
+            if self._cursor_window is not window:
+                return
+            self._retire_repeated_cursor(window, original)
+            if observed or uncertain or response.result.name != "SUCCESS":
+                return
+            if len(response.containers or ()) != 1:
+                return
+            receipt = _single_cursor_receipt(response)
+            if (receipt is None or receipt.amount != remaining or receipt.durability_correction
+                    or (remaining and int(receipt.item_stack_net_id.raw_id) != original.net_id)):
+                return
+            self._cursor_item = _response_item(b, cursor, cursor, receipt)
+
+        return await self._request_item_stack(
+            request, apply, timeout=max(0, deadline - loop.time()),
+            _endpoints=endpoints, _at_write=at_write, _exclusive_exchange=True,
+            _on_unconfirmed=mark_uncertain, _on_slot_observed=observe, _on_failed_submission=mark_uncertain,
+        )
 
     async def drop_item(self, slot: int, amount: int = 1, *, timeout: float = 15, _queued: bool = False):
         """Drop part of an observed inventory stack; return the matching BDS verdict.

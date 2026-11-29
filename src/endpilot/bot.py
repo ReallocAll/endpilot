@@ -82,7 +82,7 @@ from .player_state import (
 )
 from .qa import PacketTimeline
 from .qa_terrain import _TerrainObserver
-from .range_transfer import RangeTransferResult, _click_window_slot, _transfer_cursor
+from .range_transfer import RangeTransferResult, _click_window_slot, _drop_cursor_item, _transfer_cursor
 from .recipes import Recipe, RecipeDeltaPlan, Recipes
 from .recoverable_error import RecoverableError
 from .resource_packs import PackDecisionHandler, ResourcePackIndex
@@ -2740,6 +2740,14 @@ class Bot:
     ) -> RangeTransferResult:
         """Return the observed cursor stack to compatible or empty ordinary chest slots in the range."""
         return await _transfer_cursor(self, destination_slots, mode="return", area="container", timeout=timeout)
+
+    async def drop_cursor_item(self, *, whole_stack: bool = False, timeout: float = 15):
+        """Drop one item or the whole observed cursor stack from a survival inventory or ordinary chest.
+
+        Return the matching BDS item-stack verdict, or None for an observed empty cursor.
+        A verdict confirms the inventory request and does not wait for the dropped entity.
+        """
+        return await _drop_cursor_item(self, whole_stack=whole_stack, timeout=timeout)
 
     async def click_window_slot(
         self, slot: int, *, area: Literal["inventory", "container", "crafting", "armor", "offhand"] = "inventory",

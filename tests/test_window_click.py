@@ -94,6 +94,500 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
         self.emit(self.b.ItemRegistryPacket(items=[self.b.ItemData(id=IRON_INGOT, name=name)]))
         self.assertEqual(self.bot.item_registry.name_for_id(IRON_INGOT), name)
 
+    async def test_drop_cursor_one_then_whole_uses_the_confirmed_remainder(self):
+        pending = self.hold_requests()
+        self.game_mode("SURVIVAL")
+        for kind in ("personal", "single", "double"):
+            with self.subTest(kind=kind):
+                if kind == "personal":
+                    self.open_window("INVENTORY", width=None)
+                else:
+                    if kind == "double":
+                        self.observe_chest_pair()
+                    self.open_chest(self.stack(ranges.STICK, 8, 52), width=54 if kind == "double" else 27)
+                self.player_slot(9, self.stack(ranges.STICK, 4, 61))
+                self.cursor(ranges.PAPER, 3, 40, user_data=b"cursor metadata")
+                initial_main, initial_chest = self.bot.inventory_slots, self.bot.container_slots
+                for whole, amount, remaining in ((False, 1, 2), (True, 2, 0)):
+                    dropping = self.start(self.bot.drop_cursor_item(whole_stack=whole))
+                    request = await asyncio.wait_for(pending.get(), 1)
+                    action, = request.actions
+                    self.assertIsInstance(action, self.b.ItemStackRequestCereal.DropActionData)
+                    self.assertEqual((action.amount, action.randomly, self.address(action.source)),
+                                     (amount, False, (CURSOR, 0, 40)))
+                    self.reply(request, [(CURSOR, 0, remaining, 40 if remaining else None)])
+                    verdict = await dropping
+                    self.assertEqual((verdict.client_request_id, verdict.result.name),
+                                     (request.client_request_id, "SUCCESS"))
+                    self.assertEqual(self.bot.last_cursor_observation.count, remaining)
+                    self.assertIsNone(self.bot.last_cursor_observation.observed_item)
+                    if remaining:
+                        self.assertEqual(self.bot._inventory._cursor_item.user_data_buffer, b"cursor metadata")
+                before = len(self.outgoing())
+                self.assertIsNone(await self.bot.drop_cursor_item())
+                self.assertEqual(len(self.outgoing()), before)
+                self.assertEqual((self.bot.inventory_slots, self.bot.container_slots), (initial_main, initial_chest))
+
+    async def test_drop_cursor_requires_survival_layout_and_known_cursor(self):
+        drop = self.bot.drop_cursor_item
+        with self.assertRaisesRegex(ValueError, "whole_stack"):
+            await drop(whole_stack=1)
+        self.game_mode("SURVIVAL")
+        self.open_window("WORKBENCH", width=None)
+        self.cursor(ranges.PAPER, 3, 40)
+        with self.assertRaisesRegex(RuntimeError, "personal inventory or an observed ordinary chest"):
+            await drop()
+        self.open_chest(width=26)
+        self.cursor(ranges.PAPER, 3, 40)
+        with self.assertRaisesRegex(RuntimeError, "observed ordinary chest"):
+            await drop()
+        self.open_window("INVENTORY", width=None)
+        with self.assertRaisesRegex(RuntimeError, "observed cursor"):
+            await drop()
+        self.cursor(ranges.PAPER, 3, 40)
+        self.game_mode("CREATIVE")
+        with self.assertRaisesRegex(RuntimeError, "survival mode"):
+            await drop()
+        self.game_mode("SURVIVAL")
+        with self.assertRaises(TimeoutError):
+            await drop(timeout=0)
+        with self.assertRaises(ValueError):
+            await self.bot.click_window_slot(-999)
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_drop_cursor_rechecks_at_write_and_withdraws_before_submission(self):
+        self.game_mode("SURVIVAL")
+        send = self.stream.send
+        for cause in ("cursor", "mode", "layout", "cancel"):
+            with self.subTest(cause=cause):
+                if cause == "layout":
+                    self.observe_chest_pair()
+                    self.open_chest(width=54)
+                else:
+                    self.open_window("INVENTORY", width=None)
+                self.cursor(ranges.PAPER, 3, 40)
+                entered, release = asyncio.Event(), asyncio.Event()
+
+                async def defer(packet, **kwargs):
+                    entered.set()
+                    await release.wait()
+                    await send(packet, **kwargs)
+
+                with patch.object(self.stream, "send", defer):
+                    dropping = self.start(self.bot.drop_cursor_item())
+                    await asyncio.wait_for(entered.wait(), 1)
+                    if cause == "cancel":
+                        dropping.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await dropping
+                    else:
+                        if cause == "layout":
+                            self.observe_chest_pair_root(ranges.EAST)
+                        elif cause == "mode":
+                            self.game_mode("CREATIVE")
+                            self.game_mode("SURVIVAL")
+                        else:
+                            self.cursor(ranges.PAPER, 2, 40)
+                        release.set()
+                        with self.assertRaisesRegex(RuntimeError, "changed before"):
+                            await dropping
+                self.assertEqual(self.outgoing(), [])
+
+    async def test_drop_cursor_needs_an_exact_single_source_receipt(self):
+        self.game_mode("SURVIVAL")
+        pending = self.hold_requests()
+        correct = (CURSOR, 0, 2, 40)
+        for rows, verdict in (
+            ([], "SUCCESS"), ([], "FAILED_TO_VALIDATE_SRC_SLOT"),
+            ([(ranges.PLAYER, 0, 2, 40)], "SUCCESS"),
+            ([(CURSOR, 1, 2, 40)], "SUCCESS"), ([(CURSOR, 0, 1, 40)], "SUCCESS"),
+            ([(CURSOR, 0, 2, 41)], "SUCCESS"), ([correct, correct], "SUCCESS"),
+            ([correct, (ranges.PLAYER, 0, 2, 40)], "SUCCESS"),
+        ):
+            with self.subTest(rows=rows, verdict=verdict):
+                self.open_window("INVENTORY", width=None)
+                self.cursor(ranges.PAPER, 3, 40)
+                dropping = self.start(self.bot.drop_cursor_item())
+                request = await asyncio.wait_for(pending.get(), 1)
+                self.cursor(ranges.PAPER, 3, 40)
+                with self.assertRaisesRegex(RuntimeError, "unsettled"):
+                    await self.bot.drop_cursor_item()
+                self.reply(request, rows, verdict=verdict)
+                self.assertEqual((await dropping).result.name, verdict)
+                before = len(self.outgoing())
+                with self.assertRaisesRegex(RuntimeError, "observed cursor"):
+                    await self.bot.drop_cursor_item(timeout=0.2)
+                self.assertEqual(len(self.outgoing()), before)
+        self.cursor(ranges.PAPER, 2, 42)
+        retry = self.start(self.bot.drop_cursor_item(whole_stack=True))
+        request = await asyncio.wait_for(pending.get(), 1)
+        action, = request.actions
+        self.assertEqual((action.amount, action.source.net_id_variant), (2, 42))
+        self.reply(request, [(CURSOR, 0, 0, None)])
+        self.assertEqual((await retry).result.name, "SUCCESS")
+
+    async def test_late_drop_keeps_new_observation_and_retires_repeated_input(self):
+        self.game_mode("SURVIVAL")
+        pending = self.hold_requests()
+        for stopped, observation in (("cancel", "repeated"), ("timeout", "changed"), ("cancel", "reopened")):
+            with self.subTest(stopped=stopped, observation=observation):
+                self.open_window("INVENTORY", width=None)
+                self.cursor(ranges.PAPER, 3, 40)
+                dropping = self.start(self.bot.drop_cursor_item(timeout=0.1 if stopped == "timeout" else 5))
+                request = await asyncio.wait_for(pending.get(), 1)
+                if stopped == "cancel":
+                    dropping.cancel()
+                with self.assertRaises(TimeoutError if stopped == "timeout" else asyncio.CancelledError):
+                    await dropping
+                if observation == "reopened":
+                    self.open_window("INVENTORY", width=None)
+                if observation == "repeated":
+                    self.cursor(ranges.PAPER, 3, 40)
+                else:
+                    self.cursor(ranges.STICK, 4, 61)
+                self.reply(request, [(CURSOR, 0, 2, 40)])
+                self.assertEqual(self.bot.last_cursor_observation.count, 2)
+                if observation == "repeated":
+                    with self.assertRaisesRegex(RuntimeError, "observed cursor"):
+                        await self.bot.drop_cursor_item()
+                    self.cursor(ranges.STICK, 4, 61)
+                retry = self.start(self.bot.drop_cursor_item(whole_stack=True))
+                request = await asyncio.wait_for(pending.get(), 1)
+                action, = request.actions
+                self.assertEqual((action.amount, self.address(action.source)), (4, (CURSOR, 0, 61)))
+                self.reply(request, [(CURSOR, 0, 0, None)])
+                self.assertEqual((await retry).result.name, "SUCCESS")
+
+    async def test_drop_cursor_write_error_keeps_ownership_until_the_verdict(self):
+        self.game_mode("SURVIVAL")
+        self.open_window("INVENTORY", width=None)
+        self.cursor(ranges.PAPER, 3, 40)
+        pending = self.hold_requests()
+        send = self.stream.send
+
+        async def fail_after_write(packet, **kwargs):
+            await send(packet, **kwargs)
+            raise OSError("transport write outcome unknown")
+
+        with patch.object(self.stream, "send", fail_after_write):
+            with self.assertRaisesRegex(OSError, "write outcome unknown"):
+                await self.bot.drop_cursor_item()
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.cursor(ranges.PAPER, 3, 40)
+        with self.assertRaisesRegex(RuntimeError, "unsettled"):
+            await self.bot.drop_cursor_item()
+        self.reply(request, [(CURSOR, 0, 2, 40)])
+        with self.assertRaisesRegex(RuntimeError, "observed cursor"):
+            await self.bot.drop_cursor_item()
+        self.assertEqual(len(self.outgoing()), 1)
+
+    async def test_submitted_drop_uses_cursor_window_during_chest_layout_change(self):
+        pending = self.hold_requests()
+        self.game_mode("SURVIVAL")
+        for variant, expected in (
+            ("repeated", None), ("no_report", (2, 40)), ("newer", (4, 61)),
+            ("reopened", (3, 40)), ("incomplete", None), ("mode", None),
+        ):
+            with self.subTest(variant=variant):
+                self.open_chest()
+                window = self.bot.open_window
+                containers = self.bot._containers
+                self.assertEqual(containers._ordinary_chest_width(window), 27)
+                self.cursor(ranges.PAPER, 3, 40)
+                dropping = self.start(self.bot.drop_cursor_item())
+                request = await asyncio.wait_for(pending.get(), 1)
+                if variant == "mode":
+                    self.game_mode("CREATIVE")
+                else:
+                    self.observe_chest_pair()
+                    self.assertIsNone(containers._ordinary_chest_width(window))
+                self.assertIs(self.bot.open_window, window)
+                if variant == "reopened":
+                    # Re-open the same numbered chest window with the same cursor value.
+                    self.observe_chest_pair_root(ranges.POSITION)
+                    self.observe_chest_pair_root(ranges.EAST)
+                    self.open_chest()
+                    self.assertEqual(self.bot.open_window.container_id, window.container_id)
+                    self.assertIsNot(self.bot.open_window, window)
+                if variant in ("repeated", "reopened", "mode"):
+                    self.cursor(ranges.PAPER, 3, 40)
+                elif variant == "newer":
+                    self.cursor(ranges.STICK, 4, 61)
+                self.reply(request, [] if variant == "incomplete" else [(CURSOR, 0, 2, 40)])
+                self.assertEqual((await dropping).result.name, "SUCCESS")
+                self.game_mode("SURVIVAL")
+                self.observe_chest_pair_root(ranges.POSITION)
+                self.observe_chest_pair_root(ranges.EAST)
+                self.content(width=27)
+                self.assertEqual(containers._ordinary_chest_width(self.bot.open_window), 27)
+
+                if expected is None:
+                    before = len(self.outgoing())
+                    try:
+                        with self.assertRaisesRegex(RuntimeError, "observed cursor"):
+                            await self.bot.drop_cursor_item(whole_stack=True, timeout=0.2)
+                    finally:
+                        if len(self.outgoing()) > before:
+                            leaked = pending.get_nowait()
+                            action, = leaked.actions
+                            self.reply(leaked, verdict="FAILED_TO_VALIDATE_SRC_SLOT")
+                            self.fail(f"stale cursor drop sent count={action.amount} stack={action.source.net_id_variant}")
+                    continue
+                retry = self.start(self.bot.drop_cursor_item(whole_stack=True))
+                try:
+                    sent = await asyncio.wait_for(pending.get(), 1)
+                except TimeoutError:
+                    retry.result()
+                    raise
+                action, = sent.actions
+                self.assertEqual((action.amount, action.source.net_id_variant), expected)
+                self.reply(sent, [(CURSOR, 0, 0, None)])
+                self.assertEqual((await retry).result.name, "SUCCESS")
+
+    async def test_chest_drop_cannot_use_a_cursor_disproved_by_a_previous_move_or_swap(self):
+        pending = self.hold_requests()
+        self.game_mode("SURVIVAL")
+        for motion, observation in (
+            ("swap", "repeated"), ("take", "repeated"), ("place", "repeated"),
+            ("swap", "newer"), ("swap", "reopened"),
+        ):
+            with self.subTest(motion=motion, observation=observation):
+                self.open_chest(self.stack(ranges.STICK, 7, 52) if motion != "place" else self.stack())
+                window = self.bot.open_window
+                box_before = self.bot.container_slots[0]
+                original = () if motion == "take" else (ranges.PAPER, 3, 40)
+                self.cursor(*original)
+                if motion == "swap":
+                    operation = self.bot.swap_cursor_with_container(0)
+                    corrections = [(CURSOR, 0, 7, 52), (ranges.CHEST, 0, 3, 40)]
+                    fresh = (ranges.STICK, 7, 52)
+                elif motion == "take":
+                    operation = self.bot.take_container_to_cursor(0, half=True)
+                    corrections = [(ranges.CHEST, 0, 3, 52), (CURSOR, 0, 4, 61)]
+                    fresh = (ranges.STICK, 4, 61)
+                else:
+                    operation = self.bot.click_window_slot(0, area="container", button="right")
+                    corrections = [(CURSOR, 0, 2, 40), (ranges.CHEST, 0, 1, 61)]
+                    fresh = (ranges.PAPER, 2, 40)
+                moving = self.start(operation)
+                request = await asyncio.wait_for(pending.get(), 1)
+                self.observe_chest_pair()
+                self.assertIsNone(self.bot._containers._ordinary_chest_width(window))
+                if observation == "newer":
+                    fresh = (ranges.PAPER, 4, 61)
+                    self.cursor(*fresh)
+                else:
+                    if observation == "reopened":
+                        self.observe_chest_pair_root(ranges.POSITION)
+                        self.observe_chest_pair_root(ranges.EAST)
+                        self.open_chest(box_before)
+                        self.assertEqual(self.bot.open_window.container_id, window.container_id)
+                        self.assertIsNot(self.bot.open_window, window)
+                        window = self.bot.open_window
+                        fresh = original
+                    self.cursor(*original)
+                self.reply(request, corrections)
+                await moving
+                box_after = self.bot.container_slots[0]
+                self.assertEqual((box_after.stack_size, box_after.net_id_variant),
+                                 (box_before.stack_size, box_before.net_id_variant))
+                self.observe_chest_pair_root(ranges.POSITION)
+                self.observe_chest_pair_root(ranges.EAST)
+                self.content(width=27)
+                self.assertIs(self.bot.open_window, window)
+                self.assertEqual(self.bot._containers._ordinary_chest_width(window), 27)
+
+                if observation == "repeated":
+                    before = len(self.outgoing())
+                    try:
+                        with self.assertRaisesRegex(RuntimeError, "observed cursor"):
+                            await self.bot.drop_cursor_item(whole_stack=True, timeout=0.2)
+                    finally:
+                        if len(self.outgoing()) > before:
+                            leaked = pending.get_nowait()
+                            action, = leaked.actions
+                            self.reply(leaked, verdict="FAILED_TO_VALIDATE_SRC_SLOT")
+                            self.fail(f"stale Drop after {motion}: count={action.amount} stack={action.source.net_id_variant}")
+                    self.assertEqual(len(self.outgoing()), before)
+                    self.cursor(*fresh)
+                dropping = self.start(self.bot.drop_cursor_item(whole_stack=True))
+                request = await asyncio.wait_for(pending.get(), 1)
+                action, = request.actions
+                self.assertEqual((action.amount, action.source.net_id_variant), fresh[1:])
+                self.reply(request, [(CURSOR, 0, 0, None)])
+                self.assertEqual((await dropping).result.name, "SUCCESS")
+
+    async def test_cursor_settles_when_a_peer_loses_layout_or_mode_authority(self):
+        pending = self.hold_requests()
+        self.game_mode("SURVIVAL")
+        self.bot._session.item_registry = ItemRegistrySnapshot({IRON_HELMET: "minecraft:iron_helmet"})
+        for motion in ("main_swap", "main_place", "armor_place", "grid_swap", "restored_main_swap"):
+            with self.subTest(motion=motion):
+                from_chest = motion in ("main_swap", "main_place", "restored_main_swap")
+                if from_chest:
+                    self.open_chest()
+                    area, slot, domain = "inventory", 9, ranges.PLAYER
+                    self.player_slot(slot, self.stack() if motion == "main_place" else self.stack(ranges.STICK, 7, 52))
+                    read_peer = lambda: self.bot.inventory_slots[slot]
+                else:
+                    self.open_window("INVENTORY", width=None)
+                    if motion == "armor_place":
+                        area, slot, domain = "armor", 0, ARMOR
+                        self.armor(slot)
+                        read_peer = lambda: self.bot.armor_slots[slot]
+                    else:
+                        area, slot, domain = "crafting", 28, GRID
+                        self.grid(slot, ranges.STICK, 7, 52)
+                        read_peer = lambda: self.grid_item(slot)
+                original = (IRON_HELMET, 1, 40) if motion == "armor_place" else (ranges.PAPER, 3, 40)
+                if motion == "armor_place":
+                    corrections, fresh = [(CURSOR, 0, 0, None), (domain, slot, 1, 40)], (ranges.PAPER, 2, 61)
+                elif motion == "main_place":
+                    corrections, fresh = [(CURSOR, 0, 2, 40), (domain, slot, 1, 61)], (ranges.PAPER, 2, 40)
+                else:
+                    corrections, fresh = [(CURSOR, 0, 7, 52), (domain, slot, 3, 40)], (ranges.STICK, 7, 52)
+                self.cursor(*original)
+                window = self.bot.open_window
+                working = self.start(self.bot.click_window_slot(slot, area=area, button="right"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                peer_at_write = read_peer()
+                if from_chest:
+                    self.observe_chest_pair()
+                    self.assertIsNone(self.bot._containers._ordinary_chest_width(window))
+                else:
+                    self.game_mode("CREATIVE")
+                self.cursor(*original)
+                if motion == "restored_main_swap":
+                    self.observe_chest_pair_root(ranges.POSITION)
+                    self.observe_chest_pair_root(ranges.EAST)
+                    self.content(width=27)
+                    self.assertEqual(self.bot._containers._ordinary_chest_width(window), 27)
+                self.reply(request, corrections)
+                self.assertEqual((await working).result.name, "SUCCESS")
+                if motion != "restored_main_swap":
+                    self.assertIs(read_peer(), peer_at_write)
+                if from_chest:
+                    self.observe_chest_pair_root(ranges.POSITION)
+                    self.observe_chest_pair_root(ranges.EAST)
+                    self.content(width=27)
+                    self.assertEqual(self.bot._containers._ordinary_chest_width(window), 27)
+                else:
+                    self.game_mode("SURVIVAL")
+                self.assertIs(self.bot.open_window, window)
+                before = len(self.outgoing())
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "observed cursor"):
+                        await self.bot.drop_cursor_item(whole_stack=True, timeout=0.2)
+                finally:
+                    if len(self.outgoing()) > before:
+                        leaked = pending.get_nowait()
+                        action, = leaked.actions
+                        self.reply(leaked, verdict="FAILED_TO_VALIDATE_SRC_SLOT")
+                        self.fail(f"stale Drop after {motion}: count={action.amount} stack={action.source.net_id_variant}")
+                self.assertEqual(len(self.outgoing()), before)
+                self.cursor(*fresh)
+                dropping = self.start(self.bot.drop_cursor_item(whole_stack=True))
+                submitted = await asyncio.wait_for(pending.get(), 1)
+                action, = submitted.actions
+                self.assertEqual((action.amount, action.source.net_id_variant), fresh[1:])
+                self.reply(submitted, [(CURSOR, 0, 0, None)])
+                self.assertEqual((await dropping).result.name, "SUCCESS")
+
+    async def test_chest_main_cursor_receipt_preserves_new_reopened_and_unconfirmed_states(self):
+        pending = self.hold_requests()
+        self.game_mode("SURVIVAL")
+        for observation in ("newer", "reopened", "partial", "wrong_domain"):
+            with self.subTest(observation=observation):
+                self.open_chest()
+                original_window = self.bot.open_window
+                self.player_slot(9, self.stack())
+                self.cursor(ranges.PAPER, 3, 40)
+                placing = self.start(self.bot.click_window_slot(9, button="right"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                self.observe_chest_pair()
+                corrections = [(CURSOR, 0, 2, 40), (ranges.PLAYER, 9, 1, 52)]
+                if observation == "newer":
+                    self.cursor(ranges.PAPER, 4, 63)
+                    expected = (4, 63)
+                elif observation == "reopened":
+                    self.observe_chest_pair_root(ranges.POSITION)
+                    self.observe_chest_pair_root(ranges.EAST)
+                    self.open_chest()
+                    self.assertEqual(self.bot.open_window.container_id, original_window.container_id)
+                    self.assertIsNot(self.bot.open_window, original_window)
+                    self.cursor(ranges.PAPER, 3, 40)
+                    expected = (3, 40)
+                else:
+                    expected = None
+                    if observation == "partial":
+                        corrections.pop()
+                    else:
+                        corrections[1] = ("INVENTORY_CONTAINER", 9, 1, 52)
+                self.reply(request, corrections)
+                self.assertEqual((await placing).result.name, "SUCCESS")
+                self.observe_chest_pair_root(ranges.POSITION)
+                self.observe_chest_pair_root(ranges.EAST)
+                self.content(width=27)
+                if expected is None:
+                    before = len(self.outgoing())
+                    with self.assertRaisesRegex(RuntimeError, "observed cursor"):
+                        await self.bot.drop_cursor_item(whole_stack=True, timeout=0.2)
+                    self.assertEqual(len(self.outgoing()), before)
+                    continue
+                dropping = self.start(self.bot.drop_cursor_item(whole_stack=True))
+                submitted = await asyncio.wait_for(pending.get(), 1)
+                action, = submitted.actions
+                self.assertEqual((action.amount, action.source.net_id_variant), expected)
+                self.reply(submitted, [(CURSOR, 0, 0, None)])
+                self.assertEqual((await dropping).result.name, "SUCCESS")
+
+    async def test_partial_cursor_return_after_layout_change_keeps_only_the_confirmed_prefix(self):
+        pending = self.hold_requests()
+        self.game_mode("SURVIVAL")
+        self.open_chest()
+        window = self.bot.open_window
+        self.player_slot(9, self.stack(ranges.PAPER, 63, 39))
+        self.player_slot(10, self.stack())
+        self.cursor(ranges.PAPER, 5, 40)
+        returning = self.start(self.bot.return_cursor_to_inventory(range(9, 11)))
+        first = await asyncio.wait_for(pending.get(), 1)
+        self.assertEqual(first.actions[0].amount, 1)
+        self.reply(first, [(CURSOR, 0, 4, 40), (ranges.PLAYER, 9, 64, 39)])
+        second = await asyncio.wait_for(pending.get(), 1)
+        self.assertEqual(second.actions[0].amount, 4)
+        self.observe_chest_pair()
+        self.assertIsNone(self.bot._containers._ordinary_chest_width(window))
+        self.cursor(ranges.PAPER, 4, 40)
+        # Only the cursor reports an outcome, and two of the four requested
+        # items are missing. This disproves the old cursor without confirming a peer.
+        self.reply(second, [(CURSOR, 0, 2, 40)])
+        result = await returning
+        self.assertEqual((result.confirmed_count, result.stop_reason), (1, "window_changed"))
+        self.assertEqual([(step.confirmed, step.verdict) for step in result.steps],
+                         [(1, "SUCCESS"), (None, "SUCCESS")])
+        self.assertEqual((self.bot.inventory_slots[9].stack_size, self.bot.inventory_slots[10].stack_size), (64, 0))
+        self.observe_chest_pair_root(ranges.POSITION)
+        self.observe_chest_pair_root(ranges.EAST)
+        self.content(width=27)
+        self.assertIs(self.bot.open_window, window)
+        before = len(self.outgoing())
+        try:
+            with self.assertRaisesRegex(RuntimeError, "observed cursor"):
+                await self.bot.drop_cursor_item(whole_stack=True, timeout=0.2)
+        finally:
+            if len(self.outgoing()) > before:
+                leaked = pending.get_nowait()
+                action, = leaked.actions
+                self.reply(leaked, verdict="FAILED_TO_VALIDATE_SRC_SLOT")
+                self.fail(f"stale Drop after partial return: count={action.amount} stack={action.source.net_id_variant}")
+        self.assertEqual(len(self.outgoing()), 2)
+        self.cursor(ranges.PAPER, 2, 40)
+        dropping = self.start(self.bot.drop_cursor_item(whole_stack=True))
+        submitted = await asyncio.wait_for(pending.get(), 1)
+        self.assertEqual((submitted.actions[0].amount, submitted.actions[0].source.net_id_variant), (2, 40))
+        self.reply(submitted, [(CURSOR, 0, 0, None)])
+        self.assertEqual((await dropping).result.name, "SUCCESS")
+
     async def test_furnace_return_cannot_merge_two_slots_with_the_same_net_id(self):
         self.seed_furnace_return()
         self.player_slot(12, self.stack(IRON_INGOT, 63, 6))
@@ -1681,7 +2175,7 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
     async def test_late_crafting_click_revokes_only_the_disproved_current_observation(self):
         self.game_mode("SURVIVAL")
         pending = self.hold_requests()
-        scenarios = ("new cursor", "new grid", "rejected", "incomplete", "reopened", "mode changed")
+        scenarios = ("new cursor", "new grid", "rejected", "incomplete", "peer only", "reopened", "mode changed")
         for swap in (False, True):
             for scenario in scenarios:
                 with self.subTest(swap=swap, scenario=scenario):
@@ -1716,8 +2210,10 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
                     if scenario == "rejected":
                         self.reply(request, verdict="FAILED_TO_VALIDATE_DST_SLOT")
                     else:
-                        self.reply(request, rows[:1] if scenario == "incomplete" else rows)
-                    self.assertIs(self.bot._inventory._cursor_item, None if scenario == "new grid" else before_cursor)
+                        self.reply(request, rows[:1] if scenario == "incomplete" else
+                                   rows[1:] if scenario == "peer only" else rows)
+                    cursor_disproved = scenario in ("new grid", "incomplete", "mode changed")
+                    self.assertIs(self.bot._inventory._cursor_item, None if cursor_disproved else before_cursor)
                     self.assertIs(self.grid_item(28), None if scenario == "new cursor" else before_peer)
 
     async def test_late_exact_place_protects_new_cursor_but_revokes_old_workbench_and_chest_peer(self):
@@ -1858,7 +2354,7 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
         self.game_mode("SURVIVAL")
         pending = self.hold_requests()
         for failure in ("send", "decode"):
-            for scenario in ("new cursor", "new grid", "rejected", "incomplete", "reopened", "mode changed"):
+            for scenario in ("new cursor", "new grid", "rejected", "incomplete", "peer only", "reopened", "mode changed"):
                 with self.subTest(failure=failure, scenario=scenario):
                     self.open_window("INVENTORY", width=None)
                     self.cursor(ranges.PAPER, 3, 31)
@@ -1884,8 +2380,10 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
                     if scenario == "rejected":
                         self.reply(request, verdict="FAILED_TO_VALIDATE_DST_SLOT")
                     else:
-                        self.reply(request, rows[:1] if scenario == "incomplete" else rows)
-                    self.assertIs(self.bot._inventory._cursor_item, None if scenario == "new grid" else cursor)
+                        self.reply(request, rows[:1] if scenario == "incomplete" else
+                                   rows[1:] if scenario == "peer only" else rows)
+                    cursor_disproved = scenario in ("new grid", "incomplete", "mode changed")
+                    self.assertIs(self.bot._inventory._cursor_item, None if cursor_disproved else cursor)
                     self.assertIs(self.grid_item(28), None if scenario == "new cursor" else peer)
 
     async def test_retained_legacy_place_preserves_the_new_cursor_even_before_the_fault(self):
