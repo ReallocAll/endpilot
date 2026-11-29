@@ -653,6 +653,81 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.estimate())
         self.assertAlmostEqual(self.estimate(raw=True), 7.92434024810791, delta=0.00002)
 
+    async def test_verified_iron_chestplate_protection_applies_after_ordinary_armor(self):
+        b = self.b
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            await self.join(*self.equipment(), self.attributes(health=20, absorption=0), server_version="1.26.66")
+        await self.apply(self.terrain(), self.tnt())
+        center, radius = (9.5, 220.375, 9.25), 2.0
+        raw = self.estimate(center, radius, raw=True)
+
+        def chest(stack):
+            return b.InventorySlotPacket(inventory_id=b.ContainerID.ARMOR, slot=1, item=stack)
+
+        await self.apply(chest(self.stack(50)))
+        plain = self.estimate(center, radius)
+        self.assertLess(plain, raw)
+        for kind, multiplier in ((b.Enchant.Type.PROTECTION, 0.88), (b.Enchant.Type.BLAST_PROTECTION, 0.76)):
+            with self.subTest(enchantment=kind):
+                await self.apply(chest(self.stack(50, enchantment_data(b, 3, enchantment=kind) + bytes(8))))
+                self.assertEqual(self.estimate(center, radius, raw=True), raw)
+                self.assertEqual(self.estimate(center, radius), plain * multiplier)
+                self.assertEqual(self.estimate(center, radius, target_runtime_id=1), plain * multiplier)
+                self.assertIsNone(self.estimate_tnt_damage())
+                self.assertIsNotNone(self.estimate_tnt())
+
+    async def test_enchanted_armor_requires_identified_unmixed_equipment(self):
+        b = self.b
+        protection, blast = b.Enchant.Type.PROTECTION, b.Enchant.Type.BLAST_PROTECTION
+        data = enchantment_data(b, 3, enchantment=protection) + bytes(8)
+        stored = b"\x09\x12\x00StoredEnchantments\x00\x00\x00\x00\x00"
+        empty = b.SerializedNetworkItemStackDescriptor()
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            await self.join(*self.equipment(), self.attributes(health=20, absorption=0), server_version="1.26.66")
+        await self.apply(self.terrain(), b.ItemRegistryPacket(items=[
+            b.ItemData(id=50, name="minecraft:iron_chestplate"),
+            b.ItemData(id=51, name="minecraft:diamond_chestplate"),
+            b.ItemData(id=52, name="minecraft:iron_helmet"),
+            b.ItemData(id=53, name="minecraft:stick"),
+        ]))
+        raw = self.estimate(raw=True)
+        for name, helmet, chest, offhand in (
+            ("other chestplate", empty, self.stack(51, data), empty),
+            ("other armor", self.stack(52), self.stack(50, data), empty),
+            ("occupied hand", empty, self.stack(50, data), self.stack(53)),
+            ("unknown registry entry", empty, self.stack(54, data), empty),
+            ("other level", empty, self.stack(50, enchantment_data(b, 4, enchantment=protection) + bytes(8)), empty),
+            ("mixed enchantments", empty, self.stack(50, enchantment_data(
+                b, 3, enchantment=protection, additional=((blast, 3),),
+            ) + bytes(8)), empty),
+            ("extra enchantment metadata", empty, self.stack(50, data[:-9] + stored + data[-9:]), empty),
+            ("truncated item data", empty, self.stack(50, data[:24]), empty),
+        ):
+            with self.subTest(loadout=name):
+                await self.apply(self.armor(helmet, chest, empty, empty),
+                                 b.InventorySlotPacket(inventory_id=b.ContainerID.OFFHAND, slot=0, item=offhand))
+                self.assertIsNone(self.estimate())
+                self.assertEqual(self.estimate(raw=True), raw)
+
+    async def test_enchanted_armor_requires_verified_normal_overworld_context(self):
+        b = self.b
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            await self.join(*self.equipment(), self.attributes(health=20, absorption=0), server_version="1.26.66")
+        enchanted = self.stack(50, enchantment_data(b, 3, enchantment=b.Enchant.Type.PROTECTION) + bytes(8))
+        await self.apply(self.terrain(), b.InventorySlotPacket(inventory_id=b.ContainerID.ARMOR, slot=1, item=enchanted))
+        original = self.estimate()
+        self.assertIsNotNone(original)
+        raw = self.estimate(raw=True)
+        await self.apply(b.SetDifficultyPacket(difficulty=b.Difficulty.HARD))
+        self.assertIsNone(self.estimate())
+        self.assertEqual(self.estimate(raw=True), raw)
+        await self.apply(b.SetDifficultyPacket(difficulty=b.Difficulty.NORMAL))
+        for field, value in (("reported_server_version", "1.26.60"), ("has_custom_blocks", True)):
+            with self.subTest(field=field), patch.object(self.bot._session, field, value):
+                self.assertIsNone(self.estimate())
+                self.assertEqual(self.estimate(raw=True), raw)
+        self.assertEqual(self.estimate(), original)
+
     async def test_armor_verdict_cannot_supply_destination_item_data(self):
         b = self.b
         await self.join(*self.equipment(), self.attributes(health=20, absorption=0))

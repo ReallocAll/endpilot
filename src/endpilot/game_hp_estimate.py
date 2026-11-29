@@ -63,22 +63,37 @@ def _remote_target(entities, state, binding):
     return (feet if feet == state.position else _standing_feet(state.position)), body.size
 
 
-def _armor_totals(inventory, registry):
+def _armor_totals(inventory, registry, *, enchantment_type=None):
     observed = inventory._observed_damage_equipment()
     if observed is None:
         return None
     armor, hands = observed
-    for item in (*armor, *hands):
+    equipment = (*armor, *hands)
+    multiplier = 1.0
+    for slot, item in enumerate(equipment):
         if item.item_id == 0:
             continue
         name = None if registry is None else registry.name_for_id(item.item_id)
         if name is None or not name.startswith("minecraft:") or name == "minecraft:shield":
             return None
         try:
-            data = read_item_user_data(item.user_data_buffer)
+            data = read_item_user_data(item.user_data_buffer, _strict_enchantments=enchantment_type is not None)
         except ValueError:
             return None
-        if data.get("ench", []) != [] or data.get("StoredEnchantments", []) != []:
+        if data.get("StoredEnchantments", []) != []:
+            return None
+        entries = data.get("ench", [])
+        if entries == []:
+            continue
+        if (enchantment_type is None or data.keys() != {"ench"} or slot != 1
+                or name != "minecraft:iron_chestplate" or item.count != 1
+                or any(other.item_id for index, other in enumerate(equipment) if index != slot)):
+            return None
+        if entries == [{"id": int(enchantment_type.PROTECTION), "lvl": 3}]:
+            multiplier = 0.88
+        elif entries == [{"id": int(enchantment_type.BLAST_PROTECTION), "lvl": 3}]:
+            multiplier = 0.76
+        else:
             return None
     armor_points = toughness = 0
     for slot, (item, suffix) in enumerate(zip(armor, ("_helmet", "_chestplate", "_leggings", "_boots"), strict=True)):
@@ -92,7 +107,7 @@ def _armor_totals(inventory, registry):
             return None
         armor_points += values[0]
         toughness += values[1]
-    return armor_points, toughness
+    return armor_points, toughness, multiplier
 
 
 def _explosion_session(bot):
@@ -170,14 +185,17 @@ def _estimate_tnt_base_damage(bot: "Bot", tnt_runtime_id: int) -> TntDamageEstim
     return None if damage is None else TntDamageEstimate(center, damage)
 
 
-def _mitigate_local_explosion_damage(bot: "Bot", damage: float) -> float | None:
+def _mitigate_local_explosion_damage(bot: "Bot", damage: float, *, enchantment_type=None) -> float | None:
     state, binding = bot._player_state, bot.protocol.binding
     if (bot.game_mode != binding.GameType.SURVIVAL or state.health is None
             or not isfinite(state.health) or state.health <= 0
             or state.absorption != 0 or state.status_effects()):
         return None
-    totals = _armor_totals(bot._inventory, bot._session.item_registry)
-    return None if totals is None else damage_after_armor(damage, *totals)
+    totals = _armor_totals(bot._inventory, bot._session.item_registry, enchantment_type=enchantment_type)
+    if totals is None:
+        return None
+    armor_points, toughness, multiplier = totals
+    return damage_after_armor(damage, armor_points, toughness) * multiplier
 
 
 def _estimate_tnt_damage(bot: "Bot", tnt_runtime_id: int) -> float | None:
@@ -216,4 +234,8 @@ def _estimate_sourceless_explosion_damage(
         return damage
     if not local or bot.world_difficulty not in (0, 1, 2, 3):
         return None
-    return _mitigate_local_explosion_damage(bot, damage)
+    enchantment_type = None
+    if (session.reported_server_version == "1.26.66" and not session.has_custom_blocks
+            and bot._blocks.dimension_id == 0 and bot.world_difficulty == int(binding.Difficulty.NORMAL)):
+        enchantment_type = binding.Enchant.Type
+    return _mitigate_local_explosion_damage(bot, damage, enchantment_type=enchantment_type)
