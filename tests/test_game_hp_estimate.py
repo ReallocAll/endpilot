@@ -107,14 +107,14 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.transport.sent), count)
         return result
 
-    def tnt(self, center=(7.375, 220, 9.25), *, actor_type="minecraft:tnt", unique_id=102):
+    def tnt(self, center=(7.375, 220, 9.25), *, actor_type="minecraft:tnt", unique_id=102, runtime_id=2):
         b = self.b
-        return b.AddActorPacket(entity_id=unique_id, runtime_id=2, actor_type=actor_type,
+        return b.AddActorPacket(entity_id=unique_id, runtime_id=runtime_id, actor_type=actor_type,
                                 pos=b.Vec3(x=center[0], y=center[1], z=center[2]))
 
-    def estimate_tnt(self, runtime_id=2):
+    def estimate_tnt(self, runtime_id=2, **options):
         count = len(self.transport.sent)
-        result = self.bot.estimate_tnt_base_damage(runtime_id)
+        result = self.bot.estimate_tnt_base_damage(runtime_id, **options)
         self.assertEqual(len(self.transport.sent), count)
         return result
 
@@ -472,11 +472,13 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(version=version, palette=palette, dimension=dimension, difficulty=difficulty):
                 with patch("endpilot.login.matches_vanilla_palette", return_value=palette):
                     await self.join(server_version=version, dimension=dimension, difficulty=difficulty, feet=False)
-                await self.apply(*self.mob_stage(dimension))
+                await self.apply(*self.mob_stage(dimension), self.tnt(runtime_id=3, unique_id=103))
                 for kind in ("sheep", "cow", "pig", "iron_golem"):
                     with self.subTest(kind=kind):
                         await self.apply(self.adult_mob(kind))
                         self.assertIsNone(self.estimate((8.5, 220.375, 8.5), 2, target_runtime_id=2, raw=True))
+                        if kind == "pig":
+                            self.assertIsNone(self.estimate_tnt(3, target_runtime_id=2))
                 await self.bot.close()
 
     async def test_tnt_snapshots_follow_raw_actor_positions_and_removal(self):
@@ -488,6 +490,9 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
         await self.apply(self.tnt())
         first = self.estimate_tnt()
         self.assertEqual(first, TntDamageEstimate((7.375, 220, 9.25), 15.4375))
+        self.assertEqual(self.estimate_tnt(target_runtime_id=self.bot.player_id), first)
+        self.assertIsNone(self.estimate_tnt(target_runtime_id=True))
+        self.assertIsNone(self.estimate_tnt(target_runtime_id=1.0))
         self.assertIsNone(self.estimate_tnt(True))
         self.assertIsNone(self.estimate_tnt(2.0))
         self.assertIsNone(self.estimate_tnt(1))
@@ -504,6 +509,49 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.estimate_tnt(), TntDamageEstimate((4.375, 220, 9.25), 1.0))
         await self.apply(b.RemoveActorPacket(entity_id=102))
         self.assertIsNone(self.estimate_tnt())
+
+    async def test_tnt_pig_uses_width_at_observed_source_and_requires_current_feet(self):
+        b = self.b
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            await self.join(server_version="1.26.66", feet=False)
+        center = (3.25, 220.5, 8.5)
+        source = self.tnt(center, runtime_id=3, unique_id=103)
+
+        def estimate():
+            return self.estimate_tnt(3, target_runtime_id=2)
+
+        await self.apply(*self.mob_stage(), source)
+        self.assertIsNone(estimate())
+        await self.apply(self.adult_mob("pig"))
+        near = estimate()
+        self.assertEqual(near.center, center)
+        self.assertLess(1, near.base_damage)
+        self.assertLess(near.base_damage, 2)
+        self.assertIsNone(self.estimate_tnt(3))
+        self.assertIsNone(self.estimate(center, 4, target_runtime_id=2, raw=True))
+
+        await self.apply(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(runtime_id=3, new_position_x=3)))
+        self.assertEqual(estimate(), TntDamageEstimate((3.0, 220.5, 8.5), 0.0))
+        await self.apply(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(runtime_id=3, new_position_x=3.25)))
+        self.assertEqual(estimate(), near)
+        await self.apply(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(
+            runtime_id=2, new_position_x=11.5, is_on_ground=True, force_move=True,
+        )))
+        self.assertIsNone(estimate())
+        await self.apply(self.adult_mob("pig"), b.UpdateBlockPacket(
+            pos=b.BlockPos(x=8, y=220, z=8), runtime_id=2781850042, layer=0,
+        ))
+        self.assertIsNone(estimate())
+        await self.apply(*self.mob_stage())
+        self.assertEqual(estimate(), near)
+        await self.apply(b.RemoveActorPacket(entity_id=102), self.adult_mob("cow", entity_id=202))
+        self.assertIsNone(estimate())
+        await self.apply(self.adult_mob("pig", entity_id=302, climate=None))
+        self.assertIsNone(estimate())
+        await self.apply(self.adult_mob("pig", entity_id=402))
+        self.assertEqual(estimate(), near)
+        await self.apply(b.RemoveActorPacket(entity_id=103))
+        self.assertIsNone(estimate())
 
     async def test_tnt_requires_current_standing_geometry_and_relevant_terrain(self):
         b = self.b

@@ -136,11 +136,16 @@ def _base_damage(target, blocks, center, radius, *, distance_offset=0.0):
 
 
 def _raw_mob_damage(bot, session, state, center, radius):
+    min_radius, max_radius = _IRON_GOLEM_RADIUS_RANGE if state.actor_type == _IRON_GOLEM else _RAW_MOB_RADIUS_RANGE
+    if not min_radius <= radius <= max_radius:
+        return None
+    return _standing_mob_base_damage(bot, session, state, center, radius)
+
+
+def _standing_mob_base_damage(bot, session, state, center, radius):
     blocks, binding = bot._blocks, bot.protocol.binding
     actor_type = state.actor_type
-    min_radius, max_radius = _IRON_GOLEM_RADIUS_RANGE if actor_type == _IRON_GOLEM else _RAW_MOB_RADIUS_RANGE
-    if (not min_radius <= radius <= max_radius
-            or session.reported_server_version != "1.26.66" or session.has_custom_blocks
+    if (session.reported_server_version != "1.26.66" or session.has_custom_blocks
             or blocks.dimension_id != 0 or bot.world_difficulty != int(binding.Difficulty.NORMAL)):
         return None
     entities = bot._entities
@@ -175,15 +180,28 @@ def _raw_mob_damage(bot, session, state, center, radius):
     return _base_damage((feet, body.size), blocks, center, radius, distance_offset=body.size[0] / 2)
 
 
-def _estimate_tnt_base_damage(bot: "Bot", tnt_runtime_id: int) -> TntDamageEstimate | None:
-    if type(tnt_runtime_id) is not int or _explosion_session(bot) is None:
+def _estimate_tnt_base_damage(
+    bot: "Bot", tnt_runtime_id: int, *, target_runtime_id: int | None = None,
+) -> TntDamageEstimate | None:
+    if type(tnt_runtime_id) is not int or (target_runtime_id is not None and type(target_runtime_id) is not int):
         return None
-    tnt = bot._entities.get(tnt_runtime_id)
+    session = _explosion_session(bot)
+    if session is None:
+        return None
+    entities = bot._entities
+    tnt = entities.get(tnt_runtime_id)
     if tnt is None or tnt.actor_type != "minecraft:tnt":
         return None
     center = tnt.position
-    target = _local_target(bot._movement, bot._player_state, bot.protocol.binding)
-    damage = _base_damage(target, bot._blocks, center, _TNT_STRENGTH)
+    if target_runtime_id is None or target_runtime_id == session.player_id:
+        target = _local_target(bot._movement, bot._player_state, bot.protocol.binding)
+        damage = _base_damage(target, bot._blocks, center, _TNT_STRENGTH)
+    else:
+        target = entities.get(target_runtime_id)
+        if (target is None or target.actor_type != _PIG or not tnt.entity_id
+                or entities._actor_instance(tnt_runtime_id) is None):
+            return None
+        damage = _standing_mob_base_damage(bot, session, target, center, _TNT_STRENGTH)
     return None if damage is None else TntDamageEstimate(center, damage)
 
 

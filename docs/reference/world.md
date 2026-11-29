@@ -301,16 +301,22 @@ adjustment and its own collision box supplies the exposure samples.
 
 ## Estimate damage near observed primed TNT
 
-On vanilla Bedrock 2225, `bot.estimate_tnt_base_damage(tnt_runtime_id)`
+On vanilla Bedrock 2225, `bot.estimate_tnt_base_damage(tnt_runtime_id, *, target_runtime_id=None)`
 uses the last observation of a primed `minecraft:tnt` entity in the current
 dimension and session. Use its runtime ID from `bot.observed_entities`.
 The synchronous query sends no packets and returns an immutable
 `TntDamageEstimate`.
 
 - `center` is the entity's last observed position.
-- `base_damage` estimates unmitigated damage to the local player if the TNT
-  exploded at that position now. It uses vanilla strength 4, the local
-  player's observed standing geometry, and cached terrain.
+- `base_damage` estimates unmitigated damage if the TNT exploded at that
+  position now. It uses vanilla strength 4, the target's observed geometry,
+  and cached terrain.
+
+Omit `target_runtime_id` or pass your own runtime ID for the local standing
+player. An observed standing adult temperate pig can also be the target in
+the vanilla 1.26.66 Overworld on Normal difficulty. For a pig, the distance
+calculation subtracts half its observed width. The estimate requires a
+trusted feet position and observed solid support.
 
 The estimate is independent of gear and remaining health. It uses the
 observed position without projecting entity motion or the future explosion

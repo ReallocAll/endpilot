@@ -2079,15 +2079,19 @@ class Bot:
             self, center, radius, target_runtime_id=target_runtime_id, raw=raw,
         )
 
-    def estimate_tnt_base_damage(self, tnt_runtime_id: int) -> TntDamageEstimate | None:
-        """Estimate unmitigated damage to the local standing player if the TNT exploded now.
+    def estimate_tnt_base_damage(
+        self, tnt_runtime_id: int, *, target_runtime_id: int | None = None,
+    ) -> TntDamageEstimate | None:
+        """Estimate unmitigated damage if the observed TNT exploded now.
 
         The synchronous query sends no packets. The estimate uses the last observed
-        position of the primed TNT, cached terrain, and vanilla strength 4. Unknown
-        required observations and actors outside the current session or dimension
-        return None.
+        position of the primed TNT, cached terrain, and vanilla strength 4. The
+        default target is the local standing player. An observed standing adult
+        temperate pig is supported in the vanilla 1.26.66 Overworld on Normal
+        difficulty when its feet position, body and support are known. Unknown
+        required observations return None.
         """
-        return _estimate_tnt_base_damage(self, tnt_runtime_id)
+        return _estimate_tnt_base_damage(self, tnt_runtime_id, target_runtime_id=target_runtime_id)
 
     def estimate_tnt_damage(self, tnt_runtime_id: int) -> float | None:
         """Estimate damage to the local player from a primed TNT's observed position.
