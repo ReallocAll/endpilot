@@ -2140,6 +2140,10 @@ class Blocks:
                                 and state.name in ("minecraft:dirt", "minecraft:stone") else False)
             if path_landing and (x, y, z) == landing:
                 floor_ok = self._dry_grass_path_stance(landing)
+            elif ((x, y, z) == buffer and state is not None
+                    and state.name == "minecraft:grass_path"):
+                # The bounded coast never puts the body over this lower surface.
+                floor_ok = self._dry_grass_path_stance(buffer)
             required.extend((floor_ok, self._stance_air(self.observed_block(floor, layer=1))))
         if False in required:
             return False

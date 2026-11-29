@@ -3489,6 +3489,46 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                                  BlockApproach("unreachable", 0))
                 self.assertEqual(self.stream.sent, [])
 
+    async def test_bounded_descent_stops_before_a_grass_path_runout(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        source, landing = (0, 100, 0), (1, 99, 0)
+        goal = FootGoal(landing)
+        rules = NavigationRules(search_radius=2, vertical_radius=1)
+        grass = lookup_vanilla_block_state(vanilla_state_tag("minecraft:grass_block", {}))[1]
+        for ceiling, overlay, status in (
+            (self.AIR, self.AIR, "reached"),
+            (self.STONE, self.AIR, "unreachable"),
+            (self.AIR, 0xFFFFFFFE, "unknown"),
+        ):
+            with self.subTest(ceiling=ceiling, overlay=overlay):
+                self.prepare_descent()
+                self.set_block((0, 99, 0), grass)
+                self.set_block((1, 98, 0), grass)
+                self.set_block((2, 98, 0), 0x73C709FB)
+                self.set_block((2, 101, 0), ceiling)
+                self.set_block((2, 98, 0), overlay, layer=1)
+                self.set_position(.5, .5, on_ground=True, teleport=True)
+                self.stream.sent.clear()
+                reported = False
+
+                def report_landing():
+                    nonlocal reported
+                    frame = self.stream.sent[-1]
+                    if not reported and frame.pos.x > 1.33 and abs(frame.move.y) < .001:
+                        reported = True
+                        self.correct_position(1.39, 100.62, .5, on_ground=True, tick=frame.client_tick)
+
+                self.stream.on_send = report_landing
+                result = await self.bot.navigate(goal, rules=rules, ticks=45)
+                self.assertEqual(result.status, status)
+                if status == "reached":
+                    self.assertTrue(reported)
+                    self.assertLess(max(frame.pos.x for frame in self.stream.sent), 1.70)
+                else:
+                    self.assertEqual(self.stream.sent, [])
+                self.stream.on_send = None
+
     async def test_descent_accepts_only_the_observed_lower_grass_path_landing(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
