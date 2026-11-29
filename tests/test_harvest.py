@@ -491,6 +491,7 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         armor = b.ContainerID.ARMOR
         estimate = bot.estimate_mining_ticks
 
+        self.assertIsNone(estimate(POSITION))
         self.inventory_slot(0, IRON_HELMET, user_data=AQUA_HELMET_DATA, container_id=armor)
         self.assertEqual(estimate(POSITION), 15)
         self.effect(1)
@@ -499,7 +500,13 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
                                                          user_data_buffer=EMPTY_USER_DATA)
         bot._inventory._set_armor_slot(0, changed)  # A reconstructed verdict supplies no fresh NBT observation.
         self.assertIsNone(estimate(POSITION))
-        for item, data in ((0, b""), (299, EMPTY_USER_DATA), (IRON_HELMET, b""),
+        bot._inventory._set_armor_slot(0, b.SerializedNetworkItemStackDescriptor(id=0, stack_size=0))
+        self.assertIsNone(estimate(POSITION))
+        self.inventory_slot(0, 0, container_id=armor)
+        self.assertEqual(estimate(POSITION), 38)
+        self.emit(b.InventoryContentPacket(inventory_id=armor, slots=[]))
+        self.assertIsNone(estimate(POSITION))
+        for item, data in ((299, EMPTY_USER_DATA), (IRON_HELMET, b""),
                            (IRON_HELMET, enchantment_data(b, 2, enchantment=b.Enchant.Type.AQUA_AFFINITY)),
                            (IRON_HELMET, enchantment_data(b, 1, enchantment=b.Enchant.Type.RESPIRATION))):
             with self.subTest(item=item, data=data):
@@ -584,6 +591,8 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
             request, = self.stream.sent
             self.assertIsInstance(request, b.ItemStackRequestPacket)
             self.assertIsNone(bot.estimate_mining_ticks(POSITION))
+            self.inventory_slot(0, 0, container_id=armor)
+            self.assertIsNone(bot.estimate_mining_ticks(POSITION))
             self.assertEqual(self.stream.sent, [request])
             self.emit(b.ItemStackResponsePacket(responses=[b.ItemStackResponseInfo(
                 client_request_id=request.requests[0].client_request_id, result=b.ItemStackNetResult.ERROR,
@@ -616,6 +625,90 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         self.inventory_slot(0, IRON_HELMET, user_data=AQUA_HELMET_DATA, container_id=armor)
         self.assertEqual(estimate(POSITION), 20247)
         self.assertEqual(self.stream.sent, [])
+
+    async def test_submerged_estimate_uses_current_head_observation_after_equip_verdict(self):
+        for window in (None, "INVENTORY", "WORKBENCH", "CONTAINER"):
+            for order in ("head_after_reply", "head_before_reply", "head_before_late_reply", "window_changed",
+                          "window_changed_with_old_head"):
+                with self.subTest(window=window, order=order):
+                    bot = await self.connect()
+                    ticker = bot._movement._ticker
+                    ticker.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await ticker
+                    self.ordinary_pose()
+                    self.source_pool()
+                    self.block(DIRT)
+                    self.inventory_slot(0, 1206, user_data=EMPTY_USER_DATA)
+                    self.equipment(0, bot.inventory_slots[0])
+                    b = self.binding
+                    armor = b.ContainerID.ARMOR
+                    if window is not None:
+                        if window == "CONTAINER":
+                            self.world_block((0, 0, 0), 3162850062)  # North-facing vanilla chest.
+                        self.open_window(b.ContainerType[window], 2)
+                        self.assertEqual(bot.open_window.container_type, window)
+                        self.assertIs(bot._inventory._cursor_window, bot.open_window)
+                    else:
+                        self.assertIsNone(bot.open_window)
+                    self.inventory_slot(0, 0, container_id=armor)
+                    self.inventory_slot(2, IRON_HELMET, user_data=AQUA_HELMET_DATA)
+                    estimate = bot.estimate_mining_ticks
+                    self.assertEqual(estimate(POSITION), 13)
+                    self.assertEqual(self.stream.sent, [])
+
+                    equip = asyncio.create_task(bot.equip_armor(2, 0))
+                    try:
+                        async with asyncio.timeout(2):
+                            while not self.stream.sent:
+                                await asyncio.sleep(0)
+                        request, = self.stream.sent
+                        self.assertIsInstance(request, b.ItemStackRequestPacket)
+                        action, = request.requests[0].actions
+                        self.assertIsInstance(action, b.ItemStackRequestCereal.PlaceActionData)
+                        self.inventory_slot(0, 0, container_id=armor)
+                        self.assertIsNone(estimate(POSITION))
+
+                        def receipt(container, slot):
+                            return b.ItemStackResponseContainerInfo(full_container_name=container, slots=[
+                                b.ItemStackResponseSlotInfo(slot=slot, requested_slot=slot, amount=0,
+                                                            item_stack_net_id=None),
+                            ])
+
+                        containers = [receipt(action.source.full_container_name, 2)]
+                        head_after_reply = order in ("head_after_reply", "window_changed_with_old_head")
+                        if not head_after_reply:
+                            self.inventory_slot(0, IRON_HELMET, user_data=AQUA_HELMET_DATA,
+                                                net_id=102, container_id=armor)
+                            self.assertIsNone(estimate(POSITION))
+                        if order in ("head_before_late_reply", "window_changed"):
+                            equip.cancel()
+                            with self.assertRaises(asyncio.CancelledError):
+                                await equip
+                            containers.append(receipt(action.destination.full_container_name, 0))
+                        if order in ("window_changed", "window_changed_with_old_head"):
+                            self.open_window(b.ContainerType.INVENTORY, 3)
+                            self.assertEqual(bot.open_window.container_id, 3)
+                        if order == "window_changed_with_old_head":
+                            self.inventory_slot(0, 0, container_id=armor)
+                        self.emit(b.ItemStackResponsePacket(responses=[b.ItemStackResponseInfo(
+                            client_request_id=request.requests[0].client_request_id, result=b.ItemStackNetResult.SUCCESS,
+                            containers=containers,
+                        )]))
+                        if head_after_reply or order == "head_before_reply":
+                            self.assertEqual((await equip).result.name, "SUCCESS")
+                        if head_after_reply:
+                            self.assertIsNone(estimate(POSITION))
+                            self.inventory_slot(0, IRON_HELMET, user_data=AQUA_HELMET_DATA,
+                                                net_id=102, container_id=armor)
+                        self.assertEqual(estimate(POSITION), 3)
+                        self.assertEqual(bot.inventory_slots[2].id, 0)
+                        self.assertEqual(self.stream.sent, [request])
+                    finally:
+                        if not equip.done():
+                            equip.cancel()
+                            await asyncio.gather(equip, return_exceptions=True)
+                        await bot.close()
 
     async def test_nominal_mining_ticks_wait_for_fresh_stationary_correction_after_own_motion(self):
         bot = await self.connect()

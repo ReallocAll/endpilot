@@ -1255,18 +1255,27 @@ class Inventory:
     def _watch_ordinary_armor_slot(self, armor_slot, armor_before, main_slot, main_after):
         window = self._cursor_window
         mode = self._game_mode_generation()
+        endpoint = _DAMAGE_ARMOR_SLOTS[armor_slot]
         original = _stack_snapshot(armor_before)
 
-        def same_scope():
+        def same_window_scope():
             return self._cursor_window is window and self._game_mode_generation() is mode
 
         def keep_observation():
             observed = self._known_armor_transfer_slot(armor_slot)
-            return observed is not None and (not same_scope() or _stack_snapshot(observed) != original)
+            if observed is not None:
+                return not same_window_scope() or _stack_snapshot(observed) != original
+            if self._swap_slots_need_observation((endpoint,)):
+                return False
+            # A direct armor report can remain current across an inventory window change.
+            observed = self._damage_descriptors.get(endpoint)
+            current = _stack_snapshot(observed)
+            return (_valid_transfer_stack(observed) and current != original
+                    and current == _stack_snapshot(self._armor_slots.get(armor_slot)))
 
         def retire_if_disproved(response):
-            if (main_after is None or response.result.name != "SUCCESS" or not same_scope()
-                    or getattr(window, "container_type", None) != "INVENTORY"
+            # Both transfer endpoints belong to the player across cursor windows.
+            if (main_after is None or response.result.name != "SUCCESS" or self._game_mode_generation() is not mode
                     or not _valid_transfer_stack(armor_before)
                     or _stack_snapshot(self._armor_slots.get(armor_slot)) != original):
                 return
@@ -1276,8 +1285,12 @@ class Inventory:
             net_id = 0 if reply.item_stack_net_id is None else int(reply.item_stack_net_id.raw_id)
             if (int(reply.amount), net_id) == main_after:
                 # A same-state report can precede the transfer confirmed at the other endpoint.
-                self._window_armor_slots.pop(armor_slot, None)
-                self._unconfirmed_swap_slots.add(_DAMAGE_ARMOR_SLOTS[armor_slot])
+                if same_window_scope():
+                    self._window_armor_slots.pop(armor_slot, None)
+                    self._unconfirmed_swap_slots.add(endpoint)
+                elif _stack_snapshot(self._damage_descriptors.get(endpoint)) == original:
+                    # A reopened window owns its own write permissions.
+                    self._damage_descriptors.pop(endpoint, None)
 
         return keep_observation, retire_if_disproved
 
@@ -1376,7 +1389,7 @@ class Inventory:
                         updated = (_response_item(b, item, item, slot) if current is source
                                    else _correct_observed_item(b, current, slot))
                         self._set_slot(index, updated)
-            if success and not armor_corrected and not armor_received:
+            if success and not armor_corrected and not armor_received and not keep_armor():
                 # An accepted equip can omit the destination from its verdict.
                 self._damage_descriptors.pop(armor_endpoint, None)
             retire_armor(response)

@@ -426,10 +426,14 @@ class HarvestTools:
         endpoint = _DAMAGE_ARMOR_SLOTS[0]
         if inventory._swap_slots_need_observation((endpoint,)) or inventory._requests_for_endpoints((endpoint,)):
             return None
-        # A reconstructed armor verdict does not establish the head slot's NBT.
+        # A current server description establishes an empty slot or the helmet's NBT.
         head = _stack_snapshot(inventory._damage_descriptors.get(endpoint))
-        if (head is None or head != _stack_snapshot(inventory.armor_slots.get(0)) or head.count != 1
-                or self._item_names.get(head.item_id) != "minecraft:iron_helmet" or len(head.user_data_buffer) < 10):
+        if head is None or head != _stack_snapshot(inventory.armor_slots.get(0)):
+            return None
+        if head.item_id == 0:
+            return 5 if head.count == 0 and not head.net_id else None
+        if (head.count != 1 or self._item_names.get(head.item_id) != "minecraft:iron_helmet"
+                or len(head.user_data_buffer) < 10):
             return None
         try:
             nbt = read_item_user_data(head.user_data_buffer, _strict_enchantments=True)

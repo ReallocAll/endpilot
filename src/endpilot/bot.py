@@ -3422,8 +3422,10 @@ class Bot:
 
         Fully submerged estimates require a verified vanilla hashed palette,
         a confirmed still source-water pool with known support, an unenchanted
-        tool that qualifies for drops, and a confirmed iron helmet. A plain
-        helmet divides speed by five. A helmet with only Aqua Affinity I
+        tool that qualifies for drops, and a confirmed empty head slot or iron
+        helmet. The head slot needs a current server description and no
+        unsettled equipment request. An empty head slot or a plain iron
+        helmet divides speed by five. An iron helmet with only Aqua Affinity I
         uses the dry speed. Haste and Mining Fatigue I–III, alone or together,
         also require current local effect reports and a nonzero encoded
         progress rate. All applicable speed factors apply before rounding.
