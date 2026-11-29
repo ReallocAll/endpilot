@@ -475,6 +475,8 @@ class Blocks:
         self._coverage: dict[tuple[int, int], _ColumnCoverage] = {}
         self._column_waiters: dict[tuple[int, int], list[_CoverageWaiter]] = {}
         self._column_observers: list[Callable[[ColumnCoverageEvent], None]] = []
+        self._stationary_jump_section_observer: Callable[[tuple[int, int, int]], None] | None = None
+        self._stationary_jump_unload_observer: Callable[[Callable[[tuple[int, int]], bool]], None] | None = None
         self._block_observers: dict[
             Callable[[BlockChange], None], tuple[int | None, Callable[[int, int], None] | None],
         ] = {}
@@ -537,6 +539,8 @@ class Blocks:
         self._invalidate_columns(self.dimension_id, failure, lambda column: True)
         self._column_observers.clear()
         self._block_observers.clear()
+        self._stationary_jump_section_observer = None
+        self._stationary_jump_unload_observer = None
         for remove in self._block_entity_observers.values():
             remove()
         self._block_entity_observers.clear()
@@ -816,6 +820,8 @@ class Blocks:
         for pos in tuple(self._updates):
             if (pos[0] >> 4, pos[1] >> 4, pos[2] >> 4) == key:
                 del self._updates[pos]
+        if self._stationary_jump_section_observer is not None:
+            self._stationary_jump_section_observer(key)
         # A packet can apply multiple descriptions of the same section.
         for position, watches in self._source_water_targets.items():
             x, y, z = position
@@ -931,6 +937,8 @@ class Blocks:
                               tuple(sorted(state.requested)), tuple(sorted(state.received)))
 
     def _invalidate_columns(self, dimension_id, failure, invalidated) -> None:
+        if self._stationary_jump_unload_observer is not None:
+            self._stationary_jump_unload_observer(invalidated)
         for (x, _, z), watches in self._source_water_targets.items():
             if invalidated((x >> 4, z >> 4)):
                 for water in watches:
@@ -2072,6 +2080,66 @@ class Blocks:
         block = self.observed_block(position)
         state = None if block is None else self._vanilla_state(block.runtime_id)
         return state is not None and state.unit_cube
+
+    def _stationary_jump_terrain(
+        self, launch: tuple[float, float, float], predicted: tuple[float, float, float],
+    ) -> bool:
+        x, eye_y, z = launch
+        feet_y = eye_y - 1.62
+        floor_y = round(feet_y) - 1
+        if abs(feet_y - (floor_y + 1)) > .0001:
+            return False
+        for a in range(floor(x - .3), floor(x + .3) + 1):
+            for b in range(floor(z - .3), floor(z + .3) + 1):
+                floor_cell = (a, floor_y, b)
+                if (not self._has_full_collision(floor_cell) or self._stance_support(floor_cell) is not True
+                        or self._stance_air(self.observed_block(floor_cell, layer=1)) is not True):
+                    return False
+        return self._flight_clearance((x, feet_y, z), (predicted[0], predicted[1] - 1.62, predicted[2])) is True
+
+    def _watch_stationary_jump_terrain(
+        self, launch: tuple[float, float, float], swept_to: Callable[[], tuple[float, float, float]],
+        invalidate: Callable[[], None],
+    ) -> Callable[[], None]:
+        x, eye_y, z = launch
+        low_x, high_x = floor(x - .3), floor(x + .3)
+        low_z, high_z = floor(z - .3), floor(z + .3)
+        floor_y = round(eye_y - 1.62) - 1
+
+        def check_region(x0, y0, z0, x1, y1, z1):
+            end = swept_to()
+            # Include shapes that extend 1/16 below their block in the clearance query.
+            high_y = floor(end[1] - 1.62 + 1.8 + 1 / 16)
+            if (x0 <= high_x and x1 >= low_x and z0 <= high_z and z1 >= low_z
+                    and y0 <= high_y and y1 >= floor_y and not self._stationary_jump_terrain(launch, end)):
+                invalidate()
+
+        def on_block(change):
+            position = change.after.position
+            check_region(*position, *position)
+
+        def on_section(key):
+            x, y, z = (axis << 4 for axis in key)
+            check_region(x, y, z, x + 15, y + 15, z + 15)
+
+        def on_unload(invalidated):
+            if any(invalidated(column) for column in columns):
+                invalidate()
+
+        columns = tuple((x, z) for x in range(low_x >> 4, (high_x >> 4) + 1)
+                        for z in range(low_z >> 4, (high_z >> 4) + 1))
+        stop_blocks = self.subscribe_block_changes(on_block)
+        # A replacement or a sparse-only unload may not change published coverage.
+        self._stationary_jump_section_observer = on_section
+        self._stationary_jump_unload_observer = on_unload
+
+        def stop() -> None:
+            stop_blocks()
+            if self._stationary_jump_section_observer is on_section:
+                self._stationary_jump_section_observer = None
+                self._stationary_jump_unload_observer = None
+
+        return stop
 
     def _stance_support(self, position: tuple[int, int, int]) -> bool | None:
         floor = self.observed_block(position)

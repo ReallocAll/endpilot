@@ -118,7 +118,8 @@ _MEMBERS = {
             wait_for_entity_movement
         """,
         "subscribe": """
-            subscribe_ticks subscribe_movement_inputs subscribe_chat subscribe_sound subscribe_particle subscribe_block_events
+            subscribe_ticks subscribe_movement_inputs subscribe_predicted_landings subscribe_chat subscribe_sound
+            subscribe_particle subscribe_block_events
             subscribe_column_coverage subscribe_block_changes subscribe_inventory_changes
             subscribe_container_slot_changes subscribe_furnace_progress subscribe_spawns
             subscribe_entity_lifecycle subscribe_entity_movement subscribe_vehicle_links
@@ -146,7 +147,7 @@ _RECORDS = {
     "harvest": "HarvestTool HarvestToolAcquisition HarvestToolChest",
     "inventory": "CursorObservation HeldItemStack HeldItemSnapshot InventorySlotChange",
     "item_use": "ItemConsumption",
-    "movement": "BlockApproach FlightResult MovementState PositionObservation",
+    "movement": "BlockApproach FlightResult MovementState PositionObservation PredictedLanding",
     "navigation": "NavigationPlan NavigationResult BlockFaceMatch BlockInteractionMatch BlockPlacementMatch",
     "placement": "PlacementResult PlacementInventoryChange EntityPlacementResult BoatPlacementResult",
     "player_state": "PlayerVitals PlayerEffect PlayerAbilities DeathEvent",

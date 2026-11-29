@@ -77,7 +77,9 @@ from .login import (
     JoinSession, SessionEnd, WorldStart, WorldStartDeclined, _PendingOnlineJoin, _SessionEndState,
     _await_join_cleanup, _close_after_failed_join, _validate_join,
 )
-from .movement import BlockApproach, FlightResult, ForwardInput, Movement, MovementState, PositionObservation, _Control
+from .movement import (
+    BlockApproach, FlightResult, ForwardInput, Movement, MovementState, PositionObservation, PredictedLanding, _Control,
+)
 from .navigation import NavigationEvent, NavigationGoal, NavigationPlan, NavigationResult, NavigationRules
 from .placement import (
     BoatPlacementResult, EntityPlacementResult, PlacementResult, observe_entity_placement, observe_placement,
@@ -867,6 +869,7 @@ class Bot:
             _publish_error=publish_error,
             _terrain_storage=self._terrain_writer,
         )
+        self._movement._predicted_jump_blocks = self._blocks
         if self._inventory is not None:
             self._containers = Containers(
                 session.packets, self._movement, self._inventory, entities=self._entities, blocks=self._blocks,
@@ -5208,6 +5211,8 @@ class Bot:
             end_input_observation = getattr(self._session.packets, "_end_input_observation", None)
             if callable(end_input_observation):
                 end_input_observation()
+        if self._movement is not None:
+            self._movement._end_predicted_landing_observation()
         if self._terrain_writer is not None:
             self._terrain_writer.stop(finished=result.kind == "local_close")
         self._placement_completion_observers.clear()
@@ -5299,6 +5304,21 @@ class Bot:
         if session is None or self._session_end_state is not session._end_state or self.session_end is not None:
             raise RuntimeError("player has not joined")
         return session.packets._subscribe_movement_inputs(callback)
+
+    def subscribe_predicted_landings(self, callback: Callable[[PredictedLanding], None]) -> Callable[[], None]:
+        """Observe submitted local landings from ordinary stationary standing jumps.
+
+        Match the immutable event's jump_tick to the tick returned by jump().
+        A result requires known full support and observed space for the jump.
+        The event describes local prediction. Server observations are available
+        separately through movement_state.on_ground. The returned function
+        unsubscribes, and subscriptions end with the joined session.
+        """
+        movement, session = self._movement, self._session
+        if (movement is None or session is None or self._session_end_state is not session._end_state
+                or self.session_end is not None):
+            raise RuntimeError("player has not joined")
+        return movement._subscribe_predicted_landings(callback)
 
     @property
     def packets(self):

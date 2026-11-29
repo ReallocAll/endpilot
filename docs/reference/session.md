@@ -441,6 +441,21 @@ reports. It can be unknown or reflect an earlier report. Call the returned
 function to end the registration early. Registrations end with the joined
 session.
 
+## Observe predicted landings
+
+Call `bot.subscribe_predicted_landings(callback)` before `await bot.jump()`.
+The synchronous callback receives an immutable `PredictedLanding` with the
+`jump_tick` returned by `jump()`, the successfully submitted `landing_tick`,
+and the predicted `feet_position` as an `(x, y, z)` tuple. The MCP script
+worker exposes the same record with the position as a list.
+
+The event requires a synchronized grounded standing pose, observed full-block
+support, and body clearance throughout a stationary jump. Missing observations
+or an interrupted prediction may leave a jump without an event. If waiting
+for a matching tick, allow a timeout. Use `movement_state.on_ground`
+separately for the latest server ground observation. Call the returned function
+to unsubscribe. Registrations end with the joined session.
+
 ## Observe teleport acknowledgement submissions
 
 After joining, call `bot.subscribe_teleport_acknowledgements(callback)` to

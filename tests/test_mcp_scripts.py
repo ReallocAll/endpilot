@@ -1158,6 +1158,30 @@ async def main(bot):
             "input_flags": ["UP", "JUMP_RELEASED_RAW"],
         })
 
+    async def test_predicted_landing_crosses_the_worker_and_matches_jump(self):
+        await test_scheduled_input.ScheduledInputTests().prepare_stationary_jump(self.bot, self.wire)
+        run = await self.start("""
+import asyncio
+
+async def main(bot):
+    landings = asyncio.Queue()
+    stop = bot.subscribe_predicted_landings(landings.put_nowait)
+    try:
+        tick = await bot.jump()
+        landing = await asyncio.wait_for(landings.get(), 3)
+        assert landing.jump_tick == tick
+        return [tick, landing]
+    finally:
+        stop()
+""")
+        status = await self.completed(run)
+        self.assertEqual(status["state"], "succeeded", status)
+        tick, event = status["result"]
+        self.assertEqual(event["jump_tick"], tick)
+        self.assertGreater(event["landing_tick"], tick)
+        self.assertEqual(event["feet_position"][::2], [0.5, 0.5])
+        self.assertAlmostEqual(event["feet_position"][1], 100.0, places=4)
+
     async def test_chat_subscription_replays_ordered_history_for_each_resident_player(self):
         witness = Bot("ChatWitness", chat_languages={"en_US": b"death.attack.lava=%s fell into lava\n"})
         self.addAsyncCleanup(witness.close)

@@ -10,7 +10,7 @@ from functools import partial
 from itertools import islice
 from struct import pack, unpack
 from time import perf_counter_ns
-from typing import Literal
+from typing import Literal, TYPE_CHECKING
 
 from .client_clock import ClientClock, TICK_PERIOD_NS
 from .entities import Entities, EntityLifecycleEvent, EntityState, VehicleLinkChange
@@ -26,6 +26,9 @@ from .navigation import (
     _is_water_crossing, _ladder_descent_geometry, _require_goal, _resolve_goal, _runout, _singleton_goal,
 )
 from .player_state import PlayerState, movement_speed_attribute, swimming_metadata
+
+if TYPE_CHECKING:
+    from .blocks import Blocks
 
 
 _HORIZONTAL_STEPS = ((0, 1), (1, 0), (0, -1), (-1, 0))
@@ -346,6 +349,23 @@ class PositionObservation:
     sequence: int
 
 
+@dataclass(frozen=True, slots=True)
+class PredictedLanding:
+    """A locally predicted landing after its input frame was submitted."""
+
+    jump_tick: int
+    landing_tick: int
+    feet_position: tuple[float, float, float]
+
+
+@dataclass(slots=True)
+class _PredictedJump:
+    tick: int
+    launch: tuple[float, float, float]
+    swept_to: tuple[float, float, float]
+    stop_watching: Callable[[], None] | None = None
+
+
 class Movement:
     def __init__(self, packets, player_id, *, input_source: Callable[[], ForwardInput] | None = None,
                  on_input_sent: Callable[[int, int], None] | None = None, clock: ClientClock | None = None,
@@ -404,6 +424,9 @@ class Movement:
         self._jump_surface: Callable[[float, float], float | None] | None = None
         self._pending_landing: _Landing | None = None
         self._landing_candidate: _Landing | None = None
+        self._predicted_jump: _PredictedJump | None = None
+        self._predicted_landing_observers: dict[object, Callable[[PredictedLanding], None]] = {}
+        self._predicted_jump_blocks: Blocks | None = None
         self._dimension_epoch = 0
         self._jump_velocity = 0.0
         self._sprint_jump_extra = (0.0, 0.0)
@@ -473,6 +496,7 @@ class Movement:
         self._sending_rotation = None
 
     def _finish_jump(self) -> None:
+        self._discard_predicted_jump()
         self._jump_floor_y = None
         self._jump_start_tick = None
         self._jump_surface = None
@@ -586,6 +610,45 @@ class Movement:
         return any(self._actor_flag(flag) or (flag in self._pose_intents and self._pose_intents[flag].enabled)
                    for flag in (flags.GLIDING, flags.CRAWLING))
 
+    def _standing_jump_pose(self) -> bool:
+        flags = self.packets.protocol.binding.ActorFlags
+        return (self._teleport_pending is None and self.observed_feet_position is not None
+                and not self._sneaking and not self._gliding_or_crawling()
+                and all(self._actor_flag(flag) is False for flag in
+                        (flags.RIDING, flags.SWIMMING, flags.SLEEPING, flags.GLIDING, flags.CRAWLING, flags.SNEAKING))
+                and self._gap_jump_allowed is not None and self._gap_jump_allowed())
+
+    def _subscribe_predicted_landings(self, callback: Callable[[PredictedLanding], None]) -> Callable[[], None]:
+        token = object()
+        observers = self._predicted_landing_observers
+        observers[token] = callback
+
+        def unsubscribe() -> None:
+            observers.pop(token, None)
+            if not observers:
+                self._discard_predicted_jump()
+
+        return unsubscribe
+
+    def _discard_predicted_jump(self) -> None:
+        jump, self._predicted_jump = self._predicted_jump, None
+        if jump is not None and jump.stop_watching is not None:
+            stop, jump.stop_watching = jump.stop_watching, None
+            stop()
+
+    def _end_predicted_landing_observation(self) -> None:
+        self._discard_predicted_jump()
+        self._predicted_landing_observers.clear()
+
+    def _publish_predicted_landing(self, event: PredictedLanding) -> None:
+        for callback in tuple(self._predicted_landing_observers.values()):
+            try:
+                callback(event)
+            except (Exception, asyncio.CancelledError) as error:
+                asyncio.get_running_loop().call_exception_handler({
+                    "message": "predicted landing observer failed", "exception": error, "callback": callback,
+                })
+
     def _observe_pose_intent(self, flag: int) -> None:
         value = self._actor_flag(flag)
         intent = self._pose_intents.get(flag)
@@ -627,6 +690,7 @@ class Movement:
         return self._position_observation
 
     def _accept_position(self, position, source) -> None:
+        self._discard_predicted_jump()
         self.position = position
         self._position_sequence += 1
         self._position_observation = PositionObservation(position, source, self._position_sequence)
@@ -758,6 +822,8 @@ class Movement:
                         self._actor_flag_words[index] = flags
                         flag = b.ActorFlags.GLIDING if index == _ACTOR_FLAGS else b.ActorFlags.CRAWLING
                         self._observe_pose_intent(flag)
+                if self._predicted_jump is not None and not self._standing_jump_pose():
+                    self._discard_predicted_jump()
             return
         elif raw.packet_id == b.RespawnPacket.ID:
             packet = self.packets.protocol.decode(raw)
@@ -1089,7 +1155,8 @@ class Movement:
                               [tuple[float, float, float], tuple[float, float, float]], None
                           ] | None = None,
                           walk_height: Callable[[float, float], float] | None = None,
-                          manual_input: bool = False, control_update: _ManualControlUpdate | None = None):
+                          manual_input: bool = False, control_update: _ManualControlUpdate | None = None,
+                          track_stationary_jump: bool = False):
         """Submit one predicted frame; only a later server observation proves acceptance."""
         self._require_input()
         sneaking, sprint_key, release_sprint = self._sneaking, self._sprint_key, self._sprint_release_pending
@@ -1116,6 +1183,7 @@ class Movement:
         jump_floor = self._jump_floor_y
         active_surface = self._jump_surface
         jump_velocity = self._jump_velocity
+        reached_jump_floor = False
         sprint_jump_extra = self._sprint_jump_extra
         glide_press = pose_action == "START_GLIDING"
         previous_rotation = self._rotation
@@ -1202,6 +1270,7 @@ class Movement:
                     next_y = surface_y
                     finish_jump = True
                 elif next_y <= jump_floor:
+                    reached_jump_floor = jump_velocity < 0 and y > jump_floor
                     finish_jump = True
                 else:
                     jump_velocity = (jump_velocity - 0.08) * 0.98
@@ -1345,6 +1414,34 @@ class Movement:
             before_send()
         if validate_step is not None:
             validate_step(origin, next_pos)
+        blocks = self._predicted_jump_blocks
+        stationary = move_vector in (None, (0.0, 0.0)) and not (forward or backward or strafe)
+        track_launch = (track_stationary_jump and bool(self._predicted_landing_observers) and blocks is not None
+                        and jump_tick == tick and not self._jump_was_pressed and self._input_source is None
+                        and stationary and self._velocity == (0.0, 0.0, 0.0)
+                        and self._standing_jump_pose() and self._observed_ground is True
+                        and origin == self.position
+                        and (next_pos[0], next_pos[2]) == (origin[0], origin[2])
+                        and blocks._stationary_jump_terrain(origin, next_pos))
+        predicted_jump = self._predicted_jump
+        if predicted_jump is not None:
+            launch = predicted_jump.launch
+            if (predicted_jump.tick != original_jump_tick or boat is not None or flight is not None or glide_press
+                    or active_surface is not None or walk_height is not None or supplied is not None
+                    or not stationary or not self._standing_jump_pose()
+                    or (next_pos[0], next_pos[2]) != (launch[0], launch[2])
+                    or not blocks._stationary_jump_terrain(launch, next_pos)):
+                self._discard_predicted_jump()
+                predicted_jump = None
+            elif next_pos[1] > predicted_jump.swept_to[1]:
+                predicted_jump.swept_to = next_pos
+        launch_candidate = None
+        if track_launch:
+            # Position, pose and session observers can invalidate the launch during the send.
+            launch_candidate = self._predicted_jump = _PredictedJump(tick, origin, next_pos)
+            launch_candidate.stop_watching = blocks._watch_stationary_jump_terrain(
+                origin, lambda: launch_candidate.swept_to, self._discard_predicted_jump,
+            )
         # Reserve the tick so that a correction for this frame can be observed during send().
         self._tick += 1
         # An early correction can settle the candidate while the send is pending.
@@ -1361,10 +1458,14 @@ class Movement:
                     if look is self._look_submission and rotation == look.target:
                         self._finish_look(tick)
             landing = self._landing_candidate
+        except (Exception, asyncio.CancelledError):
+            self._discard_predicted_jump()
+            raise
         finally:
             self._sending_rotation = None
             self._landing_candidate = None
         if generation != self._pose_generation or self._changing_dimension:
+            self._discard_predicted_jump()
             return tick
         if control_update is not None:
             # The transport accepted this frame. Publish its held keys before yielding.
@@ -1383,11 +1484,13 @@ class Movement:
             self._jump_release_clock_tick = self._clock.tick
         self._jump_was_pressed = jump_down
         if self._teleport_pending != teleport_pending:
+            self._discard_predicted_jump()
             return tick
         self._teleport_pending = None
         if landing is not None:
             self._pending_landing = landing
         if boat is not None or flight is not None or self._jump_start_tick != original_jump_tick:
+            self._discard_predicted_jump()
             return tick
         if jump_tick == tick and self._server_grounding is not None and self._server_grounding[:2] == (tick, True):
             # A correction can settle a new jump before it is committed.
@@ -1398,6 +1501,18 @@ class Movement:
             self._jump_surface = active_surface
             self._jump_velocity = jump_velocity
             self._sprint_jump_extra = sprint_jump_extra
+        if launch_candidate is not None and self._predicted_jump is launch_candidate:
+            if (self._input_position is not next_pos or self._jump_start_tick != tick
+                    or not self._standing_jump_pose() or not blocks._stationary_jump_terrain(origin, next_pos)):
+                self._discard_predicted_jump()
+        if predicted_jump is not None and self._predicted_jump is predicted_jump:
+            if self._input_position is not next_pos or not self._standing_jump_pose():
+                self._discard_predicted_jump()
+            elif reached_jump_floor:
+                self._discard_predicted_jump()
+                if blocks._stationary_jump_terrain(launch, predicted_jump.swept_to):
+                    x, y, z = next_pos
+                    self._publish_predicted_landing(PredictedLanding(predicted_jump.tick, tick, (x, y - 1.62, z)))
         return tick
 
     async def _release_input(self, move_vector=None):
@@ -1855,7 +1970,7 @@ class Movement:
             self._require_ground_input()
             if self._input_position is None:
                 await self.wait_for_position_sync()
-            return await self._send_input(False, jump_pressed=True, manual_input=True)
+            return await self._send_input(False, jump_pressed=True, manual_input=True, track_stationary_jump=True)
 
     async def set_flying(self, flying: bool, state: PlayerState, *, require_permission: bool = True) -> None:
         """Submit the jump-key double tap or return if the current target matches.
@@ -5148,6 +5263,8 @@ class Movement:
         self._clear_manual_input()
         self._held_controls.clear()
         self._finish_jump()
+        self._end_predicted_landing_observation()
+        self._predicted_jump_blocks = None
         self._pending_landing = None
         self._clear_boat_input()
         self._clear_horse_input()

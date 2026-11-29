@@ -5,11 +5,11 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from endpilot import Bot, ForwardInput
+from endpilot import Bot, ForwardInput, PredictedLanding
 from endpilot.blocks import BlockUpdate, HASHED_AIR_RUNTIME_ID
 from endpilot.compression import PacketConnection
 from endpilot.login import JoinSession
-from endpilot.protocol import read_batch, write_batch
+from endpilot.protocol import _write_uint, read_batch, write_batch
 
 
 class Wire:
@@ -90,6 +90,39 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         wire.push(packet)
         await waiting
+
+    async def prepare_stationary_jump(self, bot, wire, *, terrain=True):
+        b = bot.protocol.binding
+        await bot.wait_for_position_sync()
+        flying = 1 << int(b.AbilitiesIndex.FLYING)
+        data = b.SerializedAbilitiesData
+        await self.observe(bot, wire, b.UpdateAbilitiesPacket(data=data(target_player=1, layers=[
+            data.SerializedLayer(serialized_layer=data.SerializedAbilitiesLayer.BASE,
+                                 abilities_set=flying, ability_values=0),
+        ])))
+        flags = b.SynchedActorData.CopyableDataList(data=[
+            b.DataItemEntry(id=word, payload=b.DataItemInt64Payload(value=0)) for word in (0, 92)
+        ])
+        await self.observe(bot, wire, b.SetActorDataPacket(id=1, packed_items=flags))
+        if terrain:
+            await self.set_jump_air_section(bot, wire)
+            await self.set_jump_block(bot, wire, (0, 99, 0), 3317)
+
+    async def set_jump_air_section(self, bot, wire):
+        b = bot.protocol.binding
+        await self.observe(bot, wire, b.SubChunkPacket(
+            dimension_type=0, center_pos=b.SubChunkPos(x=0, y=6, z=0),
+            sub_chunk_data=[b.SubChunkPacket.SubChunkPacketData(
+                sub_chunk_pos_offset=b.SubChunkPacket.SubChunkPosOffset(x=0, y=0, z=0),
+                result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR,
+            )],
+        ))
+
+    async def set_jump_block(self, bot, wire, pos, runtime_id, *, layer=0):
+        b = bot.protocol.binding
+        await self.observe(bot, wire, b.UpdateBlockPacket(
+            pos=b.BlockPos(x=pos[0], y=pos[1], z=pos[2]), runtime_id=runtime_id, layer=layer,
+        ))
 
     async def test_position_observation_counts_accepted_reports_without_sending(self):
         clock = ManualClock()
@@ -818,6 +851,344 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(bot.movement_state.on_ground, True)
             finally:
                 await bot.close()
+
+    async def test_predicted_landing_waits_for_submission_and_keeps_the_first_jump_tick(self):
+        clock = ManualClock()
+        bot = Bot("PredictedLanding")
+        self.addAsyncCleanup(bot.close)
+        observed, failures = [], []
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _, context: failures.append(context))
+        self.addCleanup(loop.set_exception_handler, previous)
+
+        def broken(_):
+            raise asyncio.CancelledError()
+
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            await self.prepare_stationary_jump(bot, wire)
+            await clock.wake_at(50)
+            stop_broken = bot.subscribe_predicted_landings(broken)
+            stop = bot.subscribe_predicted_landings(observed.append)
+            first, second = await bot.jump(), await bot.jump()
+            self.assertGreater(second, first)
+            step = lambda: bot._movement._send_input(False, move_vector=(0.0, 0.0))
+            for _ in range(9):
+                await step()
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def delay():
+                entered.set()
+                await release.wait()
+
+            wire.before_send = delay
+            landing = asyncio.create_task(step())
+            await entered.wait()
+            self.assertEqual(observed, [])
+            self.assertGreater(bot.movement_state.feet_position[1], 100)
+            release.set()
+            tick = await landing
+            wire.before_send = None
+            event, = observed
+            self.assertIsInstance(event, PredictedLanding)
+            self.assertEqual((event.jump_tick, event.landing_tick), (first, tick))
+            self.assertEqual(wire.sent[-1].client_tick, event.landing_tick)
+            self.assertLess(wire.sent[-1].pos_delta.y, 0)
+            self.assertEqual(event.feet_position, bot.movement_state.feet_position)
+            self.assertAlmostEqual(event.feet_position[1], 100, places=4)
+            with self.assertRaises(AttributeError):
+                event.jump_tick = second
+            self.assertEqual([context["message"] for context in failures], ["predicted landing observer failed"])
+            stop_broken()
+            stop()
+            await step()
+            await bot.jump()
+            for _ in range(12):
+                await step()
+            self.assertEqual(observed, [event])
+            await bot.close()
+            with self.assertRaisesRegex(RuntimeError, "player has not joined"):
+                bot.subscribe_predicted_landings(observed.append)
+
+    async def test_unverified_or_interrupted_jump_does_not_end_in_a_predicted_landing(self):
+        for scenario in ("unknown", "airborne", "horizontal", "midair-move", "roof", "floor-removed",
+                         "teleport", "server-ground", "gliding", "ride", "respawn", "dimension",
+                         "failure", "cancelled"):
+            with self.subTest(scenario=scenario), ManualClock().patch_scheduler():
+                bot = Bot("PredictedLandingNegative")
+                wire = await self.join(bot, position=(0.5, 102.62 if scenario == "airborne" else 101.62, 0.5),
+                                       on_ground=scenario != "airborne")
+                try:
+                    await self.prepare_stationary_jump(bot, wire, terrain=scenario != "unknown")
+                    observed = []
+                    bot.subscribe_predicted_landings(observed.append)
+                    step = lambda: bot._movement._send_input(False, move_vector=bot._movement._manual_directions())
+                    await step()
+                    if scenario == "horizontal":
+                        await bot.set_move_vector(0, 1)
+                    if scenario == "roof":
+                        await self.set_jump_block(bot, wire, (0, 102, 0), 3317)
+                    tick = await bot.jump()
+                    if scenario == "midair-move":
+                        await bot.set_move_vector(0, 1)
+                    if scenario == "floor-removed":
+                        await self.set_jump_block(bot, wire, (0, 99, 0), 18894)
+                    if scenario == "teleport":
+                        self.teleport(wire, (0.5, 101.62, 0.5))
+                        await asyncio.sleep(0)
+                    if scenario == "server-ground":
+                        b = bot.protocol.binding
+                        await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                            prediction_type=0, on_ground=True, tick=tick,
+                            pos=b.Vec3(x=0.5, y=101.62, z=0.5), pos_delta=b.Vec3(x=0, y=0, z=0),
+                        ))
+                    if scenario == "gliding":
+                        b = bot.protocol.binding
+                        for word in (1 << int(b.ActorFlags.GLIDING), 0):
+                            await self.observe(bot, wire, b.SetActorDataPacket(
+                                id=1, packed_items=b.SynchedActorData.CopyableDataList(data=[
+                                    b.DataItemEntry(id=0, payload=b.DataItemInt64Payload(value=word)),
+                                ]),
+                            ))
+                    if scenario == "ride":
+                        b = bot.protocol.binding
+                        for kind in (b.ActorLinkType.PASSENGER, b.ActorLinkType.NONE):
+                            await self.observe(bot, wire, b.SetActorLinkPacket(
+                                link=b.ActorLink(a=50, b=1, type=kind),
+                            ))
+                    if scenario == "respawn":
+                        b = bot.protocol.binding
+                        for state in (b.PlayerRespawnState.SEARCHING_FOR_SPAWN, b.PlayerRespawnState.READY_TO_SPAWN):
+                            await self.observe(bot, wire, b.RespawnPacket(
+                                runtime_id=1, state=state, pos=b.Vec3(x=0.5, y=101.62, z=0.5),
+                            ))
+                        await self.prepare_stationary_jump(bot, wire)
+                    if scenario == "dimension":
+                        b = bot.protocol.binding
+                        await self.observe(bot, wire, b.ChangeDimensionPacket(
+                            dimension_id=1, loading_screen_id=0, pos=b.Vec3(x=0.5, y=101.62, z=0.5),
+                        ))
+                        await self.observe(bot, wire, b.PlayerActionPacket(
+                            runtime_id=1, action=b.PlayerActionType.CHANGE_DIMENSION_ACK,
+                        ))
+                        await self.observe(bot, wire, b.MovePlayerPacket(
+                            player_id=1, pos=b.Vec3(x=0.5, y=101.62, z=0.5), on_ground=True,
+                        ))
+                    if scenario in ("failure", "cancelled"):
+                        for _ in range(10):
+                            await step()
+                        error = OSError("transport failed") if scenario == "failure" else asyncio.CancelledError()
+                        wire.before_send = AsyncMock(side_effect=error)
+                        with self.assertRaises(type(error)):
+                            await step()
+                        wire.before_send = None
+                    for _ in range(12):
+                        await step()
+                    self.assertEqual(observed, [])
+                finally:
+                    await bot.close()
+
+    async def test_pending_launch_cannot_recover_lost_or_missing_eligibility(self):
+        for change in ("unchanged", "late-observer-in-air", "support-removed", "roof-added", "gliding",
+                       "position-replaced", "detach-observer"):
+            with self.subTest(change=change), ManualClock().patch_scheduler():
+                bot = Bot("PendingLaunch")
+                self.addAsyncCleanup(bot.close)
+                wire = await self.join(bot, position=(0.5, 101.62, 0.5), on_ground=change != "late-observer-in-air")
+                await self.prepare_stationary_jump(bot, wire)
+                movement = bot._movement
+                await movement._send_input(False)
+                observed = []
+                stop = None if change == "late-observer-in-air" else bot.subscribe_predicted_landings(observed.append)
+                entered, release = asyncio.Event(), asyncio.Event()
+
+                async def wait_to_write():
+                    entered.set()
+                    await release.wait()
+
+                wire.before_send = wait_to_write
+                async with asyncio.TaskGroup() as tasks:
+                    launch = tasks.create_task(bot.jump())
+                    try:
+                        await asyncio.wait_for(entered.wait(), 1)
+                        if change == "late-observer-in-air":
+                            bot.subscribe_predicted_landings(observed.append)
+                        if change == "support-removed":
+                            await self.set_jump_block(bot, wire, (0, 99, 0), 18894)
+                        if change == "roof-added":
+                            await self.set_jump_block(bot, wire, (0, 102, 0), 3317)
+                        if change == "gliding":
+                            b = bot.protocol.binding
+                            for word in (1 << int(b.ActorFlags.GLIDING), 0):
+                                await self.observe(bot, wire, b.SetActorDataPacket(
+                                    id=1, packed_items=b.SynchedActorData.CopyableDataList(data=[
+                                        b.DataItemEntry(id=0, payload=b.DataItemInt64Payload(value=word)),
+                                    ]),
+                                ))
+                        if change == "position-replaced":
+                            b = bot.protocol.binding
+                            await self.observe(bot, wire, b.MovePlayerPacket(
+                                player_id=1, pos=b.Vec3(x=0.5, y=101.62, z=0.5), on_ground=True,
+                            ))
+                        if change == "detach-observer":
+                            stop()
+                            bot.subscribe_predicted_landings(observed.append)
+                    finally:
+                        release.set()
+                self.assertEqual(wire.sent[-1].client_tick, launch.result())
+                wire.before_send = None
+                if change == "support-removed":
+                    await self.set_jump_block(bot, wire, (0, 99, 0), 3317)
+                if change == "roof-added":
+                    await self.set_jump_block(bot, wire, (0, 102, 0), 18894)
+                for _ in range(12):
+                    await movement._send_input(False)
+                expected = [(launch.result(), launch.result() + 11)] if change == "unchanged" else []
+                self.assertEqual([(event.jump_tick, event.landing_tick) for event in observed], expected)
+                await bot.close()
+
+    async def test_cancel_after_landing_frame_submission_delivers_once(self):
+        bot = Bot("CancelledAfterLanding")
+        self.addAsyncCleanup(bot.close)
+        with ManualClock().patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            await self.prepare_stationary_jump(bot, wire)
+            movement = bot._movement
+            await movement._send_input(False)
+            observed = []
+            bot.subscribe_predicted_landings(observed.append)
+            jump_tick = await bot.jump()
+            for _ in range(10):
+                await movement._send_input(False)
+            stop_cancel = bot.packets.subscribe_sent(lambda _: asyncio.current_task().cancel())
+            landing = asyncio.create_task(movement._send_input(False))
+            try:
+                with self.assertRaises(asyncio.CancelledError):
+                    await landing
+            finally:
+                stop_cancel()
+            landing_frame = wire.sent[-1]
+            self.assertEqual(landing_frame.client_tick, jump_tick + 11)
+            self.assertLess(landing_frame.pos_delta.y, 0)
+            await movement._send_input(False)
+            self.assertEqual([(event.jump_tick, event.landing_tick) for event in observed],
+                             [(jump_tick, landing_frame.client_tick)])
+            await bot.close()
+
+    async def test_transient_terrain_updates_cannot_restore_landing_eligibility(self):
+        for change in ("floor", "ceiling", "section", "unload", "sparse-unload", "landing", "outside", "inactive"):
+            with self.subTest(change=change), ManualClock().patch_scheduler():
+                bot = Bot("PendingTerrain")
+                self.addAsyncCleanup(bot.close)
+                wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+                await self.prepare_stationary_jump(bot, wire, terrain=change != "sparse-unload")
+                if change == "sparse-unload":
+                    for y in range(99, 104):
+                        await self.set_jump_block(bot, wire, (0, y, 0), 3317 if y == 99 else 18894)
+                        await self.set_jump_block(bot, wire, (0, y, 0), 18894, layer=1)
+                    self.assertEqual(bot.column_coverage((0, 0)).received_section_ys, ())
+                    self.assertTrue(bot._blocks._stationary_jump_terrain((0.5, 101.62, 0.5), (0.5, 102.04, 0.5)))
+                movement = bot._movement
+                await movement._send_input(False)
+                landings = []
+                if change != "inactive":
+                    bot.subscribe_predicted_landings(landings.append)
+                if change == "landing":
+                    jump_tick = await bot.jump()
+                    for _ in range(10):
+                        await movement._send_input(False)
+                    self.assertEqual(landings, [])
+                entered, release = asyncio.Event(), asyncio.Event()
+
+                async def wait_to_write():
+                    entered.set()
+                    await release.wait()
+
+                wire.before_send = wait_to_write
+                blocks = bot._blocks
+                with patch.object(blocks, "_stationary_jump_terrain", wraps=blocks._stationary_jump_terrain) as check:
+                    async with asyncio.TaskGroup() as tasks:
+                        write = tasks.create_task(movement._send_input(False) if change == "landing" else bot.jump())
+                        try:
+                            await asyncio.wait_for(entered.wait(), 1)
+                            before = check.call_count
+                            if change == "section":
+                                await self.set_jump_air_section(bot, wire)
+                                self.assertTrue(bot.observed_block((0, 99, 0)).is_air)
+                                await self.set_jump_block(bot, wire, (0, 99, 0), 3317)
+                            elif change in ("unload", "sparse-unload"):
+                                b = bot.protocol.binding
+                                for coord in (256, 0):
+                                    await self.observe(bot, wire, b.NetworkChunkPublisherUpdatePacket(
+                                        position=b.BlockPos(x=coord, y=101, z=coord), radius=10,
+                                    ))
+                                    self.assertIsNone(bot.observed_block((0, 99, 0)))
+                                if change == "sparse-unload":
+                                    # One 1-bit palette with stone only at local index 3 (y=99).
+                                    data = bytes((9, 1, 6, 3, 1 << 3)) + bytes(511)
+                                    data += b"\x04" + _write_uint(18894 * 2) + _write_uint(3317 * 2)
+                                    await self.observe(bot, wire, b.SubChunkPacket(
+                                        dimension_type=0, center_pos=b.SubChunkPos(x=0, y=6, z=0),
+                                        sub_chunk_data=[b.SubChunkPacket.SubChunkPacketData(
+                                            result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS,
+                                            serialized_sub_chunk=data,
+                                        )],
+                                    ))
+                                    self.assertEqual(bot.observed_block_state((0, 99, 0)).name, "minecraft:stone")
+                                else:
+                                    await self.set_jump_air_section(bot, wire)
+                                    await self.set_jump_block(bot, wire, (0, 99, 0), 3317)
+                            else:
+                                pos = {"ceiling": (0, 102, 0), "outside": (4, 102, 0)}.get(change, (0, 99, 0))
+                                changed, restored = ((18894, 3317) if change in ("floor", "landing", "inactive")
+                                                     else (3317, 18894))
+                                await self.set_jump_block(bot, wire, pos, changed)
+                                await self.set_jump_block(bot, wire, pos, restored)
+                            if change in ("outside", "inactive"):
+                                self.assertEqual(check.call_count, before)
+                        finally:
+                            release.set()
+                    self.assertEqual(wire.sent[-1].client_tick, write.result())
+                    if change == "landing":
+                        self.assertEqual(write.result(), jump_tick + 11)
+                    wire.before_send = None
+                    for _ in range(12):
+                        await movement._send_input(False)
+                    expected = [(write.result(), write.result() + 11)] if change == "outside" else []
+                    self.assertEqual([(event.jump_tick, event.landing_tick) for event in landings], expected)
+                    if change == "inactive":
+                        self.assertEqual(check.call_count, 0)
+                    before = check.call_count
+                    await self.set_jump_block(bot, wire, (0, 99, 0), 18894)
+                    self.assertEqual(check.call_count, before)
+                await bot.close()
+
+    async def test_predicted_landing_subscriptions_end_before_rejoining(self):
+        bot = Bot("PredictedLandingReconnect")
+        self.addAsyncCleanup(bot.close)
+        old, new = [], []
+        for index, events in enumerate((old, new)):
+            with ManualClock().patch_scheduler():
+                wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+                await self.prepare_stationary_jump(bot, wire)
+                movement = bot._movement
+                await movement._send_input(False)
+                bot.subscribe_predicted_landings(events.append)
+                launch = await bot.jump()
+                for _ in range(10):
+                    await movement._send_input(False)
+                self.assertEqual(events, [])
+                if index == 0:
+                    wire.incoming.put_nowait(ConnectionError("test ended"))
+                    await bot.wait_for_session_end(timeout=1)
+                    with self.assertRaisesRegex(ConnectionError, "test ended"):
+                        await bot.close()
+                else:
+                    landing = await movement._send_input(False)
+                    self.assertEqual([(event.jump_tick, event.landing_tick) for event in new], [(launch, landing)])
+                    await bot.close()
+        self.assertEqual(old, [])
 
     async def test_jump_tap_after_flight_has_its_own_press_and_release(self):
         clock = ManualClock()
