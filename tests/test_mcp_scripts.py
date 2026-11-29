@@ -76,6 +76,47 @@ async def main(bot):
         self.assertEqual(final["state"], "succeeded", final)
         self.assertEqual(final["result"], [-0.25, 0.75])
 
+    async def test_horse_input_crosses_the_worker_and_requires_a_driver_seat(self):
+        rejected = await self.completed(await self.start('async def main(bot): await bot.set_horse_input("forward")'))
+        self.assertEqual(rejected["state"], "failed", rejected)
+        self.assertEqual(rejected["error"]["error_type"], "RuntimeError")
+        self.assertIn("driver seat", rejected["error"]["message"])
+
+        b = self.bot.protocol.binding
+        flags = (1 << b.ActorFlags.TAMED) | (1 << b.ActorFlags.SADDLED)
+        horse = b.AddActorPacket(entity_id=-4001, runtime_id=50, actor_type="minecraft:horse",
+                                 pos=b.Vec3(x=.5, y=100, z=.5),
+                                 data=b.SynchedActorData.CopyableDataList(data=[
+                                     b.DataItemEntry(id=0, payload=b.DataItemInt64Payload(value=flags)),
+                                 ]), links=[b.ActorLink(a=-4001, b=1, type=b.ActorLinkType.RIDING)])
+        await test_scheduled_input.ScheduledInputTests().observe(self.bot, self.wire, horse)
+        start = len(self.wire.sent)
+        final = await self.completed(await self.start("""
+async def main(bot):
+    await bot.set_horse_input("forward")
+    await bot.wait_ticks(4)
+    await bot.set_horse_input(direction="backward")
+    await bot.wait_ticks(4)
+    await bot.set_horse_input()
+    await bot.wait_ticks(4)
+    return "released"
+"""))
+        self.assertEqual((final["state"], final["result"]), ("succeeded", "released"), final)
+        phases = []
+        directions = b.PlayerAuthInputPacket.InputData
+        for frame in self.wire.sent[start:]:
+            if not isinstance(frame, b.PlayerAuthInputPacket):
+                continue
+            direction = frame.move.y
+            for vector in (frame.move, frame.analog_move_vector, frame.raw_move_vector):
+                self.assertEqual((vector.x, vector.y), (0, direction))
+            self.assertEqual(directions.UP in frame.input_data, direction > 0)
+            self.assertEqual(directions.DOWN in frame.input_data, direction < 0)
+            self.assertIsNone(frame.client_predicted_vehicle)
+            if not phases or phases[-1] != direction:
+                phases.append(direction)
+        self.assertIn(phases, ([1, -1, 0], [0, 1, -1, 0]))
+
     async def test_position_observation_returns_one_detached_snapshot(self):
         await self.bot.close()
         scheduled = test_scheduled_input.ScheduledInputTests()
