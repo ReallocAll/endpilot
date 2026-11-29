@@ -128,6 +128,31 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await bot.close()
 
+    async def test_position_observation_labels_only_accepted_respawn_positions(self):
+        clock = ManualClock()
+        bot = Bot("RespawnPositionObservation")
+        self.addAsyncCleanup(bot.close)
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.5, 0.5))
+            await bot.wait_for_position_sync()
+            original = bot.position_observation
+            b = bot.protocol.binding
+            waiting = b.PlayerRespawnState.SEARCHING_FOR_SPAWN
+            ready = b.PlayerRespawnState.READY_TO_SPAWN
+            spawn = b.Vec3(x=10.5, y=72.25, z=-4.5)
+            for runtime_id, state in ((1, waiting), (2, ready)):
+                await self.observe(bot, wire, b.RespawnPacket(pos=spawn, runtime_id=runtime_id, state=state))
+                self.assertIs(bot.position_observation, original)
+                self.assertEqual(bot.position, original.position)
+
+            await self.observe(bot, wire, b.RespawnPacket(pos=spawn, runtime_id=1, state=ready))
+            observation = bot.position_observation
+            self.assertEqual((observation.position, observation.source, observation.sequence),
+                             ((10.5, 72.25, -4.5), "Respawn", original.sequence + 1))
+            self.assertEqual(bot.position, observation.position)
+            self.assertIs(bot.position_observation, observation)
+            self.assertEqual(wire.sent, [])
+
     async def test_public_rotation_uses_bedrock_angles_on_the_next_scheduled_input(self):
         clock = ManualClock()
         bot = Bot("LookAngles")

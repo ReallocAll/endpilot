@@ -239,7 +239,8 @@ class PositionObservation:
     """One accepted server position report for the local player."""
 
     position: tuple[float, float, float]
-    source: Literal["MovePlayer", "CorrectPlayerMovePrediction", "ServerPlayerPostMovePosition", "ChangeDimension"]
+    source: Literal["MovePlayer", "CorrectPlayerMovePrediction", "ServerPlayerPostMovePosition",
+                    "ChangeDimension", "Respawn"]
     sequence: int
 
 
@@ -671,7 +672,10 @@ class Movement:
         if raw.packet_id == b.CorrectPlayerMovePredictionPacket.ID:
             self._accept_position(corrected, "CorrectPlayerMovePrediction")
         else:
-            source = "MovePlayer" if raw.packet_id == b.MovePlayerPacket.ID else "ServerPlayerPostMovePosition"
+            if raw.packet_id == b.RespawnPacket.ID:
+                source = "Respawn"
+            else:
+                source = "MovePlayer" if raw.packet_id == b.MovePlayerPacket.ID else "ServerPlayerPostMovePosition"
             self._accept_position((float(packet.pos.x), float(packet.pos.y), float(packet.pos.z)), source)
         if self._observe_travel_position is not None:
             if raw.packet_id == b.MovePlayerPacket.ID and own_exit_pose and int(packet.reset_position) != 2:
