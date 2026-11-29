@@ -243,6 +243,13 @@ Planning can still find a future standing position.
 Every plan or execution gets a separate limit of `NavigationRules.max_expansions`
 ray cells, shared by its visibility checks. Exhausting that limit returns
 `budget`. The `expanded` count still reports standing nodes.
+For position freshness without sending input, read `bot.position_observation`.
+It is `None` when no current report is available. The immutable snapshot
+contains the same coordinates as `bot.position`, the source packet kind, and
+a sequence local to this session. The sequence changes for each accepted
+report, even when the coordinates do not change. It does not count predictions
+or ignored packets.
+
 After `reached`, use the latest aim point. `await bot.look_at(point)` sets the
 local facing immediately. If your next interaction depends on first submitting
 that facing, use `tick = await bot.look_at_and_wait(point)`. A client tick

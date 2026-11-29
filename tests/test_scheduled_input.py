@@ -91,6 +91,43 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
         wire.push(packet)
         await waiting
 
+    async def test_position_observation_counts_accepted_reports_without_sending(self):
+        clock = ManualClock()
+        bot = Bot("PositionObservation")
+        pos = (0.5, 101.5, 0.5)
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=pos)
+            try:
+                await bot.wait_for_position_sync()
+                original = bot.position_observation
+                self.assertIs(bot.position_observation, original)
+                self.assertEqual((original.position, original.source, original.sequence),
+                                 (pos, "MovePlayer", 1))
+                self.assertEqual(wire.sent, [])
+                b = bot.protocol.binding
+                vec = b.Vec3(x=pos[0], y=pos[1], z=pos[2])
+                other = b.MovePlayerPacket(player_id=2, pos=vec, rot=b.Vec2(x=0, y=0),
+                                           reset_position=0, y_head_rot=0, on_ground=True,
+                                           riding_id=0, tick=0, teleport_data=None)
+                await self.observe(bot, wire, other)
+                self.assertIs(bot.position_observation, original)
+                stale = b.CorrectPlayerMovePredictionPacket()
+                stale.pos = vec
+                stale.pos_delta = b.Vec3(x=0, y=0, z=0)
+                stale.on_ground = True
+                stale.tick = 0
+                await self.observe(bot, wire, stale)
+                self.assertIs(bot.position_observation, original)
+                await self.observe(bot, wire, b.ServerPlayerPostMovePositionPacket(pos=vec))
+                updated = bot.position_observation
+                self.assertEqual((updated.position, updated.source, updated.sequence),
+                                 (pos, "ServerPlayerPostMovePosition", original.sequence + 1))
+                self.assertIs(bot.position_observation, updated)
+                self.assertEqual(bot.position, pos)
+                self.assertEqual(wire.sent, [])
+            finally:
+                await bot.close()
+
     async def test_public_rotation_uses_bedrock_angles_on_the_next_scheduled_input(self):
         clock = ManualClock()
         bot = Bot("LookAngles")

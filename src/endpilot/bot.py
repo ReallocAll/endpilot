@@ -76,7 +76,7 @@ from .login import (
     JoinSession, SessionEnd, WorldStart, WorldStartDeclined, _PendingOnlineJoin, _SessionEndState,
     _await_join_cleanup, _close_after_failed_join, _validate_join,
 )
-from .movement import BlockApproach, FlightResult, ForwardInput, Movement, MovementState
+from .movement import BlockApproach, FlightResult, ForwardInput, Movement, MovementState, PositionObservation
 from .navigation import NavigationEvent, NavigationGoal, NavigationPlan, NavigationResult, NavigationRules
 from .placement import (
     BoatPlacementResult, EntityPlacementResult, PlacementResult, observe_entity_placement, observe_placement,
@@ -1432,6 +1432,13 @@ class Bot:
         if self._movement is None:
             raise RuntimeError("player has not joined")
         return self._movement.position
+
+    @property
+    def position_observation(self) -> PositionObservation | None:
+        """Read the last accepted own position report without sending input."""
+        if self._movement is None:
+            raise RuntimeError("player has not joined")
+        return self._movement.position_observation
 
     @property
     def movement_state(self) -> MovementState:

@@ -234,6 +234,15 @@ class _StandingNearState(_GoalState):
         return self.clearance(feet, self.point), matches
 
 
+@dataclass(frozen=True, slots=True)
+class PositionObservation:
+    """One accepted server position report for the local player."""
+
+    position: tuple[float, float, float]
+    source: Literal["MovePlayer", "CorrectPlayerMovePrediction", "ServerPlayerPostMovePosition", "ChangeDimension"]
+    sequence: int
+
+
 class Movement:
     def __init__(self, packets, player_id, *, input_source: Callable[[], ForwardInput] | None = None,
                  on_input_sent: Callable[[int, int], None] | None = None, clock: ClientClock | None = None,
@@ -249,6 +258,8 @@ class Movement:
         self._gap_jump_allowed = _gap_jump_allowed
         self._navigation_air_supply = _navigation_air_supply
         self.position: tuple[float, float, float] | None = None
+        self._position_observation: PositionObservation | None = None
+        self._position_sequence = 0
         self._input_position: tuple[float, float, float] | None = None
         self._ground_correction_tick: int | None = None
         self._server_grounding: _PlayerCorrection | None = None
@@ -372,6 +383,7 @@ class Movement:
                 and (boat.position, boat.boat_rotation) == (anchor.position, anchor.boat_rotation)):
             return
         self.position = self._input_position = None
+        self._position_observation = None
         self._updated.clear()
         self._ray_pose_current = False
         self._awaiting_dismount_pose = True
@@ -457,6 +469,15 @@ class Movement:
             else:
                 self._pose_intents[flag] = candidate
         return tick
+
+    @property
+    def position_observation(self) -> PositionObservation | None:
+        return self._position_observation
+
+    def _accept_position(self, position, source) -> None:
+        self.position = position
+        self._position_sequence += 1
+        self._position_observation = PositionObservation(position, source, self._position_sequence)
 
     def _on_packet(self, raw, *, startup: bool = False):
         b = self.packets.protocol.binding
@@ -636,19 +657,22 @@ class Movement:
             if packet.loading_screen_id is None or self._respawn_pending:
                 # A death return may place the player at a temporary loading coordinate.
                 self.position = self._input_position = None
+                self._position_observation = None
                 self._updated.clear()
             else:
                 pos = packet.pos
-                self.position = self._input_position = (float(pos.x), float(pos.y), float(pos.z))
+                self._accept_position((float(pos.x), float(pos.y), float(pos.z)), "ChangeDimension")
+                self._input_position = self.position
                 self._updated.set()
             return
         else:
             return
         # Keep the correction's pose identity so flight replay can detect a later position update.
         if raw.packet_id == b.CorrectPlayerMovePredictionPacket.ID:
-            self.position = corrected
+            self._accept_position(corrected, "CorrectPlayerMovePrediction")
         else:
-            self.position = (float(packet.pos.x), float(packet.pos.y), float(packet.pos.z))
+            source = "MovePlayer" if raw.packet_id == b.MovePlayerPacket.ID else "ServerPlayerPostMovePosition"
+            self._accept_position((float(packet.pos.x), float(packet.pos.y), float(packet.pos.z)), source)
         if self._observe_travel_position is not None:
             if raw.packet_id == b.MovePlayerPacket.ID and own_exit_pose and int(packet.reset_position) != 2:
                 self._observe_travel_position(None, bool(packet.on_ground), self.position, 0.0)
