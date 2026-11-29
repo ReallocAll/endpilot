@@ -70,27 +70,16 @@ _BLOCK_LIGHT_MATERIALS = {
     "minecraft:cauldron": (3, {"cauldron_liquid": {"water"}, "fill_level": {6}}),
 }
 _MAX_LIGHT = 15
-# Exact primary states and entry costs verified with an empty extra layer in protocol 2225.
-# Zero preserves direct sky light, and a cost of 15 blocks propagation.
-_SKY_LIGHT_MATERIALS = {
-    "minecraft:glass": ((0, {}),),
-    "minecraft:stone": ((_MAX_LIGHT, {}),),
-    "minecraft:oak_planks": ((_MAX_LIGHT, {}),),
-    "minecraft:cobblestone": ((_MAX_LIGHT, {}),),
-    "minecraft:tinted_glass": ((_MAX_LIGHT, {}),),
-    "minecraft:oak_slab": (
-        (1, {"minecraft:vertical_half": "bottom"}), (1, {"minecraft:vertical_half": "top"}),
-    ),
-    "minecraft:powder_snow": ((1, {}),),
-    "minecraft:oak_leaves": ((1, {"persistent_bit": 1, "update_bit": 0}),),
-    "minecraft:water": (
-        (1, {"liquid_depth": 0}), (1, {"liquid_depth": 1}), (1, {"liquid_depth": 2}),
-    ),
-    "minecraft:ice": ((3, {}),),
+# These liquid states retain their verified sky behavior. Water has a separate native height rule.
+_SKY_LIGHT_LIQUID_STATES = {
+    "minecraft:water": ({"liquid_depth": 0}, {"liquid_depth": 1}, {"liquid_depth": 2}),
     "minecraft:cauldron": (
-        (3, {"cauldron_liquid": "water", "fill_level": 6}),
-        (14, {"cauldron_liquid": "lava", "fill_level": 6}),
+        {"cauldron_liquid": "water", "fill_level": 6}, {"cauldron_liquid": "lava", "fill_level": 6},
     ),
+}
+_SKY_LIGHT_UNRESOLVED_BLOCKS = _ORDINARY_FLUID_BLOCKS | {
+    "minecraft:cauldron", "minecraft:bubble_column", "minecraft:kelp", "minecraft:seagrass",
+    "minecraft:info_update", "minecraft:info_update2", "minecraft:client_request_placeholder_block",
 }
 _CREATIVE_MINING_OBSERVATION_TIMEOUT = 15
 # Ordinary wood doors verified against protocol 2225 vanilla ray hits.
@@ -1255,7 +1244,8 @@ class Blocks:
                         frontiers[next_cost].append((neighbor, neighbor_cost))
         return best if best >= unknown_bound else None
 
-    def _sky_light_material(self, position: tuple[int, int, int]) -> int | None:
+    def _sky_light_material(self, position: tuple[int, int, int]) -> tuple[int, bool | None] | None:
+        """Return ordinary entry cost and whether the direct sky column passes this cell."""
         primary = self.observed_block(position)
         if primary is None:
             return None
@@ -1263,17 +1253,33 @@ class Blocks:
         if extra is None or extra.is_air is not True:
             return None
         if primary.is_air is True:
-            return 0
-        state = self._block_state_details(primary.runtime_id)
+            return 1, True
+        state = self._vanilla_state(primary.runtime_id)
         if state is None:
             return None
-        name, properties = state
-        if name == "minecraft:glass_pane" and self._state_light(primary.runtime_id) == (0, 0):
-            return 0
-        for cost, supported in _SKY_LIGHT_MATERIALS.get(name, ()):
-            if properties == supported:
-                return cost
-        return None
+        name = state.name
+        _, light_filter = self._state_light(primary.runtime_id)
+        if light_filter is None:
+            return None
+        if name in _SKY_LIGHT_UNRESOLVED_BLOCKS:
+            supported = _SKY_LIGHT_LIQUID_STATES.get(name)
+            if supported is None or _vanilla_state_properties(
+                name, primary.runtime_id, hashed=self.hashed_runtime_ids,
+            ) not in supported:
+                return None
+            return light_filter, False
+        if light_filter:
+            return light_filter, False
+        if name in ("minecraft:glass", "minecraft:glass_pane"):
+            return 1, True
+        if name in ("minecraft:oak_slab", "minecraft:smooth_stone_slab"):
+            return 1, False
+        if name == "minecraft:sculk_shrieker" and _vanilla_state_properties(
+            name, primary.runtime_id, hashed=self.hashed_runtime_ids,
+        ) == {"active": 0, "can_summon": 0}:
+            return 1, True
+        # Native column heights also check HalfSlab, which the palette does not expose.
+        return 1, None
 
     def sky_light(self, position: tuple[int, int, int]) -> int | None:
         if (self._closed or self._protocol != 2225 or self._custom_blocks or self.dimension_id != 0
@@ -1288,27 +1294,31 @@ class Blocks:
         top_y = bounds.max_y_exclusive - 1
 
         @cache
-        def entry_cost(point: tuple[int, int, int]) -> int | None:
-            cost = self._sky_light_material(point)
-            # Light entering a filter at the top of the world has not been verified.
-            return None if point[1] == top_y and cost is not None and 0 < cost < _MAX_LIGHT else cost
+        def material_at(point: tuple[int, int, int]) -> tuple[int, bool | None] | None:
+            material = self._sky_light_material(point)
+            # A filter at the world ceiling can differ from the ordinary in-bounds path model.
+            if (material is not None and point[1] == top_y
+                    and material[0] < _MAX_LIGHT and material[1] is False):
+                return None
+            return material
 
-        target = entry_cost(position)
+        target = material_at(position)
         if target is None:
             return None
-        if target == _MAX_LIGHT:
+        if target[0] == _MAX_LIGHT:
             return 0
 
         def cost_to_sky(allow_unknown: bool, limit: int) -> int | None:
             vertical: dict[tuple[int, int, int], bool] = {}
 
             def passes(point: tuple[int, int, int]) -> bool:
-                cost = entry_cost(point)
-                return allow_unknown if cost is None else cost < _MAX_LIGHT
+                material = material_at(point)
+                return allow_unknown if material is None else material[0] < _MAX_LIGHT
 
             def passes_direct(point: tuple[int, int, int]) -> bool:
-                cost = entry_cost(point)
-                return cost == 0 or (cost is None and allow_unknown)
+                material = material_at(point)
+                direct = None if material is None else material[1]
+                return allow_unknown if direct is None else direct
 
             def direct(point: tuple[int, int, int]) -> bool:
                 x, y, z = point
@@ -1344,7 +1354,8 @@ class Blocks:
                     if direct(point):
                         return cost
                     # Searching backward crosses the edge that entered the current cell.
-                    following_cost = cost + max(1, entry_cost(point) or 0)
+                    material = material_at(point)
+                    following_cost = cost + (1 if material is None else material[0])
                     if following_cost > limit:
                         continue
                     x, y, z = point
@@ -1359,7 +1370,7 @@ class Blocks:
                             frontiers[following_cost].append(neighbor)
             return None
 
-        # Treat unobserved cells as open for the brightest possible result.
+        # Allow unobserved cells and unresolved direct columns for the brightest possible result.
         # Only a known path at the same cost can prove that result.
         brightest = cost_to_sky(True, _MAX_LIGHT - 1)
         if brightest is None:

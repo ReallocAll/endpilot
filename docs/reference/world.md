@@ -120,26 +120,30 @@ coordinates in a verified protocol 2225 Overworld with block Y from `-64`
 through `319`.
 MCP scripts can call `bot.sky_light([x, y, z])` with the same integer coordinates.
 
-The target needs known air in its extra layer. Dry air, default ordinary glass,
-and clear glass panes preserve `15` in a column open through Y319. Each
-propagated step into a clear pane costs one level.
-Dry upper and lower oak slabs, default powder snow and oak leaves with
-`persistent_bit=1, update_bit=0` pass light with a one-level loss, even on a
-downward step from direct light. A primary-layer `minecraft:water` source
-with `liquid_depth=0` and known air in the extra layer has the same one-level
-loss. Entering dry default ice or a full water cauldron loses three levels.
-Entering a full lava cauldron loses fourteen levels. These cauldrons have
-`fill_level=6` and known air in the extra layer.
-Outside a direct column, entering air or ordinary glass loses one level. Light
-takes the path with the smallest total loss. Default dry stone, oak planks,
-cobblestone and tinted glass block propagation and return `0` at their own
-positions.
+The target needs known air in its extra layer. Through dry vanilla terrain,
+each ordinary step costs the destination state's light filter or one level,
+whichever is greater. Light takes the path with the smallest total loss. A
+filter of `15` blocks propagation and returns `0` at that position.
+
+Direct sky light also depends on the type of block in the column. Air, default
+ordinary glass, clear glass panes and the dry sculk shrieker state with
+`active=0, can_summon=0` preserve `15` in a column open through Y319. A
+nonzero filter stops that direct column. Dry upper and lower oak and smooth
+stone slabs also stop it, with an ordinary entry cost of one level.
+
+Primary-layer `minecraft:water` at `liquid_depth` 0, 1 or 2 has a one-level
+loss with known air in the extra layer. Entering a water cauldron with
+`fill_level=6` loses three levels and entering a lava cauldron with
+`fill_level=6` loses fourteen levels. The same empty extra layer is required
+for those cauldrons.
 
 The result is `None` for an unsupported target or if missing observations or
-other materials leave more than one possible light level. Light entering an
-attenuating block at Y319 is also treated as unknown. The query uses current
-terrain observations. Time and weather affect the server's live lighting
-readings. This structural result stays the same when the terrain stays the same.
+an unresolved direct column leave more than one possible light level. For a
+dry zero-filter state whose direct behavior is unknown, a known sideways
+light path can still give an exact result. Light entering an attenuating
+block at Y319 is also treated as unknown. The query uses current terrain
+observations. Time and weather affect the server's live lighting readings.
+This structural result stays the same when the terrain stays the same.
 
 ## Read observed block collision boxes
 
