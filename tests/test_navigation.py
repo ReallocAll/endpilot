@@ -442,6 +442,58 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         result = await self.bot.navigate(goal)
         self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
 
+    async def test_oak_stair_turn_checks_bank_when_no_new_pose_arrives(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        bank_floor = (2, 100, 0)
+        goal = FootGoal((2, 101, 2))
+        self.prepare_multilevel((3, 100, 3), ((0, 99, 0), (1, 99, 0), bank_floor,
+                                                 (2, 100, 1), (2, 100, 2)), 6)
+        self.set_block((1, 100, 0), 4172483059)  # Straight upright oak stairs.
+        for remove_floor in (False, True):
+            with self.subTest(remove_floor=remove_floor):
+                self.set_block(bank_floor, self.STONE)
+                self.set_position(.5, .5, on_ground=True)
+                self.stream.sent.clear()
+                removed_at = None
+
+                def update():
+                    nonlocal removed_at
+                    f = self.stream.sent[-1]
+                    if (remove_floor and removed_at is None and abs(f.pos.x - 2.5) < .05
+                            and not (f.move.x or f.move.y)):
+                        self.set_block(bank_floor, self.AIR)
+                        removed_at = len(self.stream.sent)
+
+                self.stream.on_send = update
+                result = await self.bot.navigate(goal, rules=NavigationRules(5, 1))
+                if remove_floor:
+                    self.assertEqual(result.status, "unreachable")
+                    self.assertIsNotNone(removed_at)
+                    self.assertFalse(any(f.move.x or f.move.y for f in self.stream.sent[removed_at:]))
+                else:
+                    self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+
+    async def test_oak_stair_ascent_reports_lost_midpoint_observation_as_unknown(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        midpoint = (1, 100, 0)
+        self.prepare_multilevel((3, 100, 3), ((0, 99, 0), (1, 99, 0), (2, 100, 0),
+                                                 (2, 100, 1), (2, 100, 2)), 6)
+        self.set_block(midpoint, 4172483059)  # Straight upright oak stairs.
+        self.set_position(.5, .5, on_ground=True)
+        observe = self.blocks.observed_block
+
+        def after_first_direction(position, *, layer=0):
+            if position == midpoint and layer == 0 and any(f.move.x or f.move.y for f in self.stream.sent):
+                return None
+            return observe(position, layer=layer)
+
+        with patch.object(self.blocks, "observed_block", after_first_direction):
+            result = await self.bot.navigate(FootGoal((2, 101, 2)), rules=NavigationRules(4, 1))
+        self.assertEqual((result.status, result.frames), ("unknown", 1))
+        self.assertEqual(sum(bool(f.move.x or f.move.y) for f in self.stream.sent), 1)
+
     async def test_dry_carpet_uses_raised_feet_on_entry_and_low_feet_on_exit(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True

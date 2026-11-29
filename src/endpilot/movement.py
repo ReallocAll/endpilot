@@ -13,6 +13,7 @@ from typing import Literal
 from .client_clock import ClientClock, TICK_PERIOD_NS
 from .entities import Entities, EntityState, VehicleLinkChange
 from .expression import animation
+from .stair_motion import is_stair_ascent, stair_height
 from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, BlockInteractionGoal, Cell, EntityNearGoal, EntityVisibilityGoal, FootGoal, NavigationEvent, NavigationGoal,
     NavigationPlan, NavigationResult, NavigationRules, Point,
@@ -3791,6 +3792,124 @@ class Movement:
                     # The deadline may end before a neutral frame can be submitted.
                     self._sprint_release_pending = self._sprinting
 
+        async def cross_stair(source, landing):
+            nonlocal accepted_level, remaining, submitted, release_input
+            tx, ty, tz = landing[0] + .5, landing[1] + 1.62, landing[2] + .5
+            x, y, z = self._input_position
+            if (not reached_cell(source, x, z) or not self._at_standing_height(source[1], tolerance=.005)
+                    or self._observed_ground is not True or self._teleport_pending is not None):
+                return abandon("unknown", "position_changed")
+            axis = 0 if source[0] != landing[0] else 2
+            along, lateral = (tx, tz) if axis == 0 else (tz, tx)
+            yaw = math.atan2(source[0] - landing[0], landing[2] - source[2])
+            self._rotation = (0., math.degrees(yaw))
+            bank_tick = None
+            moved = False
+            move_ground = None
+            silent_ascent = True
+            binding = self.packets.protocol.binding
+
+            def track_ground(raw):
+                nonlocal move_ground, silent_ascent
+                if raw.packet_id in (binding.ServerPlayerPostMovePositionPacket.ID,
+                                     binding.CorrectPlayerMovePredictionPacket.ID):
+                    move_ground = None
+                    silent_ascent = False
+                if raw.packet_id != binding.MovePlayerPacket.ID:
+                    return
+                packet = self.packets.protocol.decode(raw)
+                if int(packet.player_id) != self.player_id:
+                    return
+                move_ground = None
+                silent_ascent = False
+                tick = int(packet.tick)
+                if (bank_tick is not None and tick > 0 and bank_tick <= tick < self._tick
+                        and tick > self._last_correction_tick and packet.on_ground
+                        and int(packet.reset_position) == 0 and not packet.riding_id):
+                    pos = (float(packet.pos.x), float(packet.pos.y), float(packet.pos.z))
+                    if math.dist(pos, (tx, ty, tz)) < .1:
+                        move_ground = pos
+
+            class UnsafeStep(Exception):
+                pass
+
+            def walk_height(next_x, next_z):
+                x, y, z = self._input_position
+                feet = round((y - 1.62) * 2) / 2
+                if abs(y - 1.62 - feet) > .005 or not source[1] <= feet <= landing[1]:
+                    raise UnsafeStep("unknown")
+                level = stair_height(blocks, (x, feet, z), (next_x, next_z), axis)
+                if level is None or level is False or level > landing[1]:
+                    raise UnsafeStep("unknown" if level is None else "unreachable")
+                return level + 1.62
+
+            unsubscribe = self.packets.subscribe_raw(track_ground)
+            try:
+                while True:
+                    stop = interrupted()
+                    if stop is not None:
+                        return stop
+                    safe = graph.edge(source, landing)
+                    if safe is not True or not self._standard_ground_motion(blocks):
+                        return abandon("unknown" if safe is None else "unreachable", "edge_unavailable")
+                    x, y, z = self._input_position
+                    grounded = self._server_grounding
+                    if bank_tick is not None:
+                        observed_landing = (move_ground is not None and move_ground == self.position
+                                            or grounded is not None and grounded[0] >= bank_tick and grounded[1]
+                                            and math.dist(grounded[2], (tx, ty, tz)) < .1)
+                        # A full-width bank can support a settled, uninterrupted ascent
+                        # even when the server sends no new pose acknowledgement.
+                        stopped_on_bank = (silent_ascent and self._tick - bank_tick == 7
+                                           and self._teleport_pending is None
+                                           and self._at_standing_height(landing[1], tolerance=.005)
+                                           and math.hypot(x - tx, z - tz) < .05
+                                           and stair_height(blocks, (x, landing[1], z), (x, z), axis) == landing[1])
+                        if ((observed_landing or stopped_on_bank) and self._observed_ground is True
+                                and math.dist((x, y, z), (tx, ty, tz)) < .1
+                                and horizontal_speed() < _REST_SPEED):
+                            accepted_level = landing[1]
+                            moved = False
+                            return None
+                        if self._tick - bank_tick > 6:
+                            return abandon("unknown", "edge_unavailable")
+                    if remaining <= 0:
+                        return outcome("budget")
+                    across = z if axis == 0 else x
+                    if bank_tick is None and abs(across - lateral) >= .1:
+                        return abandon("unreachable", "position_changed")
+                    # Revalidate the actual corrected stripe; do not steer sideways over a tread.
+                    directions = ((0., 0.) if bank_tick is not None else self._ground_target_directions(
+                        tx - x if axis == 0 else 0., tz - z if axis == 2 else 0., yaw))
+                    if directions is None:
+                        return abandon("unknown", "edge_unavailable")
+                    try:
+                        tick = await send_input(False, move_vector=directions, walk_height=walk_height)
+                    except UnsafeStep as error:
+                        return abandon(str(error), "edge_unavailable")
+                    remaining -= 1
+                    moved = directions != (0., 0.)
+                    if moved:
+                        submitted += 1
+                    if (bank_tick is None and abs(self._input_position[axis] - along) < .05
+                            and abs(self._input_position[1] - ty) < .005):
+                        bank_tick = tick
+                    await asyncio.sleep(.05)
+            finally:
+                unsubscribe()
+                release_input = False
+                if moved:
+                    # Like ordinary navigation, allow terminal neutral releases after its frame budget.
+                    for _ in range(2):
+                        if not can_release_input() or expired():
+                            break
+                        try:
+                            await self._send_input(False, move_vector=(0., 0.), walk_height=walk_height)
+                        except UnsafeStep:
+                            # Release keys without projecting travel into unverified geometry.
+                            await self._send_input(False)
+                        remaining -= 1
+
         async def cross_lower_slab_lane(source, landing):
             nonlocal remaining, submitted, release_input, use_ground_velocity
             sx, sy, sz = source
@@ -4246,7 +4365,9 @@ class Movement:
                                 continue
                             extra = cruise_target(anchor, route)
 
-                        if _is_gap_jump(anchor, route[0]):
+                        if is_stair_ascent(anchor, route[0]):
+                            transition = cross_stair
+                        elif _is_gap_jump(anchor, route[0]):
                             transition = cross_gap
                         elif _is_stone_ledge_drop(anchor, route[0]):
                             transition = descend_stone_ledge

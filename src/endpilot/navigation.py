@@ -7,6 +7,7 @@ from heapq import heappop, heappush
 import math
 from typing import Literal
 
+from .stair_motion import is_stair_ascent, stair_edge
 from .block_raycast import BlockRaycastResult, _UNIT_BOX, _block_interaction_probe, _trace_blocks, _validate_distance
 from .blocks import FACE_OFFSETS
 
@@ -669,6 +670,8 @@ class _StandingGraph:
     def edge(self, source: Cell, destination: Cell, *, check_descent_source: bool = True) -> bool | None:
         if not self.in_bounds(destination):
             return False
+        if is_stair_ascent(source, destination):
+            return stair_edge(self.blocks, source, destination) if self.allow_gap and self.allow_vertical else False
         if self.is_door(source) or self.is_door(destination):
             if source[1] != destination[1] or abs(source[0] - destination[0]) + abs(source[2] - destination[2]) != 1:
                 return False
@@ -828,6 +831,8 @@ class _StandingGraph:
         if self.allow_ladder:
             steps.extend(((4, _LADDER_STRIDE, 4 * up), (6, _LADDER_STRIDE, 6 * up)))
             steps.extend((-height, _LADDER_STRIDE, height * down) for height in _LADDER_DESCENT_HEIGHTS)
+        if self.allow_gap and self.allow_vertical:
+            steps.append((1, 2, max(2 * walk, walk + up)))
         uncertain = stance is None
         water_steps = (*steps, (0, _WATER_STRIDE, _WATER_STRIDE * walk))
         if isinstance(goal.goal, FootGoal):
