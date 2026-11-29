@@ -247,6 +247,7 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
             ('/tell "DmS', 6, ("DmSender_1",)),
             ("/w DmS", 3, ("DmSender_1",)),
             ("msg\tDm", 4, ('"Dm Peer"', "DmSender_1")),
+            ("/other Dm", 7, ('"Dm Peer"', "DmSender_1")),
             (" \t/tell  ", 9, ('"Dm Peer"', "DmSender_1")),
             ("/tel", 1, ("tell",)),
         ):
@@ -261,7 +262,7 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
             result.start = 0
 
         for query in (
-            "/tell dm", "/tell @", '/tell "@', "/tell Bad", '/tell "Bad', "/other Dm",
+            "/tell dm", "/tell @", '/tell "@', "/tell Bad", '/tell "Bad',
             "/unadvertised Dm", '/tell "Dm Peer" ', '/tell "Dm Peer" Dm', "/tell DmSender_1 Dm",
             "/tell Dm P", "/tell\nDm",
         ):
@@ -470,6 +471,63 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.complete_command("/origin @s f"), ("fixed",))
         self.assertEqual(self.bot.complete_command("/origin Another f"), ())
         self.assertEqual(self.bot.complete_command('/origin "@s" f'), ())
+
+    async def test_ordinary_selection_uses_live_players_and_its_own_overload(self):
+        packet = self.b.AvailableCommandsPacket
+        players, actions = self.b.PlayerListPacket, self.b.PlayerListPacketType
+        choose, item, _, independent = (0x00300000 + index for index in range(4))
+        selection = 0x00100008
+        spelling = r'"Dm \"星\\Peer"'
+
+        def advertise(symbol, *, other=False):
+            records = [packet.CommandData(name="select", alias_enum=2, overloads=[
+                self.overload(choose, symbol, item, optional_from=2),
+                self.overload(choose, 0x00100001, independent),
+            ])]
+            if other:
+                records.append(packet.CommandData(name="outside", alias_enum=2))
+            return packet(
+                enum_values=("for", "item", "choose", "independent"),
+                enums=[packet.EnumData(name=name, values=(index,)) for index, name in enumerate(
+                    ("Action", "Item", "Aliases", "Other")
+                )], commands=records,
+            )
+
+        await self.join(advertise(selection), players(entries=[
+            players.AddEntry(action=actions.ADD, uuid=UUID(int=1), name='Dm "星\\Peer'),
+            players.AddEntry(action=actions.ADD, uuid=UUID(int=2), name="DmSolo"),
+        ]))
+        sent = list(self.wire.sent)
+
+        def query(text, active, *expected):
+            with self.subTest(text=text):
+                self.assertEqual(self.bot.complete_command(text), expected)
+                self.assertEqual(self.bot.complete_command_with_span(text),
+                                 CommandCompletion(len(text) - len(active), len(text), expected))
+                self.assertEqual(self.wire.sent, sent)
+
+        query("/choose for Dm", "Dm", spelling, "DmSolo")
+        active = r'"Dm \"星' + "\\"
+        query(f"/choose for {active}", active, spelling)
+        query(f"/choose for {spelling} it", "it", "item")
+        query("/select for DmSolo it", "it", "item")
+        query("/select for 1 i", "i", "independent")
+        query("/select for DmSolo i", "i", "item")
+        query("/select for @s i", "i", "item")
+        query("/select for @a i", "i")
+        query("/select for * i", "i")
+
+        await self.deliver(advertise(selection, other=True))
+        query("/choose for Dm", "Dm")
+        query(f"/choose for {spelling} it", "it")
+        query(f"/select for {spelling} it", "it", "item")
+        query("/choose for @s it", "it", "item")
+        await self.deliver(advertise(0x0010000A))
+        query("/choose for Dm", "Dm")
+        query(f"/choose for {spelling} it", "it")
+        query("/choose for DmSolo it", "it", "item")
+        await self.deliver(self.catalog())
+        query("/select for DmSolo it", "it")
 
     async def test_chained_completion_uses_only_declared_groups_and_live_references(self):
         b = self.b
@@ -696,8 +754,8 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
             query(f"/execute as {target_text} sa", "sa", ())
         query(f"/route as {prefix}", "P", ())
         query(f"/execute if score {prefix}", "P", ())
-        query("/teleport Dm", "Dm", ())
-        query("/teleport DmSolo f", "f", ())
+        query("/teleport Dm", "Dm", ("DmSolo", target_token, special_token))
+        query("/teleport DmSolo f", "f", ("fixed",))
 
         await self.deliver(advertise(alias_collision=True))
         query(f"/flow as {prefix}", "P", ())

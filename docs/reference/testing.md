@@ -76,6 +76,14 @@ a finite, nonzero single-precision value. For example,
 `/camera @s fade time 0.25 0.5 1.0 c` can return `color`. The same also
 works inside `/execute run`. The server checks permitted camera durations.
 
+Ordinary commands with an advertised `Selection` parameter can complete
+literal names from the current connection's player list. `/give "Dm P` can
+return `"Dm Peer"` and replace the input from the opening quote onward.
+After a complete online name and a separator, `/give "Dm Peer" minecraft:diamond_pick`
+can return `minecraft:diamond_pickaxe` and replace only the item prefix.
+The same matching applies to later parameters and inside `/execute run`.
+Execution still depends on the server's permissions.
+
 When the catalog advertises the standard `/tell` target, the first argument
 also completes ordinary names from the current server player list. The same
 applies to `/w` and `/msg` when they are advertised as aliases of `/tell`.
