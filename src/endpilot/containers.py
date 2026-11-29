@@ -10,7 +10,7 @@ from weakref import ref
 from bedrock_protocol import nbt
 
 from .anvil import AnvilPreview, _custom_name, _estimate_anvil
-from .block_data import _catalog
+from .block_data import _vanilla_state_properties
 from .blocks import (
     FACE_OFFSETS, HASHED_UNKNOWN_RUNTIME_ID, BlockObservation, Blocks, BlockStateObservation, ColumnCoverageInvalidated,
 )
@@ -202,7 +202,8 @@ _WINDOW_SLOT_NAMES = {**_FURNACE_SLOTS, "BREWING_STAND": _BREWING_SLOTS}
 _ANVIL_SLOTS = {1: "ANVIL_INPUT_CONTAINER", 2: "ANVIL_MATERIAL_CONTAINER"}
 _ANVIL_WINDOW_SLOTS = {0: 1, 1: 2}
 _ANVIL_UI_SLOTS = {1: 1, 2: 2}
-_CHEST_FACINGS = {3162850062: "north", 741882976: "south", 1429214429: "west", 2001328343: "east"}
+_TRAPPED_CHEST = "minecraft:trapped_chest"
+_PAIRED_CHEST_BLOCKS = frozenset({"minecraft:chest", _TRAPPED_CHEST})
 _SHULKER_BOXES = frozenset(
     f"minecraft:{color}_shulker_box" for color in (
         "black", "blue", "brown", "cyan", "gray", "green", "light_blue", "light_gray",
@@ -216,7 +217,7 @@ _SHULKER_CONTAINER = "SHULKER_BOX_CONTAINER"
 
 
 def _storage_window_domain(block_name: str | None) -> str | None:
-    if block_name in ("minecraft:chest", "minecraft:trapped_chest", _ENDER_CHEST):
+    if block_name in _PAIRED_CHEST_BLOCKS or block_name == _ENDER_CHEST:
         return "LEVEL_ENTITY_CONTAINER"
     if block_name == "minecraft:barrel":
         return "BARREL_CONTAINER"
@@ -657,20 +658,18 @@ class Containers:
             self._observe_transfer_slot(index, item)
             self._slots_updated.set()
 
-    def _chest_facing(self, position):
+    def _chest_facing(self, position, *, name="minecraft:chest"):
         if self._blocks is None:
             return None
         observed = self._blocks.observed_block(position)
         if observed is None or observed.runtime_id is None:
             return None
         state = self._blocks._vanilla_state(observed.runtime_id)
-        if state is None or state.name != "minecraft:chest":
+        if state is None or state.name != name:
             return None
-        if self._blocks.hashed_runtime_ids:
-            return _CHEST_FACINGS.get(observed.runtime_id)
-        _, by_hash = _catalog()
-        return next((facing for network_hash, facing in _CHEST_FACINGS.items()
-                     if by_hash.get(network_hash) == observed.runtime_id), None)
+        properties = _vanilla_state_properties(name, observed.runtime_id, hashed=self._blocks.hashed_runtime_ids)
+        facing = properties.get("minecraft:cardinal_direction")
+        return facing if facing in ("north", "south", "east", "west") else None
 
     def _chest_pair_observation(self, position):
         root = self._blocks._block_entity(position)
@@ -683,29 +682,30 @@ class Containers:
             return None
         return (root["pairx"].value, position[1], root["pairz"].value), int(root["pairlead"].value)
 
-    def _verified_chest_halves(self, position, facing):
+    def _verified_chest_halves(self, position, facing, *, name="minecraft:chest"):
         if facing is None or (pair := self._chest_pair_observation(position)) is None:
             return None
         other, lead = pair
         width_axis = 0 if facing in ("north", "south") else 2
         depth_axis = 2 - width_axis
         if (abs(position[width_axis] - other[width_axis]) != 1 or position[depth_axis] != other[depth_axis]
-                or self._chest_facing(other) != facing
+                or self._chest_facing(other, name=name) != facing
                 or self._chest_pair_observation(other) != (position, 1 - lead)):
             return None
         # Either half opens the same server ordering with the lead at slots 0–26.
         return (position, other) if lead else (other, position)
 
     def _observed_paired_chest_halves(self, window):
-        if self.window is window and (self._window_slot_count == 54 or self._window_chest_pair_changed):
-            return self._window_chest_halves
-        return None
+        # Opening pair identity survives incomplete contents and later invalidation.
+        return self._window_chest_halves if self.window is window else None
 
     def _paired_chest_window_is_current(self, window):
         halves = self._window_chest_halves
-        return (self.window is window and self._window_slot_count == 54
-                and not self._window_chest_pair_changed and halves is not None
-                and self._verified_chest_halves(window.position, self._chest_facing(window.position)) == halves)
+        name = self._window_open_block_name
+        return (self.window is window and not self._window_close_requested and self._window_slot_count == 54
+                and not self._window_chest_pair_changed and halves is not None and name in _PAIRED_CHEST_BLOCKS
+                and self._verified_chest_halves(window.position, self._chest_facing(window.position, name=name),
+                                               name=name) == halves)
 
     def _tracks_ender_chest(self, window):
         return self._tracks_storage_block(window, _ENDER_CHEST)
@@ -780,22 +780,30 @@ class Containers:
         shulker_name = self._tracked_shulker_name(window)
         if shulker_name is not None and not self._storage_window_is_current(window, shulker_name):
             return None
+        opening_pair = self._observed_paired_chest_halves(window)
+        if opening_pair is not None and not self._paired_chest_window_is_current(window):
+            return None
         position = window.position
         local_slot = index
         half = position
         possible = {position}
         block_name = self._observed_window_block_name(window)
+        trapped_pair = block_name == _TRAPPED_CHEST and self._window_slot_count == 54
         if (self._window_slot_count == 54 and 0 <= index < 54 and window.container_type == "CONTAINER"
-                and block_name in (None, "minecraft:chest")):
+                and (block_name is None or block_name in _PAIRED_CHEST_BLOCKS)):
             half_index, local_slot = divmod(index, 27)
-            facing = self._chest_facing(position)
-            halves = self._verified_chest_halves(position, facing)
+            name = block_name or "minecraft:chest"
+            # Late pair data cannot confer physical identity on a trapped chest window.
+            halves = opening_pair
+            if halves is None and not trapped_pair:
+                halves = self._verified_chest_halves(position, self._chest_facing(position))
             if halves is not None:
                 half = halves[half_index]
                 possible = {half}
             else:
                 half = None
                 x, y, z = position
+                facing = self._chest_facing(position, name=name)
                 if facing not in ("west", "east"):
                     possible.update(((x - 1, y, z), (x + 1, y, z)))
                 if facing not in ("north", "south"):
@@ -804,7 +812,8 @@ class Containers:
         # evidence. An unproven slot can still overlap an unsettled request.
         window_only = (self._blocks is not None and self.packets.protocol.number == 2225
                        and window.container_type == "CONTAINER"
-                       and _storage_window_domain(self._window_open_block_name) is None)
+                       and (_storage_window_domain(self._window_open_block_name) is None
+                            or (trapped_pair and half is None)))
         possible_ender = (window_only and domain == "LEVEL_ENTITY_CONTAINER"
                           and 0 <= index < 27 and self._window_slot_count in (None, 27))
         return _BlockTransferEndpoint(
@@ -907,8 +916,9 @@ class Containers:
                 # The UI cursor may arrive before the chest's full layout.
                 if self.inventory is not None and self.packets.protocol.number == 2225:
                     self.inventory._set_cursor_window(window)
-                facing = self._chest_facing(window.position)
-                halves = self._verified_chest_halves(window.position, facing)
+            if block_name in _PAIRED_CHEST_BLOCKS:
+                facing = self._chest_facing(window.position, name=block_name)
+                halves = self._verified_chest_halves(window.position, facing, name=block_name)
                 if halves is not None:
                     self._window_chest_halves = halves
                     self._watch_paired_chest(halves)

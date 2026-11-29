@@ -13,7 +13,7 @@ from bedrock_protocol import GameType
 
 from ._stack_limits_2225 import STACK_LIMITS
 from .containers import (
-    _ENDER_CHEST, _LLAMA, _PACK_ANIMALS, _PLAYER_CONTAINERS, _SHULKER_BOXES,
+    _ENDER_CHEST, _LLAMA, _PACK_ANIMALS, _PAIRED_CHEST_BLOCKS, _PLAYER_CONTAINERS, _SHULKER_BOXES,
     _SHULKER_CONTAINER, _same_slot, _storage_window_domain,
 )
 from .inventory import (
@@ -649,7 +649,11 @@ async def _transfer_range(
             slot_count = containers._observed_window_slot_count(window)
         tracked_pair = containers._observed_paired_chest_halves(window) is not None
         if tracked_pair and not containers._paired_chest_window_is_current(window):
-            return result("window_changed")
+            if (slot_count == _DOUBLE_CHEST_SIZE or containers._window_chest_pair_changed
+                    or containers._window_close_requested):
+                return result("window_changed")
+            if containers._observed_window_block_name(window) == "minecraft:chest":
+                return result("unobserved")
         if utility_layout is not None:
             if slot_count is None:
                 return result("unobserved")
@@ -895,9 +899,9 @@ async def transfer_container_range(
     """Move a registered item between disjoint ranges in an open storage window.
 
     Use an observed 27-slot ordinary chest, trapped chest, barrel, vanilla
-    shulker box or personal ender chest, or an ordinary double chest with
-    both halves observed and paired. Observe the ender chest block before
-    opening the window. Use the server's 54-slot order for double chests.
+    shulker box or personal ender chest, or a double chest or double trapped
+    chest with both halves observed and paired. Observe the ender chest block
+    before opening the window. Use the server's 54-slot order for double chests.
     On protocol 2225, a chested donkey or mule needs its complete 16-slot
     window and a chested llama needs its full strength-based layout. Both
     ranges use animal cargo slots starting at 1.
@@ -983,11 +987,14 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
             slot_count = containers._observed_window_slot_count(window)
             if name is None or slot_count is None or current_name is None:
                 return result("unobserved")
+            opening_pair = containers._observed_paired_chest_halves(window)
+            if opening_pair is not None and slot_count != _DOUBLE_CHEST_SIZE:
+                return result("unobserved")
             domain = _storage_window_domain(name)
-            paired = name == "minecraft:chest" and slot_count == _DOUBLE_CHEST_SIZE
+            paired = name in _PAIRED_CHEST_BLOCKS and slot_count == _DOUBLE_CHEST_SIZE
             if (domain is None or (slot_count != _SINGLE_CONTAINER_SIZE and not paired)
                     or (name != "minecraft:chest" and bot.protocol.number != 2225)):
-                raise RuntimeError("open a supported storage block with 27 slots or an ordinary double chest")
+                raise RuntimeError("open a supported storage block with 27 slots or a supported double chest")
             _check_range(source_slots, slot_count, "source_slots")
             _check_range(destination_slots, slot_count, "destination_slots")
             if current_name != name or containers._storage_block_replaced:
@@ -995,7 +1002,7 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
             if name != "minecraft:chest" and containers._storage_block_replaced is None:
                 return result("unobserved")
             if paired:
-                if containers._window_chest_halves is None:
+                if opening_pair is None:
                     return result("unobserved")
                 if not containers._paired_chest_window_is_current(window):
                     return result("window_changed")
@@ -1022,7 +1029,7 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
         item_id = None if registry is None else registry.id_for_name(item)
         if not item_id:
             return result("unobserved")
-        if (in_container and animal is None and name != _ENDER_CHEST
+        if (in_container and animal is None and not paired and name != _ENDER_CHEST
                 and (name != "minecraft:chest" or containers._storage_block_replaced is None)):
             stop_watching = containers._watch_transfer_block(window.position, observe_target)
         limit = STACK_LIMITS.get(item) if bot.protocol.number == 2225 else None

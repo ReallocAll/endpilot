@@ -36,6 +36,11 @@ POSITION = (1, 100, 0)
 EAST = (2, 100, 0)
 NORTH_CHEST = 3162850062
 WEST_CHEST = 1429214429
+TRAPPED_CHEST = "minecraft:trapped_chest"
+NORTH_TRAPPED_CHEST = 828777955
+WEST_TRAPPED_CHEST = 1655451298
+PAIR_TYPES = (("minecraft:chest", NORTH_CHEST, WEST_CHEST),
+              (TRAPPED_CHEST, NORTH_TRAPPED_CHEST, WEST_TRAPPED_CHEST))
 POWERED_HOPPER = 1981605110
 UNPOWERED_HOPPER = 3036911681
 UTILITY_LAYOUTS = (
@@ -208,9 +213,9 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
             fields.update(pairx=nbt.IntTag(partner[0]), pairz=nbt.IntTag(partner[2]), pairlead=nbt.ByteTag(lead))
         self.emit(self.b.BlockActorDataPacket(pos=self.b.BlockPos(x=x, y=y, z=z), data=nbt.CompoundTag(fields)))
 
-    def observe_chest_pair(self, lead=POSITION, follower=EAST, *, runtime_id=NORTH_CHEST):
+    def observe_chest_pair(self, lead=POSITION, follower=EAST, *, block="minecraft:chest", runtime_id=NORTH_CHEST):
         for position in (lead, follower):
-            self.observe_block("minecraft:chest", position, runtime_id=runtime_id)
+            self.observe_block(block, position, runtime_id=runtime_id)
         self.observe_chest_pair_root(lead, follower, lead=1)
         self.observe_chest_pair_root(follower, lead)
 
@@ -223,10 +228,12 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
     async def test_double_uses_the_same_cross_half_order_from_either_side(self):
         south = (POSITION[0], POSITION[1], POSITION[2] + 1)
         pending = self.hold_requests()
-        for follower, runtime in ((EAST, NORTH_CHEST), (south, WEST_CHEST)):
+        cases = ((block, follower, runtime) for block, north, west in PAIR_TYPES
+                 for follower, runtime in ((EAST, north), (south, west)))
+        for block, follower, runtime in cases:
             for clicked in (POSITION, follower):
-                with self.subTest(clicked=clicked, runtime=runtime):
-                    self.observe_chest_pair(follower=follower, runtime_id=runtime)
+                with self.subTest(block=block, clicked=clicked, runtime=runtime):
+                    self.observe_chest_pair(follower=follower, block=block, runtime_id=runtime)
                     self.open_double_for_move(clicked)
                     moving = self.start(self.within_chest(6, destination=range(29, 31)))
                     for action, receipts in (
@@ -244,20 +251,114 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
                                      [0, 7, 4, 64])
 
     async def test_double_requires_opening_reciprocal_pair_proof(self):
-        self.observe_block("minecraft:chest", POSITION, runtime_id=NORTH_CHEST)
-        self.observe_block("minecraft:chest", EAST, runtime_id=NORTH_CHEST)
-        self.observe_chest_pair_root(POSITION, EAST, lead=1)
-        self.open_double_for_move()
-        self.assertEqual(await self.within_chest(2, destination=range(29, 31)), RangeTransferResult(2, (), "unobserved"))
-        self.observe_chest_pair_root(EAST, POSITION)
-        self.assertEqual(await self.within_chest(2, destination=range(29, 31)), RangeTransferResult(2, (), "unobserved"))
+        for block, north, _ in PAIR_TYPES:
+            with self.subTest(block=block):
+                self.observe_block(block, POSITION, runtime_id=north)
+                self.observe_block(block, EAST, runtime_id=north)
+                self.observe_chest_pair_root(EAST)
+                self.observe_chest_pair_root(POSITION, EAST, lead=1)
+                self.open_double_for_move()
+                expected = RangeTransferResult(2, (), "unobserved")
+                self.assertEqual(await self.within_chest(2, destination=range(29, 31)), expected)
+                self.observe_chest_pair_root(EAST, POSITION)
+                self.assertEqual(await self.within_chest(2, destination=range(29, 31)), expected)
         self.assertEqual(self.outgoing(), [])
+
+    async def test_trapped_pair_needs_exact_type_direction_and_lead_and_only_extends_same_window_range(self):
+        for follower, lead in ((NORTH_CHEST, 0), (WEST_TRAPPED_CHEST, 0), (NORTH_TRAPPED_CHEST, 1)):
+            with self.subTest(follower=follower, lead=lead):
+                self.observe_chest_pair(block=TRAPPED_CHEST, runtime_id=NORTH_TRAPPED_CHEST)
+                self.observe_block(TRAPPED_CHEST, EAST, runtime_id=follower)
+                self.observe_chest_pair_root(EAST, POSITION, lead=lead)
+                self.open_double_for_move()
+                self.assertEqual(await self.within_chest(2, destination=range(29, 31)),
+                                 RangeTransferResult(2, (), "unobserved"))
+
+        self.observe_chest_pair(block=TRAPPED_CHEST, runtime_id=NORTH_TRAPPED_CHEST)
+        self.open_double_for_move()
+        self.player_slot(9, self.stack())
+        with self.assertRaisesRegex(RuntimeError, "ordinary chest or barrel"):
+            await self.transfer(1, chest=range(30, 31), player=range(9, 10))
+        with self.assertRaisesRegex(RuntimeError, "ordinary chest or barrel"):
+            await transfer_item(self.bot, direction="take", item="minecraft:paper", count=1)
+        with self.assertRaisesRegex(RuntimeError, "ordinary single chest.*verified double chest"):
+            await self.bot.swap_container_items(20, 30)
+        with self.assertRaisesRegex(RuntimeError, "open a supported protocol"):
+            await self.bot.click_window_slot(20, area="container")
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_known_pair_needs_full_contents_from_either_half(self):
+        send = self.stream.send
+        for (block, north, _), clicked, partial_width in product(PAIR_TYPES, (POSITION, EAST), (27, 28)):
+            with self.subTest(block=block, clicked=clicked, partial_width=partial_width):
+                self.stream.send = send
+                self.stream.sent.clear()
+                self.observe_chest_pair(block=block, runtime_id=north)
+                slots = [self.stack() for _ in range(54)]
+                slots[3], slots[20], slots[30] = self.stack(PAPER, 62, 50), self.stack(PAPER, 5, 52), self.stack(PAPER, 62, 51)
+                self.open_chest(*slots[:partial_width], position=clicked, width=partial_width)
+                window = self.bot.open_window
+                self.player_slot(9, self.stack())
+                self.answer(((20, 3, 2, 52, 50), [(CHEST, 20, 3, 52), (CHEST, 3, 64, 50)]))
+                expected = RangeTransferResult(2, (), "unobserved")
+                self.assertEqual(await self.within_chest(2, destination=range(3, 4)), expected)
+                self.assertEqual(await self.within_chest(2, destination=range(30, 31)), expected)
+                if block == "minecraft:chest":
+                    self.assertEqual(await self.transfer(2, chest=range(20, 21), player=range(9, 10)), expected)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "ordinary chest or barrel"):
+                        await self.transfer(2, chest=range(20, 21), player=range(9, 10))
+                with self.assertRaisesRegex(RuntimeError, "container transfer endpoint changed"):
+                    await self.bot.take_from_container(20, 9, 2)
+                self.assertEqual(self.outgoing(), [])
+
+                self.content(*slots, width=54)
+                self.assertIs(self.bot.open_window, window)
+                self.stream.send = send
+                self.answer(((20, 30, 2, 52, 51), [(CHEST, 20, 3, 52), (CHEST, 30, 64, 51)]))
+                result = await self.within_chest(2, destination=range(30, 31))
+                self.assertEqual((result.stop_reason, result.confirmed_count), ("complete", 2))
+                self.assertEqual([self.bot.container_slots[i].stack_size for i in (3, 20, 30)], [62, 3, 64])
+                self.assertEqual(len(self.outgoing()), 1)
+
+    async def test_trapped_and_ordinary_pair_loss_cannot_reclassify_the_same_window_as_single(self):
+        send = self.stream.send
+        for (block, north, _), full_report in product(PAIR_TYPES, (False, True)):
+            with self.subTest(block=block, full_report=full_report):
+                self.stream.send = send
+                self.stream.sent.clear()
+                self.observe_chest_pair(block=block, runtime_id=north)
+                slots = [self.stack() for _ in range(54)]
+                slots[3], slots[20] = self.stack(PAPER, 62, 50), self.stack(PAPER, 5, 52)
+                initial_width = 54 if full_report else 27
+                self.open_chest(*slots[:initial_width], position=EAST, width=initial_width)
+                window = self.bot.open_window
+                if not full_report:
+                    self.observe_block("minecraft:air", POSITION)
+                    self.observe_chest_pair_root(EAST)
+                self.content(*slots[:27], width=27)
+                expected = RangeTransferResult(2, (), "window_changed")
+                self.assertEqual(await self.within_chest(2, destination=range(3, 4)), expected)
+                self.assertEqual(await self.within_chest(2, destination=range(30, 31)), expected)
+                self.observe_chest_pair(block=block, runtime_id=north)
+                self.content(*slots, width=54)
+                self.assertIs(self.bot.open_window, window)
+                self.assertEqual(await self.within_chest(2, destination=range(3, 4)), expected)
+                self.assertEqual(self.outgoing(), [])
+
+                self.observe_block("minecraft:air", POSITION)
+                self.observe_chest_pair_root(EAST)
+                self.open_chest(*slots[:27], position=EAST, width=27)
+                self.answer(((20, 3, 2, 52, 50), [(CHEST, 20, 3, 52), (CHEST, 3, 64, 50)]))
+                result = await self.within_chest(2, destination=range(3, 4))
+                self.assertEqual((result.stop_reason, result.confirmed_count), ("complete", 2))
+                self.assertEqual(len(self.outgoing()), 1)
 
     async def test_double_stays_invalid_after_observed_other_half_or_pair_round_trip(self):
         send = self.stream.send
-        for change in ("block", "unknown", "actor", "width"):
-            with self.subTest(change=change):
-                self.observe_chest_pair()
+        for (block, north, _), change in product(PAIR_TYPES, ("block", "unknown", "actor", "width", "type")):
+            with self.subTest(block=block, change=change):
+                self.observe_chest_pair(block=block, runtime_id=north)
                 self.open_double_for_move(EAST)
                 window = self.bot.open_window
                 entered, release = asyncio.Event(), asyncio.Event()
@@ -273,14 +374,18 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(entered.wait(), 1)
                 if change == "block":
                     self.observe_block("minecraft:air", POSITION)
-                    self.observe_chest_pair()
+                    self.observe_chest_pair(block=block, runtime_id=north)
                 elif change == "unknown":
-                    self.observe_block("minecraft:chest", POSITION, runtime_id=123456789)
+                    self.observe_block(block, POSITION, runtime_id=123456789)
                     self.assertIsNone(self.bot.observed_block_state(POSITION))
-                    self.observe_chest_pair()
+                    self.observe_chest_pair(block=block, runtime_id=north)
                 elif change == "actor":
                     self.observe_chest_pair_root(POSITION)
                     self.observe_chest_pair_root(POSITION, EAST, lead=1)
+                elif change == "type":
+                    other = NORTH_CHEST if block == TRAPPED_CHEST else NORTH_TRAPPED_CHEST
+                    self.observe_block(block, POSITION, runtime_id=other)
+                    self.observe_chest_pair(block=block, runtime_id=north)
                 else:
                     slots = tuple(self.bot.container_slots.values())
                     self.content(*slots[:27], width=27)
@@ -296,6 +401,41 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
         self.open_double_for_move(EAST)
         self.answer(((20, 30, 2, 52, 51), [(CHEST, 20, 3, 52), (CHEST, 30, 64, 51)]))
         self.assertEqual((await self.within_chest(2, destination=range(29, 31))).confirmed_count, 2)
+
+    async def test_trapped_pair_close_request_and_same_id_reopen_stop_a_prepared_move(self):
+        send = self.stream.send
+        for change in ("close", "reopen"):
+            with self.subTest(change=change):
+                self.observe_chest_pair(block=TRAPPED_CHEST, runtime_id=NORTH_TRAPPED_CHEST)
+                self.open_double_for_move(EAST)
+                original = self.bot.open_window
+                entered, release, close_sent = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+                async def pause(packet, **kwargs):
+                    if isinstance(packet, self.b.ItemStackRequestPacket):
+                        entered.set()
+                        await release.wait()
+                    await send(packet, **kwargs)
+                    if isinstance(packet, self.b.ContainerClosePacket):
+                        close_sent.set()
+
+                with patch.object(self.stream, "send", pause):
+                    moving = self.start(self.within_chest(2, destination=range(29, 31)))
+                    await asyncio.wait_for(entered.wait(), 1)
+                    if change == "close":
+                        closing = self.start(self.bot.close_container(timeout=1))
+                        await asyncio.wait_for(close_sent.wait(), 1)
+                        self.assertIs(self.bot.open_window, original)
+                    else:
+                        self.open_double_for_move(POSITION)
+                        self.assertIsNot(self.bot.open_window, original)
+                        self.assertEqual(self.bot.open_window.container_id, original.container_id)
+                    release.set()
+                    self.assertEqual(await moving, RangeTransferResult(2, (), "window_changed"))
+                    if change == "close":
+                        self.emit(self.b.ContainerClosePacket(container_id=2, container_type=self.b.ContainerType.CONTAINER))
+                        await closing
+                self.assertEqual(self.outgoing(), [])
 
     async def test_double_access_checks_both_halves_at_the_write_boundary(self):
         send = self.stream.send
@@ -414,11 +554,12 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
     async def test_old_double_extra_slot_uses_physical_half_after_repairing_and_reopening(self):
         far = (EAST[0] + 1, EAST[1], EAST[2])
         pending = self.hold_requests()
-        for new_source, overlap, abandon, old_take in (
+        cases = [(block, north, *variant) for block, north, _ in PAIR_TYPES for variant in (
             (22, True, "cancel", False), (49, False, "timeout", False), (22, True, "cancel", True),
-        ):
-            with self.subTest(new_source=new_source, abandon=abandon, old_take=old_take):
-                self.observe_chest_pair()
+        )]
+        for block, north, new_source, overlap, abandon, old_take in cases:
+            with self.subTest(block=block, new_source=new_source, abandon=abandon, old_take=old_take):
+                self.observe_chest_pair(block=block, runtime_id=north)
                 self.open_double_for_move(extra_slots=((49, 8, 61),))
                 timeout = 0.15 if abandon == "timeout" else 1
                 if old_take:
@@ -432,7 +573,7 @@ class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(asyncio.CancelledError if abandon == "cancel" else TimeoutError):
                     await old
                 self.observe_block("minecraft:air", POSITION)
-                self.observe_chest_pair(EAST, far)
+                self.observe_chest_pair(EAST, far, block=block, runtime_id=north)
                 self.open_double_for_move(far, extra_slots=((4, 61, 70), (22, 9, 71), (49, 9, 72)))
                 next_move = self.start(self.within_chest(2, source=range(new_source, new_source + 1),
                                                        destination=range(4, 5)))

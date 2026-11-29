@@ -69,10 +69,10 @@ in flight can hold a personal slot across reopening. Check
 
 Call `transfer_container_range()` with two non-overlapping ranges in an
 active 27-slot ordinary chest, trapped chest, barrel, vanilla shulker box,
-or personal ender chest, or in an ordinary double chest with 54 slots.
-For a double chest, the SDK must observe both halves and their pairing
-before the window opens. For an ender chest, the SDK must observe the
-block before opening and receive the complete 27-slot contents.
+or personal ender chest, or in a double chest or double trapped chest with
+54 slots. Both halves must be the same chest type, and the SDK must observe
+their pairing before the window opens. For an ender chest, the SDK must
+observe the block before opening and receive the complete 27-slot contents.
 On protocol 2225, the two ranges can also be in the complete cargo layout
 of the same tracked chested donkey, mule, or llama. Use slots `1` through
 the last reported slot. Slot `0` holds the saddle or carpet.
