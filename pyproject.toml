@@ -29,6 +29,7 @@ where = ["src"]
 endpilot = [
     "data/anvil-2225.json",
     "data/biomes-*.json",
+    "data/block-drops-2225.json",
     "data/collision-*.json",
     "data/harvest-*.json",
     "data/outline-*.json",

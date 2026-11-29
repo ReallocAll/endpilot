@@ -438,6 +438,35 @@ terrain dimension when `ChangeDimension` arrives. It returns `None` before
 joining, after the session ends, or when the dimension has no effective
 bounds. The property sends no packets.
 
+## Look up possible vanilla block drops
+
+`vanilla_block_drops(name, states, *, tool=None, protocol=2225)` reads the
+bundled rules for an ordinary survival block break. It accepts a full
+namespaced block name and all of its exact state properties. Omit `tool`
+for bare hands, or pass the full name of a supported unenchanted tool.
+The query works offline and sends no packets.
+
+```python
+from endpilot import vanilla_block_drops
+
+state = bot.observed_block_state((x, y, z))
+if state is not None:
+    drops = vanilla_block_drops(state.name, state.properties, tool="minecraft:copper_pickaxe")
+```
+
+Use the result in known vanilla worlds. It is a sorted tuple of distinct
+possible item names from the block itself. `()` means the covered block
+and tool combination yields no item. `None` means the rule, state, or
+tool is unknown or outside the bundled coverage. Unsupported protocols
+raise `ValueError`, as in `vanilla_blocks()`.
+
+The table covers verified single-item rules for 98 block types, including
+colored concrete and wool slabs and stairs, and shelf mushrooms. For
+example, a black concrete double slab yields `("minecraft:black_concrete_slab",)`
+with a copper pickaxe and `()` with bare hands. The result describes item
+names only. Counts, container contents, enchantments, and effects from
+other blocks are outside the scope of this query.
+
 ## Read a biome ID
 
 After joining, `bot.observed_biome((x, y, z))` returns the latest observed

@@ -4,7 +4,7 @@ from .anvil import AnvilPreview
 from .authentication import BedrockCredentialProvider, BedrockCredentials, SubmittedClientSettings
 from .beds import BedObservation, PlayerRespawnPoint, SleepRejected
 from .biome_data import BiomeDefinition, VanillaBiome, vanilla_biomes
-from .block_catalog import VanillaBlock, VanillaBlockToolProperties, vanilla_blocks
+from .block_catalog import VanillaBlock, VanillaBlockToolProperties, vanilla_block_drops, vanilla_blocks
 from .block_location import BlockLocation, locate_block
 from .block_raycast import BlockRaycastResult, MiningFaceResult
 from .blocks import (
@@ -270,6 +270,7 @@ __all__ = [
     "transfer_item",
     "transfer_range",
     "vanilla_biomes",
+    "vanilla_block_drops",
     "vanilla_blocks",
     "vanilla_entity_dimensions",
     "vanilla_entity_type_families",
