@@ -1223,7 +1223,9 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/tickingarea preload named-iron t", "t", ("true",))
         query(" \t/execute run tickingarea preload area_7 f", "f", ("false",))
         query("/tickingarea preload area_7", "area_7", ())
-        query('/tickingarea preload "area_7" t', "t", ())
+        query('/tickingarea preload "area.7" t', "t", ("true",))
+        query('/tickingarea preload area.7 f', "f", ("false",))
+        query('/tickingarea preload "area.7 t', "t", ())
         query("/tickingarea preload area_7:other t", "t", ())
         query("/custom preload named-iron t", "t", ())
         query("/execute rotated +.25 -90.0 r", "r", ("rotated", "run"))
@@ -1249,6 +1251,129 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/execute rotated 0 0 r", "r", ())
         query("/execute rotated ~ ~ r", "r", ())
         query("/execute align xyz r", "r", ())
+
+    async def test_schedule_and_loot_use_the_advertised_postfix_and_current_tools(self):
+        packet = self.b.AvailableCommandsPacket
+        enum = 0x00300000
+        postfix = 0x01000000
+        path, integer, position, table, soft = 0x00100011, 0x00100001, 0x00100041, 0x00100038, 0x04100000
+
+        def overload(parameters, optional_from):
+            return packet.OverloadData(params=[
+                packet.ParamData(name=name, parse_symbol=symbol, optional=index >= optional_from)
+                for index, (name, symbol) in enumerate(parameters)
+            ])
+
+        def advertisement():
+            return packet(
+                enum_values=("delay", "add", "replace", "append", "spawn", "loot", "kill"),
+                enums=[packet.EnumData(name=name, values=values) for name, values in (
+                    ("ScheduleActionDelay", (0,)), ("RequestActionAdd", (1,)), ("DelayMode", (2, 3)),
+                    ("TargetSpawn", (4,)), ("SourceLoot", (5,)), ("SourceKill", (6,)),
+                )],
+                postfixes=("l", "d", "s"),
+                soft_enums=[packet.SoftEnumData(name="Tool", values=("mainhand", "diamond_axe", "offhand"))],
+                commands=[packet.CommandData(name="schedule", alias_enum=-1, overloads=[
+                    overload((("mode", enum), ("condition", enum + 1), ("function", path),
+                              ("time", duration), ("DelayMode", enum + 2)), 4)
+                    for duration in (integer, postfix, postfix + 2, postfix + 5)
+                ]), packet.CommandData(name="loot", alias_enum=-1, overloads=[
+                    overload((("target", enum + 3), ("position", position), ("source", enum + 4),
+                              ("loot_table", table), ("<tool>|mainhand|offhand", soft)), 4),
+                    overload((("target", enum + 3), ("position", position), ("source", enum + 5),
+                              ("entity", 0x00100008), ("<tool>|mainhand|offhand", soft)), 4),
+                ])],
+            )
+
+        await self.join(advertisement())
+        sent = tuple(self.wire.sent)
+
+        def query(stem, active, tokens):
+            text = stem + active
+            self.assertEqual(self.bot.complete_command_with_span(text), CommandCompletion(len(stem), len(text), tokens))
+            self.assertEqual(self.bot.complete_command(text), tokens)
+            self.assertEqual(tuple(self.wire.sent), sent)
+
+        query("/schedule delay add resource 100 ", "", ("replace", "append"))
+        query('/schedule delay add "group/resource.1" 10s ', "a", ("append",))
+        for bad in ("10l", "10t", "10d", "10S", "10 s", "2147483648s"):
+            query(f"/schedule delay add resource {bad} ", "r", ())
+        query('/schedule delay add "group/res ource" 10s ', "r", ())
+        query('/loot spawn ~ ~ ~ loot "entities/pig" ', "", ("diamond_axe",))
+        query('/loot spawn ~ ~ ~ loot "entities/pig" ', "main", ())
+        query("/loot spawn ~ ~ ~ kill @s ", "main", ("mainhand",))
+        query("/loot spawn ~ ~ ~ loot entities/pig ", "dia", ())
+
+        await self.deliver(self.b.UpdateSoftEnumPacket(
+            enum_name="Tool", type=self.b.SoftEnumUpdateType.REPLACE, values=("diamond_shovel", "offhand", "mainhand"),
+        ))
+        query('/loot spawn ~ ~ ~ loot "entities/pig" ', "dia", ("diamond_shovel",))
+        query('/loot spawn ~ ~ ~ loot "entities/pig" ', "off", ())
+        query("/loot spawn ~ ~ ~ kill @s ", "off", ("offhand",))
+
+    async def test_clock_markers_and_player_arguments_after_resource_values(self):
+        b = self.b
+        packet = b.AvailableCommandsPacket
+        enum, clock = 0x00300000, 0x04100000
+        target, text, marker, levels = 0x00100008, 0x00100038, 0x00100056, 0x01000001
+        peer = UUID(int=41)
+
+        def overload(*required, optional):
+            return packet.OverloadData(params=[
+                packet.ParamData(name=name, parse_symbol=symbol, optional=(name, symbol) == optional)
+                for name, symbol in (*required, optional)
+            ])
+
+        await self.join(packet(
+            enum_values=("set", "of", "next", "previous", "stay", "change", "npc"),
+            enums=[packet.EnumData(name=name, values=values) for name, values in (
+                ("TimeModeSet", (0,)), ("TimeOfCommand", (1,)), ("TimeMarkerOccurrence", (2, 3, 4)),
+                ("DialogueChangeAction", (5,)), ("EntityTypeSelector", (6,)),
+            )],
+            postfixes=("s", "l"),
+            soft_enums=[packet.SoftEnumData(name="WorldClocks", values=("minecraft:overworld",))],
+            commands=[packet.CommandData(name="time", alias_enum=-1, overloads=[
+                overload(("mode", enum), ("timeMarkerName", marker), optional=("timeMarkerOccurrence", enum + 2)),
+                overload(("command", enum + 1), ("clockName", clock), ("mode", enum), ("timeMarkerName", marker),
+                         optional=("timeMarkerOccurrence", enum + 2)),
+            ]), packet.CommandData(name="xp", alias_enum=-1, overloads=[
+                overload(("amount", levels), optional=("player", target)),
+            ]), packet.CommandData(name="playsound", alias_enum=-1, overloads=[
+                overload(("sound", text), optional=("player", target)),
+            ]), packet.CommandData(name="dialogue", alias_enum=-1, overloads=[
+                overload(("change", enum + 3), ("npc", target), ("sceneName", text), optional=("players", target)),
+            ])],
+        ), b.PlayerListPacket(entries=[b.PlayerListPacket.AddEntry(
+            action=b.PlayerListPacketType.ADD, uuid=peer, name="ResourcePlayer",
+        )]))
+        sent = tuple(self.wire.sent)
+
+        def query(stem, active, tokens):
+            query_text = stem + active
+            self.assertEqual(self.bot.complete_command_with_span(query_text), CommandCompletion(len(stem), len(query_text), tokens))
+            self.assertEqual(self.bot.complete_command(query_text), tokens)
+            self.assertEqual(tuple(self.wire.sent), sent)
+
+        query('/time of minecraft:overworld set "minecraft:noon" ', "pr", ("previous",))
+        query("/time set ep_missing ", "", ("next", "previous", "stay"))
+        query("/time set ", "ep", ())
+        query("/time set 123 ", "n", ())
+        query("/time of ep:missing set day ", "n", ())
+        query('/playsound "minecraft:random.pop" ', "Res", ("ResourcePlayer",))
+        query("/playsound random.pop ", "Res", ("ResourcePlayer",))
+        query("/dialogue change @e[type=npc,c=1] registered_scene ", "Res", ("ResourcePlayer",))
+        query("/dialogue change @e[type=npc,c=2] registered_scene ", "Res", ())
+        query("/xp -03L ", "Res", ("ResourcePlayer",))
+        query("/xp 03l ", "Res", ("ResourcePlayer",))
+        for invalid in ("03s", "03 L", "+3L", "2147483648L"):
+            query(f"/xp {invalid} ", "Res", ())
+
+        await self.deliver(b.PlayerListPacket(entries=[b.PlayerListPacket.RemoveEntry(
+            action=b.PlayerListPacketType.REMOVE, uuid=peer,
+        )]))
+        query("/playsound random.pop ", "Res", ())
+        query("/dialogue change @e[type=npc,c=1] registered_scene ", "Res", ())
+        query("/xp 03l ", "Res", ())
 
     async def test_camera_rotation_continues_to_advertised_offsets(self):
         packet = self.b.AvailableCommandsPacket

@@ -34,13 +34,19 @@ _PLAYER_NAME_ESCAPE = re.compile(r'\\(["\\])')
 _QUOTED_PLAYER = re.compile(r'"((?:[^"\\\r\n]|\\["\\])*)("|\\?\Z)')
 _COMMAND_WORD = re.compile(r"\S+")
 _TICKING_AREA_NAME = re.compile(r"[A-Za-z0-9_-]+")
+_PRELOAD_NAME = re.compile(r"[A-Za-z0-9_.-]+")
 _STRUCTURE_NAME = re.compile(r"(?:[a-z0-9_.-]+:)?[a-z0-9_.-]+")
+_FUNCTION_PATH = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
+_JIGSAW_POOL = re.compile(r"(?:[A-Za-z0-9_.-]+:)?" + _FUNCTION_PATH.pattern)
+_RESOURCE_ID = re.compile(r"(?:[A-Za-z0-9_.-]+:)?[A-Za-z0-9_.-]+")
+_CLOCK_MARKER = re.compile(r"[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)*")
 _SELECTION_SYMBOL = 0x00100008
 _WILDCARD_SELECTION_SYMBOL = 0x0010000A
 _TARGET_SYMBOLS = (_SELECTION_SYMBOL, _WILDCARD_SELECTION_SYMBOL)
 _INTEGER_SYMBOL = 0x00100001
 _VAL_SYMBOL = 0x00100003
 _RVAL_SYMBOL = 0x00100004
+_FILE_PATH_SYMBOL = 0x00100011
 _SCOREBOARD_OPERATOR_SYMBOL = 0x00100006
 _SCORE_COMPARISON_SYMBOL = 0x00100007
 _SCORE_RANGE_SYMBOL = 0x00100017
@@ -48,6 +54,7 @@ _SCOREBOARD_OPERATOR = re.compile(r"[+*/%\-]=|><|[=<>]")
 _SCORE_COMPARISON = re.compile(r"[<>]=?|=")
 _SCORE_RANGE_SEPARATOR = re.compile(r"[ \t]*\.\.")
 _STRING_SYMBOL = 0x00100038
+_CLOCK_MARKER_SYMBOL = 0x00100056
 _INTEGER_ARGUMENT = re.compile(r"-?[0-9]+")
 _DECIMAL_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
 # Binary32 rounding midpoints at zero (2**-150) and at overflow.
@@ -97,9 +104,18 @@ class CommandCompletion:
 # A parameter refers to an enum, target, number, position, or block states. None also
 # accepts a plain literal name where the existing positional grammar supports one.
 type _EnumRef = tuple[str, ...] | int
-type _CompletionRef = _EnumRef | Literal[
+
+
+@dataclass(frozen=True, slots=True)
+class _LootTools:
+    index: int
+
+
+type _CompletionRef = _EnumRef | _LootTools | Literal[
     "@s", "self-or-player", "selection", "execute-target", "integer", "decimal", "position", "relative-pair",
     "block-states", "tickingarea-name", "structure-name", "single-entity-target", "axis-set",
+    "preload-name", "function-path", "duration-t", "duration-s", "duration-d", "xp-levels",
+    "clock-marker", "resource-id", "loot-table", "jigsaw-pool",
     "scoreboard-operator", "score-comparison", "score-range",
 ] | None
 type _CompletionPrefix = tuple[_CompletionRef, ...]
@@ -129,6 +145,9 @@ class _CommandAdvertisement:
     def enum_values(self, ref: _CompletionRef) -> tuple[str, ...]:
         if isinstance(ref, int):
             return self.soft_enums[ref][1]
+        if isinstance(ref, _LootTools):
+            # A table has no entity hands, even though the shared Tool enum lists them.
+            return tuple(value for value in self.soft_enums[ref.index][1] if value not in ("mainhand", "offhand"))
         return ref if isinstance(ref, tuple) else ()
 
     def matches_argument(
@@ -150,11 +169,30 @@ class _CommandAdvertisement:
             return _TICKING_AREA_NAME.fullmatch(argument) is not None
         if ref == "structure-name":
             return _STRUCTURE_NAME.fullmatch(argument) is not None
-        if ref == "axis-set":
-            if len(argument) >= 2 and argument[0] == argument[-1] == '"':
+        if ref in ("preload-name", "function-path", "clock-marker", "resource-id", "loot-table", "axis-set", "jigsaw-pool"):
+            quoted = len(argument) >= 2 and argument[0] == argument[-1] == '"'
+            if quoted:
                 argument = argument[1:-1]
-            axes = set(argument)
-            return 1 <= len(argument) <= 3 and len(axes) == len(argument) and axes <= {"x", "y", "z"}
+            if ref == "axis-set":
+                axes = set(argument)
+                return 1 <= len(argument) <= 3 and len(axes) == len(argument) and axes <= {"x", "y", "z"}
+            if ref == "clock-marker":
+                return _CLOCK_MARKER.fullmatch(argument) is not None and (
+                    quoted or _INTEGER_ARGUMENT.fullmatch(argument) is None
+                )
+            if ref == "resource-id":
+                return _RESOURCE_ID.fullmatch(argument) is not None
+            if ref == "preload-name":
+                return _PRELOAD_NAME.fullmatch(argument) is not None
+            if ref == "jigsaw-pool":
+                return _JIGSAW_POOL.fullmatch(argument) is not None
+            if ref == "loot-table" and not quoted and "/" in argument:
+                return False
+            return _FUNCTION_PATH.fullmatch(argument) is not None
+        if ref in ("duration-t", "duration-s", "duration-d"):
+            return argument.endswith(ref[-1]) and _matches_integer_argument(argument[:-1])
+        if ref == "xp-levels":
+            return argument.endswith(("l", "L")) and _matches_integer_argument(argument[:-1])
         return argument in self.enum_values(ref)
 
     def complete_parameters(
@@ -379,6 +417,20 @@ def _matches_integer_argument(argument: str) -> bool:
     digits = argument.removeprefix("-").lstrip("0")
     limit = "2147483648" if argument.startswith("-") else "2147483647"
     return len(digits) < len(limit) or (len(digits) == len(limit) and digits <= limit)
+
+
+def _advertised_postfix(packet, symbol: int) -> str | None:
+    kind, index = symbol & 0xFFF00000, symbol & 0xFFFFF
+    if kind == 0x01000000 and index < len(packet.postfixes):
+        return packet.postfixes[index]
+    return None
+
+
+def _named_hard_enum(packet, symbol: int, hard_enums, name: str) -> tuple[str, ...] | None:
+    ref = _parameter_ref(symbol, hard_enums, 0)
+    if isinstance(ref, tuple) and packet.enums[symbol & 0xFFFFF].name == name:
+        return ref
+    return None
 
 
 def _matches_decimal_argument(argument: str, *, allow_leading_dot: bool = False) -> bool:
@@ -714,6 +766,92 @@ def _is_single_entity_before_collision_flags(packet, params, index: int, hard_en
     )
 
 
+def _schedule_delay_prefix(packet, params, hard_enums) -> _CompletionPrefix | None:
+    if len(params) != 5:
+        return None
+    mode, action, function, duration, delay_mode = params
+    if (
+        [param.name for param in params] != ["mode", "condition", "function", "time", "DelayMode"]
+        or any(param.optional for param in params[:-1]) or not delay_mode.optional
+        or function.parse_symbol != _FILE_PATH_SYMBOL
+        or _parameter_ref(mode.parse_symbol, hard_enums, 0) != ("delay",)
+        or _parameter_ref(action.parse_symbol, hard_enums, 0) != ("add",)
+    ):
+        return None
+    modes = _named_hard_enum(packet, delay_mode.parse_symbol, hard_enums, "DelayMode")
+    if modes is None:
+        return None
+    if duration.parse_symbol == _INTEGER_SYMBOL:
+        return (("delay",), ("add",), "function-path", "integer", modes)
+    suffix = _advertised_postfix(packet, duration.parse_symbol)
+    if suffix in ("t", "s", "d"):
+        return (("delay",), ("add",), "function-path", f"duration-{suffix}", modes)
+    return None
+
+
+def _clock_marker_prefix(packet, params, hard_enums, prefix) -> bool:
+    if len(params) not in (3, 5):
+        return False
+    mode, marker, occurrence = params[-3:]
+    if (
+        mode.name != "mode" or mode.optional
+        or _named_hard_enum(packet, mode.parse_symbol, hard_enums, "TimeModeSet") != ("set",)
+        or (marker.name, marker.parse_symbol, marker.optional) != ("timeMarkerName", _CLOCK_MARKER_SYMBOL, False)
+        or occurrence.name != "timeMarkerOccurrence" or not occurrence.optional
+        or _named_hard_enum(packet, occurrence.parse_symbol, hard_enums, "TimeMarkerOccurrence") is None
+    ):
+        return False
+    if len(params) == 3:
+        return prefix == [("set",)]
+    clock = prefix[1]
+    return (
+        prefix[0] == ("of",) and isinstance(clock, int) and packet.soft_enums[clock].name == "WorldClocks"
+        and [(param.name, param.optional) for param in params[:2]] == [("command", False), ("clockName", False)]
+    )
+
+
+def _loot_table_tools(packet, params, index: int, hard_enums, prefix) -> _LootTools | None:
+    if (
+        index < 3 or len(params) != index + 2 or params[0].name != "target"
+        or prefix[0] not in (("spawn",), ("give",), ("insert",), ("replace",))
+    ):
+        return None
+    source, table, tool = params[index - 1:]
+    if (
+        source.name != "source" or source.optional
+        or _named_hard_enum(packet, source.parse_symbol, hard_enums, "SourceLoot") != ("loot",)
+        or (table.name, table.parse_symbol, table.optional) != ("loot_table", _STRING_SYMBOL, False)
+        or tool.name != "<tool>|mainhand|offhand" or not tool.optional
+    ):
+        return None
+    ref = _parameter_ref(tool.parse_symbol, hard_enums, len(packet.soft_enums))
+    if isinstance(ref, int) and packet.soft_enums[ref].name == "Tool":
+        return _LootTools(ref)
+    return None
+
+
+def _jigsaw_prefix(packet, params, hard_enums) -> _CompletionPrefix | None:
+    if len(params) != 8:
+        return None
+    action, pool, target, depth, position, keep, entities, water = params
+    if (
+        action.name != "action" or action.optional
+        or _named_hard_enum(packet, action.parse_symbol, hard_enums, "PlaceJigsawAction") != ("jigsaw",)
+        or tuple((param.name, param.parse_symbol, param.optional) for param in (pool, target, depth, position)) != (
+            ("pool", _FILE_PATH_SYMBOL, False), ("jigsawTarget", _STRING_SYMBOL, False),
+            ("maxDepth", _INTEGER_SYMBOL, False), ("pos", _POSITION_SYMBOLS[0], True),
+        )
+        or not all(param.optional for param in (keep, entities, water))
+        or (keep.name, entities.name, water.name) != ("keepJigsaws", "includeEntities", "liquidSettings")
+    ):
+        return None
+    boolean = _named_hard_enum(packet, keep.parse_symbol, hard_enums, "Boolean")
+    liquid = _named_hard_enum(packet, water.parse_symbol, hard_enums, "LiquidSettings")
+    if boolean == ("true", "false") and entities.parse_symbol == keep.parse_symbol and liquid is not None:
+        return (("jigsaw",), "jigsaw-pool", "resource-id", "integer", "position", boolean, boolean, liquid)
+    return None
+
+
 def _completion_prefix(
     packet, params, hard_enums: tuple[tuple[str, ...], ...], *, command_name: str, protocol_number: int,
 ) -> _CompletionPrefix:
@@ -727,6 +865,32 @@ def _completion_prefix(
         and (rotated := _summon_rotation_prefix(packet, params, hard_enums)) is not None
     ):
         return rotated
+    if (
+        protocol_number == 2225 and command_name == "schedule"
+        and (delayed := _schedule_delay_prefix(packet, params, hard_enums)) is not None
+    ):
+        return delayed
+    if (
+        protocol_number == 2225 and command_name == "place"
+        and (jigsaw := _jigsaw_prefix(packet, params, hard_enums)) is not None
+    ):
+        return jigsaw
+    if (
+        protocol_number == 2225 and command_name == "xp" and len(params) == 2
+        and params[0].name == "amount" and not params[0].optional
+        and _advertised_postfix(packet, params[0].parse_symbol) == "l"
+        and (params[1].name, params[1].parse_symbol, params[1].optional) == ("player", _SELECTION_SYMBOL, True)
+    ):
+        return ("xp-levels", "selection")
+    if (
+        protocol_number == 2225 and command_name == "dialogue" and len(params) == 4
+        and params[0].name == "change" and not params[0].optional
+        and _named_hard_enum(packet, params[0].parse_symbol, hard_enums, "DialogueChangeAction") == ("change",)
+        and tuple((param.name, param.parse_symbol, param.optional) for param in params[1:]) == (
+            ("npc", _SELECTION_SYMBOL, False), ("sceneName", _STRING_SYMBOL, False), ("players", _SELECTION_SYMBOL, True),
+        )
+    ):
+        return (("change",), "single-entity-target", "resource-id", "selection")
     if (
         protocol_number == 2225 and command_name == "spreadplayers"
         and tuple((param.name, param.parse_symbol, param.optional) for param in params) == (
@@ -753,6 +917,32 @@ def _completion_prefix(
             and _is_structure_name(packet, params, index, hard_enums, result)
         ):
             result.append("structure-name")
+        elif (
+            protocol_number == 2225 and command_name == "time" and index == len(params) - 2
+            and _clock_marker_prefix(packet, params, hard_enums, result)
+        ):
+            result.append("clock-marker")
+        elif (
+            protocol_number == 2225 and command_name == "loot" and param.parse_symbol == _STRING_SYMBOL
+            and (tools := _loot_table_tools(packet, params, index, hard_enums, result)) is not None
+        ):
+            return (*result, "loot-table", tools)
+        elif (
+            protocol_number == 2225 and command_name == "music" and index == 1 and len(params) == 5
+            and params[0].name == "action" and not params[0].optional and result in ([("play",)], [("queue",)])
+            and tuple((argument.name, argument.parse_symbol, argument.optional) for argument in params[1:4]) == (
+                ("trackName", _STRING_SYMBOL, False), ("volume", _VAL_SYMBOL, True), ("fadeSeconds", _VAL_SYMBOL, True),
+            )
+            and params[4].name == "repeatMode" and params[4].optional
+            and _named_hard_enum(packet, params[4].parse_symbol, hard_enums, "MusicRepeatMode") is not None
+        ):
+            result.append("resource-id")
+        elif (
+            protocol_number == 2225 and command_name == "playsound" and index == 0 and len(params) >= 2
+            and (param.name, param.parse_symbol, param.optional) == ("sound", _STRING_SYMBOL, False)
+            and (params[1].name, params[1].parse_symbol, params[1].optional) == ("player", _SELECTION_SYMBOL, True)
+        ):
+            result.append("resource-id")
         elif protocol_number == 2225 and param.parse_symbol == _BLOCK_STATES_SYMBOL:
             result.append("block-states")
         elif (
@@ -771,7 +961,7 @@ def _completion_prefix(
             and params[-1].name == "preload" and params[-1].optional
             and _parameter_ref(params[-1].parse_symbol, hard_enums, soft_enum_count) == ("true", "false")
         ):
-            result.append("tickingarea-name")
+            result.append("tickingarea-name" if param.optional else "preload-name")
         elif (
             protocol_number == 2225 and command_name == "scoreboard" and index == 4 and len(params) == 7
             and param.parse_symbol == _SCOREBOARD_OPERATOR_SYMBOL and param.name == "operation"
