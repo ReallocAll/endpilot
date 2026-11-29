@@ -39,6 +39,7 @@ _SILK_TOUCH_ORE_DROPS = {
     "minecraft:iron_ore": "minecraft:raw_iron",
     "minecraft:deepslate_iron_ore": "minecraft:raw_iron",
 }
+_HASTE_I_SPEED_MULTIPLIER = 1.44
 
 
 @dataclass(frozen=True, slots=True)
@@ -292,7 +293,10 @@ class HarvestTools:
         blocks, inventory = self._blocks, self._inventory
         if (self._pending_mining_motion_tick is not None or blocks._custom_blocks or blocks._closed
                 or blocks.packets._reader_end_result()[0]
-                or self._ordinary_mining is None or self._ordinary_mining() != "no_observed_effect"):
+                or self._ordinary_mining is None):
+            return None
+        effect = self._ordinary_mining()
+        if effect not in ("no_observed_effect", "haste_i"):
             return None
         target = blocks.observed_block(position)
         state = None if target is None else blocks._vanilla_state(target.runtime_id)
@@ -332,6 +336,8 @@ class HarvestTools:
 
         if (blocks.movement is None or not blocks.movement._can_send_input or not self._ordinary_mining_stance()):
             return None
+        if effect == "haste_i":
+            speed *= _HASTE_I_SPEED_MULTIPLIER
         return max(1, ceil(known.hardness * (30 if qualifies else 100) / speed))
 
     def _best(
@@ -390,7 +396,7 @@ class HarvestTools:
         efficiency_id = int(inventory.packets.protocol.binding.Enchant.Type.EFFICIENCY)
         # Both eligible tools must cross the first-tick threshold in ordinary
         # dry survival. The Haste I factor is from the 2225 stock comparison.
-        multiplier = 1.44 if effect == "haste_i" else 1.0
+        multiplier = _HASTE_I_SPEED_MULTIPLIER if effect == "haste_i" else 1.0
         for item, item_name in ((current, name), (slots[best.slot], best.item_name)):
             props = known.tool_properties(item_name)
             if (props is None or props.qualifies_for_drops is not True

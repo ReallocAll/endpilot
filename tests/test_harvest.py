@@ -222,28 +222,65 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         await bot.look_at((2.5, 100.5, 1.5))
         before = bot.position, bot._movement.rotation, bot.mining_target
         cases = (
-            (825916963, 1204, 0, 10),  # Vertical oak, iron axe; floor-quantized progress would give 11.
-            (825916963, 1204, 2, 6),
-            (825916963, 1201, 2, 60),  # Wrong tool for wood, even with Efficiency.
-            (DIRT, 1206, 0, 3),
-            (DIRT, 1206, 2, 2),
-            (1514836139, 1209, 2, 2),  # Vertical hay, iron hoe.
-            (IRON_ORE, 1212, 0, 18),  # Copper qualifies for iron ore.
-            (IRON_ORE, 1200, 0, 25),  # Faster gold pickaxe uses the nonqualifying divisor.
-            (IRON_ORE, 1200, 2, 18),
-            (DIAMOND_ORE, 0, 0, 300),
-            (DIAMOND_ORE, 1201, 5, 3),
-            (NETHERRACK, 1205, 2, 1),
-            (1452174040, 0, 0, 1),  # Verified zero-hardness torch state.
+            (825916963, 1204, 0, 10, 7),  # Vertical oak, iron axe; floor-quantized progress would give 11 without Haste.
+            (825916963, 1204, 2, 6, 4),
+            (825916963, 1201, 2, 60, 42),  # Wrong tool for wood, even with Efficiency.
+            (DIRT, 1206, 0, 3, 2),
+            (DIRT, 1206, 2, 2, 1),
+            (1514836139, 1209, 2, 2, 1),  # Vertical hay, iron hoe.
+            (IRON_ORE, 1212, 0, 18, 13),  # Copper qualifies for iron ore.
+            (IRON_ORE, 1200, 0, 25, 18),  # Faster gold pickaxe uses the nonqualifying divisor.
+            (IRON_ORE, 1200, 2, 18, 13),
+            (DIAMOND_ORE, 0, 0, 300, 209),
+            (DIAMOND_ORE, 1201, 5, 3, 2),
+            (0x49781D9B, 0, 0, 180, 125),  # Concrete slab, an exact Haste I tick boundary.
+            (NETHERRACK, 1205, 2, 1, 1),
+            (1452174040, 0, 0, 1, 1),  # Verified zero-hardness torch state.
         )
-        for block, tool, level, expected in cases:
+        for block, tool, level, expected, expected_haste in cases:
             with self.subTest(block=block, tool=tool, level=level):
                 self.block(block)
                 data = EMPTY_USER_DATA if not level else enchantment_data(self.binding, level)
                 self.inventory_slot(0, tool, user_data=data)
                 self.equipment(0, bot.inventory_slots[0])
                 self.assertEqual(bot.estimate_mining_ticks(POSITION), expected)
+                self.effect()
+                self.assertEqual(bot.estimate_mining_ticks(POSITION), expected_haste)
+                self.effect(remove=True)
                 self.assertEqual((bot.position, bot._movement.rotation, bot.mining_target), before)
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_nominal_mining_ticks_tracks_own_haste_and_the_current_hand(self):
+        bot = await self.connect()
+        self.ordinary_pose()
+        self.block(825916963)  # Verified vertical oak log.
+        self.inventory_slot(0, 1204, user_data=EMPTY_USER_DATA)
+        self.equipment(0, bot.inventory_slots[0])
+        estimate = bot.estimate_mining_ticks
+        self.effect(runtime_id=2)
+        self.assertEqual(estimate(POSITION), 10)
+        self.effect()
+        self.assertEqual(estimate(POSITION), 7)
+
+        b = self.binding
+        for amplifier, duration, expected in ((0, 600, 7), (1, 600, None), (0, 0, None), (0, 60, 7)):
+            self.emit(b.MobEffectPacket(runtime_id=1, effect_id=3, effect_amplifier=amplifier,
+                                        effect_duration_ticks=duration, event_id=b.MobEffectPacket.Event.UPDATE))
+            self.assertEqual(estimate(POSITION), expected)
+        self.effect(effect_id=4)
+        self.assertIsNone(estimate(POSITION))
+        self.effect(effect_id=4, remove=True)
+        self.assertEqual(estimate(POSITION), 7)
+
+        unenchanted = bot.inventory_slots[0]
+        self.inventory_slot(0, 1204, user_data=enchantment_data(b, 1), net_id=105)
+        self.equipment(0, unenchanted)
+        self.equipment(0, bot.inventory_slots[0], player=2)
+        self.assertIsNone(estimate(POSITION))
+        self.equipment(0, bot.inventory_slots[0])
+        self.assertEqual(estimate(POSITION), 6)
+        self.effect(remove=True)
+        self.assertEqual(estimate(POSITION), 8)
         self.assertEqual(self.stream.sent, [])
 
     async def test_nominal_mining_ticks_require_target_stack_pose_and_effect_evidence(self):
@@ -274,8 +311,8 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(bot.estimate_mining_ticks(POSITION))
         self.inventory_slot(0, 1201, user_data=EMPTY_USER_DATA)
         self.equipment(0, bot.inventory_slots[0])
-        for effect in (3, 4):
-            self.effect(effect_id=effect)
+        for effect, amplifier in ((3, 1), (4, 0)):
+            self.effect(amplifier, effect_id=effect)
             self.assertIsNone(bot.estimate_mining_ticks(POSITION))
             self.effect(effect_id=effect, remove=True)
         self.ordinary_pose(on_ground=False)
@@ -364,6 +401,14 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(estimate(POSITION), 15)
         self.emit(b.MovePlayerPacket(player_id=1, pos=eye, on_ground=True))
         self.assertEqual(estimate(POSITION), 15)
+        self.effect()
+        self.assertEqual(estimate(POSITION), 11)
+        movement._tick = 104
+        impulse()
+        self.assertIsNone(estimate(POSITION))
+        movement._tick = 105
+        correct(104)
+        self.assertEqual(estimate(POSITION), 11)
         self.assertEqual(self.stream.sent, [])
 
     async def test_nominal_mining_ticks_tracks_motion_replayed_before_spawn(self):

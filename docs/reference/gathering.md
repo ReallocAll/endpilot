@@ -35,19 +35,20 @@ confirmed main-hand stack or bare hand. It reads the current dimension's
 observed primary block without sending packets, changing the aim, or changing
 the held mining target. The query uses exact states observed to break in
 vanilla protocol 2225 and a dry, stationary, grounded survival stance with no
-observed status effects. It supports unenchanted tools from the measured
-catalog and applicable Efficiency I–V. Missing observations, unsupported
-equipment or effects, and unknown harvest eligibility yield `None`.
+observed status effects or only observed Haste I. It supports unenchanted tools
+from the measured catalog and applicable Efficiency I–V. Missing observations,
+unsupported equipment or effects, and unknown harvest eligibility yield `None`.
 After the server reports nonzero motion for the local player, estimates resume with
 a fresh grounded correction that reports zero movement and matches the
 current observed position.
 
 The estimate divides hardness times 30 by effective speed when the tool
-qualifies and uses 100 when it can break the block without qualifying. It
-rounds the unquantized value up to at least one tick. For example, an iron axe
-on the verified oak log state takes 10 nominal ticks. Use `can_mine_block`
-for reach and aim. Server completion events and network elapsed time are
-separate observations.
+qualifies and uses 100 when it can break the block without qualifying. Haste I
+multiplies the effective speed by 1.44 after applicable Efficiency bonuses.
+The query rounds the unquantized value up to at least one tick. An iron axe
+on the verified oak log state takes 10 nominal ticks without effects and 7
+under Haste I. Use `can_mine_block` for reach and aim. Server completion events
+and network elapsed time are separate observations.
 
 `await bot.mine_block(position, face=None)` selects an observed reachable
 face and aims without moving. It raises `MiningFaceUnavailable` before

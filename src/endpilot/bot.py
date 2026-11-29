@@ -3124,8 +3124,9 @@ class Bot:
         """Estimate nominal break ticks for the current hand and observed block.
 
         Uses supported vanilla protocol 2225 states and dry, grounded,
-        stationary survival with no observed effects. Unknown conditions
-        yield None. The query sends no packets and preserves the current aim.
+        stationary survival with no observed effects or only observed Haste I.
+        Unknown conditions yield None. The query sends no packets and preserves
+        the current aim.
         Server completion ticks and network latency are separate observations.
         """
         position = _mining_position(position)
