@@ -155,7 +155,12 @@ class OffhandEquipmentTests(unittest.IsolatedAsyncioTestCase):
     async def test_moves_a_whole_stack_through_the_matching_verdict(self):
         b = self.b
         await self.deliver(self.window(), self.player(17, 16, 71), self.offhand())
-        equip = asyncio.create_task(self.inventory.equip_offhand(3, containers=self.containers))
+        observations = []
+        self.bot.subscribe_equipment_slot_changes(
+            lambda change: observations.append((change, self.bot.offhand_item.id, self.bot.inventory_slots[3].stack_size)),
+            slot="offhand",
+        )
+        equip = asyncio.create_task(self.bot.equip_offhand(3))
         placing = await self.sent_request()
         action, = placing.actions
         self.assertIsInstance(action, b.ItemStackRequestCereal.PlaceActionData)
@@ -165,6 +170,7 @@ class OffhandEquipmentTests(unittest.IsolatedAsyncioTestCase):
         wrong = self.response(SimpleNamespace(client_request_id=b.ItemStackRequestId(raw_id=-99)), "CANNOT_PLACE_ITEM")
         await self.deliver(wrong)
         self.assertFalse(equip.done())
+        self.assertFalse(observations)
         await self.deliver(self.response(placing, "SUCCESS", ("OFFHAND_CONTAINER", 1, 16, 73),
                                          ("COMBINED_HOTBAR_AND_INVENTORY_CONTAINER", 3, 0, None)))
         self.assertEqual((await equip).result.name, "SUCCESS")
@@ -172,7 +178,7 @@ class OffhandEquipmentTests(unittest.IsolatedAsyncioTestCase):
                           self.inventory.offhand_item.net_id_variant), (17, 16, 73))
         self.assertEqual(self.inventory.slots[3].id, 0)
 
-        unequip = asyncio.create_task(self.inventory.unequip_offhand(3, containers=self.containers))
+        unequip = asyncio.create_task(self.bot.unequip_offhand(3))
         taking = await self.sent_request()
         action, = taking.actions
         self.assertIsInstance(action, b.ItemStackRequestCereal.TakeActionData)
@@ -184,6 +190,9 @@ class OffhandEquipmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.inventory.offhand_item.id, 0)
         self.assertEqual((self.inventory.slots[3].id, self.inventory.slots[3].stack_size,
                           self.inventory.slots[3].net_id_variant), (17, 16, 76))
+        self.assertEqual([(change.slot, change.before.count, change.after.count, change.after.net_id, offhand, main)
+                          for change, offhand, main in observations],
+                         [("offhand", 0, 16, 73, 17, 0), ("offhand", 16, 0, None, 0, 16)])
 
     async def test_explicit_unequip_amount_takes_without_swapping(self):
         b = self.b

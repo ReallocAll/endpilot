@@ -52,10 +52,28 @@ class InventorySlotChange:
     after: HeldItemStack | None
 
 
+type _EquipmentSlot = Literal["head", "chest", "legs", "feet", "offhand"]
+
+
+@dataclass(frozen=True, slots=True)
+class EquipmentSlotChange:
+    """A change to a server-described armor or offhand slot."""
+
+    slot: _EquipmentSlot
+    before: HeldItemStack | None
+    after: HeldItemStack | None
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class _InventorySlotObserver:
     slot: int | None
     callback: Callable[[InventorySlotChange], None]
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _EquipmentSlotObserver:
+    slot: _EquipmentSlot | None
+    callback: Callable[[EquipmentSlotChange], None]
 
 
 def _stack_snapshot(item) -> HeldItemStack | None:
@@ -71,6 +89,8 @@ _PLAYER_CONTAINERS = ("COMBINED_HOTBAR_AND_INVENTORY_CONTAINER", "INVENTORY_CONT
 _CURSOR_CONTAINER = "CURSOR_CONTAINER"
 _ARMOR_CONTAINER = "ARMOR_CONTAINER"
 _ARMOR_SLOT_NAMES = ("head", "chest", "legs", "feet")
+_EQUIPMENT_SLOT_NAMES = (*_ARMOR_SLOT_NAMES, "offhand")
+_OFFHAND_EQUIPMENT_INDEX = len(_ARMOR_SLOT_NAMES)
 _ARMOR_SUFFIXES = ("_helmet", "_chestplate", "_leggings", "_boots")
 _DAMAGE_ARMOR_SLOTS = tuple((_ARMOR_CONTAINER, slot) for slot in range(len(_ARMOR_SLOT_NAMES)))
 _DAMAGE_OFFHAND_SLOT = ("OFFHAND_CONTAINER", 0)
@@ -274,6 +294,10 @@ class Inventory:
         self._held_item_waiters: dict[asyncio.Future[HeldItemSnapshot], HeldItemSnapshot] = {}
         self._slot_observers: list[_InventorySlotObserver] = []
         self._verdict_before: dict[int, object | None] | None = None
+        # Last accepted descriptions for event comparison, independent of write eligibility.
+        self._equipment_observations: dict[int, HeldItemStack] = {}
+        self._equipment_observers: list[_EquipmentSlotObserver] = []
+        self._verdict_equipment_slots: set[int] | None = None
         self._unsubscribe = packets.subscribe_raw(self._on_packet)
         subscribe_reader_end = getattr(packets, "subscribe_reader_end", None)
         self._unsubscribe_reader_end = (
@@ -296,6 +320,8 @@ class Inventory:
         else:
             self._armor_slots[slot] = item
         if 0 <= slot < len(_DAMAGE_ARMOR_SLOTS):
+            if self._verdict_equipment_slots is not None:
+                self._verdict_equipment_slots.add(slot)
             endpoint = _DAMAGE_ARMOR_SLOTS[slot]
             if received:
                 self._observe_armor_slot(endpoint, item)
@@ -313,6 +339,8 @@ class Inventory:
 
     def _set_offhand_slot(self, item, *, received=False):
         self._offhand_slot = item
+        if self._verdict_equipment_slots is not None:
+            self._verdict_equipment_slots.add(_OFFHAND_EQUIPMENT_INDEX)
         self._record_damage_descriptor(_DAMAGE_OFFHAND_SLOT, item, received=received)
         if received:
             self._observe_transfer_slot(_DAMAGE_OFFHAND_SLOT, item)
@@ -513,7 +541,7 @@ class Inventory:
                             for slot in container.slots
                         }, except_request=pending)
                     # A failed wait still needs the same slot checks on a matching verdict.
-                    before = self._apply_inventory_verdict(pending, response)
+                    before, equipment_slots = self._apply_inventory_verdict(pending, response)
                 except Exception as error:
                     if not answered:
                         self._fail_stack_request(pending, error)
@@ -521,8 +549,10 @@ class Inventory:
                     if not answered:
                         reply.set_result(response)
                     # Apply all slot corrections for this verdict before exposing its change.
+                    equipment = self._equipment_changes(equipment_slots, received=False)
                     self._notify_held_item()
                     self._notify_inventory_changes(before)
+                    self._notify_equipment_changes(*equipment)
                 finally:
                     self._pending_requests.pop(request_id, None)
         elif raw.packet_id == b.DisconnectPacket.ID:
@@ -538,9 +568,11 @@ class Inventory:
                 self._armor_slots = dict(enumerate(packet.slots))
                 for endpoint in _DAMAGE_ARMOR_SLOTS:
                     self._observe_armor_slot(endpoint, self._armor_slots.get(endpoint[1]))
+                self._notify_equipment_changes(*self._equipment_changes(range(len(_ARMOR_SLOT_NAMES))))
                 return
             if inventory_id == int(b.ContainerID.OFFHAND):
                 self._set_offhand_slot(packet.slots[0] if packet.slots else None, received=True)
+                self._notify_equipment_changes(*self._equipment_changes((_OFFHAND_EQUIPMENT_INDEX,)))
                 return
             if inventory_id != int(b.ContainerID.INVENTORY):
                 return
@@ -581,8 +613,11 @@ class Inventory:
             elif inventory_id == int(b.ContainerID.ARMOR):
                 slot = int(packet.slot)
                 self._set_armor_slot(slot, packet.item, received=True)
+                if 0 <= slot < len(_ARMOR_SLOT_NAMES):
+                    self._notify_equipment_changes(*self._equipment_changes((slot,)))
             elif inventory_id == int(b.ContainerID.OFFHAND) and int(packet.slot) == 0:
                 self._set_offhand_slot(packet.item, received=True)
+                self._notify_equipment_changes(*self._equipment_changes((_OFFHAND_EQUIPMENT_INDEX,)))
         elif raw.packet_id == b.MobEquipmentPacket.ID:
             packet = self.packets.protocol.decode(raw)
             if packet.runtime_id == self.player_id and int(packet.container_id) == int(b.ContainerID.INVENTORY):
@@ -598,6 +633,7 @@ class Inventory:
         elif raw.packet_id == b.InventoryTransactionPacket.ID:
             packet = self.packets.protocol.decode(raw)
             before = {} if self._slot_observers else None
+            equipment_slots = set()
             # Apply server-initiated container slot changes, including automatic pickup.
             transaction = getattr(packet.variant_transaction, "transaction", None)
             for action in getattr(transaction, "actions", ()):
@@ -614,10 +650,59 @@ class Inventory:
                 elif inventory_id == int(b.ContainerID.ARMOR):
                     slot = int(action.slot)
                     self._set_armor_slot(slot, action.to_item_descriptor, received=True)
+                    if 0 <= slot < len(_ARMOR_SLOT_NAMES):
+                        equipment_slots.add(slot)
                 elif inventory_id == int(b.ContainerID.OFFHAND) and int(action.slot) == 0:
                     self._set_offhand_slot(action.to_item_descriptor, received=True)
+                    equipment_slots.add(_OFFHAND_EQUIPMENT_INDEX)
+            equipment = self._equipment_changes(equipment_slots)
             self._notify_held_item()
             self._notify_inventory_changes(before)
+            self._notify_equipment_changes(*equipment)
+
+    def subscribe_equipment_slot_changes(
+        self, callback: Callable[[EquipmentSlotChange], None], *, slot: _EquipmentSlot | None = None,
+    ) -> Callable[[], None]:
+        from .compression import PacketConnection
+
+        if self._request_stream_ended:
+            raise ConnectionError("inventory observation ended")
+        if slot is not None and (not isinstance(slot, str) or slot not in _EQUIPMENT_SLOT_NAMES):
+            raise ValueError("equipment slot must be head, chest, legs, feet or offhand")
+        return PacketConnection._subscribe(self._equipment_observers, _EquipmentSlotObserver(slot, callback))
+
+    def _equipment_changes(self, slots, *, received=True):
+        if self._request_stream_ended:
+            return [], ()
+        changes = []
+        for slot in sorted(slots):
+            item = self._offhand_slot if slot == _OFFHAND_EQUIPMENT_INDEX else self._armor_slots.get(slot)
+            # A verdict can invalidate a description without supplying a replacement.
+            if not received and (item is None or (not item.id and item.stack_size)):
+                continue
+            before = self._equipment_observations.get(slot)
+            after = _stack_snapshot(item)
+            if before == after:
+                continue
+            if after is None:
+                self._equipment_observations.pop(slot, None)
+            else:
+                self._equipment_observations[slot] = after
+            if self._equipment_observers:
+                changes.append(EquipmentSlotChange(_EQUIPMENT_SLOT_NAMES[slot], before, after))
+        return changes, tuple(self._equipment_observers) if changes else ()
+
+    def _notify_equipment_changes(self, changes, observers) -> None:
+        for change in changes:
+            for observer in observers:
+                if (observer.slot is not None and observer.slot != change.slot) or observer not in self._equipment_observers:
+                    continue
+                try:
+                    observer.callback(change)
+                except (Exception, asyncio.CancelledError) as error:
+                    asyncio.get_running_loop().call_exception_handler({
+                        "message": "equipment observer failed", "exception": error, "callback": observer.callback,
+                    })
 
     def subscribe_inventory_changes(
         self, callback: Callable[[InventorySlotChange], None], *, slot: int | None = None,
@@ -643,11 +728,13 @@ class Inventory:
 
     def _apply_inventory_verdict(self, pending, response):
         before = self._verdict_before = {} if self._slot_observers else None
+        equipment_slots = self._verdict_equipment_slots = set()
         try:
             pending.apply(response)
         finally:
             self._verdict_before = None
-        return before
+            self._verdict_equipment_slots = None
+        return before, equipment_slots
 
     def _notify_inventory_changes(self, before, *, complete=False) -> None:
         if before is None or not self._slot_observers or (not complete and not before):
@@ -801,6 +888,8 @@ class Inventory:
         self._last_cursor_observation = None
         self._set_cursor_window(None)
         self._slot_observers.clear()
+        self._equipment_observers.clear()
+        self._equipment_observations.clear()
         self._fail_pending_requests(ConnectionError, "connection ended before an item-stack verdict", cause)
         for waiter in self._held_item_waiters:
             if not waiter.done():

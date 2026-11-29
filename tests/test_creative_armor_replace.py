@@ -378,6 +378,8 @@ class CreativeArmorReplaceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_uncertain_receipts_require_a_new_observation_before_regular_or_creative_writes(self):
         entry = await self.ready()
+        events = []
+        self.bot.subscribe_equipment_slot_changes(events.append, slot="head")
         good = (_ARMOR, 0, 0, 1, 156, None)
         for groups, status, duplicate in (
             ((), "SUCCESS", False),
@@ -396,6 +398,7 @@ class CreativeArmorReplaceTests(unittest.IsolatedAsyncioTestCase):
                 pending = self.start(self.bot.equip_creative_armor(entry, 0, replace=True))
                 request = await self.request()
                 self.assert_destroy(request, 80)
+                self.assertFalse(events)
                 await self.deliver(self.receipt(request, *groups, result=status, duplicate=duplicate))
                 if duplicate:
                     with self.assertRaisesRegex(ValueError, "duplicate verdict"):
@@ -405,6 +408,7 @@ class CreativeArmorReplaceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((verdict.result.name, verdict.client_request_id.raw_id),
                                      (status, request.client_request_id.raw_id))
                 self.assertNotIn(0, self.bot.armor_slots)
+                self.assertFalse(events)
                 with self.assertRaisesRegex(ValueError, "observed single"):
                     await self.bot.equip_creative_armor(entry, 0, replace=True)
                 with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
@@ -416,6 +420,7 @@ class CreativeArmorReplaceTests(unittest.IsolatedAsyncioTestCase):
         self.assert_destroy(request, 81)
         await self.deliver(self.success(request))
         self.assertEqual((await retry).result.name, "SUCCESS")
+        self.assertEqual([(event.before.net_id, event.after.net_id) for event in events], [(80, 81), (81, 156)])
 
     async def test_changed_catalog_while_in_flight_cannot_confirm_old_descriptor(self):
         entry = await self.ready()

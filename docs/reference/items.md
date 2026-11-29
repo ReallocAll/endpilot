@@ -382,6 +382,24 @@ same item type. The server decides how many items it can move. Use
 that llama's cargo in the same window. If the reported llama state or the
 window layout changes, open a fresh window before transferring.
 
+## Observe your equipment changes
+
+Use `bot.subscribe_equipment_slot_changes(callback, slot="head")` to observe
+future changes during the joined session. Choose `head`, `chest`, `legs`,
+`feet` or `offhand`. Omit `slot` to watch all five slots. The returned
+function unsubscribes and can be called repeatedly.
+
+Each immutable `EquipmentSlotChange` includes `slot`, `before` and `after`.
+The two values are `HeldItemStack` snapshots or `None` for an unknown slot.
+A server-described empty slot has an item ID and count of zero. The callback
+runs synchronously after the whole update has been applied. Read the updated
+`bot.armor_slots` and `bot.offhand_item` in the callback. A transaction reports
+at most one change per slot, even if it updates that slot several times.
+Changes in the network stack ID or item data are observable. A matching
+verdict reports a change when the SDK can apply a definite stack description.
+Local uncertainty leaves the last accepted description available for comparing
+future changes. This subscription ends with the session.
+
 ## Unequip armor
 
 Use the numeric armor slot (`0`–`3`) or its name (`head`, `chest`, `legs`,

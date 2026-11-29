@@ -58,7 +58,9 @@ from .fishing import Fishing, FishingResult
 from .forms import Forms
 from .game_hp_estimate import TntDamageEstimate, _estimate_sourceless_explosion_damage, _estimate_tnt_base_damage
 from .harvest import HarvestTool, HarvestToolChest, HarvestTools
-from .inventory import CursorObservation, HeldItemSnapshot, Inventory, InventorySlotChange
+from .inventory import (
+    CursorObservation, EquipmentSlotChange, HeldItemSnapshot, Inventory, InventorySlotChange, _EquipmentSlot,
+)
 from .item_registry import ItemRegistrySnapshot
 from .item_use import ItemConsumption, ItemCooldownEvent, ItemUse
 from .item_user_data import read_item_user_data
@@ -2158,6 +2160,18 @@ class Bot:
         if self._inventory is None:
             raise RuntimeError("bot is not joined")
         return self._inventory.offhand_item
+
+    def subscribe_equipment_slot_changes(
+        self, callback: Callable[[EquipmentSlotChange], None], *, slot: _EquipmentSlot | None = None,
+    ) -> Callable[[], None]:
+        """Observe future applied armor and offhand changes during the joined session.
+
+        The synchronous callback sees the updated equipment after each complete
+        update or matched verdict. The returned unsubscribe function is idempotent.
+        """
+        if self._inventory is None:
+            raise RuntimeError("player has not joined")
+        return self._inventory.subscribe_equipment_slot_changes(callback, slot=slot)
 
     async def equip_armor(self, source_slot: int, armor_slot: int, *, timeout: float = 15):
         """Return the server's item-stack verdict for an inventory/armor swap."""

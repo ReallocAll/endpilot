@@ -43,7 +43,7 @@ from .entity_registry import (
 )
 from .fishing import FishingResult
 from .game_hp_estimate import TntDamageEstimate
-from .inventory import CursorObservation, HeldItemSnapshot, HeldItemStack, InventorySlotChange
+from .inventory import CursorObservation, EquipmentSlotChange, HeldItemSnapshot, HeldItemStack, InventorySlotChange
 from .item_registry import ItemRegistrySnapshot, vanilla_item_stack_limits
 from .item_use import ItemCooldownEvent
 from ._join_failure import JoinFailureDetails
@@ -166,6 +166,7 @@ __all__ = [
     "EntitySwing",
     "EntityVisibilityGoal",
     "EntityVisibleEffectUpdate",
+    "EquipmentSlotChange",
     "ExperienceBalance",
     "FootGoal",
     "ForwardInput",

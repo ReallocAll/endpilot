@@ -3,7 +3,7 @@ from dataclasses import FrozenInstanceError
 import unittest
 from unittest.mock import patch
 
-from endpilot import Bot, HeldItemStack, InventorySlotChange
+from endpilot import Bot, EquipmentSlotChange, HeldItemStack, InventorySlotChange
 from endpilot.protocol import write_batch
 from test_scheduled_input import ManualClock, Wire
 
@@ -13,6 +13,9 @@ class InventorySlotEventsTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(ManualClock().patch_scheduler())
         self.bot = Bot("SlotEvents", protocol=2225)
         self.addAsyncCleanup(self.bot.close)
+        await self.join()
+
+    async def join(self):
         self.b = b = self.bot.protocol.binding
         self.wire = Wire(self.bot.protocol)
         self.wire.push(b.NetworkSettingsPacket(compression_algorithm=b.PacketCompressionAlgorithm.NONE))
@@ -21,9 +24,10 @@ class InventorySlotEventsTests(unittest.IsolatedAsyncioTestCase):
         with patch("endpilot.transport.nethernet.connect", return_value=self.wire):
             await self.bot.join_nethernet("http://127.0.0.1:19132")
 
-    def item(self, count=0, net_id=None, *, item_id=None):
+    def item(self, count=0, net_id=None, *, item_id=None, data=b""):
         return self.b.SerializedNetworkItemStackDescriptor(
             id=(17 if count else 0) if item_id is None else item_id, stack_size=count, net_id_variant=net_id,
+            user_data_buffer=data,
         )
 
     def content(self, *slots, container="INVENTORY"):
@@ -321,3 +325,104 @@ class InventorySlotEventsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(backing.copy_calls, 0)
             self.assertLessEqual(set(backing.reads), {7, 8})
         self.assertEqual([(change.before.count, change.after.count) for change in observed], [(3, 1), (1, 0)])
+
+    async def test_equipment_slot_content_and_slot_updates_distinguish_unknown_empty_and_full_stack(self):
+        changes, head_only = [], []
+        subscribe = self.bot.subscribe_equipment_slot_changes
+        subscribe(changes.append)
+        stop = subscribe(head_only.append, slot="head")
+        for invalid in (0, True, "Head", "mainhand", [], ""):
+            with self.assertRaisesRegex(ValueError, "equipment slot must be"):
+                subscribe(head_only.append, slot=invalid)
+        self.assertEqual(changes, [])
+        sent = list(self.wire.sent)
+        empty, head = self.item(), self.item(1, 10, item_id=-970, data=b"\x01\x02")
+        armor = self.content(head, empty, empty, empty, container="ARMOR")
+        await self.deliver(armor, armor, self.content(empty, container="OFFHAND"))
+        self.assertEqual([change.slot for change in changes], ["head", "chest", "legs", "feet", "offhand"])
+        self.assertEqual(head_only, [changes[0]])
+        self.assertEqual(changes[0], EquipmentSlotChange("head", None, HeldItemStack(-970, 1, 0, 10, 0, b"\x01\x02")))
+        self.assertEqual(changes[-1], EquipmentSlotChange("offhand", None, HeldItemStack(0, 0, 0, None, 0, b"")))
+        with self.assertRaises(FrozenInstanceError):
+            changes[0].after.net_id = 5
+        with self.assertRaises(FrozenInstanceError):
+            changes[0].slot = "offhand"
+
+        await self.deliver(self.slot(0, self.item(1, 11, item_id=-970, data=b"\x01\x02"), "ARMOR"),
+                           self.slot(0, self.item(1, 11, item_id=-970, data=b"\x01\x03"), "ARMOR"),
+                           self.b.MobEquipmentPacket(runtime_id=7, item=self.item(1, 33), slot=0, selected_slot=0,
+                                                    container_id=self.b.ContainerID.INVENTORY))
+        self.assertEqual([(change.before.net_id, change.after.net_id) for change in head_only[1:]], [(10, 11), (11, 11)])
+        self.assertEqual(head_only[-1].after.user_data_buffer, b"\x01\x03")
+        self.assertEqual(len(changes), 7)
+        stop()
+        stop()
+        await self.deliver(self.content(empty, container="ARMOR"), self.content(container="OFFHAND"))
+        self.assertEqual(len(head_only), 3)
+        self.assertEqual([change.after is None for change in changes[-5:]], [False, True, True, True, True])
+        self.assertEqual(self.wire.sent, sent)
+
+    async def test_equipment_transaction_merges_slots_and_publishes_after_all_slots_are_applied(self):
+        b = self.b
+        empty, helmet, hand = self.item(), self.item(1, 20, item_id=9), self.item(4, 30)
+        await self.deliver(self.content(empty, empty, container="ARMOR"), self.content(empty, container="OFFHAND"))
+        observations = []
+
+        def observe(change):
+            observations.append((change, self.bot.armor_slots[0].net_id_variant,
+                                 self.bot.armor_slots[1].id, self.bot.offhand_item.stack_size))
+
+        self.bot.subscribe_equipment_slot_changes(observe)
+
+        def action(container, index, old, new):
+            source = b.InventorySource(type=b.InventorySourceType.CONTAINER_INVENTORY, container_id=b.ContainerID[container])
+            return b.InventoryAction(source=source, slot=index, from_item_descriptor=old, to_item_descriptor=new)
+
+        transaction = b.InventoryTransaction(actions=[
+            action("ARMOR", 0, empty, self.item(1, 19, item_id=-970)), action("OFFHAND", 0, empty, hand),
+            action("ARMOR", 0, self.item(1, 19, item_id=-970), helmet), action("ARMOR", 1, empty, helmet),
+            action("ARMOR", 1, helmet, empty), action("OFFHAND", 2, empty, hand),
+        ])
+        await self.deliver(b.InventoryTransactionPacket(legacy_request_id=b.ItemStackLegacyRequestId(raw_id=0),
+                               variant_transaction=b.NormalTransactionData(transaction=transaction)))
+        self.assertEqual([(change.slot, change.before.item_id, change.after.item_id, head, chest, offhand)
+                          for change, head, chest, offhand in observations],
+                         [("head", 0, 9, 20, 0, 4), ("offhand", 0, 17, 20, 0, 4)])
+
+    async def test_equipment_callbacks_follow_current_subscription_and_connection_lifetime(self):
+        before, after, errors, healthy = [], [], [], []
+        loop = asyncio.get_running_loop()
+        self.addCleanup(loop.set_exception_handler, loop.get_exception_handler())
+        loop.set_exception_handler(lambda _, details: errors.append(details["exception"]))
+        subscribe = self.bot.subscribe_equipment_slot_changes
+        stop = subscribe(before.append, slot="chest")
+
+        def head_changed(_):
+            stop()
+            stop()
+            subscribe(after.append, slot="chest")
+            raise asyncio.CancelledError("equipment callback")
+
+        subscribe(head_changed, slot="head")
+        subscribe(healthy.append, slot="head")
+        await self.deliver(self.content(self.item(), self.item(), container="ARMOR"))
+        self.assertEqual((before, after), ([], []))
+        self.assertIsInstance(errors[0], asyncio.CancelledError)
+        self.assertEqual(len(healthy), 1)
+        await self.deliver(self.slot(1, self.item(1, 13), "ARMOR"))
+        self.assertEqual(len(after), 1)
+        await self.deliver(self.b.DisconnectPacket(), self.slot(1, self.item(1, 14), "ARMOR"))
+        self.assertEqual(len(after), 1)
+        with self.assertRaisesRegex(ConnectionError, "inventory observation ended"):
+            subscribe(after.append)
+        await self.bot.close()
+        with self.assertRaisesRegex(RuntimeError, "has not joined"):
+            subscribe(after.append)
+        await self.join()
+        fresh = []
+        subscribe(fresh.append, slot="chest")
+        stop()
+        await self.deliver(self.slot(1, self.item(1, 15), "ARMOR"))
+        self.assertEqual(len(after), 1)
+        self.assertIsNone(fresh[0].before)
+        self.assertEqual(fresh[0].after.net_id, 15)
