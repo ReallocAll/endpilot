@@ -2419,7 +2419,7 @@ class Movement:
         return None
 
     def _carpet_walking(self, blocks, goal, rules):
-        return isinstance(goal, FootGoal) and not rules.allow_swimming and self._standard_ground_motion(blocks)
+        return isinstance(goal, (FootGoal, BlockInteractionGoal)) and not rules.allow_swimming and self._standard_ground_motion(blocks)
 
     def plan_navigation(self, blocks, goal: NavigationGoal, rules: NavigationRules) -> NavigationPlan:
         _require_goal(goal)

@@ -656,6 +656,40 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.stream.sent, [])
                 self.set_block(cell, ids[restore], layer=layer)
 
+    async def test_interaction_goal_crosses_carpet_to_a_plain_floor_chest_stance(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        ids = self.prepare_vegetation_corridor(hashed=True)
+        carpet, stance, chest = (1, 100, 0), (2, 100, 0), (3, 100, 0)
+        for a in range(-3, 5):
+            for z in range(-3, 4):
+                for y in range(97, 105):
+                    pos = (a, y, z)
+                    self.set_block(pos, ids["stone"] if y == 99 or (100 <= y <= 102 and (z != 0 or a < 0 or a > 3)) else ids["air"])
+                    self.set_block(pos, ids["air"], layer=1)
+        self.set_block(carpet, 1037929218)
+        self.set_block(chest, 3162850062)
+        self.set_block((3, 101, 0), ids["air"])
+        goal = BlockInteractionGoal(chest, max_distance=1.4)
+        rules = NavigationRules(search_radius=3, vertical_radius=0)
+        self.set_position(.5, .5, on_ground=True)
+        plan = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((plan.status, plan.nodes), ("found", ((0, 100, 0), carpet, stance)))
+        result = await self.bot.navigate(goal, rules=rules)
+        self.assertEqual((result.status, result.stand_position), ("reached", stance))
+        self.assertEqual([(m.position, m.face) for m in result.matches], [(chest, 4)])
+        self.assertTrue(any(abs(p.pos.y - 101.6825) < .0001 for p in self.stream.sent))
+        self.assertAlmostEqual(self.stream.sent[-1].pos.y, 101.62, places=4)
+        for layer, state, status in ((1, "unknown", "unknown"), (0, "stone", "unreachable")):
+            with self.subTest(layer=layer):
+                self.set_position(.5, .5, on_ground=True)
+                self.set_block(carpet, ids[state], layer=layer)
+                self.stream.sent.clear()
+                result = await self.bot.navigate(goal, rules=rules)
+                self.assertEqual((result.status, result.frames, result.matches), (status, 0, ()))
+                self.assertEqual(self.stream.sent, [])
+                self.set_block(carpet, ids["air"] if layer else 1037929218, layer=layer)
+
     def test_plans_onto_pale_moss_carpet_with_one_short_side_in_each_direction(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
