@@ -89,6 +89,7 @@ samples are separate.
 clear-noon scale. It sends no packets. Use a tuple of three integer block
 coordinates in a verified protocol 2225 Overworld with block Y from `-64`
 through `319`.
+MCP scripts can call `bot.sky_light([x, y, z])` with the same integer coordinates.
 
 The target needs known air in its extra layer. A dry air column open through
 Y319 receives `15` at every directly exposed cell. Light loses one level at

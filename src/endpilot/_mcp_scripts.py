@@ -77,7 +77,7 @@ _MEMBERS = {
             status_effects is_dead observed_entities observed_drops vehicle vehicle_links commands_enabled trade_offers
         """,
         "sync": """
-            get_tick get_pending_form plan_navigation observed_block observed_block_state block_light observed_biome
+            get_tick get_pending_form plan_navigation observed_block observed_block_state block_light sky_light observed_biome
             find_blocks find_block find_block_vein raycast_block raycast_player_view raycast_block_towards
             can_see_block column_coverage observed_bed inventory_count mining_face best_harvest_tool
             observed_player_equipment entity_at_cursor nearest_player nearest_entity switch_follow_target

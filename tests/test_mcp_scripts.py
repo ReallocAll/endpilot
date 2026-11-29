@@ -142,6 +142,42 @@ async def main(bot, host_pid):
         self.assertEqual([type(packet).__name__ for packet in self.wire.sent[sent:]
                           if not isinstance(packet, b.PlayerAuthInputPacket)], [])
 
+    async def test_sky_light_uses_resident_terrain_and_preserves_zero_and_unknown(self):
+        from test_block_light import STONE
+
+        b = self.bot.protocol.binding
+        await test_scheduled_input.ScheduledInputTests().observe(self.bot, self.wire, b.SubChunkPacket(
+            dimension_type=0, center_pos=b.SubChunkPos(x=0, y=19, z=0),
+            sub_chunk_data=[b.SubChunkPacket.SubChunkPacketData(
+                sub_chunk_pos_offset=b.SubChunkPacket.SubChunkPosOffset(x=0, y=0, z=0),
+                result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR,
+            )],
+        ))
+        await self.update_block((7, 319, 8), STONE[0])
+        expected = [self.bot.sky_light(point) for point in ((6, 319, 8), (7, 319, 8), (32, 319, 8))]
+        self.assertEqual(expected, [15, 0, None])
+        sent = len(self.wire.sent)
+        run = await self.start("""
+async def main(bot):
+    exposed = bot.sky_light([6, 319, 8])
+    blocked = bot.sky_light(position=(7, 319, 8))
+    unknown = bot.sky_light((32, 319, 8))
+    assert type(exposed) is int and type(blocked) is int and unknown is None
+    assert bot.sky_light([False, 319, 8]) is None
+    try:
+        bot.sky_light()
+    except TypeError as error:
+        assert 'position' in str(error)
+    else:
+        raise AssertionError('expected the missing position error')
+    return [exposed, blocked, unknown]
+""")
+        final = await self.completed(run)
+        self.assertEqual(final["state"], "succeeded", final)
+        self.assertEqual(final["result"], expected)
+        self.assertEqual([packet for packet in self.wire.sent[sent:]
+                          if not isinstance(packet, b.PlayerAuthInputPacket)], [])
+
     async def test_can_see_block_uses_resident_terrain_and_preserves_three_results(self):
         from test_block_light import STONE
 
