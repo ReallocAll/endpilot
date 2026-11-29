@@ -50,7 +50,8 @@ def enchantment_data(binding, level, *, enchantment=None, additional=()):
 
 
 class HarvestTests(unittest.IsolatedAsyncioTestCase):
-    async def connect(self, *, protocol=2225, hashed=True, custom=False, native_writes=False, initial_entity_packets=()):
+    async def connect(self, *, protocol=2225, hashed=True, custom=False, native_writes=False,
+                      initial_entity_packets=(), initial_player_state_packets=()):
         bot = Bot("HarvestTest", protocol=protocol)
         self.stream = PacketStream(bot.protocol)
         self.stream._reader_task = None
@@ -63,6 +64,7 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         session = JoinSession(self.stream, bot.identity, "127.0.0.1")
         session.player_id = session.player_unique_id = 1
         session.entity_packets.extend(initial_entity_packets)
+        session.player_state_packets.extend(initial_player_state_packets)
         session.block_network_ids_are_hashes = hashed
         session.has_custom_blocks = custom
         # Use different session IDs and give the catalog's iron ID to an add-on.
@@ -133,11 +135,11 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
                                    )]))
         self.world_block((0, 99, 0), STONE)
 
-    def effect(self, amplifier=0, *, effect_id=3, runtime_id=1, remove=False):
+    def effect(self, amplifier=0, *, effect_id=3, runtime_id=1, remove=False, duration=200):
         b = self.binding
+        event = b.MobEffectPacket.Event.REMOVE if remove else b.MobEffectPacket.Event.ADD
         self.emit(b.MobEffectPacket(runtime_id=runtime_id, effect_id=effect_id, effect_amplifier=amplifier,
-                                    effect_duration_ticks=200, event_id=(b.MobEffectPacket.Event.REMOVE if remove
-                                                                        else b.MobEffectPacket.Event.ADD)))
+                                    effect_duration_ticks=duration, event_id=event))
 
     def inventory_slot(self, slot, item_id, count=1, *, user_data=b"", net_id=None, container_id=None):
         b = self.binding
@@ -278,7 +280,7 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(estimate(POSITION), 7)
 
         b = self.binding
-        for amplifier, duration, expected in ((0, 600, 7), (1, 600, None), (0, 0, None), (0, 60, 7)):
+        for amplifier, duration, expected in ((0, 600, 7), (1, 600, 5), (0, 0, None), (0, 60, 7)):
             self.emit(b.MobEffectPacket(runtime_id=1, effect_id=3, effect_amplifier=amplifier,
                                         effect_duration_ticks=duration, event_id=b.MobEffectPacket.Event.UPDATE))
             self.assertEqual(estimate(POSITION), expected)
@@ -296,6 +298,58 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(estimate(POSITION), 6)
         self.effect(remove=True)
         self.assertEqual(estimate(POSITION), 8)
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_dry_mining_estimate_requires_fresh_local_effect_reports(self):
+        bot = await self.connect()
+        self.ordinary_pose()
+        self.block(STONE)
+        self.inventory_slot(0, 1205, user_data=EMPTY_USER_DATA)
+        self.equipment(0, bot.inventory_slots[0])
+        estimate = bot.estimate_mining_ticks
+        b = self.binding
+
+        with patch("endpilot.harvest.monotonic", return_value=50) as now:
+            self.effect(1, runtime_id=2)
+            self.assertEqual(estimate(POSITION), 6)
+            self.effect(effect_id=4, duration=40)
+            self.assertEqual(estimate(POSITION), 27)
+            self.effect(1, duration=20)
+            self.assertEqual(estimate(POSITION), 14)
+            now.return_value = 51
+            self.effect(1, runtime_id=2)
+            self.assertIsNone(estimate(POSITION))
+            self.assertEqual([(effect.id, effect.amplifier) for effect in bot.status_effects], [(3, 1), (4, 0)])
+
+            self.emit(b.MobEffectPacket(runtime_id=1, effect_id=3, effect_amplifier=1,
+                                        effect_duration_ticks=40, event_id=b.MobEffectPacket.Event.UPDATE))
+            self.assertEqual(estimate(POSITION), 14)
+            now.return_value = 52
+            self.assertIsNone(estimate(POSITION))
+            self.effect(effect_id=4, runtime_id=2, remove=True)
+            self.assertIsNone(estimate(POSITION))
+            self.effect(effect_id=4, remove=True)
+            self.assertEqual(estimate(POSITION), 3)
+            self.effect(1, duration=0)
+            self.assertIsNone(estimate(POSITION))
+            self.effect(remove=True)
+            self.assertEqual(estimate(POSITION), 6)
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_dry_mining_estimate_does_not_date_replayed_login_effects(self):
+        protocol = Bot("StartupEffect", protocol=2225).protocol
+        b = protocol.binding
+        effect = protocol.encode(b.MobEffectPacket(runtime_id=1, effect_id=3, effect_amplifier=1,
+                                                  effect_duration_ticks=200, event_id=b.MobEffectPacket.Event.ADD))
+        bot = await self.connect(initial_player_state_packets=(effect,))
+        self.ordinary_pose()
+        self.block(STONE)
+        self.inventory_slot(0, 1205, user_data=EMPTY_USER_DATA)
+        self.equipment(0, bot.inventory_slots[0])
+        self.assertEqual([(effect.id, effect.amplifier) for effect in bot.status_effects], [(3, 1)])
+        self.assertIsNone(bot.estimate_mining_ticks(POSITION))
+        self.effect(1)
+        self.assertEqual(bot.estimate_mining_ticks(POSITION), 3)
         self.assertEqual(self.stream.sent, [])
 
     async def test_nominal_mining_ticks_require_target_stack_pose_and_effect_evidence(self):
@@ -326,7 +380,7 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(bot.estimate_mining_ticks(POSITION))
         self.inventory_slot(0, 1201, user_data=EMPTY_USER_DATA)
         self.equipment(0, bot.inventory_slots[0])
-        for effect, amplifier in ((3, 1), (4, 0)):
+        for effect, amplifier in ((3, 2), (4, 1), (5, 0)):
             self.effect(amplifier, effect_id=effect)
             self.assertIsNone(bot.estimate_mining_ticks(POSITION))
             self.effect(effect_id=effect, remove=True)
@@ -343,6 +397,39 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.stream.sent, [])
         await bot.close()
         self.assertIsNone(bot.estimate_mining_ticks(POSITION))
+
+    async def test_dry_mining_effects_require_current_harvesting_stack_and_survival_pose(self):
+        bot = await self.connect()
+        self.ordinary_pose()
+        self.block(DIAMOND_ORE)
+        self.inventory_slot(0, 1201, user_data=EMPTY_USER_DATA)
+        self.equipment(0, bot.inventory_slots[0])
+        estimate = bot.estimate_mining_ticks
+        b = self.binding
+
+        self.effect(1)
+        self.assertEqual(estimate(POSITION), 8)
+        self.effect(effect_id=5)
+        self.assertIsNone(estimate(POSITION))
+        self.effect(effect_id=5, remove=True)
+        for tool, data in ((0, b""), (1200, EMPTY_USER_DATA), (1201, enchantment_data(b, 1))):
+            with self.subTest(tool=tool, data=data):
+                self.inventory_slot(0, tool, user_data=data)
+                self.equipment(0, bot.inventory_slots[0])
+                self.assertIsNone(estimate(POSITION))
+
+        self.inventory_slot(0, 1201, user_data=EMPTY_USER_DATA)
+        self.assertIsNone(estimate(POSITION))
+        self.equipment(0, bot.inventory_slots[0])
+        self.assertEqual(estimate(POSITION), 8)
+        self.ordinary_pose(on_ground=False)
+        self.assertIsNone(estimate(POSITION))
+        self.ordinary_pose()
+        self.emit(b.SetPlayerGameTypePacket(player_game_type=b.GameType.CREATIVE))
+        self.assertIsNone(estimate(POSITION))
+        self.emit(b.SetPlayerGameTypePacket(player_game_type=b.GameType.SURVIVAL))
+        self.assertEqual(estimate(POSITION), 8)
+        self.assertEqual(self.stream.sent, [])
 
     async def test_nominal_mining_ticks_respect_the_palette_and_coordinate_contract(self):
         self.assertIsNone(Bot("Unjoined").estimate_mining_ticks(POSITION))
@@ -421,9 +508,10 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(estimate(POSITION))
                 self.world_block(cell, restored, layer=layer)
 
-        self.effect()
-        self.assertIsNone(estimate(POSITION))
-        self.effect(remove=True)
+        for effect, amplifier in ((3, 0), (3, 1), (4, 0)):
+            self.effect(amplifier, effect_id=effect)
+            self.assertIsNone(estimate(POSITION))
+            self.effect(effect_id=effect, remove=True)
         self.emit(b.MovePlayerPacket(player_id=1, pos=b.Vec3(x=.5, y=101.62, z=.5), on_ground=False))
         self.assertIsNone(estimate(POSITION))
         self.emit(b.MovePlayerPacket(player_id=1, pos=b.Vec3(x=.5, y=101.62, z=.5), on_ground=True))
@@ -550,7 +638,7 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.estimate_mining_ticks(POSITION), 15)
         tools = bot._harvest_tools
         await bot.close()
-        self.assertNotIn(tools._observe_mining_motion, self.stream.observers)
+        self.assertNotIn(tools._observe_mining_packet, self.stream.observers)
         self.assertEqual(self.stream.sent, [])
 
     async def test_no_effect_netherrack_retains_a_first_tick_pickaxe_and_replaces_a_slower_one(self):

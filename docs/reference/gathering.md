@@ -53,6 +53,11 @@ the held mining target. The query uses exact states observed to break in
 vanilla protocol 2225 and a stationary, grounded survival stance. In dry
 conditions it supports unenchanted tools from the measured catalog and
 applicable Efficiency I–V, with no observed status effects or only Haste I.
+Dry estimates with Haste II, Mining Fatigue I, or both require a confirmed
+unenchanted tool that qualifies for drops. Each of these effects needs a
+current local add or update report. When its reported duration elapses from
+local receipt, the estimate returns `None` until a supporting update or
+removal is observed.
 Missing observations, unsupported equipment or effects, and unknown harvest
 eligibility yield `None`.
 After the server reports nonzero motion for the local player, estimates resume with
@@ -62,10 +67,13 @@ current observed position.
 The estimate divides hardness times 30 by effective speed when the tool
 qualifies and uses 100 when it can break the block without qualifying. Haste I
 multiplies the effective speed by 1.44 after applicable Efficiency bonuses.
-The query rounds the unquantized value up to at least one tick. An iron axe
-on the verified oak log state takes 10 nominal ticks without effects and 7
-under Haste I. Use `can_mine_block` for reach and aim. Server completion events
-and network elapsed time are separate observations.
+Haste II multiplies speed by 2.016, and Mining Fatigue I multiplies it by
+0.21. Both factors apply when they coexist. The query assumes the current
+conditions persist and rounds up to at least one tick after applying the
+speed factors. An iron axe on the verified oak log state takes 10 nominal
+ticks without effects and 7 under Haste I. Use `can_mine_block` for reach
+and aim. Server completion events and network elapsed time are separate
+observations.
 
 In fully submerged conditions, the query requires a verified vanilla hashed
 palette, an observed still pool of source water around the feet and head, an

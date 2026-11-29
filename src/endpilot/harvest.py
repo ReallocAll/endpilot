@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from math import ceil, dist, floor, isfinite
+from time import monotonic
 from typing import TYPE_CHECKING, Literal
 
 from .block_data import MiningRule, VanillaBlockState, _vanilla_state_survival_break_observed
@@ -18,6 +19,7 @@ from .inventory import (
     _PLAYER_CONTAINERS, _stack_snapshot,
 )
 from .item_user_data import read_item_user_data
+from .player_state import PlayerEffect, _effect_from_packet
 from .range_transfer import (
     RangeTransferResult, _check_range, _DOUBLE_CHEST_SIZE, _known_slots, _receipt_slot, _receipt_stack,
     _SINGLE_CONTAINER_SIZE, _transfer_range,
@@ -41,6 +43,13 @@ _SILK_TOUCH_ORE_DROPS = {
     "minecraft:deepslate_iron_ore": "minecraft:raw_iron",
 }
 _HASTE_I_SPEED_MULTIPLIER = 1.44
+_HASTE_II_SPEED_MULTIPLIER = 2.016
+_MINING_FATIGUE_I_SPEED_MULTIPLIER = 0.21
+_DRY_MINING_EFFECT_MULTIPLIERS = {
+    ((3, 1),): _HASTE_II_SPEED_MULTIPLIER,
+    ((4, 0),): _MINING_FATIGUE_I_SPEED_MULTIPLIER,
+    ((3, 1), (4, 0)): _HASTE_II_SPEED_MULTIPLIER * _MINING_FATIGUE_I_SPEED_MULTIPLIER,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,26 +263,29 @@ class HarvestTools:
     def __init__(
         self, blocks: Blocks, inventory: Inventory, containers: Containers, item_names: dict[int, str],
         *, ordinary_mining: Callable[[], Literal["no_observed_effect", "haste_i"] | None] | None = None,
+        ordinary_mining_effects: Callable[[], tuple[PlayerEffect, ...] | None] | None = None,
     ):
         self._blocks = blocks
         self._inventory = inventory
         self._containers = containers
         self._item_names = item_names
         self._ordinary_mining = ordinary_mining
+        self._ordinary_mining_effects = ordinary_mining_effects
         self._equip_lock = asyncio.Lock()
         self._pending_mining_motion_tick: int | None = None
-        self._unsubscribe_mining_motion = None
+        self._mining_effect_deadlines: dict[int, tuple[PlayerEffect, float]] = {}
+        self._unsubscribe = None
 
     def start(self) -> None:
         if self._blocks.packets.protocol.number == 2225:
-            self._unsubscribe_mining_motion = self._blocks.packets.subscribe_raw(self._observe_mining_motion)
+            self._unsubscribe = self._blocks.packets.subscribe_raw(self._observe_mining_packet)
 
     def close(self) -> None:
-        unsubscribe, self._unsubscribe_mining_motion = self._unsubscribe_mining_motion, None
+        unsubscribe, self._unsubscribe = self._unsubscribe, None
         if unsubscribe is not None:
             unsubscribe()
 
-    def _observe_mining_motion(self, raw) -> None:
+    def _observe_mining_packet(self, raw, *, startup: bool = False) -> None:
         protocol = self._blocks.packets.protocol
         if protocol.number != 2225:
             return
@@ -291,6 +303,39 @@ class HarvestTools:
                     and grounding[2] is movement.position and not any(grounding[3])
                     and movement.observed_feet_position is not None):
                 self._pending_mining_motion_tick = None
+        elif not startup and raw.packet_id == b.MobEffectPacket.ID:
+            report = protocol.decode(raw)
+            if report.runtime_id != movement.player_id or report.effect_id not in (3, 4):
+                return
+            events = b.MobEffectPacket.Event
+            if report.event_id in (events.ADD, events.UPDATE) and report.effect_duration_ticks > 0:
+                # The snapshot keeps the advertised duration. Only a live receipt can bound its freshness.
+                effect = _effect_from_packet(report)
+                self._mining_effect_deadlines[effect.id] = (effect, monotonic() + effect.duration_ticks / 20)
+            else:
+                self._mining_effect_deadlines.pop(int(report.effect_id), None)
+        elif raw.packet_id == b.ChangeDimensionPacket.ID:
+            self._mining_effect_deadlines.clear()
+        elif raw.packet_id == b.RespawnPacket.ID:
+            report = protocol.decode(raw)
+            if report.runtime_id in (0, movement.player_id) and report.state in (
+                b.PlayerRespawnState.SEARCHING_FOR_SPAWN, b.PlayerRespawnState.READY_TO_SPAWN,
+            ):
+                self._mining_effect_deadlines.clear()
+
+    def _dry_mining_effect_multiplier(self) -> float | None:
+        effects = None if self._ordinary_mining_effects is None else self._ordinary_mining_effects()
+        if not effects:
+            return None
+        multiplier = _DRY_MINING_EFFECT_MULTIPLIERS.get(tuple((effect.id, effect.amplifier) for effect in effects))
+        if multiplier is None:
+            return None
+        now = monotonic()
+        for effect in effects:
+            observed = self._mining_effect_deadlines.get(effect.id)
+            if observed is None or observed[0] != effect or now >= observed[1]:
+                return None
+        return multiplier
 
     def best(
         self, position: tuple[int, int, int], *, require_harvest: bool = True, requested_drop_id: int | None = None,
@@ -308,7 +353,8 @@ class HarvestTools:
                 or self._ordinary_mining is None):
             return None
         effect = self._ordinary_mining()
-        if effect not in ("no_observed_effect", "haste_i"):
+        multiplier = self._dry_mining_effect_multiplier() if effect is None else None
+        if effect is None and multiplier is None:
             return None
         target = blocks.observed_block(position)
         state = None if target is None else blocks._vanilla_state(target.runtime_id)
@@ -360,6 +406,10 @@ class HarvestTools:
             speed /= divisor
         if effect == "haste_i":
             speed *= _HASTE_I_SPEED_MULTIPLIER
+        elif multiplier is not None:
+            if not qualifies or not unenchanted_tool:
+                return None
+            speed *= multiplier
         return max(1, ceil(known.hardness * (30 if qualifies else 100) / speed))
 
     def _submerged_mining_speed_divisor(self) -> int | None:

@@ -831,7 +831,7 @@ class Bot:
         session.form_packets.clear()
         self._harvest_tools = HarvestTools(
             self._blocks, self._inventory, self._containers, session.item_names,
-            ordinary_mining=self._ordinary_mining_effect,
+            ordinary_mining=self._ordinary_mining_effect, ordinary_mining_effects=self._ordinary_mining_effects,
         )
         self._signs = Signs(session.packets, self._blocks, self._movement, self._inventory, session.player_id)
         pack_index = session.resource_pack_index
@@ -927,7 +927,7 @@ class Bot:
         self._entities.start()
         for raw in session.entity_packets:
             self._entities._on_packet(raw, startup=True)
-            self._harvest_tools._observe_mining_motion(raw)
+            self._harvest_tools._observe_mining_packet(raw, startup=True)
         session.entity_packets.clear()
         self._fishing = Fishing(self._entities, self._item_use, session.item_names, session.player_unique_id)
         self._blocks.start(
@@ -3283,6 +3283,9 @@ class Bot:
         Requires a supported vanilla protocol 2225 block and a stationary,
         grounded survival stance. Dry estimates support applicable Efficiency
         I–V and either no observed status effects or only Haste I.
+        A confirmed unenchanted tool that qualifies for drops also supports
+        Haste II, Mining Fatigue I, and both together while their latest
+        local effect reports remain current.
 
         Fully submerged estimates require a verified vanilla hashed palette,
         a confirmed still source-water pool with known support, an unenchanted
@@ -3291,8 +3294,9 @@ class Bot:
         A confirmed iron helmet with only Aqua Affinity I uses the dry speed.
 
         Unknown conditions yield None. The query sends no packets and
-        preserves the current aim and mining target. Nominal ticks are
-        separate from server completion ticks and network latency.
+        preserves the current aim and mining target. Nominal ticks assume
+        the observed conditions persist and are separate from server
+        completion ticks and network latency.
         """
         position = _mining_position(position)
         tools, session = self._harvest_tools, self._session_end_state
@@ -3482,6 +3486,16 @@ class Bot:
         )
 
     def _ordinary_mining_effect(self) -> Literal["no_observed_effect", "haste_i"] | None:
+        effects = self._ordinary_mining_effects()
+        if effects is None:
+            return None
+        if not effects:
+            return "no_observed_effect"
+        if len(effects) == 1 and (effects[0].id, effects[0].amplifier) == (3, 0) and effects[0].duration_ticks > 0:
+            return "haste_i"
+        return None
+
+    def _ordinary_mining_effects(self) -> tuple[PlayerEffect, ...] | None:
         state = self._player_state
         if (self.protocol.number != 2225 or self.game_mode != GameType.SURVIVAL
                 or state is None or state._closed or state._disconnected or state.is_dead
@@ -3491,12 +3505,7 @@ class Bot:
         if (width is None or height is None or not isclose(width, 0.6, abs_tol=.001)
                 or not isclose(height, 1.8, abs_tol=.001)):
             return None
-        effects = state.status_effects()
-        if not effects:
-            return "no_observed_effect"
-        if len(effects) == 1 and (effects[0].id, effects[0].amplifier) == (3, 0) and effects[0].duration_ticks > 0:
-            return "haste_i"
-        return None
+        return state.status_effects()
 
     def best_harvest_tool(
         self, position: tuple[int, int, int], *, require_harvest: bool = True, requested_drop_id: int | None = None,
