@@ -1222,6 +1222,33 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
         self.assertEqual(self.stream.sent, [])
 
+    async def test_flat_navigation_passes_buttons_and_open_gates_by_observed_shape(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        ids = self.prepare_vegetation_corridor(hashed=True)
+        cell = (1, 100, 0)
+        goal = FootGoal((2, 100, 0))
+        rules = NavigationRules(2, 0)
+        for runtime_id, overlay, status in (
+            (0x29BE36C5, ids["air"], "reached"),  # Floor-mounted stone button
+            (0x50BE5166, ids["air"], "reached"),  # Open oak gate
+            (0x8FA504B1, ids["air"], "unreachable"),  # Same gate, closed
+            (0x50BE5166, ids["unknown"], "unknown"),
+            (0x50BE5166, ids["water"], "unreachable"),
+        ):
+            with self.subTest(runtime_id=runtime_id, overlay=overlay):
+                self.set_position(.5, .5, on_ground=True, teleport=True)
+                self.stream.sent.clear()
+                self.set_block(cell, runtime_id)
+                self.set_block(cell, overlay, layer=1)
+                result = await self.bot.navigate(goal, rules=rules)
+                self.assertEqual(result.status, status)
+                if status == "reached":
+                    self.assertEqual(result.stand_position, goal.position)
+                    self.assert_released()
+                else:
+                    self.assertEqual(self.stream.sent, [])
+
     async def test_flat_navigation_requires_clear_layers_and_support_around_vegetation(self):
         plant, head, support = (1, 100, 0), (1, 101, 0), (1, 99, 0)
         goal = FootGoal((2, 100, 0))

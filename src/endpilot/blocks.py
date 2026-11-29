@@ -1881,6 +1881,12 @@ class Blocks:
             body = None if state is None else state.name in (
                 "minecraft:dandelion", "minecraft:fern", "minecraft:short_grass", "minecraft:wildflowers",
             )
+            # A button or open gate does not change the walking surface. Use
+            # its observed shape, not the name alone: a closed gate is solid.
+            if (state is not None and state.collision_boxes == ()
+                    and state.name.endswith(("_button", "fence_gate"))):
+                x, y, z = position
+                body = self._stance_air(self.observed_block((x, y - 1, z), layer=1))
             # Stock walking crossed these ground covers without stepping up.
             if state is not None and state.name in (
                 "minecraft:allium", "minecraft:azure_bluet", "minecraft:blue_orchid",
