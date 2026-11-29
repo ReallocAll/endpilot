@@ -3104,6 +3104,7 @@ class Bot:
 
     def best_harvest_tool(
         self, position: tuple[int, int, int], *, require_harvest: bool = True, requested_drop_id: int | None = None,
+        prefer_held_on_tie: bool = False,
     ) -> HarvestTool | None:
         """Rank vanilla tools for the observed block without sending packets.
 
@@ -3115,27 +3116,32 @@ class Bot:
         With confirmed dry, grounded survival input and Haste I, retain the
         observed eligible held tool if it and the best tool both break on the
         first tick under the known vanilla rules.
+        Pass prefer_held_on_tie=True to prefer a confirmed held stack when
+        its effective score and harvest eligibility tie the best choice.
         A requested_drop_id must be a current session item ID. It restricts
         selection to tools supported for that drop from the observed block and
-        requires require_harvest=True.
+        requires require_harvest=True and prefer_held_on_tie=False.
         Bare hands have item_name=None. An absent candidate, unknown block or
         drop combination, or protocol other than 2225 returns None.
         """
         if requested_drop_id is not None and not require_harvest:
             raise ValueError("requested_drop_id requires require_harvest=True")
+        if requested_drop_id is not None and prefer_held_on_tie:
+            raise ValueError("prefer_held_on_tie requires requested_drop_id=None")
         if self._harvest_tools is None:
             raise RuntimeError("player has not joined")
         return self._harvest_tools.best(
             position, require_harvest=require_harvest, requested_drop_id=requested_drop_id,
+            prefer_held_on_tie=prefer_held_on_tie,
         )
 
     async def equip_harvest_tool(
         self, position: tuple[int, int, int], *, timeout: float = 15, require_harvest: bool = True,
-        requested_drop_id: int | None = None,
+        requested_drop_id: int | None = None, prefer_held_on_tie: bool = False,
     ) -> HarvestTool | None:
         """Select the best tool or an empty hand for the observed block.
 
-        The ranking and requested_drop_id requirements are the same as for
+        The ranking and options are the same as for
         best_harvest_tool. Await inventory transfers if needed and close any
         inventory screen opened for the transfer. The returned slot is the
         requested hotbar slot.
@@ -3150,11 +3156,14 @@ class Bot:
         """
         if requested_drop_id is not None and not require_harvest:
             raise ValueError("requested_drop_id requires require_harvest=True")
+        if requested_drop_id is not None and prefer_held_on_tie:
+            raise ValueError("prefer_held_on_tie requires requested_drop_id=None")
         if self._harvest_tools is None:
             raise RuntimeError("player has not joined")
         return await self._harvest_tools.equip(
             position, timeout=timeout, require_harvest=require_harvest,
             requested_drop_id=requested_drop_id, strict_drop=True, _keep_equipped=True,
+            prefer_held_on_tie=prefer_held_on_tie,
         )
 
     async def place_against(

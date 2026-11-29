@@ -231,26 +231,28 @@ class HarvestTools:
 
     def best(
         self, position: tuple[int, int, int], *, require_harvest: bool = True, requested_drop_id: int | None = None,
+        prefer_held_on_tie: bool = False,
     ) -> HarvestTool | None:
         return self._best(
             position, self._inventory.slots, require_harvest=require_harvest,
-            requested_drop_id=requested_drop_id, strict_drop=True,
+            requested_drop_id=requested_drop_id, strict_drop=True, prefer_held_on_tie=prefer_held_on_tie,
         )
 
     def _best(
         self, position: tuple[int, int, int], slots: dict[int, object], *, requested_drop_id: int | None = None,
-        require_harvest: bool = True, strict_drop: bool = False,
+        require_harvest: bool = True, strict_drop: bool = False, prefer_held_on_tie: bool = False,
     ) -> HarvestTool | None:
         target = self._blocks.observed_block(position)
         rule = self._mining_rule(target, requested_drop_id=requested_drop_id, strict_drop=strict_drop)
         if rule is None:
             return None
         tool, _ = self._rank_tools(target, rule, slots, require_harvest=require_harvest,
-                                   keep_current=requested_drop_id is None)
+                                   keep_current=requested_drop_id is None, prefer_held_on_tie=prefer_held_on_tie)
         return tool
 
-    def _rank_tools(self, target, rule, slots, *, require_harvest, keep_current):
-        best, full_fallback = self._rank_inventory(rule, slots, require_harvest=require_harvest)
+    def _rank_tools(self, target, rule, slots, *, require_harvest, keep_current, prefer_held_on_tie):
+        best, full_fallback = self._rank_inventory(rule, slots, require_harvest=require_harvest,
+                                                   prefer_held_on_tie=prefer_held_on_tie)
         if keep_current and not full_fallback and best is not None and best.item_name is not None:
             if (held := self._first_tick_held_tool(target, rule, slots, best)) is not None:
                 return held, False
@@ -405,11 +407,14 @@ class HarvestTools:
         best, _ = self._rank_inventory(rule, slots, require_harvest=require_harvest)
         return best
 
-    def _rank_inventory(self, rule, slots, *, require_harvest):
+    def _rank_inventory(self, rule, slots, *, require_harvest, prefer_held_on_tie=False):
         inventory = self._inventory
         slots = self._available_inventory_slots(slots)
         selected = inventory.selected_slot
-        best = self._best_in_slots(rule, slots, selected=selected, require_harvest=require_harvest)
+        prefer_selected_on_tie = (prefer_held_on_tie
+                                  and inventory._has_confirmed_selection(selected, slots.get(selected)))
+        best = self._best_in_slots(rule, slots, selected=selected, require_harvest=require_harvest,
+                                   prefer_selected_on_tie=prefer_selected_on_tie)
         if best is None or best.slot is not None or not self._current_occupied_inventory(slots):
             return best, False
 
@@ -420,13 +425,13 @@ class HarvestTools:
 
     def _best_in_slots(
         self, rule: MiningRule, slots: dict[int, object], *, selected: int | None = None,
-        require_harvest: bool = True, allow_bare_hands: bool = True,
+        require_harvest: bool = True, allow_bare_hands: bool = True, prefer_selected_on_tie: bool = False,
     ) -> HarvestTool | None:
         required = rule.required
         best = HarvestTool(None, None, 1.0) if allow_bare_hands and (required is None or not require_harvest) else None
         best_score = 1.0 if require_harvest else (10 if required is None else 3)
         efficiency_id = int(self._inventory.packets.protocol.binding.Enchant.Type.EFFICIENCY)
-        # Ties favor bare hands when available, then the selected slot, then the lowest index.
+        # Visit the selected slot first. An explicit preference can also win its tie against bare hands.
         for slot in sorted(slots, key=lambda index: (index != selected, index)):
             item = slots[slot]
             if int(item.id) == 0 or int(item.stack_size) <= 0:
@@ -446,7 +451,9 @@ class HarvestTools:
                 speed += _efficiency_bonus(bytes(item.user_data_buffer), efficiency_id)
             # For the same block, harvestable and non-harvestable breaks use divisors 30 and 100.
             score = speed if require_harvest else speed * (10 if harvestable else 3)
-            if best is None or score > best_score:
+            keep_held = (prefer_selected_on_tie and slot == selected and score == best_score
+                         and harvestable == (required is None))
+            if best is None or score > best_score or keep_held:
                 best = HarvestTool(slot, name, base_speed)
                 best_score = score
         return best
@@ -923,16 +930,18 @@ class HarvestTools:
     async def equip(
         self, position: tuple[int, int, int], *, timeout: float, requested_drop_id: int | None = None,
         require_harvest: bool = True, strict_drop: bool = False, _keep_equipped: bool = False,
+        prefer_held_on_tie: bool = False,
     ) -> HarvestTool | None:
         async with self._equip_lock:
             return await self._equip(
                 position, timeout=timeout, requested_drop_id=requested_drop_id, require_harvest=require_harvest,
-                strict_drop=strict_drop, keep_equipped=_keep_equipped,
+                strict_drop=strict_drop, keep_equipped=_keep_equipped, prefer_held_on_tie=prefer_held_on_tie,
             )
 
     async def _equip(
         self, position: tuple[int, int, int], *, timeout: float, requested_drop_id: int | None = None,
         require_harvest: bool = True, strict_drop: bool = False, keep_equipped: bool = False,
+        prefer_held_on_tie: bool = False,
     ) -> HarvestTool | None:
         blocks, inventory = self._blocks, self._inventory
         target = blocks.observed_block(position)
@@ -941,7 +950,8 @@ class HarvestTools:
             return None
         slots = self._available_inventory_slots(inventory.slots, for_write=True)
         ordinary = keep_equipped and requested_drop_id is None
-        tool, full_fallback = self._rank_tools(target, rule, slots, require_harvest=require_harvest, keep_current=ordinary)
+        tool, full_fallback = self._rank_tools(target, rule, slots, require_harvest=require_harvest,
+                                               keep_current=ordinary, prefer_held_on_tie=prefer_held_on_tie)
         if tool is None:
             return None
         if ordinary:

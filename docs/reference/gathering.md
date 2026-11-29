@@ -66,11 +66,18 @@ cobblestone stack when breaking an oak log. A qualifying axe still ranks
 ahead of cobblestone. An observed empty slot or incomplete inventory evidence
 keeps bare hands eligible under the usual rules.
 
+Pass `prefer_held_on_tie=True` to either `bot.best_harvest_tool(position)` or
+`await bot.equip_harvest_tool(position)` to prefer a confirmed held stack when
+its effective score and harvest eligibility tie the best choice. For example,
+the equip call can keep held cobblestone while targeting an oak log even when
+a hotbar slot is empty. The score includes Efficiency and the eligibility rules
+for `require_harvest`. Equipping the confirmed stack sends no equipment packet.
+
 Pass `requested_drop_id` to `bot.best_harvest_tool(position)` or
 `await bot.equip_harvest_tool(position)` to choose for an observed block and a
 specific drop. Look up the item network ID with the current session's
 `bot.item_registry.id_for_name()`. Passing `None` uses the ordinary ranking.
-An explicit drop ID requires `require_harvest=True`.
+An explicit drop ID requires `require_harvest=True` and `prefer_held_on_tie=False`.
 
 For iron and diamond ores, including their deepslate variants, request the
 matching ore item to select a pickaxe with Silk Touch I. Request

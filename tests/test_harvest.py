@@ -750,6 +750,97 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(packet, self.binding.MobEquipmentPacket)
         self.assertEqual((packet.selected_slot, packet.item.id), (1, 1204))
 
+    async def test_prefer_held_on_tie_keeps_cobblestone_with_an_empty_slot(self):
+        bot = await self.connect(native_writes=True)
+        self.block(OAK_LOG)
+        self.inventory_slot(4, COBBLESTONE_ITEM, 64, user_data=EMPTY_USER_DATA)
+        self.inventory_slot(7, 0)
+        self.equipment(4, bot.inventory_slots[4])
+
+        held = HarvestTool(4, "minecraft:cobblestone", 1)
+        self.assertEqual(bot.best_harvest_tool(POSITION), HarvestTool(None, None, 1))
+        self.assertEqual(bot.best_harvest_tool(POSITION, prefer_held_on_tie=True), held)
+        self.assertEqual(await bot.equip_harvest_tool(POSITION, prefer_held_on_tie=True), held)
+        self.assertEqual(self.stream.sent, [])
+
+        self.assertEqual(await bot.equip_harvest_tool(POSITION), HarvestTool(7, None, 1))
+        notice, = self.stream.sent
+        self.assertEqual((notice.selected_slot, notice.item.id), (7, 0))
+        self.equipment(4, bot.inventory_slots[4])
+        self.stream.sent.clear()
+
+        self.inventory_slot(1, 1204, user_data=EMPTY_USER_DATA)
+        axe = HarvestTool(1, "minecraft:iron_axe", 6)
+        self.assertEqual(bot.best_harvest_tool(POSITION, prefer_held_on_tie=True), axe)
+        self.assertEqual(await bot.equip_harvest_tool(POSITION, prefer_held_on_tie=True), axe)
+        notice, = self.stream.sent
+        self.assertEqual((notice.selected_slot, notice.item.id), (1, 1204))
+
+    async def test_prefer_held_on_tie_uses_current_confirmed_equipment(self):
+        bot = await self.connect()
+        self.block(OAK_LOG)
+        self.inventory_slot(0, COBBLESTONE_ITEM, 64, user_data=EMPTY_USER_DATA)
+        self.inventory_slot(7, 0)
+        hands = HarvestTool(None, None, 1)
+        cobble = HarvestTool(0, "minecraft:cobblestone", 1)
+        self.assertEqual(bot.best_harvest_tool(POSITION, prefer_held_on_tie=True), hands)
+
+        self.equipment(0, bot.inventory_slots[0])
+        self.assertEqual(bot.best_harvest_tool(POSITION, prefer_held_on_tie=True), cobble)
+        self.inventory_slot(0, COBBLESTONE_ITEM, 63, user_data=EMPTY_USER_DATA)
+        self.assertEqual(bot.best_harvest_tool(POSITION, prefer_held_on_tie=True), hands)
+        self.equipment(0, bot.inventory_slots[0])
+        self.assertEqual(await bot.equip_harvest_tool(POSITION, prefer_held_on_tie=True), cobble)
+        self.assertEqual(self.stream.sent, [])
+
+        async with bot._harvest_tools._equip_lock:
+            task = asyncio.create_task(bot.equip_harvest_tool(POSITION, prefer_held_on_tie=True))
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+            self.equipment(7)
+            self.equipment(0)
+        self.assertEqual(await task, HarvestTool(7, None, 1))
+        notice, = self.stream.sent
+        self.assertEqual((notice.selected_slot, notice.item.id), (7, 0))
+
+    async def test_prefer_held_on_tie_preserves_breaking_eligibility_and_requested_drop(self):
+        bot = await self.connect()
+        self.block(IRON_ORE)
+        self.inventory_slot(4, COBBLESTONE_ITEM, 64, user_data=EMPTY_USER_DATA)
+        self.inventory_slot(7, 0)
+        self.equipment(4, bot.inventory_slots[4])
+        self.assertIsNone(bot.best_harvest_tool(POSITION, prefer_held_on_tie=True))
+        self.assertIsNone(await bot.equip_harvest_tool(POSITION, prefer_held_on_tie=True))
+
+        held = HarvestTool(4, "minecraft:cobblestone", 1)
+        self.assertEqual(bot.best_harvest_tool(POSITION, require_harvest=False, prefer_held_on_tie=True), held)
+        self.assertEqual(await bot.equip_harvest_tool(POSITION, require_harvest=False, prefer_held_on_tie=True), held)
+        with self.assertRaisesRegex(ValueError, "prefer_held_on_tie requires requested_drop_id=None"):
+            bot.best_harvest_tool(POSITION, requested_drop_id=RAW_IRON_ITEM, prefer_held_on_tie=True)
+        with self.assertRaisesRegex(ValueError, "prefer_held_on_tie requires requested_drop_id=None"):
+            await bot.equip_harvest_tool(POSITION, requested_drop_id=RAW_IRON_ITEM, prefer_held_on_tie=True)
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_prefer_held_on_tie_compares_effective_speed_including_efficiency(self):
+        bot = await self.connect()
+        self.block(DIAMOND_ORE)
+        efficient = enchantment_data(self.binding, 1)
+        self.inventory_slot(1, 1205, user_data=EMPTY_USER_DATA)
+        self.inventory_slot(4, 1201, user_data=efficient)
+        self.equipment(4, bot.inventory_slots[4])
+
+        iron = HarvestTool(4, "minecraft:iron_pickaxe", 6)
+        self.assertEqual(bot.best_harvest_tool(POSITION, prefer_held_on_tie=True), iron)
+        self.assertEqual(await bot.equip_harvest_tool(POSITION, prefer_held_on_tie=True), iron)
+        self.assertEqual(self.stream.sent, [])
+
+        self.inventory_slot(1, 1205, user_data=efficient)
+        diamond = HarvestTool(1, "minecraft:diamond_pickaxe", 8)
+        self.assertEqual(bot.best_harvest_tool(POSITION, prefer_held_on_tie=True), diamond)
+        self.assertEqual(await bot.equip_harvest_tool(POSITION, prefer_held_on_tie=True), diamond)
+        notice, = self.stream.sent
+        self.assertEqual((notice.selected_slot, notice.item.id), (1, 1205))
+
     async def test_ordinary_axe_selection_does_not_require_unrelated_slots_to_be_trusted(self):
         bot = await self.connect(native_writes=True)
         self.block(OAK_LOG)
