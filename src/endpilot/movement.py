@@ -3396,8 +3396,11 @@ class Movement:
                 return lambda cell: blocks._dry_grass_path_stance(cell) is True
             return dry_cruise_stance
 
+        # Share checked intermediate movement; stopping and matching still belong to each goal.
+        cruise_waypoints = follow_wake is not None or isinstance(destination_goal, (FootGoal, BlockInteractionGoal))
+
         def cruise_target(anchor, route):
-            if (foot_goal is None or not use_ground_velocity or not calibrated
+            if (not cruise_waypoints or not use_ground_velocity or not calibrated
                     or self._observed_ground is not True or not self._standard_ground_motion(blocks)
                     or len(route) < 2):
                 return None
@@ -3416,7 +3419,7 @@ class Movement:
             return None
 
         def wide_corner(anchor, route):
-            if (foot_goal is None or not use_ground_velocity or not calibrated
+            if (not cruise_waypoints or not use_ground_velocity or not calibrated
                     or self._observed_ground is not True or not self._standard_ground_motion(blocks)
                     or len(route) < 2 or not self._at_standing_height(anchor[1], tolerance=.001)):
                 return None

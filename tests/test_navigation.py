@@ -1081,17 +1081,30 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.bot.navigate(goal, rules=rules)).status, "reached")
 
     async def test_dry_foot_goal_keeps_moving_around_an_observed_wide_corner(self):
+        await self.assert_dry_goal_keeps_moving_around_an_observed_wide_corner(interaction=False)
+
+    async def test_dry_interaction_goal_keeps_moving_around_an_observed_wide_corner(self):
+        await self.assert_dry_goal_keeps_moving_around_an_observed_wide_corner(interaction=True)
+
+    async def assert_dry_goal_keeps_moving_around_an_observed_wide_corner(self, *, interaction):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
         path = {(x, 0) for x in range(5)} | {(4, z) for z in range(1, 4)}
         outer = {(5, z) for z in range(3)}
         for x in range(-1, 7):
-            for z in range(-1, 5):
-                for y in (99, 100, 101):
-                    solid = y == 99 or (x, z) not in path | outer
+            for z in range(-2, 7):
+                for y in range(98, 104):
+                    solid = y <= 99 or (y <= 102 and (x, z) not in path | outer | {(4, 4)})
                     self.set_block((x, y, z), self.STONE if solid else self.AIR)
                     self.set_block((x, y, z), self.AIR, layer=1)
-        goal = FootGoal((4, 100, 3))
+        end = (4, 100, 3)
+        chest = (4, 100, 4)
+        if interaction:
+            self.set_block(chest, 3162850062)
+            self.set_block((4, 101, 4), self.AIR)
+            goal = BlockInteractionGoal(chest, max_distance=1.55)
+        else:
+            goal = FootGoal(end)
         rules = NavigationRules(7, 0)
         for case in ("wide", "tight", "late", "missing", "budget"):
             with self.subTest(case=case):
@@ -1102,6 +1115,8 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(self.blocks.observed_block((5, 100, 0), layer=1))
                 self.set_position(.5, .5, on_ground=True, teleport=True)
                 self.stream.sent.clear()
+                survey = self.bot.plan_navigation(goal, rules=rules)
+                self.assertEqual((survey.status, survey.endpoint), ("found", end))
                 changed = False
 
                 def update():
@@ -1118,7 +1133,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.assertLessEqual(len(self.stream.sent), cap + 2)
                     self.assert_released()
                     continue
-                self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                self.assertEqual((result.status, result.stand_position), ("reached", end))
                 inputs = self.stream.sent
                 first_turn = next(i for i, f in enumerate(inputs) if f.pos.z > .55)
                 if case == "wide":
