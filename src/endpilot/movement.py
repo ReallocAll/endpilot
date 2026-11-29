@@ -17,7 +17,7 @@ from .stair_motion import is_stair_ascent, stair_height
 from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, BlockInteractionGoal, Cell, EntityNearGoal, EntityVisibilityGoal, FootGoal, NavigationEvent, NavigationGoal,
     NavigationPlan, NavigationResult, NavigationRules, Point,
-    _GoalState, _LADDER_APPROACH, _LADDER_DECK_LENGTH, _LADDER_STRIDE, _LOWER_SLAB_STRIDE, _STANDING_HEAD_HEIGHT,
+    _GoalState, _LADDER_APPROACH, _LADDER_DECK_LENGTH, _LADDER_STRIDE, _STANDING_HEAD_HEIGHT,
     _StandingGraph,
     _VisibilityBudgetExhausted, _VisibilityScanBudget, _WATER_DECK_LENGTH, _WATER_STRIDE, _aim_point,
     _block_face_cells, _is_gap_jump, _is_ladder_climb, _is_lower_slab_lane, _is_stone_ledge_drop,
@@ -4002,7 +4002,9 @@ class Movement:
             nonlocal remaining, submitted, release_input, use_ground_velocity
             sx, sy, sz = source
             lx, _, lz = landing
-            dx, dz = (lx - sx) // _LOWER_SLAB_STRIDE, (lz - sz) // _LOWER_SLAB_STRIDE
+            span = abs(lx - sx) + abs(lz - sz)
+            dx, dz = (lx - sx) // span, (lz - sz) // span
+            min_ticks = _LOWER_SLAB_MIN_TICKS + 9 * max(0, span - 4)
             heading = math.degrees(math.atan2(-dx, dz))
             bank_eye = sy + 1.62
             slab_eye = bank_eye - 0.5
@@ -4010,7 +4012,7 @@ class Movement:
             wire_step = math.ldexp(1.0, math.frexp(wire_eye)[1] - 24)
             strip_margin = 0.5 - _PLAYER_HALF_WIDTH
             first_slab_footing = 0.5 + _PLAYER_HALF_WIDTH
-            exit_column = _LOWER_SLAB_STRIDE - 0.5
+            exit_column = span - 0.5
             exit_overlap = exit_column - _PLAYER_HALF_WIDTH
             landing_target = (sy, frozenset({(lx, lz)}))
             proposals = {}
@@ -4026,7 +4028,7 @@ class Movement:
                 x, y, z = position
                 lateral = x - sx - 0.5 if dz else z - sz - 0.5
                 return (abs(lateral) <= strip_margin
-                        and -strip_margin <= progress(position) <= _LOWER_SLAB_STRIDE + strip_margin
+                        and -strip_margin <= progress(position) <= span + strip_margin
                         and slab_eye - 0.05 <= y <= bank_eye + 0.05)
 
             def on_exit(position):
@@ -4097,8 +4099,8 @@ class Movement:
                         vx, _, vz = self._velocity
                         still = max(abs(vx), abs(vz)) < _REST_SPEED
                         if not proposals:
-                            if (remaining < _LOWER_SLAB_MIN_TICKS
-                                    or (deadline is not None and loop.time() + _LOWER_SLAB_MIN_TICKS * 0.05 > deadline)):
+                            if (remaining < min_ticks
+                                    or (deadline is not None and loop.time() + min_ticks * 0.05 > deadline)):
                                 return outcome("budget")
                             observed = self.position
                             if (not self._at_standing_height(sy) or self._observed_ground is False or not still
@@ -4132,7 +4134,7 @@ class Movement:
 
                         # Aim for the first bank's center including the distance of an ordinary release.
                         coast = (vx * dx + vz * dz) * _GROUND_FRICTION / (1 - _GROUND_FRICTION)
-                        distance = _LOWER_SLAB_STRIDE - progress(position) - coast
+                        distance = span - progress(position) - coast
                         forward = 0.0 if abs(distance) <= 0.025 else max(-0.22, min(0.55, distance * 1.8))
                         self._rotation = (0.0, heading)
                         await send_input(False, move_vector=(0.0, forward), validate_step=register_step,

@@ -2134,12 +2134,13 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.set_block(cell, self.STONE if cell in support else self.AIR)
                     self.set_block(cell, self.AIR, layer=1)
 
-    def prepare_lower_slab_lane(self, *, missing_extra=None):
+    def prepare_lower_slab_lane(self, *, missing_extra=None, span=4):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
         self.correct_position(5.5, 221.62, 7.5, on_ground=True, tick=self.movement._tick - 1)
-        floors = {5: self.STONE, 6: 98367658, 7: 98367658, 8: 98367658, 9: self.STONE}
-        for x in range(11):
+        floors = {x: 98367658 for x in range(6, 5 + span)}
+        floors.update({5: self.STONE, 5 + span: self.STONE})
+        for x in range(7 + span):
             for z in range(2, 13):
                 for y in range(217, 225):
                     cell = x, y, z
@@ -2166,11 +2167,11 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
         self.assertEqual(self.stream.sent, [])
 
-    async def run_lower_slab_lane(self, correction, *, early_overlap=False):
-        self.prepare_lower_slab_lane()
+    async def run_lower_slab_lane(self, correction, *, early_overlap=False, span=4):
+        self.prepare_lower_slab_lane(span=span)
         self.stream.sent.clear()
-        goal = FootGoal((9, 220, 7))
-        rules = NavigationRules(search_radius=4, vertical_radius=2)
+        goal = FootGoal((5 + span, 220, 7))
+        rules = NavigationRules(search_radius=span, vertical_radius=2)
         half_tick = exit_tick = None
         overlap_reported = False
         exit_eye = 221.62 if early_overlap else 221.12
@@ -2196,11 +2197,11 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 # Stock feet rise onto the far bank while their center remains over the last slab.
                 self.correct_position(8.871, 221.62, 7.5, on_ground=True, tick=tick)
             if (half_tick is not None and exit_tick is None and abs(frame.pos.y - exit_eye) < 0.01
-                    and abs(frame.pos.x - 9.5) < 0.11 and abs(frame.pos_delta.x) < 0.02
+                    and abs(frame.pos.x - (5.5 + span)) < 0.11 and abs(frame.pos_delta.x) < 0.02
                     and not (frame.move.x or frame.move.y)):
                 exit_tick = tick
                 if correction != "missing_exit":
-                    self.correct_position(9.498, 221.62, 8.5 if correction == "outside_exit" else 7.5,
+                    self.correct_position(5.498 + span, 221.62, 8.5 if correction == "outside_exit" else 7.5,
                                           on_ground=True, tick=half_tick if correction == "stale_exit" else tick)
 
         self.stream.on_send = report
@@ -2240,6 +2241,16 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNotNone(exit_tick)
                 self.assertNotEqual(result.status, "reached")
                 self.assertIsNone(result.stand_position)
+
+    async def test_lower_slab_lanes_of_different_lengths_keep_the_exit_proof(self):
+        for span in (3, 5):
+            with self.subTest(span=span):
+                result, low, high = await self.run_lower_slab_lane("matched", span=span)
+                self.assertEqual((result.status, result.stand_position), ("reached", (5 + span, 220, 7)))
+                self.assertLess(low, high)
+        result, low, high = await self.run_lower_slab_lane("missing_exit", span=5)
+        self.assertLess(low, high)
+        self.assertEqual((result.status, result.stand_position), ("unknown", None))
 
     async def test_lower_slab_lane_stops_after_contradictory_ground_report(self):
         result, half_tick, exit_tick = await self.run_lower_slab_lane("contradicted_half")

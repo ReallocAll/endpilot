@@ -22,7 +22,7 @@ _LADDER_APPROACH = 2
 _LADDER_STRIDE = _LADDER_APPROACH + 1
 _LADDER_DECK_LENGTH = 5
 _LADDER_DESCENT_HEIGHTS = range(4, 7)
-_LOWER_SLAB_STRIDE = 4
+_LOWER_SLAB_STRIDES = (4, 3, 5)
 _WATER_STRIDE = 6
 _WATER_DECK_LENGTH = 5
 
@@ -543,7 +543,7 @@ def _is_stone_ledge_drop(source: Cell, landing: Cell) -> bool:
 
 def _is_lower_slab_lane(source: Cell, destination: Cell) -> bool:
     dx, dz = abs(destination[0] - source[0]), abs(destination[2] - source[2])
-    return destination[1] == source[1] and (dx, dz) in ((_LOWER_SLAB_STRIDE, 0), (0, _LOWER_SLAB_STRIDE))
+    return destination[1] == source[1] and (dx == 0 or dz == 0) and dx + dz in _LOWER_SLAB_STRIDES
 
 
 def _is_water_crossing(source: Cell, landing: Cell) -> bool:
@@ -700,9 +700,9 @@ class _StandingGraph:
         if _is_lower_slab_lane(source, destination):
             if not self.allow_lower_slab_lane or not self.in_bounds(source):
                 return False
-            dx = (destination[0] - source[0]) // _LOWER_SLAB_STRIDE
-            dz = (destination[2] - source[2]) // _LOWER_SLAB_STRIDE
-            return self.blocks._lower_slab_lane(source, dx, dz, _LOWER_SLAB_STRIDE)
+            span = abs(destination[0] - source[0]) + abs(destination[2] - source[2])
+            dx, dz = (destination[0] - source[0]) // span, (destination[2] - source[2]) // span
+            return self.blocks._lower_slab_lane(source, dx, dz, span)
         if _is_gap_jump(source, destination):
             return self.blocks._gap_jump(source, destination) if self.allow_gap else False
         if source[1] == destination[1]:
@@ -827,7 +827,7 @@ class _StandingGraph:
         if self.allow_gap:
             steps.append((0, 2, 2 * walk))
         if self.allow_lower_slab_lane:
-            steps.append((0, _LOWER_SLAB_STRIDE, _LOWER_SLAB_STRIDE * walk))
+            steps.extend((0, span, span * walk) for span in _LOWER_SLAB_STRIDES)
         if self.allow_stone_ledge_drop:
             steps.extend((-height, 1, height * down) for height in _STONE_DROP_HEIGHTS)
         if self.allow_ladder:
