@@ -24,6 +24,7 @@ from .collection import (
 )
 from .collection_storage import CollectionStorage, CollectionStorageResult
 from .commands import CommandCatalog, CommandCatalogEntry
+from .compression import TeleportAcknowledgement
 from .containers import BrewingProgress, ContainerSlotChange, FurnaceProgress
 from .creative_inventory import (
     CreativeArmorClearResult, CreativeArmorClearSlot, CreativeCatalog, CreativeClearResult, CreativeClearSlot,
@@ -248,6 +249,7 @@ __all__ = [
     "TerrainStorage",
     "TerrainStorageError",
     "TerrainStore",
+    "TeleportAcknowledgement",
     "TitleEvent",
     "TitleKind",
     "TntDamageEstimate",

@@ -42,7 +42,9 @@ from .collection import (
 )
 from .collection_storage import CollectionStorage
 from .commands import CommandCatalog, CommandCompletion, Commands
-from .compression import PacketConnection, _SuppliedCallback, _SuppliedTransport, _current_supplied_callback
+from .compression import (
+    PacketConnection, TeleportAcknowledgement, _SuppliedCallback, _SuppliedTransport, _current_supplied_callback,
+)
 from .containers import BrewingProgress, Containers, ContainerSlotChange, ContainerWindow, FurnaceProgress
 from .creative_inventory import CreativeCatalog, CreativeClearResult, CreativeEntry, CreativeInventory
 from .dimension_transition import DimensionTransition
@@ -4831,6 +4833,8 @@ class Bot:
         return unsubscribe
 
     def _publish_session_end(self, result: SessionEnd) -> None:
+        if self._session is not None:
+            self._session.packets._end_teleport_observation()
         if self._terrain_writer is not None:
             self._terrain_writer.stop(finished=result.kind == "local_close")
         self._placement_completion_observers.clear()
@@ -4893,6 +4897,20 @@ class Bot:
         Raise RuntimeError without an active connection.
         """
         return self._require_clock().subscribe_ticks(callback)
+
+    def subscribe_teleport_acknowledgements(
+        self, callback: Callable[[TeleportAcknowledgement], None],
+    ) -> Callable[[], None]:
+        """Observe future teleport acknowledgements submitted on the joined connection.
+
+        The synchronous callback receives the encoded frame's client tick and
+        position. The event describes local submission to the transport.
+        The returned function unsubscribes. Subscriptions end with the session.
+        """
+        session = self._session
+        if session is None or self._session_end_state is not session._end_state or self.session_end is not None:
+            raise RuntimeError("player has not joined")
+        return session.packets._subscribe_teleport_acknowledgements(callback)
 
     @property
     def packets(self):

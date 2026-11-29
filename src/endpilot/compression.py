@@ -2,13 +2,15 @@
 
 import asyncio
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Literal, TYPE_CHECKING
 from weakref import ref
 import zlib
 
+from bedrock_protocol import DecodeError
 from cramjam import DecompressionError, snappy
 
 from .client_clock import ClientClock
@@ -21,6 +23,14 @@ if TYPE_CHECKING:
 
 
 MAX_DECOMPRESSED_BATCH_SIZE = 64 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class TeleportAcknowledgement:
+    """A local teleport acknowledgement submitted to the transport."""
+
+    client_tick: int
+    position: tuple[float, float, float]
 
 
 _CallbackKind = Literal["credentials", "join", "send", "recv", "encryption", "close"]
@@ -131,6 +141,7 @@ class PacketConnection:
         self._replayed = deque()
         self._subscribers = []
         self._sent_subscribers = []
+        self._teleport_ack_subscribers: dict[object, Callable[[TeleportAcknowledgement], None]] = {}
         self._reader_end_subscribers = []
         self._waiters = deque()
         self._reader_task = None
@@ -167,7 +178,26 @@ class PacketConnection:
         await self._link.send(data)
         if self._timeline is not None and not isinstance(packet, RawPacket):
             self._timeline._record_sent(type(packet).__name__)
+        observers = tuple(self._teleport_ack_subscribers.values()) if self._teleport_ack_subscribers else ()
         self._notify(self._sent_subscribers, raw.packet_id)
+        if observers:
+            self._notify_teleport_acknowledgement(raw, observers)
+
+    def _notify_teleport_acknowledgement(
+        self, raw: RawPacket, observers: tuple[Callable[[TeleportAcknowledgement], None], ...],
+    ) -> None:
+        input_type = self.protocol.binding.PlayerAuthInputPacket
+        if raw.packet_id != input_type.ID:
+            return
+        try:
+            packet = self.protocol.decode(raw)
+        except DecodeError:
+            # Raw sends can submit an undecodable body. The transport still accepted it.
+            return
+        if input_type.InputData.HANDLED_TELEPORT in packet.input_data:
+            pos = packet.pos
+            event = TeleportAcknowledgement(int(packet.client_tick), (pos.x, pos.y, pos.z))
+            self._notify(observers, event)
 
     async def _read_wire(self, *, _end_on_close: bool = False) -> RawPacket | None:
         if self._replayed:
@@ -219,6 +249,19 @@ class PacketConnection:
     def subscribe_sent(self, callback):
         """Pass the packet ID to a synchronous observer after a successful transport send."""
         return self._subscribe(self._sent_subscribers, callback)
+
+    def _subscribe_teleport_acknowledgements(self, callback: Callable[[TeleportAcknowledgement], None]) -> Callable[[], None]:
+        subscribers = self._teleport_ack_subscribers
+        token = object()
+        subscribers[token] = callback
+
+        def unsubscribe() -> None:
+            subscribers.pop(token, None)
+
+        return unsubscribe
+
+    def _end_teleport_observation(self) -> None:
+        self._teleport_ack_subscribers.clear()
 
     @staticmethod
     def _subscribe(subscribers, callback):

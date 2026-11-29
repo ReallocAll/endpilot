@@ -387,3 +387,17 @@ print(observed_ticks)
 Subscribe while a connection is active. The returned function ends this
 registration early. All registrations for the connection end when its
 clock stops, so subscribe again after reconnecting.
+
+## Observe teleport acknowledgement submissions
+
+After joining, call `bot.subscribe_teleport_acknowledgements(callback)` to
+observe successful transport submissions of `PlayerAuthInput` frames carrying
+`HANDLED_TELEPORT`. The synchronous callback receives an immutable
+`TeleportAcknowledgement` containing the encoded `client_tick` and wire
+`position` as an `(x, y, z)` tuple.
+
+The event reports local submission. It does not establish that the server
+accepted the input or that the player's feet have settled. Ordinary movement,
+rotation and `CorrectPlayerMovePrediction` corrections do not produce this
+event by themselves. Call the returned function to unsubscribe, or subscribe
+again after joining a new connection.
