@@ -1,8 +1,8 @@
 """Observe the boss bars sent to one Bedrock player."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Literal, Protocol
 
 from bedrock_protocol import BossEventPacket
 
@@ -31,6 +31,19 @@ class BossBarEvent:
 
     kind: BossBarEventKind
     bar: BossBar
+
+
+class BossBarsHandler(Protocol):
+    """Boss bar observations for one Bot connection."""
+
+    def snapshot(self) -> tuple[BossBar, ...]: ...
+    async def wait_for_event(
+        self, *, kind: BossBarEventKind | None, boss_id: int | None, timeout: float,
+    ) -> BossBarEvent: ...
+    def close(self) -> None: ...
+
+
+type BossBarsFactory = Callable[[PacketConnection, tuple[RawPacket, ...]], BossBarsHandler]
 
 
 class BossBars:

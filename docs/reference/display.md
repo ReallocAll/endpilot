@@ -237,6 +237,34 @@ to the observers registered when delivery starts. Subscribing or calling
 `unsubscribe()` during a callback changes delivery starting with the next batch.
 A subscription ends when the bot closes.
 
+## Configure display handlers
+
+Pass `display_handlers` to `Bot` to configure `scoreboard` and `boss_bars`
+independently. `True` selects the built-in handler, and `False` or `None`
+disables one. A missing key uses the existing setting. For example,
+`Bot(display_handlers={"boss_bars": False})` keeps the built-in scoreboard.
+Accessing a disabled display after joining raises `RuntimeError`. Raw packet
+subscriptions can still observe subsequent packets of that display.
+
+The older `scoreboard_factory` keyword still accepts a factory or `None`.
+Combining it with a named `scoreboard` setting raises `ValueError`.
+
+A callable setting supplies a synchronous replacement factory. On each join it
+receives the borrowed `PacketConnection` and a tuple of `RawPacket` objects
+for its display from before spawn. The tuple preserves wire order and repeated
+packets. Use `packets.subscribe_raw` for later packets. Return a fresh handler
+for that connection. A scoreboard handler provides `snapshot()`,
+`subscribe(callback)`, and `close()`. A boss bar handler provides `snapshot()`,
+`async wait_for_event(*, kind, boss_id, timeout)`, and `close()`. For annotations,
+use `ScoreboardHandler` from `endpilot.scoreboard` and `BossBarsHandler` from
+`endpilot.boss_bars`.
+
+Bot owns reading and closing the connection. It closes each returned handler
+when the session is closed or the join fails. A handler with missing or
+non-callable methods raises `TypeError` before the initial spawn callback.
+A factory that raises is responsible for cleaning up resources it acquired
+before returning.
+
 ## Answer player forms
 
 `bot.get_pending_form()` reads the most recently received pending form. Pass a

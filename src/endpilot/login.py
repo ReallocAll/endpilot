@@ -246,6 +246,7 @@ class JoinSession:
         self.movement_speed: float | None = None
         self.bed_packets = []
         self.boss_bar_packets = []
+        self.boss_bar_raw_packets: list[RawPacket] = []
         self.crafting_data_packets = []
         self.creative_packets = []
         self.inventory_packets = []
@@ -256,7 +257,7 @@ class JoinSession:
         self.item_use_packets = []
         self.entity_packets = []
         self.form_packets = []
-        self.scoreboard_packets = []
+        self.scoreboard_packets: list[RawPacket] = []
         self.environment_packets = []
         self.resource_pack_index: ResourcePackIndex | None = None
         self.terrain_packets = []
@@ -319,6 +320,7 @@ class JoinSession:
         on_world_start: _WorldStartAdmission | None = None,
         _online_join: _PendingOnlineJoin | None = None,
         _check_endpoint: bool = False,
+        _raw_boss_bars: bool = False,
     ):
         from nethernet import ConnectionClosed
 
@@ -337,6 +339,7 @@ class JoinSession:
             _transport_closed=ConnectionClosed,
             chunk_radius=chunk_radius, locale=locale, load_screen=load_screen,
             retain_initial_chunks=retain_initial_chunks, on_resource_packs=on_resource_packs, on_world_start=on_world_start,
+            _raw_boss_bars=_raw_boss_bars,
         )
 
     @classmethod
@@ -348,6 +351,7 @@ class JoinSession:
         on_world_start: _WorldStartAdmission | None = None,
         _online_join: _PendingOnlineJoin | None = None,
         _address: str | None = None,
+        _raw_boss_bars: bool = False,
     ):
         from .transport.raknet import advertised_protocol, connect
 
@@ -376,6 +380,7 @@ class JoinSession:
             dial, identity, _address or f"{host}:{port}", protocol, timeout, timeline, clock,
             _online_join=_online_join, _candidate_transport="raknet", chunk_radius=chunk_radius, locale=locale,
             retain_initial_chunks=retain_initial_chunks, on_resource_packs=on_resource_packs, on_world_start=on_world_start,
+            _raw_boss_bars=_raw_boss_bars,
         )
 
     @classmethod
@@ -488,17 +493,20 @@ class JoinSession:
         self, *, chunk_radius: int = 8, locale: str = DEFAULT_LOCALE, load_screen: bool = True,
         retain_initial_chunks: bool = False, on_resource_packs: PackDecisionHandler | None = None,
         on_world_start: _WorldStartAdmission | None = None,
+        _raw_boss_bars: bool = False,
     ) -> None:
         packs = ResourcePackExchange(self.packets, on_resource_packs)
         try:
             await self._join(packs, chunk_radius=chunk_radius, locale=locale, load_screen=load_screen,
-                             retain_initial_chunks=retain_initial_chunks, on_world_start=on_world_start)
+                             retain_initial_chunks=retain_initial_chunks, on_world_start=on_world_start,
+                             raw_boss_bars=_raw_boss_bars)
         finally:
             packs.close()
 
     async def _join(
         self, packs: ResourcePackExchange, *, chunk_radius: int, locale: str, load_screen: bool,
         retain_initial_chunks: bool, on_world_start: _WorldStartAdmission | None,
+        raw_boss_bars: bool,
     ) -> None:
         protocol = self.packets.protocol
         binding = protocol.binding
@@ -637,7 +645,10 @@ class JoinSession:
                 if invalidates_bed_respawn(protocol, raw):
                     self.bed_packets.append(raw)
             elif raw.packet_id == binding.BossEventPacket.ID:
-                self.boss_bar_packets.append(protocol.decode(raw))
+                if raw_boss_bars:
+                    self.boss_bar_raw_packets.append(raw)
+                else:
+                    self.boss_bar_packets.append(protocol.decode(raw))
             elif raw.packet_id in FORM_PACKET_IDS:
                 self.form_packets.append(protocol.decode(raw))
             elif raw.packet_id in SCOREBOARD_PACKET_IDS:

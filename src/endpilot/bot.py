@@ -7,7 +7,7 @@ from functools import partial
 from inspect import isasyncgenfunction, isawaitable, iscoroutine, iscoroutinefunction
 from math import inf, isclose
 from re import Pattern, fullmatch
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import UUID
 from weakref import ref
 
@@ -31,7 +31,7 @@ from .blocks import (
     MiningTarget, _mining_position, _prepare_block_palette,
 )
 from .books import BookEdit, BookSnapshot, Books
-from .boss_bars import BossBar, BossBarEvent, BossBarEventKind, BossBars
+from .boss_bars import BossBar, BossBarEvent, BossBarEventKind, BossBars, BossBarsFactory, BossBarsHandler
 from .chat import Chat, ChatMatch, ChatMessage, ChatPatterns, DisplayMatch, TextEvent, TextPacketType, TextTranslations
 from .client_clock import ClientClock
 from .collection import (
@@ -101,6 +101,13 @@ def _default_scoreboard(packets: PacketConnection, startup: tuple[RawPacket, ...
     return Scoreboard(packets, startup)
 
 
+class _DefaultDisplayHandler:
+    pass
+
+
+_DEFAULT_DISPLAY_HANDLER = _DefaultDisplayHandler()
+
+
 def _client_option(enum_type, name):
     if not isinstance(name, str) or name == "COUNT" or name not in enum_type.__members__:
         raise ValueError(f"{name!r} is not a {enum_type.__name__} option")
@@ -133,7 +140,8 @@ class Bot:
                  on_input_sent: Callable[[int, int], None] | None = None,
                  auto_respawn: bool = False, skin: Skin | None = None,
                  chat_languages: Mapping[str, bytes] | None = None,
-                 scoreboard_factory: ScoreboardFactory | None = _default_scoreboard):
+                 scoreboard_factory: ScoreboardFactory | None | _DefaultDisplayHandler = _DEFAULT_DISPLAY_HANDLER,
+                 display_handlers: Mapping[str, bool | None | ScoreboardFactory | BossBarsFactory] | None = None):
         """Create a bot with an optional classic skin for each login.
 
         Pass protocol=None to use the target's protocol advertisement at each join.
@@ -144,18 +152,31 @@ class Bot:
         receives the client tick and monotonic nanoseconds. Explicit player
         actions use the same lock.
         Supply local Bedrock .lang bytes by locale to render translated chat.
-        Pass scoreboard_factory=None to disable scoreboard observation. A custom
-        factory runs synchronously during each session's assembly. It receives
-        the borrowed packet connection and an immutable tuple of startup
-        scoreboard packets in wire order, including repeated reports. Return a
-        handler with synchronous snapshot, subscribe, and close methods. Use
-        packet subscriptions for live observations. Bot closes the handler and
-        connection. The factory handles cleanup of side effects if it raises.
+        Configure scoreboard and boss_bars with display_handlers. A value of
+        True selects the built-in handler, False or None disables it, and a
+        callable supplies a fresh handler for each connection. Missing keys
+        keep their defaults. The older scoreboard_factory argument is also
+        accepted when display_handlers omits scoreboard.
         """
         if skin is not None and not isinstance(skin, Skin):
             raise TypeError("skin must be a Skin")
-        if scoreboard_factory is not None and not callable(scoreboard_factory):
-            raise TypeError("scoreboard_factory must be callable or None")
+        if display_handlers is not None and not isinstance(display_handlers, Mapping):
+            raise TypeError("display_handlers must be a mapping or None")
+        options = {} if display_handlers is None else dict(display_handlers)
+        for handler_name, option in options.items():
+            if handler_name not in ("scoreboard", "boss_bars"):
+                raise ValueError(f"unknown display handler {handler_name!r}")
+            if option is not None and type(option) is not bool and not callable(option):
+                raise TypeError(f"display_handlers[{handler_name!r}] must be True, False, None, or callable")
+        if scoreboard_factory is _DEFAULT_DISPLAY_HANDLER:
+            scoreboard = options.get("scoreboard", True)
+        else:
+            if "scoreboard" in options:
+                raise ValueError("scoreboard_factory and display_handlers['scoreboard'] overlap")
+            if scoreboard_factory is not None and not callable(scoreboard_factory):
+                raise TypeError("scoreboard_factory must be callable or None")
+            scoreboard = scoreboard_factory
+        boss_bars = options.get("boss_bars", True)
         self._skin = skin
         self._chat_languages = dict(chat_languages or {})
         self._offline_identity = OfflineIdentity(name)
@@ -186,7 +207,9 @@ class Bot:
         self._terrain_writer: _TerrainWriter | None = None
         self._beds: Beds | None = None
         self._block_collector: _BlockCollector | None = None
-        self._boss_bars: BossBars | None = None
+        self._boss_bars_factory = (_DEFAULT_DISPLAY_HANDLER if boss_bars is True
+                                   else cast(BossBarsFactory, boss_bars) if callable(boss_bars) else None)
+        self._boss_bars: BossBarsHandler | None = None
         self._forms: Forms | None = None
         self._harvest_tools: HarvestTools | None = None
         self._signs: Signs | None = None
@@ -198,7 +221,8 @@ class Bot:
         self._player_state: PlayerState | None = None
         self._trading: Trading | None = None
         self._recipes: Recipes | None = None
-        self._scoreboard_factory = scoreboard_factory
+        self._scoreboard_factory = (_default_scoreboard if scoreboard is True
+                                    else cast(ScoreboardFactory, scoreboard) if callable(scoreboard) else None)
         self._scoreboard: ScoreboardHandler | None = None
         self._environment: WorldEnvironment | None = None
         self._feedback: WorldFeedback | None = None
@@ -401,6 +425,9 @@ class Bot:
         self._clock = clock
         start_complete = asyncio.Event()
         custom_scoreboard = self._scoreboard_factory is not None and self._scoreboard_factory is not _default_scoreboard
+        custom_boss_bars = callable(self._boss_bars_factory)
+        if self._boss_bars_factory is not _DEFAULT_DISPLAY_HANDLER:
+            kwargs["_raw_boss_bars"] = True
 
         if on_world_start is not None:
             caller = asyncio.current_task()
@@ -448,7 +475,7 @@ class Bot:
                 session.packets._defer_receiving_until(start_complete)
                 self._start_session(session, locale=locale, load_announced_terrain=load_announced_terrain,
                                     terrain_storage=terrain_storage)
-                if custom_scoreboard and self._session is session and self._scoreboard is not None:
+                if (custom_scoreboard or custom_boss_bars) and self._session is session:
                     # Let a cancellation or close queued by the factory run before publishing spawn.
                     await asyncio.sleep(0)
             except BaseException as error:
@@ -531,6 +558,46 @@ class Bot:
         if self._terrain is None:
             self._terrain = _TerrainObserver(self._blocks)
 
+    def _create_display_handler[Handler: (ScoreboardHandler, BossBarsHandler)](
+        self, session: JoinSession, factory: Callable[[PacketConnection, tuple[RawPacket, ...]], Handler],
+        startup: list[RawPacket], name: str,
+    ) -> Handler:
+        pending_join = self._online_join
+        owned = self._boss_bars if name == "scoreboard" else self._scoreboard
+        handler = factory(session.packets, tuple(startup))
+        extra = "subscribe" if name == "scoreboard" else "wait_for_event"
+        message = (f"{name}_factory must synchronously return a {name.replace('_', ' ')} handler "
+                   f"with callable snapshot, close, and {extra}")
+        close = None
+        try:
+            try:
+                closer = getattr(handler, "close", None)
+                if callable(closer) and not any(
+                    iscoroutinefunction(method) or isasyncgenfunction(method)
+                    for method in (closer, getattr(type(closer), "__call__", None))
+                ):
+                    close = closer
+                snapshot = getattr(handler, "snapshot", None)
+                observe = getattr(handler, extra, None)
+            except Exception as lookup_error:
+                raise TypeError(message) from lookup_error
+            if (handler is None or isawaitable(handler) or close is None
+                    or not callable(snapshot) or not callable(observe)):
+                raise TypeError(message)
+            if handler is owned:
+                raise TypeError("display factories must return independent handlers")
+            if (self._session is not session or self._clock is not session.clock
+                    or self._online_join is not pending_join):
+                raise ConnectionError("player closed while joining")
+        except BaseException as error:
+            if close is not None and handler is not owned:
+                try:
+                    close()
+                except BaseException as cleanup_error:
+                    _note_join_cleanup_failure(error, cleanup_error, f"{name} cleanup after failed handoff")
+            raise
+        return handler
+
     def _start_session(self, session: JoinSession, *, locale: str = DEFAULT_LOCALE, load_announced_terrain: bool = False,
                        terrain_storage: TerrainStorage | None = None) -> None:
         self._clock = session.clock
@@ -601,8 +668,15 @@ class Bot:
         self._beds = Beds(session.packets, self._blocks, self._movement, self._inventory,
                           session.player_id, session.bed_packets)
         session.bed_packets.clear()
-        self._boss_bars = BossBars(session.packets, session.boss_bar_packets)
+        boss_bars_factory = self._boss_bars_factory
+        if boss_bars_factory is _DEFAULT_DISPLAY_HANDLER:
+            self._boss_bars = BossBars(session.packets, session.boss_bar_packets)
+        elif callable(boss_bars_factory):
+            self._boss_bars = self._create_display_handler(
+                session, boss_bars_factory, session.boss_bar_raw_packets, "boss_bars",
+            )
         session.boss_bar_packets.clear()
+        session.boss_bar_raw_packets.clear()
         self._forms = Forms(session.packets, session.form_packets)
         session.form_packets.clear()
         self._harvest_tools = HarvestTools(
@@ -668,21 +742,7 @@ class Bot:
         session.inventory_packets.clear()
         scoreboard_factory = self._scoreboard_factory
         if scoreboard_factory is not None:
-            pending_join = self._online_join
-            scoreboard = scoreboard_factory(session.packets, tuple(session.scoreboard_packets))
-            if scoreboard is None or isawaitable(scoreboard):
-                if iscoroutine(scoreboard):
-                    scoreboard.close()
-                raise TypeError("scoreboard_factory must synchronously return a scoreboard handler")
-            if (self._session is not session or self._clock is not session.clock
-                    or self._online_join is not pending_join):
-                error = ConnectionError("player closed while joining")
-                try:
-                    scoreboard.close()
-                except BaseException as cleanup_error:
-                    _note_join_cleanup_failure(error, cleanup_error, "scoreboard cleanup after invalidated join")
-                raise error
-            self._scoreboard = scoreboard
+            self._scoreboard = self._create_display_handler(session, scoreboard_factory, session.scoreboard_packets, "scoreboard")
         session.scoreboard_packets.clear()
 
         def block_id_mode() -> Literal["hashed", "sequential"] | None:
@@ -758,18 +818,22 @@ class Bot:
     @property
     def boss_bars(self) -> tuple[BossBar, ...]:
         """Return immutable snapshots of the boss bars visible to this bot."""
-        if self._boss_bars is None:
-            raise RuntimeError("player has not joined")
-        return self._boss_bars.snapshot()
+        return self._require_boss_bars().snapshot()
 
     async def wait_for_boss_bar(
         self, *, kind: BossBarEventKind | None = None, boss_id: int | None = None,
         timeout: float = 15,
     ) -> BossBarEvent:
         """Wait for the next matching boss bar change dispatched after this wait starts."""
-        if self._boss_bars is None:
-            raise RuntimeError("player has not joined")
-        return await self._boss_bars.wait_for_event(kind=kind, boss_id=boss_id, timeout=timeout)
+        return await self._require_boss_bars().wait_for_event(kind=kind, boss_id=boss_id, timeout=timeout)
+
+    def _require_boss_bars(self) -> BossBarsHandler:
+        if self._boss_bars is not None:
+            return self._boss_bars
+        session = self._session
+        if self._boss_bars_factory is None and session is not None and self._session_end_state is session._end_state:
+            raise RuntimeError("boss bars are disabled")
+        raise RuntimeError("player has not joined")
 
     def get_pending_form(self, form_id: int | RawPacket | None = None) -> dict | None:
         """Return an independent snapshot by ID, by the received raw request, or for the latest form."""

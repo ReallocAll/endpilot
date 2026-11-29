@@ -1,15 +1,20 @@
 import asyncio
+from dataclasses import replace
+import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from weakref import ref
 
-from endpilot import Bot
-from endpilot.protocol import read_batch, write_batch
+from endpilot import BossBar, BossBarEvent, Bot
+from endpilot.boss_bars import BossBars
+from endpilot.protocol import RawPacket, read_batch, write_batch
 from endpilot.scoreboard import (
     SCOREBOARD_PACKET_IDS, Scoreboard, ScoreboardDisplayChange, ScoreboardIdentityChange, ScoreboardObjectiveChange,
     ScoreboardScoreChange,
 )
+
+from test_skin import _jwt_claims
 
 
 class _RecordingScoreboard:
@@ -44,6 +49,37 @@ class _RecordingScoreboard:
             self.live.append(raw)
 
 
+class _RecordingBossBars:
+    def __init__(self, packets, startup, *, close_error=None):
+        self.packets = packets
+        self.startup = startup
+        self.live = []
+        self.waits = []
+        self.close_count = 0
+        self._close_error = close_error
+        self._handler = BossBars(packets, map(packets.protocol.decode, startup))
+        self._unsubscribe = packets.subscribe_raw(self._on_raw)
+
+    def snapshot(self):
+        return tuple(replace(bar, title=f"Custom {bar.title}") for bar in self._handler.snapshot())
+
+    async def wait_for_event(self, *, kind, boss_id, timeout):
+        self.waits.append((kind, boss_id, timeout))
+        event = await self._handler.wait_for_event(kind=kind, boss_id=boss_id, timeout=timeout)
+        return replace(event, bar=replace(event.bar, title=f"Custom {event.bar.title}"))
+
+    def close(self):
+        self.close_count += 1
+        self._unsubscribe()
+        self._handler.close()
+        if self._close_error is not None:
+            raise self._close_error
+
+    def _on_raw(self, raw):
+        if raw.packet_id == self.packets.protocol.binding.BossEventPacket.ID:
+            self.live.append(raw)
+
+
 class ScoreboardTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.bot = Bot("ScoreboardObserver", protocol=2225)
@@ -51,7 +87,7 @@ class ScoreboardTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.bot.close)
 
     def batch(self, *packets):
-        return write_batch(map(self.bot.protocol.encode, packets))
+        return write_batch(packet if isinstance(packet, RawPacket) else self.bot.protocol.encode(packet) for packet in packets)
 
     async def join(self, *before_spawn, after_spawn=(), backend="nethernet", before_connect=None):
         b = self.binding
@@ -80,7 +116,10 @@ class ScoreboardTests(unittest.IsolatedAsyncioTestCase):
                 await self.bot.join_nethernet("http://127.0.0.1:19132", timeout=1)
 
     def configure(self, factory):
-        self.bot = Bot("ScoreboardObserver", protocol=2225, scoreboard_factory=factory)
+        self.configure_bot(scoreboard_factory=factory)
+
+    def configure_bot(self, **options):
+        self.bot = Bot("ScoreboardObserver", protocol=2225, **options)
         self.addAsyncCleanup(self.bot.close)
 
     def check_unavailable(self, message):
@@ -109,6 +148,309 @@ class ScoreboardTests(unittest.IsolatedAsyncioTestCase):
             display_slot_name=slot, objective_name=objective, objective_display_name=f"{objective} points",
             criteria_name="dummy", sort_order=order,
         )
+
+    def test_named_display_options_reject_unknown_values_and_legacy_overlap(self):
+        with self.assertRaisesRegex(TypeError, "must be a mapping"):
+            Bot(display_handlers=[("scoreboard", True)])
+        with self.assertRaisesRegex(ValueError, "unknown display handler"):
+            Bot(display_handlers={"boss_barrs": True})
+        for name in ("scoreboard", "boss_bars"):
+            for invalid in (0, 1, "default", object()):
+                with self.subTest(name=name, invalid=invalid), self.assertRaises(TypeError):
+                    Bot(display_handlers={name: invalid})
+        for legacy, named in ((None, True), (_RecordingScoreboard, None)):
+            with self.subTest(legacy=legacy, named=named), self.assertRaisesRegex(ValueError, "overlap"):
+                Bot(scoreboard_factory=legacy, display_handlers={"scoreboard": named})
+
+    async def test_named_display_options_preserve_each_offline_login_identity(self):
+        displays = {"scoreboard": True, "boss_bars": _RecordingBossBars}
+        player_ids = set()
+        for options, explicit in ((displays, "HudReader"), (dict(reversed(displays.items())), "HudMuted")):
+            for args, expected in (((), "EndPilot"), ((explicit,), explicit)):
+                with self.subTest(name=expected, keys=tuple(options)):
+                    self.bot = Bot(*args, display_handlers=options)
+                    try:
+                        await self.join(backend="raknet")
+                        packet, = (self.bot.protocol.decode(raw) for call in self.transport.send.await_args_list
+                                   for raw in read_batch(call.args[0]) if raw.packet_id == self.binding.LoginPacket.ID)
+                        request = packet.connection_request
+                        size = int.from_bytes(request[:4], "little")
+                        auth = json.loads(request[4:4 + size])
+                        claims = _jwt_claims(auth["Token"].encode())
+                        client = _jwt_claims(request[8 + size:])
+                        player_ids.add(claims["leguuid"])
+                        self.assertEqual((auth["AuthenticationType"], claims["xname"], client["ThirdPartyName"]),
+                                         (2, expected, expected))
+                        self.assertEqual((self.bot.identity.name, str(self.bot.identity.uuid)),
+                                         (expected, claims["leguuid"]))
+                    finally:
+                        await self.bot.close()
+        self.assertEqual(len(player_ids), 4)
+
+    async def test_named_factories_receive_ordered_startup_and_only_future_live_packets(self):
+        scoreboards, bosses = [], []
+
+        def scoreboard(packets, startup):
+            handler = _RecordingScoreboard(packets, startup)
+            scoreboards.append(handler)
+            return handler
+
+        def boss_bars(packets, startup):
+            handler = _RecordingBossBars(packets, startup)
+            bosses.append(handler)
+            return handler
+
+        options = {"scoreboard": scoreboard, "boss_bars": boss_bars}
+        self.configure_bot(display_handlers=options)
+        options.update(scoreboard=None, boss_bars=False)
+        b = self.binding
+        add = b.BossEventPacket(boss_id=8, event_type=b.BossEventUpdateType.ADD, name="Initial", health_percent=0.75,
+                                color=3, overlay=4)
+        rename = b.BossEventPacket(boss_id=8, event_type=b.BossEventUpdateType.UPDATE_NAME, name="Before spawn")
+        progress = b.BossEventPacket(boss_id=8, event_type=b.BossEventUpdateType.UPDATE_PERCENT, health_percent=0.25)
+        display = self.display("sidebar", "board")
+        score = b.SetScorePacket(score_info=[self.fake_score("board", 18, 2)])
+        live_score = b.SetScorePacket(score_info=[self.fake_score("board", 18, 9)])
+        add_raw, score_raw = map(self.bot.protocol.encode, (add, score))
+        add_raw = replace(add_raw, header=add_raw.header | (1 << 10))
+        score_raw = replace(score_raw, header=score_raw.header | (1 << 12))
+        early, score_changes, public_raw = [], [], []
+
+        def observe_spawn(kind):
+            early.append((kind, self.bot.scoreboard, self.bot.boss_bars))
+            self.bot.subscribe_scoreboard(score_changes.append)
+            self.bot.packets.subscribe_raw(public_raw.append)
+
+        unsubscribe = self.bot.subscribe_spawns(observe_spawn)
+        await self.join(add_raw, display, score_raw, add_raw, score_raw, rename,
+                        after_spawn=(progress, live_score), backend="address")
+        (first_scoreboard,), (first_boss,) = scoreboards, bosses
+        self.assertIs(first_scoreboard.packets, self.bot.packets)
+        self.assertIs(first_boss.packets, self.bot.packets)
+        self.assertEqual(first_scoreboard.startup, (self.bot.protocol.encode(display), score_raw, score_raw))
+        self.assertEqual(first_boss.startup, (add_raw, add_raw, self.bot.protocol.encode(rename)))
+        (kind, old_board, old_bars), = early
+        self.assertEqual(kind, "initial")
+        self.assertEqual(old_board.scores_in_slot("sidebar")[0].value, 2)
+        self.assertEqual(old_bars, (BossBar(8, "Custom Before spawn", 0.75, 3, 4),))
+
+        event = await self.bot.wait_for_boss_bar(kind="updated", boss_id=8, timeout=1)
+        self.assertEqual(event, BossBarEvent("updated", BossBar(8, "Custom Before spawn", 0.25, 3, 4)))
+        self.assertEqual(first_boss.waits, [("updated", 8, 1)])
+        await self.deliver()
+        self.assertEqual(first_scoreboard.live, [self.bot.protocol.encode(live_score)])
+        self.assertEqual(first_boss.live, [self.bot.protocol.encode(progress)])
+        self.assertEqual(public_raw[:2], list(map(self.bot.protocol.encode, (progress, live_score))))
+        self.assertEqual(len(score_changes), 1)
+        self.assertEqual(self.bot.scoreboard.scores_in_slot("sidebar")[0].value, 9)
+
+        wait = asyncio.create_task(self.bot.wait_for_boss_bar())
+        await asyncio.sleep(0)
+        await self.bot.close()
+        with self.assertRaises(ConnectionError):
+            await wait
+        unsubscribe()
+        await self.join()
+        self.assertEqual(self.bot.boss_bars, ())
+        self.assertFalse(self.bot.scoreboard.objectives)
+        self.assertIsNot(bosses[1].packets, first_boss.packets)
+        self.assertIsNot(scoreboards[1].packets, first_scoreboard.packets)
+        self.assertEqual(old_board.scores_in_slot("sidebar")[0].value, 2)
+        self.assertEqual(old_bars[0].progress, 0.75)
+        await self.bot.close()
+        self.assertEqual([handler.close_count for handler in (*scoreboards, *bosses)], [1, 1, 1, 1])
+
+    async def test_mixed_legacy_named_and_builtin_handlers(self):
+        for options, scoreboard_enabled, boss_enabled in (
+            ({"display_handlers": {"scoreboard": None, "boss_bars": True}}, False, True),
+            ({"scoreboard_factory": _RecordingScoreboard, "display_handlers": {"boss_bars": False}}, True, False),
+            ({"scoreboard_factory": None, "display_handlers": {"boss_bars": _RecordingBossBars}}, False, True),
+            ({"display_handlers": {"scoreboard": True, "boss_bars": None}}, True, False),
+        ):
+            with self.subTest(options=options):
+                self.configure_bot(**options)
+                with self.assertRaisesRegex(RuntimeError, "player has not joined"):
+                    _ = self.bot.boss_bars
+                b = self.binding
+                boss = b.BossEventPacket(boss_id=8, event_type=b.BossEventUpdateType.ADD, name="Default", health_percent=1)
+                display = self.display("sidebar", "board")
+                await self.join(boss, display, backend="raknet")
+                if scoreboard_enabled:
+                    self.assertEqual(self.bot.scoreboard.display_slots["sidebar"].objective_name, "board")
+                else:
+                    self.check_unavailable("scoreboard is disabled")
+                if boss_enabled:
+                    self.assertEqual(self.bot.boss_bars[0].boss_id, 8)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "boss bars are disabled"):
+                        _ = self.bot.boss_bars
+                    with self.assertRaisesRegex(RuntimeError, "boss bars are disabled"):
+                        await self.bot.wait_for_boss_bar()
+                    raw = asyncio.create_task(self.bot.packets.wait_for_packet(b.BossEventPacket.ID, timeout=1))
+                    await asyncio.sleep(0)
+                    await self.deliver(boss)
+                    self.assertEqual(await raw, self.bot.protocol.encode(boss))
+                await self.bot.swing()
+                self.assertEqual(self.sent_ids()[-1], b.AnimatePacket.ID)
+                await self.bot.close()
+                with self.assertRaisesRegex(RuntimeError, "player has not joined"):
+                    await self.bot.wait_for_boss_bar()
+                self.check_unavailable("player has not joined")
+
+    async def test_custom_boss_factory_can_read_undecoded_startup_packets(self):
+        buffered = []
+
+        def factory(packets, startup):
+            buffered.extend(startup)
+            return _RecordingBossBars(packets, ())
+
+        self.configure_bot(display_handlers={"boss_bars": factory})
+        raw = RawPacket(self.binding.BossEventPacket.ID, b"")
+        await self.join(raw)
+        self.assertEqual(buffered, [raw])
+        self.assertEqual(self.bot.boss_bars, ())
+
+    async def test_later_named_factory_failure_closes_the_first_and_preserves_error(self):
+        first_handlers = []
+        error = ValueError("scoreboard factory failed")
+
+        def boss_bars(packets, startup):
+            cleanup_error = OSError("boss bars cleanup failed") if not first_handlers else None
+            handler = _RecordingBossBars(packets, startup, close_error=cleanup_error)
+            first_handlers.append(handler)
+            return handler
+
+        def scoreboard(packets, startup):
+            if len(first_handlers) == 1:
+                raise error
+            return _RecordingScoreboard(packets, startup)
+
+        self.configure_bot(display_handlers={"scoreboard": scoreboard, "boss_bars": boss_bars})
+        spawned = []
+        self.bot.subscribe_spawns(spawned.append)
+        with self.assertRaises(ValueError) as failure:
+            await self.join()
+        self.assertIs(failure.exception, error)
+        self.assertIn("boss bars cleanup failed", " ".join(error.__notes__))
+        self.transport.close.assert_awaited_once()
+        self.assertEqual(first_handlers[0].close_count, 1)
+        self.assertEqual(spawned, [])
+        await self.join()
+        self.assertEqual(spawned, ["initial"])
+        await self.bot.close()
+        self.assertEqual([handler.close_count for handler in first_handlers], [1, 1])
+
+    async def test_swapped_handler_results_are_rejected_before_spawn_and_can_retry(self):
+        for wrong_name, required in (("boss_bars", "wait_for_event"), ("scoreboard", "subscribe")):
+            with self.subTest(name=wrong_name):
+                invalid, installed, spawns = [], [], []
+                close_error = OSError("rejected handler cleanup failed")
+
+                def boss_bars(packets, startup):
+                    if wrong_name == "boss_bars" and not invalid:
+                        handler = _RecordingScoreboard(packets, startup, close_error=close_error)
+                        invalid.append(handler)
+                    else:
+                        handler = _RecordingBossBars(packets, startup)
+                        installed.append(handler)
+                    return handler
+
+                def scoreboard(packets, startup):
+                    if wrong_name == "scoreboard" and not invalid:
+                        handler = _RecordingBossBars(packets, startup, close_error=close_error)
+                        invalid.append(handler)
+                    else:
+                        handler = _RecordingScoreboard(packets, startup)
+                        installed.append(handler)
+                    return handler
+
+                self.configure_bot(display_handlers={"scoreboard": scoreboard, "boss_bars": boss_bars})
+                self.bot.subscribe_spawns(spawns.append)
+                with self.assertRaisesRegex(TypeError, f"{wrong_name}.*{required}") as error:
+                    await self.join(backend="address")
+                self.assertIn("rejected handler cleanup failed", " ".join(error.exception.__notes__))
+                (rejected,) = invalid
+                self.assertEqual(rejected.close_count, 1)
+                self.assertEqual(len(installed), int(wrong_name == "scoreboard"))
+                self.assertTrue(all(handler.close_count == 1 for handler in installed))
+                self.assertEqual(spawns, [])
+                self.assertIsNone(self.bot.session_end)
+                self.check_unavailable("player has not joined")
+                with self.assertRaisesRegex(RuntimeError, "player has not joined"):
+                    _ = self.bot.boss_bars
+                self.transport.close.assert_awaited_once()
+                await self.join()
+                self.assertEqual(spawns, ["initial"])
+                self.assertFalse(self.bot.scoreboard.objectives)
+                self.assertEqual(self.bot.boss_bars, ())
+                await self.bot.close()
+                self.assertTrue(all(handler.close_count == 1 for handler in (*installed, rejected)))
+
+    async def test_bad_factory_results_do_not_call_handler_methods_or_publish_spawn(self):
+        async def coroutine_factory():
+            self.fail("the coroutine factory result must not be run")
+
+        unfinished = coroutine_factory()
+        self.addCleanup(unfinished.close)
+        invalid = SimpleNamespace(snapshot=Mock(), subscribe=0, close=Mock())
+        async_close = SimpleNamespace(snapshot=Mock(), subscribe=Mock(), close=AsyncMock())
+        for result in (None, unfinished, invalid, async_close):
+            with self.subTest(result=result):
+                self.configure(lambda *_: result)
+                spawns = []
+                self.bot.subscribe_spawns(spawns.append)
+                with self.assertRaisesRegex(TypeError, "scoreboard_factory must synchronously return"):
+                    await self.join()
+                self.assertEqual(spawns, [])
+                self.transport.close.assert_awaited_once()
+                self.check_unavailable("player has not joined")
+        self.assertIsNone(unfinished.cr_frame)
+        invalid.snapshot.assert_not_called()
+        invalid.close.assert_called_once_with()
+        async_close.snapshot.assert_not_called()
+        async_close.subscribe.assert_not_called()
+        async_close.close.assert_not_called()
+
+    async def test_two_names_cannot_adopt_the_same_handler_twice(self):
+        shared = SimpleNamespace(snapshot=Mock(), subscribe=Mock(), wait_for_event=AsyncMock(), close=Mock())
+        self.configure_bot(display_handlers={"scoreboard": lambda *_: shared, "boss_bars": lambda *_: shared})
+        with self.assertRaisesRegex(TypeError, "independent handlers"):
+            await self.join()
+        shared.snapshot.assert_not_called()
+        shared.subscribe.assert_not_called()
+        shared.wait_for_event.assert_not_called()
+        shared.close.assert_called_once_with()
+        self.transport.close.assert_awaited_once()
+
+    async def test_cancellation_at_later_factory_closes_both_handlers_before_spawn(self):
+        for backend in ("nethernet", "address"):
+            with self.subTest(backend=backend):
+                bosses, boards, spawns = [], [], []
+
+                def boss_factory(packets, startup):
+                    handler = _RecordingBossBars(packets, startup)
+                    bosses.append(handler)
+                    return handler
+
+                def score_factory(packets, startup):
+                    handler = _RecordingScoreboard(packets, startup)
+                    if not boards:
+                        asyncio.current_task().cancel("cancelled after assembling both displays")
+                    boards.append(handler)
+                    return handler
+
+                self.configure_bot(display_handlers={"scoreboard": score_factory, "boss_bars": boss_factory})
+                self.bot.subscribe_spawns(spawns.append)
+                with self.assertRaisesRegex(asyncio.CancelledError, "assembling both displays"):
+                    await asyncio.create_task(self.join(backend=backend))
+                self.transport.close.assert_awaited_once()
+                self.assertEqual([bosses[0].close_count, boards[0].close_count], [1, 1])
+                self.assertEqual(spawns, [])
+                self.check_unavailable("player has not joined")
+                await self.join(backend=backend)
+                self.assertEqual(spawns, ["initial"])
+                await self.bot.close()
+                self.assertEqual([handler.close_count for handler in (*bosses, *boards)], [1, 1, 1, 1])
 
     async def test_preserves_pre_spawn_state_in_wire_order_and_resets_on_reconnect(self):
         b = self.binding
