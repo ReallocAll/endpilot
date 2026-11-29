@@ -17,6 +17,7 @@ from endpilot import (
 )
 from endpilot import resource_packs
 from endpilot.protocol import read_batch
+from endpilot.transport._nethernet_http import _NetherNetUnavailable
 
 from test_boss_bars import BatchTransport
 
@@ -905,6 +906,136 @@ class ResourcePackTests(unittest.IsolatedAsyncioTestCase):
                         await pending
                     self.assertIsNone(self.bot.resource_pack_index)
                     self.assertTrue(self.transport.closed and self.transport.outgoing.empty())
+
+    async def test_plugin_pack_handler_survives_reconnect_and_explicit_handler_takes_precedence(self):
+        calls = []
+
+        class Accept:
+            def __bool__(self):
+                return False
+
+            async def __call__(self, offer):
+                calls.append(("default", offer.packs[0].pack_id))
+                return ResourcePackDecision.ACCEPT
+
+        def configure(bot):
+            bot.default_resource_pack_handler = Accept()
+
+        def refuse(offer):
+            calls.append(("explicit", offer.packs[0].pack_id))
+            return ResourcePackDecision.REFUSE
+
+        self.bot.load_plugin(configure)
+        response = self.b.ResourcePackClientResponsePacket
+        data = archive_bytes(_FIRST, b"plugin default")
+        for join, endpoint, handler in (
+            (self.bot.join_nethernet, "http://127.0.0.1:19132", None),
+            (self.bot.join_raknet, "127.0.0.1", refuse),
+            (self.bot.join_raknet, "127.0.0.1", None),
+            (self.bot.join_address, "raknet://127.0.0.1:19132", None),
+            (self.bot.join_transport, None, None),
+        ):
+            with self.subTest(join=join.__name__, explicit=handler is not None):
+                self.transport = self.make_transport(self.bot)
+                options = {"timeout": 2, "on_resource_packs": handler}
+                if endpoint is None:
+                    endpoint = self.transport
+                    options["server_address"] = "127.0.0.1:19132"
+                with (
+                    patch("endpilot.transport.nethernet.connect", return_value=self.transport),
+                    patch("endpilot.transport.raknet.connect", return_value=self.transport),
+                ):
+                    pending = asyncio.create_task(join(endpoint, **options))
+                    self.transport.deliver(self.info((_FIRST,), required=handler is None))
+                    reply = (await self.outgoing()).response
+                    if handler is None:
+                        self.assertEqual(reply.downloading_packs, [f"{_FIRST}_1.0.0"])
+                        await self.deliver_complete_archive(_FIRST, data)
+                        self.assertIsInstance((await self.outgoing()).response, response.DownloadingFinished)
+                        self.transport.deliver(self.stack(_FIRST, required=True))
+                    else:
+                        self.assertIsInstance(reply, response.Cancel)
+                        self.transport.deliver(self.stack())
+                    self.assertIsInstance((await self.outgoing()).response, response.ResourcePackStackFinished)
+                    self.start_game()
+                    await pending
+                if handler is None:
+                    self.assertEqual(self.bot.resource_pack_index.read(_MARKER), b"plugin default")
+                else:
+                    self.assertEqual(self.bot.resource_pack_index.packs, ())
+                await self.bot.close()
+                self.assertTrue(self.transport.closed)
+        self.assertEqual(calls, [(handler, _FIRST) for handler in
+                                 ("default", "explicit", "default", "default", "default")])
+
+    async def test_inflight_join_keeps_original_handler_through_fallback_and_failure(self):
+        entered = asyncio.Event()
+        resume = asyncio.Event()
+        calls = []
+        failure = LookupError("policy fixture failed")
+
+        async def no_nethernet(url, **kwargs):
+            if url.startswith("https://"):
+                entered.set()
+                await resume.wait()
+            raise _NetherNetUnavailable(ConnectionError("fixture has no NetherNet endpoint"))
+
+        def original(offer):
+            calls.append("original")
+            raise failure
+
+        def replacement(offer):
+            calls.append("replacement")
+            return ResourcePackDecision.REFUSE
+
+        self.bot.default_resource_pack_handler = original
+        self.transport.deliver(self.info((_FIRST,), required=True))
+        authority = "127.0.0.1:19132"
+        with (
+            patch("endpilot.transport.nethernet.connect", side_effect=no_nethernet) as nethernet,
+            patch("endpilot.transport.raknet.connect", return_value=self.transport) as raknet,
+        ):
+            pending = asyncio.create_task(self.bot.join_address(authority, timeout=2))
+            async with asyncio.timeout(1):
+                await entered.wait()
+            self.bot.default_resource_pack_handler = replacement
+            resume.set()
+            with self.assertRaises(LookupError) as caught:
+                await pending
+            self.assertIs(caught.exception, failure)
+            self.assertEqual([call.args[0] for call in nethernet.await_args_list],
+                             [f"https://{authority}", f"http://{authority}"])
+            raknet.assert_awaited_once_with("127.0.0.1", 19132)
+        self.assertTrue(self.transport.closed and self.transport.outgoing.empty())
+        self.assertIsNone(self.bot.resource_pack_index)
+        self.transport = self.make_transport(self.bot)
+        pending = asyncio.create_task(self.join())
+        self.transport.deliver(self.info((_FIRST,)))
+        response = self.b.ResourcePackClientResponsePacket
+        self.assertIsInstance((await self.outgoing()).response, response.Cancel)
+        self.transport.deliver(self.stack())
+        self.assertIsInstance((await self.outgoing()).response, response.ResourcePackStackFinished)
+        self.start_game()
+        await pending
+        self.assertEqual(calls, ["original", "replacement"])
+
+    async def test_cleared_policy_and_other_bot_keep_required_offer_refusal(self):
+        def accept(offer):
+            self.fail("the pack handler belongs to a different bot or was cleared")
+
+        self.bot.default_resource_pack_handler = accept
+        other = Bot("PackFixtureOther")
+        self.addAsyncCleanup(other.close)
+        for bot in (other, self.bot):
+            if bot is self.bot:
+                bot.default_resource_pack_handler = None
+            transport = self.make_transport(bot)
+            transport.deliver(self.info((_FIRST,), required=True), self.b.DisconnectPacket())
+            with self.assertRaises(LoginRefused):
+                await bot.join_transport(transport, server_address="127.0.0.1:19132", timeout=2)
+            self.assertIsInstance(transport.outgoing.get_nowait().response,
+                                  self.b.ResourcePackClientResponsePacket.Cancel)
+            self.assertTrue(transport.closed and transport.outgoing.empty())
 
     async def test_default_refusal_records_server_disconnect_instead_of_completion(self):
         pending = asyncio.create_task(self.join())

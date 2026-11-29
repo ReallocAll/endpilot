@@ -185,6 +185,7 @@ class Bot:
         self.protocol = Protocol(DEFAULT_PROTOCOL if protocol is None else protocol)
         self._auto_respawn = auto_respawn
         self._plugins: dict[int, Callable[["Bot"], object]] = {}
+        self._default_resource_pack_handler: PackDecisionHandler | None = None
         self._spawn_observers: dict[object, Callable[[Literal["initial", "respawn"]], None]] = {}
         self._input_source = input_source
         self._on_input_sent = on_input_sent
@@ -269,6 +270,17 @@ class Bot:
         except BaseException:
             del self._plugins[key]
             raise
+
+    @property
+    def default_resource_pack_handler(self) -> PackDecisionHandler | None:
+        """Return this Bot's resource-pack handler for joins without an explicit handler."""
+        return self._default_resource_pack_handler
+
+    @default_resource_pack_handler.setter
+    def default_resource_pack_handler(self, handler: PackDecisionHandler | None) -> None:
+        if handler is not None and not callable(handler):
+            raise TypeError("default_resource_pack_handler must be callable or None")
+        self._default_resource_pack_handler = handler
 
     @property
     def identity(self) -> OfflineIdentity | _OnlineIdentity:
@@ -451,6 +463,7 @@ class Bot:
         self, connect, *endpoint, timeout: float, credential_provider: BedrockCredentialProvider | None,
         chunk_radius: int, locale: str, load_announced_terrain: bool = False,
         terrain_storage: TerrainStorage | None = None, _track_join: bool = False,
+        on_resource_packs: PackDecisionHandler | None = None,
         on_world_start: Callable[[WorldStart], bool | None] | None = None,
         raknet_connection_timeout_ms: int | None = None,
         _supplied_transport: MessageTransport | None = None, **kwargs,
@@ -465,6 +478,8 @@ class Bot:
             kwargs["raknet_connection_timeout_ms"] = raknet_connection_timeout_ms
         protocol = None if self._auto_protocol else self.protocol
         _validate_join(protocol, chunk_radius, locale, timeout, online=credential_provider is not None)
+        if on_resource_packs is None:
+            on_resource_packs = self.default_resource_pack_handler
         self._session_end_state = None
         clock = ClientClock()
         self._clock = clock
@@ -519,7 +534,7 @@ class Bot:
                     raise ConnectionError("player closed while joining")
             session = await connect(
                 *endpoint, identity, protocol, timeout, clock=clock, chunk_radius=chunk_radius, locale=locale,
-                **kwargs,
+                on_resource_packs=on_resource_packs, **kwargs,
             )
             if self._clock is not clock:
                 error = ConnectionError("player closed while joining")

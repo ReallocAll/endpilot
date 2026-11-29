@@ -241,11 +241,22 @@ observations.
 
 ## Accept server resource packs
 
-Either join method accepts an `on_resource_packs` callback. For a nonempty
+Each Bot join method accepts an `on_resource_packs` callback. For a nonempty
 offer, the callback receives the required flag and each pack's UUID, version,
 advertised size, server-selected `subpack_name`, and `encrypted`, `has_scripts`,
-and `is_addon` flags. It can return directly or await a decision. In this
-example, the server offers a pack containing `texts/en_US.lang`.
+and `is_addon` flags. It can return directly or await a decision.
+
+Set `bot.default_resource_pack_handler` to a callback to reuse it across
+reconnects. A synchronous plugin can set this attribute when installed with
+`bot.load_plugin()`. Each join uses its explicit `on_resource_packs` when
+provided with a non-`None` value. Otherwise it uses the Bot's default when
+the join coroutine begins. The selected callback applies to every transport
+candidate in that join. Later assignments apply to subsequent joins. The
+default is per Bot. Assign `None` to restore the standard behavior. Assigning
+a non-callable value other than `None` raises `TypeError` and keeps the prior
+setting.
+
+In this example, the server offers a pack containing `texts/en_US.lang`.
 
 ```python
 import asyncio

@@ -8,6 +8,26 @@ from endpilot import Bot
 
 
 class PlayerPluginTests(unittest.TestCase):
+    def test_resource_pack_handler_is_per_bot_and_invalid_assignment_preserves_it(self):
+        bot, other = Bot(), Bot()
+        self.assertIsNone(bot.default_resource_pack_handler)
+
+        def decide(offer):
+            self.fail("assigning a resource-pack handler should not run it")
+
+        def configure(player):
+            player.default_resource_pack_handler = decide
+
+        bot.load_plugin(configure)
+        self.assertIs(bot.default_resource_pack_handler, decide)
+        self.assertIsNone(other.default_resource_pack_handler)
+        for invalid in (False, 1, "accept", object()):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(TypeError, "callable or None"):
+                bot.default_resource_pack_handler = invalid
+            self.assertIs(bot.default_resource_pack_handler, decide)
+        bot.default_resource_pack_handler = None
+        self.assertIsNone(bot.default_resource_pack_handler)
+
     def test_identity_and_lifetime_are_per_bot(self):
         first_bot, second_bot = Bot(), Bot()
         calls = []
