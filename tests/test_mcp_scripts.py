@@ -76,6 +76,101 @@ async def main(bot):
         self.assertEqual(final["state"], "succeeded", final)
         self.assertEqual(final["result"], [-0.25, 0.75])
 
+    async def test_position_observation_returns_one_detached_snapshot(self):
+        await self.bot.close()
+        scheduled = test_scheduled_input.ScheduledInputTests()
+        wire = await scheduled.join(self.bot)
+        run = await self.start("""
+import asyncio
+
+async def main(bot):
+    assert bot.position_observation is None
+    try:
+        bot.position_observation = None
+    except AttributeError:
+        pass
+    else:
+        raise AssertionError("position observation should be read-only")
+    print("waiting for the first report")
+    await bot.wait_for_position_sync()
+    original = bot.position_observation
+    print("first report read")
+    while (updated := bot.position_observation).sequence == original.sequence:
+        await asyncio.sleep(0)
+    return [original, updated]
+""")
+        await self.wait_for(run, lambda result: "waiting for the first report" in self.text(result))
+        scheduled.teleport(wire, (0.5, 101.5, 0.5))
+        await self.wait_for(run, lambda result: "first report read" in self.text(result))
+        b = self.bot.protocol.binding
+        await scheduled.observe(self.bot, wire, b.ServerPlayerPostMovePositionPacket(pos=b.Vec3(x=2.5, y=101.5, z=0.5)))
+        final = await self.completed(run)
+        self.assertEqual(final["state"], "succeeded", final)
+        self.assertEqual(final["result"], [
+            {"position": [0.5, 101.5, 0.5], "source": "MovePlayer", "sequence": 1},
+            {"position": [2.5, 101.5, 0.5], "source": "ServerPlayerPostMovePosition", "sequence": 2},
+        ])
+
+    async def test_look_at_and_wait_preserves_tick_none_timeout_and_cancellation(self):
+        await self.bot.close()
+        clock = test_scheduled_input.ManualClock()
+        with clock.patch_scheduler():
+            wire = await test_scheduled_input.ScheduledInputTests().join(self.bot, position=(0.5, 101.62, 0.5))
+            await self.bot.wait_for_position_sync()
+            gate = asyncio.Event()
+            wire.before_send = gate.wait
+            try:
+                run = await self.start("""
+import asyncio
+
+async def main(bot):
+    x, y, z = await bot.wait_for_position_sync()
+    first = asyncio.create_task(bot.look_at_and_wait((x + 2, y, z), timeout=None))
+    while tuple(bot.rotation) != (0, -90):
+        await asyncio.sleep(0)
+    await bot.set_rotation(0, -45)
+    superseded = await first
+
+    try:
+        await bot.look_at_and_wait((x, y, z + 2), timeout=0)
+    except TimeoutError as error:
+        timed_out = type(error).__name__
+    else:
+        raise AssertionError("the look unexpectedly completed without a frame")
+    assert tuple(bot.rotation) == (0, 0)
+
+    pending = asyncio.create_task(bot.look_at_and_wait((x - 2, y, z), timeout=None))
+    while tuple(bot.rotation) != (0, 90):
+        await asyncio.sleep(0)
+    pending.cancel("worker cancelled look")
+    try:
+        await pending
+    except asyncio.CancelledError as error:
+        cancelled = [type(error).__name__, str(error)]
+    else:
+        raise AssertionError("the cancelled look unexpectedly returned")
+    assert tuple(bot.rotation) == (0, 90)
+
+    tick = await bot.look_at_and_wait((x + 2, y - 2, z), timeout=5)
+    return dict(superseded=superseded, timed_out=timed_out, cancelled=cancelled, tick=tick)
+""")
+                await self.wait_for(run, lambda _: self.bot.rotation == (45, -90))
+                await clock.wake_at(50)
+                self.assertEqual(wire.sent, [])
+                self.assertEqual((await self.scripts.observe_script(run))["state"], "running")
+                gate.set()
+                final = await self.completed(run)
+                frame, = wire.sent
+                self.assertEqual((frame.rot.x, frame.rot.y), (45, -90))
+                self.assertEqual(final["state"], "succeeded", final)
+                self.assertEqual(final["result"], {
+                    "superseded": None, "timed_out": "TimeoutError",
+                    "cancelled": ["CancelledError", "worker cancelled look"], "tick": frame.client_tick,
+                })
+            finally:
+                gate.set()
+                await self.bot.close()
+
     async def test_queries_actions_and_streams_use_the_resident_connection(self):
         await self.update_block((1, 100, 2), 42)
         await self.update_block((1, 100, 3), 8)

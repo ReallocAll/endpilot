@@ -70,7 +70,8 @@ _MEMBERS = {
         "property": """
             active_dimension_change is_changing_dimension boss_bars world_time weather world_rules
             world_difficulty world_hardcore world_spawn player_id spawn_chunk_radius
-            requested_chunk_radius accepted_chunk_radius published_chunk_bounds position movement_state manual_move_vector
+            requested_chunk_radius accepted_chunk_radius published_chunk_bounds position position_observation
+            movement_state manual_move_vector
             rotation is_swimming dimension_bounds is_sleeping sleeping_bed player_respawn_point
             held_item inventory_slots armor_slots offhand_item last_cursor_observation open_window container_slots
             furnace_progress brewing_progress mining_target health hunger experience_level vitals abilities
@@ -87,7 +88,7 @@ _MEMBERS = {
             wait_ticks wait_for_dimension_change wait_for_world_time_update wait_for_weather_update
             wait_for_world_rules_update wait_for_sound wait_for_particle wait_for_block_event
             request_chunk_radius wait_for_chunk_radius_update
-            set_gliding set_crawling set_move_vector move_to wait_for_position_sync set_rotation look_at
+            set_gliding set_crawling set_move_vector move_to wait_for_position_sync set_rotation look_at look_at_and_wait
             walk_forward walk_backward strafe_left strafe_right walk_forward_left walk_forward_right
             walk_backward_left walk_backward_right set_sneaking set_sprinting set_flying fly_to set_swimming
             jump jump_forward jump_backward jump_left jump_right jump_forward_left jump_forward_right
@@ -142,7 +143,7 @@ _RECORDS = {
     "harvest": "HarvestTool HarvestToolAcquisition HarvestToolChest",
     "inventory": "CursorObservation HeldItemStack HeldItemSnapshot InventorySlotChange",
     "item_use": "ItemConsumption",
-    "movement": "BlockApproach FlightResult MovementState",
+    "movement": "BlockApproach FlightResult MovementState PositionObservation",
     "navigation": "NavigationPlan NavigationResult BlockFaceMatch BlockInteractionMatch BlockPlacementMatch",
     "placement": "PlacementResult PlacementInventoryChange EntityPlacementResult BoatPlacementResult",
     "player_state": "PlayerVitals PlayerEffect PlayerAbilities DeathEvent",
