@@ -3128,9 +3128,11 @@ class Bot:
 
         On protocol 2225, Creative and Survival use the same item, face,
         surface, and clearance rules for the supported spawn eggs below.
-        Other Creative placements use face ``1``. Armor stands need stone
-        with observed clearance. End crystals need obsidian or bedrock with
-        the same clearance. Creative supports all 22 boats and rafts on
+        Other Creative placements use face ``1``. Armor stands use dry
+        stone tops with observed clearance. In Survival on protocol 2225,
+        they also accept dry oak plank and dirt tops.
+        End crystals need obsidian or bedrock with the same clearance.
+        Creative supports all 22 boats and rafts on
         source water, and plain, chest, and hopper minecarts on ordinary
         straight ``minecraft:rail`` with ``rail_direction=0``.
         Completion observes a matching initial spawn and a full 36-slot main

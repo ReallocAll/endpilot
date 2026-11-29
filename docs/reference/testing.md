@@ -314,8 +314,10 @@ precondition before submission. The face must be an integer from `0` through
 
 On protocol 2225, Creative and Survival share the spawn egg mappings, faces,
 surfaces, and clearance described below. Other Creative items use face `1`.
-Armor stands use a `minecraft:stone` top face, and end crystals use obsidian
-or bedrock with observed clearance. All 22 watercraft listed below use
+Armor stands use a dry `minecraft:stone` top face with observed clearance.
+On protocol 2225, Survival armor stands also use dry `minecraft:oak_planks`
+and `minecraft:dirt` tops. End crystals use obsidian or bedrock with
+observed clearance. All 22 watercraft listed below use
 source water. Plain, chest, and hopper minecarts use ordinary straight
 `minecraft:rail` with `rail_direction=0` in Creative. Survival supports the
 broader set of rail surfaces listed in the table.
@@ -327,7 +329,7 @@ broader set of rail surfaces listed in the table.
 | `minecraft:minecart` | Ordinary, powered, activator, or inactive detector rail | `(0.5, 0.125, 0.5)` | `minecraft:minecart` |
 | `minecraft:chest_minecart` | Ordinary, powered, activator, or inactive detector rail | `(0.5, 0.125, 0.5)` | `minecraft:chest_minecart` |
 | `minecraft:hopper_minecart` | Ordinary, powered, activator, or inactive detector rail | `(0.5, 0.125, 0.5)` | `minecraft:hopper_minecart` |
-| `minecraft:armor_stand` | Stone with clearance | `(0.5, 1.0, 0.5)` | `minecraft:armor_stand` |
+| `minecraft:armor_stand` | Dry stone top with clearance. Survival on protocol 2225 also accepts dry oak planks and dirt tops. | `(0.5, 1.0, 0.5)` | `minecraft:armor_stand` |
 | `minecraft:end_crystal` | Obsidian or bedrock with clearance | `(0.5, 1.0, 0.5)` | `minecraft:ender_crystal` |
 | `minecraft:cow_spawn_egg` | Spawn egg surfaces below | Face center | `minecraft:cow` |
 | `minecraft:pig_spawn_egg` | Spawn egg surfaces below | Face center | `minecraft:pig` |

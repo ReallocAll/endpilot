@@ -30,6 +30,7 @@ SUPPORT, TARGET = (4, 90, 7), (4, 91, 7)
 SUPPORT_ID, PLACED_ID = 776, 777
 FURNACE_ITEM_STATE, FURNACE_PLACED_STATE = 3463497305, 4038254352
 STONE, SHORT_GRASS = 2150698529, 2827903781
+DIRT, OAK_PLANKS = 2186211206, 1921718966
 
 
 class _PlacementHarness(unittest.IsolatedAsyncioTestCase):
@@ -1064,6 +1065,51 @@ class EntityPlacementTests(_EntityPlacementHarness):
         await self.deliver(self.spawn(-69, position=(x + 0.5 + 1 / 2048, y + 1.0, z + 0.5), actor_type=actor_type))
         await self.deliver(self.spawn(-70, position=position, actor_type=actor_type), self.boat_slot(0))
         self.assert_entity_placement_completed(await pending, EntitySpawn(-70, 70, actor_type, position))
+
+    async def test_survival_armor_stand_building_surfaces_require_a_fresh_center_spawn(self):
+        x, y, z = SUPPORT
+        upper = (x, y + 2, z)
+        center = (x + 0.5, y + 1.0, z + 0.5)
+        actor_type = "minecraft:armor_stand"
+        await self.deliver(self.registry_packet(actor_type), self.block(upper),
+                           *(self.block(cell, layer=1) for cell in (SUPPORT, TARGET, upper)))
+        for surface, old_id in ((OAK_PLANKS, -210), (DIRT, -220)):
+            with self.subTest(surface=surface):
+                self.wire.sent.clear()
+                self.completions.clear()
+                existing = self.spawn(old_id, position=center, actor_type=actor_type)
+                await self.deliver(self.block(SUPPORT, surface), self.boat_slot(1), existing)
+                await self.assert_entity_placement_rejected(face=5)
+                pending = await self.arm_entity(surface=surface, click_height=1.0)
+                await self.deliver(
+                    self.b.RemoveActorPacket(entity_id=old_id), existing, self.boat_slot(0),
+                    self.spawn(old_id - 1, position=(center[0] + 1 / 2048, center[1], center[2]), actor_type=actor_type),
+                )
+                self.assertFalse(pending.done())
+                new_id = old_id - 2
+                await self.deliver(self.spawn(new_id, position=center, actor_type=actor_type))
+                self.assert_entity_placement_completed(await pending, EntitySpawn(new_id, -new_id, actor_type, center))
+
+    async def test_armor_stand_building_surfaces_reject_obstructions_water_and_older_protocols(self):
+        x, y, z = SUPPORT
+        upper = (x, y + 2, z)
+        await self.deliver(self.registry_packet("minecraft:armor_stand"), self.boat_slot(1), self.block(upper),
+                           *(self.block(cell, layer=1) for cell in (SUPPORT, TARGET, upper)))
+        for surface, blocked_cell in ((OAK_PLANKS, upper), (DIRT, TARGET)):
+            with self.subTest(surface=surface):
+                await self.deliver(self.block(SUPPORT, surface), self.block(blocked_cell, STONE))
+                await self.assert_entity_placement_rejected()
+                await self.deliver(self.block(blocked_cell), self.block(SUPPORT, WATER, layer=1))
+                await self.assert_entity_placement_rejected()
+                await self.deliver(self.block(SUPPORT, layer=1))
+                with patch.object(self.bot.protocol, "number", 2193):
+                    await self.assert_entity_placement_rejected()
+        for other in ("minecraft:coarse_dirt", "minecraft:spruce_planks"):
+            with self.subTest(other=other):
+                _, runtime_id = lookup_vanilla_block_state(vanilla_state_tag(other, {}))
+                await self.deliver(self.block(SUPPORT, runtime_id))
+                self.assertEqual(self.bot.observed_block_state(SUPPORT).name, other)
+                await self.assert_entity_placement_rejected()
 
     async def test_end_crystal_requires_a_supported_surface_and_an_exact_spawn(self):
         obsidian = 2781850042
@@ -2138,6 +2184,16 @@ class CreativeEntityPlacementTests(_EntityPlacementHarness):
         with patch.object(self.bot.protocol, "number", 2193):
             self.assert_partial(await self.place(), "precondition_failed", submitted=False)
         self.assertEqual(self.wire.sent, [])
+        self.assert_creative_cleanup()
+
+    async def test_creative_armor_stand_building_surfaces_are_rejected_before_sending(self):
+        await self.prepare("minecraft:armor_stand")
+        for surface in (OAK_PLANKS, DIRT):
+            with self.subTest(surface=surface):
+                await self.deliver(self.block(SUPPORT, surface))
+                self.assert_partial(await self.place(), "precondition_failed", submitted=False)
+        self.assertEqual(self.wire.sent, [])
+        self.assertEqual(self.creative_completions, [])
         self.assert_creative_cleanup()
 
     async def test_creative_villager_egg_keeps_side_geometry_and_actor_alias(self):

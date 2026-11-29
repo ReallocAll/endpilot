@@ -741,6 +741,8 @@ async def observe_entity_placement[Result: EntityPlacementResult](
             elif item_name == "minecraft:armor_stand":
                 actor_type = "minecraft:armor_stand"
                 supported_blocks = ("minecraft:stone",)
+                if not in_creative and packets.protocol.number == 2225:
+                    supported_blocks += ("minecraft:oak_planks", "minecraft:dirt")
             elif item_name == "minecraft:end_crystal":
                 actor_type = "minecraft:ender_crystal"
                 supported_blocks = ("minecraft:obsidian", "minecraft:bedrock")
