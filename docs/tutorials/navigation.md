@@ -260,6 +260,15 @@ the call returns `None`: reacquire the target instead of interacting.
 The operation uses the ordinary input stream and does not inject a movement
 frame. Timeout (15 seconds by default) raises `TimeoutError`.
 
+Both `look_at_and_wait(point)` and `set_rotation_and_wait(pitch, yaw)` accept
+`max_step=(pitch_step, yaw_step)` in positive finite degrees per submitted
+input frame. A turn raises `ValueError` if the limit prevents progress at
+protocol angle precision. The turn follows the shortest yaw arc and takes the
+negative direction for an exact 180-degree tie. A point aim resolves its target
+angles once using the selected source. Omit `max_step` to aim in a single
+submitted frame. Cancellation or timeout ends a gradual turn at its last
+submitted aim.
+
 The [chest approach example](../../examples/approach_chest.py) uses the
 `approach_block()` shortcut and opens the chest from the selected face. For
 window lifecycle and item transfers, see [Work with containers](containers.md).

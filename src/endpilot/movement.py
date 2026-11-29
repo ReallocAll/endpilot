@@ -8,6 +8,7 @@ from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from itertools import islice
+from struct import pack, unpack
 from time import perf_counter_ns
 from typing import Literal
 
@@ -100,6 +101,93 @@ def _matches_landing(landing: _Landing, tick: int, pos) -> bool:
     submitted_tick, feet_y, columns = landing
     return (tick >= submitted_tick and abs(float(pos.y) - (feet_y + 1.62)) <= 0.05
             and _block_column(pos.x, pos.z) in columns)
+
+
+def _finite_rotation(pitch: float, yaw: float) -> tuple[float, float]:
+    pitch, yaw = float(pitch), float(yaw)
+    if not math.isfinite(pitch) or not math.isfinite(yaw):
+        raise ValueError("pitch and yaw must be finite")
+    return pitch, yaw
+
+
+def _look_steps(max_step: tuple[float, float] | None) -> tuple[float, float] | None:
+    if max_step is None:
+        return None
+    try:
+        if isinstance(max_step, (str, bytes)):
+            raise ValueError
+        pitch, yaw = map(float, max_step)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError("max_step must contain two positive finite steps") from error
+    if not (math.isfinite(pitch) and math.isfinite(yaw) and pitch > 0 and yaw > 0):
+        raise ValueError("max_step must contain two positive finite steps")
+    return pitch, yaw
+
+
+def _wire_angle(angle: float) -> float:
+    try:
+        rounded, = unpack("<f", pack("<f", angle))
+    except OverflowError as error:
+        raise ValueError("rotation exceeds the protocol angle range") from error
+    if not math.isfinite(rounded):
+        raise ValueError("rotation exceeds the protocol angle range")
+    return rounded
+
+
+def _wrap_yaw(angle: float) -> float:
+    wrapped = math.remainder(angle, 360.0)
+    return -180.0 if wrapped == 180.0 else wrapped
+
+
+def _adjacent_wire_angle(angle: float, direction: float) -> float:
+    if angle == 0:
+        bits = 1 if direction > 0 else 0x80000001
+    else:
+        bits, = unpack("<I", pack("<f", angle))
+        bits += 1 if (angle > 0) == (direction > 0) else -1
+    result, = unpack("<f", pack("<I", bits))
+    return result
+
+
+def _step_wire_angle(start: float, target: float, limit: float, *, axis: Literal["pitch", "yaw"]) -> float:
+    current, end = _wire_angle(start), _wire_angle(target)
+    wrap = axis == "yaw"
+    if wrap:
+        current = _wrap_yaw(current)
+    delta = _wrap_yaw(_wrap_yaw(end) - current) if wrap else end - current
+    if abs(delta) <= limit:
+        return target
+
+    direction = math.copysign(1.0, delta)
+    bound = current + direction * limit
+    rounded = _wire_angle(_wrap_yaw(bound) if wrap else bound)
+    candidate = _wrap_yaw(rounded) if wrap else rounded
+    advance = _wrap_yaw(candidate - current) if wrap else candidate - current
+    if abs(advance) > limit:
+        # Nearest float32 rounded past the cap. Use its neighbor toward the start.
+        candidate = _adjacent_wire_angle(candidate, -direction)
+        if wrap:
+            candidate = _wrap_yaw(candidate)
+        advance = _wrap_yaw(candidate - current) if wrap else candidate - current
+    if not 0 < direction * advance <= limit:
+        raise ValueError(f"max_step cannot advance {axis} at protocol precision")
+    return candidate
+
+
+@dataclass(frozen=True, slots=True)
+class _LookSubmission:
+    waiter: asyncio.Future[int | None]
+    target: tuple[float, float]
+    max_step: tuple[float, float] | None
+
+    def step(self, rotation: tuple[float, float]) -> tuple[float, float]:
+        if self.max_step is None:
+            return self.target
+        pitch, yaw = rotation
+        target_pitch, target_yaw = self.target
+        pitch_step, yaw_step = self.max_step
+        return (_step_wire_angle(pitch, target_pitch, pitch_step, axis="pitch"),
+                _step_wire_angle(yaw, target_yaw, yaw_step, axis="yaw"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -295,7 +383,9 @@ class Movement:
         self._movement_speed = 0.1 if movement_speed is None else movement_speed
         self._observed_sprint_speed_at = None
         self._rotation = (0.0, 0.0)  # pitch, yaw in degrees
-        self._look_submission: asyncio.Future[int | None] | None = None
+        self._last_submitted_rotation: tuple[float, float] | None = None
+        self._sending_rotation: tuple[float, float] | None = None
+        self._look_submission: _LookSubmission | None = None
         self._ray_pose_current = False
         self._observed_feet_ride_epoch: int | None = None
         self._tick = 1
@@ -379,6 +469,8 @@ class Movement:
         self._pose_intents.clear()
         self._pose_candidate = None
         self._pose_generation += 1
+        self._last_submitted_rotation = None
+        self._sending_rotation = None
 
     def _finish_jump(self) -> None:
         self._jump_floor_y = None
@@ -566,6 +658,8 @@ class Movement:
                 pitch, yaw = float(packet.rot.x), float(packet.rot.y)
                 if math.isfinite(pitch) and math.isfinite(yaw):
                     self._set_facing(pitch, yaw)
+                    self._last_submitted_rotation = None
+                    self._sending_rotation = None
                 self._teleport_pending = self._tick
                 self._swim_epoch += 1
                 self._swim_submitted = None
@@ -885,19 +979,23 @@ class Movement:
         return self._rotation
 
     def _finish_look(self, tick: int | None = None) -> None:
-        waiter, self._look_submission = self._look_submission, None
-        if waiter is not None and not waiter.done():
-            waiter.set_result(tick)
+        look, self._look_submission = self._look_submission, None
+        if look is not None and not look.waiter.done():
+            look.waiter.set_result(tick)
 
     def _set_facing(self, pitch: float, yaw: float) -> None:
         self._finish_look()
         self._rotation = (pitch, yaw)
 
     def set_rotation(self, pitch: float, yaw: float) -> None:
-        pitch, yaw = float(pitch), float(yaw)
-        if not math.isfinite(pitch) or not math.isfinite(yaw):
-            raise ValueError("pitch and yaw must be finite")
-        self._set_facing(pitch, yaw)
+        self._set_facing(*_finite_rotation(pitch, yaw))
+
+    async def set_rotation_and_wait(
+        self, pitch: float, yaw: float, *, max_step: tuple[float, float] | None = None,
+        timeout: float | None = 15,
+    ) -> int | None:
+        target = _finite_rotation(pitch, yaw)
+        return await self._wait_for_facing(lambda: target, max_step, timeout)
 
     async def look_at(
         self, target: tuple[float, float, float], *, origin: tuple[float, float, float] | None = None,
@@ -910,18 +1008,40 @@ class Movement:
     async def look_at_and_wait(
         self, target: tuple[float, float, float], *, timeout: float | None = 15,
         origin: tuple[float, float, float] | None = None,
+        max_step: tuple[float, float] | None = None,
     ) -> int | None:
         """Return the submitted input tick, or None if another action superseded the aim."""
+        return await self._wait_for_facing(lambda: self._rotation_towards(target, origin), max_step, timeout)
+
+    async def _wait_for_facing(
+        self, resolve: Callable[[], tuple[float, float]], max_step: tuple[float, float] | None, timeout: float | None,
+    ) -> int | None:
         ticker = self._ticker
         if ticker is None:
             raise RuntimeError("movement has not started")
+        limits = _look_steps(max_step)
         async with asyncio.timeout(timeout):
             self._require_input()
             if self._input_position is None:
                 await self.wait_for_position_sync(timeout=None)
             self._require_input()
-            self._aim_at(target, origin)
-            waiter = self._look_submission = asyncio.get_running_loop().create_future()
+            target = _finite_rotation(*resolve())
+            waiter = asyncio.get_running_loop().create_future()
+            look = _LookSubmission(waiter, target, limits)
+            if limits is None:
+                self._set_facing(*target)
+            else:
+                start = self._last_submitted_rotation or self._rotation
+                if self._sending_rotation is None:
+                    look.step(start)
+                else:
+                    # The next frame will use the in-flight facing only if the send succeeds.
+                    try:
+                        look.step(self._sending_rotation)
+                    except ValueError:
+                        look.step(start)
+                self._finish_look()
+            self._look_submission = look
             try:
                 await asyncio.wait((waiter, ticker), return_when=asyncio.FIRST_COMPLETED)
                 if waiter.done():
@@ -930,19 +1050,27 @@ class Movement:
                     ticker.result()
                 raise ConnectionError("movement input stopped")
             finally:
-                if self._look_submission is waiter:
+                if self._look_submission is look:
                     self._look_submission = None
-                waiter.cancel()
+                if waiter.done() and not waiter.cancelled():
+                    waiter.exception()  # A precision failure can race with caller cancellation.
+                else:
+                    waiter.cancel()
 
     def _aim_at(
         self, target: tuple[float, float, float], origin: tuple[float, float, float] | None = None,
+    ) -> tuple[float, float]:
+        self.set_rotation(*self._rotation_towards(target, origin))
+        return self._rotation
+
+    def _rotation_towards(
+        self, target: tuple[float, float, float], origin: tuple[float, float, float] | None,
     ) -> tuple[float, float]:
         x, y, z = self._input_position if origin is None else origin
         dx, dy, dz = (target[0] - x, target[1] - y, target[2] - z)
         yaw = math.degrees(math.atan2(-dx, dz))
         pitch = math.degrees(-math.atan2(dy, math.hypot(dx, dz)))
-        self.set_rotation(pitch, yaw)
-        return self._rotation
+        return pitch, yaw
 
     async def _send_input(self, forward: bool, item_use_transaction=None, block_actions=(),
                           sneak_changed: bool = False, jump_pressed: bool = False,
@@ -990,8 +1118,18 @@ class Movement:
         jump_velocity = self._jump_velocity
         sprint_jump_extra = self._sprint_jump_extra
         glide_press = pose_action == "START_GLIDING"
-        pitch, yaw = self._rotation
+        previous_rotation = self._rotation
         look = self._look_submission
+        rotation = previous_rotation
+        if look is not None:
+            try:
+                rotation = look.step(self._last_submitted_rotation or previous_rotation)
+            except ValueError as error:
+                # End only the turn. Regular input continues at the current facing.
+                self._look_submission = None
+                look.waiter.set_exception(error)
+                look = None
+        pitch, yaw = rotation
         y_rad = math.radians(yaw)
         p_rad = math.radians(pitch)
         boat = self._active_boat()
@@ -1211,12 +1349,20 @@ class Movement:
         self._tick += 1
         # An early correction can settle the candidate while the send is pending.
         self._landing_candidate = (tick, *landing_target) if landing_target is not None else None
+        self._sending_rotation = rotation
         try:
             await self.packets.send(packet)
-            if look is not None and look is self._look_submission:
-                self._finish_look(tick)
+            if generation == self._pose_generation and self._teleport_pending == teleport_pending:
+                self._last_submitted_rotation = rotation
+                if look is not None:
+                    # A frame already in the transport can land after a wait ends.
+                    if self._rotation is previous_rotation:
+                        self._rotation = rotation
+                    if look is self._look_submission and rotation == look.target:
+                        self._finish_look(tick)
             landing = self._landing_candidate
         finally:
+            self._sending_rotation = None
             self._landing_candidate = None
         if generation != self._pose_generation or self._changing_dimension:
             return tick

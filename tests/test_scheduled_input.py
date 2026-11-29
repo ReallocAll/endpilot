@@ -200,6 +200,296 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
                 gate.set()
                 await bot.close()
 
+    async def test_gradual_rotation_matches_the_two_stock_short_arcs(self):
+        for pitch_step, yaw_step, frames in ((3, 5, 12), (9, 15, 4)):
+            with self.subTest(max_step=(pitch_step, yaw_step)):
+                clock, bot = ManualClock(), Bot("GradualLook")
+                with clock.patch_scheduler():
+                    wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+                    try:
+                        await bot.wait_for_position_sync()
+                        await bot.set_rotation(6, 150)
+                        await clock.wake_at(50)
+                        turn = asyncio.create_task(bot.set_rotation_and_wait(-30, -150, max_step=(pitch_step, yaw_step)))
+                        await asyncio.sleep(0)
+                        self.assertEqual(bot.rotation, (6, 150))
+                        self.assertEqual(len(wire.sent), 1)
+                        for index in range(1, frames + 1):
+                            await clock.wake_at(50 * (index + 1))
+                            frame = wire.sent[index]
+                            angles = (6 - pitch_step * index, (330 + yaw_step * index) % 360 - 180)
+                            self.assertEqual((frame.rot.x, frame.rot.y), angles)
+                            self.assertEqual((frame.interact_rotation.x, frame.interact_rotation.y), angles)
+                            self.assertEqual(frame.y_head_rot, angles[1])
+                            self.assertEqual(bot.rotation, angles)
+                            if index < frames:
+                                self.assertFalse(turn.done())
+                        self.assertEqual(await asyncio.wait_for(turn, 1), wire.sent[-1].client_tick)
+                        self.assertEqual(len(wire.sent), frames + 1)
+                    finally:
+                        await bot.close()
+
+    async def test_rotation_wait_without_limit_and_rejects_invalid_steps_before_replacement(self):
+        clock, bot = ManualClock(), Bot("RotationValidation")
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            try:
+                eye = await bot.wait_for_position_sync()
+                turn = asyncio.create_task(bot.set_rotation_and_wait(92, 540))
+                await asyncio.sleep(0)
+                for steps in ((0, 1), (1, -1), (math.inf, 1), (1, math.nan), (1,), (1, 2, 3), "12"):
+                    with self.subTest(steps=steps):
+                        with self.assertRaisesRegex(ValueError, "max_step"):
+                            await bot.look_at_and_wait(eye, max_step=steps)
+                with self.assertRaisesRegex(ValueError, "finite"):
+                    await bot.set_rotation_and_wait(0, math.inf, max_step=(1, 1))
+                self.assertFalse(turn.done())
+                self.assertEqual(bot.rotation, (92, 540))
+                self.assertEqual(wire.sent, [])
+                await clock.wake_at(50)
+                frame, = wire.sent
+                self.assertEqual(await asyncio.wait_for(turn, 1), frame.client_tick)
+                self.assertEqual((frame.rot.x, frame.rot.y), (92, 540))
+            finally:
+                await bot.close()
+
+    async def test_unrepresentable_first_step_leaves_the_active_turn_intact(self):
+        clock, bot = ManualClock(), Bot("SmallFirstStep")
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            try:
+                await bot.wait_for_position_sync()
+                await bot.set_rotation(0, 150)
+                await clock.wake_at(50)
+                previous = asyncio.create_task(bot.set_rotation_and_wait(0, 152, max_step=(1, 1)))
+                await asyncio.sleep(0)
+                for yaw_limit in (1e-15, .75 * 2**-16):
+                    with self.subTest(yaw_limit=yaw_limit):
+                        with self.assertRaisesRegex(ValueError, "cannot advance yaw"):
+                            await asyncio.wait_for(bot.set_rotation_and_wait(
+                                0, 151, max_step=(1, yaw_limit), timeout=None,
+                            ), 1)
+                self.assertEqual([frame.rot.y for frame in wire.sent], [150])
+                self.assertFalse(previous.done())
+                await clock.wake_at(100)
+                await clock.wake_at(150)
+                self.assertEqual(await asyncio.wait_for(previous, 1), wire.sent[-1].client_tick)
+                self.assertEqual([frame.rot.y for frame in wire.sent], [150, 151, 152])
+            finally:
+                await bot.close()
+
+    async def test_gradual_step_rounds_inside_the_cap_across_yaw_wrap(self):
+        clock, bot = ManualClock(), Bot("BoundedWrap")
+        quantum = 2**-16
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            try:
+                await bot.wait_for_position_sync()
+                await bot.set_rotation(1, 180 - quantum)
+                await clock.wake_at(50)
+                with self.assertRaisesRegex(ValueError, "cannot advance yaw"):
+                    await asyncio.wait_for(bot.set_rotation_and_wait(
+                        1, -180 + quantum, max_step=(1e-15, .75 * quantum), timeout=None,
+                    ), 1)
+                self.assertEqual(len(wire.sent), 1)
+                turn = asyncio.create_task(bot.set_rotation_and_wait(
+                    1, -180 + 2 * quantum, max_step=(1e-15, 1.5 * quantum), timeout=None,
+                ))
+                await asyncio.sleep(0)
+                for ms in (100, 150, 200):
+                    await clock.wake_at(ms)
+                self.assertEqual(await asyncio.wait_for(turn, 1), wire.sent[-1].client_tick)
+                angles = [(frame.rot.x, frame.rot.y) for frame in wire.sent]
+                self.assertEqual(angles, [(1, 180 - quantum), (1, -180), (1, -180 + quantum), (1, -180 + 2*quantum)])
+                self.assertEqual([math.remainder(b[1] - a[1], 360) for a, b in zip(angles, angles[1:])], [quantum] * 3)
+
+                # This target has the same encoded orientation on both axes.
+                settled = asyncio.create_task(bot.set_rotation_and_wait(
+                    1 + 1e-12, -180 + 2 * quantum, max_step=(1e-15, 1e-15), timeout=None,
+                ))
+                await asyncio.sleep(0)
+                self.assertFalse(settled.done())
+                await clock.wake_at(250)
+                self.assertEqual(await asyncio.wait_for(settled, 1), wire.sent[-1].client_tick)
+                self.assertEqual((wire.sent[-1].rot.x, wire.sent[-1].rot.y), angles[-1])
+            finally:
+                await bot.close()
+
+    async def test_gradual_turn_ends_at_the_last_angle_when_the_next_quantum_grows(self):
+        clock, bot = ManualClock(), Bot("GrowingQuantum")
+        quantum = 2**-17
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            try:
+                await bot.wait_for_position_sync()
+                await bot.set_rotation(128 - 2 * quantum, 0)
+                await clock.wake_at(50)
+                turn = asyncio.create_task(bot.set_rotation_and_wait(129, 2, max_step=(quantum, 1), timeout=None))
+                await asyncio.sleep(0)
+                await clock.wake_at(100)
+                await clock.wake_at(150)
+                self.assertFalse(turn.done())
+                await clock.wake_at(200)
+                with self.assertRaisesRegex(ValueError, "cannot advance pitch"):
+                    await asyncio.wait_for(turn, 1)
+                self.assertEqual(bot.rotation, (128, 2))
+                next_turn = asyncio.create_task(bot.set_rotation_and_wait(128, 3))
+                await asyncio.sleep(0)
+                await clock.wake_at(250)
+                self.assertEqual(await asyncio.wait_for(next_turn, 1), wire.sent[-1].client_tick)
+                self.assertEqual([(frame.rot.x, frame.rot.y) for frame in wire.sent],
+                                 [(128 - 2*quantum, 0), (128 - quantum, 1), (128, 2), (128, 2), (128, 3)])
+            finally:
+                await bot.close()
+
+    async def test_gradual_preflight_uses_the_frame_already_in_the_transport(self):
+        clock, bot = ManualClock(), Bot("InFlightQuantum")
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            gate = asyncio.Event()
+            try:
+                await bot.wait_for_position_sync()
+                await bot.set_rotation(0, 150)
+                await clock.wake_at(50)
+                wire.before_send = gate.wait
+                old = asyncio.create_task(bot.set_rotation_and_wait(0, 0))
+                await asyncio.sleep(0)
+                await clock.wake_at(100)
+                new = asyncio.create_task(bot.set_rotation_and_wait(0, 1e-15, max_step=(1, 1.1e-15), timeout=None))
+                await asyncio.sleep(0)
+                self.assertFalse(new.done())
+                self.assertIsNone(await asyncio.wait_for(old, 1))
+                gate.set()
+                await asyncio.sleep(0)
+                self.assertEqual([frame.rot.y for frame in wire.sent], [150, 0])
+                self.assertFalse(new.done())
+                await clock.wake_at(150)
+                self.assertEqual(await asyncio.wait_for(new, 1), wire.sent[-1].client_tick)
+                self.assertLess(abs(wire.sent[-1].rot.y - 1e-15), 1e-21)
+
+                gate.clear()
+                old = asyncio.create_task(bot.set_rotation_and_wait(0, 150))
+                await asyncio.sleep(0)
+                await clock.wake_at(200)
+                new = asyncio.create_task(bot.set_rotation_and_wait(0, 2e-15, max_step=(1, 1.1e-15), timeout=None))
+                self.assertIsNone(await asyncio.wait_for(old, 1))
+                gate.set()
+                await asyncio.sleep(0)
+                self.assertFalse(new.done())
+                await clock.wake_at(250)
+                with self.assertRaisesRegex(ValueError, "cannot advance yaw"):
+                    await asyncio.wait_for(new, 1)
+                self.assertEqual(bot.rotation, (0, 150))
+                self.assertEqual([frame.rot.y for frame in wire.sent[-2:]], [150, 150])
+            finally:
+                gate.set()
+                await bot.close()
+
+    async def test_gradual_rotation_counts_submissions_and_takes_the_negative_180_tie(self):
+        clock, bot = ManualClock(), Bot("TieRotation")
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            try:
+                await bot.wait_for_position_sync()
+                turn = asyncio.create_task(bot.set_rotation_and_wait(11, 180, max_step=(6, 60)))
+                await asyncio.sleep(0)
+                await clock.wake_at(171)
+                self.assertEqual(wire.sent, [])
+                self.assertFalse(turn.done())
+                for index, (pitch, yaw) in enumerate(((6, -60), (11, -120), (11, 180))):
+                    await clock.wake_at(200 + 50 * index)
+                    self.assertEqual((wire.sent[index].rot.x, wire.sent[index].rot.y), (pitch, yaw))
+                self.assertEqual(await asyncio.wait_for(turn, 1), wire.sent[-1].client_tick)
+                self.assertEqual(len(wire.sent), 3)
+            finally:
+                await bot.close()
+
+    async def test_gradual_replacement_uses_the_in_flight_frame_and_cancellation_holds_its_last_step(self):
+        clock, bot = ManualClock(), Bot("ReplaceGradual")
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            gate = asyncio.Event()
+            try:
+                await bot.wait_for_position_sync()
+                wire.before_send = gate.wait
+                old = asyncio.create_task(bot.set_rotation_and_wait(0, 10, max_step=(1, 10)))
+                await asyncio.sleep(0)
+                await clock.wake_at(50)
+                current = asyncio.create_task(bot.set_rotation_and_wait(0, -10, max_step=(1, 5)))
+                self.assertIsNone(await asyncio.wait_for(old, 1))
+                gate.set()
+                await asyncio.sleep(0)
+                self.assertEqual([frame.rot.y for frame in wire.sent], [10])
+                self.assertEqual(bot.rotation, (0, 10))
+                self.assertFalse(current.done())
+                gate.clear()
+                await clock.wake_at(100)
+                self.assertEqual([frame.rot.y for frame in wire.sent], [10])
+                current.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await current
+                gate.set()
+                await asyncio.sleep(0)
+                self.assertEqual([frame.rot.y for frame in wire.sent], [10, 5])
+                await clock.wake_at(150)
+                self.assertEqual([frame.rot.y for frame in wire.sent], [10, 5, 5])
+                self.assertEqual(bot.rotation, (0, 5))
+            finally:
+                gate.set()
+                await bot.close()
+
+    async def test_gradual_send_failure_leaves_the_preceding_submitted_facing(self):
+        clock, bot = ManualClock(), Bot("GradualSendFailure")
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            await bot.wait_for_position_sync()
+            turn = asyncio.create_task(bot.set_rotation_and_wait(-30, 60, max_step=(15, 30)))
+            await asyncio.sleep(0)
+            await clock.wake_at(50)
+            self.assertEqual(bot.rotation, (-15, 30))
+
+            async def fail():
+                raise OSError("input not submitted")
+
+            wire.before_send = fail
+            await clock.wake_at(100)
+            with self.assertRaisesRegex(OSError, "input not submitted"):
+                await asyncio.wait_for(turn, 1)
+            self.assertEqual(len(wire.sent), 1)
+            self.assertEqual(bot.rotation, (-15, 30))
+            with self.assertRaises(OSError):
+                await bot.close()
+
+    async def test_gradual_point_resolves_head_once_across_subsequent_position_reports(self):
+        clock, bot = ManualClock(), Bot("GradualHead")
+        b = bot.protocol.binding
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            try:
+                await bot.wait_for_position_sync()
+                metadata = b.SynchedActorData.CopyableDataList(data=[
+                    b.DataItemEntry(id=word, payload=b.DataItemInt64Payload(value=0)) for word in (0, 92)
+                ])
+                await self.observe(bot, wire, b.SetActorDataPacket(id=1, packed_items=metadata))
+                abilities = b.SerializedAbilitiesData
+                layer = abilities.SerializedLayer(serialized_layer=abilities.SerializedAbilitiesLayer.BASE,
+                                                  abilities_set=1 << int(b.AbilitiesIndex.FLYING))
+                await self.observe(bot, wire, b.UpdateAbilitiesPacket(data=abilities(target_player=1, layers=[layer])))
+                goal = (2.5, 101.3, .5)
+                turn = asyncio.create_task(bot.look_at_and_wait(goal, source="head", max_step=(10, 30)))
+                await asyncio.sleep(0)
+                await clock.wake_at(50)
+                await self.observe(bot, wire, b.MovePlayerPacket(player_id=1, pos=b.Vec3(x=2.5, y=101.62, z=3.5),
+                                                                  on_ground=True))
+                self.assertFalse(turn.done())
+                await clock.wake_at(100)
+                await clock.wake_at(150)
+                self.assertEqual([frame.rot.y for frame in wire.sent], [-30, -60, -90])
+                self.assertAlmostEqual(wire.sent[-1].rot.x, math.degrees(math.atan2(.22, 2)), places=3)
+                self.assertEqual(await asyncio.wait_for(turn, 1), wire.sent[-1].client_tick)
+            finally:
+                await bot.close()
+
     async def test_head_aim_uses_observed_pose_and_rejected_calls_keep_the_pending_aim(self):
         clock, bot = ManualClock(), Bot("HeadLook")
         b = bot.protocol.binding

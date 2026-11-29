@@ -251,6 +251,35 @@ async def main(bot):
                 gate.set()
                 await self.bot.close()
 
+    async def test_gradual_aim_methods_submit_through_the_resident_input_stream(self):
+        await self.bot.close()
+        clock = test_scheduled_input.ManualClock()
+        with clock.patch_scheduler():
+            wire = await test_scheduled_input.ScheduledInputTests().join(self.bot, position=(0.5, 101.62, 0.5))
+            try:
+                run = await self.start("""
+async def main(bot):
+    x, y, z = await bot.wait_for_position_sync()
+    first = await bot.set_rotation_and_wait(0, 90, max_step=(10, 30))
+    print("absolute turn submitted")
+    second = await bot.look_at_and_wait((x, y, z + 2), max_step=(10, 45), source="input")
+    return [first, second]
+""")
+                await self.wait_for(run, lambda _: self.bot._movement._look_submission is not None)
+                for ms in (50, 100, 150):
+                    await clock.wake_at(ms)
+                await self.wait_for(run, lambda status: "absolute turn submitted" in self.text(status)
+                                    and self.bot._movement._look_submission is not None)
+                for ms in (200, 250):
+                    await clock.wake_at(ms)
+                final = await self.completed(run)
+                self.assertEqual(final["state"], "succeeded", final)
+                self.assertEqual([(frame.rot.x, frame.rot.y) for frame in wire.sent],
+                                 [(0, 30), (0, 60), (0, 90), (0, 45), (0, 0)])
+                self.assertEqual(final["result"], [wire.sent[2].client_tick, wire.sent[4].client_tick])
+            finally:
+                await self.bot.close()
+
     async def test_queries_actions_and_streams_use_the_resident_connection(self):
         await self.update_block((1, 100, 2), 42)
         await self.update_block((1, 100, 3), 8)

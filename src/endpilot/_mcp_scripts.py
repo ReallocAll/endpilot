@@ -88,7 +88,8 @@ _MEMBERS = {
             wait_ticks wait_for_dimension_change wait_for_world_time_update wait_for_weather_update
             wait_for_world_rules_update wait_for_sound wait_for_particle wait_for_block_event
             request_chunk_radius wait_for_chunk_radius_update
-            set_gliding set_crawling set_control_state clear_control_states set_move_vector move_to wait_for_position_sync set_rotation look_at look_at_and_wait
+            set_gliding set_crawling set_control_state clear_control_states set_move_vector move_to wait_for_position_sync set_rotation
+            set_rotation_and_wait look_at look_at_and_wait
             walk_forward walk_backward strafe_left strafe_right walk_forward_left walk_forward_right
             walk_backward_left walk_backward_right set_sneaking set_sprinting set_flying fly_to set_swimming
             jump jump_forward jump_backward jump_left jump_right jump_forward_left jump_forward_right
