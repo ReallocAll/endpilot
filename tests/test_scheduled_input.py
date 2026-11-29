@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from endpilot import Bot, ForwardInput, PredictedLanding
+from endpilot import Bot, ForwardInput, PlayerSimulationControls, PredictedLanding, simulate_player_step
 from endpilot.blocks import BlockUpdate, HASHED_AIR_RUNTIME_ID
 from endpilot.compression import PacketConnection
 from endpilot.login import JoinSession
@@ -123,6 +123,209 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
         await self.observe(bot, wire, b.UpdateBlockPacket(
             pos=b.BlockPos(x=pos[0], y=pos[1], z=pos[2]), runtime_id=runtime_id, layer=layer,
         ))
+
+    async def observe_simulation_player(self, bot, wire):
+        b = bot.protocol.binding
+        await self.observe(bot, wire, b.SetPlayerGameTypePacket(player_game_type=b.GameType.SURVIVAL))
+        abilities = b.SerializedAbilitiesData
+        stance = (1 << int(b.AbilitiesIndex.FLYING)) | (1 << int(b.AbilitiesIndex.WALK_SPEED))
+        await self.observe(bot, wire, b.UpdateAbilitiesPacket(data=abilities(target_player=1, layers=[
+            abilities.SerializedLayer(serialized_layer=abilities.SerializedAbilitiesLayer.BASE,
+                                      abilities_set=stance, walk_speed=.1),
+        ])))
+        metadata = [b.DataItemEntry(id=index, payload=b.DataItemInt64Payload(value=0)) for index in (0, 92)]
+        metadata.append(b.DataItemEntry(id=b.ActorDataIDs.COLLISION_BOX,
+                                        payload=b.DataItemVec3Payload(value=b.Vec3(x=.6, y=1.8))))
+        await self.observe(bot, wire, b.SetActorDataPacket(id=1, packed_items=b.SynchedActorData.CopyableDataList(
+            data=metadata,
+        )))
+
+    async def observe_simulation_block(self, bot, wire, position, runtime_id=3317, *, layer=0):
+        b = bot.protocol.binding
+        x, y, z = position
+        await self.observe(bot, wire, b.UpdateBlockPacket(pos=b.BlockPos(x=x, y=y, z=z), runtime_id=runtime_id,
+                                                         layer=layer))
+
+    async def observe_simulation_section(self, bot, wire):
+        b = bot.protocol.binding
+        await self.observe(bot, wire, b.SubChunkPacket(
+            center_pos=b.SubChunkPos(x=0, y=13, z=0),
+            sub_chunk_data=[b.SubChunkPacket.SubChunkPacketData(result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR)],
+        ))
+
+    async def test_flat_simulation_branches_reuse_an_independent_snapshot(self):
+        clock, bot = ManualClock(), Bot("SimulateBranches")
+        with clock.patch_scheduler():
+            wire = await self.join(bot)
+            self.addAsyncCleanup(bot.close)
+            b = bot.protocol.binding
+            self.assertIsNone(bot.capture_simulation_state())
+            await self.observe_simulation_player(bot, wire)
+            await self.observe_simulation_section(bot, wire)
+            await self.observe_simulation_block(bot, wire, (6, 219, 8))
+            await self.observe_simulation_block(bot, wire, (6, 219, 9))
+            await self.observe(bot, wire, b.MovePlayerPacket(player_id=1, pos=b.Vec3(x=6.5, y=221.62001037597656, z=8.5),
+                                                             on_ground=True))
+            live = bot.movement_state, bot.position_observation, bot.rotation, bot.get_tick()
+            state = bot.capture_simulation_state()
+            self.assertEqual(state.feet_position, (6.5, 220, 8.5))
+            idle = PlayerSimulationControls()
+            forward = PlayerSimulationControls(forward=1)
+            jump = PlayerSimulationControls(jump=True)
+            walk_a = simulate_player_step(state, forward)
+            launch = simulate_player_step(state, jump)
+            rising = simulate_player_step(launch, idle)
+            walk_b = simulate_player_step(walk_a, forward)
+            self.assertEqual(simulate_player_step(state, idle), state)
+            self.assertEqual(simulate_player_step(simulate_player_step(state, idle), idle), state)
+            self.assertEqual(simulate_player_step(simulate_player_step(state, forward), forward), walk_b)
+            self.assertTrue(walk_a.on_ground)
+            self.assertAlmostEqual(walk_a.feet_position[2], 8.6, places=5)
+            self.assertAlmostEqual(walk_b.feet_position[2], 8.7546, places=5)
+            self.assertFalse(launch.on_ground)
+            self.assertAlmostEqual(launch.feet_position[1], 220.42)
+            self.assertAlmostEqual(launch.velocity[1], .3332)
+            self.assertFalse(rising.on_ground)
+            self.assertAlmostEqual(rising.feet_position[1], 220.7532)
+            self.assertAlmostEqual(rising.velocity[1], .248136)
+            self.assertEqual((bot.movement_state, bot.position_observation, bot.rotation, bot.get_tick()), live)
+            self.assertEqual(wire.sent, [])
+
+            await self.observe_simulation_block(bot, wire, (6, 219, 8), 3317, layer=1)
+            self.assertIsNone(bot.capture_simulation_state())
+            await bot.close()
+            self.assertIsNone(bot.capture_simulation_state())
+            self.assertEqual(simulate_player_step(state, jump), launch)
+
+    async def test_flat_simulation_stops_at_partial_terrain_or_low_ceiling(self):
+        clock, bot = ManualClock(), Bot("SimulateBoundaries")
+        with clock.patch_scheduler():
+            wire = await self.join(bot)
+            self.addAsyncCleanup(bot.close)
+            b = bot.protocol.binding
+            await self.observe_simulation_player(bot, wire)
+            await self.observe_simulation_block(bot, wire, (6, 219, 8))
+            await self.observe(bot, wire, b.MovePlayerPacket(player_id=1, pos=b.Vec3(x=6.65, y=221.62, z=8.5), on_ground=True))
+            self.assertIsNone(bot.capture_simulation_state())  # A floor update alone does not describe secondary layers.
+            await self.observe_simulation_section(bot, wire)
+            await self.observe_simulation_block(bot, wire, (6, 219, 8))
+            await self.observe_simulation_block(bot, wire, (6, 222, 8))
+            state = bot.capture_simulation_state()
+            self.assertIsNotNone(state)
+            self.assertIsNone(simulate_player_step(state, PlayerSimulationControls(jump=True)))
+            self.assertIsNone(simulate_player_step(state, PlayerSimulationControls(strafe=1)))
+            self.assertIsNotNone(simulate_player_step(state, PlayerSimulationControls(strafe=-1)))
+            self.assertEqual(wire.sent, [])
+
+    async def test_flat_simulation_requires_a_current_grounded_pose(self):
+        clock, bot = ManualClock(), Bot("SimulateGrounding")
+        with clock.patch_scheduler():
+            wire = await self.join(bot)
+            self.addAsyncCleanup(bot.close)
+            b = bot.protocol.binding
+            eye = b.Vec3(x=6.5, y=221.62001037597656, z=8.5)
+            await self.observe_simulation_section(bot, wire)
+            await self.observe_simulation_block(bot, wire, (6, 219, 8))
+            await self.observe(bot, wire, b.MovePlayerPacket(player_id=1, pos=eye, on_ground=True))
+            self.assertIsNone(bot.capture_simulation_state())
+            await self.observe_simulation_player(bot, wire)
+            self.assertIsNotNone(bot.capture_simulation_state())
+            await self.observe(bot, wire, b.ServerPlayerPostMovePositionPacket(pos=eye))
+            self.assertIsNone(bot.capture_simulation_state())
+            await self.observe(bot, wire, b.MovePlayerPacket(player_id=2, pos=eye, on_ground=True))
+            self.assertIsNone(bot.capture_simulation_state())
+            self.teleport(wire, (eye.x, eye.y, eye.z))
+            await asyncio.sleep(0)
+            self.assertIsNone(bot.capture_simulation_state())
+            await clock.wake_at(50)
+            self.assertIsNotNone(bot.capture_simulation_state())
+            await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                pos=eye, pos_delta=b.Vec3(y=-.0784), on_ground=True, tick=wire.sent[-1].client_tick,
+            ))
+            self.assertEqual(bot.capture_simulation_state().velocity, (0, 0, 0))
+            await bot.set_control_state("forward", True)
+            self.assertIsNone(bot.capture_simulation_state())
+            await bot.clear_control_states()
+            self.assertIsNotNone(bot.capture_simulation_state())
+            await self.observe(bot, wire, b.UpdateAttributesPacket(runtime_id=1, attribute_data=[
+                b.AttributeData(name="minecraft:movement", current_value=.2),
+            ]))
+            self.assertIsNone(bot.capture_simulation_state())
+            await self.observe(bot, wire, b.UpdateAttributesPacket(runtime_id=1, attribute_data=[
+                b.AttributeData(name="minecraft:movement", current_value=.1),
+            ]))
+            self.assertIsNotNone(bot.capture_simulation_state())
+            await self.observe(bot, wire, b.MobEffectPacket(runtime_id=1, effect_id=8, effect_duration_ticks=200,
+                                                            event_id=b.MobEffectPacket.Event.ADD))
+            self.assertIsNone(bot.capture_simulation_state())
+            self.assertEqual(len(wire.sent), 1)
+
+    async def test_flat_simulation_keeps_server_motion_until_a_new_grounded_report(self):
+        for prediction_enabled in (True, False):
+            with self.subTest(prediction_enabled=prediction_enabled):
+                await self.check_simulation_server_motion(prediction_enabled)
+
+    async def check_simulation_server_motion(self, prediction_enabled):
+        clock, bot = ManualClock(), Bot("SimulationCorrection")
+        with clock.patch_scheduler():
+            wire = await self.join(bot)
+            self.addAsyncCleanup(bot.close)
+            b = bot.protocol.binding
+            eye = b.Vec3(x=6.5, y=221.62001037597656, z=8.5)
+            await self.observe_simulation_player(bot, wire)
+            await self.observe_simulation_section(bot, wire)
+            await self.observe_simulation_block(bot, wire, (6, 219, 8))
+            await self.observe(bot, wire, b.MovePlayerPacket(player_id=1, pos=eye, on_ground=True))
+            original = bot.capture_simulation_state()
+            self.assertIsNotNone(original)
+            jump = PlayerSimulationControls(jump=True)
+            launch = simulate_player_step(original, jump)
+            await bot.set_movement_prediction_enabled(prediction_enabled)
+            self.assertEqual(bot.movement_prediction_enabled, prediction_enabled)
+            self.assertEqual(bot.capture_simulation_state(), original)
+            self.assertEqual(simulate_player_step(original, jump), launch)
+            self.assertEqual(wire.sent, [])
+            await clock.wake_at(50)
+            moving_tick = wire.sent[-1].client_tick
+            await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                pos=eye, pos_delta=b.Vec3(x=.08, y=-.0784), on_ground=True, tick=moving_tick,
+            ))
+            moving = bot.position_observation
+            self.assertEqual(moving.source, "CorrectPlayerMovePrediction")
+            self.assertAlmostEqual(bot.movement_state.velocity[0], .08)
+            self.assertIsNone(bot.capture_simulation_state())
+
+            await clock.wake_at(100)
+            neutral = wire.sent[-1]
+            self.assertEqual((neutral.move.x, neutral.move.y, neutral.pos_delta.x, neutral.pos_delta.y), (0, 0, 0, 0))
+            self.assertEqual(bot.movement_state.velocity, (0, 0, 0))
+            self.assertIs(bot.position_observation, moving)
+            self.assertIsNone(bot.capture_simulation_state())
+            self.assertEqual(simulate_player_step(original, jump), launch)
+
+            async def report_rest(tick):
+                await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                    pos=eye, pos_delta=b.Vec3(y=-.0784), on_ground=True, tick=tick,
+                ))
+
+            await report_rest(moving_tick)
+            self.assertIs(bot.position_observation, moving)
+            self.assertIsNone(bot.capture_simulation_state())
+            await report_rest(neutral.client_tick)
+            resting = bot.position_observation
+            self.assertGreater(resting.sequence, moving.sequence)
+            state = bot.capture_simulation_state()
+            self.assertIsNotNone(state)
+            self.assertEqual(state.feet_position, (6.5, 220, 8.5))
+            self.assertEqual(state.velocity, (0, 0, 0))
+            await clock.wake_at(150)
+            self.assertIs(bot.position_observation, resting)
+            self.assertEqual(bot.capture_simulation_state(), state)
+            await bot.set_movement_prediction_enabled(True)
+            self.assertTrue(bot.movement_prediction_enabled)
+            self.assertEqual(simulate_player_step(original, jump), launch)
+            self.assertEqual(len(wire.sent), 3)
+            await bot.close()
 
     async def test_position_observation_counts_accepted_reports_without_sending(self):
         clock = ManualClock()

@@ -70,6 +70,7 @@ from .resource_packs import (
     ResourcePackDetails, ResourcePackError, ResourcePackIndex, ResourcePackOffer,
 )
 from .signs import SignEditor, SignObservation, SignSide
+from .simulation import PlayerSimulationControls, PlayerSimulationState, simulate_player_step
 from .skin import PlayerCapeSnapshot, PlayerSkinSnapshot, Skin
 from .terrain_storage import (
     TerrainBlockObservation, TerrainColumnSnapshot, TerrainSectionData, TerrainStorage, TerrainStorageError, TerrainStore,
@@ -219,6 +220,8 @@ __all__ = [
     "PlayerListEntry",
     "PlayerMembershipEvent",
     "PlayerRespawnPoint",
+    "PlayerSimulationControls",
+    "PlayerSimulationState",
     "PlayerSkinSnapshot",
     "PlayerVitals",
     "RangeTransferResult",
@@ -277,6 +280,7 @@ __all__ = [
     "XZGoal",
     "YGoal",
     "locate_block",
+    "simulate_player_step",
     "transfer_container_range",
     "transfer_inventory_range",
     "transfer_item",

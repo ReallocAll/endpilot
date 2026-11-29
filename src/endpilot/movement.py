@@ -27,16 +27,16 @@ from .navigation import (
     _is_water_crossing, _ladder_descent_geometry, _require_goal, _resolve_goal, _runout, _singleton_goal,
 )
 from .player_state import PlayerState, movement_speed_attribute, swimming_metadata
+from .simulation import (
+    PlayerSimulationState, _GROUND_ACCELERATION, _GROUND_FRICTION, _JUMP_TAKEOFF_SPEED, _PLAYER_HALF_WIDTH,
+    _REST_SPEED, _capture_flat_terrain, _horizontal_delta, _horizontal_velocity, _jump_step, _manual_acceleration,
+)
 
 if TYPE_CHECKING:
     from .blocks import Blocks
 
 
 _HORIZONTAL_STEPS = ((0, 1), (1, 0), (0, -1), (-1, 0))
-_GROUND_FRICTION = 0.546
-_GROUND_ACCELERATION = 0.16277136 / _GROUND_FRICTION**3
-_REST_SPEED = 0.003
-_PLAYER_HALF_WIDTH = 0.30
 _DOOR_PANEL_INSET = 3 / 16 + _PLAYER_HALF_WIDTH
 _DROP_PICKUP_RADIUS = 1.2
 _DROP_DIRECT_PROBE_RADIUS = NavigationRules().search_radius
@@ -1110,6 +1110,48 @@ class Movement:
         """Predicted feet while ordinary input owns movement, including its settled position."""
         return self.state.feet_position if self._manual_vector is not None else None
 
+    def _capture_simulation_state(self, blocks, body_size: tuple[float, float]) -> PlayerSimulationState | None:
+        observation = self._position_observation
+        if (observation is None or observation.source not in ("MovePlayer", "CorrectPlayerMovePrediction")
+                or observation.position != self._input_position or self._input_source is not None
+                or self._action_lock.locked() or self._active_done is not None or self._sending_rotation is not None
+                or self._look_submission is not None or self._teleport_pending is not None
+                or self._jump_floor_y is not None or self._pending_landing is not None
+                or self._jump_was_pressed or self._qa_jump_presses or self._move_target is not None
+                or any(self._manual_vector or ()) or self._held_controls or any(self._sprint_jump_extra)
+                or self._sneaking or self._sprint_key or self._sprinting or self._sprint_release_pending
+                or self._pose_candidate is not None or self._pose_intents or self._pending_glide_starts
+                or (self._swim_submitted is not None and self._swim_submitted[1])
+                or not math.isclose(self._movement_speed, 0.1, abs_tol=1e-6, rel_tol=0)):
+            return None
+        flags = self.packets.protocol.binding.ActorFlags
+        if self._actor_flag(flags.SPRINTING) is not False or self._entity_cursor_pose() is None:
+            return None
+        rest_velocity = ground_velocity = (0.0, 0.0, 0.0)
+        if observation.source == "CorrectPlayerMovePrediction":
+            grounding = self._server_grounding
+            if (grounding is None or self._ground_correction_tick != self._last_correction_tick
+                    or grounding[:3] != (self._last_correction_tick, True, observation.position)):
+                return None
+            # A neutral frame can clear local velocity even while prediction is paused.
+            ground_velocity = grounding[3]
+            vx, vy, vz = ground_velocity
+            # Grounded vanilla corrections can carry one tick of idle gravity in pos_delta.
+            if vx or vz or (vy and not math.isclose(vy, -0.0784, abs_tol=1e-6)):
+                return None
+        if self._velocity not in (rest_velocity, ground_velocity):
+            return None
+        x, eye_y, z = observation.position
+        floor_y = round(eye_y - 1.62)
+        yaw = self._rotation[1]
+        if abs(eye_y - (floor_y + 1.62)) > 0.00003 or not math.isfinite(yaw):
+            return None
+        feet = (x, float(floor_y), z)
+        terrain = _capture_flat_terrain(blocks, feet, body_size)
+        if not terrain.covers(feet, feet):
+            return None
+        return PlayerSimulationState(feet, rest_velocity, True, yaw, terrain)
+
     @property
     def raycast_pose(self) -> tuple[tuple[float, float, float] | None, tuple[float, float]]:
         """Eye and rotation used to form a client input frame."""
@@ -1351,24 +1393,16 @@ class Movement:
             step = (0.09 if supplied is None else supplied.distance) * scale * (1.3 if sprinting else 1.0)
             if move_vector is not None:
                 grounded = self._observed_ground is not False and jump_floor is None
-                acceleration = (self._movement_speed * _GROUND_ACCELERATION if grounded
-                                else 0.026 if sprinting else 0.02)
-                step = acceleration * scale
-            # Normalize full-strength diagonal input for motion and send both
-            # raw key values in the input packet.
-            step /= max(1.0, math.hypot(scale * strafe, scale * direction))
-            dx = step * (strafe * math.cos(y_rad) - direction * math.sin(y_rad))
-            dz = step * (direction * math.cos(y_rad) + strafe * math.sin(y_rad))
+                step = _manual_acceleration(self._movement_speed, grounded, sprinting) * scale
+            dx, dz = _horizontal_delta(strafe, direction, y_rad, step, scale)
             if move_vector is not None:
                 dx += self._velocity[0]
                 dz += self._velocity[2]
-            # A grounded jump starts at 0.42 vertical velocity, then applies
-            # gravity of 0.08 and vertical drag of 0.98.
             if jump_pressed and jump_floor is None:
                 jump_floor = y
                 jump_tick = tick
                 active_surface = jump_surface
-                jump_velocity = 0.42
+                jump_velocity = _JUMP_TAKEOFF_SPEED
                 if sprinting:
                     # Sprint-jump takeoff adds a forward impulse of 0.2.
                     jump_dx, jump_dz = -math.sin(y_rad) * 0.2, math.cos(y_rad) * 0.2
@@ -1385,7 +1419,7 @@ class Movement:
                 assert self._fall_velocity is not None
                 next_y += self._fall_velocity
             elif jump_floor is not None:
-                next_y = max(jump_floor, y + jump_velocity)
+                next_y, next_jump_velocity = _jump_step(y, jump_floor, jump_velocity)
                 surface_y = active_surface(x + dx, z + dz) if jump_velocity <= 0 and active_surface is not None else None
                 if surface_y is not None and y >= surface_y >= next_y:
                     next_y = surface_y
@@ -1394,7 +1428,7 @@ class Movement:
                     reached_jump_floor = jump_velocity < 0 and y > jump_floor
                     finish_jump = True
                 else:
-                    jump_velocity = (jump_velocity - 0.08) * 0.98
+                    jump_velocity = next_jump_velocity
             if finish_jump:
                 jump_tick = jump_floor = active_surface = None
                 jump_velocity = 0.0
@@ -1408,10 +1442,8 @@ class Movement:
             if move_vector is None:
                 next_velocity = (dx, dy, dz)
             else:
-                drag = _GROUND_FRICTION if grounded else 0.91
-                vx, vz = dx * drag, dz * drag
-                next_velocity = (0.0 if abs(vx) < _REST_SPEED else vx, dy,
-                                 0.0 if abs(vz) < _REST_SPEED else vz)
+                vx, vz = _horizontal_velocity(dx, dz, grounded)
+                next_velocity = (vx, dy, vz)
         else:
             if forward or backward or strafe or jump_pressed or supplied is not None or pose_action is not None:
                 raise RuntimeError("boat input owns movement")

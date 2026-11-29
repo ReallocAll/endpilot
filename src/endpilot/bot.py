@@ -100,6 +100,7 @@ from .recoverable_error import RecoverableError
 from .resource_packs import PackDecisionHandler, ResourcePackIndex
 from .scoreboard import Scoreboard, ScoreboardFactory, ScoreboardHandler, ScoreboardObserver, ScoreboardSnapshot
 from .signs import SignEditor, SignObservation, SignSide, Signs
+from .simulation import PlayerSimulationState
 from .skin import PlayerSkinSnapshot, Skin
 from .terrain_storage import TerrainColumnSnapshot, TerrainStorage, _TerrainWriter, _validate_column
 from .titles import TitleEvent, TitleKind, Titles, TitlesFactory, TitlesHandler
@@ -1547,6 +1548,32 @@ class Bot:
         if movement is None or player_state is None:
             raise RuntimeError("player has not joined")
         await movement.set_prediction_enabled(enabled, player_state)
+
+    def capture_simulation_state(self) -> PlayerSimulationState | None:
+        """Copy a synchronized standing survival pose and nearby known terrain.
+
+        The snapshot supports offline prediction from rest on dry stone or
+        grass-block floors with default movement and jump physics. Return None
+        whenever the current pose or its immediate support is unconfirmed.
+        Pausing online prediction leaves the server evidence requirement in
+        place. Previously captured snapshots remain usable. This query sends
+        no packets.
+        """
+        movement, blocks, player = self._movement, self._blocks, self._player_state
+        ended = self._session_end_state
+        if (self.protocol.number != 2225 or self.game_mode != GameType.SURVIVAL
+                or movement is None or blocks is None or player is None
+                or (ended is not None and ended.result is not None)
+                or player.packets._reader_end_result()[0] or not player._gap_jump_allowed()):
+            return None
+        width, height = player._collision_size
+        if (width is None or height is None or not isclose(width, 0.6, abs_tol=.001)
+                or not isclose(height, 1.8, abs_tol=.001)):
+            return None
+        walk_speed = player.abilities.walk_speed
+        if walk_speed is None or not isclose(walk_speed, 0.1, rel_tol=0, abs_tol=1e-6):
+            return None
+        return movement._capture_simulation_state(blocks, (width, height))
 
     def _usable_elytra(self) -> bool:
         if self._inventory is None or self._session is None:
