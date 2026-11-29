@@ -103,6 +103,30 @@ class BlockDropKindsTests(unittest.TestCase):
                     with self.subTest(properties=properties):
                         self.assertIsNone(vanilla_block_drops(name, properties, tool="minecraft:iron_pickaxe"))
 
+    def test_common_survival_drop_qualification_and_exact_states(self):
+        for name in ("minecraft:iron_ore", "minecraft:deepslate_iron_ore"):
+            with self.subTest(block=name):
+                for tool in ("minecraft:stone_pickaxe", "minecraft:copper_pickaxe", "minecraft:netherite_pickaxe"):
+                    self.assertEqual(vanilla_block_drops(name, {}, tool=tool), ("minecraft:raw_iron",))
+                for tool in (None, "minecraft:wooden_pickaxe", "minecraft:golden_pickaxe"):
+                    self.assertEqual(vanilla_block_drops(name, {}, tool=tool), ())
+                self.assertIsNone(vanilla_block_drops(name, {"variant": 0}, tool="minecraft:copper_pickaxe"))
+
+        self.assertEqual(vanilla_block_drops("minecraft:stone", {}, tool="minecraft:wooden_pickaxe"),
+                         ("minecraft:cobblestone",))
+        self.assertEqual(vanilla_block_drops("minecraft:stone", {}), ())
+        self.assertEqual(vanilla_block_drops("minecraft:stone", {}, tool="minecraft:iron_axe"), ())
+        self.assertIsNone(vanilla_block_drops("minecraft:stone", {"stone_type": "stone"}, tool="minecraft:iron_pickaxe"))
+
+        for axis in ("x", "y", "z"):
+            state = {"pillar_axis": axis}
+            self.assertEqual(vanilla_block_drops("minecraft:oak_log", state), ("minecraft:oak_log",))
+            self.assertEqual(vanilla_block_drops("minecraft:oak_log", state, tool="minecraft:stone_axe"),
+                             ("minecraft:oak_log",))
+            self.assertIsNone(vanilla_block_drops("minecraft:oak_log", state, tool="minecraft:stick"))
+        for state in ({}, {"pillar_axis": "north"}, {"pillar_axis": "y", "old_log_type": "oak"}):
+            self.assertIsNone(vanilla_block_drops("minecraft:oak_log", state))
+
     def test_shelf_mushroom_growth_uses_the_same_item_without_reporting_quantities(self):
         for growth in (0, 1):
             state = {"growth": growth, "minecraft:cardinal_direction": "north"}

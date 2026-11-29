@@ -614,6 +614,12 @@ copper, and golden pickaxes yield `()`. Other tool choices for these ores
 return `None`. Counts, probabilities, container contents, enchantments,
 and effects from other blocks are outside the scope of this query.
 
+The plain stone state `{}` gives cobblestone with a plain pickaxe. The
+empty states of iron ore and deepslate iron ore give raw iron with a plain
+stone, copper, iron, diamond, or netherite pickaxe. Ineligible covered tools
+return `()` for these blocks. Oak logs give oak logs by hand or with any
+covered tool. Pass their exact `pillar_axis` state.
+
 ## Read a biome ID
 
 After joining, `bot.observed_biome((x, y, z))` returns the latest observed
