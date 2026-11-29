@@ -7,10 +7,12 @@ from itertools import product
 from math import isclose, isfinite
 from typing import Literal
 
+from .block_raycast import _float32
 from .blocks import FACE_OFFSETS, BlockChange, BlockStateObservation, Blocks
 from .containers import Containers
 from .creative_inventory import CreativeInventory
 from .entities import Entities, EntitySpawn
+from .entity_registry import vanilla_entity_dimensions
 from .inventory import HeldItemStack, InventorySlotChange, _MAIN_INVENTORY_SIZE, _stack_snapshot
 from .item_registry import ItemRegistrySnapshot
 from .protocol import RawPacket
@@ -110,6 +112,7 @@ _TALL_STONE_TOP_SPAWN_EGGS_2225 = {
     "minecraft:ravager_spawn_egg": ("minecraft:ravager", 1),
     "minecraft:wither_skeleton_spawn_egg": ("minecraft:wither_skeleton", 0),
 }
+_WIDE_EGGS_WITH_STONE_OFFSET_2225 = frozenset({"minecraft:camel", "minecraft:iron_golem", "minecraft:ravager"})
 _FISH_STONE_TOP_SPAWN_EGGS_2225 = {
     "minecraft:cod_spawn_egg": "minecraft:cod",
     "minecraft:salmon_spawn_egg": "minecraft:salmon",
@@ -617,7 +620,7 @@ async def observe_entity_placement[Result: EntityPlacementResult](
         registry = get_item_registry()
         return None if registry is None else registry.name_for_id(item_id)
 
-    def creative_stack_is_current() -> bool:
+    def selected_stack_is_current() -> bool:
         return (inventory._known_main_transfer_slot(slot) is not None
                 and inventory._main_slot_agrees_with_equipment(slot, before))
 
@@ -633,7 +636,7 @@ async def observe_entity_placement[Result: EntityPlacementResult](
 
     item_name = registry_name(before.item_id)
     legacy_oak_boat = result_type is BoatPlacementResult
-    if in_creative and (packets.protocol.number != 2225 or legacy_oak_boat or not creative_stack_is_current()):
+    if in_creative and (packets.protocol.number != 2225 or legacy_oak_boat or not selected_stack_is_current()):
         return result("precondition_failed")
     mode_generation = creative._game_mode_generation if in_creative else None
     egg_actor = _SPAWN_EGGS.get(item_name)
@@ -660,6 +663,7 @@ async def observe_entity_placement[Result: EntityPlacementResult](
     variant = None
     clearance = ()
     spawn_tolerance = 0.0
+    needs_trusted_stack = in_creative
     match item_name:
         case _ if item_name in _WATERCRAFT:
             if not _is_water_source(clicked):
@@ -711,18 +715,36 @@ async def observe_entity_placement[Result: EntityPlacementResult](
                 *(blocks.observed_block(cell) for cell in clearance_cells),
                 *(blocks.observed_block(cell, layer=1) for cell in (position, *clearance_cells, *water_cells)),
             )
-            if any(block is None or block.is_air is not True for block in clearance):
+            if any(block is None or block.is_air is None for block in clearance):
                 return result("precondition_failed")
+            spawn_offset = (0.5 + dx, dy, 0.5 + dz)
+            blockers = [block for block in clearance if block.is_air is not True]
+            if blockers:
+                if tall_egg_radius != 1 or actor_type not in _WIDE_EGGS_WITH_STONE_OFFSET_2225 or len(blockers) != 1:
+                    return result("precondition_failed")
+                blocker, = blockers
+                bx, by, bz = blocker.position
+                side_x, side_z = bx - x, bz - z
+                if (blocker.layer != 0 or by != y + 1 or abs(side_x) + abs(side_z) != 1
+                    or (not in_creative and not selected_stack_is_current())):
+                    return result("precondition_failed")
+                stone = blocks.observed_block_state(blocker.position)
+                if stone is None or stone.name != "minecraft:stone":
+                    return result("precondition_failed")
+                width = vanilla_entity_dimensions(packets.protocol.number)[actor_type].width
+                # Use the native width precision before placing the box against the stone face.
+                half_width = _float32(width / 2)
+                shift = half_width - 0.5
+                spawn_offset = (0.5 - side_x * shift, 1, 0.5 - side_z * shift)
+                needs_trusted_stack = True
             clearance += tuple(blocks.observed_block(cell) for cell in water_cells)
             click_pos = None  # Use the shared encoder's face center.
-            spawn_offset = (0.5 + dx, dy, 0.5 + dz)
 
     if timeout == 0:
         return result("timed_out")
 
     # AddActor carries native float32 coordinates, including when a half block rounds away.
-    wire_spawn = binding.Vec3(x=x + spawn_offset[0], y=y + spawn_offset[1], z=z + spawn_offset[2])
-    world_spawn = (wire_spawn.x, wire_spawn.y, wire_spawn.z)
+    world_spawn = tuple(_float32(axis + offset) for axis, offset in zip(position, spawn_offset, strict=True))
     seen_ids = {actor.entity_id for actor in entities.snapshot()}
     finished = asyncio.get_running_loop().create_future()
 
@@ -796,8 +818,8 @@ async def observe_entity_placement[Result: EntityPlacementResult](
             finish("disconnected")
         current = inventory.held_item
         if (finished.done() or creative.game_mode != mode
-            or (in_creative and (creative._game_mode_generation is not mode_generation
-                                 or not creative_stack_is_current()))
+            or (in_creative and creative._game_mode_generation is not mode_generation)
+            or (needs_trusted_stack and not selected_stack_is_current())
             or inventory.selection_revision != selection_revision
             or current.slot != slot or current.observed_item != before or current.predicted_count is not None
             or registry_name(before.item_id) != item_name or blocks.observed_block_state(position) != clicked

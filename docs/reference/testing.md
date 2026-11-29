@@ -340,15 +340,23 @@ deducted from the submitted slot. Companion trader llamas remain visible
 through the usual entity observations.
 
 Tall spawn eggs match the corresponding vanilla actor at the stone top's
-center on face `1` in protocol 2225. The `creaking`, `enderman`, and
+center when the surrounding volume is clear on face `1` in protocol 2225.
+The `creaking`, `enderman`, and
 `wither_skeleton` eggs require three cells of observed air in the center
 column. The `camel`, `camel_husk`, `iron_golem`, and `ravager` eggs require
 three cells in every column of the centered three-by-three footprint.
 Use the `minecraft:` namespace and the `_spawn_egg` suffix. The required
-cells must be air in both layers. The stone's second layer must also be
-air. A low ceiling can shift the spawn. For an actor with the wider footprint, a neighboring
-stone can also shift the spawn. These obstructions fail the SDK
-precondition before sending a click.
+cells must be observed, with air in both layers and in the clicked stone's
+second layer. The single-stone offset cases below allow one exception in
+the volume's main layer.
+
+In Survival and Creative, camel, iron golem, and ravager eggs accept one
+ordinary stone at spawn-foot height in any of the four cardinal neighboring
+cells. The click stays at the stone top's center. The expected
+first spawn shifts along one axis until its box reaches the side of the
+neighboring stone, using half of the default actor width. Upper obstructions,
+diagonal stones, multiple obstructions, and unknown required cells fail the
+precondition before the click.
 
 Pass the coordinates of the stone under the water when holding
 `minecraft:cod_spawn_egg`, `minecraft:salmon_spawn_egg`, or
@@ -362,9 +370,10 @@ For other eggs, armor stands, and end crystals, the SDK checks the cell
 adjacent to the clicked face and the cell above it for observed air. It also
 checks layer 1 of those two cells and the clicked block. A horizontal egg
 placement can have air below the adjacent cell. It matches the spawn at that cell's horizontal
-center and base height. The initial `AddActorPacket` matches the world click
-coordinates for boats and other land placements, or the rail block center, offset
-`(0.5, 0.5, 0.5)`, for minecarts. Coordinates are compared at the wire's
+center and base height. Outside the spawn offsets described above, the
+initial `AddActorPacket` matches the world click coordinates for boats and
+land placements, or the rail block center `(0.5, 0.5, 0.5)` for minecarts.
+Coordinates are compared at the wire's
 float32 precision, with a tolerance of `0.001` block per axis for minecarts.
 The result retains the position from the matching initial packet. An
 enderman or minecart can move after that packet, including before the SDK

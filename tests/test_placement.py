@@ -1,6 +1,7 @@
 import asyncio
 from dataclasses import FrozenInstanceError
 from enum import IntEnum
+from itertools import product
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -1328,20 +1329,54 @@ class EntityPlacementTests(_EntityPlacementHarness):
                 await self.deliver(self.spawn(-index, position=center, actor_type=actor))
                 self.assert_entity_placement_completed(await pending, EntitySpawn(-index, index, actor, center))
 
-    async def test_new_wide_tall_eggs_reject_a_low_roof_or_neighbor_stone(self):
+    async def prepare_wide_tall_egg(self, mob):
         x, y, z = SUPPORT
         await self.deliver(
+            self.registry_packet(f"minecraft:{mob}_spawn_egg"), self.boat_slot(1),
             self.block(SUPPORT, STONE), self.block(SUPPORT, layer=1),
             *(self.block((x + dx, y + dy, z + dz), layer=layer)
               for dx in (-1, 0, 1) for dz in (-1, 0, 1) for dy in (1, 2, 3) for layer in (0, 1)),
         )
-        for mob in ("camel", "iron_golem", "ravager"):
-            await self.deliver(self.registry_packet(f"minecraft:{mob}_spawn_egg"), self.boat_slot(1))
-            for obstruction in ((x, y + 3, z), (x + 1, y + 1, z)):
-                with self.subTest(mob=mob, obstruction=obstruction):
-                    await self.deliver(self.block(obstruction, STONE))
-                    await self.assert_entity_placement_rejected()
-                    await self.deliver(self.block(obstruction))
+
+    async def test_wide_tall_egg_rejects_unsupported_obstructions(self):
+        x, y, z = SUPPORT
+        east, west = (x + 1, y + 1, z), (x - 1, y + 1, z)
+        dirt = lookup_vanilla_block_state(vanilla_state_tag("minecraft:dirt", {}))[1]
+        await self.prepare_wide_tall_egg("iron_golem")
+        for added in ((self.block((x, y + 3, z), STONE),), (self.block((x + 1, y + 2, z), STONE),),
+                      (self.block((x + 1, y + 1, z + 1), STONE),), (self.block(east, dirt),),
+                      (self.block(east, 123456789),),
+                      (self.block(east, STONE), self.block(west, STONE)),
+                      (self.block(east, STONE), self.block(east, WATER, layer=1))):
+            with self.subTest(added=added):
+                await self.deliver(*added)
+                await self.assert_entity_placement_rejected()
+                await self.deliver(*(self.b.UpdateBlockPacket(pos=p.pos, runtime_id=HASHED_AIR_RUNTIME_ID, layer=p.layer)
+                                     for p in added))
+        await self.prepare_wide_tall_egg("camel_husk")
+        await self.deliver(self.block(east, STONE))
+        await self.assert_entity_placement_rejected()
+
+    async def test_wide_tall_egg_rechecks_blocker_clearance_and_stack_at_write(self):
+        x, y, z = SUPPORT
+        east = (x + 1, y + 1, z)
+        b = self.b
+        corrections = (
+            self.block(east), self.block((x - 1, y + 3, z + 1), STONE, layer=1),
+            b.MobEquipmentPacket(runtime_id=7, item=b.SerializedNetworkItemStackDescriptor(), slot=BOAT_SLOT,
+                                 selected_slot=BOAT_SLOT, container_id=b.ContainerID.INVENTORY),
+        )
+        for correction in corrections:
+            with self.subTest(correction=correction):
+                await self.prepare_wide_tall_egg("iron_golem")
+                await self.deliver(self.block(east, STONE))
+
+                async def sync(*, timeout):
+                    await self.deliver(correction)
+
+                self.movement.wait_for_position_sync.side_effect = sync
+                await self.assert_entity_placement_rejected()
+                self.assert_observers_restored()
 
     async def test_tall_egg_rejects_an_unknown_or_blocked_third_cell(self):
         x, y, z = SUPPORT
@@ -1624,6 +1659,67 @@ class CreativeEntityPlacementTests(_EntityPlacementHarness):
     def assert_creative_cleanup(self):
         self.assert_observers_restored()
         self.assertFalse(self.creative._game_mode_observers)
+
+    async def test_wide_tall_egg_requires_exact_shift_and_mode_inventory_on_every_side(self):
+        x, y, z = SUPPORT
+        # Expected block-local coordinates for the positive and negative wall directions.
+        offsets = (("camel", .15, .85), ("iron_golem", .3, .7), ("ravager", .025, .975))
+        sides = ((1, 0), (-1, 0), (0, 1), (0, -1))
+        geometry = tuple(self.block((x + dx, y + dy, z + dz), layer=layer)
+                         for dx, dy, dz, layer in product((-1, 0, 1), (1, 2, 3), (-1, 0, 1), (0, 1)))
+        for index, (mode, (mob, low, high), (dx, dz)) in enumerate(product(("SURVIVAL", "CREATIVE"), offsets, sides)):
+            with self.subTest(mode=mode, mob=mob, side=(dx, dz)):
+                self.wire.sent.clear()
+                self.completions.clear()
+                self.creative_completions.clear()
+                actor = f"minecraft:{mob}"
+                await self.deliver(self.mode(mode))
+                await self.prepare(actor + "_spawn_egg")
+                wall, opposite = (x + dx, y + 1, z + dz), (x - dx, y + 1, z - dz)
+                await self.deliver(*geometry, self.block(wall, STONE), self.block(opposite, STONE))
+                self.assert_partial(await self.place(), "precondition_failed", submitted=False)
+                self.assertEqual(self.wire.sent, [])
+
+                await self.deliver(self.block(opposite))
+                pending = await self.arm_click(self.place())
+                click, = self.wire.sent
+                tx = click.variant_transaction
+                self.assertEqual((tx.target_block_id, tx.face, tx.click_pos.y), (STONE, 1, 1.0))
+                expected_axis = {-1: high, 0: .5, 1: low}
+                exact = (x + expected_axis[dx], y + 1., z + expected_axis[dz])
+                identity = -400 - index * 3
+                shifted = self.spawn(identity, position=exact, actor_type=actor)
+                await self.deliver(self.born(identity - 1, actor=actor),
+                                   self.spawn(identity - 2, position=(exact[0] + .001, exact[1], exact[2]), actor_type=actor))
+                creative = mode == "CREATIVE"
+                receipt = self.report() if creative else self.report(stack_size=1, net_id_variant=22)
+                unmatched = self.report(stack_size=1) if creative else self.report()
+                if index % 2:
+                    await self.deliver(shifted, unmatched)
+                    self.assertFalse(pending.done())
+                    await self.deliver(receipt)
+                else:
+                    await self.deliver(receipt)
+                    self.assertFalse(pending.done())
+                    await self.deliver(shifted)
+                result = await pending
+                self.assertEqual(result.spawn, EntitySpawn(identity, -identity, actor,
+                                                           (shifted.pos.x, shifted.pos.y, shifted.pos.z)))
+                self.assertTrue(result.submitted)
+                self.assertEqual(len(self.creative_completions), 1)
+                self.assertIs(self.creative_completions[0], result)
+                if creative:
+                    self.assert_partial(result, "creative_observations_complete", spawn=True, report=True)
+                    self.assertEqual(result.unchanged_stack_report.count, 2)
+                    self.assertEqual(self.completions, [])
+                else:
+                    self.assertEqual(result.reason, "observations_complete")
+                    self.assertIsNone(result.unchanged_stack_report)
+                    debit = result.inventory_change
+                    self.assertEqual((debit.before.count, debit.after.count), (2, 1))
+                    self.assertIs(self.completions[0], result)
+                    self.assertEqual(len(self.completions), 1)
+                self.assert_creative_cleanup()
 
     async def test_creative_observations_complete_in_either_order_for_both_items(self):
         initial = self.inventory.held_item.observed_item

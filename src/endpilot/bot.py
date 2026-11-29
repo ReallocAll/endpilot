@@ -2987,9 +2987,12 @@ class Bot:
         Ordinary protocol 2225 land eggs on stone tops check two air cells
         directly above the stone. Creaking, enderman, and wither skeleton eggs
         require three air cells in the center column. Camel, camel husk, iron
-        golem, and ravager eggs require a centered 3-by-3-by-3 air volume.
-        These checks cover both block layers, and layer 1 of the clicked
-        stone must also be air. Allow room for wider mobs beyond the checked
+        golem, and ravager eggs check a centered 3-by-3-by-3 volume for air.
+        In Survival and Creative, camels, iron golems, and ravagers allow
+        one neighboring stone at spawn-foot height in a cardinal direction.
+        The predicted center is half the actor's width from that stone face.
+        Both layers of the volume and layer 1 of the clicked stone must be
+        observed. Allow room for wider mobs beyond the checked
         cells. Cod, salmon, and tropical fish eggs use a stone top under one
         or two cells of source water. Cod also accepts one cell of horizontally
         flowing water at liquid depth 1. The water column needs air above it
