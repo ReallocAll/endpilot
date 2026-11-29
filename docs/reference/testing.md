@@ -76,6 +76,14 @@ a finite, nonzero single-precision value. For example,
 `/camera @s fade time 0.25 0.5 1.0 c` can return `color`. The same also
 works inside `/execute run`. The server checks permitted camera durations.
 
+On protocol 2225, `/execute rotated` takes two absolute decimal words in
+its advertised rotation overload. For example, `/execute rotated 0 0 r`
+can return `rotated` and `run`. For the advertised circular and rectangular
+`/tickingarea add` overloads, an unquoted name accepts ASCII letters, digits,
+underscores and hyphens. For example,
+`/tickingarea add circle 8 220 8 1 named-iron t` can return `true`.
+Both work inside `/execute run` and replace only the current prefix.
+
 Ordinary commands with an advertised `Selection` parameter can complete
 literal names from the current connection's player list. `/give "Dm P` can
 return `"Dm Peer"` and replace the input from the opening quote onward.

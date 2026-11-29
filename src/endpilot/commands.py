@@ -33,10 +33,13 @@ _LITERAL_PLAYER_NAME = re.compile(r"[A-Za-z0-9_]+(?: +[A-Za-z0-9_]+)*")
 _PLAYER_NAME_ESCAPE = re.compile(r'\\(["\\])')
 _QUOTED_PLAYER = re.compile(r'"((?:[^"\\\r\n]|\\["\\])*)("|\\?\Z)')
 _COMMAND_WORD = re.compile(r"\S+")
+_TICKING_AREA_NAME = re.compile(r"[A-Za-z0-9_-]+")
 _SELECTION_SYMBOL = 0x00100008
 _TARGET_SYMBOLS = (_SELECTION_SYMBOL, 0x0010000A)
 _INTEGER_SYMBOL = 0x00100001
 _VAL_SYMBOL = 0x00100003
+_RVAL_SYMBOL = 0x00100004
+_STRING_SYMBOL = 0x00100038
 _INTEGER_ARGUMENT = re.compile(r"-?[0-9]+")
 _DECIMAL_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
 # Binary32 rounding midpoints at zero (2**-150) and at overflow.
@@ -85,7 +88,7 @@ class CommandCompletion:
 # accepts a plain literal name where the existing positional grammar supports one.
 type _EnumRef = tuple[str, ...] | int
 type _CompletionRef = _EnumRef | Literal[
-    "@s", "selection", "execute-target", "integer", "decimal", "position", "block-states"
+    "@s", "selection", "execute-target", "integer", "decimal", "position", "block-states", "tickingarea-name"
 ] | None
 type _CompletionPrefix = tuple[_CompletionRef, ...]
 type _WordPosition = tuple[int, int]
@@ -125,6 +128,8 @@ class _CommandAdvertisement:
             return _matches_integer_argument(argument)
         if ref == "decimal":
             return _matches_decimal_argument(argument)
+        if ref == "tickingarea-name":
+            return _TICKING_AREA_NAME.fullmatch(argument) is not None
         return argument in self.enum_values(ref)
 
     def complete_parameters(
@@ -477,16 +482,24 @@ def _consume_position(words: list[str], prefix: str, position: int, offset: int)
 
 
 def _completion_prefix(
-    params, hard_enums: tuple[tuple[str, ...], ...], soft_enum_count: int, *, use_roster: bool, protocol_number: int,
+    params, hard_enums: tuple[tuple[str, ...], ...], soft_enum_count: int, *, command_name: str, protocol_number: int,
 ) -> _CompletionPrefix:
     result = []
-    for param in params:
+    for index, param in enumerate(params):
         if param.parse_symbol == 0x0010000A and not param.optional:
             result.append(None)
-        elif param.parse_symbol == _SELECTION_SYMBOL and use_roster:
+        elif param.parse_symbol == _SELECTION_SYMBOL and command_name != "tell":
             result.append("selection")
         elif protocol_number == 2225 and param.parse_symbol == _BLOCK_STATES_SYMBOL:
             result.append("block-states")
+        elif (
+            protocol_number == 2225 and command_name == "tickingarea" and index == len(params) - 2
+            and param.parse_symbol == _STRING_SYMBOL and param.name == "name" and param.optional
+            and result in ([("add",), "position", "position"], [("add",), ("circle",), "position", "integer"])
+            and params[-1].name == "preload" and params[-1].optional
+            and _parameter_ref(params[-1].parse_symbol, hard_enums, soft_enum_count) == ("true", "false")
+        ):
+            result.append("tickingarea-name")
         elif (ref := _parameter_ref(param.parse_symbol, hard_enums, soft_enum_count)) is not None:
             result.append(ref)
         else:
@@ -508,7 +521,7 @@ def _is_scoreboard_numeric_overload(packet, params, prefix: _CompletionPrefix) -
     )
 
 
-def _chained_groups(packet, record, hard_enums, soft_enum_count: int) -> _ChainedGroups:
+def _chained_groups(packet, record, hard_enums, soft_enum_count: int, protocol_number: int) -> _ChainedGroups:
     groups = {}
     for index in dict.fromkeys(record.chained_subcommand_indexes):
         if not 0 <= index < len(packet.chained_subcommands):
@@ -534,6 +547,16 @@ def _chained_groups(packet, record, hard_enums, soft_enum_count: int) -> _Chaine
             allowed = by_enum.get(symbol & 0xFFFFF, ())
             first_values = tuple(value for value in enum_values if value in allowed)
             if not first_values:
+                continue
+            if (
+                protocol_number == 2225 and native_execute and first_values == ("rotated",)
+                and tuple((param.name, param.parse_symbol, param.optional) for param in rest) == (
+                    ("yaw", _RVAL_SYMBOL, False), ("pitch", _RVAL_SYMBOL, False),
+                    ("chainedCommand", 0x08100000 + index, False),
+                )
+            ):
+                # Absolute rotation uses the same decimal words as Val.
+                overloads.append(_ChainedOverload((first_values, "decimal", "decimal"), index))
                 continue
             parameters: list[_CompletionRef] = [first_values]
             continuation = None
@@ -609,7 +632,7 @@ def _command_advertisement(packet, protocol_number: int) -> _CommandAdvertisemen
                 continue
             params = overload.params
             prefix = _completion_prefix(
-                params, hard_enums, len(soft_enums), use_roster=record.name != "tell", protocol_number=protocol_number,
+                params, hard_enums, len(soft_enums), command_name=record.name, protocol_number=protocol_number,
             )
             if not prefix:
                 continue
@@ -619,7 +642,7 @@ def _command_advertisement(packet, protocol_number: int) -> _CommandAdvertisemen
                 and all(isinstance(ref, (int, tuple)) for ref in prefix[:2])
             ):
                 scoreboard_targets.append((prefix, _is_scoreboard_numeric_overload(packet, params, prefix)))
-        groups = _chained_groups(packet, record, hard_enums, len(soft_enums))
+        groups = _chained_groups(packet, record, hard_enums, len(soft_enums), protocol_number)
         if prefixes or groups:
             for name in names:
                 if prefixes:

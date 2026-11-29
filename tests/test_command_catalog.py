@@ -1065,6 +1065,80 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/shell run test:probe g", "g", ())
         query("/shell run shared g", "g", ("guard",))
 
+    async def test_tickingarea_name_and_absolute_rotation_use_advertised_slots(self):
+        packet = self.b.AvailableCommandsPacket
+        values = ("add", "circle", "true", "false", "preload", "rotated", "align", "run")
+        add, circle, boolean, preload, rotated, align, run = (0x00300000 + i for i in range(7))
+        position, integer, string, rval, chain = 0x00100040, 0x00100001, 0x00100038, 0x00100004, 0x08100000
+        name = packet.ParamData(name="name", parse_symbol=string, optional=True)
+        preload_option = packet.ParamData(name="preload", parse_symbol=boolean, optional=True)
+        ticking_overloads = [
+            packet.OverloadData(is_chaining=False, params=[*self.overload(*symbols).params, name, preload_option])
+            for symbols in ((add, circle, position, integer), (add, position, position), (preload,))
+        ]
+
+        def advertise(pitch=rval):
+            return packet(
+                enum_values=values, chained_subcommand_values=values,
+                enums=[
+                    packet.EnumData(name=enum, values=indices)
+                    for enum, indices in (
+                        ("TickingAreaModeAdd", (0,)), ("AddTickingAreaType", (1,)), ("Boolean", (2, 3)),
+                        ("TickingAreaModePreload", (4,)), ("Option_Rotated", (5,)), ("Option_Align", (6,)),
+                        ("Option_Run", (7,)),
+                    )
+                ],
+                chained_subcommands=[packet.ChainedSubcommandData(name="ExecuteChainedOption_0", values=[
+                    packet.ChainedSubcommandRelationship(sub_command_first_value=value, sub_command_second_value=enum)
+                    for value, enum in ((5, 4), (6, 5), (7, 6))
+                ])],
+                commands=[
+                    *(packet.CommandData(name=label, alias_enum=-1, overloads=ticking_overloads)
+                      for label in ("tickingarea", "custom")),
+                    packet.CommandData(name="execute", alias_enum=-1, chained_subcommand_indexes=(0,), overloads=[
+                        packet.OverloadData(is_chaining=True, params=[
+                            packet.ParamData(name=label, parse_symbol=symbol)
+                            for label, symbol in (
+                                ("subcommand", rotated), ("yaw", rval), ("pitch", pitch), ("chainedCommand", chain),
+                            )
+                        ]),
+                        self.overload(align, string, chain, chaining=True),
+                        self.overload(run, 0x0010005A, chaining=True),
+                    ]),
+                    packet.CommandData(name="say", alias_enum=-1),
+                ],
+            )
+
+        await self.join(advertise())
+
+        def query(text, active, expected):
+            with self.subTest(text=text):
+                sent = tuple(self.wire.sent)
+                self.assertEqual(self.bot.complete_command(text), expected)
+                self.assertEqual(self.bot.complete_command_with_span(text),
+                                 CommandCompletion(len(text) - len(active), len(text), expected))
+                self.assertEqual(tuple(self.wire.sent), sent)
+
+        circle_command = "tickingarea add circle 8 220 8 1"
+        query(f"/{circle_command} named-iron t", "t", ("true",))
+        query(f" \t/execute run {circle_command} section_2 f", "f", ("false",))
+        query("/tickingarea add 0 220 0 15 220 15 lids ", "", ("true", "false"))
+        query(f"/{circle_command} named-iron", "named-iron", ())
+        for invalid in ('"named-iron"', "@s", "ticking.area", "区块", ""):
+            query(f"/{circle_command} {invalid} t", "t", ())
+        query(f"/{circle_command.replace('tickingarea', 'custom')} named-iron t", "t", ())
+        query("/tickingarea preload named-iron t", "t", ())
+        query("/execute rotated +.25 -90.0 r", "r", ("rotated", "run"))
+        query("/execute run execute rotated 0 0 run sa", "sa", ("say",))
+        query("/execute rotated 0 0", "0", ())
+        for invalid in ("~", "1e2", '"0"', "inf", ".25"):
+            query(f"/execute rotated 0 {invalid} r", "r", ())
+        query("/execute align xyz r", "r", ())
+        query("/execute align named-iron r", "r", ())
+
+        await self.deliver(advertise(pitch=integer))
+        query("/execute rotated 0 0 r", "r", ())
+
     async def test_val_completion_uses_exact_single_precision_boundaries(self):
         packet = self.b.AvailableCommandsPacket
         val, relative_value, detail = 0x00100003, 0x00100004, 0x00300000
