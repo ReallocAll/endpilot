@@ -5,7 +5,8 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from heapq import nsmallest
-from math import atan2, degrees, dist, floor, hypot, isqrt, prod
+from itertools import product
+from math import atan2, ceil, degrees, dist, floor, hypot, isclose, isqrt, prod
 from types import MappingProxyType
 from typing import Literal
 
@@ -1330,7 +1331,9 @@ class Blocks:
     def mining_face(self, position: tuple[int, int, int]) -> MiningFaceResult:
         return self._sample_mining_face(position)
 
-    def can_mine_block(self, position: tuple[int, int, int]) -> bool | None:
+    def can_mine_block(self, position: tuple[int, int, int], *, creative: bool = False,
+                       creative_hand: Literal["minecraft:air", "minecraft:diamond_sword"] | None = None,
+                       creative_size: tuple[float | None, float | None] = (None, None)) -> bool | None:
         if (self._protocol != 2225 or self._custom_blocks or self._closed
                 or self.packets._reader_end_result()[0] or self.movement._changing_dimension):
             return None
@@ -1342,16 +1345,53 @@ class Blocks:
         state = self._vanilla_state(block.runtime_id)
         if state is None:
             return None
-        if state.is_air or state.name in _ORDINARY_FLUID_BLOCKS or vanilla_blocks(2225)[state.name].hardness < 0:
+        if state.is_air:
+            return False
+        if creative:
+            if (creative_hand is None or state.name not in ("minecraft:dirt", "minecraft:obsidian")
+                    or (creative_hand == "minecraft:diamond_sword" and state.name != "minecraft:dirt")
+                    or _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids)):
+                return None
+        elif state.name in _ORDINARY_FLUID_BLOCKS or vanilla_blocks(2225)[state.name].hardness < 0:
             return False
         if not self.movement._can_send_input or self.movement._stationary_mining_pose() is None:
             return None
+        if creative and not self._creative_mining_stance(creative_size):
+            return None
         status = self._sample_mining_face(position, encoded=True).status
+        if creative:
+            return creative_hand == "minecraft:air" if status == "hit" else None
         if status == "excluded":
             return False
         if status == "hit" and _vanilla_state_survival_break_observed(block.runtime_id, hashed=self.hashed_runtime_ids):
             return True
         return None
+
+    def _creative_mining_stance(self, size: tuple[float | None, float | None]) -> bool:
+        width, height = size
+        if (width is None or height is None or not isclose(width, .6, abs_tol=.001)
+                or not isclose(height, 1.8, abs_tol=.001)):
+            return False
+        movement = self.movement
+        motion = movement.state
+        feet = movement.observed_feet_position
+        if (motion.moving or motion.sneaking or movement._pose_candidate is not None or movement._pose_intents
+                or movement._entity_cursor_pose() is None or feet is None or motion.feet_position is None
+                or dist(feet, motion.feet_position) > .01):
+            return False
+        x, y, z = feet
+        feet_cell_y = floor(y)
+        plane_y = round(y)
+        if feet_cell_y < plane_y:
+            # The float32 eye height can place feet just below an integer surface.
+            wire_eye_y = self.packets.protocol.binding.Vec3(y=plane_y + 1.62).y
+            if movement.position[1] == wire_eye_y:
+                feet_cell_y = plane_y
+        half_width = width / 2
+        body = product(range(floor(x - half_width), ceil(x + half_width)),
+                       range(feet_cell_y, ceil(y + height)),
+                       range(floor(z - half_width), ceil(z + half_width)))
+        return all(self._stance_clearance(cell) is True for cell in body)
 
     def _sample_mining_face(self, position, *, encoded: bool = False) -> MiningFaceResult:
         position = _mining_position(position)

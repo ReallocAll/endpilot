@@ -62,6 +62,7 @@ from .game_hp_estimate import (
 from .harvest import HarvestTool, HarvestToolChest, HarvestTools
 from .inventory import (
     CursorObservation, EquipmentSlotChange, HeldItemSnapshot, HeldItemStack, Inventory, InventorySlotChange, _EquipmentSlot,
+    _stack_snapshot,
 )
 from .item_registry import ItemRegistrySnapshot
 from .item_use import ItemConsumption, ItemCooldownEvent, ItemUse
@@ -3154,18 +3155,51 @@ class Bot:
         return self._blocks.mining_face(position)
 
     def can_mine_block(self, position: tuple[int, int, int]) -> bool | None:
-        """Check cached conditions for an ordinary survival break with automatic aim.
+        """Check cached conditions for an ordinary break with automatic aim.
 
-        True confirms a supported material and an encodable hit. False means
-        a verified block or its geometry rules out the attempt. None means
-        the conditions cannot be confirmed. The query keeps the current aim
-        and sends no packets. Drops and completion depend on the server.
+        Survival checks supported materials and geometry. On the protocol 2225
+        vanilla palette, creative checks dry, grounded attempts on plain dirt
+        and obsidian with an empty hand, or plain dirt with a diamond sword.
+        True confirms the supported conditions. False means the known block,
+        geometry or hand rules out the attempt. Unverified conditions return None,
+        including creative targets outside the current automatic aim range.
+        The query keeps the current aim and sends no packets. Drops and completion
+        depend on the server.
         """
         position = _mining_position(position)
         blocks, session = self._blocks, self._session_end_state
-        if blocks is None or session is None or session.result is not None or self.game_mode != GameType.SURVIVAL:
+        if blocks is None or session is None or session.result is not None:
             return None
-        return blocks.can_mine_block(position)
+        mode = self.game_mode
+        if mode == GameType.SURVIVAL:
+            return blocks.can_mine_block(position)
+        if mode == GameType.CREATIVE:
+            size = self._player_state._collision_size if self._player_state is not None else (None, None)
+            return blocks.can_mine_block(position, creative=True, creative_hand=self._creative_mining_hand(),
+                                         creative_size=size)
+        return None
+
+    def _creative_mining_hand(self) -> Literal["minecraft:air", "minecraft:diamond_sword"] | None:
+        player, inventory = self._player_state, self._inventory
+        if (self.protocol.number != 2225 or player is None or inventory is None
+                or player._closed or player._disconnected or player.is_dead):
+            return None
+        abilities = player.abilities
+        mine = 1 << int(self.protocol.binding.AbilitiesIndex.MINE)
+        if (not (abilities.abilities_set & abilities.ability_values & mine) or player._observed_flying is not False
+                or player.flight_target(require_permission=False)[0] is not False):
+            return None
+        slot = inventory.selected_slot
+        held = inventory._known_main_transfer_slot(slot)
+        if not (inventory._has_confirmed_selection(slot, held)
+                and inventory._main_slot_agrees_with_equipment(slot, _stack_snapshot(held))):
+            return None
+        if held.id == 0:
+            return "minecraft:air"
+        registry = self.item_registry
+        if registry is not None and registry.name_for_id(held.id) == "minecraft:diamond_sword":
+            return "minecraft:diamond_sword"
+        return None
 
     def estimate_mining_ticks(self, position: tuple[int, int, int]) -> int | None:
         """Estimate nominal break ticks for the current hand and observed block.

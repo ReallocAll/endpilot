@@ -12,8 +12,10 @@ from endpilot.blocks import Blocks, BlockUpdate, HASHED_AIR_RUNTIME_ID, HASHED_U
 from endpilot.creative_inventory import CreativeInventory
 from endpilot.harvest import HarvestTools
 from endpilot.inventory import Inventory
-from endpilot.login import _SessionEndState
+from endpilot.item_registry import ItemRegistrySnapshot
+from endpilot.login import JoinSession, _SessionEndState
 from endpilot.movement import Movement
+from endpilot.player_state import PlayerState
 
 from test_blocks import PacketStream
 from test_harvest import DIAMOND_ORE
@@ -33,6 +35,9 @@ OLDER_KELP = 3595616771
 WATER_SOURCE = 1211861802
 FLOWING_WATER = 62776960
 ICE = 107547877
+DIRT = 2186211206
+OBSIDIAN = 2781850042
+DIAMOND_SWORD = 731
 
 
 class MiningFaceTests(unittest.IsolatedAsyncioTestCase):
@@ -58,13 +63,13 @@ class MiningFaceTests(unittest.IsolatedAsyncioTestCase):
         x, y, z = position
         self.emit(self.b.UpdateBlockPacket(pos=self.b.BlockPos(x=x, y=y, z=z), runtime_id=runtime_id, layer=layer))
 
-    def eye(self, x=4.5, y=100.5, z=8.5):
-        self.emit(self.b.MovePlayerPacket(player_id=7, pos=self.b.Vec3(x=x, y=y, z=z), on_ground=True))
+    def eye(self, x=4.5, y=100.5, z=8.5, *, on_ground=True):
+        self.emit(self.b.MovePlayerPacket(player_id=7, pos=self.b.Vec3(x=x, y=y, z=z), on_ground=on_ground))
 
-    def air(self, column=0, *, dimension=0):
+    def air(self, column=0, *, dimension=0, section=6):
         b = self.b
         self.emit(b.SubChunkPacket(
-            dimension_type=dimension, center_pos=b.SubChunkPos(x=column, y=6, z=0),
+            dimension_type=dimension, center_pos=b.SubChunkPos(x=column, y=section, z=0),
             sub_chunk_data=[b.SubChunkPacket.SubChunkPacketData(
                 sub_chunk_pos_offset=b.SubChunkPacket.SubChunkPosOffset(x=0, y=0, z=0),
                 result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR,
@@ -144,13 +149,56 @@ class MiningFaceTests(unittest.IsolatedAsyncioTestCase):
         finally:
             remove()
 
-    def enable_preflight(self):
+    def enable_preflight(self, *, on_game_mode=None):
         b = self.b
         self.bot._session_end_state = _SessionEndState()
         self.bot._creative = CreativeInventory(self.stream, self.inventory, None, 9, {}, (
             b.StartGamePacket(entity_game_type=b.GameType.SURVIVAL),
-        ))
+        ), on_game_mode=on_game_mode)
         self.addCleanup(self.bot._creative.close)
+
+    def enable_creative_preflight(self):
+        self.bot._inventory = self.inventory
+        self.bot._player_state = PlayerState(self.stream, 7, unique_id=9)
+        self.addCleanup(self.bot._player_state.close)
+        self.enable_preflight(on_game_mode=self.bot._player_state._observe_game_mode)
+        self.bot._session = JoinSession(self.stream, None, "127.0.0.1")
+        self.bot._session.item_registry = ItemRegistrySnapshot({DIAMOND_SWORD: "minecraft:diamond_sword"})
+        self.emit(self.b.SetPlayerGameTypePacket(player_game_type=self.b.GameType.CREATIVE))
+
+    def mining_abilities(self, *layers, player=9):
+        data = self.b.SerializedAbilitiesData
+        self.emit(self.b.UpdateAbilitiesPacket(data=data(target_player=player, layers=[data.SerializedLayer(
+            serialized_layer=getattr(data.SerializedAbilitiesLayer, layer), abilities_set=defined, ability_values=values,
+        ) for layer, defined, values in layers])))
+
+    def creative_hand_slot(self, item_id=0):
+        b = self.b
+        stack = b.SerializedNetworkItemStackDescriptor(
+            id=item_id, stack_size=1 if item_id else 0, net_id_variant=10 if item_id else None,
+            user_data_buffer=bytes(10) if item_id else b"",
+        )
+        self.emit(b.InventorySlotPacket(inventory_id=b.ContainerID.INVENTORY, slot=0, item=stack))
+
+    def creative_player_pose(self, *, low_flags=0, size=(.6, 1.8), player=7):
+        b = self.b
+        width, height = size
+        self.emit(b.SetActorDataPacket(id=player, packed_items=b.SynchedActorData.CopyableDataList(data=[
+            b.DataItemEntry(id=0, payload=b.DataItemInt64Payload(value=low_flags)),
+            b.DataItemEntry(id=92, payload=b.DataItemInt64Payload(value=0)),
+            b.DataItemEntry(id=b.ActorDataIDs.COLLISION_BOX,
+                            payload=b.DataItemVec3Payload(value=b.Vec3(x=width, y=height))),
+        ])))
+
+    async def prepare_creative_dirt(self, *, x=4.5):
+        self.enable_creative_preflight()
+        self.scene(x=x)
+        self.block(TARGET, DIRT)
+        self.creative_hand_slot()
+        await self.bot.select_hotbar(0)
+        mine = 1 << int(self.b.AbilitiesIndex.MINE)
+        flying = 1 << int(self.b.AbilitiesIndex.FLYING)
+        self.mining_abilities(("BASE", mine | flying, mine))
 
     async def test_automatic_mining_after_a_sprint_jump_uses_the_settled_input_origin(self):
         self.enable_preflight()
@@ -393,6 +441,185 @@ class MiningFaceTests(unittest.IsolatedAsyncioTestCase):
         self.bot._session_end_state.finish(SessionEnd("local_close"))
         self.assertIsNone(self.bot.can_mine_block(TARGET))
         self.assertEqual(self.stream.sent, [])
+
+    async def test_creative_preflight_uses_only_supported_primary_states_and_encodable_faces(self):
+        self.enable_creative_preflight()
+        mine = 1 << int(self.b.AbilitiesIndex.MINE)
+        flying = 1 << int(self.b.AbilitiesIndex.FLYING)
+        self.mining_abilities(("BASE", mine | flying, mine))
+        self.creative_hand_slot()
+        await self.bot.select_hotbar(0)
+        await self.bot.set_rotation(13, 28)
+        sent = len(self.stream.sent)
+        for hashed, dirt, obsidian, bedrock in (
+            (True, DIRT, OBSIDIAN, 0xF5AC7CFB),
+            (False, 14825, 2587, 19770),
+        ):
+            with self.subTest(hashed=hashed):
+                self.blocks.hashed_runtime_ids = hashed
+                self.eye(x=3.6)
+                self.creative_player_pose()
+                self.block(TARGET, dirt, layer=1)
+                self.assertIsNone(self.bot.can_mine_block(TARGET))
+                self.air()
+                self.assertIs(self.bot.can_mine_block(TARGET), False)
+                self.block(TARGET, dirt)
+                self.assertIs(self.bot.can_mine_block(TARGET), True)
+                self.block(TARGET, obsidian)
+                self.assertIs(self.bot.can_mine_block(TARGET), True)
+                self.block(TARGET, bedrock)
+                self.assertIsNone(self.bot.can_mine_block(TARGET))
+                self.block(TARGET, dirt)
+                self.eye(x=3.25)
+                self.assertIsNone(self.bot.can_mine_block(TARGET))
+                self.eye(x=3.6)
+                self.block(WALL, dirt)
+                self.assertIsNone(self.bot.can_mine_block(TARGET))
+                self.emit(self.b.ChangeDimensionPacket(dimension_id=0))
+        self.assertEqual((len(self.stream.sent), self.bot.rotation, self.bot.mining_target), (sent, (13, 28), None))
+
+    async def test_creative_preflight_requires_own_effective_mine_permission_and_a_confirmed_hand(self):
+        self.enable_creative_preflight()
+        self.scene()
+        self.creative_player_pose()
+        self.block(TARGET, DIRT)
+        mine = 1 << int(self.b.AbilitiesIndex.MINE)
+        flying = 1 << int(self.b.AbilitiesIndex.FLYING)
+        self.mining_abilities(("BASE", mine | flying, mine), player=20)
+        self.creative_hand_slot()
+        await self.bot.select_hotbar(0)
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.mining_abilities(("BASE", flying, mine))
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.mining_abilities(("COMMANDS", mine, 0), ("BASE", mine | flying, mine))
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.mining_abilities(("COMMANDS", mine, mine), ("BASE", mine | flying, 0))
+        self.assertIs(self.bot.can_mine_block(TARGET), True)
+
+        self.creative_hand_slot(DIAMOND_SWORD)
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        await self.bot.select_hotbar(0)
+        sent = len(self.stream.sent)
+        self.assertIs(self.bot.can_mine_block(TARGET), False)
+        self.eye(x=3.25)
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.eye()
+        self.block(TARGET, OBSIDIAN)
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.block(TARGET, DIRT)
+        self.creative_hand_slot()
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.assertEqual(len(self.stream.sent), sent)
+        await self.bot.select_hotbar(0)
+        self.assertIs(self.bot.can_mine_block(TARGET), True)
+        self.creative_hand_slot(318)  # The session registry does not identify this item.
+        await self.bot.select_hotbar(0)
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+
+    async def test_creative_preflight_requires_dry_grounded_stance(self):
+        await self.prepare_creative_dirt()
+        mine = 1 << int(self.b.AbilitiesIndex.MINE)
+        flying = 1 << int(self.b.AbilitiesIndex.FLYING)
+        sent = len(self.stream.sent)
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.creative_player_pose()
+        self.assertIs(self.bot.can_mine_block(TARGET), True)
+        for unresolved in (WATER_SOURCE, 0xA4D5CCB6, HASHED_UNKNOWN_RUNTIME_ID):
+            self.block((4, 100, 8), unresolved, layer=1)
+            self.assertEqual(self.bot.mining_face(TARGET).status, "hit")
+            self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.block((4, 100, 8), HASHED_AIR_RUNTIME_ID, layer=1)
+        b = self.b
+        for flags in (1 << int(b.ActorFlags.SWIMMING), 0):
+            self.creative_player_pose(low_flags=flags)
+            self.assertIs(self.bot.can_mine_block(TARGET), None if flags else True)
+        self.eye(on_ground=False)
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.eye()
+        self.mining_abilities(("BASE", mine | flying, mine | flying))
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.mining_abilities(("BASE", mine, mine))
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.mining_abilities(("BASE", mine | flying, mine))
+        self.assertIs(self.bot.can_mine_block(TARGET), True)
+        player = self.bot._player_state
+        _, revision = player.flight_target(require_permission=False)
+        player.flight_submitted(True, revision)
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.mining_abilities(("BASE", mine | flying, mine))
+        self.assertIs(self.bot.can_mine_block(TARGET), True)
+        self.emit(b.SetPlayerGameTypePacket(player_game_type=b.GameType.SURVIVAL))
+        self.emit(b.SetPlayerGameTypePacket(player_game_type=b.GameType.CREATIVE))
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.mining_abilities(("BASE", mine | flying, mine))
+        self.assertIs(self.bot.can_mine_block(TARGET), True)
+        self.assertEqual(len(self.stream.sent), sent)
+
+    async def test_creative_preflight_waits_for_own_standing_after_sneak_release(self):
+        await self.prepare_creative_dirt()
+        self.creative_player_pose()
+        self.assertIs(self.bot.can_mine_block(TARGET), True)
+        await self.bot.set_sneaking(True)
+        self.creative_player_pose(low_flags=1 << int(self.b.ActorFlags.SNEAKING))
+        await self.bot.set_sneaking(False)
+        self.assertFalse(self.bot.movement_state.sneaking)
+        self.assertEqual(self.bot.mining_face(TARGET).status, "hit")
+        sent = len(self.stream.sent)
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.creative_player_pose(player=20)
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.creative_player_pose()
+        self.assertIs(self.bot.can_mine_block(TARGET), True)
+        self.assertEqual(len(self.stream.sent), sent)
+
+    async def test_creative_preflight_checks_both_layers_of_the_observed_body_footprint(self):
+        await self.prepare_creative_dirt(x=4.9)
+        self.creative_player_pose()
+        sent = len(self.stream.sent)
+        self.assertIs(self.bot.can_mine_block(TARGET), True)
+        neighbor = (5, 99, 8)
+        for layer in (0, 1):
+            with self.subTest(layer=layer):
+                self.block(neighbor, WATER_SOURCE, layer=layer)
+                self.assertEqual(self.bot.mining_face(TARGET).status, "hit")
+                self.assertIsNone(self.bot.can_mine_block(TARGET))
+                self.block(neighbor, HASHED_UNKNOWN_RUNTIME_ID, layer=layer)
+                self.assertIsNone(self.bot.can_mine_block(TARGET))
+                self.block(neighbor, HASHED_AIR_RUNTIME_ID, layer=layer)
+                self.assertIs(self.bot.can_mine_block(TARGET), True)
+        self.creative_player_pose(size=(0, 1.8))
+        self.assertIsNone(self.bot.can_mine_block(TARGET))
+        self.creative_player_pose()
+        self.assertIs(self.bot.can_mine_block(TARGET), True)
+        self.assertEqual(len(self.stream.sent), sent)
+
+    async def test_creative_preflight_accepts_the_encoded_standing_floor_plane(self):
+        await self.prepare_creative_dirt(x=4.9)
+        self.creative_player_pose()
+        sent = len(self.stream.sent)
+        for level, eye_y in ((220, 221.62001037597656), (260, 261.62)):
+            with self.subTest(level=level):
+                target = (8, level + 1, 8)
+                self.air(section=(level - 1) >> 4)
+                self.block((4, level - 1, 8), STONE)
+                self.block((5, level - 1, 8), STONE)
+                self.block(target, DIRT)
+                self.eye(x=4.9, y=eye_y)
+                self.assertEqual(self.bot.mining_face(target).status, "hit")
+                self.assertIs(self.bot.can_mine_block(target), True)
+        self.assertEqual(self.bot.position[1], 261.6199951171875)
+
+        self.block((4, 259, 8), HASHED_AIR_RUNTIME_ID)
+        self.block((5, 259, 8), HASHED_AIR_RUNTIME_ID)
+        self.block((5, 259, 8), WATER_SOURCE, layer=1)
+        self.assertIs(self.bot.can_mine_block(target), True)
+        # This position is distinct on the wire and overlaps the lower cell.
+        self.eye(x=4.9, y=261.62 - .00006)
+        self.assertEqual(self.bot.mining_face(target).status, "hit")
+        self.assertIsNone(self.bot.can_mine_block(target))
+        self.block((5, 259, 8), HASHED_AIR_RUNTIME_ID, layer=1)
+        self.assertIs(self.bot.can_mine_block(target), True)
+        self.assertEqual(len(self.stream.sent), sent)
 
     async def test_preflight_validates_coordinates_and_keeps_a_held_mining_target(self):
         self.enable_preflight()

@@ -11,24 +11,40 @@ incomplete. The cache query sends no packets. Pass the positions to
 `collect_targets()` to attempt the matches in that order.
 
 `bot.can_mine_block(position)` checks the last observed primary layer in the
-current dimension for the local survival player. The synchronous query sends
-no packets and preserves the current aim and held mining target.
+current dimension for the local player. The synchronous query sends no packets
+and preserves the current aim and held mining target.
+
+In survival on the verified vanilla protocol 2225 palette, the check is
+independent of the held tool.
 
 - `True` means the exact vanilla block state has recorded survival break
   evidence and can be targeted by the encoded aim used by
-  `mine_block(position, face=None)`. This check is independent of the held tool.
+  `mine_block(position, face=None)`.
 - `False` means the verified target is air, ordinary water or lava, has
   negative palette hardness, or is geometrically excluded by reach or occlusion
   from the current pose.
-- `None` covers a missing observation, unverified palette, unsupported block
-  or game mode, ended session, or an aim that a finite sample cannot confirm.
+- `None` covers a missing observation, unverified palette, unsupported block,
+  or an aim that a finite sample cannot confirm.
 
-Positive coverage comes from observed vanilla survival breaks on protocol
-2225. For example, it includes diamond ore, glass, cobblestone and the
-observed vertical oak log state. An unobserved permutation of a supported
-block name yields `None` unless it has a separately verified exclusion. Use
-`mining_face(position)` for geometric status. The server decides whether the
-attempt completes and produces drops.
+Survival coverage includes diamond ore, glass, cobblestone and the observed
+vertical oak log state. An unobserved permutation of a supported block name
+yields `None` unless it has a separately verified exclusion.
+
+Creative coverage uses the verified vanilla protocol 2225 palette. For a
+non-air target, it requires confirmed permission to mine (`MINE`), a confirmed
+main hand, and a server-observed dry, stationary standing pose with flight
+inactive. Both block layers must be clear throughout the observed player body.
+The target must be hittable within the current 4.5-block automatic aim range.
+
+- `True` covers the plain dirt and obsidian states with an empty main hand.
+- `False` covers confirmed air, or plain dirt with a diamond sword under the
+  conditions above.
+- `None` covers unsupported blocks and held items, missing observations, and
+  unconfirmed aim, including non-air targets beyond the automatic aim range.
+
+Other game modes and ended sessions yield `None`. Use `mining_face(position)`
+for geometric status. The server decides whether the attempt completes and
+produces drops.
 
 `bot.estimate_mining_ticks(position)` returns the nominal break ticks for the
 confirmed main-hand stack or bare hand. It reads the current dimension's
