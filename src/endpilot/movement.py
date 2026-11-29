@@ -2486,12 +2486,12 @@ class Movement:
         return air is not None and air >= _WATER_MIN_AIR
 
     def _grass_path_walking(self, blocks, goal, rules):
-        if isinstance(_singleton_goal(goal), (FootGoal, BlockInteractionGoal)) and not rules.allow_swimming:
+        if isinstance(_singleton_goal(goal), (FootGoal, BlockInteractionGoal)):
             return partial(self._standard_ground_motion, blocks)
         return None
 
     def _carpet_walking(self, blocks, goal, rules):
-        return isinstance(_singleton_goal(goal), (FootGoal, BlockInteractionGoal)) and not rules.allow_swimming and self._standard_ground_motion(blocks)
+        return isinstance(_singleton_goal(goal), (FootGoal, BlockInteractionGoal)) and self._standard_ground_motion(blocks)
 
     def plan_navigation(self, blocks, goal: NavigationGoal, rules: NavigationRules) -> NavigationPlan:
         _require_goal(goal)

@@ -851,6 +851,37 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(all(abs(frame.pos.y - y) < 0.001 for frame in self.stream.sent))
                 self.assert_released()
 
+    async def test_optional_swimming_keeps_known_dry_walking_surfaces(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.movement._navigation_air_supply = lambda: 300
+        ids = self.prepare_vegetation_corridor(hashed=True)
+        destination = (2, 100, 0)
+        goal = FootGoal(destination)
+        for carpet in (False, True):
+            with self.subTest(carpet=carpet):
+                floor = ids["stone"] if carpet else 0x73C709FB
+                for x in range(3):
+                    self.set_block((x, 99, 0), floor)
+                    self.set_block((x, 100, 0), 1037929218 if carpet and x > 0 else ids["air"])
+                start_y = 101.62 - (0 if carpet else 1 / 16)
+                end_y = 101.62 + (1 if carpet else -1) / 16
+                plans, inputs = [], []
+                for swimming in (False, True):
+                    self.set_position(.5, .5, y=start_y, on_ground=True, teleport=True)
+                    self.stream.sent.clear()
+                    rules = NavigationRules(2, 0, allow_swimming=swimming)
+                    plan = self.bot.plan_navigation(goal, rules=rules)
+                    result = await self.bot.navigate(goal, rules=rules)
+                    self.assertEqual((plan.status, result.status, result.stand_position),
+                                     ("found", "reached", destination))
+                    self.assertAlmostEqual(self.stream.sent[-1].pos.y, end_y, places=4)
+                    self.assert_released()
+                    plans.append(plan.nodes)
+                    inputs.append([(round(f.pos.x, 5), round(f.pos.y, 5)) for f in self.stream.sent])
+                self.assertEqual(plans[0], plans[1])
+                self.assertEqual(inputs[0], inputs[1])
+
     async def test_interaction_goal_crosses_dry_grass_path_without_ending_on_it(self):
         chest = (3, 101, 0)
         corridor = ((0, 100, 0), (1, 100, 0), (2, 100, 0))
@@ -1166,6 +1197,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         path_id = 0x73C709FB
         goal = FootGoal(feet)
         rules = NavigationRules(search_radius=1, vertical_radius=0)
+        swimming_rules = NavigationRules(search_radius=1, vertical_radius=0, allow_swimming=True)
         self.set_position(0.5, 0.5, on_ground=True)
         self.set_block(floor, path_id)
         for position, layer, value, restore, status in (
@@ -1177,13 +1209,12 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(position=position, layer=layer, value=value):
                 self.set_block(position, value, layer=layer)
-                self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, status)
-                result = await self.bot.navigate(goal, rules=rules)
-                self.assertEqual((result.status, result.frames), (status, 0))
+                for option in (rules, swimming_rules):
+                    self.assertEqual(self.bot.plan_navigation(goal, rules=option).status, status)
+                    result = await self.bot.navigate(goal, rules=option)
+                    self.assertEqual((result.status, result.frames), (status, 0))
                 self.set_block(position, restore, layer=layer)
         self.assertEqual(self.bot.plan_navigation(XZGoal((1, 0)), rules=rules).status, "unreachable")
-        wet_rules = NavigationRules(search_radius=1, vertical_radius=0, allow_swimming=True)
-        self.assertEqual(self.bot.plan_navigation(goal, rules=wet_rules).status, "unreachable")
         self.set_position(0.5, 0.5, y=101.62 - 1 / 16, on_ground=True)
         self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
         self.set_block((0, 99, 0), path_id)
