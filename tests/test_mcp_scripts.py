@@ -103,6 +103,45 @@ async def main(bot, expected_host_pid, label):
         self.assertTrue(any(isinstance(packet, self.bot.protocol.binding.TextPacket)
                             and packet.body.message == "fixture chat" for packet in self.wire.sent))
 
+    async def test_block_light_uses_host_terrain_and_preserves_zero_and_unknown(self):
+        from test_block_light import AIR, STONE
+
+        target = (1, 100, 3)
+        neighbors = ((0, 100, 3), (2, 100, 3), (1, 99, 3), (1, 101, 3), (1, 100, 2), (1, 100, 4))
+        await self.update_block(target, AIR[0])
+        await self.update_block(target, AIR[0], layer=1)
+        for position in neighbors:
+            await self.update_block(position, STONE[0])
+            await self.update_block(position, AIR[0], layer=1)
+        expected = [self.bot.block_light(target), self.bot.block_light((1, 100, 5))]
+        self.assertEqual(expected, [0, None])
+        sent = len(self.wire.sent)
+        run = await self.start("""
+import os
+
+async def main(bot, host_pid):
+    assert os.getpid() != host_pid
+    light = bot.block_light([1, 100, 3])
+    assert type(light) is int
+    assert bot.block_light((1, 100, 3)) == light
+    assert bot.block_light([1.0, 100, 3]) is None
+    assert bot.block_light([True, 100, 3]) is None
+    assert bot.block_light([1, 100]) is None
+    try:
+        bot.block_light()
+    except TypeError as error:
+        assert 'position' in str(error)
+    else:
+        raise AssertionError('expected the missing position error')
+    return [light, bot.block_light(position=[1, 100, 5])]
+""", args=[os.getpid()])
+        final = await self.completed(run)
+        self.assertEqual(final["state"], "succeeded", final)
+        self.assertEqual(final["result"], expected)
+        b = self.bot.protocol.binding
+        self.assertEqual([type(packet).__name__ for packet in self.wire.sent[sent:]
+                          if not isinstance(packet, b.PlayerAuthInputPacket)], [])
+
     async def test_world_entity_interaction_uses_the_resident_connection(self):
         b = self.bot.protocol.binding
         await test_scheduled_input.ScheduledInputTests().observe(

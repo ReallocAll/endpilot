@@ -63,6 +63,7 @@ terrain observations in the joined dimension. Use integer block coordinates.
 Both layers at the target must be observed air. The result is an integer from
 `0` to `14` when the available terrain determines it, or `None` when unknown.
 The query is synchronous and sends no packets.
+MCP scripts can call `bot.block_light([x, y, z])` with the same integer coordinates.
 
 The calculation uses the verified protocol 2225 vanilla palette. It recognizes
 air, stone and glowstone with an empty extra layer. Stone blocks propagation,
