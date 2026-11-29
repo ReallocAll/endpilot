@@ -63,6 +63,19 @@ class MCPScriptTests(unittest.IsolatedAsyncioTestCase):
                                      runtime_id=runtime_id, layer=layer)
         await test_scheduled_input.ScheduledInputTests().observe(self.bot, self.wire, packet)
 
+    async def test_manual_move_vector_reads_held_input(self):
+        run = await self.start("""
+async def main(bot):
+    assert bot.manual_move_vector is None
+    await bot.set_move_vector(0, 0)
+    assert tuple(bot.manual_move_vector) == (0.0, 0.0)
+    await bot.set_move_vector(-0.25, 0.75)
+    return bot.manual_move_vector
+""")
+        final = await self.completed(run)
+        self.assertEqual(final["state"], "succeeded", final)
+        self.assertEqual(final["result"], [-0.25, 0.75])
+
     async def test_queries_actions_and_streams_use_the_resident_connection(self):
         await self.update_block((1, 100, 2), 42)
         await self.update_block((1, 100, 3), 8)

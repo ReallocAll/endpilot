@@ -1357,6 +1357,10 @@ class Movement:
         self._qa_jump_presses.popleft()
         return pressed
 
+    @property
+    def manual_move_vector(self) -> tuple[float, float] | None:
+        return self._manual_vector
+
     async def set_move_vector(self, strafe: float, forward: float) -> None:
         """Hold a local direction on scheduled frames, with positive left and forward."""
         if not all(math.isfinite(value) and abs(value) <= 1 for value in (strafe, forward)):

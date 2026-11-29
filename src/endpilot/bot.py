@@ -1474,6 +1474,17 @@ class Bot:
             raise RuntimeError("player has not joined")
         return await self._movement.set_crawling(crawling, self._blocks)
 
+    @property
+    def manual_move_vector(self) -> tuple[float, float] | None:
+        """Stored local (strafe, forward) input, not the direction sent for a target.
+
+        None means no manual input is held; (0.0, 0.0) is a neutral input.
+        Reading it does not send or wait for an input frame.
+        """
+        if self._movement is None:
+            raise RuntimeError("player has not joined")
+        return self._movement.manual_move_vector
+
     async def set_move_vector(self, strafe: float, forward: float) -> None:
         """Hold directional input until replaced or released. Positive means left or forward."""
         if self._movement is None:

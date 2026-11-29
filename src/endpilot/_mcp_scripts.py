@@ -70,7 +70,7 @@ _MEMBERS = {
         "property": """
             active_dimension_change is_changing_dimension boss_bars world_time weather world_rules
             world_difficulty world_hardcore world_spawn player_id spawn_chunk_radius
-            requested_chunk_radius accepted_chunk_radius published_chunk_bounds position movement_state
+            requested_chunk_radius accepted_chunk_radius published_chunk_bounds position movement_state manual_move_vector
             rotation is_swimming dimension_bounds is_sleeping sleeping_bed player_respawn_point
             held_item inventory_slots armor_slots offhand_item last_cursor_observation open_window container_slots
             furnace_progress brewing_progress mining_target health hunger experience_level vitals abilities

@@ -526,7 +526,11 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
         with clock.patch_scheduler():
             wire = await self.join(bot, position=(0.5, 101.62, 0.5))
             try:
+                self.assertIsNone(bot.manual_move_vector)
+                await bot.set_move_vector(0, 0)
+                self.assertEqual(bot.manual_move_vector, (0.0, 0.0))
                 await bot.set_move_vector(0.5, 1.0)
+                self.assertEqual(bot.manual_move_vector, (0.5, 1.0))
                 self.assertEqual(wire.sent, [])
                 await clock.wake_at(50)
                 self.assertEqual((wire.sent[-1].move.x, wire.sent[-1].move.y), (0.5, 1.0))
@@ -539,6 +543,7 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(bot.movement_state.sprint_key_down)
                 self.assertTrue(bot.movement_state.sprinting)
                 await bot.stop_moving()
+                self.assertEqual(bot.manual_move_vector, (0.0, 0.0))
                 await clock.wake_at(100)
                 stopped = set(wire.sent[-1].input_data)
                 self.assertIn(flags.STOP_SPRINTING, stopped)
@@ -561,6 +566,7 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(flags.UP, wire.sent[-1].input_data)
                 self.assertEqual(await bot.strafe_right(1), 1)
                 self.assertIn(flags.RIGHT, wire.sent[1].input_data)
+                self.assertIsNone(bot.manual_move_vector)
                 await clock.wake_at(100)
                 self.assertEqual([p.client_tick for p in wire.sent], list(range(1, 6)))
                 self.assertEqual((wire.sent[-1].move.x, wire.sent[-1].move.y), (0.0, 0.0))
