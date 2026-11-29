@@ -244,8 +244,10 @@ When the SDK attaches progress to a timeout or local cancellation, read
   Ordinary single chests, barrels, and chest minecarts use `range(27)`.
   Hopper minecarts use `range(5)`.
   A double chest uses its server-reported 54-slot order. Main inventory
-  slots are in `range(36)`. For `transfer_inventory_range()`, open the
-  player inventory screen and use two non-overlapping main inventory ranges.
+  slots are in `range(36)`. For `transfer_inventory_range()`, use two
+  non-overlapping main inventory ranges. Open the player inventory screen,
+  or in protocol 2225 survival keep an observed ordinary single chest open
+  after its 27 slots arrive.
 - Use `transfer_container_range()` to move items within the open window
   of a 27-slot ordinary chest, trapped chest, barrel, vanilla shulker box,
   personal ender chest, or a 54-slot ordinary double chest with two

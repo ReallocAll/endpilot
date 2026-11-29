@@ -1043,7 +1043,11 @@ async def transfer_inventory_range(
     match: Callable[[HeldItemStack], bool] | None = None,
     timeout: float = 15,
 ) -> RangeTransferResult:
-    """Move a registered item between two ranges in the open player inventory.
+    """Move a registered item between two ranges of main inventory.
+
+    Open the player inventory or, in protocol 2225 survival, keep an observed
+    ordinary single chest open after receiving all 27 chest slots. Both
+    ranges use the same 36 main inventory slots in either window.
 
     Optional match is a pure synchronous predicate on immutable source stacks
     with the requested item ID. It can run again before planning each step.
@@ -1126,13 +1130,18 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
         inventory, containers = bot._inventory, bot._containers
         window = bot.open_window
         kind = "CONTAINER" if in_container else "INVENTORY"
+        chest_inventory = (not in_container and containers is not None and window is not None
+                           and window.container_type == "CONTAINER" and window.entity_unique_id == -1
+                           and window.position is not None and bot.protocol.number == 2225
+                           and bot.game_mode == GameType.SURVIVAL
+                           and containers._ordinary_chest_width(window) == _SINGLE_CONTAINER_SIZE)
         animal = None
         if in_container and containers is not None and window is not None and window.container_type == "HORSE":
             entity = containers._entity_container
             if entity is not None and entity.actor_type in (*_PACK_ANIMALS, _LLAMA):
                 animal = entity
         if (inventory is None or containers is None or window is None
-                or (window.container_type != kind and animal is None)):
+                or (window.container_type != kind and animal is None and not chest_inventory)):
             target = "a block storage window" if in_container else "the player inventory"
             raise RuntimeError(f"open {target} before transferring items")
         name = domain = None
@@ -1176,6 +1185,7 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
                 if not containers._paired_chest_window_is_current(window):
                     return result("window_changed")
         layout = containers._layout_token
+        mode_generation = inventory._game_mode_generation() if chest_inventory else None
 
         target_replaced = False
 
@@ -1191,6 +1201,8 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
                     and (not paired or containers._paired_chest_window_is_current(window))
                     and (not in_container or animal is not None or (not containers._storage_block_replaced
                                                                    and containers._current_window_block_name(window) == name))
+                    and (not chest_inventory or (inventory._game_mode_generation() is mode_generation
+                                                 and containers._ordinary_chest_width(window) == _SINGLE_CONTAINER_SIZE))
                     and (animal is None or (containers._animal_cargo_slot_count(window, animal) == slot_count
                                            and containers._equipment_layout_is_known(slot_count))))
 
@@ -1236,7 +1248,7 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
 
             source, destination = observed(source_slots), observed(destination_slots)
             plan = _plan_step(source, destination, item_id, remaining, limit, source_slots, destination_slots,
-                              match=match, window_is_current=window_is_current if in_container else None,
+                              match=match, window_is_current=window_is_current if in_container or chest_inventory else None,
                               writable_source={index for index in source if writable(index)},
                               writable_destination={index for index in destination if writable(index)})
             if isinstance(plan, str):

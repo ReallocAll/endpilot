@@ -93,9 +93,12 @@ async def main(bot):
     )
 ```
 
-This example uses the server's slot order in a double chest. With the player
-inventory screen open, use `await bot.transfer_inventory_range(...)` with
-the same keyword arguments and slots within `range(36)`.
+This example uses the server's slot order in a double chest. Use
+`await bot.transfer_inventory_range(...)` with the same keyword arguments
+and two non-overlapping ranges within `range(36)` for main inventory.
+Open the player inventory screen, or in protocol 2225 survival keep an
+observed ordinary single chest open after receiving its 27 slots. Both
+ranges still address main inventory while the chest is open.
 
 Use `await bot.transfer_range(direction="put", item=..., count=...,
 source_slots=range(...), destination_slots=range(...))` to move from main
