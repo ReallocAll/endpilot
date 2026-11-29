@@ -1436,13 +1436,15 @@ class Blocks:
         return trace_blocks_towards(eye, point, dimension_id=self.dimension_id,
                                     max_distance=max_distance, outline_at=self._public_raycast_outline_at)
 
-    def can_see_block(self, position: tuple[int, int, int]) -> bool | None:
+    def can_see_block(self, position: tuple[int, int, int], *,
+                      eye: tuple[float, float, float] | None = None) -> bool | None:
         if self._closed or self.packets._reader_end_result()[0] or not self.movement._can_send_input:
             return None
         target = self.observed_block(position)
         if target is None or target.is_air is None:
             return None
-        eye, _ = self.movement.raycast_pose
+        if eye is None:
+            eye, _ = self.movement.raycast_pose
         return trace_block_visibility(eye, position, dimension_id=self.dimension_id,
                                       outline_at=self._public_raycast_outline_at)
 

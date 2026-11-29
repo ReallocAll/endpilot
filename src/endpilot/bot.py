@@ -2142,15 +2142,26 @@ class Bot:
         pose = self._own_block_ray_pose(blocks, source)
         return blocks._raycast_public_towards(None if pose is None else pose[0], point, max_distance)
 
-    def can_see_block(self, position: tuple[int, int, int]) -> bool | None:
+    def can_see_block(self, position: tuple[int, int, int], *,
+                      source: Literal["input", "head"] = "input") -> bool | None:
         """Check the cached line from the current eye to the center of an observed cell.
 
         Return True on reaching the cell, False for an earlier blocking outline,
         or None when the required observations are unknown. The target's own
         outline is ignored. This query sends no packets.
+        The default uses the input eye. Use source="head" for the observed head
+        of a grounded standing or sneaking player.
         """
         position = _mining_position(position, label="block position")
-        return None if self._blocks is None else self._blocks.can_see_block(position)
+        if source not in ("input", "head"):
+            raise ValueError("source must be 'input' or 'head'")
+        blocks = self._blocks
+        if blocks is None:
+            return None
+        if source == "input":
+            return blocks.can_see_block(position)
+        pose = self._own_block_ray_pose(blocks, source)
+        return None if pose is None or pose[0] is None else blocks.can_see_block(position, eye=pose[0])
 
     def column_coverage(self, column: tuple[int, int]) -> ColumnCoverage:
         """Read current coverage for one integer (chunk x, chunk z) without sending a packet."""

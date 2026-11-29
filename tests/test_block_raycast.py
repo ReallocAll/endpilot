@@ -196,6 +196,51 @@ class BlockRaycastTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.bot.can_see_block(target), True)
         self.assertEqual(self.movement.rotation, (0., 0.))
 
+    async def test_can_see_block_can_use_the_standing_or_crouched_head(self):
+        self.bot._player_state = SimpleNamespace(abilities=SimpleNamespace(flying=False))
+        self.air_section((0, 13, 0))
+        target, front = (10, 221, 8), (8, 221, 8)
+        self.update(target, 2150698529)
+        query = self.bot.can_see_block
+        for sneaking in (False, True):
+            self.movement._sneaking = sneaking
+            self.grounded_eye(sneaking=sneaking)
+            for material, from_input, from_head in (
+                (1728771929, False, sneaking),       # Top smooth stone slab.
+                (2747170404, True, not sneaking),    # Bottom smooth stone slab.
+                (2150698529, False, False),          # Full stone.
+                (HASHED_AIR_RUNTIME_ID, True, True),
+            ):
+                with self.subTest(sneaking=sneaking, material=material):
+                    self.update(front, material)
+                    self.assertIs(query(target), from_input)
+                    self.assertIs(query(target, source="input"), from_input)
+                    self.assertIs(query(target, source="head"), from_head)
+        self.assertEqual(self.movement.rotation, (0., 0.))
+
+    async def test_can_see_block_head_keeps_pose_and_terrain_uncertainty(self):
+        target, front = (10, 221, 8), (8, 221, 8)
+        query = self.bot.can_see_block
+        self.assertIsNone(Bot("Unjoined", protocol=2225).can_see_block(target, source="head"))
+        with self.assertRaisesRegex(ValueError, "source must"):
+            query(target, source="eye")
+        self.bot._player_state = SimpleNamespace(abilities=SimpleNamespace(flying=False))
+        self.grounded_eye(flags_known=False)
+        self.update(target, 2667808960)  # Known flower cell, unresolved outline.
+        self.assertIsNone(query(target, source="head"))
+        self.grounded_eye()
+        self.assertIsNone(query(target, source="head"))  # Known target, missing intervening section.
+        self.air_section((0, 13, 0))
+        self.update(target, 2667808960)
+        self.assertIs(query(target, source="head"), True)
+        self.update(front, 2667808960)
+        self.assertIsNone(query(target, source="head"))
+        self.update((7, 221, 8), 2150698529)
+        self.assertIs(query(target, source="head"), False)
+        self.bot._player_state.abilities.flying = True
+        self.assertIsNone(query(target, source="head"))
+        self.assertIs(query(target), False)
+
     async def test_can_see_block_prefers_a_proven_blocker_in_the_current_step(self):
         for eye_x, blocker_x, unknown_x, target_x in (
             (-14.5, -13, -12, -10),
