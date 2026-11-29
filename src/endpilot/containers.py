@@ -9,7 +9,7 @@ from weakref import ref
 
 from bedrock_protocol import nbt
 
-from .anvil import AnvilPreview, _custom_name, _estimate_anvil
+from .anvil import AnvilPreview, _anvil_catalogue, _custom_name, _estimate_anvil
 from .block_data import _vanilla_state_properties
 from .blocks import (
     FACE_OFFSETS, HASHED_UNKNOWN_RUNTIME_ID, BlockObservation, Blocks, BlockStateObservation, ColumnCoverageInvalidated,
@@ -210,6 +210,7 @@ _ANVIL_SLOTS = {1: "ANVIL_INPUT_CONTAINER", 2: "ANVIL_MATERIAL_CONTAINER"}
 _ANVIL_WINDOW_SLOTS = {0: 1, 1: 2}
 _ANVIL_UI_SLOTS = {1: 1, 2: 2}
 _TRAPPED_CHEST = "minecraft:trapped_chest"
+_IRON_PICKAXE = "minecraft:iron_pickaxe"
 _PAIRED_CHEST_BLOCKS = frozenset({"minecraft:chest", _TRAPPED_CHEST})
 _SHULKER_BOXES = frozenset(
     f"minecraft:{color}_shulker_box" for color in (
@@ -300,6 +301,17 @@ def _confirmed_animal_move(source, destination, receipts, amount, observed_slots
 def _validate_anvil_name(new_name: str | None) -> None:
     if new_name is not None and (not isinstance(new_name, str) or not new_name):
         raise ValueError("new_name must be a nonempty string or None")
+
+
+def _plain_iron_pickaxe_damage(item: HeldItemStack) -> int | None:
+    # Versioned NBT with a single TAG_Int Damage and empty can-place/can-destroy lists.
+    prefix = b"\xff\xff\x01\x0a\x00\x00\x03\x06\x00Damage"
+    data = item.user_data_buffer
+    if (item.count != 1 or item.aux_value != 0 or item.block_runtime_id != 0
+            or not data.startswith(prefix) or data[len(prefix) + 4:] != bytes(9)):
+        return None
+    damage = read_item_user_data(data)["Damage"]
+    return damage if 0 <= damage <= _anvil_catalogue()[0][_IRON_PICKAXE]["durability"] else None
 
 
 class Containers:
@@ -1927,8 +1939,12 @@ class Containers:
         if any(not _valid_transfer_stack(item) or not item.id for item in originals):
             raise RuntimeError("container swap requires two observed occupied slots with valid stack network IDs")
         snapshots = tuple(map(_stack_snapshot, originals))
+        damages = (None, None)
         if snapshots[0].item_id == snapshots[1].item_id:
-            raise ValueError("container swap slots must contain different item types")
+            if trapped and width == 27 and self._item_names.get(snapshots[0].item_id) == _IRON_PICKAXE:
+                damages = tuple(map(_plain_iron_pickaxe_damage, snapshots))
+            if None in damages or damages[0] == damages[1]:
+                raise ValueError("container swap slots must contain different item types")
         if snapshots[0].net_id == snapshots[1].net_id:
             raise RuntimeError("container swap requires distinct stack network IDs")
 
@@ -1961,6 +1977,8 @@ class Containers:
                 current = read_slot(endpoint, confirmed=True)
                 if current is not original or _stack_snapshot(current) != snapshot:
                     raise _InventoryMoveNotSubmitted("container swap slots changed before submission")
+            if damages[0] is not None and self._item_names.get(snapshots[0].item_id) != _IRON_PICKAXE:
+                raise _InventoryMoveNotSubmitted("container swap item registry changed before submission")
             if storage_observation is not None and storage_name != _ENDER_CHEST:
                 # The block still matters to this verdict after the authorizing window closes.
                 own.on_retired = self._watch_fixed_storage_block(
@@ -2001,7 +2019,10 @@ class Containers:
                 _stack_snapshot(opposite) == transferred and receipt is not None
                 and receipt.amount == transferred.count and receipt.item_stack_net_id is not None
                 and int(receipt.item_stack_net_id.raw_id) == transferred.net_id
-                for opposite, transferred, receipt in zip(originals[::-1], snapshots[::-1], receipts, strict=True)
+                and (damage is None or receipt.durability_correction == damage)
+                for opposite, transferred, receipt, damage in zip(
+                    originals[::-1], snapshots[::-1], receipts, damages[::-1], strict=True,
+                )
             )
             # A main slot remains owned by this inventory after the storage window changes.
             observed_storage = observed_storage_endpoint() if verified[0] else None

@@ -133,8 +133,8 @@ to terminate the worker and drain its actions on the resident connection.
 On protocol 2225, observe the ordinary chest before opening it and use
 `await bot.wait_for_container_slots()` to wait for all 27 single chest slots
 or all 54 slots of a double chest with both halves verified.
-Both endpoints need observed, occupied stacks of different items with valid
-stack network IDs.
+Both endpoints need observed, occupied stacks with valid, distinct stack
+network IDs. Use different item types for a general swap.
 
 - `await bot.swap_container_items(3, 20)` swaps two chest slots. For a double
   chest, `await bot.swap_container_items(12, 40)` swaps slots across the two
@@ -147,6 +147,9 @@ stack network IDs.
   chest after receiving all 27 slots, or a verified double trapped chest after
   receiving all 54 slots. Both halves of a double trapped chest use the same
   server slot ordering.
+- A single trapped chest and main inventory can also exchange two plain iron
+  pickaxes whose observed damage differs. Both slot corrections must confirm
+  the exchanged damage values.
 - Open an observed chest minecart with `open_entity_container()` and wait
   for its 27 slots. `await bot.swap_container_items(0, 26)` swaps two slots
   in that same minecart window. `await bot.swap_container_items(26, 26,

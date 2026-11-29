@@ -15,6 +15,7 @@ PLAYER = range_tests.PLAYER
 PAPER = range_tests.PAPER
 STICK = range_tests.STICK
 DIAMOND = range_tests.DIAMOND
+IRON_PICKAXE = range_tests.IRON_PICKAXE
 CHEST_MINECART = "minecraft:chest_minecart"
 HOPPER_MINECART = "minecraft:hopper_minecart"
 BARREL, SHULKER = range_tests.BARREL, range_tests.SHULKER
@@ -23,6 +24,10 @@ RED_SHULKER = "minecraft:red_shulker_box"
 TRAPPED_CHEST = range_tests.TRAPPED_CHEST
 TRAPPED_RUNTIME = range_tests.NORTH_TRAPPED_CHEST
 STORAGE_SWAPS = ((BARREL_BLOCK, BARREL), (RED_SHULKER, SHULKER), (ENDER_BLOCK, CHEST))
+
+
+def pickaxe_damage_data(damage):
+    return bytes.fromhex("ffff010a000003060044616d616765") + damage.to_bytes(4, "little", signed=True) + bytes(9)
 
 
 class ContainerSwapTests(unittest.IsolatedAsyncioTestCase):
@@ -1617,6 +1622,99 @@ class ContainerSwapTests(unittest.IsolatedAsyncioTestCase):
                 for slot in set(range(width)) - {target}:
                     self.assertEqual(self.descriptor(self.bot.container_slots[slot]), self.descriptor(slots[slot]))
         self.assertEqual(len(self.outgoing()), 3)
+
+    async def test_same_item_trapped_swap_requires_explicit_different_plain_iron_pickaxe_damage(self):
+        self.observe_block(TRAPPED_CHEST, runtime_id=TRAPPED_RUNTIME)
+        first = pickaxe_damage_data(11)
+        different = pickaxe_damage_data(73)
+        for item_id, count, data in (
+            (IRON_PICKAXE, 1, first), (IRON_PICKAXE, 1, b""), (IRON_PICKAXE, 1, different[:-1]),
+            (IRON_PICKAXE, 1, pickaxe_damage_data(251)), (IRON_PICKAXE, 2, different), (PAPER, 1, different),
+        ):
+            with self.subTest(item_id=item_id, count=count, data=data):
+                self.open_chest(self.stack(item_id, 1, 31, user_data=first))
+                self.player_slot(0, self.stack(item_id, count, 52, user_data=data))
+                with self.assertRaisesRegex(ValueError, "different item types"):
+                    await self.bot.swap_container_items(0, 0, other_area="inventory")
+
+        self.open_chest(self.stack(IRON_PICKAXE, 1, 31, user_data=first))
+        self.player_slot(0, self.stack(IRON_PICKAXE, 1, 31, user_data=different))
+        with self.assertRaisesRegex(RuntimeError, "distinct stack network IDs"):
+            await self.bot.swap_container_items(0, 0, other_area="inventory")
+        self.player_slot(0, self.stack(IRON_PICKAXE, 1, 52, user_data=different))
+        self.observe_chest_pair(block=TRAPPED_CHEST, runtime_id=TRAPPED_RUNTIME)
+        self.open_chest(self.stack(IRON_PICKAXE, 1, 31, user_data=first), width=54)
+        with self.assertRaisesRegex(ValueError, "different item types"):
+            await self.bot.swap_container_items(0, 0, other_area="inventory")
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_same_item_trapped_swap_rechecks_damage_before_transport(self):
+        self.observe_block(TRAPPED_CHEST, runtime_id=TRAPPED_RUNTIME)
+        self.open_chest(self.stack(IRON_PICKAXE, 1, 31, user_data=pickaxe_damage_data(11)))
+        self.player_slot(0, self.stack(IRON_PICKAXE, 1, 52, user_data=pickaxe_damage_data(73)))
+        send = self.stream.send
+
+        async def damage_at_write(packet, **kwargs):
+            self.player_slot(0, self.stack(IRON_PICKAXE, 1, 52, user_data=pickaxe_damage_data(74)))
+            await send(packet, **kwargs)
+
+        with patch.object(self.stream, "send", damage_at_write):
+            with self.assertRaisesRegex(RuntimeError, "slots changed before submission"):
+                await self.bot.swap_container_items(0, 0, other_area="inventory")
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_same_item_trapped_swap_rechecks_registry_before_transport(self):
+        self.observe_block(TRAPPED_CHEST, runtime_id=TRAPPED_RUNTIME)
+        self.open_chest(self.stack(IRON_PICKAXE, 1, 31, user_data=pickaxe_damage_data(11)))
+        self.player_slot(0, self.stack(IRON_PICKAXE, 1, 52, user_data=pickaxe_damage_data(73)))
+        box, inventory = self.bot.container_slots[0], self.bot.inventory_slots[0]
+        self.addCleanup(self.stream.subscribe_raw(self.bot._session._on_item_registry))
+        send = self.stream.send
+
+        async def remap_at_write(packet, **kwargs):
+            self.emit(self.b.ItemRegistryPacket(items=[self.b.ItemData(name="minecraft:paper", id=IRON_PICKAXE)]))
+            await send(packet, **kwargs)
+            request, = packet.requests
+            self.reply(request, verdict="ERROR")
+
+        with patch.object(self.stream, "send", remap_at_write):
+            with self.assertRaisesRegex(RuntimeError, "registry changed before submission"):
+                await self.bot.swap_container_items(0, 0, other_area="inventory")
+        self.assertEqual(self.bot.item_registry.name_for_id(IRON_PICKAXE), "minecraft:paper")
+        self.assertIs(self.bot.container_slots[0], box)
+        self.assertIs(self.bot.inventory_slots[0], inventory)
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_same_item_trapped_swap_needs_matching_durability_in_both_corrections(self):
+        self.observe_block(TRAPPED_CHEST, runtime_id=TRAPPED_RUNTIME)
+        pending = self.hold_requests()
+        for damage in ((72, 11), (73, 0), (73, 11)):
+            with self.subTest(damage=damage):
+                self.open_chest(self.stack(IRON_PICKAXE, 1, 31, user_data=pickaxe_damage_data(11)))
+                self.player_slot(0, self.stack(IRON_PICKAXE, 1, 52, user_data=pickaxe_damage_data(73)))
+                self.player_slot(1, self.stack())
+                box, inventory = self.bot.container_slots[0], self.bot.inventory_slots[0]
+                swapping = self.start(self.bot.swap_container_items(0, 0, other_area="inventory"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                self.assert_action(request, (CHEST, 0, 31), (PLAYER, 0, 52))
+
+                def set_durability(groups):
+                    for group, value in zip(groups, damage, strict=True):
+                        correction, = group.slots
+                        correction.durability_correction = value
+                        group.slots = [correction]
+
+                self.reply(request, [(CHEST, 0, 1, 52), (PLAYER, 0, 1, 31)], adjust=set_durability)
+                self.assertEqual((await swapping).result.name, "SUCCESS")
+                if damage == (73, 11):
+                    self.assertEqual(self.descriptor(self.bot.container_slots[0]), self.descriptor(inventory))
+                    self.assertEqual(self.descriptor(self.bot.inventory_slots[0]), self.descriptor(box))
+                else:
+                    self.assertIs(self.bot.container_slots[0], box)
+                    self.assertIs(self.bot.inventory_slots[0], inventory)
+                    with self.assertRaisesRegex(RuntimeError, "fresh server observation"):
+                        await self.bot.move_inventory_item(0, 1)
+                    self.assertTrue(pending.empty())
 
     async def test_trapped_storage_swap_requires_complete_current_layout_before_transport(self):
         position, east = range_tests.POSITION, range_tests.EAST
