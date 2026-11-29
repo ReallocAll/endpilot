@@ -48,7 +48,7 @@ class FishingHandlerTests(unittest.IsolatedAsyncioTestCase):
                 items = b.InventoryContentPacket(inventory_id=b.ContainerID.INVENTORY, slots=[
                     b.SerializedNetworkItemStackDescriptor(id=ROD, stack_size=1),
                 ])
-                with patch("endpilot.bot.Fishing", side_effect=AssertionError("disabled handler was built")):
+                with patch("endpilot.bot.Fishing.__init__", side_effect=AssertionError("disabled handler was built")):
                     transport = await self.join(bot, PLAYER, items)
                 packets, chat = [], []
                 bot.packets.subscribe_raw(packets.append)
@@ -127,6 +127,60 @@ class FishingHandlerTests(unittest.IsolatedAsyncioTestCase):
             old_count = len(record)
         self.assertEqual(len(closed), 4)
         self.assertIsNot(installed[0][2], installed[1][2])
+
+    async def test_returning_another_bots_fishing_keeps_its_owner_live(self):
+        owners, rejected, spawns = [], [], []
+
+        def track_default(_packets, default):
+            default.close = Mock(wraps=default.close)
+            owners.append(default)
+            return default
+
+        def return_foreign(_packets, default):
+            default.close = Mock(wraps=default.close)
+            rejected.append(default)
+            return owners[0]
+
+        first = Bot(builtin_handlers={"fishing": track_default})
+        second = Bot(builtin_handlers={"fishing": return_foreign})
+        self.addAsyncCleanup(first.close)
+        self.addAsyncCleanup(second.close)
+        second.subscribe_spawns(spawns.append)
+        first_transport = await self.join(first, PLAYER)
+        b = first.protocol.binding
+        await self.deliver(first, first_transport, self.hook(b, PLAYER, 60))
+        self.assertEqual(first.fishing_hook.runtime_id, 60)
+        second_transport = _spawn_transport(second.protocol, PLAYER + 1)
+        with self.assertRaisesRegex(TypeError, "fishing_factory must synchronously return"):
+            await second.join_transport(second_transport, server_address="127.0.0.1:19132",
+                                        load_announced_terrain=False)
+        self.assertEqual(spawns, [])
+        self.assertTrue(second_transport.closed)
+        self.assertFalse(getattr(first_transport, "closed", False))
+        rejected[0].close.assert_called_once_with()
+        owners[0].close.assert_not_called()
+        self.assertEqual(first.fishing_hook.runtime_id, 60)
+        await self.deliver(first, first_transport, b.ActorEventPacket(
+            runtime_id=60, event_id=b.ActorEvent.FISHHOOK_HOOKTIME,
+        ))
+        self.assertEqual((await first.wait_for_fishing_bite(timeout=1)).runtime_id, 60)
+        await first.close()
+        owners[0].close.assert_called_once_with()
+
+    async def test_returning_closed_fishing_for_the_current_connection_is_rejected(self):
+        def return_closed(_packets, default):
+            default.close()
+            return default
+
+        bot = Bot(builtin_handlers={"fishing": return_closed})
+        self.addAsyncCleanup(bot.close)
+        spawns = []
+        bot.subscribe_spawns(spawns.append)
+        transport = _spawn_transport(bot.protocol, PLAYER)
+        with self.assertRaisesRegex(TypeError, "fishing_factory must synchronously return"):
+            await bot.join_transport(transport, server_address="127.0.0.1:19132", load_announced_terrain=False)
+        self.assertEqual(spawns, [])
+        self.assertTrue(transport.closed)
 
     async def test_factory_failure_cleans_up_and_returning_default_closes_once(self):
         for failure in ("raises", "missing_hook", "cancelled", "eager_close"):

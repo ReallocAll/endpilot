@@ -737,7 +737,8 @@ class Bot:
             message = ("chat_factory must synchronously return an open IncomingChat for this connection "
                        "with callable project_text, project_command_entry, and close")
         if name == "fishing":
-            message += " and a hook attribute"
+            message = ("fishing_factory must synchronously return a live fishing handler for this connection "
+                       f"with a hook attribute and callable {required_methods}")
 
         def synchronous(method):
             return callable(method) and not any(
@@ -759,7 +760,8 @@ class Bot:
                 valid_close = synchronous(closer)
                 foreign_chat = (name == "chat" and isinstance(handler, IncomingChat)
                                 and handler.packets is not session.packets)
-                if valid_close and handler is not borrowed_default and not foreign_chat:
+                foreign_fishing = isinstance(handler, Fishing) and handler.packets is not session.packets
+                if valid_close and handler is not borrowed_default and not (foreign_chat or foreign_fishing):
                     close = closer
                 methods = tuple(getattr(handler, method_name, None) for method_name in method_names)
                 if name == "fishing":
@@ -768,6 +770,8 @@ class Bot:
                 raise TypeError(message) from lookup_error
             if (handler is None or isawaitable(handler) or not valid_close
                     or not all(callable(method) for method in methods)
+                    or foreign_fishing
+                    or isinstance(handler, Fishing) and handler._session_ended()
                     or name == "titles" and not synchronous(methods[0])
                     or name == "world_feedback" and not all(synchronous(method) for method in methods[1::2])
                     or name == "chat" and (
