@@ -1733,7 +1733,7 @@ class Containers:
         other_is_container = other_area == "container"
         window = self.window
         entity = self._entity_container
-        cart = entity if (other_is_container and entity is not None and entity.actor_type == "minecraft:chest_minecart") else None
+        cart = entity if entity is not None and entity.actor_type == "minecraft:chest_minecart" else None
 
         def swap_width():
             if cart is None:
@@ -1760,7 +1760,7 @@ class Containers:
         if self.packets.protocol.number != 2225 or width is None:
             raise RuntimeError("open an observed ordinary single chest with all 27 slots "
                                "or a verified double chest with all 54 slots before swapping. "
-                               "A same-window swap can also use a bound chest minecart with all 27 slots")
+                               "A swap can also use a bound chest minecart with all 27 slots")
         layout = self._layout_token
 
         def window_is_current():
@@ -1778,20 +1778,20 @@ class Containers:
                      if other_is_container else (None, other_slot))
         if None in endpoints:
             raise RuntimeError("could not identify the container swap slots")
+        main_endpoint = None if other_is_container else endpoints[1]
 
         def read_slot(endpoint, *, confirmed=False):
-            if cart is not None:
-                index = endpoint[1]
-                if confirmed and (self._transfer_slot_is_unconfirmed(index, None)
-                                  or inventory._swap_slots_need_observation((endpoint,))):
-                    return None
-                return self._slots.get(index)
             if isinstance(endpoint, _BlockTransferEndpoint):
                 if confirmed and self._transfer_slot_is_unconfirmed(endpoint.slot, endpoint):
                     return None
                 return self._slots.get(endpoint.slot)
-            index = endpoint[1]
-            return inventory._known_main_transfer_slot(index) if confirmed else inventory._slots.get(index)
+            owner, index = endpoint
+            if owner is None:
+                return inventory._known_main_transfer_slot(index) if confirmed else inventory._slots.get(index)
+            if confirmed and (self._transfer_slot_is_unconfirmed(index, None)
+                              or inventory._swap_slots_need_observation((endpoint,))):
+                return None
+            return self._slots.get(index)
 
         if inventory._requests_for_endpoints(endpoints):
             raise RuntimeError("a container swap slot has an unsettled item-stack request")
@@ -1841,7 +1841,7 @@ class Containers:
             conflicted = True
 
         def observe(endpoint, item):
-            if not window_is_current():
+            if endpoint != main_endpoint and not window_is_current():
                 return
             snapshot = _stack_snapshot(item)
             previous = observations.get(endpoint, expected[endpoint])
@@ -1850,19 +1850,29 @@ class Containers:
             observations[endpoint] = snapshot
             if snapshot == exchanged[endpoint]:
                 observed_exchange.add(endpoint)
+            elif (cart is not None and not other_is_container and snapshot == expected[endpoint]
+                  and endpoint not in observed_exchange):
+                # A pre-swap repeat cannot settle a mixed exchange, even if its window then closes.
+                inventory._unconfirmed_swap_slots.add(endpoint)
 
         def apply(response):
-            if not window_is_current() or response.result.name != "SUCCESS":
+            window_current = window_is_current()
+            if response.result.name != "SUCCESS" or (not window_current and main_endpoint is None):
                 return
-            receipts = tuple(_exchange_receipt(response, (domain,), index)
-                             for domain, index in zip(domains, indices, strict=True))
+            receipts = tuple(
+                _exchange_receipt(response, _PLAYER_CONTAINERS if cart is not None and domain == _PLAYER_CONTAINERS[0]
+                                  else (domain,), index, required_name=domain)
+                for domain, index in zip(domains, indices, strict=True)
+            )
             verified = tuple(
                 _stack_snapshot(opposite) == transferred and receipt is not None
                 and receipt.amount == transferred.count and receipt.item_stack_net_id is not None
                 and int(receipt.item_stack_net_id.raw_id) == transferred.net_id
                 for opposite, transferred, receipt in zip(originals[::-1], snapshots[::-1], receipts, strict=True)
             )
-            current = tuple(map(read_slot, endpoints))
+            # A main slot remains owned by this inventory after the storage window changes.
+            current = tuple(read_slot(endpoint) if window_current or endpoint == main_endpoint else None
+                            for endpoint in endpoints)
             latest = tuple(map(_stack_snapshot, current))
             # An unchanged report can clear the pending mark before the receipt disproves it.
             # A witnessed exchange followed by another report establishes a different ordering.
@@ -1872,7 +1882,7 @@ class Containers:
                 ) if (confirmed and snapshot == expected[endpoint] and endpoint not in observed_exchange
                       and (endpoint in observations or item is not original))
             )
-            if conflicted or not all(verified):
+            if not window_current or conflicted or not all(verified):
                 return
             updates = []
             for endpoint, item, original, snapshot, opposite, receipt in zip(
@@ -1885,12 +1895,12 @@ class Containers:
                 updates.append((endpoint, _response_item(b, opposite, opposite, receipt)))
             before = {} if self._slot_observers else None
             for endpoint, updated in updates:
-                if cart is not None:
-                    self._write_window_correction(endpoint[1], updated, before)
-                elif isinstance(endpoint, _BlockTransferEndpoint):
+                if isinstance(endpoint, _BlockTransferEndpoint):
                     self._write_window_correction(endpoint.slot, updated, before)
-                else:
+                elif endpoint[0] is None:
                     inventory._set_slot(endpoint[1], updated)
+                else:
+                    self._write_window_correction(endpoint[1], updated, before)
             inventory._unconfirmed_swap_slots.difference_update(endpoints)
             self._notify_slot_changes(window, before)
 

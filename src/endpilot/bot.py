@@ -2782,8 +2782,9 @@ class Bot:
         """Swap two occupied, different stacks using an observed storage window.
 
         Use a single chest or a verified double chest with the other slot in
-        the same chest or in main inventory. A bound chest minecart needs
-        all 27 observed slots and both slots in the same minecart window.
+        the same chest or in main inventory. A bound chest minecart needs all
+        27 observed slots. Its other slot can be in the same minecart or in
+        main inventory.
         Return the matching BDS verdict. Matched corrections to both endpoints
         update the observed slots when they corroborate the exchange.
         """

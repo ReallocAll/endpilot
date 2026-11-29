@@ -145,7 +145,8 @@ stack network IDs.
   swaps chest slot 31 with main inventory slot 31.
 - Open an observed chest minecart with `open_entity_container()` and wait
   for its 27 slots. `await bot.swap_container_items(0, 26)` swaps two slots
-  in that same minecart window.
+  in that same minecart window. `await bot.swap_container_items(26, 26,
+  other_area="inventory")` swaps minecart slot 26 with main inventory slot 26.
 
 The call sends one whole-stack exchange and returns the matching BDS verdict.
 The SDK publishes exchanged slot descriptions when both corrections corroborate
