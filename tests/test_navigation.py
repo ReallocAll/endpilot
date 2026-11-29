@@ -1021,6 +1021,59 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.set_block(blocked, self.AIR)
         self.assertEqual((await self.bot.navigate(goal, rules=rules)).status, "reached")
 
+    async def test_dry_foot_goal_keeps_moving_around_an_observed_wide_corner(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        path = {(x, 0) for x in range(5)} | {(4, z) for z in range(1, 4)}
+        outer = {(5, z) for z in range(3)}
+        for x in range(-1, 7):
+            for z in range(-1, 5):
+                for y in (99, 100, 101):
+                    solid = y == 99 or (x, z) not in path | outer
+                    self.set_block((x, y, z), self.STONE if solid else self.AIR)
+                    self.set_block((x, y, z), self.AIR, layer=1)
+        goal = FootGoal((4, 100, 3))
+        rules = NavigationRules(7, 0)
+        for case in ("wide", "tight", "late", "missing", "budget"):
+            with self.subTest(case=case):
+                self.set_block((5, 100, 0), self.STONE if case == "tight" else self.AIR)
+                self.set_block((5, 100, 0), self.AIR, layer=1)
+                if case == "missing":
+                    self.blocks._updates.pop((5, 100, 0, 1))
+                    self.assertIsNone(self.blocks.observed_block((5, 100, 0), layer=1))
+                self.set_position(.5, .5, on_ground=True, teleport=True)
+                self.stream.sent.clear()
+                changed = False
+
+                def update():
+                    nonlocal changed
+                    if not changed and self.stream.sent[-1].pos.x >= 3.4:
+                        self.set_block((5, 100, 0), self.STONE)
+                        changed = True
+
+                self.stream.on_send = update if case == "late" else None
+                cap = 20 if case == "budget" else 160
+                result = await self.bot.navigate(goal, rules=rules, ticks=cap)
+                if case == "budget":
+                    self.assertEqual(result.status, "budget")
+                    self.assertLessEqual(len(self.stream.sent), cap + 2)
+                    self.assert_released()
+                    continue
+                self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                inputs = self.stream.sent
+                first_turn = next(i for i, f in enumerate(inputs) if f.pos.z > .55)
+                if case == "wide":
+                    self.assertGreater(inputs[first_turn].pos_delta.x, .02)
+                    follow = next(f for f in inputs if f.pos.z >= 1.5)
+                    self.assertGreater(follow.pos_delta.z, .12)
+                else:
+                    self.assertLess(abs(inputs[first_turn].pos_delta.x), .01)
+                    self.assertLess(max(f.pos.x for f in inputs), 5 - .30)
+                    if case == "late":
+                        self.assertTrue(changed)
+                self.assert_released()
+        self.stream.on_send = None
+
     async def test_dry_straight_walk_only_waits_for_a_fresh_vanilla_sprint_reset(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True

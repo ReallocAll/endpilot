@@ -2694,6 +2694,8 @@ class Movement:
         release_sneak = False
         use_ground_velocity = not legacy and self._observed_ground is not False
         rolling = False
+        corner_corridor = None
+        skipped_corner = None
         sprint_neutral_sent = False
         used_ascents = set()
         aimed_cell = None
@@ -2708,8 +2710,8 @@ class Movement:
             return NavigationResult(status, submitted, expanded, cell, matches)
 
         def invalidate(reason):
-            nonlocal route, active_plan
-            route = None
+            nonlocal route, active_plan, corner_corridor
+            route = corner_corridor = None
             if emit_event is not None and active_plan is not None:
                 plan, active_plan = active_plan, None
                 emit_event(NavigationEvent("invalidated", original_goal, plan=plan, reason=reason))
@@ -2766,6 +2768,26 @@ class Movement:
                     and graph.edge(first, second) is True
                     and all(map(cruise_stance(anchor[1], eye_y), (anchor, first, second)))):
                 return second
+            return None
+
+        def wide_corner(anchor, route):
+            if (foot_goal is None or not use_ground_velocity or not calibrated
+                    or self._observed_ground is not True or not self._standard_ground_motion(blocks)
+                    or len(route) < 2 or not self._at_standing_height(anchor[1], tolerance=.001)):
+                return None
+            pivot, exit_cell = route[0], route[1]
+            ax, ay, az = (b - a for a, b in zip(anchor, pivot))
+            bx, by, bz = (b - a for a, b in zip(pivot, exit_cell))
+            if (ay or by or abs(ax) + abs(az) != 1 or abs(bx) + abs(bz) != 1
+                    or ax * bx + az * bz or graph.edge(pivot, exit_cell) is not True):
+                return None
+            # The outside of the turn can be touched by the body as momentum
+            # changes direction. It is clearance, not a new planned waypoint.
+            outer = (pivot[0] + ax, pivot[1], pivot[2] + az)
+            outer_exit = (exit_cell[0] + ax, exit_cell[1], exit_cell[2] + az)
+            cells = (pivot, anchor, exit_cell, outer, outer_exit)
+            if all(graph.in_bounds(cell) and dry_cruise_stance(cell) for cell in cells):
+                return cells
             return None
 
         def carpet_leg(source, destination):
@@ -4457,7 +4479,7 @@ class Movement:
                             off_axis = (abs(x - (anchor[0] + 0.5)) if anchor[0] == next_cell[0]
                                         else abs(z - (anchor[2] + 0.5)))
                             if (self._teleport_pending is not None or current not in (anchor, next_cell)
-                                    or (anchor != next_cell and off_axis > 0.12)):
+                                    or (corner_corridor is None and anchor != next_cell and off_axis > 0.12)):
                                 invalidate("position_changed")
                             elif walk_leg(anchor, next_cell) is not True:
                                 invalidate("edge_unavailable")
@@ -4518,6 +4540,14 @@ class Movement:
                             use_ground_velocity |= any(cell[1] > current_y for cell in plan.nodes)
 
                         extra = cruise_target(anchor, route)
+                        corner = (None if corner_corridor is not None or skipped_corner == (anchor, route[0])
+                                  else wide_corner(anchor, route))
+                        turning = False
+                        if corner is not None:
+                            pivot = corner[0]
+                            along = ((x - pivot[0] - .5) * (pivot[0] - anchor[0])
+                                     + (z - pivot[2] - .5) * (pivot[2] - anchor[2]))
+                            turning = current == pivot and -.09 <= along <= .20 and not reached_cell(pivot, x, z)
                         through_center = extra is not None and current == route[0] and (
                             (x - current[0] - 0.5) * (current[0] - anchor[0])
                             + (z - current[2] - 0.5) * (current[2] - anchor[2]) >= 0
@@ -4532,6 +4562,7 @@ class Movement:
                         if route[0][1] == current_y and (stopped_here or through_center or ladder_top):
                             if stopped_here:
                                 rolling = False
+                            corner_corridor = corner = None
                             anchor = route.popleft()
                             if not route:
                                 matches, faces = graph.check_goal(current_goal, anchor, eye=(x, y, z),
@@ -4587,7 +4618,7 @@ class Movement:
                             elif emit_event is not None and active_plan is not None:
                                 emit_event(NavigationEvent("transition_completed", original_goal, plan=active_plan))
                                 active_plan = None
-                            route = aimed_cell = None
+                            route = aimed_cell = corner_corridor = None
                             continue
                         if remaining <= 0:
                             if (foot_goal is not None and len(route) == 1 and current == route[0]
@@ -4600,6 +4631,8 @@ class Movement:
                                 continue
                             return outcome("budget")
                         aim = route[0] if extra is None else extra
+                        if turning:
+                            aim = corner[2]
                         cell_x, _, cell_z = aim
                         walk_height = None
                         if carpet_leg(anchor, route[0]):
@@ -4618,6 +4651,9 @@ class Movement:
                         if use_ground_velocity or door_entry or door_exit:
                             # Door motion must use the swept check even without ground velocity.
                             dx, dz = cell_x + 0.5 - x, cell_z + 0.5 - z
+                            if corner is not None and not turning:
+                                dx += .16 * (cell_x - anchor[0])
+                                dz += .16 * (cell_z - anchor[2])
                             if door_entry and not door_exit and current == anchor:
                                 axis, low_side = blocks._open_door_panel(route[0])
                                 offset = self._input_position[axis] - (anchor[axis] + .5)
@@ -4635,12 +4671,18 @@ class Movement:
                             validate = None
                             if door_entry or door_exit:
                                 validate = lambda a, b: check_door_step(a, b, anchor, route[0])
+                            elif corner is not None or corner_corridor is not None:
+                                corridor = corner or corner_corridor
+                                if extra is not None:
+                                    corridor += (extra,)
+                                validate = lambda a, b: check_cruise_step(a, b, corridor)
                             elif rolling:
                                 validate = lambda a, b: check_cruise_step(a, b, (anchor, route[0], aim))
                             # A server-side sprint burst can outlive local sprint state.
                             # Give it one geometry-checked release, never a boosted drive.
                             known_sprint = self._observed_sprint_speed_at
-                            if (rolling and not door_entry and not door_exit and not sprint_neutral_sent
+                            if (corner is None and corner_corridor is None
+                                    and rolling and not door_entry and not door_exit and not sprint_neutral_sent
                                     and known_sprint is not None and known_sprint[1] == self._pose_generation
                                     and 0 < self._tick - known_sprint[0] <= 2
                                     and math.isclose(self._movement_speed, .13, abs_tol=1e-6)):
@@ -4661,7 +4703,13 @@ class Movement:
                             try:
                                 await send_input(False, move_vector=directions, **walk_args, validate_step=validate)
                             except _StraightWalkUnsafe:
+                                if corner is not None:
+                                    skipped_corner = (anchor, route[0])
+                                    continue
                                 return abandon("unknown", "edge_unavailable")
+                            if turning:
+                                corner_corridor = corner
+                                anchor = route.popleft()
                             submitted += int(max(map(abs, directions)) > 0.01)
                         else:
                             previous_yaw = self._rotation[1]
