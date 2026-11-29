@@ -1,12 +1,14 @@
 """Submit fishing actions and observe the server's hook and pickup evidence."""
 
 import asyncio
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from math import dist
-from typing import Literal
+from typing import Literal, Protocol
 
 from .collection import _drop_identity
+from .compression import PacketConnection
 from .entities import Entities, EntityState
 from .inventory_observation import _InventoryObservation
 from .item_use import ItemUse
@@ -32,6 +34,28 @@ class FishingResult:
     pickups: tuple[tuple[int, int], ...]  # (item runtime ID, collector runtime ID)
     inventory_delta: int | None = None
     received_count: int | None = None
+
+
+class FishingHandler(Protocol):
+    """The fishing actions and observations a Bot uses for one session."""
+
+    @property
+    def hook(self) -> EntityState | None: ...
+
+    async def cast(self, *, timeout: float) -> EntityState: ...
+
+    async def wait_for_bite(self, *, timeout: float) -> EntityState: ...
+
+    async def reel(self, *, timeout: float) -> FishingResult: ...
+
+    async def cancel(self, *, timeout: float) -> bool: ...
+
+    async def fish(self, *, bite_timeout: float, cast_timeout: float, reel_timeout: float) -> FishingResult: ...
+
+    def close(self) -> None: ...
+
+
+type FishingFactory = Callable[[PacketConnection, Fishing], FishingHandler]
 
 
 def _hook_key(hook: EntityState | None) -> tuple[int, int] | None:

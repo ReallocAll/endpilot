@@ -497,6 +497,31 @@ unspecified, so the item fields record what was observed. Observations can
 report ambiguity, an unconfirmed pickup or inventory change, an empty reel,
 or an interrupted reel. `reel_rod(timeout=...)` bounds the observation window.
 
+### Configure the fishing handler
+
+Use `Bot(builtin_handlers={"fishing": False})` to disable fishing, or pass
+`None` for the same behavior. Omit the key or use `True` to use the default
+handler. Once joined, the disabled fishing actions, bite wait, and
+`fishing_hook` raise `RuntimeError("fishing is disabled")`. Raw packet
+subscriptions, entity observations, chat, and inventory are available
+independently. With fishing enabled, `inventory_enabled=False` still allows
+observing the hook and waiting for a bite. Casting, reeling, cancellation, and
+`fish()` require inventory.
+
+A synchronous factory receives `(packets, default)` for each join before the
+initial spawn callback. Return the default `Fishing` handler or a fresh
+`FishingHandler` implementation. The protocol and `FishingFactory` type are
+available in `endpilot.fishing`. A replacement provides a synchronous `hook`
+property and `close()` along with the five asynchronous fishing methods. It can
+delegate to the default to reuse hook ownership and pickup confirmation.
+
+Bot owns the handlers and the connection. The replacement borrows the default
+and packet connection for that join and releases its own subscriptions in
+`close()`. Bot closes the replacement, the default, and then the connection
+when it tears down the session. If the factory returns the default, Bot closes
+it once. If the factory raises before returning, it cleans up resources it
+acquired itself.
+
 ## Collect blocks and store the pickups in a chest
 
 On a local offline NetherNet server, give the bot an iron pickaxe and start it

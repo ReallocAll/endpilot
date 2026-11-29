@@ -1,15 +1,197 @@
 import asyncio
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from endpilot import Bot
+from endpilot import Bot, TextPacketType
+from endpilot.fishing import FishingHandler
 from endpilot.protocol import read_batch, write_batch
+
+from test_join import _spawn_transport
 
 
 PLAYER = 42
 OWNER = -4294967295
 OTHER_OWNER = -4294967291
 ROD, COD = 301, 302
+
+
+class FishingHandlerTests(unittest.IsolatedAsyncioTestCase):
+    async def join(self, bot, player_id, *packets):
+        transport = _spawn_transport(bot.protocol, player_id, *packets)
+        await bot.join_transport(transport, server_address="127.0.0.1:19132", load_announced_terrain=False)
+        return transport
+
+    async def deliver(self, bot, transport, *packets):
+        marker = bot.protocol.binding.SetTimePacket(time=30)
+        async with asyncio.TaskGroup() as tasks:
+            barrier = tasks.create_task(bot.packets.wait_for_packet(marker.ID, timeout=1))
+            await asyncio.sleep(0)
+            transport.received.put_nowait(write_batch(bot.protocol.encode(packet) for packet in (*packets, marker)))
+            await barrier
+
+    def hook(self, b, owner, runtime):
+        return b.AddActorPacket(
+            entity_id=-runtime, runtime_id=runtime, actor_type="minecraft:fishing_hook",
+            data=b.SynchedActorData.CopyableDataList(data=[
+                b.DataItemEntry(id=int(b.ActorDataIDs.OWNER), payload=b.DataItemInt64Payload(value=owner)),
+            ]),
+        )
+
+    async def test_disabled_fishing_preserves_entities_raw_inventory_and_chat(self):
+        for option in (False, None):
+            with self.subTest(option=option):
+                bot = Bot(builtin_handlers={"fishing": option})
+                self.addAsyncCleanup(bot.close)
+                b = bot.protocol.binding
+                with self.assertRaisesRegex(RuntimeError, "player has not joined"):
+                    _ = bot.fishing_hook
+                items = b.InventoryContentPacket(inventory_id=b.ContainerID.INVENTORY, slots=[
+                    b.SerializedNetworkItemStackDescriptor(id=ROD, stack_size=1),
+                ])
+                with patch("endpilot.bot.Fishing", side_effect=AssertionError("disabled handler was built")):
+                    transport = await self.join(bot, PLAYER, items)
+                packets, chat = [], []
+                bot.packets.subscribe_raw(packets.append)
+                bot.subscribe_chat(chat.append)
+                hook = self.hook(b, PLAYER, 60)
+                text = b.packets[9]
+                await self.deliver(bot, transport, hook, text(body=text.AuthorAndMessage(
+                    type=TextPacketType.CHAT, author="Peer", message="still visible",
+                )))
+                self.assertIn(bot.protocol.encode(hook), packets)
+                self.assertEqual(bot.observed_entities[0].owner_entity_id, PLAYER)
+                self.assertEqual(bot.inventory_count(ROD), 1)
+                self.assertEqual(chat[0].message, "still visible")
+                sends = len(transport.sent)
+                with self.assertRaisesRegex(RuntimeError, "^fishing is disabled$"):
+                    _ = bot.fishing_hook
+                for action in (bot.cast_rod, bot.wait_for_fishing_bite, bot.reel_rod, bot.cancel_fishing, bot.fish):
+                    with self.assertRaisesRegex(RuntimeError, "^fishing is disabled$"):
+                        await action()
+                self.assertEqual(len(transport.sent), sends)
+                await bot.close()
+                with self.assertRaisesRegex(RuntimeError, "player has not joined"):
+                    await bot.wait_for_fishing_bite()
+
+    async def test_replacement_is_owned_and_old_wait_ends_on_close(self):
+        installed, closed, spawns = [], [], []
+
+        def factory(packets, default):
+            record = []
+            unsubscribe = packets.subscribe_raw(record.append)
+            replacement = Mock(spec=FishingHandler)
+            replacement.hook = None
+            replacement.wait_for_bite.side_effect = default.wait_for_bite
+            close = default.close
+
+            def close_default():
+                closed.append((packets, "default"))
+                close()
+
+            def close_replacement():
+                closed.append((packets, "replacement"))
+                unsubscribe()
+
+            default.close = close_default
+            replacement.close.side_effect = close_replacement
+            installed.append((packets, default, replacement, record))
+            return replacement
+
+        bot = Bot(builtin_handlers={"fishing": factory}, inventory_enabled=False)
+        self.addAsyncCleanup(bot.close)
+        bot.subscribe_spawns(lambda _phase: spawns.append(bot.packets))
+        b = bot.protocol.binding
+        old_count = None
+        for player_id, hook_id in ((PLAYER, 60), (PLAYER + 1, 61)):
+            transport = await self.join(bot, player_id)
+            packets, default, replacement, record = installed[-1]
+            self.assertIs(packets, bot.packets)
+            self.assertIs(packets, default.packets)
+            self.assertIs(spawns[-1], packets)
+            await self.deliver(bot, transport, self.hook(b, player_id, hook_id))
+            self.assertEqual(default.hook.runtime_id, hook_id)
+            self.assertIsNone(bot.fishing_hook)
+            waiting = asyncio.create_task(bot.wait_for_fishing_bite(timeout=1))
+            await asyncio.sleep(0)
+            with self.assertRaisesRegex(RuntimeError, "inventory is disabled"):
+                await bot.cast_rod()
+            replacement.cast.assert_not_awaited()
+            await bot.close()
+            with self.assertRaises(ConnectionError):
+                await waiting
+            self.assertIsNone(default.hook)
+            self.assertEqual(closed[-2:], [(packets, "replacement"), (packets, "default")])
+            self.assertTrue(transport.closed)
+            if old_count is not None:
+                self.assertEqual(len(installed[0][3]), old_count)
+            old_count = len(record)
+        self.assertEqual(len(closed), 4)
+        self.assertIsNot(installed[0][2], installed[1][2])
+
+    async def test_factory_failure_cleans_up_and_returning_default_closes_once(self):
+        for failure in ("raises", "missing_hook", "cancelled", "eager_close"):
+            with self.subTest(failure=failure):
+                closed, spawns, defaults = [], [], []
+                closing = []
+                reason = ValueError("fishing factory failed")
+
+                def factory(packets, default):
+                    close = default.close
+
+                    def close_default():
+                        closed.append((packets, "default"))
+                        close()
+
+                    default.close = close_default
+                    defaults.append(default)
+                    if len(defaults) != 1:
+                        return default
+                    if failure == "raises":
+                        raise reason
+                    if failure == "cancelled":
+                        asyncio.current_task().cancel("fishing factory cancelled")
+                        return default
+                    replacement = Mock(spec=FishingHandler)
+                    replacement.close.side_effect = lambda: closed.append((packets, "replacement"))
+                    if failure == "eager_close":
+                        replacement.hook = None
+                        closing.append(asyncio.create_task(bot.close()))
+                    return replacement
+
+                bot = Bot(builtin_handlers={"fishing": factory})
+                self.addAsyncCleanup(bot.close)
+                bot.subscribe_spawns(spawns.append)
+                transport = _spawn_transport(bot.protocol, PLAYER)
+                join = bot.join_transport(transport, server_address="127.0.0.1:19132", load_announced_terrain=False)
+                if failure == "raises":
+                    with self.assertRaises(ValueError) as caught:
+                        await join
+                    self.assertIs(caught.exception, reason)
+                elif failure == "missing_hook":
+                    with self.assertRaisesRegex(TypeError, "fishing_factory must synchronously return.*hook attribute"):
+                        await join
+                elif failure == "cancelled":
+                    with self.assertRaisesRegex(asyncio.CancelledError, "fishing factory cancelled"):
+                        await asyncio.create_task(join)
+                else:
+                    loop = asyncio.get_running_loop()
+                    previous = loop.get_task_factory()
+                    loop.set_task_factory(asyncio.eager_task_factory)
+                    try:
+                        with self.assertRaisesRegex(ConnectionError, "^player closed while joining$"):
+                            await join
+                    finally:
+                        loop.set_task_factory(previous)
+                        await asyncio.gather(*closing)
+                self.assertTrue(transport.closed)
+                self.assertEqual(spawns, [])
+                expected = ["replacement", "default"] if failure in ("missing_hook", "eager_close") else ["default"]
+                self.assertEqual(closed, [(defaults[0].packets, label) for label in expected])
+                await self.join(bot, PLAYER + 1)
+                self.assertEqual(spawns, ["initial"])
+                await bot.close()
+                self.assertEqual(closed[-1], (defaults[1].packets, "default"))
+                self.assertEqual(len(closed), len(expected) + 1)
 
 
 class BatchTransport:

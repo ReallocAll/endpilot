@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from functools import partial
-from inspect import isasyncgenfunction, isawaitable, iscoroutine, iscoroutinefunction
+from inspect import getattr_static, isasyncgenfunction, isawaitable, iscoroutine, iscoroutinefunction
 from math import inf, isclose
 from re import Pattern, fullmatch
 from typing import Any, Literal, cast
@@ -59,7 +59,7 @@ from .entities import (
     VehicleLink, VehicleLinkChange,
 )
 from .expression import skin_packet
-from .fishing import Fishing, FishingResult
+from .fishing import Fishing, FishingFactory, FishingHandler, FishingResult
 from .forms import Forms
 from .game_hp_estimate import (
     TntDamageEstimate, _estimate_sourceless_explosion_damage, _estimate_tnt_base_damage, _estimate_tnt_damage,
@@ -157,7 +157,7 @@ class Bot:
                  | None = None,
                  builtin_handlers: Mapping[
                      str, bool | None | ScoreboardFactory | BossBarsFactory | TitlesFactory | WorldFeedbackFactory
-                     | IncomingChatFactory,
+                     | IncomingChatFactory | FishingFactory,
                  ] | None = None):
         """Create a bot with an optional classic skin for each login.
 
@@ -169,7 +169,7 @@ class Bot:
         receives the client tick and monotonic nanoseconds. Explicit player
         actions use the same lock.
         Supply local Bedrock .lang bytes by locale to render translated chat.
-        Configure scoreboard, boss_bars, titles, world_feedback, and chat with builtin_handlers.
+        Configure scoreboard, boss_bars, titles, world_feedback, chat, and fishing with builtin_handlers.
         True selects the built-in handler, False or None disables it, and a callable
         supplies a fresh handler for each connection. Missing keys keep their defaults.
         The world_feedback factory borrows the connection and the default feedback
@@ -198,7 +198,7 @@ class Bot:
             raise TypeError("builtin_handlers must be a mapping or None")
         if builtin_handlers is not None:
             for handler_name, option in builtin_handlers.items():
-                if handler_name not in ("scoreboard", "boss_bars", "titles", "world_feedback", "chat"):
+                if handler_name not in ("scoreboard", "boss_bars", "titles", "world_feedback", "chat", "fishing"):
                     raise ValueError(f"unknown built-in handler {handler_name!r}")
                 if option is not None and type(option) is not bool and not callable(option):
                     raise TypeError(f"builtin_handlers[{handler_name!r}] must be True, False, None, or callable")
@@ -212,6 +212,7 @@ class Bot:
         titles = options.get("titles", True)
         feedback = options.get("world_feedback", True)
         chat = options.get("chat", True)
+        fishing = options.get("fishing", True)
         self._skin = skin
         self._chat_languages = dict(chat_languages or {})
         self._offline_identity = OfflineIdentity(name)
@@ -263,7 +264,11 @@ class Bot:
         self._titles: TitlesHandler | None = None
         self._commands: Commands | None = None
         self._entities: Entities | None = None
-        self._fishing: Fishing | None = None
+        self._fishing_factory: Literal[True] | FishingFactory | None = (
+            True if fishing is True else cast(FishingFactory, fishing) if callable(fishing) else None
+        )
+        self._fishing: FishingHandler | None = None
+        self._default_fishing: Fishing | None = None
         self._player_state: PlayerState | None = None
         self._trading: Trading | None = None
         self._recipes: Recipes | None = None
@@ -701,15 +706,15 @@ class Bot:
             self._terrain = _TerrainObserver(self._blocks)
 
     def _create_builtin_handler[
-        Handler: (ScoreboardHandler, BossBarsHandler, TitlesHandler, WorldFeedbackHandler, IncomingChat)
+        Handler: (ScoreboardHandler, BossBarsHandler, TitlesHandler, WorldFeedbackHandler, IncomingChat, FishingHandler)
     ](
         self, session: JoinSession, create: Callable[[], Handler], name: str, *,
-        borrowed_feedback: WorldFeedback | None = None,
+        borrowed_default: WorldFeedback | Fishing | None = None,
     ) -> Handler:
         pending_join = self._online_join
         # A factory can close the Bot reentrantly and then return a detached handler.
         owned = (self._scoreboard, self._boss_bars, self._titles)
-        other_owned = (self._feedback, self._default_feedback, self._chat)
+        other_owned = (self._feedback, self._default_feedback, self._chat, self._fishing, self._default_fishing)
         method_names = {
             "scoreboard": ("snapshot", "subscribe"),
             "boss_bars": ("snapshot", "wait_for_event"),
@@ -719,8 +724,9 @@ class Bot:
                 "wait_for_block_event", "subscribe_block_events",
             ),
             "chat": ("project_text", "project_command_entry"),
+            "fishing": ("cast", "wait_for_bite", "reel", "cancel", "fish"),
         }[name]
-        if name == "world_feedback":
+        if name in ("world_feedback", "fishing"):
             required_methods = f"{', '.join(method_names)}, and close"
         else:
             first, extra = method_names
@@ -730,6 +736,8 @@ class Bot:
         if name == "chat":
             message = ("chat_factory must synchronously return an open IncomingChat for this connection "
                        "with callable project_text, project_command_entry, and close")
+        if name == "fishing":
+            message += " and a hook attribute"
 
         def synchronous(method):
             return callable(method) and not any(
@@ -744,16 +752,18 @@ class Bot:
                 if any(handler is component for component in other_owned):
                     raise TypeError("built-in factories must return independent handlers")
                 if any(handler is component for component in owned):
-                    label = "built-in" if name in ("world_feedback", "chat") else "display"
+                    label = "built-in" if name in ("world_feedback", "chat", "fishing") else "display"
                     raise TypeError(f"{label} factories must return independent handlers")
             try:
                 closer = getattr(handler, "close", None)
                 valid_close = synchronous(closer)
                 foreign_chat = (name == "chat" and isinstance(handler, IncomingChat)
                                 and handler.packets is not session.packets)
-                if valid_close and handler is not borrowed_feedback and not foreign_chat:
+                if valid_close and handler is not borrowed_default and not foreign_chat:
                     close = closer
                 methods = tuple(getattr(handler, method_name, None) for method_name in method_names)
+                if name == "fishing":
+                    getattr_static(handler, "hook")
             except Exception as lookup_error:
                 raise TypeError(message) from lookup_error
             if (handler is None or isawaitable(handler) or not valid_close
@@ -770,7 +780,7 @@ class Bot:
                 raise ConnectionError("player closed while joining")
         except BaseException as error:
             # The default is still local until the replacement has been validated.
-            for closer in (close, None if borrowed_feedback is None else borrowed_feedback.close):
+            for closer in (close, None if borrowed_default is None else borrowed_default.close):
                 if closer is None:
                     continue
                 try:
@@ -941,7 +951,7 @@ class Bot:
             else:
                 self._feedback = self._create_builtin_handler(
                     session, partial(feedback_factory, session.packets, default_feedback), "world_feedback",
-                    borrowed_feedback=default_feedback,
+                    borrowed_default=default_feedback,
                 )
                 if self._feedback is not default_feedback:
                     self._default_feedback = default_feedback
@@ -980,7 +990,18 @@ class Bot:
             if self._harvest_tools is not None:
                 self._harvest_tools._observe_mining_packet(raw, startup=True)
         session.entity_packets.clear()
-        self._fishing = Fishing(self._entities, self._item_use, session.item_names, session.player_unique_id)
+        fishing_factory = self._fishing_factory
+        if fishing_factory is not None:
+            default_fishing = Fishing(self._entities, self._item_use, session.item_names, session.player_unique_id)
+            if fishing_factory is True:
+                self._fishing = default_fishing
+            else:
+                self._fishing = self._create_builtin_handler(
+                    session, partial(fishing_factory, session.packets, default_fishing), "fishing",
+                    borrowed_default=default_fishing,
+                )
+                if self._fishing is not default_fishing:
+                    self._default_fishing = default_fishing
         self._blocks.start(
             observe_block_entity=self._signs._on_block_entity,
             replayed_dimension_packets=session.replayed_dimension_packets,
@@ -2705,48 +2726,44 @@ class Bot:
             raise RuntimeError("player has not joined")
         await self._item_use.submit()
 
+    def _require_fishing(self, *, inventory_action: bool = False) -> FishingHandler:
+        session = self._session
+        if self._fishing_factory is None and session is not None and self._session_end_state is session._end_state:
+            raise RuntimeError("fishing is disabled")
+        if inventory_action:
+            self._require_inventory_enabled()
+        if self._fishing is None:
+            raise RuntimeError("player has not joined")
+        return self._fishing
+
     @property
     def fishing_hook(self) -> EntityState | None:
         """The server-observed hook owned by this player."""
-        if self._fishing is None:
-            raise RuntimeError("player has not joined")
-        return self._fishing.hook
+        return self._require_fishing().hook
 
     async def cast_rod(self, *, timeout: float = 10) -> EntityState:
         """Use the selected fishing rod and wait for an owned hook."""
-        self._require_inventory_enabled()
-        if self._fishing is None:
-            raise RuntimeError("player has not joined")
-        return await self._fishing.cast(timeout=timeout)
+        return await self._require_fishing(inventory_action=True).cast(timeout=timeout)
 
     async def wait_for_fishing_bite(self, *, timeout: float = 90) -> EntityState:
         """Observe a bite event on the currently owned hook."""
-        if self._fishing is None:
-            raise RuntimeError("player has not joined")
-        return await self._fishing.wait_for_bite(timeout=timeout)
+        return await self._require_fishing().wait_for_bite(timeout=timeout)
 
     async def reel_rod(self, *, timeout: float = 5) -> FishingResult:
         """Reel the owned hook and observe matching pickup and inventory evidence."""
-        self._require_inventory_enabled()
-        if self._fishing is None:
-            raise RuntimeError("player has not joined")
-        return await self._fishing.reel(timeout=timeout)
+        return await self._require_fishing(inventory_action=True).reel(timeout=timeout)
 
     async def cancel_fishing(self, *, timeout: float = 10) -> bool:
         """Recall an owned hook and confirm its removal. Return False when no hook is observed."""
-        self._require_inventory_enabled()
-        if self._fishing is None:
-            raise RuntimeError("player has not joined")
-        return await self._fishing.cancel(timeout=timeout)
+        return await self._require_fishing(inventory_action=True).cancel(timeout=timeout)
 
     async def fish(
         self, *, bite_timeout: float = 90, cast_timeout: float = 10, reel_timeout: float = 5,
     ) -> FishingResult:
         """Cast, wait for the owned hook's bite, then reel and observe receipt."""
-        self._require_inventory_enabled()
-        if self._fishing is None:
-            raise RuntimeError("player has not joined")
-        return await self._fishing.fish(bite_timeout=bite_timeout, cast_timeout=cast_timeout, reel_timeout=reel_timeout)
+        return await self._require_fishing(inventory_action=True).fish(
+            bite_timeout=bite_timeout, cast_timeout=cast_timeout, reel_timeout=reel_timeout,
+        )
 
     @property
     def using_item(self) -> bool | None:
@@ -5319,6 +5336,8 @@ class Bot:
         entities, self._entities = self._entities, None
         fishing, self._fishing = self._fishing, None
         close_component(fishing)
+        default_fishing, self._default_fishing = self._default_fishing, None
+        close_component(default_fishing)
         player_state, self._player_state = self._player_state, None
         trading, self._trading = self._trading, None
         close_component(trading)
