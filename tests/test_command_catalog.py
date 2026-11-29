@@ -1157,10 +1157,15 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         preload_option = packet.ParamData(name="preload", parse_symbol=boolean, optional=True)
         ticking_overloads = [
             packet.OverloadData(is_chaining=False, params=[*self.overload(*symbols).params, name, preload_option])
-            for symbols in ((add, circle, position, integer), (add, position, position), (preload,))
+            for symbols in ((add, circle, position, integer), (add, position, position))
         ]
+        ticking_overloads.append(packet.OverloadData(is_chaining=False, params=[
+            packet.ParamData(name="mode", parse_symbol=preload),
+            packet.ParamData(name="name", parse_symbol=string),
+            preload_option,
+        ]))
 
-        def advertise(pitch=rval):
+        def advertise(pitch=rval, axes_name="axes"):
             return packet(
                 enum_values=values, chained_subcommand_values=values,
                 enums=[
@@ -1185,7 +1190,12 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
                                 ("subcommand", rotated), ("yaw", rval), ("pitch", pitch), ("chainedCommand", chain),
                             )
                         ]),
-                        self.overload(align, string, chain, chaining=True),
+                        packet.OverloadData(is_chaining=True, params=[
+                            packet.ParamData(name=label, parse_symbol=symbol)
+                            for label, symbol in (
+                                ("subcommand", align), (axes_name, string), ("chainedCommand", chain),
+                            )
+                        ]),
                         self.overload(run, 0x0010005A, chaining=True),
                     ]),
                     packet.CommandData(name="say", alias_enum=-1),
@@ -1210,7 +1220,12 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         for invalid in ('"named-iron"', "@s", "ticking.area", "区块", ""):
             query(f"/{circle_command} {invalid} t", "t", ())
         query(f"/{circle_command.replace('tickingarea', 'custom')} named-iron t", "t", ())
-        query("/tickingarea preload named-iron t", "t", ())
+        query("/tickingarea preload named-iron t", "t", ("true",))
+        query(" \t/execute run tickingarea preload area_7 f", "f", ("false",))
+        query("/tickingarea preload area_7", "area_7", ())
+        query('/tickingarea preload "area_7" t', "t", ())
+        query("/tickingarea preload area_7:other t", "t", ())
+        query("/custom preload named-iron t", "t", ())
         query("/execute rotated +.25 -90.0 r", "r", ("rotated", "run"))
         query("/execute run execute rotated 0 0 run sa", "sa", ("say",))
         query("/execute rotated 0 0", "0", ())
@@ -1223,12 +1238,17 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/execute rotated ~ 0r", "0r", ())
         for invalid in ("1e2", '"0"', "inf", ".25", "^", "~1e2", "~+", "~.", "~1.2.3"):
             query(f"/execute rotated 0 {invalid} r", "r", ())
-        query("/execute align xyz r", "r", ())
-        query("/execute align named-iron r", "r", ())
+        for axes in ("x", "yx", "xyz", "zyx", '"yz"'):
+            query(f"/execute align {axes} r", "r", ("rotated", "run"))
+        query("/execute run execute align yz rotated ~ ~ run sa", "sa", ("say",))
+        query("/execute align xyz", "xyz", ())
+        for axes in ("named-iron", "xx", "XYZ", "x:y", "xyzw", '"x y"', '"xyz', "xyzrun"):
+            query(f"/execute align {axes} r", "r", ())
 
-        await self.deliver(advertise(pitch=integer))
+        await self.deliver(advertise(pitch=integer, axes_name="not_axes"))
         query("/execute rotated 0 0 r", "r", ())
         query("/execute rotated ~ ~ r", "r", ())
+        query("/execute align xyz r", "r", ())
 
     async def test_camera_rotation_continues_to_advertised_offsets(self):
         packet = self.b.AvailableCommandsPacket

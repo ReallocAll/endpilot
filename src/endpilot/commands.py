@@ -99,7 +99,7 @@ class CommandCompletion:
 type _EnumRef = tuple[str, ...] | int
 type _CompletionRef = _EnumRef | Literal[
     "@s", "self-or-player", "selection", "execute-target", "integer", "decimal", "position", "relative-pair",
-    "block-states", "tickingarea-name", "structure-name", "single-entity-target",
+    "block-states", "tickingarea-name", "structure-name", "single-entity-target", "axis-set",
     "scoreboard-operator", "score-comparison", "score-range",
 ] | None
 type _CompletionPrefix = tuple[_CompletionRef, ...]
@@ -150,6 +150,11 @@ class _CommandAdvertisement:
             return _TICKING_AREA_NAME.fullmatch(argument) is not None
         if ref == "structure-name":
             return _STRUCTURE_NAME.fullmatch(argument) is not None
+        if ref == "axis-set":
+            if len(argument) >= 2 and argument[0] == argument[-1] == '"':
+                argument = argument[1:-1]
+            axes = set(argument)
+            return 1 <= len(argument) <= 3 and len(axes) == len(argument) and axes <= {"x", "y", "z"}
         return argument in self.enum_values(ref)
 
     def complete_parameters(
@@ -757,8 +762,12 @@ def _completion_prefix(
             return (*result, "relative-pair", *tail)
         elif (
             protocol_number == 2225 and command_name == "tickingarea" and index == len(params) - 2
-            and param.parse_symbol == _STRING_SYMBOL and param.name == "name" and param.optional
-            and result in ([("add",), "position", "position"], [("add",), ("circle",), "position", "integer"])
+            and param.parse_symbol == _STRING_SYMBOL and param.name == "name"
+            and (
+                (param.optional and result in ([("add",), "position", "position"],
+                                               [("add",), ("circle",), "position", "integer"]))
+                or (not param.optional and result == [("preload",)])
+            )
             and params[-1].name == "preload" and params[-1].optional
             and _parameter_ref(params[-1].parse_symbol, hard_enums, soft_enum_count) == ("true", "false")
         ):
@@ -868,6 +877,14 @@ def _chained_groups(packet, record, hard_enums, soft_enum_count: int, protocol_n
                 and (score_parameters := _score_chain_parameters(packet, rest, hard_enums, soft_enum_count, index))
             ):
                 overloads.append(_ChainedOverload((first_values, *score_parameters), index))
+                continue
+            if (
+                protocol_number == 2225 and native_execute and first_values == ("align",)
+                and tuple((param.name, param.parse_symbol, param.optional) for param in rest) == (
+                    ("axes", _STRING_SYMBOL, False), ("chainedCommand", 0x08100000 + index, False),
+                )
+            ):
+                overloads.append(_ChainedOverload((first_values, "axis-set"), index))
                 continue
             parameters: list[_CompletionRef] = [first_values]
             continuation = None
