@@ -34,6 +34,7 @@ _PLAYER_NAME_ESCAPE = re.compile(r'\\(["\\])')
 _QUOTED_PLAYER = re.compile(r'"((?:[^"\\\r\n]|\\["\\])*)("|\\?\Z)')
 _COMMAND_WORD = re.compile(r"\S+")
 _TICKING_AREA_NAME = re.compile(r"[A-Za-z0-9_-]+")
+_STRUCTURE_NAME = re.compile(r"(?:[a-z0-9_.-]+:)?[a-z0-9_.-]+")
 _SELECTION_SYMBOL = 0x00100008
 _WILDCARD_SELECTION_SYMBOL = 0x0010000A
 _TARGET_SYMBOLS = (_SELECTION_SYMBOL, _WILDCARD_SELECTION_SYMBOL)
@@ -56,7 +57,7 @@ _BARE_ENTITY_SELECTORS = frozenset(("@s", "@p", "@r", "@a", "@e"))
 _ENTITY_SELECTOR_FILTER = re.compile(
     r" *(?:type *= *([a-z0-9_.-]+(?::[a-z0-9_./-]+)?)"
     # For an empty tag, the spaces after "=" must not compete with those before the delimiter.
-    r'|tag *= *+(?:"[A-Za-z0-9_]+"|!?[A-Za-z0-9_]*)) *([,\]])'
+    r'|tag *= *+(?:"[A-Za-z0-9_]+"|!?[A-Za-z0-9_]*)|c *= *([+-]?0*1)) *([,\]])'
 )
 _POSITION_SYMBOLS = (0x00100040, 0x00100041)
 _COORDINATE_EXPONENT = re.compile(r"[eE][+-]?[0-9]")
@@ -98,7 +99,8 @@ class CommandCompletion:
 type _EnumRef = tuple[str, ...] | int
 type _CompletionRef = _EnumRef | Literal[
     "@s", "self-or-player", "selection", "execute-target", "integer", "decimal", "position", "relative-pair",
-    "block-states", "tickingarea-name", "scoreboard-operator", "score-comparison", "score-range",
+    "block-states", "tickingarea-name", "structure-name", "single-entity-target",
+    "scoreboard-operator", "score-comparison", "score-range",
 ] | None
 type _CompletionPrefix = tuple[_CompletionRef, ...]
 type _WordPosition = tuple[int, int]
@@ -146,6 +148,8 @@ class _CommandAdvertisement:
             return _matches_decimal_argument(argument)
         if ref == "tickingarea-name":
             return _TICKING_AREA_NAME.fullmatch(argument) is not None
+        if ref == "structure-name":
+            return _STRUCTURE_NAME.fullmatch(argument) is not None
         return argument in self.enum_values(ref)
 
     def complete_parameters(
@@ -167,10 +171,11 @@ class _CommandAdvertisement:
                     return None
                 position, offset = consumed
                 continue
-            if ref in ("selection", "execute-target"):
+            if ref in ("selection", "execute-target", "single-entity-target"):
                 consumed = _complete_target(
                     spans, position, offset, end, player_names, matches,
-                    entity_types=self.entity_selector_types if ref == "execute-target" else None,
+                    entity_types=self.entity_selector_types if ref != "selection" else None,
+                    single_entity=ref == "single-entity-target",
                 )
                 if consumed is None:
                     return None
@@ -380,12 +385,14 @@ def _matches_decimal_argument(argument: str, *, allow_leading_dot: bool = False)
 
 def _complete_target(
     spans: list[re.Match[str]], position: int, offset: int, end: int, names: Collection[str] | None,
-    matches: dict[int, list[str]], *, entity_types: frozenset[str] | None,
+    matches: dict[int, list[str]], *, entity_types: frozenset[str] | None, single_entity: bool = False,
 ) -> _WordPosition | None:
     text = spans[0].string
     start = spans[position].start() + offset if position < len(spans) else len(text)
     if text.startswith("@", start):
-        return _consume_entity_selector(spans, position, offset, end, entity_types)
+        if single_entity and not text.startswith("@e", start):
+            entity_types, single_entity = None, False
+        return _consume_entity_selector(spans, position, offset, end, entity_types, single_entity=single_entity)
     if names is None:
         return None
     if text.startswith('"', start):
@@ -410,8 +417,9 @@ def _complete_target(
 
 def _consume_entity_selector(
     spans: list[re.Match[str]], position: int, offset: int, end: int, entity_types: frozenset[str] | None,
+    *, single_entity: bool,
 ) -> _WordPosition | None:
-    ordinary_selection = entity_types is None
+    ordinary_selection = entity_types is None or single_entity
     if position == end and not ordinary_selection:
         return None
     first = spans[position]
@@ -421,23 +429,30 @@ def _consume_entity_selector(
     if selector not in _BARE_ENTITY_SELECTORS or (selector == "@e" and entity_types is None):
         return None
     if len(target) == 2:
-        return (position + 1, 0) if position < end else None
+        return (position + 1, 0) if position < end and not single_entity else None
     if target[2] != "[":
         return None
     filter_end = first.start() + offset + 3
     limit = spans[-1].end() if ordinary_selection else spans[end - 1].end()
     seen_type = False
+    seen_count = False
     while (field := _ENTITY_SELECTOR_FILTER.match(first.string, filter_end, limit)) is not None:
-        entity_type, separator = field.groups()
+        entity_type, count, separator = field.groups()
         if entity_type is not None:
             # Bedrock rejects type filters on @p and @a, even for the player type.
             if entity_types is None or seen_type or selector in ("@p", "@a") or entity_type not in entity_types:
                 return None
             seen_type = True
+        if count is not None:
+            if not single_entity or seen_count:
+                return None
+            seen_count = True
         filter_end = field.end()
         if separator == "]":
             break
     else:
+        return None
+    if single_entity and not seen_count:
         return None
     # An ordinary selection's closing bracket can delimit the next argument inside a word.
     return _word_position_after(spans, position, end, filter_end, allow_remainder=ordinary_selection)
@@ -646,6 +661,54 @@ def _summon_rotation_prefix(packet, params, hard_enums) -> _CompletionPrefix | N
     return (entity_types, "position", "relative-pair", event)
 
 
+def _is_structure_name(packet, params, index: int, hard_enums, prefix) -> bool:
+    if index != 1 or len(params) < 4 or params[0].name != "action" or params[0].optional:
+        return False
+    action = params[0].parse_symbol
+    if prefix not in ([("load",)], [("save",)]):
+        return False
+    if (prefix[0], packet.enums[action & 0xFFFFF].name) not in (
+        (("load",), "StructureLoadAction"), (("save",), "StructureSaveAction"),
+    ):
+        return False
+    for following in range(2, len(params)):
+        param = params[following]
+        if param.parse_symbol == _POSITION_SYMBOLS[0] and not param.optional:
+            continue
+        return following > 2 and isinstance(_parameter_ref(param.parse_symbol, hard_enums, 0), tuple)
+    return False
+
+
+def _is_single_entity_before_collision_flags(packet, params, index: int, hard_enums, prefix) -> bool:
+    target = params[index]
+    if target.optional or len(params) != index + 3:
+        return False
+    if target.name == "destination":
+        if prefix != ["selection"] or params[0].name != "victim" or params[0].optional:
+            return False
+    elif target.name == "lookAtEntity":
+        if prefix not in (["position", ("facing",)], ["selection", "position", ("facing",)]):
+            return False
+        position, facing = params[index - 2:index]
+        if (
+            (position.name, position.parse_symbol, position.optional) != ("destination", _POSITION_SYMBOLS[1], False)
+            or facing.name != "facing" or facing.optional
+            or packet.enums[facing.parse_symbol & 0xFFFFF].name != "TeleportFacing"
+            or (index == 3 and (params[0].name != "victim" or params[0].optional))
+        ):
+            return False
+    else:
+        return False
+    check, force = params[index + 1:]
+    symbol = check.parse_symbol
+    return (
+        check.name == "checkForBlocks" and check.optional
+        and force.name == "forceProvidedPositionOnDimensionChange" and force.optional and force.parse_symbol == symbol
+        and _parameter_ref(symbol, hard_enums, 0) == ("true", "false")
+        and packet.enums[symbol & 0xFFFFF].name == "Boolean"
+    )
+
+
 def _completion_prefix(
     packet, params, hard_enums: tuple[tuple[str, ...], ...], *, command_name: str, protocol_number: int,
 ) -> _CompletionPrefix:
@@ -674,7 +737,17 @@ def _completion_prefix(
         if param.parse_symbol == _WILDCARD_SELECTION_SYMBOL and not param.optional:
             result.append(None)
         elif param.parse_symbol == _SELECTION_SYMBOL and command_name != "tell":
-            result.append("selection")
+            if protocol_number == 2225 and _is_single_entity_before_collision_flags(
+                packet, params, index, hard_enums, result,
+            ):
+                result.append("single-entity-target")
+            else:
+                result.append("selection")
+        elif (
+            protocol_number == 2225 and param.parse_symbol == _STRING_SYMBOL and param.name == "name" and not param.optional
+            and _is_structure_name(packet, params, index, hard_enums, result)
+        ):
+            result.append("structure-name")
         elif protocol_number == 2225 and param.parse_symbol == _BLOCK_STATES_SYMBOL:
             result.append("block-states")
         elif (

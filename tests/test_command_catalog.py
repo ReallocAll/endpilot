@@ -1487,6 +1487,111 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
                                  CommandCompletion(len(text) - len(active), len(text), tokens))
                 self.assertEqual(tuple(self.wire.sent), sent)
 
+    async def test_named_structure_positions_continue_to_advertised_options(self):
+        packet = self.b.AvailableCommandsPacket
+        load, save, rotation, mode, custom = (0x00300000 + index for index in range(5))
+        name, pos = 0x00100038, 0x00100040
+
+        def overload(action, *coordinates, tail):
+            fields = [("action", action), ("name", name), *((label, pos) for label in coordinates), ("option", tail)]
+            return packet.OverloadData(is_chaining=False, params=[
+                packet.ParamData(name=label, parse_symbol=symbol, optional=label == "option")
+                for label, symbol in fields
+            ])
+
+        await self.join(packet(
+            enum_values=("load", "save", "90_degrees", "memory"),
+            enums=[
+                packet.EnumData(name=label, values=(value,)) for label, value in (
+                    ("StructureLoadAction", 0), ("StructureSaveAction", 1), ("Rotation", 2),
+                    ("StructureSaveMode", 3), ("UnknownLoadAction", 0),
+                )
+            ],
+            commands=[
+                packet.CommandData(name="structure", alias_enum=-1, overloads=[
+                    overload(load, "to", tail=rotation),
+                    overload(save, "from", "to", tail=mode),
+                ]),
+                packet.CommandData(name="custom", alias_enum=-1, overloads=[overload(custom, "to", tail=rotation)]),
+            ],
+        ))
+        sent = tuple(self.wire.sent)
+        for text, active, expected in (
+            ("/structure load endpilot:speed 8 220 8 9", "9", ("90_degrees",)),
+            ("/structure load endpilot:unknown 8 220 8 9", "9", ("90_degrees",)),
+            ("/structure load endpilot:unknown", "endpilot:unknown", ()),
+            ("/structure load endpilot:", "endpilot:", ()),
+            ("/structure load speed ~~~ 9", "9", ("90_degrees",)),
+            ("/structure save endpilot:layout-q.1 8 220 8 9 221 9 m", "m", ("memory",)),
+            ("/structure save endpilot:layout-q.1 8 220 8 m", "m", ()),
+            ("/structure load :speed 8 220 8 9", "9", ()),
+            ("/structure load endpilot:speed/part 8 220 8 9", "9", ()),
+            ("/structure load endpilot:speed:part 8 220 8 9", "9", ()),
+            ("/structure load endpilot:speed 8 fail 8 9", "9", ()),
+            ("/custom load endpilot:speed 8 220 8 9", "9", ()),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.bot.complete_command(text), expected)
+                self.assertEqual(self.bot.complete_command_with_span(text),
+                                 CommandCompletion(len(text)-len(active), len(text), expected))
+                self.assertEqual(tuple(self.wire.sent), sent)
+
+    async def test_single_entity_selector_only_continues_through_matching_target_overloads(self):
+        packet = self.b.AvailableCommandsPacket
+        boolean, facing = 0x00300000, 0x00300001
+        selection, position = 0x00100008, 0x00100041
+
+        def overload(*fields, check="checkForBlocks"):
+            checks = ((check, boolean), ("forceProvidedPositionOnDimensionChange", boolean))
+            return packet.OverloadData(is_chaining=False, params=[
+                packet.ParamData(name=name, parse_symbol=symbol, optional=index >= len(fields))
+                for index, (name, symbol) in enumerate((*fields, *checks))
+            ])
+
+        given = ("victim", selection)
+        destination = ("destination", selection)
+        angle = (("destination", position), ("facing", facing), ("lookAtEntity", selection))
+        await self.join(packet(
+            enum_values=("true", "false", "facing", "armor_stand", "minecraft:armor_stand"),
+            enums=[
+                packet.EnumData(name="Boolean", values=(0, 1)),
+                packet.EnumData(name="TeleportFacing", values=(2,)),
+                packet.EnumData(name="EntityTypeSelector", values=(3, 4)),
+            ],
+            commands=[
+                packet.CommandData(name="teleport", alias_enum=-1, overloads=[
+                    overload(given, destination), overload(*angle), overload(given, *angle),
+                ]),
+                packet.CommandData(name="other", alias_enum=-1, overloads=[
+                    overload(given, destination, check="differentFlag"),
+                ]),
+            ],
+        ))
+        sent = tuple(self.wire.sent)
+        good = "@e[type=armor_stand,c=1]"
+        for text, active, expected in (
+            (f"/teleport @s {good} t", "t", ("true",)),
+            (f"/teleport 8 220 8 facing {good}f", "f", ("false",)),
+            (f"/teleport @s 8 220 8 facing {good} true f", "f", ("false",)),
+            ("/teleport @s @e[c=+01, type=minecraft:armor_stand] t", "t", ("true",)),
+            ("/teleport @s @e[tag=Anchor,c=-1] t", "t", ("true",)),
+            ("/teleport @s @p t", "t", ("true",)),
+            (f"/teleport {good} t", "t", ()),
+            (f"/other @s {good} t", "t", ()),
+            (f"/teleport @s {good} -90.0 t", "t", ()),
+            ("/teleport @s @e[type=armor_stand] t", "t", ()),
+            ("/teleport @s @e[type=armor_stand,c=2] t", "t", ()),
+            ("/teleport @s @e[type=armor_stand,c=1,c=1] t", "t", ()),
+            ("/teleport @s @e[type=armor_stand,c=1,] t", "t", ()),
+            ("/teleport @s @e[type=armor_stand,c=1 t", "t", ()),
+            ("/teleport @s @e[type=bad_entity,c=1] t", "t", ()),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.bot.complete_command(text), expected)
+                self.assertEqual(self.bot.complete_command_with_span(text),
+                                 CommandCompletion(len(text)-len(active), len(text), expected))
+                self.assertEqual(tuple(self.wire.sent), sent)
+
     async def test_scoreboard_continuation_uses_advertised_operator_and_range_slots(self):
         packet = self.b.AvailableCommandsPacket
         values = ("players", "operation", "if", "unless", "score", "matches", "rotated", "run")
