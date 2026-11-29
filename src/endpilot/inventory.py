@@ -816,7 +816,7 @@ class Inventory:
 
     def _observed_damage_equipment(self) -> tuple[tuple[HeldItemStack, ...], tuple[HeldItemStack, ...]] | None:
         """Read complete armor and possible hand stacks for an equipment-dependent estimate."""
-        if self._request_stream_ended:
+        if self._request_stream_ended or self._swap_slots_need_observation((*_DAMAGE_ARMOR_SLOTS, _DAMAGE_OFFHAND_SLOT)):
             return None
         hotbar = (self._selected_slot,) if self._selection_source == "server" else tuple(range(9))
         if any(self._main_transfer_slot_is_unconfirmed(slot) or slot in self._drop_key_counts for slot in hotbar):

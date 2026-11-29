@@ -117,6 +117,12 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.transport.sent), count)
         return result
 
+    def estimate_tnt_damage(self, runtime_id=2):
+        count = len(self.transport.sent)
+        result = self.bot.estimate_tnt_damage(runtime_id)
+        self.assertEqual(len(self.transport.sent), count)
+        return result
+
     def equipment(self):
         b = self.b
         empty = b.SerializedNetworkItemStackDescriptor()
@@ -129,6 +135,9 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def submit_chestplate(self):
+        return await self.submit_item_stack(self.bot.equip_armor(9, 1, timeout=2))
+
+    async def submit_item_stack(self, operation):
         b = self.b
         sent = asyncio.Event()
         first = len(self.transport.sent)
@@ -136,14 +145,14 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
             lambda packet_id: sent.set() if packet_id == b.ItemStackRequestPacket.ID else None
         )
         try:
-            equip = asyncio.create_task(self.bot.equip_armor(9, 1, timeout=2))
+            task = asyncio.create_task(operation)
             await asyncio.wait_for(sent.wait(), timeout=1)
         finally:
             unsubscribe()
         raw_request = next(raw for batch in self.transport.sent[first:] for raw in read_batch(batch)
                            if raw.packet_id == b.ItemStackRequestPacket.ID)
         request = self.bot.protocol.decode(raw_request).requests[0]
-        return equip, request.client_request_id
+        return task, request.client_request_id
 
     def correction(self, container, slot, amount, net_id):
         b = self.b
@@ -223,23 +232,84 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
         await self.join()
         await self.apply(self.tnt())
         self.assertIsNone(self.estimate_tnt())
+        self.assertIsNone(self.estimate_tnt_damage())
         await self.apply(self.tnt((4, 220, 9.25)))
         self.assertEqual(self.estimate_tnt(), TntDamageEstimate((4, 220, 9.25), 0.0))
+        self.assertEqual(self.estimate_tnt_damage(), 0.0)
         flag = 1 << int(b.ActorFlags.SNEAKING)
         await self.apply(self.terrain(), self.tnt(),
                          b.SetActorDataPacket(id=1, packed_items=self.metadata(low=flag, size=False)))
         self.assertIsNone(self.estimate_tnt())
+        self.assertIsNone(self.estimate_tnt_damage())
         await self.apply(b.SetActorDataPacket(id=1, packed_items=self.metadata(size=False)))
+        self.assertEqual(self.estimate_tnt().base_damage, 15.4375)
+        self.assertIsNone(self.estimate_tnt_damage())
+
+    async def test_tnt_damage_applies_ordinary_armor_on_normal_and_hard(self):
+        b = self.b
+        await self.join(*self.equipment(), self.attributes(health=20, absorption=0))
+        await self.apply(self.terrain(), self.tnt())
+        before = self.estimate_tnt()
+        self.assertEqual(self.estimate_tnt_damage(), before.base_damage)
+        await self.apply(b.InventorySlotPacket(inventory_id=b.ContainerID.ARMOR, slot=1, item=self.stack(50)))
+        for difficulty in (b.Difficulty.NORMAL, b.Difficulty.HARD):
+            with self.subTest(difficulty=difficulty):
+                await self.apply(b.SetDifficultyPacket(difficulty=difficulty))
+                self.assertAlmostEqual(self.estimate_tnt_damage(), 14.6965)
+                self.assertEqual(self.estimate_tnt(), before)
+
+        for difficulty in (b.Difficulty.PEACEFUL, b.Difficulty.EASY, b.Difficulty.UNKNOWN):
+            with self.subTest(difficulty=difficulty):
+                await self.apply(b.SetDifficultyPacket(difficulty=difficulty))
+                self.assertIsNone(self.estimate_tnt_damage())
+                self.assertEqual(self.estimate_tnt(), before)
+                if difficulty != b.Difficulty.UNKNOWN:
+                    self.assertIsNotNone(self.estimate())
+
+        await self.apply(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(runtime_id=2, new_position_x=4.0)))
+        self.assertEqual(self.estimate_tnt_damage(), 0.0)
+        await self.apply(b.RemoveActorPacket(entity_id=102))
+        self.assertIsNone(self.estimate_tnt_damage())
+        self.assertIsNone(self.estimate_tnt_damage(2.0))
+        self.assertIsNone(self.estimate_tnt_damage(True))
+
+    async def test_tnt_damage_requires_supported_vitals_and_equipment(self):
+        b = self.b
+        await self.join(*self.equipment(), self.attributes(health=20))
+        await self.apply(self.terrain(), self.tnt())
+        self.assertIsNone(self.estimate_tnt_damage())
+        for attributes in (self.attributes(health=0, absorption=0), self.attributes(health=20, absorption=2)):
+            await self.apply(attributes)
+            self.assertIsNone(self.estimate_tnt_damage())
+        await self.apply(self.attributes(absorption=0), b.MobEffectPacket(
+            runtime_id=1, event_id=b.MobEffectPacket.Event.ADD, effect_id=11, effect_duration_ticks=60,
+        ))
+        self.assertIsNone(self.estimate_tnt_damage())
+        await self.apply(b.MobEffectPacket(runtime_id=1, event_id=b.MobEffectPacket.Event.REMOVE, effect_id=11))
+        self.assertEqual(self.estimate_tnt_damage(), 15.4375)
+
+        enchanted = self.stack(50, enchantment_data(b, 4, enchantment=b.Enchant.Type.BLAST_PROTECTION))
+        for item in (self.stack(50, b""), enchanted):
+            await self.apply(b.InventorySlotPacket(inventory_id=b.ContainerID.ARMOR, slot=1, item=item))
+            self.assertIsNone(self.estimate_tnt_damage())
+        await self.apply(self.armor(), b.InventorySlotPacket(inventory_id=b.ContainerID.OFFHAND, slot=0, item=self.stack(51)))
+        self.assertIsNone(self.estimate_tnt_damage())
+        await self.apply(b.InventorySlotPacket(inventory_id=b.ContainerID.OFFHAND, slot=0),
+                         b.SetPlayerGameTypePacket(player_game_type=b.GameType.CREATIVE))
+        self.assertIsNone(self.estimate_tnt_damage())
         self.assertEqual(self.estimate_tnt().base_damage, 15.4375)
 
     async def test_tnt_requires_a_fresh_actor_in_each_dimension_and_session(self):
         b = self.b
-        await self.join()
+        self.assertIsNone(self.bot.estimate_tnt_damage(2))
+        await self.join(*self.equipment(), self.attributes(health=20, absorption=0))
         await self.apply(self.terrain(), self.tnt())
         first = self.estimate_tnt()
         self.assertIsNotNone(first)
+        self.assertEqual(self.estimate_tnt_damage(), first.base_damage)
         await self.apply(b.ChangeDimensionPacket(dimension_id=1))
         self.assertIsNone(self.estimate_tnt())
+        self.assertIsNone(self.estimate_tnt_damage())
         await self.apply(b.PlayerActionPacket(runtime_id=1, action=b.PlayerActionType.CHANGE_DIMENSION_ACK),
                          self.move(), b.SetActorDataPacket(id=1, packed_items=self.metadata()), self.terrain(1))
         self.assertIsNone(self.estimate_tnt())
@@ -247,10 +317,12 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.estimate_tnt().center, (8.375, 220, 9.25))
         await self.apply(b.DisconnectPacket())
         self.assertIsNone(self.estimate_tnt())
+        self.assertIsNone(self.estimate_tnt_damage())
         await self.bot.close()
         await self.join()
         await self.apply(self.terrain())
         self.assertIsNone(self.estimate_tnt())
+        self.assertIsNone(self.estimate_tnt_damage())
         await self.apply(self.tnt((4.375, 220, 9.25), unique_id=302))
         self.assertEqual(self.estimate_tnt().center, (4.375, 220, 9.25))
         self.assertEqual(first.center, (7.375, 220, 9.25))
@@ -358,6 +430,67 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
                     await self.apply(chest)
                     expected = 7.278402328491211
                 self.assertAlmostEqual(self.estimate(), expected, delta=0.00002)
+
+    async def test_repeated_armor_report_cannot_supply_damage_after_opposite_endpoint_success(self):
+        b = self.b
+        await self.join(*self.equipment(), self.attributes(health=20, absorption=0))
+        window = b.ContainerOpenPacket(container_id=2, type=b.ContainerType.INVENTORY, entity_unique_id=-1)
+        chest = b.InventorySlotPacket(inventory_id=b.ContainerID.ARMOR, slot=1, item=self.stack(50))
+        empty = b.InventorySlotPacket(inventory_id=b.ContainerID.ARMOR, slot=1)
+        main_chest = b.InventorySlotPacket(inventory_id=b.ContainerID.INVENTORY, slot=9, item=self.stack(50))
+        raw = TntDamageEstimate((7.375, 220, 9.25), 15.4375)
+        await self.apply(window, self.terrain(), self.tnt(), chest)
+        self.assertAlmostEqual(self.estimate_tnt_damage(), 14.6965)
+        self.assertAlmostEqual(self.estimate(), 7.278402328491211, delta=0.00002)
+
+        for taking in (True, False):
+            with self.subTest(taking=taking):
+                operation = (self.bot.unequip_armor(1, 9, timeout=2) if taking
+                             else self.bot.equip_armor(9, 1, timeout=2))
+                task, request_id = await self.submit_item_stack(operation)
+                previous, fresh = (chest, empty) if taking else (empty, chest)
+                fields = (1, 50) if taking else (0, None)
+                await self.apply(previous)
+                await self.apply(b.ItemStackResponsePacket(responses=[b.ItemStackResponseInfo(
+                    client_request_id=request_id, result=b.ItemStackNetResult.SUCCESS,
+                    containers=[self.correction("COMBINED_HOTBAR_AND_INVENTORY_CONTAINER", 9, *fields)],
+                )]))
+                self.assertEqual((await task).result, b.ItemStackNetResult.SUCCESS)
+                self.assertEqual(self.bot.armor_slots[1].id, previous.item.id)
+                self.assertEqual(self.estimate_tnt(), raw)
+                unconfirmed_tnt, unconfirmed_sourceless = self.estimate_tnt_damage(), self.estimate()
+                self.assertAlmostEqual(self.estimate(raw=True), 7.92434024810791, delta=0.00002)
+
+                await self.apply(fresh)
+                if taking:
+                    await self.apply(main_chest)
+                self.assertIsNone(unconfirmed_tnt)
+                self.assertIsNone(unconfirmed_sourceless)
+                self.assertAlmostEqual(self.estimate_tnt_damage(), 15.4375 if taking else 14.6965)
+                self.assertAlmostEqual(
+                    self.estimate(), 7.92434024810791 if taking else 7.278402328491211, delta=0.00002,
+                )
+
+    async def test_tnt_damage_waits_for_armor_observation_after_cursor_submission(self):
+        b = self.b
+        await self.join(*self.equipment(), self.attributes(health=20, absorption=0))
+        window = b.ContainerOpenPacket(container_id=2, type=b.ContainerType.INVENTORY, entity_unique_id=-1)
+        cursor = b.InventorySlotPacket(inventory_id=b.ContainerID.PLAYER_ONLY_UI, slot=0)
+        chest = b.InventorySlotPacket(inventory_id=b.ContainerID.ARMOR, slot=1, item=self.stack(50))
+        await self.apply(window, cursor, self.terrain(), self.tnt(), chest)
+        self.assertAlmostEqual(self.estimate_tnt_damage(), 14.6965)
+        task, request_id = await self.submit_item_stack(self.bot.click_window_slot(1, area="armor", timeout=2))
+        self.assertEqual(self.bot.armor_slots[1].id, 50)
+        self.assertIsNone(self.estimate_tnt_damage())
+        self.assertEqual(self.estimate_tnt().base_damage, 15.4375)
+
+        await self.apply(b.ItemStackResponsePacket(responses=[b.ItemStackResponseInfo(
+            client_request_id=request_id, result=b.ItemStackNetResult.ERROR,
+        )]))
+        self.assertEqual((await task).result, b.ItemStackNetResult.ERROR)
+        self.assertIsNone(self.estimate_tnt_damage())
+        await self.apply(chest)
+        self.assertAlmostEqual(self.estimate_tnt_damage(), 14.6965)
 
     async def test_main_hand_equipment_packet_overrides_older_empty_slot(self):
         b = self.b

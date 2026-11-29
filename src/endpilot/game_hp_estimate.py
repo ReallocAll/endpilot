@@ -124,6 +124,27 @@ def _estimate_tnt_base_damage(bot: "Bot", tnt_runtime_id: int) -> TntDamageEstim
     return None if damage is None else TntDamageEstimate(center, damage)
 
 
+def _mitigate_local_explosion_damage(bot: "Bot", damage: float) -> float | None:
+    state, binding = bot._player_state, bot.protocol.binding
+    if (bot.game_mode != binding.GameType.SURVIVAL or state.health is None
+            or not isfinite(state.health) or state.health <= 0
+            or state.absorption != 0 or state.status_effects()):
+        return None
+    totals = _armor_totals(bot._inventory, bot._session.item_registry)
+    return None if totals is None else damage_after_armor(damage, *totals)
+
+
+def _estimate_tnt_damage(bot: "Bot", tnt_runtime_id: int) -> float | None:
+    estimate = _estimate_tnt_base_damage(bot, tnt_runtime_id)
+    if estimate is None:
+        return None
+    if estimate.base_damage == 0:
+        return 0.0
+    if bot.world_difficulty not in (2, 3):
+        return None
+    return _mitigate_local_explosion_damage(bot, estimate.base_damage)
+
+
 def _estimate_sourceless_explosion_damage(
     bot: "Bot", center: tuple[float, float, float], radius: float, *,
     target_runtime_id: int | None, raw: bool,
@@ -142,11 +163,6 @@ def _estimate_sourceless_explosion_damage(
     damage = _base_damage(target, bot._blocks, center, radius)
     if raw or damage is None or damage == 0:
         return damage
-    if (not local or bot.game_mode != binding.GameType.SURVIVAL or bot.world_difficulty not in (0, 1, 2, 3)
-            or state.health is None or not isfinite(state.health) or state.health <= 0
-            or state.absorption != 0 or state.status_effects()):
+    if not local or bot.world_difficulty not in (0, 1, 2, 3):
         return None
-    totals = _armor_totals(bot._inventory, session.item_registry)
-    if totals is None:
-        return None
-    return damage_after_armor(damage, *totals)
+    return _mitigate_local_explosion_damage(bot, damage)

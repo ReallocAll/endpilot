@@ -203,6 +203,22 @@ center. Read `bot.health` for the actual health change. A missing or wrong
 actor, an unsupported pose, unknown required terrain, or an unavailable
 session returns `None`.
 
+Use `bot.estimate_tnt_damage(tnt_runtime_id)` to estimate the damage the local
+player would take if the TNT exploded at its last observed position. A
+positive estimate requires vanilla Bedrock 2225, survival mode, normal or
+hard difficulty, positive finite health, zero absorption, and no active
+effects. The query also requires observed supported, unenchanted equipment
+and both hands without a shield. It applies ordinary armor reduction to the
+same base estimate. It returns `None` when a required observation is missing
+or a condition is unsupported.
+
+For a known TNT and supported standing geometry beyond the modeled reach,
+both queries can establish zero damage without mitigation data or terrain
+observations. The mitigated query returns `0.0` in that case. Both queries
+are synchronous and send no packets. The target is always the local player.
+The observation identifies the primed TNT entity and its position. The
+ignition source and the actual future explosion position are unknown.
+
 ## Search observed blocks
 
 After position sync, `find_blocks()` searches the current dimension's

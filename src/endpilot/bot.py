@@ -56,7 +56,9 @@ from .entities import (
 from .expression import skin_packet
 from .fishing import Fishing, FishingResult
 from .forms import Forms
-from .game_hp_estimate import TntDamageEstimate, _estimate_sourceless_explosion_damage, _estimate_tnt_base_damage
+from .game_hp_estimate import (
+    TntDamageEstimate, _estimate_sourceless_explosion_damage, _estimate_tnt_base_damage, _estimate_tnt_damage,
+)
 from .harvest import HarvestTool, HarvestToolChest, HarvestTools
 from .inventory import (
     CursorObservation, EquipmentSlotChange, HeldItemSnapshot, HeldItemStack, Inventory, InventorySlotChange, _EquipmentSlot,
@@ -1721,6 +1723,16 @@ class Bot:
         return None.
         """
         return _estimate_tnt_base_damage(self, tnt_runtime_id)
+
+    def estimate_tnt_damage(self, tnt_runtime_id: int) -> float | None:
+        """Estimate damage to the local player from a primed TNT's observed position.
+
+        Positive estimates require supported survival state on normal or hard
+        difficulty, including known ordinary equipment. A confirmed target
+        beyond the modeled reach returns 0.0. Unknown required observations
+        return None. The synchronous query sends no packets.
+        """
+        return _estimate_tnt_damage(self, tnt_runtime_id)
 
     def raycast_player_view(self, runtime_id: int, *, max_distance: float = 5.0) -> BlockRaycastResult:
         """Trace a visible remote player's observed view through cached block outlines.
