@@ -3817,7 +3817,8 @@ class Movement:
                 ground = self._server_grounding
                 if ground is not None:
                     tick, grounded, (gx, gy, gz), _ = ground
-                    if (tick >= first_tick and grounded and self._foot_cell((gx, gy, gz)) == landing
+                    if (tick >= first_tick and grounded and self._observed_ground is True
+                            and self._foot_cell((gx, gy, gz)) == landing
                             and abs(gy - landing[1] - 1.62) < .005
                             and self._at_standing_height(landing[1], tolerance=.005)):
                         braking = True

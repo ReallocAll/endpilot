@@ -500,8 +500,8 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.prepare_multilevel((3, 100, 3), ((0, 99, 0), (1, 99, 0), (2, 100, 0)), 6)
         self.set_block((1, 100, 0), 4172483059)  # Straight upright oak stairs.
         goal = FootGoal((0, 100, 0))
-        for fresh in (True, False):
-            with self.subTest(fresh=fresh):
+        for evidence in ("fresh", "stale", "airborne", "grounded"):
+            with self.subTest(evidence=evidence):
                 self.set_position(2.5, .5, y=102.62, on_ground=True)
                 self.stream.sent.clear()
                 first_tick = self.movement._tick
@@ -513,7 +513,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     if landing_at is None and f.pos.x <= .7 and not (f.move.x or f.move.y):
                         landing_at = len(self.stream.sent)
                         self.correct_position(.12, 101.62, .5, on_ground=True, tick=f.client_tick)
-                        if not fresh:
+                        if evidence in ("airborne", "grounded"):
+                            self.set_position(.12, .5, y=101.62, on_ground=evidence == "grounded")
+                        if evidence == "stale":
                             _, grounded, position, velocity = self.movement._server_grounding
                             self.movement._server_grounding = (first_tick - 1, grounded, position, velocity)
 
@@ -521,7 +523,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 result = await self.bot.navigate(goal, rules=NavigationRules(4, 1))
                 self.assertIsNotNone(landing_at)
                 recenters = any(f.move.x or f.move.y for f in self.stream.sent[landing_at:])
-                if fresh:
+                if evidence in ("fresh", "grounded"):
                     self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
                     self.assertTrue(recenters)
                 else:
