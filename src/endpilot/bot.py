@@ -150,6 +150,7 @@ class Bot:
                  input_source: Callable[[], ForwardInput] | None = None,
                  on_input_sent: Callable[[int, int], None] | None = None,
                  auto_respawn: bool = False, skin: Skin | None = None,
+                 inventory_enabled: bool = True,
                  chat_languages: Mapping[str, bytes] | None = None,
                  scoreboard_factory: ScoreboardFactory | None | _DefaultDisplayHandler = _DEFAULT_DISPLAY_HANDLER,
                  display_handlers: Mapping[str, bool | None | ScoreboardFactory | BossBarsFactory | TitlesFactory]
@@ -174,9 +175,12 @@ class Bot:
         The world_feedback factory borrows the connection and the default feedback
         handler for that session. Each name can be configured through one argument,
         including the existing display_handlers and scoreboard_factory arguments.
+        Set inventory_enabled=False to join without personal inventory or item transactions.
         """
         if skin is not None and not isinstance(skin, Skin):
             raise TypeError("skin must be a Skin")
+        if type(inventory_enabled) is not bool:
+            raise TypeError("inventory_enabled must be bool")
         if display_handlers is not None and not isinstance(display_handlers, Mapping):
             raise TypeError("display_handlers must be a mapping or None")
         options = {} if display_handlers is None else dict(display_handlers)
@@ -214,6 +218,7 @@ class Bot:
         self._auto_protocol = protocol is None
         self.protocol = Protocol(DEFAULT_PROTOCOL if protocol is None else protocol)
         self._auto_respawn = auto_respawn
+        self._inventory_enabled = inventory_enabled
         self._plugins: dict[int, Callable[["Bot"], object]] = {}
         self._default_resource_pack_handler: PackDecisionHandler | None = None
         self._spawn_observers: dict[object, Callable[[Literal["initial", "respawn"]], None]] = {}
@@ -807,13 +812,14 @@ class Bot:
             _gap_jump_allowed=lambda: player_state is not None and player_state._gap_jump_allowed(),
             _navigation_air_supply=lambda: None if player_state is None else player_state.air_supply,
         )
-        self._inventory = Inventory(
-            session.packets, session.player_id,
-            game_mode_generation=lambda: None if creative is None else creative._game_mode_generation,
-        )
-        for raw in session.inventory_packets:
-            self._inventory._on_packet(raw)
-        self._books = Books(self._inventory, session.item_names, identity.name, _xuid=xuid)
+        if self._inventory_enabled:
+            self._inventory = Inventory(
+                session.packets, session.player_id,
+                game_mode_generation=lambda: None if creative is None else creative._game_mode_generation,
+            )
+            for raw in session.inventory_packets:
+                self._inventory._on_packet(raw)
+            self._books = Books(self._inventory, session.item_names, identity.name, _xuid=xuid)
         self._item_use = ItemUse(session.packets, self._movement, self._inventory, session.player_id,
                                  initial_packets=session.item_use_packets)
         session.item_use_packets.clear()
@@ -826,10 +832,11 @@ class Bot:
             _publish_error=publish_error,
             _terrain_storage=self._terrain_writer,
         )
-        self._containers = Containers(
-            session.packets, self._movement, self._inventory, entities=self._entities, blocks=self._blocks,
-            item_names=session.item_names,
-        )
+        if self._inventory is not None:
+            self._containers = Containers(
+                session.packets, self._movement, self._inventory, entities=self._entities, blocks=self._blocks,
+                item_names=session.item_names,
+            )
         def observe_game_mode(mode):
             if player_state is not None:
                 player_state._observe_game_mode(mode)
@@ -839,9 +846,11 @@ class Bot:
             session.item_names, session.creative_packets, on_game_mode=observe_game_mode,
         )
         session.creative_packets.clear()
-        self._enchanting = Enchanting(
-            session.packets, self._containers, self._inventory, session.item_names, game_mode=lambda: creative.game_mode,
-        )
+        if self._inventory is not None:
+            self._enchanting = Enchanting(
+                session.packets, self._containers, self._inventory,
+                session.item_names, game_mode=lambda: creative.game_mode,
+            )
         self._beds = Beds(session.packets, self._blocks, self._movement, self._inventory,
                           session.player_id, session.bed_packets)
         session.bed_packets.clear()
@@ -856,10 +865,11 @@ class Bot:
         session.boss_bar_raw_packets.clear()
         self._forms = Forms(session.packets, session.form_packets)
         session.form_packets.clear()
-        self._harvest_tools = HarvestTools(
-            self._blocks, self._inventory, self._containers, session.item_names,
-            ordinary_mining=self._ordinary_mining_effect, ordinary_mining_effects=self._ordinary_mining_effects,
-        )
+        if self._inventory is not None:
+            self._harvest_tools = HarvestTools(
+                self._blocks, self._inventory, self._containers, session.item_names,
+                ordinary_mining=self._ordinary_mining_effect, ordinary_mining_effects=self._ordinary_mining_effects,
+            )
         self._signs = Signs(session.packets, self._blocks, self._movement, self._inventory, session.player_id)
         self._chat_sender = _ChatSender(session.packets, identity.name, _xuid=xuid)
         chat_factory = self._chat_factory
@@ -891,9 +901,10 @@ class Bot:
         )
         session.command_catalog_packets.clear()
         self._commands.start()
-        self._block_collector = _BlockCollector(
-            self._blocks, self._movement, self._entities, self._harvest_tools,
-        )
+        if self._harvest_tools is not None:
+            self._block_collector = _BlockCollector(
+                self._blocks, self._movement, self._entities, self._harvest_tools,
+            )
 
         def replay_game_mode(packet):
             creative._apply(packet)
@@ -914,7 +925,8 @@ class Bot:
         for raw in session.movement_packets:
             self._movement._on_packet(raw, startup=True)
         dimension_packet_id = session.packets.protocol.binding.ChangeDimensionPacket.ID
-        initial_grid_packets = (None if any(raw.packet_id == dimension_packet_id for raw in session.movement_packets)
+        initial_grid_packets = (None if not self._inventory_enabled
+                                or any(raw.packet_id == dimension_packet_id for raw in session.movement_packets)
                                 else session.inventory_packets)
         player_state._replay_collision_size(session.movement_packets)
         session.movement_packets.clear()
@@ -938,6 +950,7 @@ class Bot:
             inventory=self._inventory, containers=self._containers, environment=self._environment,
             vanilla_recipe_tags=session.vanilla_recipe_tags, initial_inventory_packets=initial_grid_packets,
             game_mode_generation=lambda: creative._game_mode_generation,
+            _observe_inventory=self._inventory_enabled,
         )
         session.crafting_data_packets.clear()
         session.inventory_packets.clear()
@@ -956,14 +969,16 @@ class Bot:
             # Login treats an unverified sequential palette as custom.
             return None if session.has_custom_blocks else "sequential"
 
-        self._trading = Trading(
-            session.packets, self._entities, self._movement, self._inventory, self._containers,
-            item_names=session.item_names, block_id_mode=block_id_mode,
-        )
+        if self._inventory is not None:
+            self._trading = Trading(
+                session.packets, self._entities, self._movement, self._inventory, self._containers,
+                item_names=session.item_names, block_id_mode=block_id_mode,
+            )
         self._entities.start()
         for raw in session.entity_packets:
             self._entities._on_packet(raw, startup=True)
-            self._harvest_tools._observe_mining_packet(raw, startup=True)
+            if self._harvest_tools is not None:
+                self._harvest_tools._observe_mining_packet(raw, startup=True)
         session.entity_packets.clear()
         self._fishing = Fishing(self._entities, self._item_use, session.item_names, session.player_unique_id)
         self._blocks.start(
@@ -983,7 +998,8 @@ class Bot:
             return  # The caller reports the invalidated join.
         session.packets.subscribe_reader_end(session._dimensions.close)
         self._movement.start(_before_dispatch=session._receive_dimension_packet)
-        self._harvest_tools.start()
+        if self._harvest_tools is not None:
+            self._harvest_tools.start()
 
     @property
     def active_dimension_change(self) -> DimensionTransition | None:
@@ -1295,6 +1311,7 @@ class Bot:
         On protocol 2225, craft one multi-result recipe with an empty personal
         grid and one distinct confirmed empty main inventory slot per result.
         """
+        self._require_inventory_enabled()
         if self._recipes is None:
             raise RuntimeError("player has not joined")
         return await self._recipes.craft_auto(
@@ -1343,6 +1360,7 @@ class Bot:
     async def stage_crafting_ingredient(self, source_slot: int, grid_slot: int = 28,
                                         amount: int = 1, *, timeout: float = 15):
         """Place inventory material in the active 2x2 or workbench 3x3 grid."""
+        self._require_inventory_enabled()
         if self._recipes is None:
             raise RuntimeError("player has not joined")
         return await self._recipes.stage_grid(source_slot, grid_slot, amount, timeout=timeout)
@@ -1350,6 +1368,7 @@ class Bot:
     async def return_crafting_ingredient(self, grid_slot: int, destination_slot: int, amount: int = 1, *,
                                          timeout: float = 15):
         """Return an observed grid ingredient to main inventory; return the matching BDS verdict."""
+        self._require_inventory_enabled()
         if self._recipes is None:
             raise RuntimeError("player has not joined")
         if not 0 <= destination_slot < 36:
@@ -1365,6 +1384,7 @@ class Bot:
         workbench, supply a distinct confirmed empty main inventory slot for
         each result, in the server's recipe order.
         """
+        self._require_inventory_enabled()
         if self._recipes is None:
             raise RuntimeError("player has not joined")
         return await self._recipes.craft_grid(recipe_id, destination_slot,
@@ -1378,6 +1398,7 @@ class Bot:
         be confirmed empty or hold a compatible stack with room for the whole
         result. Return the matching BDS item-stack verdict.
         """
+        self._require_inventory_enabled()
         if self._recipes is None:
             raise RuntimeError("player has not joined")
         if self.game_mode != GameType.SURVIVAL:
@@ -1470,6 +1491,8 @@ class Bot:
         A start requires usable elytra in the observed chest slot and an observed
         fall. Read movement_state.gliding for the server's subsequent pose.
         """
+        if gliding is True:
+            self._require_inventory_enabled()
         if self._movement is None:
             raise RuntimeError("player has not joined")
         return await self._movement.set_gliding(gliding, self._usable_elytra)
@@ -2234,6 +2257,7 @@ class Bot:
     async def sleep(self, position: tuple[int, int, int], *, face: int = 1,
                     timeout: float = 15) -> tuple[int, int, int]:
         """Use the observed bed and await this player's confirmed bed position."""
+        self._require_inventory_enabled()
         if self._beds is None:
             raise RuntimeError("player has not joined")
         return await self._beds.sleep(position, face=face, timeout=timeout)
@@ -2286,12 +2310,18 @@ class Bot:
         The returned side describes the submitted write. Confirm the text from a
         subsequent server observation. Both sides of the sign must have been observed.
         """
+        self._require_inventory_enabled()
         if self._signs is None:
             raise RuntimeError("player has not joined")
         return await self._signs.edit(position, text, face=face, timeout=timeout)
 
+    def _require_inventory_enabled(self) -> None:
+        if not self._inventory_enabled:
+            raise RuntimeError("inventory is disabled for this bot")
+
     def inventory_count(self, item_id: int) -> int:
         """Count items in the latest applied inventory snapshot, which may be stale."""
+        self._require_inventory_enabled()
         if self._inventory is None:
             raise RuntimeError("player has not joined")
         return self._inventory.count_item(item_id)
@@ -2304,6 +2334,7 @@ class Bot:
         Raise RuntimeError if a main inventory slot update failed and fresh
         server observations have not yet restored the missing slots.
         """
+        self._require_inventory_enabled()
         if self._inventory is None:
             raise RuntimeError("player has not joined")
         return await self._inventory.wait_for_item_count(
@@ -2312,6 +2343,7 @@ class Bot:
 
     async def select_hotbar(self, slot: int) -> None:
         """Request a hotbar slot; observe BDS to confirm the equipped item."""
+        self._require_inventory_enabled()
         if self._inventory is None:
             raise RuntimeError("player has not joined")
         await self._inventory.select_hotbar(slot)
@@ -2339,6 +2371,7 @@ class Bot:
         any local count prediction. The source identifies a default, local
         submission, or server-reported selection for this player.
         """
+        self._require_inventory_enabled()
         if self._inventory is None:
             raise RuntimeError("player has not joined")
         return self._inventory.held_item
@@ -2349,6 +2382,7 @@ class Bot:
         A change can follow a successful local submission or a server report
         for this player.
         """
+        self._require_inventory_enabled()
         if self._inventory is None:
             raise RuntimeError("player has not joined")
         return await self._inventory.wait_for_held_item_change(timeout=timeout)
@@ -2356,12 +2390,14 @@ class Bot:
 
     def get_book(self, slot: int) -> BookSnapshot | None:
         """Read the observed book in a main inventory slot."""
+        self._require_inventory_enabled()
         if self._books is None:
             raise RuntimeError("player has not joined")
         return self._books.get(slot)
 
     async def wait_for_book_update(self, slot: int, *, timeout: float = 15) -> BookSnapshot | None:
         """Wait for an observed book change in this slot, including removal."""
+        self._require_inventory_enabled()
         if self._books is None:
             raise RuntimeError("player has not joined")
         return await self._books.wait_for_update(slot, timeout=timeout)
@@ -2370,12 +2406,14 @@ class Bot:
         self, slot: int, operation: BookEdit, page_index: int = 0, text: str = "", other_index: int = 0,
     ) -> None:
         """Submit a page operation on an observed writable book."""
+        self._require_inventory_enabled()
         if self._books is None:
             raise RuntimeError("player has not joined")
         await self._books.edit(slot, operation, page_index, text, other_index)
 
     async def sign_book(self, slot: int, title: str, author: str | None = None) -> None:
         """Submit a signing request with the given author or this player's name."""
+        self._require_inventory_enabled()
         if self._books is None:
             raise RuntimeError("player has not joined")
         await self._books.sign(slot, title, author)
@@ -2383,6 +2421,7 @@ class Bot:
     @property
     def inventory_slots(self) -> dict[int, object]:
         """Latest server-described player inventory slots."""
+        self._require_inventory_enabled()
         if self._inventory is None:
             raise RuntimeError("bot is not joined")
         return self._inventory.slots
@@ -2396,6 +2435,7 @@ class Bot:
         verdict. Omit slot to watch every main inventory slot. The returned function
         unsubscribes and can be called repeatedly.
         """
+        self._require_inventory_enabled()
         if self._inventory is None:
             raise RuntimeError("player has not joined")
         return self._inventory.subscribe_inventory_changes(callback, slot=slot)
@@ -2432,6 +2472,7 @@ class Bot:
 
     async def take_creative_item(self, entry: CreativeEntry, slot: int, amount: int = 1, *, timeout: float = 15):
         """Take from the current catalog into a player inventory slot and await BDS's verdict."""
+        self._require_inventory_enabled()
         return await self._require_creative_inventory().take(entry, slot, amount, timeout=timeout)
 
     async def take_creative_item_to_grid(
@@ -2442,6 +2483,7 @@ class Bot:
         Pass replace=True to destroy the observed old stack in the same request.
         Return BDS's matching verdict. The stack itself needs a complete server slot observation.
         """
+        self._require_inventory_enabled()
         return await self._require_creative_inventory().take_to_grid(
             entry, slot, amount, replace=replace, crafting=self._recipes, timeout=timeout,
         )
@@ -2450,6 +2492,7 @@ class Bot:
         self, entry: CreativeEntry, armor_slot: int, *, replace: bool = False, timeout: float = 15,
     ):
         """Equip one catalog item and return BDS's verdict. Replace can destroy the observed old armor."""
+        self._require_inventory_enabled()
         return await self._require_creative_inventory().equip_armor(entry, armor_slot, replace=replace, timeout=timeout)
 
     async def equip_creative_offhand(self, entry: CreativeEntry, amount: int = 1, *, timeout: float = 15):
@@ -2457,10 +2500,12 @@ class Bot:
 
         Return BDS's matching verdict. Read offhand_item for the server-observed stack.
         """
+        self._require_inventory_enabled()
         return await self._require_creative_inventory().equip_offhand(entry, amount, timeout=timeout)
 
     async def destroy_creative_item(self, slot: int, amount: int, *, timeout: float = 15):
         """Destroy a quantity in a player inventory slot and await BDS's verdict."""
+        self._require_inventory_enabled()
         return await self._require_creative_inventory().destroy(slot, amount, timeout=timeout)
 
     async def fill_creative_slot(self, slot: int, entry: CreativeEntry, count: int = 1, *, timeout: float = 15):
@@ -2471,10 +2516,12 @@ class Bot:
         If interrupted, the original exception's creative_progress records each
         prepared request, transport submission, and any confirmed verdict.
         """
+        self._require_inventory_enabled()
         return await self._require_creative_inventory().fill(slot, entry, count, timeout=timeout)
 
     async def clear_creative_slot(self, slot: int, *, timeout: float = 15):
         """Destroy the observed stack, or return None for a confirmed empty slot."""
+        self._require_inventory_enabled()
         return await self._require_creative_inventory().clear(slot, timeout=timeout)
 
     async def clear_creative_grid_slot(self, slot: int, *, timeout: float = 15):
@@ -2482,6 +2529,7 @@ class Bot:
 
         Return BDS's matching verdict, or None for a confirmed empty input.
         """
+        self._require_inventory_enabled()
         return await self._require_creative_inventory().clear_grid_slot(slot, crafting=self._recipes, timeout=timeout)
 
     async def clear_creative_armor_slot(
@@ -2492,6 +2540,7 @@ class Bot:
         Return BDS's matching verdict, or None for a confirmed empty slot.
         Read armor_slots for the resulting server observation.
         """
+        self._require_inventory_enabled()
         return await self._require_creative_inventory().clear_armor_slot(armor_slot, timeout=timeout)
 
     async def clear_creative_inventory(
@@ -2511,6 +2560,7 @@ class Bot:
         If interrupted, the original exception's creative_progress carries the
         partial result.
         """
+        self._require_inventory_enabled()
         return await self._require_creative_inventory().clear_inventory(
             slots, include_armor=include_armor, timeout=timeout,
             crafting=self._recipes if include_crafting_grid else None,
@@ -2520,6 +2570,7 @@ class Bot:
     @property
     def armor_slots(self) -> dict[int, object]:
         """Latest server-described armor slots; absent slots are not confirmed empty."""
+        self._require_inventory_enabled()
         if self._inventory is None:
             raise RuntimeError("bot is not joined")
         return self._inventory.armor_slots
@@ -2527,6 +2578,7 @@ class Bot:
     @property
     def offhand_item(self):
         """Latest observed offhand item, or None if the server has not described it."""
+        self._require_inventory_enabled()
         if self._inventory is None:
             raise RuntimeError("bot is not joined")
         return self._inventory.offhand_item
@@ -2539,12 +2591,14 @@ class Bot:
         The synchronous callback sees the updated equipment after each complete
         update or matched verdict. The returned unsubscribe function is idempotent.
         """
+        self._require_inventory_enabled()
         if self._inventory is None:
             raise RuntimeError("player has not joined")
         return self._inventory.subscribe_equipment_slot_changes(callback, slot=slot)
 
     async def equip_armor(self, source_slot: int, armor_slot: int, *, timeout: float = 15):
         """Return the server's item-stack verdict for an inventory/armor swap."""
+        self._require_inventory_enabled()
         if self._inventory is None:
             raise RuntimeError("bot is not joined")
         return await self._inventory.equip_armor(source_slot, armor_slot, timeout=timeout)
@@ -2559,6 +2613,7 @@ class Bot:
         Omit the destination to use a confirmed empty main inventory slot.
         An explicit occupied destination swaps stacks.
         """
+        self._require_inventory_enabled()
         if self._inventory is None:
             raise RuntimeError("bot is not joined")
         return await self._inventory.unequip_armor(
@@ -2570,6 +2625,7 @@ class Bot:
 
         Open the player inventory screen first. An occupied offhand swaps stacks.
         """
+        self._require_inventory_enabled()
         if self._inventory is None or self._containers is None:
             raise RuntimeError("bot is not joined")
         return await self._inventory.equip_offhand(source_slot, containers=self._containers, timeout=timeout)
@@ -2584,6 +2640,7 @@ class Bot:
         occupied slot swaps stacks when amount is omitted. With an explicit slot
         and amount, submit exactly that amount once for BDS to accept or reject.
         """
+        self._require_inventory_enabled()
         if self._inventory is None or self._containers is None:
             raise RuntimeError("bot is not joined")
         return await self._inventory.unequip_offhand(
@@ -2593,18 +2650,21 @@ class Bot:
 
     async def drop_inventory_item(self, slot: int, amount: int = 1, *, timeout: float = 15):
         """Return BDS's verdict for dropping an observed inventory stack."""
+        self._require_inventory_enabled()
         if self._inventory is None:
             raise RuntimeError("player has not joined")
         return await self._inventory.drop_item(slot, amount, timeout=timeout)
 
     async def drop_selected_item(self, whole_stack: bool = False) -> None:
         """Submit the normal drop-key transaction for the selected hotbar item."""
+        self._require_inventory_enabled()
         if self._inventory is None or self._containers is None:
             raise RuntimeError("player has not joined")
         await self._inventory.drop_selected_item(whole_stack, self._containers)
 
     async def use_item(self) -> None:
         """Submit use of the selected main-hand item in air."""
+        self._require_inventory_enabled()
         if self._item_use is None:
             raise RuntimeError("player has not joined")
         await self._item_use.submit()
@@ -2618,6 +2678,7 @@ class Bot:
 
     async def cast_rod(self, *, timeout: float = 10) -> EntityState:
         """Use the selected fishing rod and wait for an owned hook."""
+        self._require_inventory_enabled()
         if self._fishing is None:
             raise RuntimeError("player has not joined")
         return await self._fishing.cast(timeout=timeout)
@@ -2630,12 +2691,14 @@ class Bot:
 
     async def reel_rod(self, *, timeout: float = 5) -> FishingResult:
         """Reel the owned hook and observe matching pickup and inventory evidence."""
+        self._require_inventory_enabled()
         if self._fishing is None:
             raise RuntimeError("player has not joined")
         return await self._fishing.reel(timeout=timeout)
 
     async def cancel_fishing(self, *, timeout: float = 10) -> bool:
         """Recall an owned hook and confirm its removal. Return False when no hook is observed."""
+        self._require_inventory_enabled()
         if self._fishing is None:
             raise RuntimeError("player has not joined")
         return await self._fishing.cancel(timeout=timeout)
@@ -2644,6 +2707,7 @@ class Bot:
         self, *, bite_timeout: float = 90, cast_timeout: float = 10, reel_timeout: float = 5,
     ) -> FishingResult:
         """Cast, wait for the owned hook's bite, then reel and observe receipt."""
+        self._require_inventory_enabled()
         if self._fishing is None:
             raise RuntimeError("player has not joined")
         return await self._fishing.fish(bite_timeout=bite_timeout, cast_timeout=cast_timeout, reel_timeout=reel_timeout)
@@ -2669,6 +2733,7 @@ class Bot:
 
     async def release_using_item(self) -> None:
         """Submit release of the selected main-hand item."""
+        self._require_inventory_enabled()
         if self._item_use is None:
             raise RuntimeError("player has not joined")
         await self._item_use.release()
@@ -2680,6 +2745,7 @@ class Bot:
         A timeout leaves the outcome unknown. Observe using_item or submit
         release_using_item separately if needed.
         """
+        self._require_inventory_enabled()
         if self._item_use is None:
             raise RuntimeError("player has not joined")
         return await self._item_use.consume(timeout=timeout)
@@ -2687,6 +2753,7 @@ class Bot:
     @property
     def open_window(self) -> ContainerWindow | None:
         """Latest server-opened window, or None if closed or not yet opened."""
+        self._require_inventory_enabled()
         if self._containers is None:
             raise RuntimeError("player has not joined")
         return self._containers.window
@@ -2694,6 +2761,7 @@ class Bot:
     @property
     def container_slots(self) -> dict[int, object] | None:
         """Current window slots from BDS; None until initial contents arrive."""
+        self._require_inventory_enabled()
         if self._containers is None:
             raise RuntimeError("player has not joined")
         return self._containers.slots
@@ -2706,6 +2774,7 @@ class Bot:
         Use a logical slot index or None for all slots. Closing or replacing
         the window ends the subscription.
         """
+        self._require_inventory_enabled()
         if self._containers is None:
             raise RuntimeError("player has not joined")
         return self._containers.subscribe_slot_changes(callback, slot=slot)
@@ -2719,6 +2788,7 @@ class Bot:
         self, callback: Callable[[ContainerSlotChange], None], *, slot: int | None = None,
     ) -> Callable[[], None]:
         """Observe crafting input changes until the current window closes or changes."""
+        self._require_inventory_enabled()
         if self._recipes is None:
             raise RuntimeError("player has not joined")
         return self._recipes.subscribe_crafting_slot_changes(callback, slot=slot)
@@ -2736,6 +2806,7 @@ class Bot:
         return session.enchantment_seed_at_join
 
     def _require_enchanting(self) -> Enchanting:
+        self._require_inventory_enabled()
         if self._enchanting is None:
             raise RuntimeError("player has not joined")
         return self._enchanting
@@ -2787,6 +2858,7 @@ class Bot:
 
     async def wait_for_container_slots(self, *, timeout: float = 15) -> dict[int, object]:
         """Wait for server-reported slots of the currently open container."""
+        self._require_inventory_enabled()
         if self._containers is None:
             raise RuntimeError("player has not joined")
         return await self._containers.wait_for_slots(timeout=timeout)
@@ -2800,6 +2872,8 @@ class Bot:
         Use the same new_name for preview and submission, either None or a
         nonempty string.
         """
+        if not self._inventory_enabled:
+            return None
         session = self._session
         if self._containers is None or session is None:
             raise RuntimeError("player has not joined")
@@ -2821,6 +2895,7 @@ class Bot:
         the requested amount and the cost. Read the verdict for name and damage
         corrections and a full inventory observation for the item metadata.
         """
+        self._require_inventory_enabled()
         if self._containers is None:
             raise RuntimeError("player has not joined")
         mode = self.game_mode
@@ -2839,6 +2914,7 @@ class Bot:
     @property
     def furnace_progress(self) -> FurnaceProgress | None:
         """Read the open furnace-family window's progress, with None for unreported fields."""
+        self._require_inventory_enabled()
         if self._containers is None:
             raise RuntimeError("player has not joined")
         return self._containers.furnace_progress
@@ -2848,6 +2924,7 @@ class Bot:
 
         Ingredient, fuel and result are slots 0, 1 and 2 in container_slots.
         """
+        self._require_inventory_enabled()
         if self._containers is None:
             raise RuntimeError("player has not joined")
         return await self._containers.wait_for_furnace_progress(timeout=timeout)
@@ -2858,6 +2935,7 @@ class Bot:
         The subscription ends when the window closes or changes. Use the
         returned function to unsubscribe sooner.
         """
+        self._require_inventory_enabled()
         if self._containers is None:
             raise RuntimeError("player has not joined")
         return self._containers.subscribe_furnace_progress(callback)
@@ -2865,12 +2943,14 @@ class Bot:
     @property
     def brewing_progress(self) -> BrewingProgress | None:
         """Read the open brewing stand's brew ticks and fuel units, if reported."""
+        self._require_inventory_enabled()
         if self._containers is None:
             raise RuntimeError("player has not joined")
         return self._containers.brewing_progress
 
     async def wait_for_brewing_progress(self, *, timeout: float = 15) -> BrewingProgress:
         """Wait for the next recognized progress report for the open brewing stand."""
+        self._require_inventory_enabled()
         if self._containers is None:
             raise RuntimeError("player has not joined")
         return await self._containers.wait_for_brewing_progress(timeout=timeout)
@@ -2890,6 +2970,7 @@ class Bot:
         many items fit. A chested llama uses the same rules for slots 1 through
         the last slot of its complete observed cargo layout.
         """
+        self._require_inventory_enabled()
         if self._containers is None:
             raise RuntimeError("player has not joined")
         return await self._containers.take_from_container(
@@ -2900,6 +2981,7 @@ class Bot:
         self, source_slot: int, destination_slot: int, amount: int = 1, *, timeout: float = 15
     ):
         """Split or merge a player stack and return the matching BDS verdict."""
+        self._require_inventory_enabled()
         if self._inventory is None:
             raise RuntimeError("player has not joined")
         return await self._inventory.move_item(
@@ -2914,6 +2996,7 @@ class Bot:
         In protocol 2225 survival, this also works in a current ordinary brewing
         stand, furnace, smoker or blast furnace with a complete slot layout.
         """
+        self._require_inventory_enabled()
         if type(half) is not bool:
             raise ValueError("half must be a boolean")
         return await _transfer_cursor(self, source_slot, mode="take_half" if half else "take", timeout=timeout)
@@ -2922,6 +3005,7 @@ class Bot:
         self, source_slot: int, *, half: bool = False, timeout: float = 15,
     ) -> RangeTransferResult:
         """Take a whole observed ordinary chest stack or round up half onto the current cursor."""
+        self._require_inventory_enabled()
         if type(half) is not bool:
             raise ValueError("half must be a boolean")
         return await _transfer_cursor(
@@ -2937,6 +3021,7 @@ class Bot:
         In protocol 2225 survival, main inventory also works in a current ordinary
         brewing stand, furnace, smoker or blast furnace with a complete slot layout.
         """
+        self._require_inventory_enabled()
         return await _transfer_cursor(self, destination_slot, mode="place_one", area=destination_area, timeout=timeout)
 
     async def return_cursor_to_inventory(
@@ -2949,12 +3034,14 @@ class Bot:
         a cursor observation in that window.
         Items that do not fit in the authorized slots stay on the cursor.
         """
+        self._require_inventory_enabled()
         return await _transfer_cursor(self, destination_slots, mode="return", timeout=timeout)
 
     async def return_cursor_to_container(
         self, destination_slots: range, *, timeout: float = 15,
     ) -> RangeTransferResult:
         """Return the observed cursor stack to compatible or empty ordinary chest slots in the range."""
+        self._require_inventory_enabled()
         return await _transfer_cursor(self, destination_slots, mode="return", area="container", timeout=timeout)
 
     async def drop_cursor_item(self, *, whole_stack: bool = False, timeout: float = 15):
@@ -2963,6 +3050,7 @@ class Bot:
         Return the matching BDS item-stack verdict, or None for an observed empty cursor.
         A verdict confirms the inventory request and does not wait for the dropped entity.
         """
+        self._require_inventory_enabled()
         return await _drop_cursor_item(self, whole_stack=whole_stack, timeout=timeout)
 
     async def click_window_slot(
@@ -2983,6 +3071,7 @@ class Bot:
         Return the matching BDS item-stack verdict, or None for two empty slots
         or an observed compatible full stack. Each click submits at most one request.
         """
+        self._require_inventory_enabled()
         return await _click_window_slot(self, slot, area=area, button=button, timeout=timeout)
 
     async def swap_cursor_with_inventory(self, slot: int, *, timeout: float = 15):
@@ -2993,6 +3082,7 @@ class Bot:
         Return the matching BDS item-stack verdict. Both endpoint corrections
         must corroborate the exchange before it updates the slot descriptions.
         """
+        self._require_inventory_enabled()
         inventory, containers, window = self._inventory, self._containers, self.open_window
         if inventory is None:
             raise RuntimeError("player has not joined")
@@ -3015,6 +3105,7 @@ class Bot:
         Return the matching BDS item-stack verdict. Both endpoint corrections
         must corroborate the exchange before it updates the slot descriptions.
         """
+        self._require_inventory_enabled()
         if self._containers is None:
             raise RuntimeError("player has not joined")
         return await self._containers.swap_cursor(slot, timeout=timeout)
@@ -3023,6 +3114,7 @@ class Bot:
         self, source_slot: int, destination_slot: int, *, timeout: float = 15
     ):
         """Swap player slots; return the matching BDS item-stack verdict."""
+        self._require_inventory_enabled()
         if self._inventory is None:
             raise RuntimeError("player has not joined")
         return await self._inventory.swap_items(
@@ -3044,6 +3136,7 @@ class Bot:
         Return the matching BDS verdict. Matched corrections to both endpoints
         update the observed slots when they corroborate the exchange.
         """
+        self._require_inventory_enabled()
         if self._containers is None:
             raise RuntimeError("player has not joined")
         return await self._containers.swap_items(
@@ -3067,6 +3160,7 @@ class Bot:
         rules for slots 1 through the last slot of its complete observed cargo
         layout.
         """
+        self._require_inventory_enabled()
         if self._containers is None:
             raise RuntimeError("player has not joined")
         return await self._containers.put_into_container(
@@ -3078,6 +3172,7 @@ class Bot:
 
         Raise RuntimeError if another player inventory open is in progress.
         """
+        self._require_inventory_enabled()
         if self._containers is None:
             raise RuntimeError("bot is not joined")
         return await self._containers.open_inventory_screen(timeout=timeout)
@@ -3087,12 +3182,14 @@ class Bot:
 
         At a workbench, also wait for all nine input slots in the player UI.
         """
+        self._require_inventory_enabled()
         if self._containers is None:
             raise RuntimeError("bot is not joined")
         await self._containers.refresh_personal_inventory(timeout=timeout, crafting=self._recipes)
 
     async def close_container(self, *, timeout: float = 15) -> ContainerWindow | None:
         """Close the active window; wait for the matching server close packet."""
+        self._require_inventory_enabled()
         if self._containers is None:
             raise RuntimeError("player has not joined")
         return await self._containers.close_window(timeout=timeout)
@@ -3102,6 +3199,7 @@ class Bot:
 
         Does not send a close request. Arm before a possible server-initiated close.
         """
+        self._require_inventory_enabled()
         if self._containers is None:
             raise RuntimeError("player has not joined")
         return await self._containers.wait_for_close(timeout=timeout)
@@ -3114,6 +3212,7 @@ class Bot:
 
         Returns after sending the input. Observe the relevant server effect separately.
         """
+        self._require_inventory_enabled()
         containers, blocks = self._containers, self._blocks
         if containers is None or blocks is None:
             raise RuntimeError("player has not joined")
@@ -3137,6 +3236,7 @@ class Bot:
         The target change and the selected slot's one-item decrease are independent
         server observations. Identifying who placed the block requires separate evidence.
         """
+        self._require_inventory_enabled()
         containers, blocks, creative = self._containers, self._blocks, self._creative
         if containers is None or blocks is None or creative is None:
             raise RuntimeError("player has not joined")
@@ -3186,6 +3286,7 @@ class Bot:
         observers: Callable[["Bot"], dict[object, tuple[Callable[[Result], None], bool]]],
         *, include_creative: bool = False,
     ) -> Callable[[], None]:
+        self._require_inventory_enabled()
         state = self._get_session_end_state()
         if self._session is None or state is None:
             raise RuntimeError("player has not joined")
@@ -3214,6 +3315,7 @@ class Bot:
         effects carry no request ID linking them to the click. On cancellation,
         the exception's ``placement_progress`` holds the observations so far.
         """
+        self._require_inventory_enabled()
         session = self._session
         containers, blocks, creative = self._containers, self._blocks, self._creative
         if session is None or containers is None or blocks is None or creative is None:
@@ -3289,6 +3391,7 @@ class Bot:
     async def _place_entity[Result: EntityPlacementResult](
         self, position: tuple[int, int, int], result_type: type[Result], *, face: int = 1, timeout: float,
     ) -> Result:
+        self._require_inventory_enabled()
         session = self._session
         containers, blocks, creative, entities = self._containers, self._blocks, self._creative, self._entities
         if session is None or containers is None or blocks is None or creative is None or entities is None:
@@ -3329,6 +3432,7 @@ class Bot:
         On protocol 2225, request an announced but unobserved target section
         within the opening timeout before clicking. No click is retried.
         """
+        self._require_inventory_enabled()
         if self._containers is None or self._blocks is None:
             raise RuntimeError("player has not joined")
         return await self._containers.open(position, self._blocks, face=face, timeout=timeout, _observe_target=True)
@@ -3357,6 +3461,7 @@ class Bot:
         Chest watercraft and hopper minecart transfers require matching
         27-slot and 5-slot windows, respectively.
         """
+        self._require_inventory_enabled()
         if self._containers is None or self._entities is None:
             raise RuntimeError("player has not joined")
         return await self._containers.open_entity(runtime_id, self._entities, timeout=timeout)
@@ -3487,6 +3592,7 @@ class Bot:
 
     async def finish_mining(self, position: tuple[int, int, int], *, face: int = 1) -> int:
         """Submit an instant break in confirmed creative mode; return the input tick."""
+        self._require_inventory_enabled()
         if self._blocks is None:
             raise RuntimeError("player has not joined")
         return await self._blocks.finish_mining(position, face=face)
@@ -3523,6 +3629,7 @@ class Bot:
         and search radius. Timeout applies to equipment waits and to the
         combined break and pickup observation.
         """
+        self._require_inventory_enabled()
         if self._block_collector is None:
             raise RuntimeError("player has not joined")
         return await self._block_collector.collect(
@@ -3560,6 +3667,7 @@ class Bot:
         requires a complete transfer, matching close and confirmed pickup
         of the original drop. Read storage_attempt for the target's evidence.
         """
+        self._require_inventory_enabled()
         if self._block_collector is None:
             raise RuntimeError("player has not joined")
         return await self._block_collector.collect_targets(
@@ -3587,6 +3695,7 @@ class Bot:
         collect_targets. A change during an unsettled ordered refill ends
         the batch. Pass storage to free space as in collect_targets.
         """
+        self._require_inventory_enabled()
         if self._block_collector is None:
             raise RuntimeError("player has not joined")
         return await self._block_collector.collect_by_count(
@@ -3612,6 +3721,7 @@ class Bot:
         Pass tool_chest or tool_chests to enable the same shortage refills as
         collect_by_count. Pass storage to free space as in collect_targets.
         """
+        self._require_inventory_enabled()
         if self._block_collector is None:
             raise RuntimeError("player has not joined")
         if timeout is None or not 0 < timeout < inf:
@@ -3632,6 +3742,7 @@ class Bot:
         Each subsequent pickup is bound to that instance. The batch stops at
         the first unsuccessful target. Exceptions carry known collection_progress.
         """
+        self._require_inventory_enabled()
         if self._block_collector is None:
             raise RuntimeError("player has not joined")
         return await self._block_collector.collect_mixed_targets(
@@ -3685,6 +3796,7 @@ class Bot:
         Bare hands have item_name=None. An absent candidate, unknown block or
         drop combination, or protocol other than 2225 returns None.
         """
+        self._require_inventory_enabled()
         if requested_drop_id is not None and not require_harvest:
             raise ValueError("requested_drop_id requires require_harvest=True")
         if requested_drop_id is not None and prefer_held_on_tie:
@@ -3715,6 +3827,7 @@ class Bot:
         is skipped. Any already confirmed transfer remains applied. Each server
         wait uses timeout.
         """
+        self._require_inventory_enabled()
         if requested_drop_id is not None and not require_harvest:
             raise ValueError("requested_drop_id requires require_harvest=True")
         if requested_drop_id is not None and prefer_held_on_tie:
@@ -3731,6 +3844,7 @@ class Bot:
         self, against: BlockUpdate | BlockObservation, *, face: int = 1,
         slot: int = 0, click_pos: tuple[float, float, float] | None = None,
     ) -> int:
+        self._require_inventory_enabled()
         if self._blocks is None:
             raise RuntimeError("player has not joined")
         return await self._blocks.place_against(against, face=face, slot=slot, click_pos=click_pos)
@@ -4467,6 +4581,7 @@ class Bot:
 
     async def attack_entity(self, runtime_id: int, *, hit_height: float = 0.5) -> None:
         """Submit a held-item attack; server damage or removal must be observed separately."""
+        self._require_inventory_enabled()
         if self._entities is None or self._movement is None or self._inventory is None:
             raise RuntimeError("player has not joined")
         await self._entities.attack(self._movement, self._inventory, runtime_id,
@@ -4516,6 +4631,7 @@ class Bot:
 
     async def interact_entity(self, runtime_id: int, *, hit_height: float = 0.5) -> None:
         """Submit a right-click on an actor; observe server events to confirm its effect."""
+        self._require_inventory_enabled()
         if self._entities is None or self._movement is None or self._inventory is None:
             raise RuntimeError("player has not joined")
         await self._entities.interact(self._movement, self._inventory, runtime_id,
@@ -4527,6 +4643,7 @@ class Bot:
         Raises LookupError if the target is unknown or its instance changes before
         submission. The action leaves aim unchanged and returns after submission.
         """
+        self._require_inventory_enabled()
         if self._entities is None or self._movement is None or self._inventory is None:
             raise RuntimeError("player has not joined")
         await self._entities.interact_at(self._movement, self._inventory, runtime_id, position)
@@ -4563,6 +4680,7 @@ class Bot:
 
     async def mount(self, runtime_id: int) -> None:
         """Submit a right-click on an observed vehicle; watch its link to confirm seating."""
+        self._require_inventory_enabled()
         if self._entities is None or self._movement is None or self._inventory is None:
             raise RuntimeError("player has not joined")
         await self._entities.mount(self._movement, self._inventory, runtime_id)
@@ -4588,17 +4706,20 @@ class Bot:
     @property
     def trade_offers(self) -> TradeOffers | None:
         """Return the current trade window's latest server quote, or None if unavailable."""
+        self._require_inventory_enabled()
         trading = self._trading
         return None if trading is None else trading.current_offers
 
     async def open_trade(self, runtime_id: int, *, timeout: float = 15) -> TradeOffers:
         """Interact with an observed actor and return its server-issued trade offers."""
+        self._require_inventory_enabled()
         if self._trading is None:
             raise RuntimeError("player has not joined")
         return await self._trading.open(runtime_id, timeout=timeout)
 
     async def execute_trade(self, recipe_net_id: int, destination_slot: int, *, timeout: float = 15):
         """Submit a quoted villager exchange and await the matching server response."""
+        self._require_inventory_enabled()
         if self._trading is None:
             raise RuntimeError("player has not joined")
         return await self._trading.exchange(recipe_net_id, destination_slot, timeout=timeout)
@@ -4610,6 +4731,7 @@ class Bot:
         and records partial staging. An interruption can attach known progress
         to the original exception as trade_progress.
         """
+        self._require_inventory_enabled()
         if self._trading is None:
             raise RuntimeError("player has not joined")
         return await self._trading.trade_many(recipe_net_id, count, timeout=timeout)
@@ -4619,6 +4741,7 @@ class Bot:
         timeout: float = 15,
     ):
         """Place an inventory stack into an open trade input; await BDS's response."""
+        self._require_inventory_enabled()
         if self._trading is None:
             raise RuntimeError("player has not joined")
         return await self._trading.stage_ingredient(
@@ -4629,6 +4752,7 @@ class Bot:
         self, destination_slot: int, *, ingredient: int = 1, timeout: float = 15
     ):
         """Return a staged trade input to inventory; await the BDS stack response."""
+        self._require_inventory_enabled()
         if self._trading is None:
             raise RuntimeError("player has not joined")
         return await self._trading.unstage_ingredient(

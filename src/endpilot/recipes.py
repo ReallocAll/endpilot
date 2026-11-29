@@ -158,12 +158,14 @@ def _craft_result_actions(binding, recipe, times, destinations, request_id, slot
 
 class Recipes:
     def __init__(self, packets, item_names: dict[int, str], initial_packets=(), inventory=None, containers=None,
-                 *, environment=None, vanilla_recipe_tags=False, initial_inventory_packets=(), game_mode_generation=None):
+                 *, environment=None, vanilla_recipe_tags=False, initial_inventory_packets=(), game_mode_generation=None,
+                 _observe_inventory: bool = True):
         self.packets = packets
         self.item_names = item_names
         self.inventory = inventory
         self.containers = containers
         self.environment = environment
+        self._observe_inventory = _observe_inventory
         self._game_mode_generation = game_mode_generation
         self._tag_members = _vanilla_recipe_tags() if vanilla_recipe_tags else {}
         self._unlocked: set[str] = set()
@@ -180,7 +182,7 @@ class Recipes:
         self._uncertain_empty_grid_slots: set[int] = set()
         self._grid_window = None if containers is None else containers.window
         protocol = getattr(packets, "protocol", None)
-        self._first_personal_grid_seed = (getattr(protocol, "number", None) == 2225
+        self._first_personal_grid_seed = (_observe_inventory and getattr(protocol, "number", None) == 2225
                                          and self._grid_window is None and initial_inventory_packets is not None)
         self._by_id: dict[str, Recipe] = {}
         self._by_net_id: dict[int, Recipe] = {}
@@ -378,6 +380,8 @@ class Recipes:
             self._refresh_result_names()
         elif raw.packet_id == b.UnlockedRecipesPacket.ID:
             self._load_unlocked(self.packets.protocol.decode(raw))
+        elif not self._observe_inventory:
+            return
         elif raw.packet_id == b.InventoryContentPacket.ID:
             packet = self.packets.protocol.decode(raw)
             if int(packet.inventory_id) == 124:  # Player-only UI container.

@@ -64,6 +64,8 @@ def _remote_target(entities, state, binding):
 
 
 def _armor_totals(inventory, registry, *, enchantment_type=None):
+    if inventory is None:
+        return None
     observed = inventory._observed_damage_equipment()
     if observed is None:
         return None

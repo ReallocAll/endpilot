@@ -60,6 +60,23 @@ version string as sent in the active session's `StartGame`, or `None` if
 unavailable. RakNet startup and shutdown cleanup can extend the time
 before a cancelled or timed-out join returns.
 
+## Join without a personal inventory
+
+Use `Bot("ChatObserver", inventory_enabled=False)` for a bot that uses chat,
+plugins, or world observations without personal inventory actions. The option
+applies to every connection of that Bot. Personal inventory is enabled by
+default.
+
+With inventory disabled, inventory counts, equipment queries, and item
+transactions raise `RuntimeError` with an inventory-disabled message before
+sending a request or starting a wait. Estimates that need unavailable
+equipment evidence return `None`. Chat, raw packet subscriptions, spawn
+notifications, game mode, world and entity observations, ordinary movement
+input, and server recipe announcements are available. Recipe book settings,
+item-use flags, cooldown announcements, and observations of an owned fishing
+hook and its bites also remain available. Use a spawn callback to attach
+session-scoped subscriptions again after each join.
+
 ## Configure RakNet connection loss detection
 
 Pass `raknet_connection_timeout_ms` to `Bot.join_raknet` or
