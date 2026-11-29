@@ -97,7 +97,7 @@ class CommandCompletion:
 # accepts a plain literal name where the existing positional grammar supports one.
 type _EnumRef = tuple[str, ...] | int
 type _CompletionRef = _EnumRef | Literal[
-    "@s", "self-or-player", "selection", "execute-target", "integer", "decimal", "position", "rotation",
+    "@s", "self-or-player", "selection", "execute-target", "integer", "decimal", "position", "relative-pair",
     "block-states", "tickingarea-name", "scoreboard-operator", "score-comparison", "score-range",
 ] | None
 type _CompletionPrefix = tuple[_CompletionRef, ...]
@@ -161,8 +161,8 @@ class _CommandAdvertisement:
                     return None
                 position, offset = consumed
                 continue
-            if ref == "rotation":
-                consumed = _consume_rotation(spans, position, offset, end)
+            if ref == "relative-pair":
+                consumed = _consume_relative_pair(spans, position, offset, end)
                 if consumed is None:
                     return None
                 position, offset = consumed
@@ -548,7 +548,7 @@ def _consume_score_range(spans: list[re.Match[str]], position: int, offset: int,
     return _word_position_after(spans, position, end, separator.end(), allow_remainder=True)
 
 
-def _consume_rotation(spans: list[re.Match[str]], position: int, offset: int, end: int) -> _WordPosition | None:
+def _consume_relative_pair(spans: list[re.Match[str]], position: int, offset: int, end: int) -> _WordPosition | None:
     for axis in range(2):
         if position >= len(spans):
             return None
@@ -618,12 +618,32 @@ def _teleport_rotation_prefix(packet, params, hard_enums) -> _CompletionPrefix |
         ("yRot", _RVAL_SYMBOL, True), ("xRot", _RVAL_SYMBOL, True),
         ("checkForBlocks", symbol, True), ("forceProvidedPositionOnDimensionChange", symbol, True),
     )
-    prefix: _CompletionPrefix = ("position", "rotation", boolean, boolean)
+    prefix: _CompletionPrefix = ("position", "relative-pair", boolean, boolean)
     if signature == rotated:
         return prefix
     if signature == (("victim", _SELECTION_SYMBOL, False), *rotated):
         return ("selection", *prefix)
     return None
+
+
+def _summon_rotation_prefix(packet, params, hard_enums) -> _CompletionPrefix | None:
+    if len(params) != 6:
+        return None
+    entity_symbol = params[0].parse_symbol
+    event_symbol = params[4].parse_symbol
+    entity_types = _parameter_ref(entity_symbol, hard_enums, 0)
+    event = _parameter_ref(event_symbol, hard_enums, len(packet.soft_enums))
+    if (
+        not isinstance(entity_types, tuple) or packet.enums[entity_symbol & 0xFFFFF].name != "EntityType"
+        or not isinstance(event, int) or packet.soft_enums[event].name != "EntityEvents"
+        or tuple((param.name, param.parse_symbol, param.optional) for param in params) != (
+            ("entityType", entity_symbol, False), ("spawnPos", _POSITION_SYMBOLS[1], True),
+            ("yRot", _RVAL_SYMBOL, True), ("xRot", _RVAL_SYMBOL, True),
+            ("spawnEvent", event_symbol, True), ("nameTag", _STRING_SYMBOL, True),
+        )
+    ):
+        return None
+    return (entity_types, "position", "relative-pair", event)
 
 
 def _completion_prefix(
@@ -634,6 +654,20 @@ def _completion_prefix(
         and (rotated := _teleport_rotation_prefix(packet, params, hard_enums)) is not None
     ):
         return rotated
+    if (
+        protocol_number == 2225 and command_name == "summon"
+        and (rotated := _summon_rotation_prefix(packet, params, hard_enums)) is not None
+    ):
+        return rotated
+    if (
+        protocol_number == 2225 and command_name == "spreadplayers"
+        and tuple((param.name, param.parse_symbol, param.optional) for param in params) == (
+            ("x", _RVAL_SYMBOL, False), ("z", _RVAL_SYMBOL, False),
+            ("spreadDistance", _VAL_SYMBOL, False), ("maxRange", _VAL_SYMBOL, False),
+            ("victim", _SELECTION_SYMBOL, False), ("maxHeight", _RVAL_SYMBOL, True),
+        )
+    ):
+        return ("relative-pair", "decimal", "decimal", "selection")
     soft_enum_count = len(packet.soft_enums)
     result = []
     for index, param in enumerate(params):
@@ -647,7 +681,7 @@ def _completion_prefix(
             protocol_number == 2225 and command_name == "camera" and index >= 4 and param.parse_symbol == _RVAL_SYMBOL
             and (tail := _camera_rotation_tail(packet, params, index, result, hard_enums)) is not None
         ):
-            return (*result, "rotation", *tail)
+            return (*result, "relative-pair", *tail)
         elif (
             protocol_number == 2225 and command_name == "tickingarea" and index == len(params) - 2
             and param.parse_symbol == _STRING_SYMBOL and param.name == "name" and param.optional
@@ -754,7 +788,7 @@ def _chained_groups(packet, record, hard_enums, soft_enum_count: int, protocol_n
                     ("chainedCommand", 0x08100000 + index, False),
                 )
             ):
-                overloads.append(_ChainedOverload((first_values, "rotation"), index))
+                overloads.append(_ChainedOverload((first_values, "relative-pair"), index))
                 continue
             if (
                 protocol_number == 2225 and native_execute and all(value in ("if", "unless") for value in first_values)

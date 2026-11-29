@@ -1386,6 +1386,107 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/tp 8 220 8 -90.0 0 t", "t", ())
         query("/tp 8 220 8 t", "t", ("true",))
 
+    async def test_summon_rotation_continues_to_current_entity_events(self):
+        packet = self.b.AvailableCommandsPacket
+        entity, run, events = 0x00300000, 0x00300001, 0x04100000
+        position, rval, string = 0x00100041, 0x00100004, 0x00100038
+
+        def advertise(event_name):
+            rotation = packet.OverloadData(is_chaining=False, params=[
+                packet.ParamData(name=name, parse_symbol=symbol, optional=index > 0)
+                for index, (name, symbol) in enumerate((
+                    ("entityType", entity), ("spawnPos", position), ("yRot", rval), ("xRot", rval),
+                    ("spawnEvent", events), ("nameTag", string),
+                ))
+            ])
+            return packet(
+                enum_values=("villager", "horse", "run"), chained_subcommand_values=("run",),
+                enums=[
+                    packet.EnumData(name="EntityType", values=(0, 1)),
+                    packet.EnumData(name="Option_Run", values=(2,)),
+                ],
+                soft_enums=[packet.SoftEnumData(name=event_name, values=("minecraft:become_farmer",))],
+                chained_subcommands=[packet.ChainedSubcommandData(name="ExecuteChainedOption_0", values=[
+                    packet.ChainedSubcommandRelationship(sub_command_first_value=0, sub_command_second_value=1),
+                ])],
+                commands=[
+                    *(packet.CommandData(name=name, alias_enum=-1, overloads=[rotation]) for name in ("summon", "custom")),
+                    packet.CommandData(name="execute", alias_enum=-1, chained_subcommand_indexes=(0,), overloads=[
+                        self.overload(run, 0x0010005A, chaining=True),
+                    ]),
+                ],
+            )
+
+        await self.join(advertise("EntityEvents"))
+
+        def query(text, active, tokens):
+            with self.subTest(text=text):
+                sent = tuple(self.wire.sent)
+                self.assertEqual(self.bot.complete_command(text), tokens)
+                self.assertEqual(self.bot.complete_command_with_span(text),
+                                 CommandCompletion(len(text) - len(active), len(text), tokens))
+                self.assertEqual(tuple(self.wire.sent), sent)
+
+        direct = "/summon villager 9.5 220 7.5 0 0 "
+        embedded = " \t/execute run\tsummon horse ~~~ ~ ~1"
+        partial = "minecraft:become_"
+        query(direct + partial, partial, ("minecraft:become_farmer",))
+        query(embedded + partial, partial, ("minecraft:become_farmer",))
+        query(direct + "minecraft:become_farmer N", "N", ())
+        query(direct.replace("villager", "unadvertised") + partial, partial, ())
+        query(direct.replace("0 0 ", "0 ^ ") + partial, partial, ())
+        query(direct.replace("/summon", "/custom") + partial, partial, ())
+
+        update = self.b.SoftEnumUpdateType
+        for operation, enum, value, tokens in (
+            (update.ADD, "UnrelatedEvents", "minecraft:become_other", ("minecraft:become_farmer",)),
+            (update.ADD, "EntityEvents", "minecraft:become_test", ("minecraft:become_farmer", "minecraft:become_test")),
+            (update.REMOVE, "EntityEvents", "minecraft:become_farmer", ("minecraft:become_test",)),
+            (update.REPLACE, "EntityEvents", "minecraft:become_replacement", ("minecraft:become_replacement",)),
+        ):
+            await self.deliver(self.b.UpdateSoftEnumPacket(enum_name=enum, type=operation, values=(value,)))
+            query(direct + partial, partial, tokens)
+            query(embedded + partial, partial, tokens)
+        await self.deliver(advertise("UnrelatedEvents"))
+        query(direct + partial, partial, ())
+
+    async def test_spreadplayers_consumes_coordinates_and_distances_before_selection(self):
+        packet = self.b.AvailableCommandsPacket
+        val, rval, selection = 0x00100003, 0x00100004, 0x00100008
+        shape = packet.OverloadData(is_chaining=False, params=[
+            packet.ParamData(name=name, parse_symbol=symbol, optional=name == "maxHeight")
+            for name, symbol in (("x", rval), ("z", rval), ("spreadDistance", val),
+                                 ("maxRange", val), ("victim", selection), ("maxHeight", rval))
+        ])
+        await self.join(packet(commands=[
+            packet.CommandData(name=name, alias_enum=-1, overloads=[shape]) for name in ("spreadplayers", "other")
+        ]))
+        members = self.b.PlayerListPacket
+        await self.deliver(members(entries=[members.AddEntry(
+            action=self.b.PlayerListPacketType.ADD, uuid=UUID(int=42), name="Rval Player",
+        )]))
+
+        sent = tuple(self.wire.sent)
+        for text, active, tokens in (
+            ("/spreadplayers 8 8 1 4 Rv", "Rv", ('"Rval Player"',)),
+            ("/spreadplayers ~ ~ 1.25 4.5 Rv", "Rv", ('"Rval Player"',)),
+            ("/spreadplayers ~.5~-.5 1 4 \"Rval P", '"Rval P', ('"Rval Player"',)),
+            ("/spreadplayers 8~ 1 4 Rv", "Rv", ('"Rval Player"',)),
+            ("/spreadplayers ^ ^ 1 4 Rv", "Rv", ()),
+            ("/spreadplayers ~ ~ ~1 4 Rv", "Rv", ()),
+            ("/spreadplayers 8 ~+ 1 4 Rv", "Rv", ()),
+            ("/spreadplayers 8 .5 1 4 Rv", "Rv", ()),
+            ("/spreadplayers 8 8 1 Rv", "Rv", ()),
+            ("/spreadplayers 8 8 1 4 @s ", "", ()),
+            ('/spreadplayers 8 8 1 4 "Rval Player" 25', "25", ()),
+            ("/other 8 8 1 4 Rv", "Rv", ()),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.bot.complete_command(text), tokens)
+                self.assertEqual(self.bot.complete_command_with_span(text),
+                                 CommandCompletion(len(text) - len(active), len(text), tokens))
+                self.assertEqual(tuple(self.wire.sent), sent)
+
     async def test_scoreboard_continuation_uses_advertised_operator_and_range_slots(self):
         packet = self.b.AvailableCommandsPacket
         values = ("players", "operation", "if", "unless", "score", "matches", "rotated", "run")
