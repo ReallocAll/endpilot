@@ -2714,7 +2714,8 @@ class Movement:
             footprint = walking_footprint(cells[0][1], x, z)
             if (not self._standard_ground_motion(blocks) or self._observed_ground is not True
                     or self._jump_floor_y is not None or not footprint.issubset(cells)
-                    or any(blocks._carpet_walk_stance(cell) is not True for cell in cells)):
+                    or any((graph.walk_stance(cell) if graph.is_door(cell)
+                            else blocks._carpet_walk_stance(cell)) is not True for cell in cells)):
                 raise _StraightWalkUnsafe
             return cells[0][1] + 1.62 + (1 / 16 if any(map(blocks._walking_carpet, footprint)) else 0)
 
@@ -2757,9 +2758,15 @@ class Movement:
             return graph.edge(source, destination)
 
         def check_door_step(origin, proposal, source, destination):
-            if (proposal[1] != origin[1] or self._observed_ground is False
-                    or not self._at_standing_height(source[1])
-                    or not self._standard_ground_motion(blocks) or walk_leg(source, destination) is not True):
+            if (self._observed_ground is False or not self._standard_ground_motion(blocks)
+                    or walk_leg(source, destination) is not True):
+                raise _StraightWalkUnsafe
+            if carpet_leg(source, destination):
+                cells = (source, destination)
+                if (abs(origin[1] - carpet_height(cells, origin[0], origin[2])) > .001
+                        or abs(proposal[1] - carpet_height(cells, proposal[0], proposal[2])) > .001):
+                    raise _StraightWalkUnsafe
+            elif proposal[1] != origin[1] or not self._at_standing_height(source[1]):
                 raise _StraightWalkUnsafe
             # A neutral input keeps coasting along this vector after the proposed step.
             end = tuple(a + (b - a) / (1 - _GROUND_FRICTION) for a, b in zip(origin, proposal))
