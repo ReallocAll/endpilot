@@ -48,6 +48,13 @@ _ENTITY_SELECTOR_FILTER = re.compile(
 )
 _POSITION_SYMBOLS = (0x00100040, 0x00100041)
 _COORDINATE_EXPONENT = re.compile(r"[eE][+-]?[0-9]")
+_BLOCK_STATES_SYMBOL = 0x00100054
+_BLOCK_STATE_STRING = r'"(?:[^"\\\r\n]|\\["\\])*"'
+_EMPTY_BLOCK_STATES = re.compile(r"[ \t]*\]")
+_BLOCK_STATE_FIELD = re.compile(
+    rf"[ \t]*{_BLOCK_STATE_STRING}[ \t]*=[ \t]*"
+    rf"(?:{_BLOCK_STATE_STRING}|(?ai:true|false)|([+-]?[0-9]+))[ \t]*([,\]])"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,10 +81,12 @@ class CommandCompletion:
     tokens: tuple[str, ...]
 
 
-# A parameter refers to an enum, target, number, or three-word position. None also
+# A parameter refers to an enum, target, number, position, or block states. None also
 # accepts a plain literal name where the existing positional grammar supports one.
 type _EnumRef = tuple[str, ...] | int
-type _CompletionRef = _EnumRef | Literal["@s", "selection", "execute-target", "integer", "decimal", "position"] | None
+type _CompletionRef = _EnumRef | Literal[
+    "@s", "selection", "execute-target", "integer", "decimal", "position", "block-states"
+] | None
 type _CompletionPrefix = tuple[_CompletionRef, ...]
 type _WordPosition = tuple[int, int]
 
@@ -124,7 +133,7 @@ class _CommandAdvertisement:
     ) -> _WordPosition | None:
         position, offset = start
         end = len(words)
-        for ref in parameters:
+        for index, ref in enumerate(parameters):
             if ref == "position":
                 consumed = _consume_position(words, prefix, position, offset)
                 if consumed is None:
@@ -140,13 +149,27 @@ class _CommandAdvertisement:
                     return None
                 position, offset = consumed
                 continue
+            if ref == "block-states":
+                consumed = _consume_block_states(spans, position, offset, end)
+                if consumed is None:
+                    return None
+                position, offset = consumed
+                continue
+            argument = (prefix if position == end else words[position])[offset:]
+            if index + 1 < len(parameters) and parameters[index + 1] == "block-states":
+                # An opening bracket can delimit the advertised block name without whitespace.
+                bracket = argument.find("[")
+                if bracket >= 0:
+                    if not self.matches_argument(ref, argument[:bracket]):
+                        return None
+                    offset += bracket
+                    continue
             if position == end:
-                active = prefix[offset:]
-                candidates = [value for value in self.enum_values(ref) if value.startswith(active)]
+                candidates = [value for value in self.enum_values(ref) if value.startswith(argument)]
                 if candidates:
                     matches.setdefault(prefix_start + offset, []).extend(candidates)
                 return None
-            if not self.matches_argument(ref, words[position][offset:]):
+            if not self.matches_argument(ref, argument):
                 return None
             position += 1
             offset = 0
@@ -389,6 +412,29 @@ def _word_position_after(
     return None
 
 
+def _consume_block_states(
+    spans: list[re.Match[str]], position: int, offset: int, end: int,
+) -> _WordPosition | None:
+    if position >= len(spans):
+        return None
+    word = spans[position]
+    start = word.start() + offset
+    text = word.string
+    if not text.startswith("[", start):
+        return None
+    field_start = start + 1
+    if (empty := _EMPTY_BLOCK_STATES.match(text, field_start)) is not None:
+        return _word_position_after(spans, position, end, empty.end(), allow_remainder=True)
+    while (field := _BLOCK_STATE_FIELD.match(text, field_start)) is not None:
+        integer, separator = field.groups()
+        if integer is not None and not _matches_integer_argument(integer.removeprefix("+")):
+            return None
+        if separator == "]":
+            return _word_position_after(spans, position, end, field.end(), allow_remainder=True)
+        field_start = field.end()
+    return None
+
+
 def _consume_position(words: list[str], prefix: str, position: int, offset: int) -> _WordPosition | None:
     end = len(words)
     word = words[position] if position < end else prefix
@@ -493,6 +539,16 @@ def _chained_groups(packet, record, hard_enums, soft_enum_count: int) -> _Chaine
                 symbol = param.parse_symbol
                 if (ref := _parameter_ref(symbol, hard_enums, soft_enum_count)) is not None:
                     parameters.append(ref)
+                    continue
+                if (
+                    native_execute and symbol == _BLOCK_STATES_SYMBOL and param.name == "blockStates"
+                    and position == 3 and len(rest) == 5 and not any(p.optional for p in rest[:-1])
+                    and all(value in ("if", "unless") for value in first_values)
+                    and parameters[1] == ("block",) and rest[1].parse_symbol == _POSITION_SYMBOLS[0]
+                    and isinstance(parameters[3], tuple) and packet.enums[rest[2].parse_symbol & 0xFFFFF].name == "Block"
+                    and rest[-1].parse_symbol == 0x08100000 + index
+                ):
+                    parameters.append("block-states")
                     continue
                 if position == len(rest) - 1:
                     if symbol & 0xFFF00000 == 0x08100000:

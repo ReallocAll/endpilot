@@ -121,6 +121,16 @@ coordinate components. Both `/execute positioned ~ ~ ~ r` and
 the replacement covers `r`. Completion stops along a branch when an earlier
 argument requires unsupported parsing.
 
+For the advertised native `execute if block` and `unless block` overloads,
+completion also continues after a closed block-state list. For example,
+`/execute if block 13 220 6 minecraft:rail ["rail_direction"=1] r` can return
+`rotated` and `run` and replace only `r`. State keys and string values use
+double quotes. The list accepts integer and boolean values, multiple
+comma-separated entries, and spaces around the delimiters. The opening
+bracket can follow the block name directly, and the next token can start
+directly after the closing bracket. Candidate tokens come from the
+advertised command chain. The server validates the states and permissions.
+
 A complete, unquoted `@s` followed by a separator can fill an advertised target
 argument before the position being completed. For example, `/execute as @s r`
 can return `rotated` and `run`, and `/scoreboard players set @s sq_` uses the

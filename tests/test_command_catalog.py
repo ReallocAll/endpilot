@@ -889,6 +889,79 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
             query("/execute as @e[type=cow, tag=Probe, tag=!Other] r", "r", ())
             query("/execute as @e[tag=!Probe] r", "r", ())
 
+    async def test_block_states_continue_only_the_advertised_native_execute_branch(self):
+        packet = self.b.AvailableCommandsPacket
+        values = ("if", "unless", "block", "minecraft:golden_rail", "run")
+        condition, block, block_name, run = (0x00300000 + index for index in range(4))
+        chain, block_states = 0x08100000, 0x00100054
+        required = [
+            packet.ParamData(name=name, parse_symbol=symbol) for name, symbol in (
+                ("subcommand", condition), ("secondary subcommand", block),
+                ("position", 0x00100040), ("block", block_name),
+            )
+        ]
+        state = packet.ParamData(name="blockStates", parse_symbol=block_states)
+        continuation = packet.ParamData(name="chainedCommand", parse_symbol=chain, optional=True)
+
+        def advertise(with_states):
+            overloads = [
+                packet.OverloadData(is_chaining=True, params=[*required, continuation]),
+                self.overload(run, 0x0010005A, chaining=True),
+            ]
+            if with_states:
+                overloads.append(packet.OverloadData(is_chaining=True, params=[*required, state, continuation]))
+            return packet(
+                enum_values=values, chained_subcommand_values=values,
+                enums=[
+                    packet.EnumData(name=name, values=indices) for name, indices in (
+                        ("Option_If_Unless", (0, 1)), ("Option_Condition_Block", (2,)),
+                        ("Block", (3,)), ("Option_Run", (4,)),
+                    )
+                ],
+                chained_subcommands=[packet.ChainedSubcommandData(name="ExecuteChainedOption_0", values=[
+                    packet.ChainedSubcommandRelationship(sub_command_first_value=value, sub_command_second_value=enum)
+                    for value, enum in ((0, 0), (1, 0), (4, 3))
+                ])],
+                commands=[
+                    packet.CommandData(name=name, alias_enum=-1, chained_subcommand_indexes=(0,), overloads=overloads)
+                    for name in ("execute", "custom")
+                ] + [packet.CommandData(name="say", alias_enum=-1)],
+            )
+
+        await self.join(advertise(True))
+
+        def query(text, active, expected):
+            with self.subTest(text=text):
+                sent = tuple(self.wire.sent)
+                self.assertEqual(self.bot.complete_command(text), expected)
+                self.assertEqual(self.bot.complete_command_with_span(text),
+                                 CommandCompletion(len(text) - len(active), len(text), expected))
+                self.assertEqual(tuple(self.wire.sent), sent)
+
+        predicate = "if block 0 70 0 minecraft:golden_rail"
+        integer = ' ["rail_direction"=1]'
+        boolean = ' [ "rail_data_bit" = false , "rail_direction" = 1 ]'
+        query(f"/execute {predicate} r", "r", ("run",))
+        query(f"/execute {predicate}{integer} r", "r", ("run",))
+        query(f"/execute {predicate}{integer.lstrip()}r", "r", ("run",))
+        query(f" \t/execute run execute {predicate}{boolean} run sa", "sa", ("say",))
+        query(f"/execute {predicate}{integer} {predicate}{boolean} r", "r", ("run",))
+        query(f'/execute {predicate}["rail_direction"=1]run sa', "sa", ("say",))
+        query(f'/execute {predicate} [ "example:mode" = "a ] , b" ] r', "r", ("run",))
+        query(f'/execute {predicate} ["rail_data_bit"=FALSE,"rail_direction"=+01] r', "r", ("run",))
+        query(f"/execute {predicate} [ ] r", "r", ("run",))
+        query(f"/execute {predicate}{integer}", integer.lstrip(), ())
+        for states in (
+            '["rail_direction"=1', '["rail_direction"=1,]', '["rail_direction"=1 "rail_data_bit"=false]',
+            '["rail_direction"=1.0]', '["rail_direction"=2147483648]',
+        ):
+            query(f"/execute {predicate} {states} r", "r", ())
+        query(f"/custom {predicate}{integer} r", "r", ())
+
+        await self.deliver(advertise(False))
+        query(f"/execute {predicate} r", "r", ("run",))
+        query(f"/execute {predicate}{integer} r", "r", ())
+
     async def test_embedded_arguments_require_a_unique_advertised_command_and_start(self):
         packet = self.b.AvailableCommandsPacket
         values = ("run", "probe", "green", "guard", "test:probe", "shared")
