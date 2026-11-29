@@ -2388,6 +2388,39 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
         self.assertEqual(self.stream.sent, [])
 
+    async def test_lower_slab_lane_uses_dry_grass_banks_without_weakening_support_checks(self):
+        self.prepare_lower_slab_lane(span=3)
+        source, destination = (5, 220, 7), (8, 220, 7)
+        goal = FootGoal(destination)
+        rules = NavigationRules(3, 0)
+        grass, magma, water, unknown = 0xDE3128B4, 0x6680F5C9, 0x483B8B2A, 0xFFFFFFFE
+        self.set_block((5, 219, 7), grass)
+        self.set_block((7, 219, 7), 0x5ACCB052)  # Lower stone-brick slab.
+        bank = (8, 219, 7)
+        for block, overlay, status in (
+            (grass, self.AIR, "found"),
+            (grass, water, "unreachable"),
+            (grass, unknown, "unknown"),
+            (magma, self.AIR, "unreachable"),
+            (self.AIR, self.AIR, "unreachable"),
+        ):
+            with self.subTest(block=block, overlay=overlay):
+                self.set_block(bank, block)
+                self.set_block(bank, overlay, layer=1)
+                plan = self.bot.plan_navigation(goal, rules=rules)
+                self.assertEqual(plan.status, status)
+                if status == "found":
+                    self.assertEqual(plan.nodes, (source, destination))
+                else:
+                    result = await self.bot.navigate(goal, rules=rules)
+                    self.assertEqual((result.status, result.frames), (status, 0))
+                self.assertEqual(self.stream.sent, [])
+
+        self.set_block(bank, grass)
+        self.set_block((7, 219, 7), 0xF305ADB3)  # Upper half is a different shape.
+        self.assertEqual((await self.bot.navigate(goal, rules=rules)).status, "unreachable")
+        self.assertEqual(self.stream.sent, [])
+
     async def run_lower_slab_lane(self, correction, *, early_overlap=False, span=4, follow=None):
         self.prepare_lower_slab_lane(span=span)
         self.stream.sent.clear()

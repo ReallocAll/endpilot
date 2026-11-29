@@ -2267,17 +2267,20 @@ class Blocks:
         return True if all(clearance) else None
 
     def _ordinary_stone_support(self, position: tuple[int, int, int]) -> bool | None:
+        return self._dry_full_support(position, ("minecraft:stone",))
+
+    def _dry_full_support(self, position: tuple[int, int, int], surfaces: tuple[str, ...]) -> bool | None:
         floor = self.observed_block(position)
         state = None if floor is None else self._vanilla_state(floor.runtime_id)
         if floor is not None and floor.is_air is True:
             return False
         extra = self._stance_air(self.observed_block(position, layer=1))
         if extra is False or (state is not None and
-                              (state.name != "minecraft:stone" or not state.unit_cube or state.unsafe_support)):
+                              (state.name not in surfaces or not state.unit_cube or state.unsafe_support)):
             return False
         return True if state is not None and extra is True else None
 
-    def _lower_smooth_stone_slab(self, position: tuple[int, int, int]) -> bool | None:
+    def _dry_lower_masonry_slab(self, position: tuple[int, int, int]) -> bool | None:
         floor = self.observed_block(position)
         extra = self._stance_air(self.observed_block(position, layer=1))
         if extra is False or (floor is not None and floor.is_air is True):
@@ -2285,20 +2288,21 @@ class Blocks:
         state = None if floor is None else self._vanilla_state(floor.runtime_id)
         if state is None:
             return None
-        if state.name != "minecraft:smooth_stone_slab" or state.outline != (0, 0, 0, 1, 0.5, 1):
+        if (state.name not in ("minecraft:smooth_stone_slab", "minecraft:stone_brick_slab")
+                or state.collision_boxes != ((0, 0, 0, 1, 0.5, 1),)):
             return False
         properties = _vanilla_state_properties(state.name, floor.runtime_id, hashed=self.hashed_runtime_ids)
         return extra if properties.get("minecraft:vertical_half") == "bottom" else False
 
     def _lower_slab_lane(self, source: tuple[int, int, int], dx: int, dz: int, stride: int) -> bool | None:
-        """Check the dry, straight strip between two integer-height stone stances."""
+        """Check the dry, straight strip between two full-height banks."""
         sx, y, sz = source
         known = True
         for column in (*range(1, stride), 0, stride):
             x, z = sx + column * dx, sz + column * dz
             floor = (x, y - 1, z)
-            support = (self._ordinary_stone_support(floor) if column in (0, stride)
-                       else self._lower_smooth_stone_slab(floor))
+            support = (self._dry_full_support(floor, ("minecraft:stone", "minecraft:grass_block"))
+                       if column in (0, stride) else self._dry_lower_masonry_slab(floor))
             if support is False:
                 return False
             feet = self._stance_clearance((x, y, z))
