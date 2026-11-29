@@ -202,85 +202,175 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(TypeError, "raw"):
             self.bot.estimate_sourceless_explosion_damage(_CENTER, _RADIUS, raw="false")
 
-    def sheep(self, *, entity_id=102, flags=0, scale=1.0, width=0.9, health=8.0):
+    def actor_properties(self, **reported):
         b = self.b
+        return b.PropertySyncData(int_entries=[
+            b.PropertySyncData.PropertySyncIntEntry(property_index=index, data=reported[name])
+            for index, name in enumerate(("climate", "sound")) if reported.get(name) is not None
+        ])
+
+    def adult_mob(self, kind, *, entity_id=102, flags=0, scale=1.0, width=0.9, height=None,
+                  health=None, max_health=None, visible_effects=0, climate=0, sound=0):
+        b = self.b
+        ordinary_height, ordinary_health = {"cow": (1.3, 10), "pig": (0.9, 10),
+                                            "sheep": (1.3, 8), "mooshroom": (1.3, 10)}[kind]
         metadata = (
             (0, b.DataItemInt64Payload, flags),
             (92, b.DataItemInt64Payload, 0),
             (38, b.DataItemFloatPayload, scale),
             (53, b.DataItemFloatPayload, width),
-            (54, b.DataItemFloatPayload, 1.3),
-            (b.ActorDataIDs.VISIBLE_MOB_EFFECTS, b.DataItemInt64Payload, 0),
+            (54, b.DataItemFloatPayload, ordinary_height if height is None else height),
+            (b.ActorDataIDs.VISIBLE_MOB_EFFECTS, b.DataItemInt64Payload, visible_effects),
         )
         return b.AddActorPacket(
-            entity_id=entity_id, runtime_id=2, actor_type="minecraft:sheep",
+            entity_id=entity_id, runtime_id=2, actor_type=f"minecraft:{kind}",
             pos=b.Vec3(x=11.5, y=220, z=8.5),
-            attributes=[b.SyncedAttribute(name="minecraft:health", current_value=health, max_value=8)],
+            attributes=[b.SyncedAttribute(name="minecraft:health",
+                                          current_value=ordinary_health if health is None else health,
+                                          max_value=ordinary_health if max_health is None else max_health)],
             data=b.SynchedActorData.CopyableDataList(data=[
                 b.DataItemEntry(id=field, payload=payload(value=value))
                 for field, payload, value in metadata
             ]),
+            synched_properties=self.actor_properties(climate=climate, sound=sound)
+            if kind in ("cow", "pig") else b.PropertySyncData(),
         )
 
-    def sheep_stage(self, dimension=0):
+    def mob_stage(self, dimension=0):
         b = self.b
         return (self.terrain(dimension), *(b.UpdateBlockPacket(
             pos=b.BlockPos(x=x, y=219, z=z), runtime_id=0x80310E21, layer=0,
         ) for x in range(6, 14) for z in range(6, 11)))
 
-    async def test_adult_sheep_raw_range_uses_half_the_observed_width(self):
+    async def test_adult_mob_raw_range_uses_half_the_observed_width(self):
         with patch("endpilot.login.matches_vanilla_palette", return_value=True):
             await self.join(server_version="1.26.66", feet=False)
-        await self.apply(self.sheep())
+        await self.apply(self.adult_mob("sheep"))
         near, inside, outside = (11.1875, 220.25, 8.5), (8.0625, 220, 8.5), (8.03125, 220, 8.5)
 
         def raw(center, radius):
             return self.estimate(center, radius, target_runtime_id=2, raw=True)
 
         self.assertIsNone(raw(near, 0.25))
-        await self.apply(*self.sheep_stage())
-        self.assertEqual(raw(near, 0.25), 4.5)
-        self.assertAlmostEqual(raw(inside, 1.5), 1.043931961, delta=0.00002)
-        self.assertEqual(raw(outside, 1.5), 0.0)
-        self.assertIsNone(raw(near, 0.125))
-        self.assertIsNone(raw(inside, 2.25))
-        self.assertIsNone(self.estimate(inside, 1.5, target_runtime_id=2))
-        self.assertIsNone(self.estimate(outside, 1.5, target_runtime_id=2))
+        await self.apply(*self.mob_stage())
+        for kind in ("sheep", "cow", "pig"):
+            with self.subTest(kind=kind):
+                await self.apply(self.adult_mob(kind))
+                self.assertEqual(raw(near, 0.25), 4.5)
+                self.assertAlmostEqual(raw(inside, 1.5), 1.043931961, delta=0.00002)
+                self.assertEqual(raw(outside, 1.5), 0.0)
+                self.assertIsNone(raw(near, 0.125))
+                self.assertIsNone(raw(inside, 2.25))
+                self.assertIsNone(self.estimate(inside, 1.5, target_runtime_id=2))
+                self.assertIsNone(self.estimate(outside, 1.5, target_runtime_id=2))
+        await self.apply(self.adult_mob("mooshroom"))
+        self.assertIsNone(raw(near, 0.25))
 
-    async def test_adult_sheep_requires_current_standing_instance(self):
+    async def test_adult_cow_and_pig_track_temperate_climate_on_the_current_instance(self):
         b = self.b
         with patch("endpilot.login.matches_vanilla_palette", return_value=True):
             await self.join(server_version="1.26.66", feet=False)
-        await self.apply(*self.sheep_stage(), self.sheep())
+        await self.apply(*self.mob_stage())
+
+        def raw():
+            return self.estimate((11.1875, 220.25, 8.5), 0.25, target_runtime_id=2, raw=True)
+
+        def properties(**reported):
+            return b.SetActorDataPacket(id=2, synched_properties=self.actor_properties(**reported))
+
+        for kind in ("cow", "pig"):
+            with self.subTest(kind=kind):
+                for climate in (1, 2, None):
+                    with self.subTest(climate=climate):
+                        await self.apply(self.adult_mob(kind, climate=climate, sound=2))
+                        self.assertIsNone(raw())
+                await self.apply(properties(sound=0))
+                self.assertIsNone(raw())
+                await self.apply(properties(climate=0))
+                self.assertEqual(raw(), 4.5)
+                await self.apply(properties(sound=2))
+                self.assertEqual(raw(), 4.5)
+                await self.apply(b.SetActorDataPacket(id=2, packed_items=b.SynchedActorData.CopyableDataList(data=[
+                    b.DataItemEntry(id=b.ActorDataIDs.VARIANT, payload=b.DataItemIntPayload(value=1)),
+                    b.DataItemEntry(id=b.ActorDataIDs.MARK_VARIANT, payload=b.DataItemIntPayload(value=2)),
+                ])))
+                self.assertEqual(raw(), 4.5)
+                await self.apply(properties(climate=1), properties(sound=1))
+                self.assertIsNone(raw())
+                await self.apply(properties(climate=0))
+                self.assertEqual(raw(), 4.5)
+                await self.apply(self.adult_mob(kind, entity_id=103, climate=None))
+                self.assertIsNone(raw())
+                await self.apply(properties(sound=1))
+                self.assertIsNone(raw())
+                await self.apply(properties(climate=0))
+                self.assertEqual(raw(), 4.5)
+                await self.apply(b.RemoveActorPacket(entity_id=103), self.adult_mob(kind, entity_id=104, climate=None))
+                self.assertIsNone(raw())
+
+    async def test_adult_cow_and_pig_use_latest_reported_velocity_after_a_horizontal_delta(self):
+        b = self.b
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            await self.join(server_version="1.26.66", feet=False)
+        await self.apply(*self.mob_stage())
+
+        def raw():
+            return self.estimate((11.1875, 220.25, 8.5), 0.25, target_runtime_id=2, raw=True)
+
+        for kind in ("cow", "pig"):
+            with self.subTest(kind=kind):
+                await self.apply(self.adult_mob(kind))
+                self.assertEqual(raw(), 4.5)
+                await self.apply(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(
+                    runtime_id=2, new_position_x=12.0, is_on_ground=True,
+                )))
+                self.assertGreater(raw(), 1.0)
+                self.assertLess(raw(), 4.5)
+                await self.apply(b.SetActorMotionPacket(runtime_id=2, motion=b.Vec3(x=0.125)))
+                self.assertIsNone(raw())
+
+    async def test_adult_mob_requires_current_standing_instance(self):
+        b = self.b
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            await self.join(server_version="1.26.66", feet=False)
+        await self.apply(*self.mob_stage())
 
         def raw():
             return self.estimate((8.5, 220.375, 8.5), 2, target_runtime_id=2, raw=True)
 
-        self.assertAlmostEqual(raw(), 7.774209022, delta=0.00002)
-        await self.apply(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(
-            runtime_id=2, new_position_x=11.5, is_on_ground=True, force_move=True,
-        )))
-        self.assertIsNone(raw())
-        for entity_id, variant in enumerate((
-            {"flags": 1 << int(b.ActorFlags.BABY)}, {"scale": 0.5}, {"width": 1.0}, {"health": 0.0},
-        ), start=103):
-            with self.subTest(variant=variant):
-                await self.apply(b.RemoveActorPacket(entity_id=entity_id - 1), self.sheep(entity_id=entity_id, **variant))
+        for kind in ("sheep", "cow", "pig"):
+            with self.subTest(kind=kind):
+                await self.apply(self.adult_mob(kind))
+                self.assertAlmostEqual(raw(), 7.774209022, delta=0.00002)
+                await self.apply(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(
+                    runtime_id=2, new_position_x=11.5, is_on_ground=True, force_move=True,
+                )))
                 self.assertIsNone(raw())
-        await self.apply(b.RemoveActorPacket(entity_id=106), self.sheep(entity_id=107))
-        self.assertGreater(raw(), 0)
-        await self.apply(b.MobEffectPacket(
-            runtime_id=2, event_id=b.MobEffectPacket.Event.ADD, effect_id=11, effect_duration_ticks=60,
-        ))
-        self.assertIsNone(raw())
-        await self.apply(b.RemoveActorPacket(entity_id=107))
-        self.assertIsNone(raw())
+                for variant in (
+                    {"flags": 1 << int(b.ActorFlags.BABY)}, {"flags": 1 << int(b.ActorFlags.SITTING)},
+                    {"scale": 0.5}, {"width": 1.0}, {"height": 1.0}, {"health": 0.0},
+                    {"max_health": 20}, {"visible_effects": 1},
+                ):
+                    with self.subTest(variant=variant):
+                        await self.apply(self.adult_mob(kind, **variant))
+                        self.assertIsNone(raw())
+                await self.apply(self.adult_mob(kind))
+                self.assertGreater(raw(), 0)
+                await self.apply(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(runtime_id=2, is_on_ground=False)))
+                self.assertIsNone(raw())
+                await self.apply(self.adult_mob(kind))
+                await self.apply(b.MobEffectPacket(
+                    runtime_id=2, event_id=b.MobEffectPacket.Event.ADD, effect_id=11, effect_duration_ticks=60,
+                ))
+                self.assertIsNone(raw())
+                await self.apply(b.RemoveActorPacket(entity_id=102))
+                self.assertIsNone(raw())
 
-    async def test_adult_sheep_block_dismount_needs_fresh_feet(self):
+    async def test_adult_mob_dismount_needs_fresh_feet(self):
         b = self.b
         with patch("endpilot.login.matches_vanilla_palette", return_value=True):
             await self.join(server_version="1.26.66", feet=False)
-        await self.apply(*self.sheep_stage(), self.sheep())
+        await self.apply(*self.mob_stage())
 
         def raw():
             return self.estimate((8.5, 220.375, 8.5), 2, target_runtime_id=2, raw=True)
@@ -291,30 +381,40 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
                 is_on_ground=True, force_move=forced,
             ))
 
-        self.assertAlmostEqual(raw(), 7.774209022, delta=0.00002)
-        riding = b.PassengerOfBlockArguments(block_pos=b.BlockPos(x=11, y=219, z=8))
-        await self.apply(b.SetPassengerOfBlockPacket(passenger=102, passenger_of_block_data=riding))
-        self.assertIsNone(raw())
-        await self.apply(move(forced=True))
-        self.assertIsNone(raw())
-        await self.apply(b.SetPassengerOfBlockPacket(passenger=102), move(forced=False))
-        self.assertIsNone(raw())
-        await self.apply(move(forced=True))
-        self.assertAlmostEqual(raw(), 7.774209022, delta=0.00002)
+        block = b.PassengerOfBlockArguments(block_pos=b.BlockPos(x=11, y=219, z=8))
+        block_ride = b.SetPassengerOfBlockPacket(passenger=102, passenger_of_block_data=block)
+        block_dismount = b.SetPassengerOfBlockPacket(passenger=102)
+        actor_ride = b.SetActorLinkPacket(link=b.ActorLink(a=110, b=102, type=b.ActorLinkType.PASSENGER))
+        actor_dismount = b.SetActorLinkPacket(link=b.ActorLink(a=110, b=102, type=b.ActorLinkType.NONE))
+        for kind in ("sheep", "cow", "pig"):
+            with self.subTest(kind=kind):
+                await self.apply(self.adult_mob(kind))
+                self.assertAlmostEqual(raw(), 7.774209022, delta=0.00002)
+                for ride, dismount in ((block_ride, block_dismount), (actor_ride, actor_dismount)):
+                    with self.subTest(ride=type(ride).__name__):
+                        await self.apply(ride, move(forced=True))
+                        self.assertIsNone(raw())
+                        await self.apply(dismount, move(forced=False))
+                        self.assertIsNone(raw())
+                        await self.apply(move(forced=True))
+                        self.assertAlmostEqual(raw(), 7.774209022, delta=0.00002)
 
-    async def test_adult_sheep_cannot_reuse_the_local_players_unique_id(self):
+    async def test_adult_mob_cannot_reuse_the_local_players_unique_id(self):
         with patch("endpilot.login.matches_vanilla_palette", return_value=True):
             await self.join(server_version="1.26.66", feet=False)
-        await self.apply(*self.sheep_stage(), self.sheep(entity_id=1))
+        await self.apply(*self.mob_stage())
 
         def raw():
             return self.estimate((8.5, 220.375, 8.5), 2, target_runtime_id=2, raw=True)
 
-        self.assertIsNone(raw())
-        await self.apply(self.sheep())
-        self.assertAlmostEqual(raw(), 7.774209022, delta=0.00002)
+        for kind in ("sheep", "cow", "pig"):
+            with self.subTest(kind=kind):
+                await self.apply(self.adult_mob(kind, entity_id=1))
+                self.assertIsNone(raw())
+                await self.apply(self.adult_mob(kind))
+                self.assertAlmostEqual(raw(), 7.774209022, delta=0.00002)
 
-    async def test_adult_sheep_requires_verified_vanilla_overworld_context(self):
+    async def test_adult_mob_requires_verified_vanilla_overworld_context(self):
         for version, palette, dimension, difficulty in (
             ("1.26.65", True, 0, 2), ("1.26.66", False, 0, 2),
             ("1.26.66", True, 2, 2), ("1.26.66", True, 0, 3),
@@ -322,8 +422,11 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(version=version, palette=palette, dimension=dimension, difficulty=difficulty):
                 with patch("endpilot.login.matches_vanilla_palette", return_value=palette):
                     await self.join(server_version=version, dimension=dimension, difficulty=difficulty, feet=False)
-                await self.apply(*self.sheep_stage(dimension), self.sheep())
-                self.assertIsNone(self.estimate((8.5, 220.375, 8.5), 2, target_runtime_id=2, raw=True))
+                await self.apply(*self.mob_stage(dimension))
+                for kind in ("sheep", "cow", "pig"):
+                    with self.subTest(kind=kind):
+                        await self.apply(self.adult_mob(kind))
+                        self.assertIsNone(self.estimate((8.5, 220.375, 8.5), 2, target_runtime_id=2, raw=True))
                 await self.bot.close()
 
     async def test_tnt_snapshots_follow_raw_actor_positions_and_removal(self):

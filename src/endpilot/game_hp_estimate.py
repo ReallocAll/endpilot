@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from ._game_hp_armor import damage_after_armor, vanilla_armor_values
 from .block_raycast import _UNIT_BOX
-from .entities import _SHEEP, _STANDING_CURSOR_SIZES, _idle_ground_cursor_velocity, _player_flag
+from .entities import _COW, _PIG, _SHEEP, _STANDING_CURSOR_SIZES, _idle_ground_cursor_velocity, _player_flag
 from .explosion_damage import _COLLISION_LIMITS, _estimate_game_base_damage, _float32
 from .item_user_data import read_item_user_data
 
@@ -17,7 +17,8 @@ if TYPE_CHECKING:
 # The standing position on the wire includes the player Y reference and its epsilon.
 _STANDING_Y_OFFSET = 1.62001
 _TNT_STRENGTH = 4.0
-_SHEEP_RADIUS_RANGE = (0.25, 2.0)
+_RAW_MOB_RADIUS_RANGE = (0.25, 2.0)
+_RAW_MOB_MAX_HEALTH = {_COW: 10, _PIG: 10, _SHEEP: 8}
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,9 +116,9 @@ def _base_damage(target, blocks, center, radius, *, distance_offset=0.0):
                                       distance_offset=distance_offset)
 
 
-def _raw_sheep_damage(bot, session, state, center, radius):
+def _raw_mob_damage(bot, session, state, center, radius):
     blocks, binding = bot._blocks, bot.protocol.binding
-    min_radius, max_radius = _SHEEP_RADIUS_RANGE
+    min_radius, max_radius = _RAW_MOB_RADIUS_RANGE
     if (not min_radius <= radius <= max_radius
             or session.reported_server_version != "1.26.66" or session.has_custom_blocks
             or blocks.dimension_id != 0 or bot.world_difficulty != int(binding.Difficulty.NORMAL)):
@@ -125,14 +126,23 @@ def _raw_sheep_damage(bot, session, state, center, radius):
     entities = bot._entities
     if entities._is_local_actor(state):
         return None
+    actor_type = state.actor_type
     body = entities._cursor_bodies.get(state.runtime_id)
     feet, standing = entities._cursor_feet(state, binding)
-    if (not standing or feet is None or body is None or body.size != _STANDING_CURSOR_SIZES[_SHEEP]
+    if (not standing or feet is None or body is None or body.size != _STANDING_CURSOR_SIZES[actor_type]
             or body.scale != 1.0 or body.on_ground is False or not _idle_ground_cursor_velocity(state.reported_velocity)
             or any(_player_flag(body.flags, flag) for flag in (binding.ActorFlags.EATING, binding.ActorFlags.ONFIRE))
             or state.visible_effects_value != 0 or state.status_effects):
         return None
-    if not any(item.name == "minecraft:health" and 0 < item.current_value <= item.max_value == 8
+    if actor_type in (_COW, _PIG):
+        instance = entities._actor_instances[state.runtime_id]
+        if instance.climate_variant != 0:  # Temperate on stock 1.26.66.
+            return None
+        # The cow cursor may retain a position after a partial forced move. Use the stricter feet reference.
+        if actor_type == _COW and not instance.cow_view_feet_known:
+            return None
+    expected_health = _RAW_MOB_MAX_HEALTH[actor_type]
+    if not any(item.name == "minecraft:health" and 0 < item.current_value <= item.max_value == expected_health
                for item in state.attributes):
         return None
     # Grounded spawn packets can omit an on-ground bit. Require an observed standing plane.
@@ -192,8 +202,8 @@ def _estimate_sourceless_explosion_damage(
         target = _local_target(bot._movement, state, binding)
     else:
         actor = bot._entities.get(target_runtime_id)
-        if raw and actor is not None and actor.actor_type == _SHEEP:
-            return _raw_sheep_damage(bot, session, actor, center, radius)
+        if raw and actor is not None and actor.actor_type in _RAW_MOB_MAX_HEALTH:
+            return _raw_mob_damage(bot, session, actor, center, radius)
         target = _remote_target(bot._entities, actor, binding)
     damage = _base_damage(target, bot._blocks, center, radius)
     if raw or damage is None or damage == 0:

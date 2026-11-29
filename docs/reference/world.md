@@ -268,17 +268,23 @@ unsupported poses, and ended or changing sessions return `None`.
 Pass a bool for `raw` and an int or `None` for `target_runtime_id`.
 Other types raise `TypeError`.
 
-Pass a visible adult sheep's runtime ID from `bot.observed_entities` with
-`raw=True` to estimate unmitigated damage for radii 0.25 through 2 on vanilla
-1.26.66, in the Overworld on Normal difficulty. The estimate subtracts
-half the sheep's observed width from the three-dimensional distance to its
-feet, with a minimum distance of zero. The adjusted distance determines
-the damage and range. The sheep's collision box determines exposure.
+For a visible adult sheep, temperate adult cow, or temperate adult pig,
+pass its runtime ID from `bot.observed_entities` with `raw=True`. This
+estimates unmitigated damage for radii 0.25 through 2 on vanilla 1.26.66,
+in the Overworld on Normal difficulty.
+The estimate subtracts half the animal's observed width from the
+three-dimensional distance to its feet, with a minimum distance of zero.
+The adjusted distance determines the damage and range. The animal's
+collision box determines exposure.
 
-The sheep needs a trusted standing feet position, ordinary adult size and
-scale, observed positive health, and no observed effects. The query
-requires known full-block footing and sufficient cached collision data.
-It returns `None` when these conditions are unknown or unsupported.
+The animal needs a trusted standing feet position, ordinary adult size and
+scale, observed positive health within its usual maximum, and no observed
+effects. Its latest reported velocity must be consistent with standing.
+A routine horizontal position update can arrive without a new velocity
+report. Cows and pigs also need a server-reported temperate climate
+variant. The query requires known full-block footing and sufficient cached
+collision data. It returns `None` when these conditions are unknown or
+unsupported.
 Use the entity's observed health to confirm the actual change.
 
 ## Estimate damage near observed primed TNT

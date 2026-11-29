@@ -502,6 +502,7 @@ _SHEEP = "minecraft:sheep"
 _PIG = "minecraft:pig"
 _MOOSHROOM = "minecraft:mooshroom"
 _CHICKEN = "minecraft:chicken"
+_CLIMATE_VARIANT_TYPES = frozenset({_COW, _PIG})
 _HOSTILE_CURSOR_TYPES = frozenset({"minecraft:zombie", "minecraft:skeleton"})
 _VILLAGER = "minecraft:villager_v2"
 _FIREWORK = "minecraft:fireworks_rocket"
@@ -544,6 +545,7 @@ class _ActorInstance:
     pig_spawn_feet_known: bool = False
     llama_inventory: _LlamaInventory | None = None
     metadata: Mapping[int, EntityMetadataValue] = field(default_factory=lambda: _EMPTY_METADATA)
+    climate_variant: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -562,6 +564,17 @@ class _CursorBody:
     scale: float | None = None
     on_ground: bool | None = None
     riding_block: bool = False
+
+
+def _cow_pig_climate_variant(properties, previous: int | None = None) -> int | None:
+    # Stock 1.26.66 cow/pig property index 0 is the climate enum. Index 1 is sound.
+    index = 0
+    if any(entry.property_index == index for entry in properties.float_entries):
+        return None
+    values = [entry.data for entry in properties.int_entries if entry.property_index == index]
+    if not values:
+        return previous
+    return values[0] if len(values) == 1 else None
 
 
 def _cursor_body(metadata, binding, previous: _CursorBody = _CursorBody()) -> _CursorBody:
@@ -2108,7 +2121,9 @@ class Entities:
                 state = replace(state, attributes=(), status_effects=(), visible_effects_value=None,
                                 pitch=None, yaw=None, head_yaw=None, name_tag=None, reported_velocity=None,
                                 using_item=None)
-                self._actor_instances[runtime_id].metadata = _EMPTY_METADATA
+                instance = self._actor_instances[runtime_id]
+                instance.metadata = _EMPTY_METADATA
+                instance.climate_variant = None
         if lifecycle_events is not None and new_instance:
             outgoing = self._by_runtime.get(runtime_id)
             if outgoing is not None:
@@ -2360,6 +2375,11 @@ class Entities:
                   and self.packets.protocol.number == 2225):
                 instance = self._actor_instances[runtime_id]
                 instance.llama_inventory = _llama_inventory(metadata, b, instance.llama_inventory or _LlamaInventory())
+            elif (state is not None and state.actor_type in _CLIMATE_VARIANT_TYPES and metadata_instance is not None
+                  and self.packets.protocol.number == 2225):
+                metadata_instance.climate_variant = _cow_pig_climate_variant(
+                    packet.synched_properties, metadata_instance.climate_variant,
+                )
             visible_observers = ()
             if state is not None and confirmed_remote_entity:
                 visible_effects = _visible_effects_value(metadata, b)
@@ -2551,6 +2571,8 @@ class Entities:
                     _CursorBody(riding_block=riding_block and actor.actor_type in _BLOCK_RIDER_CURSOR_TYPES),
                 )
                 instance = self._actor_instances[runtime_id]
+                if actor.actor_type in _CLIMATE_VARIANT_TYPES and runtime_id != self._own_runtime_id:
+                    instance.climate_variant = _cow_pig_climate_variant(actor.synched_properties)
                 standing = _cursor_pose(body, b, standing=True)
                 if actor.actor_type == _COW:
                     # Cow selection has a broader feet reference than its own view.

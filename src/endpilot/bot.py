@@ -1998,8 +1998,10 @@ class Bot:
 
         Omit the target for the local player. Raw mode uses distance and cached
         terrain exposure and also supports observed standing remote players.
-        It supports confirmed standing adult sheep for script radii 0.25–2
-        in the vanilla 1.26.66 Overworld on Normal difficulty.
+        Standing adult sheep and temperate adult cows and pigs are supported for
+        script radii 0.25–2 in the vanilla 1.26.66 Overworld on Normal difficulty.
+        Animals need a trusted standing feet position and the latest reported
+        velocity must be consistent with standing.
         The default applies observed local armor under supported conditions.
         Unknown state yields None. The synchronous query sends no packets.
         """
