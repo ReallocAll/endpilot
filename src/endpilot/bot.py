@@ -1876,10 +1876,10 @@ class Bot:
     def estimate_tnt_damage(self, tnt_runtime_id: int) -> float | None:
         """Estimate damage to the local player from a primed TNT's observed position.
 
-        Positive estimates require supported survival state on normal or hard
-        difficulty, including known ordinary equipment. A confirmed target
-        beyond the modeled reach returns 0.0. Unknown required observations
-        return None. The synchronous query sends no packets.
+        Positive estimates require supported survival state and known ordinary
+        equipment on peaceful, easy, normal, or hard difficulty. A confirmed
+        target beyond the modeled reach returns 0.0. Unknown required
+        observations return None. The synchronous query sends no packets.
         """
         return _estimate_tnt_damage(self, tnt_runtime_id)
 

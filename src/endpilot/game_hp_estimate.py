@@ -140,7 +140,7 @@ def _estimate_tnt_damage(bot: "Bot", tnt_runtime_id: int) -> float | None:
         return None
     if estimate.base_damage == 0:
         return 0.0
-    if bot.world_difficulty not in (2, 3):
+    if bot.world_difficulty not in (0, 1, 2, 3):
         return None
     return _mitigate_local_explosion_damage(bot, estimate.base_damage)
 

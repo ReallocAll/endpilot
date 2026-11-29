@@ -230,12 +230,12 @@ session returns `None`.
 
 Use `bot.estimate_tnt_damage(tnt_runtime_id)` to estimate the damage the local
 player would take if the TNT exploded at its last observed position. A
-positive estimate requires vanilla Bedrock 2225, survival mode, normal or
-hard difficulty, positive finite health, zero absorption, and no active
-effects. The query also requires observed supported, unenchanted equipment
-and both hands without a shield. It applies ordinary armor reduction to the
-same base estimate. It returns `None` when a required observation is missing
-or a condition is unsupported.
+positive estimate requires vanilla Bedrock 2225, survival mode, an observed
+difficulty of peaceful, easy, normal, or hard, positive finite health, zero
+absorption, and no active effects. The query also requires observed supported,
+unenchanted equipment and both hands without a shield. It uses the same base
+estimate and ordinary armor reduction on all four difficulties. It returns
+`None` when a required observation is missing or a condition is unsupported.
 
 For a known TNT and supported standing geometry beyond the modeled reach,
 both queries can establish zero damage without mitigation data or terrain

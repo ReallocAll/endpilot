@@ -245,26 +245,29 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.estimate_tnt().base_damage, 15.4375)
         self.assertIsNone(self.estimate_tnt_damage())
 
-    async def test_tnt_damage_applies_ordinary_armor_on_normal_and_hard(self):
+    async def test_tnt_damage_applies_ordinary_armor_on_each_known_difficulty(self):
         b = self.b
         await self.join(*self.equipment(), self.attributes(health=20, absorption=0))
         await self.apply(self.terrain(), self.tnt())
         before = self.estimate_tnt()
-        self.assertEqual(self.estimate_tnt_damage(), before.base_damage)
-        await self.apply(b.InventorySlotPacket(inventory_id=b.ContainerID.ARMOR, slot=1, item=self.stack(50)))
-        for difficulty in (b.Difficulty.NORMAL, b.Difficulty.HARD):
+        for difficulty in (b.Difficulty.PEACEFUL, b.Difficulty.EASY, b.Difficulty.NORMAL, b.Difficulty.HARD):
             with self.subTest(difficulty=difficulty):
-                await self.apply(b.SetDifficultyPacket(difficulty=difficulty))
+                await self.apply(b.SetDifficultyPacket(difficulty=difficulty), self.armor())
+                self.assertEqual(self.bot.world_difficulty, int(difficulty))
+                self.assertEqual(self.estimate_tnt_damage(), before.base_damage)
+                await self.apply(b.InventorySlotPacket(
+                    inventory_id=b.ContainerID.ARMOR, slot=1, item=self.stack(50, b""),
+                ))
+                self.assertIsNone(self.estimate_tnt_damage())
+                await self.apply(b.InventorySlotPacket(inventory_id=b.ContainerID.ARMOR, slot=1, item=self.stack(50)))
                 self.assertAlmostEqual(self.estimate_tnt_damage(), 14.6965)
                 self.assertEqual(self.estimate_tnt(), before)
 
-        for difficulty in (b.Difficulty.PEACEFUL, b.Difficulty.EASY, b.Difficulty.UNKNOWN):
+        for difficulty in (b.Difficulty.COUNT, b.Difficulty.UNKNOWN):
             with self.subTest(difficulty=difficulty):
                 await self.apply(b.SetDifficultyPacket(difficulty=difficulty))
                 self.assertIsNone(self.estimate_tnt_damage())
                 self.assertEqual(self.estimate_tnt(), before)
-                if difficulty != b.Difficulty.UNKNOWN:
-                    self.assertIsNotNone(self.estimate())
 
         await self.apply(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(runtime_id=2, new_position_x=4.0)))
         self.assertEqual(self.estimate_tnt_damage(), 0.0)
