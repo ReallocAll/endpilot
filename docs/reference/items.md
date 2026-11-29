@@ -147,9 +147,11 @@ network IDs. Use different item types for a general swap.
   chest after receiving all 27 slots, or a verified double trapped chest after
   receiving all 54 slots. Both halves of a double trapped chest use the same
   server slot ordering.
-- A single trapped chest and main inventory can also exchange two plain iron
-  pickaxes whose observed damage differs. Both slot corrections must confirm
-  the exchanged damage values.
+- Main inventory can exchange two plain iron pickaxes or two plain diamond
+  shovels with an ordinary single chest or barrel when the two tools have
+  different observed damage. A single trapped chest supports this exchange
+  for plain iron pickaxes. Each stack must contain one tool, and both slot
+  corrections must confirm the exchanged damage values.
 - Open an observed chest minecart with `open_entity_container()` and wait
   for its 27 slots. `await bot.swap_container_items(0, 26)` swaps two slots
   in that same minecart window. `await bot.swap_container_items(26, 26,

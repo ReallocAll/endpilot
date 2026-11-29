@@ -9,6 +9,7 @@ from weakref import ref
 
 from bedrock_protocol import nbt
 
+from ._stack_limits_2225 import STACK_LIMITS
 from .anvil import AnvilPreview, _anvil_catalogue, _custom_name, _estimate_anvil
 from .block_data import _vanilla_state_properties
 from .blocks import (
@@ -213,6 +214,7 @@ _ANVIL_WINDOW_SLOTS = {0: 1, 1: 2}
 _ANVIL_UI_SLOTS = {1: 1, 2: 2}
 _TRAPPED_CHEST = "minecraft:trapped_chest"
 _IRON_PICKAXE = "minecraft:iron_pickaxe"
+_PLAIN_TOOL_SWAP_NAMES = frozenset((_IRON_PICKAXE, "minecraft:diamond_shovel"))
 _PAIRED_CHEST_BLOCKS = frozenset({"minecraft:chest", _TRAPPED_CHEST})
 _SHULKER_BOXES = frozenset(
     f"minecraft:{color}_shulker_box" for color in (
@@ -305,7 +307,7 @@ def _validate_anvil_name(new_name: str | None) -> None:
         raise ValueError("new_name must be a nonempty string or None")
 
 
-def _plain_iron_pickaxe_damage(item: HeldItemStack) -> int | None:
+def _plain_tool_damage(item: HeldItemStack, max_damage: int) -> int | None:
     # Versioned NBT with a single TAG_Int Damage and empty can-place/can-destroy lists.
     prefix = b"\xff\xff\x01\x0a\x00\x00\x03\x06\x00Damage"
     data = item.user_data_buffer
@@ -313,7 +315,7 @@ def _plain_iron_pickaxe_damage(item: HeldItemStack) -> int | None:
             or not data.startswith(prefix) or data[len(prefix) + 4:] != bytes(9)):
         return None
     damage = read_item_user_data(data)["Damage"]
-    return damage if 0 <= damage <= _anvil_catalogue()[0][_IRON_PICKAXE]["durability"] else None
+    return damage if 0 <= damage <= max_damage else None
 
 
 class Containers:
@@ -567,10 +569,11 @@ class Containers:
                 and _same_slot(item, self.inventory.item_or_empty(index))
                 and (held is None or _same_slot(item, held) or _same_slot(correction, held)))
 
-    def _ordinary_chest_width(self, window: ContainerWindow) -> int | None:
-        if (self.window is not window or self._window_close_requested
-                or self._window_open_block_name != "minecraft:chest" or self._ordinary_chest_replaced()
-                or self._current_window_block_name(window) != "minecraft:chest" or self._window_chest_pair_changed):
+    def _ordinary_chest_width(self, window: ContainerWindow, *, observing=False) -> int | None:
+        if (self.window is not window or self._window_open_block_name != "minecraft:chest"
+                or self._ordinary_chest_replaced() or self._window_chest_pair_changed):
+            return None
+        if not observing and (self._window_close_requested or self._current_window_block_name(window) != "minecraft:chest"):
             return None
         width = self._window_slot_count
         if width == 27 and self._window_chest_halves is None:
@@ -1832,8 +1835,6 @@ class Containers:
         storage_name = (opening_block if not other_is_container
                         and (opening_block in _FIXED_STORAGE_BLOCKS or opening_block == _TRAPPED_CHEST) else None)
         trapped = storage_name == _TRAPPED_CHEST
-        storage_observation = (_StorageBlockObservation() if trapped
-                               else self._storage_block_observation if storage_name is not None else None)
 
         def swap_width():
             if trapped:
@@ -1892,7 +1893,6 @@ class Containers:
         if None in endpoints:
             raise RuntimeError("could not identify the container swap slots")
         main_endpoint = None if other_is_container else endpoints[1]
-        reserve_repeated = main_endpoint is not None and (cart is not None or storage_name is not None)
 
         def observed_storage_endpoint():
             current_window = self.window
@@ -1904,7 +1904,7 @@ class Containers:
                 return None
             if storage_observation is None or current_window is None:
                 return None
-            if storage_observation.replaced and storage_name != _ENDER_CHEST:
+            if storage_observation.replaced and observed_storage_name != _ENDER_CHEST:
                 return None
             source = endpoints[0]
             index = container_slot
@@ -1917,7 +1917,10 @@ class Containers:
                     if source.half not in halves:
                         return None
                     index += 27 * halves.index(source.half)
-            elif not self._storage_window_layout_is_bound(current_window, storage_name):
+            elif observed_storage_name == "minecraft:chest":
+                if self._ordinary_chest_width(current_window, observing=True) != 27:
+                    return None
+            elif not self._storage_window_layout_is_bound(current_window, observed_storage_name):
                 return None
             current = self._block_transfer_endpoint(index, observing=True)
             return current if current is not None and source.matches(current) else None
@@ -1942,13 +1945,23 @@ class Containers:
             raise RuntimeError("container swap requires two observed occupied slots with valid stack network IDs")
         snapshots = tuple(map(_stack_snapshot, originals))
         damages = (None, None)
+        swap_tool = None
         if snapshots[0].item_id == snapshots[1].item_id:
-            if trapped and width == 27 and self._item_names.get(snapshots[0].item_id) == _IRON_PICKAXE:
-                damages = tuple(map(_plain_iron_pickaxe_damage, snapshots))
+            tool = self._item_names.get(snapshots[0].item_id)
+            if (not other_is_container and width == 27 and STACK_LIMITS.get(tool) == 1
+                    and (opening_block in ("minecraft:chest", _BARREL) and tool in _PLAIN_TOOL_SWAP_NAMES
+                         or trapped and tool == _IRON_PICKAXE)):
+                max_damage = _anvil_catalogue()[0][tool]["durability"]
+                damages = tuple(_plain_tool_damage(item, max_damage) for item in snapshots)
+                swap_tool = tool
             if None in damages or damages[0] == damages[1]:
                 raise ValueError("container swap slots must contain different item types")
         if snapshots[0].net_id == snapshots[1].net_id:
             raise RuntimeError("container swap requires distinct stack network IDs")
+        reserve_repeated = main_endpoint is not None and (cart is not None or storage_name is not None or swap_tool is not None)
+        observed_storage_name = opening_block if swap_tool is not None else storage_name
+        storage_observation = (_StorageBlockObservation() if trapped
+                               else self._storage_block_observation if observed_storage_name is not None else None)
 
         b = self.packets.protocol.binding
         cereal = b.ItemStackRequestCereal
@@ -1979,12 +1992,13 @@ class Containers:
                 current = read_slot(endpoint, confirmed=True)
                 if current is not original or _stack_snapshot(current) != snapshot:
                     raise _InventoryMoveNotSubmitted("container swap slots changed before submission")
-            if damages[0] is not None and self._item_names.get(snapshots[0].item_id) != _IRON_PICKAXE:
+            if swap_tool is not None and (self._item_names.get(snapshots[0].item_id) != swap_tool
+                                          or STACK_LIMITS.get(swap_tool) != 1):
                 raise _InventoryMoveNotSubmitted("container swap item registry changed before submission")
-            if storage_observation is not None and storage_name != _ENDER_CHEST:
+            if storage_observation is not None and observed_storage_name != _ENDER_CHEST:
                 # The block still matters to this verdict after the authorizing window closes.
                 own.on_retired = self._watch_fixed_storage_block(
-                    endpoints[0].half, storage_name, storage_observation, window_bound=False,
+                    endpoints[0].half, observed_storage_name, storage_observation, window_bound=False,
                 )
             # Once submitted, each endpoint needs its own evidence before reuse.
             inventory._unconfirmed_swap_slots.update(endpoints)
@@ -2043,7 +2057,7 @@ class Containers:
             )
             if not window_current or conflicted or not all(verified):
                 return
-            if storage_name is not None or hopper:
+            if storage_name is not None or hopper or swap_tool is not None:
                 groups = response.containers or ()
                 if len(groups) != 2 or any(len(group.slots) != 1 for group in groups):
                     return
