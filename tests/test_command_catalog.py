@@ -1295,6 +1295,83 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         await self.deliver(advertise(view_offset, preset_enum="OtherPresets"))
         query(stem + "~ ~ v", "v", ())
 
+    async def test_teleport_rotation_continues_to_advertised_booleans(self):
+        packet = self.b.AvailableCommandsPacket
+        alias, boolean, run = 0x00300000, 0x00300001, 0x00300002
+        position, selection, rval, val = 0x00100041, 0x00100008, 0x00100004, 0x00100003
+
+        def advertise(*, pitch=rval, boolean_name="Boolean", rotated=True):
+            destination = packet.ParamData(name="destination", parse_symbol=position)
+            victim = packet.ParamData(name="victim", parse_symbol=selection)
+            checks = [
+                packet.ParamData(name=name, parse_symbol=boolean, optional=True)
+                for name in ("checkForBlocks", "forceProvidedPositionOnDimensionChange")
+            ]
+            turns = [
+                packet.ParamData(name=name, parse_symbol=symbol, optional=True)
+                for name, symbol in (("yRot", rval), ("xRot", pitch))
+            ]
+
+            def overload(params):
+                return packet.OverloadData(is_chaining=False, params=params)
+
+            rows = [overload([destination, *checks]), overload([victim, destination, *checks])]
+            if rotated:
+                rows.extend((
+                    overload([destination, *turns, *checks]),
+                    overload([victim, destination, *turns, *checks]),
+                ))
+            return packet(
+                enum_values=("teleport", "tp", "true", "false", "run"), chained_subcommand_values=("run",),
+                enums=[
+                    packet.EnumData(name="teleportCommandAliases", values=(0, 1)),
+                    packet.EnumData(name=boolean_name, values=(2, 3)),
+                    packet.EnumData(name="Option_Run", values=(4,)),
+                ],
+                chained_subcommands=[packet.ChainedSubcommandData(name="ExecuteChainedOption_0", values=[
+                    packet.ChainedSubcommandRelationship(sub_command_first_value=0, sub_command_second_value=2),
+                ])],
+                commands=[
+                    packet.CommandData(name="teleport", alias_enum=0, overloads=rows),
+                    packet.CommandData(name="other", alias_enum=-1, overloads=rows),
+                    packet.CommandData(name="execute", alias_enum=-1, chained_subcommand_indexes=(0,), overloads=[
+                        self.overload(run, 0x0010005A, chaining=True),
+                    ]),
+                ],
+            )
+
+        await self.join(advertise())
+
+        def query(text, active, tokens):
+            with self.subTest(text=text):
+                sent = tuple(self.wire.sent)
+                self.assertEqual(self.bot.complete_command(text), tokens)
+                self.assertEqual(self.bot.complete_command_with_span(text),
+                                 CommandCompletion(len(text) - len(active), len(text), tokens))
+                self.assertEqual(tuple(self.wire.sent), sent)
+
+        self.assertEqual(self.bot.complete_command_with_span("/tp 8 220 8 -90.0 0 t"),
+                         CommandCompletion(20, 21, ("true",)))
+        self.assertEqual(self.bot.complete_command_with_span("/execute run tp 8 220 8 -90.0 0 t"),
+                         CommandCompletion(32, 33, ("true",)))
+        query("/teleport 8 220 8 -90.0 0 f", "f", ("false",))
+        query(" \t/execute run\tteleport @s 8 220 8 ~-90~0f", "f", ("false",))
+        query("/tp 8 220 8 -90.0 0 false t", "t", ("true",))
+        query("/tp 8 220 8 -90.0 0 ", "", ("true", "false"))
+        query("/tp 8 220 8 t", "t", ("true",))
+        query("/tp 8 220 8 -90.0 t", "t", ())
+        query("/tp 8 220 8 -90.0 0t", "0t", ())
+        query("/tp 8 220 8 -90.0 ~1e1 t", "t", ())
+        query("/tp 8 220 8 -90.0 ^ t", "t", ())
+        query("/other 8 220 8 -90.0 0 t", "t", ())
+        await self.deliver(advertise(pitch=val))
+        query("/tp 8 220 8 -90.0 0 t", "t", ())
+        await self.deliver(advertise(boolean_name="CustomBoolean"))
+        query("/tp 8 220 8 -90.0 0 t", "t", ())
+        await self.deliver(advertise(rotated=False))
+        query("/tp 8 220 8 -90.0 0 t", "t", ())
+        query("/tp 8 220 8 t", "t", ("true",))
+
     async def test_scoreboard_continuation_uses_advertised_operator_and_range_slots(self):
         packet = self.b.AvailableCommandsPacket
         values = ("players", "operation", "if", "unless", "score", "matches", "rotated", "run")

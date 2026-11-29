@@ -603,9 +603,35 @@ def _camera_rotation_tail(packet, params, prefix, hard_enums) -> _CompletionPref
     return tail if tail in (view, entity, view + entity) else None
 
 
+def _teleport_rotation_prefix(packet, params, hard_enums) -> _CompletionPrefix | None:
+    if len(params) not in (5, 6):
+        return None
+    symbol = params[-1].parse_symbol
+    boolean = _parameter_ref(symbol, hard_enums, 0)
+    if boolean != ("true", "false") or packet.enums[symbol & 0xFFFFF].name != "Boolean":
+        return None
+    signature = tuple((param.name, param.parse_symbol, param.optional) for param in params)
+    rotated = (
+        ("destination", _POSITION_SYMBOLS[1], False),
+        ("yRot", _RVAL_SYMBOL, True), ("xRot", _RVAL_SYMBOL, True),
+        ("checkForBlocks", symbol, True), ("forceProvidedPositionOnDimensionChange", symbol, True),
+    )
+    prefix: _CompletionPrefix = ("position", "rotation", boolean, boolean)
+    if signature == rotated:
+        return prefix
+    if signature == (("victim", _SELECTION_SYMBOL, False), *rotated):
+        return ("selection", *prefix)
+    return None
+
+
 def _completion_prefix(
     packet, params, hard_enums: tuple[tuple[str, ...], ...], *, command_name: str, protocol_number: int,
 ) -> _CompletionPrefix:
+    if (
+        protocol_number == 2225 and command_name == "teleport"
+        and (rotated := _teleport_rotation_prefix(packet, params, hard_enums)) is not None
+    ):
+        return rotated
     soft_enum_count = len(packet.soft_enums)
     result = []
     for index, param in enumerate(params):
