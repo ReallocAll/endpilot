@@ -232,43 +232,62 @@ def _is_minecart_rail(state: BlockStateObservation) -> bool:
     return power == 0 or (power == 1 and state.name != "minecraft:detector_rail")
 
 
-def _open_dry_watercraft_site(
-    blocks: Blocks, position: tuple[int, int, int], origin: tuple[float, float, float] | None, actor_type: str,
-) -> bool:
+def _dry_watercraft_spawn_offset(
+    blocks: Blocks, position: tuple[int, int, int], origin: tuple[float, float, float] | None, item_name: str,
+) -> tuple[float, float, float] | None:
     eye, _ = blocks.movement.raycast_pose
     if origin is None or eye != origin:
-        return False
+        return None
     x, y, z = position
-    for dx, dz in product((0, 1), repeat=2):
+    corner = (x + 1, y + 1, z + 1)
+    corner_half = None
+    if item_name == "minecraft:oak_boat":
+        state = blocks.observed_block_state(corner)
+        if state is not None and state.name == "minecraft:smooth_stone_slab":
+            half = state.properties.get("minecraft:vertical_half")
+            if half in ("top", "bottom"):
+                bottom = .5 if half == "top" else 0.
+                if blocks.observed_block_collision_boxes(corner) == ((0, bottom, 0, 1, bottom + .5, 1),):
+                    corner_half = half
+    displaced = corner_half == "bottom"
+    floor_names = ("minecraft:stone",) if corner_half is not None else ("minecraft:stone", "minecraft:packed_ice")
+    for dx, dz in product(range(-1 if displaced else 0, 2), (0, 1)):
         floor = (x + dx, y, z + dz)
         above = (x + dx, y + 1, z + dz)
         support = blocks.observed_block_state(floor)
-        if (support is None or support.name not in ("minecraft:stone", "minecraft:packed_ice")
+        if (support is None or support.name not in floor_names
             or blocks.observed_block_collision_boxes(floor) != ((0, 0, 0, 1, 1, 1),)):
-            return False
+            return None
         for cell, layer in ((floor, 1), (above, 0), (above, 1)):
+            if cell == corner and layer == 0 and corner_half is not None:
+                continue
             block = blocks.observed_block(cell, layer=layer)
             if block is None or block.is_air is not True:
-                return False
+                return None
 
-    width, height = vanilla_entity_dimensions()[actor_type]
+    width, height = vanilla_entity_dimensions()[_WATERCRAFT[item_name][0]]
     # The physical hull starts at the support corner. The spawn packet's Y is higher than its feet.
-    # Include nearby cells so unresolved or protruding shapes cannot certify open clearance.
-    for dx, dy, dz, layer in product(range(-1, 3), range(3), range(-1, 3), (0, 1)):
+    # A lower southeast slab shifts the oak hull west until its east edge touches the slab.
+    # Check both hulls for other shapes since another obstruction could change the shift.
+    min_x = 1 - width if displaced else 0
+    for dx, dy, dz, layer in product(range(-2 if displaced else -1, 3), range(3), range(-1, 3), (0, 1)):
         boxes = blocks.observed_block_collision_boxes((x + dx, y + dy, z + dz), layer=layer)
+        max_x = 1 if displaced and (dx, dy, dz, layer) == (1, 1, 1, 0) else width
         if boxes is None or any(
-            dx + box[0] < width and dx + box[3] > 0
+            dx + box[0] < max_x and dx + box[3] > min_x
             and dy + box[1] < 1 + height and dy + box[4] > 1
             and dz + box[2] < width and dz + box[5] > 0
             for box in boxes
         ):
-            return False
+            return None
     # The wire transaction encodes its origin as a Vec3. Rounding can cross the reach boundary.
     ox, oy, oz = origin
     from_pos = blocks.packets.protocol.binding.Vec3(x=ox, y=oy, z=oz)
     ray = trace_blocks_towards((from_pos.x, from_pos.y, from_pos.z), (x + .5, y + 1, z + .5),
                                dimension_id=blocks.dimension_id, max_distance=4.25, outline_at=blocks._outline_at)
-    return (ray.status, ray.position, ray.face, ray.click_pos) == ("hit", position, 1, (.5, 1, .5))
+    if (ray.status, ray.position, ray.face, ray.click_pos) != ("hit", position, 1, (.5, 1, .5)):
+        return None
+    return (1 - width / 2 if displaced else .7, 1.375, .7)
 
 
 def _covered_sniffer_spawn(
@@ -765,11 +784,13 @@ async def observe_entity_placement[Result: EntityPlacementResult](
             if _is_water_source(clicked):
                 click_pos = spawn_offset = (0.5, 0.875, 0.5)
             else:
-                if (legacy_oak_boat or in_creative or packets.protocol.number != 2225
-                    or not _open_dry_watercraft_site(blocks, position, movement.input_position, actor_type)):
+                if legacy_oak_boat or in_creative or packets.protocol.number != 2225:
+                    return result("precondition_failed")
+                dry_offset = _dry_watercraft_spawn_offset(blocks, position, movement.input_position, item_name)
+                if dry_offset is None:
                     return result("precondition_failed")
                 dry_watercraft = True
-                click_pos, spawn_offset = (0.5, 1.0, 0.5), (0.7, 1.375, 0.7)
+                click_pos, spawn_offset = (0.5, 1.0, 0.5), dry_offset
         case _ if item_name in _MINECARTS:
             if not _is_minecart_rail(clicked):
                 return result("precondition_failed")
@@ -950,7 +971,7 @@ async def observe_entity_placement[Result: EntityPlacementResult](
             or any(blocks.observed_block(block.position, layer=block.layer) != block for block in clearance)):
             raise _PreconditionChanged
         if dry_watercraft and (movement.input_position != origin
-                               or not _open_dry_watercraft_site(blocks, position, origin, actor_type)):
+                               or _dry_watercraft_spawn_offset(blocks, position, origin, item_name) != spawn_offset):
             raise _PreconditionChanged
         if covered_sniffer:
             displaced = _covered_sniffer_spawn(blocks, position, origin, movement)

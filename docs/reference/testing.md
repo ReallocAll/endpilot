@@ -330,12 +330,19 @@ source water. In Survival on protocol 2225, all 22 also support an observed
 dry, level 2-by-2 stone or packed ice floor extending east and south from the
 clicked block. The four cells directly above the floor must be air in both
 layers. The floor's extra layer must be air and nearby collision must be
-resolved and clear. Any partial block in the four cells above the floor
-also fails this open-floor precondition. The SDK traces a 4.25-block ray
-from the transaction's float32 origin to the top-face center and rechecks
-geometry and the ray before sending. The click uses `(0.5, 1, 0.5)`. The first
-packet must match the corresponding actor type, hull variant, and float32
-position at offset `(0.7, 1.375, 0.7)` from the clicked block.
+resolved and clear. A plain `minecraft:oak_boat` on dry stone also allows a
+single upper or lower `minecraft:smooth_stone_slab` in the primary layer above
+the southeast corner. A lower slab requires two additional dry, level stone
+supports immediately west of the floor, with air in both layers above them.
+The remaining clearance rules apply. The SDK checks the surrounding collision
+for both hull positions when the lower slab shifts the boat west.
+
+The SDK traces a 4.25-block ray from the transaction's float32 origin to the
+top-face center and rechecks geometry and the ray before sending. The click
+uses `(0.5, 1, 0.5)`. The first packet must match the corresponding actor
+type, hull variant, and float32 position. The offset from the clicked block
+is `(0.7, 1.375, 0.7)` on an open floor or with the upper slab, and
+`(0.3, 1.375, 0.7)` with the lower slab.
 `place_oak_boat` uses source water. In Creative, plain, chest, and hopper
 minecarts use ordinary straight `minecraft:rail` with `rail_direction` of
 `0` or `1`, or a powered east–west `minecraft:golden_rail` with

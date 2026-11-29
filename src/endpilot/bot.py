@@ -3231,6 +3231,13 @@ class Bot:
         center of an open, dry stone or packed ice top with an observed level
         2-by-2 floor extending east and south from the clicked block, air
         in both layers directly above it, and clear surrounding collision.
+        A plain oak boat on dry stone also allows one upper or lower
+        ``minecraft:smooth_stone_slab`` directly above the southeast corner.
+        An upper slab keeps the open-floor spawn position. A lower slab
+        requires two more level, dry stone blocks immediately west of the
+        floor and changes the initial spawn's X offset to ``0.3`` from the
+        clicked block. The rest of the footprint and surrounding collision
+        checks still apply.
 
         Cow, pig, zombie, and villager eggs use stone, grass block, dirt, or
         oak plank tops, or horizontal stone faces with observed clearance.

@@ -953,6 +953,65 @@ class EntityPlacementTests(_EntityPlacementHarness):
                 await self.deliver(self.spawn_with_variant(entity_id, valid, position=position, actor_type=actor_type))
                 self.assert_entity_placement_completed(await pending, EntitySpawn(entity_id, -entity_id, actor_type, position))
 
+    @staticmethod
+    def smooth_stone_slab(half):
+        return lookup_vanilla_block_state(vanilla_state_tag(
+            "minecraft:smooth_stone_slab", {"minecraft:vertical_half": nbt.StringTag(half)},
+        ))[1]
+
+    async def test_dry_oak_boat_uses_southeast_slab_collision_to_match_initial_position(self):
+        x, y, z = SUPPORT
+        corner = (x + 1, y + 1, z + 1)
+        above_clearance = (4.699999809265137, 91.375, 7.699999809265137)
+        west_of_slab = (4.300000190734863, 91.375, 7.699999809265137)
+        for half, expected, wrong, entity_id in (
+            ("top", above_clearance, west_of_slab, -280), ("bottom", west_of_slab, above_clearance, -290),
+        ):
+            with self.subTest(half=half):
+                self.wire.sent.clear()
+                self.completions.clear()
+                await self.prepare_open_dry_watercraft()
+                await self.deliver(self.block(corner, self.smooth_stone_slab(half)),
+                                   self.block((x - 1, y, z), STONE), self.block((x - 1, y, z + 1), STONE))
+                pending = await self.arm_entity(surface=STONE, click_height=1.0)
+                variant = self.b.DataItemIntPayload
+                await self.deliver(
+                    self.boat_slot(0), self.spawn_with_variant(entity_id - 1, variant(value=0), position=wrong),
+                    self.spawn_with_variant(entity_id - 2, variant(value=1), position=expected),
+                    self.spawn_with_variant(entity_id - 3, variant(value=0), position=expected, actor_type="minecraft:chest_boat"),
+                )
+                self.assertFalse(pending.done())
+                await self.deliver(self.spawn_with_variant(entity_id, variant(value=0), position=expected))
+                self.assert_entity_placement_completed(await pending, EntitySpawn(entity_id, -entity_id, "minecraft:boat", expected))
+
+    async def test_dry_oak_boat_rejects_unverified_slab_geometry_and_rechecks_displacement(self):
+        x, y, z = SUPPORT
+        corner, other_side = (x + 1, y + 1, z + 1), (x + 1, y + 1, z)
+        bottom, top = self.smooth_stone_slab("bottom"), self.smooth_stone_slab("top")
+        _, ice = lookup_vanilla_block_state(vanilla_state_tag("minecraft:packed_ice", {}))
+        await self.prepare_open_dry_watercraft(ice)
+        await self.deliver(self.block(corner, top))
+        await self.assert_entity_placement_rejected()
+        await self.prepare_open_dry_watercraft()
+        await self.deliver(self.block(other_side, top))
+        await self.assert_entity_placement_rejected()
+        await self.deliver(self.block(other_side), self.block(corner, bottom), self.block((x - 1, y, z), STONE))
+        await self.assert_entity_placement_rejected()
+        await self.deliver(self.block((x - 1, y, z + 1), STONE), self.block(corner, WATER, layer=1))
+        await self.assert_entity_placement_rejected()
+        await self.deliver(self.block(corner, layer=1), self.registry_packet("minecraft:bamboo_chest_raft"))
+        await self.assert_entity_placement_rejected()
+        await self.deliver(self.registry_packet("minecraft:oak_boat"))
+        self.movement.wait_for_position_sync.assert_not_awaited()
+
+        async def change_half_during_sync(*, timeout):
+            await self.deliver(self.block(corner, top))
+
+        self.movement.wait_for_position_sync.side_effect = change_half_during_sync
+        await self.assert_entity_placement_rejected()
+        self.movement.wait_for_position_sync.assert_awaited_once()
+        self.assert_observers_restored()
+
     async def test_open_dry_watercraft_rejects_incomplete_and_obstructed_geometry(self):
         await self.prepare_open_dry_watercraft(item_name="minecraft:spruce_chest_boat")
         x, y, z = SUPPORT
@@ -1002,7 +1061,8 @@ class EntityPlacementTests(_EntityPlacementHarness):
     async def test_open_dry_watercraft_ray_uses_the_transaction_origin_at_both_checks(self):
         await self.prepare_open_dry_watercraft()
         x, y, z = SUPPORT
-        await self.deliver(*(self.block((x + dx, y + dy, z - 5), layer=layer)
+        await self.deliver(self.block((x + 1, y + 1, z + 1), self.smooth_stone_slab("top")),
+                           *(self.block((x + dx, y + dy, z - 5), layer=layer)
                              for dx, dy, layer in product(range(-2, 4), range(-1, 4), (0, 1))))
         center = (x + .5, y + 1, z + .5)
         rounds_out = (4.5, 92.6200001, 3.5708652864253567)
