@@ -245,7 +245,7 @@ def _estimate_tnt_base_damage(
         target = entities.get(target_runtime_id)
         if target is None or not tnt.entity_id or entities._actor_instance(tnt_runtime_id) is None:
             return None
-        if target.actor_type == _PIG:
+        if target.actor_type in (_PIG, _IRON_GOLEM):
             damage = _standing_mob_base_damage(bot, session, target, center, _TNT_STRENGTH)
         elif target.actor_type == _PLAYER:
             damage = _remote_player_tnt_base_damage(bot, session, target, center)

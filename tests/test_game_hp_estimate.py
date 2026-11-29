@@ -553,6 +553,57 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
         await self.apply(b.RemoveActorPacket(entity_id=103))
         self.assertIsNone(estimate())
 
+    async def test_tnt_iron_golem_requires_its_own_current_geometry_and_source(self):
+        b = self.b
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            await self.join(server_version="1.26.66", feet=False)
+        center = (2.95, 220.5, 8.5)
+        source = self.tnt(center, runtime_id=3, unique_id=103)
+        golem = self.adult_mob("iron_golem")
+        center = tuple(getattr(source.pos, axis) for axis in "xyz")
+
+        def estimate():
+            return self.estimate_tnt(3, target_runtime_id=2)
+
+        await self.apply(*self.mob_stage(), source)
+        self.assertIsNone(estimate())
+        await self.apply(self.adult_mob("sheep"))
+        self.assertIsNone(estimate())
+        await self.apply(self.adult_mob("iron_golem", width=0.9))
+        self.assertIsNone(estimate())
+        await self.apply(self.adult_mob("iron_golem", absorption=None))
+        self.assertIsNone(estimate())
+        await self.apply(golem)
+
+        near = estimate()
+        self.assertEqual(near.center, center)
+        self.assertLess(1.0, near.base_damage)
+        self.assertLess(near.base_damage, 2.0)
+        self.assertIsNone(self.estimate(center, 4, target_runtime_id=2, raw=True))
+
+        await self.apply(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(runtime_id=3, new_position_x=2.75)))
+        self.assertEqual(estimate(), TntDamageEstimate((2.75, 220.5, 8.5), 0.0))
+        await self.apply(source)
+        self.assertEqual(estimate(), near)
+
+        await self.apply(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(
+            runtime_id=2, new_position_x=11.5, is_on_ground=True, force_move=True,
+        )))
+        self.assertIsNone(estimate())
+        await self.apply(golem, b.UpdateBlockPacket(pos=b.BlockPos(x=8, y=220, z=8), runtime_id=2781850042, layer=0))
+        self.assertIsNone(estimate())
+        await self.apply(*self.mob_stage())
+        self.assertEqual(estimate(), near)
+
+        await self.apply(b.RemoveActorPacket(entity_id=102))
+        self.assertIsNone(estimate())
+        await self.apply(self.adult_mob("iron_golem", entity_id=202, absorption=None))
+        self.assertIsNone(estimate())
+        await self.apply(self.attributes(actor=2, absorption=0))
+        self.assertEqual(estimate(), near)
+        await self.apply(b.RemoveActorPacket(entity_id=103))
+        self.assertIsNone(estimate())
+
     def remote_player(self, *, entity_id=102):
         b = self.b
         player = UUID(int=entity_id)

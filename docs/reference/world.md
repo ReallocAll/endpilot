@@ -340,15 +340,17 @@ The synchronous query sends no packets and returns an immutable
 Omit `target_runtime_id` or pass your own runtime ID for the local standing
 player. In the vanilla 1.26.66 Overworld on Normal difficulty, a visible
 survival player with an observed ordinary grounded move, standing body and
-observed full-block support can also be the target. An observed standing adult
-temperate pig requires a trusted feet position and observed full-block support.
-For a pig, the distance calculation subtracts half its observed width.
+observed full-block support can also be the target. A visible standing adult
+temperate pig or standing iron golem uses the same target observations as the
+raw explosion query above. The foot distance uses half that mob's observed
+width as its offset. An iron golem uses its own 1.4 by 2.9 block collision box
+to measure exposure, with a distance offset of about 0.7 blocks.
 
-The estimate is independent of gear and remaining health. It uses the
-observed position without projecting entity motion or the future explosion
-center. Read `bot.health` on the affected player's own session for the actual
-health change. A missing or wrong actor, an unsupported pose, unknown required
-terrain, or an unavailable session returns `None`.
+The estimate uses the observed position and calculates damage before
+mitigation. Read the affected entity's observed health, or `bot.health` in the
+affected player's own session, for the actual health change. A missing or wrong
+actor, an unsupported pose, unknown required terrain, or an unavailable session
+returns `None`.
 
 Use `bot.estimate_tnt_damage(tnt_runtime_id)` to estimate the damage the local
 player would take if the TNT exploded at its last observed position. A
@@ -359,10 +361,10 @@ unenchanted equipment and both hands without a shield. It uses the same base
 estimate and ordinary armor reduction on all four difficulties. It returns
 `None` when a required observation is missing or a condition is unsupported.
 
-For a known TNT and supported standing geometry beyond the modeled reach,
-both queries can establish zero damage without mitigation data or terrain
-observations. The mitigated query returns `0.0` in that case. Both queries
-are synchronous and send no packets. The target is always the local player.
+For a known TNT and supported local standing geometry beyond the modeled
+reach, both queries can establish zero damage without mitigation data or
+terrain observations. The mitigated query returns `0.0` in that case. Both
+queries are synchronous and send no packets.
 The observation identifies the primed TNT entity and its position. The
 ignition source and the actual future explosion position are unknown.
 
