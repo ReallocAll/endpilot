@@ -285,11 +285,16 @@ an open protocol 2225 personal inventory, crafting table or ordinary chest.
 Use `button="right"` for a right-click. In a current ordinary brewing stand,
 furnace, smoker or blast furnace in protocol 2225 survival, main inventory
 clicks take or place a stack with the left button and take half rounded up or
-place one with the right button. Left-click also swaps different occupied item
-types between the main slot and cursor. Placement needs an empty slot or a
-compatible stack. In an observed single or paired double
-chest, pass `area="container"` to click a chest slot. The chest layout and
-both participating slots need current server observations.
+place one with the right button. Either button also swaps the entire stacks
+when the cursor and the observed main inventory slot hold different item types.
+For example, in a brewing stand or blast furnace, use
+`await bot.click_window_slot(13, area="inventory", button="right")` to swap
+the two stacks, then left-click the same slot to swap them back. Ordinary
+placement needs an empty slot or a compatible stack.
+
+In an observed single or paired double chest, pass `area="container"` to click
+a chest slot. The chest layout and both participating slots need current
+server observations.
 
 In survival, use `await bot.click_window_slot(1, area="container")` for the
 fuel slot of an observed ordinary furnace, smoker or blast furnace. The

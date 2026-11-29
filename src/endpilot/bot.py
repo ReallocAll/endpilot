@@ -3072,7 +3072,8 @@ class Bot:
 
         In protocol 2225 survival, main inventory also works in a current ordinary
         brewing stand, furnace, smoker or blast furnace with a complete slot layout.
-        Left-click can swap occupied main-inventory and cursor stacks of different item types.
+        Either button swaps the entire stacks when the observed main inventory
+        slot and cursor hold different item types, as in a brewing stand or blast furnace.
 
         Crafting uses native slots 28–31 in a survival inventory window or
         slots 32–40 at a workbench in survival. Armor uses slots 0–3 (head,
