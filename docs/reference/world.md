@@ -53,9 +53,13 @@ that its extra layer is empty. Later observations and eviction leave earlier
 results unchanged.
 
 The table covers the exported collision shapes of selected static vanilla
-blocks, including common full cubes, slabs, stairs, fences, gates, walls and
-beds. Each half of an ordinary bed has one collision box covering the full
-cell horizontally from local Y `0` to `0.5625`. Each straw bed half has the
+blocks, including common full cubes, slabs, stairs, fences, gates, walls,
+beds and all 16 colors of wool carpet. Wool carpet has one box covering the
+full cell horizontally from local Y `0` to `0.0625`. Moss carpet and pale moss
+carpet yield `None`.
+
+Each half of an ordinary bed covers the full cell horizontally from local Y
+`0` to `0.5625`. Each straw bed half has the
 same horizontal bounds and reaches local Y `0.25`. These static boxes
 describe the support surface during a landing.
 An oak fence with only its north connection bit set reaches local Z `0`.

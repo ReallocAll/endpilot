@@ -436,6 +436,7 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
         connected = ((0.375, 0, 0, 0.625, 1.5, 1), (0, 0, 0.375, 1, 1.5, 0.625))
         bed = ((0, 0, 0, 1, 0.5625, 1),)
         straw_bed = ((0, 0, 0, 1, 0.25, 1),)
+        carpet = ((0, 0, 0, 1, 0.0625, 1),)
         cases = (
             (18894, 0xDBF44120, ()),  # Air
             (3317, 2150698529, ((0, 0, 0, 1, 1, 1),)),  # Stone
@@ -456,6 +457,25 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
             (18903, 2268230312, bed),  # Ordinary bed head
             (18866, 1601900097, straw_bed),  # Straw bed foot
             (18868, 1033695406, straw_bed),  # Straw bed head
+            (1207, 0x3DDD8B02, carpet),  # Blue wool carpet
+            (1554, 0x5B783111, carpet),  # Gray
+            (1652, 0x18ACDAFA, carpet),  # Magenta
+            (4133, 0xEA16E373, carpet),  # Brown
+            (6844, 0x2E695A29, carpet),  # Cyan
+            (7397, 0xF0023018, carpet),  # Green
+            (12077, 0x8B8CD78D, carpet),  # Light blue
+            (16235, 0x84AF9EFC, carpet),  # Yellow
+            (16912, 0xD25EE658, carpet),  # Black
+            (18987, 0xE3D2E04F, carpet),  # Lime
+            (19976, 0x4E5F29B2, carpet),  # Orange
+            (20865, 0x570CA146, carpet),  # White
+            (21364, 0xCA8F842E, carpet),  # Red
+            (22176, 0x0F5870AE, carpet),  # Pink
+            (22271, 0x63A826EA, carpet),  # Purple
+            (23889, 0x501E8042, carpet),  # Light gray
+            (1936, 0x43B76168, None),  # Moss carpet
+            (17500, 0xBF63BBB0, None),  # Pale moss carpet
+            (17501, 0xFE4A6EFB, None),  # Pale moss carpet, upper
             (7400, 650702320, None),  # Door
             (4127, 1899755433, None),  # Piston
             (14586, 3651099133, None),  # Moving block

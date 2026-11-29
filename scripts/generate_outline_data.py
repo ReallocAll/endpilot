@@ -17,6 +17,11 @@ _DYNAMIC = {
 }
 _AIR, _UNRESOLVED, _UNRESOLVED_OVERHANG = range(3)
 _UNIT_COLLISION = [[0, 0, 0, 1, 1, 1]]
+_WOOL_CARPET_COLLISION = [[0, 0, 0, 1, 0.0625, 1]]
+_WOOL_CARPETS = frozenset(f"{color}_carpet" for color in (
+    "black", "blue", "brown", "cyan", "gray", "green", "light_blue", "light_gray",
+    "lime", "magenta", "orange", "pink", "purple", "red", "white", "yellow",
+))
 _SOLID_BLOCKS = frozenset("""
     amethyst_block andesite barrier bedrock blackstone brick_block calcite chiseled_deepslate chiseled_nether_bricks
     chiseled_polished_blackstone chiseled_quartz_block chiseled_red_sandstone chiseled_sandstone
@@ -46,6 +51,9 @@ def collision_shape(row):
     if name in _SOLID_BLOCKS or name.endswith(_SOLID_FAMILIES):
         if row["collision_shapes"] != _UNIT_COLLISION:
             raise ValueError(f"expected full collision geometry for {row['name']}")
+    elif name in _WOOL_CARPETS:
+        if row["states"] != "{}" or row["collision_shapes"] != _WOOL_CARPET_COLLISION:
+            raise ValueError(f"unexpected wool carpet state or collision geometry for {row['name']}")
     elif name not in ("air", "fence_gate", "bed", "straw_bed") and not name.endswith(_COLLISION_FAMILIES):
         return None
     shape = tuple(tuple(box) for box in row["collision_shapes"])
