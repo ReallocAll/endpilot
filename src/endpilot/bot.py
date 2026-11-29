@@ -3169,7 +3169,7 @@ class Bot:
 
     async def mine_block(
         self, position: tuple[int, int, int], *, face: int | None = 1, timeout: float = 15,
-        replace_current: bool = False,
+        replace_current: bool = False, allow_source_water: bool = False,
     ) -> BlockUpdate:
         """Mine until a server block update.
 
@@ -3177,10 +3177,15 @@ class Bot:
         Raise MiningFaceUnavailable if automatic selection cannot submit START.
         Pass replace_current=True to take over an active break after its release.
         Raise MiningAborted if a stop or replacement wins before the matching update.
+        Pass allow_source_water=True to also accept same-cell primary-layer source
+        water for the verified initial states in a vanilla protocol 2225 hashed world.
         """
         if self._blocks is None:
             raise RuntimeError("player has not joined")
-        return await self._blocks.mine_block(position, face=face, timeout=timeout, replace_current=replace_current)
+        return await self._blocks.mine_block(
+            position, face=face, timeout=timeout, replace_current=replace_current,
+            allow_source_water=allow_source_water,
+        )
 
     async def collect_block(
         self, position: tuple[int, int, int], *, ticks: int = 160,

@@ -17,6 +17,7 @@ from endpilot.movement import Movement
 
 from test_blocks import PacketStream
 from test_harvest import DIAMOND_ORE
+from test_subchunks import solid_sub_chunk
 
 
 TARGET = (8, 100, 8)
@@ -27,6 +28,11 @@ BOTTOM_OAK_SLAB = 2747170404
 EDGE_EYE = (3.679967880249023, 100.62001037597656, 9.80350399017334)
 EDGE_POINT = (8, 100.25, 8.75)
 EDGE_SCREEN = (5, 100, 9)
+KELP = 3657091594
+OLDER_KELP = 3595616771
+WATER_SOURCE = 1211861802
+FLOWING_WATER = 62776960
+ICE = 107547877
 
 
 class MiningFaceTests(unittest.IsolatedAsyncioTestCase):
@@ -87,6 +93,56 @@ class MiningFaceTests(unittest.IsolatedAsyncioTestCase):
                     self.block((action.pos.x, action.pos.y, action.pos.z), HASHED_AIR_RUNTIME_ID)
 
         self.stream.send = accept
+
+    def capture_mining_starts(self):
+        starts = asyncio.Queue()
+        send = self.stream.send
+
+        async def capture(packet):
+            await send(packet)
+            for action in packet.player_block_actions or ():
+                if action.player_action_type.name == "START_DESTROY_BLOCK":
+                    starts.put_nowait((action.pos.x, action.pos.y, action.pos.z))
+
+        self.stream.send = capture
+        return starts
+
+    def publish_mining_column(self, x):
+        b = self.b
+        self.emit(b.NetworkChunkPublisherUpdatePacket(position=b.BlockPos(x=x, y=100, z=8), radius=15))
+
+    def replace_and_restore_mining_target(self, kind):
+        if kind == "unload":
+            self.publish_mining_column(1000)
+            self.assertIsNone(self.bot.observed_block(TARGET))
+            self.publish_mining_column(8)
+            self.block(TARGET, KELP)
+            return
+
+        b = self.b
+        sections = [solid_sub_chunk(runtime_id) for runtime_id in (OLDER_KELP, KELP)]
+        if kind == "subchunk":
+            packet = b.SubChunkPacket(
+                dimension_type=0, center_pos=b.SubChunkPos(x=0, y=6, z=0),
+                sub_chunk_data=[b.SubChunkPacket.SubChunkPacketData(
+                    sub_chunk_pos_offset=b.SubChunkPacket.SubChunkPosOffset(x=0, y=0, z=0),
+                    result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS, serialized_sub_chunk=data,
+                ) for data in sections],
+            )
+        else:
+            packet = b.LevelChunkPacket(
+                pos=b.ChunkPos(x=0, z=0), dimension_id=0, sub_chunks_count=len(sections),
+                serialized_chunk=b"".join(sections),
+            )
+        received = []
+        remove = self.bot.subscribe_column_coverage(
+            lambda _: received.append(self.bot.observed_block(TARGET).runtime_id),
+        )
+        try:
+            self.emit(packet)
+            self.assertEqual(received, [OLDER_KELP])
+        finally:
+            remove()
 
     def enable_preflight(self):
         b = self.b
@@ -427,6 +483,179 @@ class MiningFaceTests(unittest.IsolatedAsyncioTestCase):
             await self.bot.mine_block(TARGET, **options)
             action, = self.stream.sent[sent].player_block_actions
             self.assertEqual((action.facing, self.bot.rotation), (facing, (10, 15)))
+
+    async def test_source_water_receipt_ignores_other_position_and_extra_layer(self):
+        self.scene()
+        self.block(TARGET, ICE)
+        starts = self.capture_mining_starts()
+        events = []
+        self.addCleanup(self.bot.subscribe_mining_events(events.append))
+        mining = asyncio.create_task(self.bot.mine_block(TARGET, face=None, allow_source_water=True))
+        self.assertEqual(await asyncio.wait_for(starts.get(), 1), TARGET)
+        self.block(WALL, WATER_SOURCE)
+        self.block(TARGET, WATER_SOURCE, layer=1)
+        self.assertEqual((await asyncio.wait((mining,), timeout=0.01))[0], set())
+        self.block(TARGET, WATER_SOURCE)
+        self.assertEqual(await mining, BlockUpdate(TARGET, WATER_SOURCE, 0))
+        self.assertEqual(events, [])
+        self.assertEqual([[action.player_action_type.name for action in packet.player_block_actions]
+                          for packet in self.stream.sent],
+                         [["START_DESTROY_BLOCK"], ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"]])
+
+    async def test_source_water_intermediate_replacement_keeps_air_completion(self):
+        self.scene()
+        starts = self.capture_mining_starts()
+        events = []
+        self.addCleanup(self.bot.subscribe_mining_events(events.append))
+        b = self.b
+        pos = b.BlockPos(x=TARGET[0], y=TARGET[1], z=TARGET[2])
+        def sparse_batch(*runtime_ids):
+            self.emit(b.UpdateSubChunkBlocksPacket(
+                sub_chunk_block_position=pos, blocks_changed=b.UpdateSubChunkBlocksChangedInfo(standards=[
+                    b.UpdateSubChunkNetworkBlockInfo(pos=pos, runtime_id=runtime_id)
+                    for runtime_id in runtime_ids
+                ]),
+            ))
+        for original, change in (
+            (OLDER_KELP, lambda: None),  # An initially ineligible state.
+            (KELP, lambda: self.block(TARGET, OLDER_KELP)),
+            (KELP, lambda: self.block(TARGET, FLOWING_WATER)),
+            (KELP, lambda: sparse_batch(OLDER_KELP, KELP)),
+            (KELP, lambda: sparse_batch(WATER_SOURCE)),  # Batch water cannot become a direct receipt.
+            (KELP, self.air),  # A newly observed complete section replaces the target.
+        ):
+            with self.subTest(original=original, change=change):
+                self.block(TARGET, original)
+                mining = asyncio.create_task(self.bot.mine_block(TARGET, face=4, allow_source_water=True))
+                self.assertEqual(await asyncio.wait_for(starts.get(), 1), TARGET)
+                change()
+                self.block(TARGET, WATER_SOURCE)
+                self.block(TARGET, HASHED_AIR_RUNTIME_ID)
+                self.assertEqual(await mining, BlockUpdate(TARGET, HASHED_AIR_RUNTIME_ID, 0))
+        self.assertEqual([event.kind for event in events], ["completed"] * 6)
+
+    async def test_source_water_queue_cannot_reuse_a_receipt_after_replant(self):
+        self.scene()
+        self.block(TARGET, KELP)
+        starts = self.capture_mining_starts()
+
+        def mine():
+            return asyncio.create_task(self.bot.mine_block(TARGET, face=4, allow_source_water=True))
+
+        first = mine()
+        self.assertEqual(await asyncio.wait_for(starts.get(), 1), TARGET)
+        queued = mine()
+        await asyncio.sleep(0)
+        self.block(TARGET, WATER_SOURCE)
+        self.block(TARGET, KELP)
+        self.assertEqual(await first, BlockUpdate(TARGET, WATER_SOURCE, 0))
+        with self.assertRaisesRegex(ValueError, "target changed before START"):
+            await queued
+        self.assertTrue(starts.empty())
+
+        replanted = mine()
+        self.assertEqual(await asyncio.wait_for(starts.get(), 1), TARGET)
+        self.block(TARGET, WATER_SOURCE)
+        self.assertEqual(await replanted, BlockUpdate(TARGET, WATER_SOURCE, 0))
+
+    async def test_source_water_queue_rejects_complete_replacement_restored_before_start(self):
+        self.eye()
+        for kind in ("subchunk", "inline_column", "unload"):
+            with self.subTest(kind=kind):
+                frames = len(self.stream.sent)
+                self.publish_mining_column(1000)
+                self.publish_mining_column(8)
+                self.block(TARGET, KELP)
+                async with self.blocks._mining_lock:
+                    queued = asyncio.create_task(self.bot.mine_block(
+                        TARGET, face=4, timeout=2, allow_source_water=True,
+                    ))
+                    await asyncio.sleep(0)
+                    self.replace_and_restore_mining_target(kind)
+                    self.assertEqual(self.bot.observed_block(TARGET).runtime_id, KELP)
+                with self.assertRaisesRegex(ValueError, "target changed before START"):
+                    await queued
+                self.assertEqual(len(self.stream.sent), frames)
+
+    async def test_source_water_after_complete_replacement_restored_only_accepts_air(self):
+        self.eye()
+        starts = self.capture_mining_starts()
+        for kind in ("subchunk", "inline_column", "unload"):
+            with self.subTest(kind=kind):
+                self.publish_mining_column(1000)
+                self.publish_mining_column(8)
+                self.block(TARGET, KELP)
+                mining = asyncio.create_task(self.bot.mine_block(TARGET, face=4, allow_source_water=True))
+                self.assertEqual(await asyncio.wait_for(starts.get(), 1), TARGET)
+                self.replace_and_restore_mining_target(kind)
+                self.assertEqual(self.bot.observed_block(TARGET).runtime_id, KELP)
+                self.block(TARGET, WATER_SOURCE)
+                self.block(TARGET, HASHED_AIR_RUNTIME_ID)
+                self.assertEqual(await mining, BlockUpdate(TARGET, HASHED_AIR_RUNTIME_ID, 0))
+
+    async def test_source_water_target_rechecked_at_start_write(self):
+        self.scene()
+        send_input = self.movement._send_input
+
+        async def replace_before_commit(*args, **kwargs):
+            self.block(TARGET, WATER_SOURCE)
+            return await send_input(*args, **kwargs)
+
+        for face, error, message in ((4, ValueError, "target changed before START"),
+                                     (None, MiningFaceUnavailable, "target_changed")):
+            with self.subTest(face=face):
+                self.block(TARGET, ICE)
+                await self.bot.set_rotation(13, 28)
+                with patch.object(self.movement, "_send_input", side_effect=replace_before_commit):
+                    with self.assertRaisesRegex(error, message):
+                        await self.bot.mine_block(TARGET, face=face, allow_source_water=True)
+                self.assertEqual(self.stream.sent, [])
+                self.assertIsNone(self.bot.mining_target)
+
+    async def test_source_water_requires_verified_hashed_world_before_input(self):
+        self.scene()
+        self.block(TARGET, ICE)
+        for field, unsupported in (("_protocol", 2193), ("_custom_blocks", True), ("hashed_runtime_ids", False)):
+            with self.subTest(field=field), patch.object(self.blocks, field, unsupported):
+                with self.assertRaisesRegex(ValueError, "verified protocol 2225 hashed"):
+                    await self.bot.mine_block(TARGET, allow_source_water=True)
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_source_water_cannot_complete_across_dimension_epoch(self):
+        self.scene()
+        self.block(TARGET, KELP)
+        starts = self.capture_mining_starts()
+        mining = asyncio.create_task(self.bot.mine_block(TARGET, face=4, allow_source_water=True))
+        self.assertEqual(await asyncio.wait_for(starts.get(), 1), TARGET)
+        self.emit(self.b.ChangeDimensionPacket(dimension_id=1))
+        self.emit(self.b.ChangeDimensionPacket(dimension_id=0))
+        self.block(TARGET, WATER_SOURCE)
+        with self.assertRaisesRegex(RuntimeError, "world changed"):
+            await mining
+        self.assertEqual(len(self.stream.sent), 1)
+
+    async def test_source_water_release_failure_surfaces_without_false_abort_event(self):
+        self.scene()
+        self.block(TARGET, KELP)
+        starts = self.capture_mining_starts()
+        send = self.stream.send
+
+        async def fail_on_release(packet):
+            if any(action.player_action_type.name == "STOP_DESTROY_BLOCK"
+                   for action in packet.player_block_actions or ()):
+                raise OSError("release failed")
+            await send(packet)
+
+        self.stream.send = fail_on_release
+        events = []
+        self.addCleanup(self.bot.subscribe_mining_events(events.append))
+        mining = asyncio.create_task(self.bot.mine_block(TARGET, face=4, allow_source_water=True))
+        self.assertEqual(await asyncio.wait_for(starts.get(), 1), TARGET)
+        self.block(TARGET, WATER_SOURCE)
+        with self.assertRaisesRegex(OSError, "release failed"):
+            await mining
+        self.assertEqual(events, [])
+        self.assertEqual(len(self.stream.sent), 1)
 
     async def test_phased_mining_sends_a_reachable_edge_with_the_callers_aim(self):
         x, y, z = EDGE_EYE

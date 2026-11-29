@@ -31,6 +31,14 @@ HASHED_AIR_RUNTIME_ID = 0xDBF44120
 # Reserved network ID for the minecraft:unknown placeholder.
 HASHED_UNKNOWN_RUNTIME_ID = 0xFFFFFFFE
 _SOURCE_WATER_HASH = 0x483B8B2A
+# Exact initial states verified to break into primary-layer source water on 2225.
+_SOURCE_WATER_MINING_TARGETS = frozenset({
+    3657091594,  # Kelp, kelp_age=0.
+    107547877,   # Ice.
+    909589632,   # Frosted ice, age=0.
+    845428104,   # Sea pickle, cluster_count=0, dead_bit=0.
+    274823543,   # Seagrass, sea_grass_type=default.
+})
 FACE_OFFSETS = {0: (0, -1, 0), 1: (0, 1, 0), 2: (0, 0, -1),
                 3: (0, 0, 1), 4: (-1, 0, 0), 5: (1, 0, 0)}
 _ORDINARY_MINING_REACH = 4.5
@@ -284,6 +292,20 @@ class _MiningOperation:
     stop_release: asyncio.Task | None = None
 
 
+@dataclass(slots=True, eq=False)
+class _SourceWaterMining:
+    before: BlockObservation
+    automatic_face: bool
+    changed: bool = False
+    receipt: RawPacket | None = None
+
+    def observe(self, runtime_id: int | None, *, direct_update: RawPacket | None = None) -> None:
+        if not self.changed and runtime_id != self.before.runtime_id:
+            self.changed = True
+            if runtime_id == _SOURCE_WATER_HASH:
+                self.receipt = direct_update
+
+
 @dataclass(frozen=True, slots=True)
 class BlockMatch:
     """An observed block in a search snapshot, with its name when known."""
@@ -385,6 +407,7 @@ class Blocks:
         self._mining_operation: _MiningOperation | None = None
         self._mining_attempt: _MiningAttempt | None = None
         self._mining_observers: dict[object, Callable[[MiningEvent], None]] = {}
+        self._source_water_targets: dict[tuple[int, int, int], set[_SourceWaterMining]] = {}
         self._published_bounds: tuple[int, int, int, int] | None = None
         self._dimension_definitions: dict[int, DimensionBounds] = {}
         self._replayed_dimension_data: deque[tuple[RawPacket, tuple[DimensionBounds, ...]]] = deque()
@@ -524,7 +547,7 @@ class Blocks:
                     self._applied_block_entity = (raw, self.dimension_id, pos, root)
         elif raw.packet_id == b.UpdateBlockPacket.ID:
             packet = self.packets.protocol.decode(raw)
-            self._apply_update(packet, int(packet.layer))
+            self._apply_update(packet, int(packet.layer), direct_update=raw)
         elif raw.packet_id == b.UpdateSubChunkBlocksPacket.ID:
             packet = self.packets.protocol.decode(raw)
             for layer, changes in enumerate((packet.blocks_changed.standards, packet.blocks_changed.extras)):
@@ -720,7 +743,7 @@ class Blocks:
                     "message": "world observer failed", "exception": error, "callback": callback,
                 })
 
-    def _apply_update(self, change, layer: int) -> None:
+    def _apply_update(self, change, layer: int, *, direct_update: RawPacket | None = None) -> None:
         position = (int(change.pos.x), int(change.pos.y), int(change.pos.z))
         if not self._column_is_published(position[0] >> 4, position[2] >> 4):
             return
@@ -731,6 +754,9 @@ class Blocks:
         if storage is not None and storage.accepting:
             storage.sparse(self.dimension_id, position, layer, self._terrain_encoder, runtime_id)
         if layer == 0:
+            if self._source_water_targets:
+                for water in self._source_water_targets.get(position, ()):
+                    water.observe(runtime_id, direct_update=direct_update)
             self._observe_mining_air(position)
             self._set_block_entity(position, None)
         if self._block_observers:
@@ -743,6 +769,14 @@ class Blocks:
         for pos in tuple(self._updates):
             if (pos[0] >> 4, pos[1] >> 4, pos[2] >> 4) == key:
                 del self._updates[pos]
+        # A packet can apply multiple descriptions of the same section.
+        for position, watches in self._source_water_targets.items():
+            x, y, z = position
+            if (x >> 4, y >> 4, z >> 4) == key:
+                current = self.observed_block(position)
+                runtime_id = None if current is None else current.runtime_id
+                for water in watches:
+                    water.observe(runtime_id)
         storage = self._terrain_storage
         if storage is not None and storage.accepting:
             storage.full(self.dimension_id, key, self._terrain_encoder, chunk)
@@ -850,6 +884,10 @@ class Blocks:
                               tuple(sorted(state.requested)), tuple(sorted(state.received)))
 
     def _invalidate_columns(self, dimension_id, failure, invalidated) -> None:
+        for (x, _, z), watches in self._source_water_targets.items():
+            if invalidated((x >> 4, z >> 4)):
+                for water in watches:
+                    water.observe(None)
         for column, waiters in tuple(self._column_waiters.items()):
             if invalidated(column):
                 for _, future in waiters:
@@ -2576,9 +2614,21 @@ class Blocks:
                 attempt.expiry = asyncio.get_running_loop().call_later(_CREATIVE_MINING_OBSERVATION_TIMEOUT, expire)
             return tick
 
+    def _watch_source_water_target(self, water: _SourceWaterMining) -> Callable[[], None]:
+        position = water.before.position
+        targets = self._source_water_targets.setdefault(position, set())
+        targets.add(water)
+
+        def unsubscribe():
+            targets.remove(water)
+            if not targets:
+                del self._source_water_targets[position]
+
+        return unsubscribe
+
     async def mine_block(
         self, position: tuple[int, int, int], *, face: int | None = 1, timeout: float = 15,
-        replace_current: bool = False,
+        replace_current: bool = False, allow_source_water: bool = False,
         before_start: Callable[[], None] | None = None,
         _prepare_start: Callable[[], None] | None = None,
         _accept_update: Callable[[BlockUpdate], bool] | None = None,
@@ -2587,12 +2637,18 @@ class Blocks:
 
         On hashed-runtime-ID worlds, require an air update. Palette-ID worlds
         return the first matching update; callers must interpret its runtime ID.
+        Opt in to source-water receipts for verified 2225 hashed states.
         One deadline covers acquiring ownership, starting, and observing the break.
         A timed-out or cancelled break that already started is aborted.
         An explicit stop or replacement raises MiningAborted.
         """
         epoch = self._mining_epoch
+        if allow_source_water and (self._protocol != 2225 or self._custom_blocks or not self.hashed_runtime_ids):
+            raise ValueError("source-water mining requires the verified protocol 2225 hashed block palette")
         prepare_start = _prepare_start
+        automatic_face = face is None
+        water = None
+        unsubscribe = None
         async with asyncio.timeout(timeout) as budget:
             def check_start():
                 self._check_mining_epoch(epoch)
@@ -2646,24 +2702,38 @@ class Blocks:
 
                 prepare_start = prepare_replacement_start
 
-            if replace_current:
-                check_start()
-                await self._acquire_mining_replacement(epoch)
-            else:
-                await self._mining_lock.acquire()
+            if allow_source_water:
+                position = _mining_position(position)
+                original = self.observed_block(position)
+                if original is not None and original.runtime_id in _SOURCE_WATER_MINING_TARGETS:
+                    water = _SourceWaterMining(original, automatic_face)
+                    unsubscribe = self._watch_source_water_target(water)
+
+            try:
+                if replace_current:
+                    check_start()
+                    await self._acquire_mining_replacement(epoch)
+                else:
+                    await self._mining_lock.acquire()
+            except BaseException:
+                if unsubscribe is not None:
+                    unsubscribe()
+                raise
         try:
             self._check_mining_epoch(epoch)
             loop = asyncio.get_running_loop()
             operation = _MiningOperation(epoch, loop.create_future(), loop.create_future())
             self._mining_operation = operation
             return await self._mine_observed(
-                position, face, budget.when(), before_start, operation, prepare_start, _accept_update,
+                position, face, budget.when(), before_start, operation, prepare_start, _accept_update, water,
             )
         finally:
+            if unsubscribe is not None:
+                unsubscribe()
             self._finish_mining_turn()
 
     async def _mine_observed(self, position, face, deadline, before_start, operation, prepare_start,
-                             accept_update) -> BlockUpdate:
+                             accept_update, water: _SourceWaterMining | None) -> BlockUpdate:
         b = self.packets.protocol.binding
         target = MiningTarget(position, face)
         loop = asyncio.get_running_loop()
@@ -2671,10 +2741,22 @@ class Blocks:
         owner = asyncio.current_task()
         initial_cancellations = owner.cancelling()
 
+        def check_water_target():
+            current = self.observed_block(position)
+            if not water.changed and current == water.before:
+                return
+            if water.automatic_face:
+                if current is None or current.runtime_id == HASHED_UNKNOWN_RUNTIME_ID:
+                    raise MiningFaceUnavailable("unknown")
+                raise MiningFaceUnavailable("target_changed")
+            raise ValueError("mining target changed before START")
+
         def start():
             check_interruption()
             if deadline is not None and loop.time() >= deadline:
                 raise TimeoutError("mining timed out before submitting START")
+            if water is not None:
+                check_water_target()
             if before_start is not None:
                 before_start()
 
@@ -2696,6 +2778,11 @@ class Blocks:
                 accepted = not self.hashed_runtime_ids or runtime_id == HASHED_AIR_RUNTIME_ID
             else:
                 accepted = accept_update(BlockUpdate(position, runtime_id, 0))
+            if (water is not None and water.receipt is raw and self._mining_attempt is operation.attempt
+                    and self._mining_epoch == epoch):
+                # This receipt settles the call without publishing an air completion or an abort.
+                self._end_mining_attempt()
+                accepted = True
             if accepted:
                 # Settle the race in the packet observer, before a waiting task wakes.
                 operation.accepts_stop = False
@@ -2714,6 +2801,8 @@ class Blocks:
 
         def prepare():
             check_interruption()
+            if water is not None and water.automatic_face:
+                check_water_target()
             if prepare_start is not None:
                 prepare_start()
 

@@ -55,6 +55,20 @@ starting the break if no face can be confirmed. Omit `face` to use the
 default top face (`1`), or pass the face explicitly. A completed action
 returns the observed `BlockUpdate`.
 
+On protocol 2225 with the verified vanilla hashed palette,
+`await bot.mine_block(position, allow_source_water=True)` can also return a
+main-layer source-water update at the target after its own START. This applies
+to observed kelp (`kelp_age=0`), ice, frosted ice (`age=0`), a live sea pickle
+(`cluster_count=0`, `dead_bit=0`), and seagrass (`sea_grass_type=default`).
+If the original state changes or becomes unobserved before START, the call
+raises `MiningFaceUnavailable` for automatic face selection or `ValueError`
+for an explicit face. An intervening change to another state disqualifies
+a later source-water receipt. The receipt certifies the observed state transition.
+It can come from any player or world action and requires no pickup.
+Completed mining events still require main-layer air.
+Other hashed states use the usual air receipt. Unsupported protocol versions
+and block palettes raise `ValueError` before any mining input for this option.
+
 `await bot.mine_block(position, replace_current=True)` can take over an active
 whole-block mining call. The new call first checks the observed non-air target,
 its reach and face, and whether the player can send input. It waits for the
@@ -166,8 +180,8 @@ On protocol 2225 with hashed block states, `collect_block` and `collect_targets`
 can collect observed kelp with `kelp_age=0` when the same cell becomes
 main-layer source water. The SDK still requires a matching kelp drop, pickup
 by this player, and a confirmed main-inventory gain before reporting `collected`.
-In this case `block_after` describes the water. `mine_block` on a hashed world
-and completed mining events still require observed main-layer air.
+In this case `block_after` describes the water. By default, `mine_block` on a
+hashed world requires observed main-layer air.
 
 Pass a fresh `CollectionTargetQueue` as `additions` to append targets while
 `collect_targets` is active. Call `additions.extend(positions)` synchronously
