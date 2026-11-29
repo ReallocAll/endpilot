@@ -133,6 +133,58 @@ class CreativeArmorReplaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.bot.armor_slots[slot].id, entry.item.item_id)
                 await self.deliver(self.item_slot("ARMOR", slot, None))
 
+    async def test_carved_pumpkin_uses_one_empty_head_equip_with_a_full_inventory(self):
+        item_id = -155
+        await self.join(self.mode.CREATIVE, self.catalog(item_id, data=bytes(10)),
+                        self.registry(item_id, "minecraft:carved_pumpkin"))
+        b = self.b
+        occupied = [self.item_slot("INVENTORY", index, 100 + index).item for index in range(36)]
+        await self.deliver(self.open(), self.item_slot("ARMOR", 0, None), self.armor(81, slot=1),
+                           b.InventoryContentPacket(inventory_id=b.ContainerID.INVENTORY, slots=occupied))
+        main = self.bot.inventory_slots
+        entry, = self.bot.creative_catalog.entries
+        pending = self.start(self.bot.equip_creative_armor(entry, 0, replace=True))
+        request = await self.request()
+        craft, place = request.actions
+        self.assertIsInstance(craft, b.ItemStackRequestCereal.CraftCreativeActionData)
+        self.assertIsInstance(place, b.ItemStackRequestCereal.PlaceActionData)
+        self.assertEqual((craft.creative_item_net_id, craft.num_crafts, place.amount), (entry.net_id, 1, 1))
+        self.assertEqual((int(place.source.full_container_name.name), place.source.slot, place.source.net_id_variant),
+                         (60, 50, request.client_request_id.raw_id))
+        self.assertEqual((int(place.destination.full_container_name.name), place.destination.slot,
+                          place.destination.net_id_variant), (6, 0, 0))
+        await self.deliver(self.success(request, net_id=82))
+        result = await pending
+        self.assertEqual((result.result.name, result.client_request_id), ("SUCCESS", request.client_request_id))
+        head = self.bot.armor_slots[0]
+        self.assertEqual((head.id, head.stack_size, head.net_id_variant), (item_id, 1, 82))
+        self.assertEqual(self.bot.inventory_slots, main)
+        self.assertEqual(self.bot.armor_slots[1].net_id_variant, 81)
+        self.assertTrue(self.transport.sent.empty())
+
+    async def test_carved_pumpkin_admission_rejects_other_slots_and_occupied_or_unknown_head(self):
+        item_id = -155
+        await self.join(self.mode.CREATIVE, self.catalog(item_id), self.registry(item_id, "minecraft:carved_pumpkin"))
+        b = self.b
+        await self.deliver(self.open(), *(self.item_slot("ARMOR", slot, None) for slot in range(4)))
+        pumpkin, = self.bot.creative_catalog.entries
+        for slot in (1, 2, 3):
+            with self.subTest(slot=slot), self.assertRaisesRegex(ValueError, "not supported"):
+                await self.bot.equip_creative_armor(pumpkin, slot, replace=True)
+        for observed in (self.armor(80), self.armor(82, item_id=item_id),
+                         b.InventoryContentPacket(inventory_id=b.ContainerID.ARMOR, slots=[])):
+            await self.deliver(observed)
+            for replacing in (False, True):
+                with self.subTest(observed=observed, replace=replacing), self.assertRaisesRegex(ValueError, "not supported"):
+                    await self.bot.equip_creative_armor(pumpkin, 0, replace=replacing)
+        await self.deliver(self.item_slot("ARMOR", 0, None))
+        for alias in ("minecraft:pumpkin", "minecraft:lit_pumpkin", "custom:carved_pumpkin", "minecraft:stone"):
+            await self.deliver(self.registry(item_id, alias))
+            entry, = self.bot.creative_catalog.entries
+            with self.subTest(alias=alias), self.assertRaisesRegex(ValueError, "not supported"):
+                await self.bot.equip_creative_armor(entry, 0)
+        self.assertTrue(self.transport.sent.empty())
+
     async def test_occupied_requires_explicit_opt_in_and_a_known_single_stack(self):
         entry = await self.ready()
         for options in ({}, {"replace": False}, {"replace": 1}):

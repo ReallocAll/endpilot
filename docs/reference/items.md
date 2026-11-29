@@ -652,7 +652,9 @@ empty input. Both actions require the current personal inventory window.
 directly in its observed empty armor slot, including with a full main
 inventory. Use 0 for head, 1 for chest, 2 for legs, or 3 for feet. On
 protocol 2225 the method accepts the supported vanilla player armor for the
-selected slot, including elytra in the chest slot.
+selected slot, including elytra in the chest slot. You can also pass the
+current catalog entry named `minecraft:carved_pumpkin` to equip a carved
+pumpkin in a confirmed empty head slot.
 
 On protocol 2225, `await bot.equip_creative_armor(helmet, 0, replace=True)`
 authorizes destruction of the single observed item in the target armor slot.

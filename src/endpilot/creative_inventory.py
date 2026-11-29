@@ -486,14 +486,16 @@ class CreativeInventory:
         item = self._entry(entry)
         modern = self._packets.protocol.number == 2225
         name = item.name
+        empty = self._armor_empty(slot)
         if modern:
             supported = (self._item_names.get(item.item_id) == name
-                         and (_normal_armor_fits_slot(name, slot) or (slot == 1 and name == "minecraft:elytra")))
+                         and (_normal_armor_fits_slot(name, slot)
+                              or (slot == 1 and name == "minecraft:elytra")
+                              or (slot == 0 and empty and name == "minecraft:carved_pumpkin")))
         else:
             supported = name == _IRON_ARMOR_ITEMS[slot]
         if not supported:
             raise ValueError("creative catalog item is not supported in the selected armor slot")
-        empty = self._armor_empty(slot)
         replacing = modern and replace and not empty
         inventory = self._inventory
         expected = None
