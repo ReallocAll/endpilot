@@ -30,6 +30,25 @@ block name yields `None` unless it has a separately verified exclusion. Use
 `mining_face(position)` for geometric status. The server decides whether the
 attempt completes and produces drops.
 
+`bot.estimate_mining_ticks(position)` returns the nominal break ticks for the
+confirmed main-hand stack or bare hand. It reads the current dimension's
+observed primary block without sending packets, changing the aim, or changing
+the held mining target. The query uses exact states observed to break in
+vanilla protocol 2225 and a dry, stationary, grounded survival stance with no
+observed status effects. It supports unenchanted tools from the measured
+catalog and applicable Efficiency I–V. Missing observations, unsupported
+equipment or effects, and unknown harvest eligibility yield `None`.
+After the server reports nonzero motion for the local player, estimates resume with
+a fresh grounded correction that reports zero movement and matches the
+current observed position.
+
+The estimate divides hardness times 30 by effective speed when the tool
+qualifies and uses 100 when it can break the block without qualifying. It
+rounds the unquantized value up to at least one tick. For example, an iron axe
+on the verified oak log state takes 10 nominal ticks. Use `can_mine_block`
+for reach and aim. Server completion events and network elapsed time are
+separate observations.
+
 `await bot.mine_block(position, face=None)` selects an observed reachable
 face and aims without moving. It raises `MiningFaceUnavailable` before
 starting the break if no face can be confirmed. Omit `face` to use the

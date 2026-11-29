@@ -698,6 +698,7 @@ class Bot:
         self._entities.start()
         for raw in session.entity_packets:
             self._entities._on_packet(raw, startup=True)
+            self._harvest_tools._observe_mining_motion(raw)
         session.entity_packets.clear()
         self._fishing = Fishing(self._entities, self._item_use, session.item_names, session.player_unique_id)
         self._blocks.start(
@@ -717,6 +718,7 @@ class Bot:
             return  # The caller reports the invalidated join.
         session.packets.subscribe_reader_end(session._dimensions.close)
         self._movement.start(_before_dispatch=session._receive_dimension_packet)
+        self._harvest_tools.start()
 
     @property
     def active_dimension_change(self) -> DimensionTransition | None:
@@ -2936,6 +2938,20 @@ class Bot:
             return None
         return blocks.can_mine_block(position)
 
+    def estimate_mining_ticks(self, position: tuple[int, int, int]) -> int | None:
+        """Estimate nominal break ticks for the current hand and observed block.
+
+        Uses supported vanilla protocol 2225 states and dry, grounded,
+        stationary survival with no observed effects. Unknown conditions
+        yield None. The query sends no packets and preserves the current aim.
+        Server completion ticks and network latency are separate observations.
+        """
+        position = _mining_position(position)
+        tools, session = self._harvest_tools, self._session_end_state
+        if tools is None or session is None or session.result is not None:
+            return None
+        return tools.estimate_mining_ticks(position)
+
     def subscribe_mining_events(self, callback: Callable[[MiningEvent], None]) -> Callable[[], None]:
         """Observe mining outcomes on this session's event loop and return an unsubscribe callback.
 
@@ -4564,8 +4580,9 @@ class Bot:
         titles, self._titles = self._titles, None
         boss_bars, self._boss_bars = self._boss_bars, None
         forms, self._forms = self._forms, None
-        self._harvest_tools = None
+        harvest_tools, self._harvest_tools = self._harvest_tools, None
         close_component(collector)
+        close_component(harvest_tools)
         signs, self._signs = self._signs, None
         for component in (signs, boss_bars, forms, beds, blocks, creative, enchanting, containers, chat, titles):
             close_component(component)

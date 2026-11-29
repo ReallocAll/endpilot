@@ -43,7 +43,7 @@ def enchantment_data(binding, level, *, enchantment=None):
 
 
 class HarvestTests(unittest.IsolatedAsyncioTestCase):
-    async def connect(self, *, protocol=2225, hashed=True, custom=False, native_writes=False):
+    async def connect(self, *, protocol=2225, hashed=True, custom=False, native_writes=False, initial_entity_packets=()):
         bot = Bot("HarvestTest", protocol=protocol)
         self.stream = PacketStream(bot.protocol)
         self.stream._reader_task = None
@@ -55,6 +55,7 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
             self.stream.send = PacketConnection(wire, bot.protocol, settings).send
         session = JoinSession(self.stream, bot.identity, "127.0.0.1")
         session.player_id = session.player_unique_id = 1
+        session.entity_packets.extend(initial_entity_packets)
         session.block_network_ids_are_hashes = hashed
         session.has_custom_blocks = custom
         # Use different session IDs and give the catalog's iron ID to an add-on.
@@ -215,6 +216,175 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         self.block(0x80310E21)  # Stone admits the faster gold tool.
         self.assertEqual(bot.best_harvest_tool(POSITION), HarvestTool(0, "minecraft:golden_pickaxe", 12))
 
+    async def test_nominal_mining_ticks_use_unquantized_progress_and_confirmed_hand(self):
+        bot = await self.connect()
+        self.ordinary_pose()
+        await bot.look_at((2.5, 100.5, 1.5))
+        before = bot.position, bot._movement.rotation, bot.mining_target
+        cases = (
+            (825916963, 1204, 0, 10),  # Vertical oak, iron axe; floor-quantized progress would give 11.
+            (825916963, 1204, 2, 6),
+            (825916963, 1201, 2, 60),  # Wrong tool for wood, even with Efficiency.
+            (DIRT, 1206, 0, 3),
+            (DIRT, 1206, 2, 2),
+            (1514836139, 1209, 2, 2),  # Vertical hay, iron hoe.
+            (IRON_ORE, 1212, 0, 18),  # Copper qualifies for iron ore.
+            (IRON_ORE, 1200, 0, 25),  # Faster gold pickaxe uses the nonqualifying divisor.
+            (IRON_ORE, 1200, 2, 18),
+            (DIAMOND_ORE, 0, 0, 300),
+            (DIAMOND_ORE, 1201, 5, 3),
+            (NETHERRACK, 1205, 2, 1),
+            (1452174040, 0, 0, 1),  # Verified zero-hardness torch state.
+        )
+        for block, tool, level, expected in cases:
+            with self.subTest(block=block, tool=tool, level=level):
+                self.block(block)
+                data = EMPTY_USER_DATA if not level else enchantment_data(self.binding, level)
+                self.inventory_slot(0, tool, user_data=data)
+                self.equipment(0, bot.inventory_slots[0])
+                self.assertEqual(bot.estimate_mining_ticks(POSITION), expected)
+                self.assertEqual((bot.position, bot._movement.rotation, bot.mining_target), before)
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_nominal_mining_ticks_require_target_stack_pose_and_effect_evidence(self):
+        bot = await self.connect()
+        self.ordinary_pose()
+        self.block(DIAMOND_ORE)
+        self.assertIsNone(bot.estimate_mining_ticks(POSITION))  # No hand was described.
+        self.inventory_slot(0, 1201, user_data=EMPTY_USER_DATA)
+        self.assertIsNone(bot.estimate_mining_ticks(POSITION))  # The inventory alone cannot confirm selection.
+        self.equipment(0, bot.inventory_slots[0])
+        self.assertEqual(bot.estimate_mining_ticks(POSITION), 15)
+        self.inventory_slot(0, 1201, user_data=enchantment_data(self.binding, 2), net_id=105)
+        self.assertIsNone(bot.estimate_mining_ticks(POSITION))
+        self.equipment(0, bot.inventory_slots[0])
+        self.assertEqual(bot.estimate_mining_ticks(POSITION), 9)
+        self.assertIsNone(bot.estimate_mining_ticks((4, 99, -8)))
+        for state in (HASHED_AIR_RUNTIME_ID, WATER, 4121722107, HASHED_UNKNOWN_RUNTIME_ID, OAK_LOG, 2389724268):
+            with self.subTest(state=state):
+                self.block(state)
+                self.assertIsNone(bot.estimate_mining_ticks(POSITION))
+        self.block(DIAMOND_ORE)
+        for item, data in ((1201, b""), (1201, b"\xff" * 10),
+                           (1201, enchantment_data(self.binding, 6)), (299, EMPTY_USER_DATA),
+                           (COBBLESTONE_ITEM, EMPTY_USER_DATA), (655, EMPTY_USER_DATA)):
+            with self.subTest(item=item, data=data):
+                self.inventory_slot(0, item, user_data=data)
+                self.equipment(0, bot.inventory_slots[0])
+                self.assertIsNone(bot.estimate_mining_ticks(POSITION))
+        self.inventory_slot(0, 1201, user_data=EMPTY_USER_DATA)
+        self.equipment(0, bot.inventory_slots[0])
+        for effect in (3, 4):
+            self.effect(effect_id=effect)
+            self.assertIsNone(bot.estimate_mining_ticks(POSITION))
+            self.effect(effect_id=effect, remove=True)
+        self.ordinary_pose(on_ground=False)
+        self.assertIsNone(bot.estimate_mining_ticks(POSITION))
+        self.ordinary_pose()
+        for wet_cell in ((0, 99, 0), (0, 100, 0), (0, 101, 0)):
+            self.world_block(wet_cell, WATER, layer=1)
+            self.assertIsNone(bot.estimate_mining_ticks(POSITION))
+            self.world_block(wet_cell, HASHED_AIR_RUNTIME_ID, layer=1)
+        self.assertEqual(bot.estimate_mining_ticks(POSITION), 15)
+        self.emit(self.binding.SetPlayerGameTypePacket(player_game_type=self.binding.GameType.CREATIVE))
+        self.assertIsNone(bot.estimate_mining_ticks(POSITION))
+        self.assertEqual(self.stream.sent, [])
+        await bot.close()
+        self.assertIsNone(bot.estimate_mining_ticks(POSITION))
+
+    async def test_nominal_mining_ticks_respect_the_palette_and_coordinate_contract(self):
+        self.assertIsNone(Bot("Unjoined").estimate_mining_ticks(POSITION))
+        bot = await self.connect(custom=True)
+        self.ordinary_pose()
+        self.block(DIAMOND_ORE)
+        self.inventory_slot(0, 0)
+        self.equipment(0, bot.inventory_slots[0])
+        self.assertIsNone(bot.estimate_mining_ticks(POSITION))
+        for position in ((0, 1), (0, False, 0), (0., 1, 0)):
+            with self.assertRaisesRegex(ValueError, "three integer coordinates"):
+                bot.estimate_mining_ticks(position)
+        sequential = await self.connect(hashed=False)
+        self.ordinary_pose()
+        self.world_block((0, 99, 0), 3317)  # Stone.
+        self.block(10489)  # Diamond ore.
+        self.inventory_slot(0, 0)
+        self.equipment(0, sequential.inventory_slots[0])
+        self.assertEqual(sequential.estimate_mining_ticks(POSITION), 300)
+        self.assertEqual(self.stream.sent, [])
+        old = await self.connect(protocol=2193)
+        self.assertIsNone(old.estimate_mining_ticks(POSITION))
+
+    async def test_nominal_mining_ticks_wait_for_fresh_stationary_correction_after_own_motion(self):
+        bot = await self.connect()
+        self.ordinary_pose()
+        self.block(DIAMOND_ORE)
+        self.inventory_slot(0, 1201, user_data=EMPTY_USER_DATA)
+        self.equipment(0, bot.inventory_slots[0])
+        b, movement = self.binding, bot._movement
+        eye = b.Vec3(x=.5, y=101.62, z=.5)
+        estimate = bot.estimate_mining_ticks
+
+        def impulse(*, runtime_id=1, motion=b.Vec3(y=.4, z=-.4)):
+            # Server actor-motion ticks are independent of the client input numbers below.
+            self.emit(b.SetActorMotionPacket(runtime_id=runtime_id, motion=motion, tick=5000))
+
+        def correct(tick, *, grounded=True, velocity=b.Vec3()):
+            self.emit(b.CorrectPlayerMovePredictionPacket(tick=tick, pos=eye, pos_delta=velocity, on_ground=grounded))
+
+        movement._tick = 10
+        impulse(runtime_id=2)
+        self.assertEqual(estimate(POSITION), 15)
+        impulse()
+        self.assertIsNone(estimate(POSITION))
+        movement._tick = 100
+        self.emit(b.MovePlayerPacket(player_id=1, pos=eye, on_ground=True))
+        impulse(motion=b.Vec3())
+        self.assertIsNone(estimate(POSITION))
+        correct(9)
+        self.assertEqual(movement._server_grounding[0], 9)
+        self.assertIsNone(estimate(POSITION))
+        correct(10, grounded=False)
+        self.assertIsNone(estimate(POSITION))
+        correct(11, velocity=b.Vec3(z=-.0136))
+        self.assertIsNone(estimate(POSITION))
+        correct(100)
+        self.assertIsNone(estimate(POSITION))  # Movement rejected the future input number.
+        impulse(runtime_id=2)
+        correct(12)
+        self.assertEqual(estimate(POSITION), 15)  # The remote impulse did not refresh our lower bound.
+
+        movement._tick = 101
+        impulse()
+        movement._tick = 102
+        impulse()
+        movement._tick = 103
+        correct(101)
+        self.assertIsNone(estimate(POSITION))
+        correct(102)
+        self.assertEqual(estimate(POSITION), 15)
+        self.emit(b.MovePlayerPacket(player_id=1, pos=eye, on_ground=True))
+        self.assertEqual(estimate(POSITION), 15)
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_nominal_mining_ticks_tracks_motion_replayed_before_spawn(self):
+        protocol = Bot("StartupMotion", protocol=2225).protocol
+        b = protocol.binding
+        impulse = protocol.encode(b.SetActorMotionPacket(runtime_id=1, motion=b.Vec3(y=.4)))
+        bot = await self.connect(initial_entity_packets=(impulse,))
+        self.ordinary_pose()
+        self.block(DIAMOND_ORE)
+        self.inventory_slot(0, 1201, user_data=EMPTY_USER_DATA)
+        self.equipment(0, bot.inventory_slots[0])
+        self.assertIsNone(bot.estimate_mining_ticks(POSITION))
+        tick = bot._movement._tick
+        bot._movement._tick += 1
+        self.emit(b.CorrectPlayerMovePredictionPacket(tick=tick, pos=b.Vec3(x=.5, y=101.62, z=.5), on_ground=True))
+        self.assertEqual(bot.estimate_mining_ticks(POSITION), 15)
+        tools = bot._harvest_tools
+        await bot.close()
+        self.assertNotIn(tools._observe_mining_motion, self.stream.observers)
+        self.assertEqual(self.stream.sent, [])
+
     async def test_no_effect_netherrack_retains_a_first_tick_pickaxe_and_replaces_a_slower_one(self):
         bot = await self.connect()
         self.ordinary_pose()
@@ -232,6 +402,10 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.stream.sent, [])
         self.assertEqual(await bot.equip_harvest_tool(POSITION), diamond)
         self.assertEqual(self.stream.sent, [])
+
+        self.emit(self.binding.SetActorMotionPacket(runtime_id=1, motion=self.binding.Vec3(z=-.4)))
+        self.assertIsNone(bot.estimate_mining_ticks(POSITION))
+        self.assertEqual(bot.best_harvest_tool(POSITION), diamond)
 
         await bot.select_hotbar(8)
         self.stream.sent.clear()
