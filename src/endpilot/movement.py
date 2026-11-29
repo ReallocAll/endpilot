@@ -4411,7 +4411,7 @@ class Movement:
 
                         if is_stair_ascent(anchor, route[0]):
                             transition = cross_stair
-                        elif is_stair_ascent(route[0], anchor):
+                        elif anchor[1] - route[0][1] == 1 and is_stair_ascent(route[0], anchor):
                             transition = descend_stair
                         elif _is_gap_jump(anchor, route[0]):
                             transition = cross_gap

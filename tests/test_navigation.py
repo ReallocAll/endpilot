@@ -530,6 +530,27 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result.status, "unknown")
                     self.assertFalse(recenters)
 
+    async def test_consecutive_oak_stairs_keep_the_second_tread_observed(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        second = (0, 101, 2)
+        self.prepare_multilevel((3, 100, 4), ((0, 99, 0), (0, 99, 1), (0, 100, 2),
+                                                 (0, 101, 3), (1, 101, 3), (2, 101, 3)), 5)
+        self.set_block((0, 100, 1), 465409)
+        self.set_block(second, 465409)
+        self.set_position(.5, .5, on_ground=True)
+        goal, rules = FootGoal((2, 102, 3)), NavigationRules(5, 2)
+        observe = self.blocks.observed_block
+
+        def missing_overlay(cell, *, layer=0):
+            return None if cell == second and layer == 1 else observe(cell, layer=layer)
+
+        with patch.object(self.blocks, "observed_block", missing_overlay):
+            result = await self.bot.navigate(goal, rules=rules)
+            self.assertEqual((result.status, result.frames), ("unknown", 0))
+        result = await self.bot.navigate(goal, rules=rules)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+
     async def test_dry_carpet_uses_raised_feet_on_entry_and_low_feet_on_exit(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True

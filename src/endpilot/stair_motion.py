@@ -12,10 +12,10 @@ _EPSILON = 1e-8
 
 def is_stair_ascent(source, bank):
     x, y, z = (b - a for a, b in zip(source, bank, strict=True))
-    return y == 1 and (abs(x), abs(z)) in ((2, 0), (0, 2))
+    return y in (1, 2) and (abs(x), abs(z)) in ((y + 1, 0), (0, y + 1))
 
 
-def stair_height(blocks, origin, destination, axis):
+def stair_height(blocks, origin, destination, axis, *, rise=1):
     """Resolve support along a same-axis sweep; None means missing evidence."""
     x, height, z = origin
     end_x, end_z = destination
@@ -38,7 +38,7 @@ def stair_height(blocks, origin, destination, axis):
     lateral = range(floor(fixed - _HALF_WIDTH), floor(fixed + _HALF_WIDTH) + 1)
     columns = range(floor(low - _HALF_WIDTH), floor(high + _HALF_WIDTH) + 1)
     points = {low, high}
-    for along, side, y in product(columns, lateral, range(floor(height - _EPSILON), ceil(height + 1 + _HEIGHT))):
+    for along, side, y in product(columns, lateral, range(floor(height - _EPSILON), ceil(height + rise + _HEIGHT))):
         cell = (along, y, side) if axis == 0 else (side, y, along)
         boxes = shapes(cell)
         faces = {along, along + 1}
@@ -70,17 +70,19 @@ def stair_height(blocks, origin, destination, axis):
 def stair_edge(blocks, source, bank):
     sx, sy, sz = source
     bx, by, bz = bank
-    mid = ((sx + bx) // 2, sy, (sz + bz) // 2)
-    observed = blocks.observed_block(mid)
-    if observed is None:
-        return None
-    state = blocks._vanilla_state(observed.runtime_id)
-    if state is None or not state.name.endswith("_stairs") or state.unsafe_support:
-        return False
+    rise = by - sy
+    dx, dz = (bx - sx) // (rise + 1), (bz - sz) // (rise + 1)
+    for i in range(1, rise + 1):
+        observed = blocks.observed_block((sx + i * dx, sy + i - 1, sz + i * dz))
+        if observed is None:
+            return None
+        state = blocks._vanilla_state(observed.runtime_id)
+        if state is None or not state.name.endswith("_stairs") or state.unsafe_support:
+            return False
     stances = blocks._flat_stance(source), blocks._flat_stance(bank)
     if False in stances:
         return False
     if None in stances:
         return None
-    level = stair_height(blocks, (sx+.5,sy,sz+.5), (bx+.5,bz+.5), 0 if bx != sx else 2)
+    level = stair_height(blocks, (sx+.5,sy,sz+.5), (bx+.5,bz+.5), 0 if bx != sx else 2, rise=rise)
     return level if level is None or level is False else level == by
