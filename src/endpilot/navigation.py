@@ -726,6 +726,9 @@ class _StandingGraph:
             ) else False
         if source[1] - destination[1] != 1:
             return False
+        if (buffer_in_bounds and self.allow_short_descent and self.grass_path_walking is not None
+                and self.grass_path_walking() and self.blocks._dry_grass_path_stance(destination) is not False):
+            return self.blocks._short_descent(source, destination, buffer, path_landing=True)
         required = (
             self.blocks._flat_stance(source, allow_vegetation=True) if check_descent_source else True,
             self.blocks._descent_landing(destination),

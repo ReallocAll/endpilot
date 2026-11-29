@@ -15,6 +15,7 @@ from endpilot import (
     BlockPlacementGoal, BlockPlacementMatch, Bot, DimensionTransition, EntityNearGoal, EntityVisibilityGoal,
     FootGoal, NavigationCosts, NavigationEvent, NavigationResult, NavigationRules, NearGoal, NearXZGoal, XZGoal, YGoal,
 )
+from endpilot.block_data import lookup_vanilla_block_state
 from endpilot.blocks import Blocks
 from endpilot.compression import PacketConnection
 from endpilot.containers import Containers
@@ -25,6 +26,7 @@ from endpilot.movement import Movement
 from endpilot.player_state import PlayerState
 from endpilot.protocol import Protocol, RawPacket
 from endpilot.trading import Trading
+from test_block_state_lookup import state as vanilla_state_tag
 from test_scheduled_input import ManualClock
 
 
@@ -3486,6 +3488,46 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.bot.approach_block(target, search_radius=search_radius),
                                  BlockApproach("unreachable", 0))
                 self.assertEqual(self.stream.sent, [])
+
+    async def test_descent_accepts_only_the_observed_lower_grass_path_landing(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        source, landing = (0, 100, 0), (1, 99, 0)
+        goal = FootGoal(landing)
+        rules = NavigationRules(search_radius=2, vertical_radius=1)
+        grass = lookup_vanilla_block_state(vanilla_state_tag("minecraft:grass_block", {}))[1]
+        for ground_y, head, overlay, status in (
+            (100.62 - 1 / 16, self.AIR, self.AIR, "reached"),
+            (100.62, self.AIR, self.AIR, "budget"),
+            (None, self.STONE, self.AIR, "unreachable"),
+            (None, self.AIR, 0xFFFFFFFE, "unknown"),
+        ):
+            with self.subTest(ground_y=ground_y, head=head, overlay=overlay):
+                self.prepare_descent()
+                self.set_block((0, 99, 0), grass)
+                self.set_block((1, 98, 0), 0x73C709FB)
+                self.set_block((2, 98, 0), grass)
+                self.set_block((1, 101, 0), head)
+                self.set_block((1, 98, 0), overlay, layer=1)
+                self.set_position(.5, .5, on_ground=True, teleport=True)
+                self.stream.sent.clear()
+                reported = False
+
+                def report_landing():
+                    nonlocal reported
+                    frame = self.stream.sent[-1]
+                    if ground_y is not None and not reported and frame.pos.x > 1.38 and abs(frame.move.y) < .001:
+                        reported = True
+                        self.correct_position(1.41, ground_y, .5, on_ground=True, tick=frame.client_tick)
+
+                self.stream.on_send = report_landing
+                result = await self.bot.navigate(goal, rules=rules, ticks=42)
+                self.assertEqual(result.status, status)
+                if ground_y is None:
+                    self.assertEqual(self.stream.sent, [])
+                else:
+                    self.assertTrue(reported)
+                self.stream.on_send = None
 
     async def test_one_block_descent_allows_vegetation_only_at_the_source(self):
         self.prepare_descent()

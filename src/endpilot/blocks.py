@@ -2079,10 +2079,17 @@ class Blocks:
             return False
         return True if standing is True and overhead is True else None
 
-    def _short_descent(self, source, landing, buffer) -> bool | None:
+    def _short_descent(self, source, landing, buffer, *, path_landing=False) -> bool | None:
         # Limit the low-speed approach to the ordinary dry grass surface on
         # which its acceleration and braking have been measured.
-        required = [self._descent_landing(landing), self._flat_stance(source)]
+        if path_landing:
+            lx, ly, lz = landing
+            required = [self._dry_grass_path_stance(landing),
+                        self._stance_clearance((lx, ly + 2, lz)),
+                        self._descent_landing(buffer)]
+        else:
+            required = [self._descent_landing(landing)]
+        required.append(self._flat_stance(source))
         # The bounded descent stops before this column. Admit dry masonry
         # only when its geometry stays inside the cell, outside that sweep.
         covered_floor = None
@@ -2121,6 +2128,8 @@ class Blocks:
                     # The masonry wall keeps the player off the covered floor.
                     floor_ok = (covered_floor if (x, y, z) == buffer
                                 and state.name in ("minecraft:dirt", "minecraft:stone") else False)
+            if path_landing and (x, y, z) == landing:
+                floor_ok = self._dry_grass_path_stance(landing)
             required.extend((floor_ok, self._stance_air(self.observed_block(floor, layer=1))))
         if False in required:
             return False

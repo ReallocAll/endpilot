@@ -82,7 +82,7 @@ _WATER_MIN_AIR = _WATER_MIN_TICKS + 30
 _ACTOR_FLAGS = 0
 _ACTOR_FLAGS_EXTENDED = 92
 
-_Landing = tuple[int, int, frozenset[tuple[int, int]]]
+_Landing = tuple[int, float, frozenset[tuple[int, int]]]
 _PlayerCorrection = tuple[int, bool, tuple[float, float, float], tuple[float, float, float]]
 
 
@@ -823,7 +823,7 @@ class Movement:
                           jump_surface: Callable[[float, float], float | None] | None = None,
                           swim_change: bool | None = None,
                           pose_action: str | None = None,
-                          landing_target: tuple[int, frozenset[tuple[int, int]]] | None = None,
+                          landing_target: tuple[float, frozenset[tuple[int, int]]] | None = None,
                           jump_edge: bool = True, flight: _FlightInput | None = None,
                           validate_step: Callable[
                               [tuple[float, float, float], tuple[float, float, float]], None
@@ -2917,6 +2917,8 @@ class Movement:
         async def descend(source, landing):
             nonlocal remaining, submitted, release_input, accepted_level, use_ground_velocity
             buffer = _runout(source, landing)
+            path_landing = (grass_path_walking is not None and grass_path_walking()
+                            and blocks._dry_grass_path_stance(landing) is True)
             short = blocks._descent_landing(buffer, runout=True) is not True
             x, _, z = self._input_position
             direct_stop = not short and (foot_descent_goal is not None
@@ -2924,7 +2926,7 @@ class Movement:
                       and self._observed_ground is not False
                       and self._standard_ground_motion(blocks)
                       and blocks._short_descent(source, landing, buffer) is True)
-            short |= direct_stop
+            short |= direct_stop or path_landing
             dx, dz = landing[0] - source[0], landing[2] - source[2]
             yaw = math.atan2(-dx, dz)
             lip = 0.5 + _PLAYER_HALF_WIDTH
@@ -2935,7 +2937,7 @@ class Movement:
             acceleration = 0.1 * _GROUND_ACCELERATION
             max_step = acceleration * lip_strength / (1 - _GROUND_FRICTION)
             # Continue just beyond whole-body lip clearance before neutral.
-            stop_at = lip + (0.075 if direct_stop else 0.035)
+            stop_at = lip + (0.075 if direct_stop or path_landing else 0.035)
             margin = 0.005
             side_safe = clearance - margin
             last_safe = 1 + side_safe
@@ -2968,7 +2970,8 @@ class Movement:
             if not short:
                 columns.add((buffer[0], buffer[2]))
             lower_columns = frozenset(columns)
-            lower_y = landing[1] + 1.62
+            landing_feet_y = landing[1] - (1 / 16 if path_landing else 0)
+            lower_y = landing_feet_y + 1.62
             upper_y = source[1] + 1.62
             entry_tick = self._tick
             step_tick = settle_tick = None
@@ -3005,7 +3008,7 @@ class Movement:
                 # Do not switch to the low-speed envelope mid-edge if a
                 # previously open runout is obstructed during normal descent.
                 if short:
-                    clear = blocks._short_descent(source, landing, buffer)
+                    clear = blocks._short_descent(source, landing, buffer, path_landing=path_landing)
                     if direct_stop and clear is True:
                         clear = blocks._descent_landing(buffer, runout=True)
                 else:
@@ -3070,7 +3073,7 @@ class Movement:
                     strength = max(0.0, (step_limit(progress) - (vx * dx + vz * dz)) / acceleration)
                 try:
                     tick = await send_input(
-                        forward, landing_target=(landing[1], lower_columns) if first_step else None,
+                        forward, landing_target=(landing_feet_y, lower_columns) if first_step else None,
                         move_vector=(0., strength) if short else None,
                         validate_step=check_short_step if short else None,
                     )
