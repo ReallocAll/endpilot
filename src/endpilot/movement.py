@@ -2672,7 +2672,7 @@ class Movement:
                     and state.unit_cube and not state.unsafe_support
                     and blocks._stance_air(blocks.observed_block(floor, layer=1)) is True
                     and blocks._flat_stance(cell, allow_vegetation=(
-                        cover is not None and cover.name == "minecraft:fern")) is True)
+                        cover is not None and cover.name in ("minecraft:fern", "minecraft:short_grass"))) is True)
 
         def lowered_path_plane(y, eye_y):
             return grass_path_walking is not None and abs(eye_y - (y + 1.62 - 1 / 16)) <= .001

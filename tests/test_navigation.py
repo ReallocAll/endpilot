@@ -898,6 +898,12 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_released()
 
     async def test_dry_straight_walk_passes_through_fern_but_stops_before_a_new_obstacle(self):
+        await self.assert_dry_cruise_past_ground_cover(0xBBAB0B0A)
+
+    async def test_dry_straight_walk_passes_through_short_grass_but_stops_before_a_new_obstacle(self):
+        await self.assert_dry_cruise_past_ground_cover(0xA88E6325)
+
+    async def assert_dry_cruise_past_ground_cover(self, runtime_id):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
         for x in range(-1, 9):
@@ -906,7 +912,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     solid = y == 99 or z != 0 or x in (-1, 8)
                     self.set_block((x, y, z), self.STONE if solid else self.AIR)
                     self.set_block((x, y, z), self.AIR, layer=1)
-        self.set_block((3, 100, 0), 0xBBAB0B0A)  # Fern
+        self.set_block((3, 100, 0), runtime_id)
         blocked = (5, 100, 0)
         goal = FootGoal((7, 100, 0))
         rules = NavigationRules(search_radius=7, vertical_radius=0)
