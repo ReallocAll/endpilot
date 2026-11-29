@@ -2,7 +2,9 @@
 
 import asyncio
 from dataclasses import FrozenInstanceError
+import errno
 import socket
+import sys
 import threading
 from types import SimpleNamespace
 import unittest
@@ -13,7 +15,10 @@ from raknet import _peer
 
 from endpilot import Bot
 from endpilot.protocol import Protocol, read_batch, write_batch
-from endpilot.transport.raknet import RakNetServerStatus, RakNetTransport, advertised_protocol, connect, query_server_status
+from endpilot.transport.raknet import (
+    DiscoveredRakNetServer, RakNetServerStatus, RakNetTransport, advertised_protocol, connect,
+    discover_lan_servers, query_server_status,
+)
 
 
 class Peer:
@@ -29,6 +34,256 @@ class Peer:
 
     async def close(self):
         pass
+
+
+class LanDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    magic = bytes.fromhex("00ffff00fefefefefdfdfdfd12345678")
+    address = "127.0.0.1"
+
+    def udp_socket(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(sock.close)
+        sock.setblocking(False)
+        sock.bind((self.address, 0))
+        return sock
+
+    async def receive_ping(self, sock):
+        ping, client = await asyncio.wait_for(asyncio.get_running_loop().sock_recvfrom(sock, 65535), 2)
+        self.assertEqual(len(ping), 33)
+        self.assertEqual(ping[0], 0x01)
+        self.assertEqual(ping[9:25], self.magic)
+        self.assertEqual(client[0], self.address)
+        return ping[1:9], client
+
+    def assert_socket_released(self, address):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock.bind(address)
+
+    @classmethod
+    def pong(cls, echo, guid, advertisement):
+        return b"\x1c" + echo + guid.to_bytes(8, "big") + cls.magic + len(advertisement).to_bytes(2, "big") + advertisement
+
+    async def test_lan_discovery_filters_and_deduplicates_replies_from_two_sources(self):
+        first, second = self.udp_socket(), self.udp_socket()
+        loop = asyncio.get_running_loop()
+        first_address, second_address = first.getsockname(), second.getsockname()
+        first_motd = "區域遊戲" * 11
+        body = f"MCPE;{first_motd};2225;1.26.65;0;7;999;World;Survival;1;24800;24801;".encode()
+        self.assertGreaterEqual(len(body), 128)
+        guid = 0xFF11223344556677
+        with patch.object(loop, "sock_sendto", wraps=loop.sock_sendto) as send:
+            discovery = asyncio.create_task(discover_lan_servers(
+                local_ip=self.address, broadcast_ip=self.address, port=first_address[1], timeout=0.75,
+            ))
+            try:
+                echo, client = await self.receive_ping(first)
+                (owned_socket, _, destination), _ = send.call_args
+                self.assertEqual(destination, first_address)
+                self.assertEqual(owned_socket.getsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST), 1)
+                self.assertFalse(owned_socket.getblocking())
+                with self.assertRaises(OSError):
+                    owned_socket.getpeername()
+                valid = self.pong(echo, guid, body)
+                invalid = (
+                    b"",
+                    b"\x1d" + valid[1:],
+                    self.pong(bytes([echo[0] ^ 1]) + echo[1:], guid, body),
+                    valid[:17] + b"\xff" + valid[18:],
+                    valid[:34],
+                    valid[:-1],
+                    valid + b"\x00",
+                    valid[:33] + body,
+                    self.pong(echo, guid, b""),
+                    self.pong(echo, guid, b"OTHER;Third;2225;1.26.65;0;7;"),
+                    self.pong(echo, guid, b"MCPE;\xff;2225;1.26.65;0;7;"),
+                    self.pong(echo, guid, b"MCPE;OnlyProtocol;2225;"),
+                )
+                for data in invalid:
+                    first.sendto(data, client)
+                first.sendto(valid, client)
+                other = b"MCPE;Second;2193;1.26.52;1;8;"
+                first.sendto(self.pong(echo, guid, other), client)
+                await asyncio.sleep(0.025)
+                self.assertFalse(discovery.done())
+                second.sendto(self.pong(echo, guid, other), client)
+                third = b"MCPE;SameEndpoint;2225;1.26.65;0;7;"
+                first.sendto(self.pong(echo, guid + 1, third), client)
+                result = await discovery
+            finally:
+                if not discovery.done():
+                    discovery.cancel()
+                await asyncio.gather(discovery, return_exceptions=True)
+        self.assertEqual(result, (
+            DiscoveredRakNetServer(first_address, guid, RakNetServerStatus(first_motd, 2225, "1.26.65", 0, 7, 24800, 24801)),
+            DiscoveredRakNetServer(second_address, guid, RakNetServerStatus("Second", 2193, "1.26.52", 1, 8)),
+            DiscoveredRakNetServer(first_address, guid + 1, RakNetServerStatus("SameEndpoint", 2225, "1.26.65", 0, 7)),
+        ))
+        with self.assertRaises(FrozenInstanceError):
+            result[0].server_guid = 1
+        send.assert_awaited_once()
+        self.assertEqual(owned_socket.fileno(), -1)
+        self.assert_socket_released(client)
+        with self.assertRaises(BlockingIOError):
+            first.recvfrom(65535)
+
+    async def test_lan_discovery_quiet_timeout_and_cancel_release_the_client_port(self):
+        server = self.udp_socket()
+        loop = asyncio.get_running_loop()
+        for timeout in (0, 0.1, 10):
+            with self.subTest(timeout=timeout):
+                started = loop.time()
+                discovery = asyncio.create_task(discover_lan_servers(
+                    local_ip=self.address, broadcast_ip=self.address, port=server.getsockname()[1], timeout=timeout,
+                ))
+                try:
+                    _, client = await self.receive_ping(server)
+                    if timeout == 10:
+                        discovery.cancel("discovery cancelled by caller")
+                        with self.assertRaisesRegex(asyncio.CancelledError, "discovery cancelled by caller"):
+                            await discovery
+                    else:
+                        self.assertEqual(await discovery, ())
+                        self.assertGreaterEqual(loop.time() - started, timeout)
+                finally:
+                    if not discovery.done():
+                        discovery.cancel()
+                    await asyncio.gather(discovery, return_exceptions=True)
+                self.assert_socket_released(client)
+                with self.assertRaises(BlockingIOError):
+                    server.recvfrom(65535)
+
+    @unittest.skipUnless(sys.platform == "win32", "Winsock reports UDP port unreachable through recvfrom")
+    async def test_lan_discovery_windows_port_unreachable_waits_for_deadline(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind((self.address, 0))
+            port = sock.getsockname()[1]
+        loop = asyncio.get_running_loop()
+        real_recv = loop.sock_recvfrom
+        feedback = []
+
+        async def observe_receive(sock, size):
+            try:
+                return await real_recv(sock, size)
+            except ConnectionResetError as error:
+                feedback.append(error.winerror)
+                raise
+
+        started = loop.time()
+        with patch.object(loop, "sock_recvfrom", observe_receive):
+            self.assertEqual(await discover_lan_servers(local_ip=self.address, broadcast_ip=self.address,
+                                                        port=port, timeout=0.1), ())
+        self.assertEqual(feedback, [10054])
+        self.assertGreaterEqual(loop.time() - started, 0.1)
+
+    async def test_lan_discovery_ignores_only_the_windows_udp_feedback(self):
+        loop = asyncio.get_running_loop()
+        real_recv = loop.sock_recvfrom
+        unreachable = ConnectionResetError(errno.ECONNRESET, "Windows UDP port unreachable")
+        unreachable.winerror = 10054
+        for failure in (unreachable, ConnectionResetError(errno.ECONNRESET, "unrelated reset"),
+                        OSError(errno.EBADF, "receive socket failure")):
+            with self.subTest(winerror=getattr(failure, "winerror", None), errno=failure.errno):
+                server = self.udp_socket()
+                client_socket = None
+
+                async def receive_with_feedback(sock, size):
+                    nonlocal client_socket
+                    if sock is not server and client_socket is None:
+                        client_socket = sock
+                        raise failure
+                    return await real_recv(sock, size)
+
+                with patch.object(loop, "sock_recvfrom", receive_with_feedback):
+                    discovery = asyncio.create_task(discover_lan_servers(
+                        local_ip=self.address, broadcast_ip=self.address, port=server.getsockname()[1], timeout=0.3,
+                    ))
+                    try:
+                        echo, client = await self.receive_ping(server)
+                        if failure is unreachable:
+                            server.sendto(self.pong(echo, 5, b"MCPE;StillHere;2225;1.26.65;0;7;"), client)
+                            (found,) = await discovery
+                            self.assertEqual(found.status.motd, "StillHere")
+                        else:
+                            with self.assertRaises(OSError) as raised:
+                                await discovery
+                            self.assertIs(raised.exception, failure)
+                    finally:
+                        if not discovery.done():
+                            discovery.cancel()
+                        await asyncio.gather(discovery, return_exceptions=True)
+                self.assertEqual(client_socket.fileno(), -1)
+                self.assert_socket_released(client)
+
+    async def test_lan_discovery_rejects_a_late_pong_from_a_reused_port_in_the_same_millisecond(self):
+        server = self.udp_socket()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind((self.address, 0))
+            reused = sock.getsockname()
+        real_bind = socket.socket.bind
+
+        def bind_reused_port(sock, address):
+            self.assertEqual(address, (self.address, 0))
+            return real_bind(sock, reused)
+
+        options = {"local_ip": self.address, "broadcast_ip": self.address, "port": server.getsockname()[1]}
+        with (
+            patch.object(socket.socket, "bind", bind_reused_port),
+            # Control the clock read used by the previous implementation.
+            patch("endpilot.transport.raknet.time_ns", create=True, return_value=1_788_000_000_000_000_000),
+        ):
+            self.assertEqual(await discover_lan_servers(**options, timeout=0), ())
+            first_echo, first_client = await self.receive_ping(server)
+            discovery = asyncio.create_task(discover_lan_servers(**options, timeout=0.3))
+            try:
+                second_echo, second_client = await self.receive_ping(server)
+                self.assertEqual(first_client, second_client)
+                self.assertEqual(second_client, reused)
+                server.sendto(self.pong(first_echo, 5, b"MCPE;Old;2225;1.26.65;1;7;"), second_client)
+                server.sendto(self.pong(second_echo, 5, b"MCPE;Current;2225;1.26.65;2;7;"), second_client)
+                (found,) = await discovery
+                self.assertEqual(found.status.motd, "Current")
+                self.assertNotEqual(first_echo, second_echo)
+            finally:
+                if not discovery.done():
+                    discovery.cancel()
+                await asyncio.gather(discovery, return_exceptions=True)
+        self.assert_socket_released(reused)
+
+    async def test_lan_discovery_validates_options_and_preserves_bind_and_send_errors(self):
+        invalid = (
+            {"local_ip": "::1"}, {"broadcast_ip": "localhost"}, {"port": 0}, {"port": True},
+            {"port": 65536}, {"timeout": float("nan")}, {"timeout": float("inf")}, {"timeout": -1},
+        )
+        with patch.object(socket, "socket") as create:
+            for options in invalid:
+                with self.subTest(options=options), self.assertRaises(ValueError):
+                    await discover_lan_servers(**options)
+            with self.assertRaises(TypeError):
+                await discover_lan_servers(local_ip=0)
+            create.assert_not_called()
+
+        bind_error = OSError(errno.EADDRNOTAVAIL, "local bind failed")
+        bind_sockets = []
+
+        def reject_bind(sock, _address):
+            bind_sockets.append(sock)
+            raise bind_error
+
+        with patch.object(socket.socket, "bind", reject_bind):
+            with self.assertRaises(OSError) as bound:
+                await discover_lan_servers(local_ip=self.address, broadcast_ip=self.address)
+            self.assertIs(bound.exception, bind_error)
+        (bound_socket,) = bind_sockets
+        self.assertEqual(bound_socket.fileno(), -1)
+
+        send_error = TimeoutError(errno.ETIMEDOUT, "local send failed")
+        with patch.object(asyncio.get_running_loop(), "sock_sendto", side_effect=send_error) as send:
+            with self.assertRaises(TimeoutError) as sent:
+                await discover_lan_servers(local_ip=self.address, broadcast_ip=self.address)
+            self.assertIs(sent.exception, send_error)
+            self.assertEqual(send.call_args.args[0].fileno(), -1)
 
 
 class RakNetTests(unittest.IsolatedAsyncioTestCase):

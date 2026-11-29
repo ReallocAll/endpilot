@@ -84,6 +84,33 @@ malformed advertisement raises `ValueError`. RakNet peer cleanup can extend the
 time before cancellation or a timeout returns. This query leaves protocol
 selection and the game version reported by a joined session independent.
 
+## Discover Bedrock servers on the LAN
+
+With the `raknet` extra installed, `discover_lan_servers()` broadcasts one
+unconnected RakNet Ping to `255.255.255.255:19132` and listens for two seconds.
+The optional `local_ip` selects a local IPv4 bind address, with `0.0.0.0` as
+the default. Pass an IPv4 literal as `broadcast_ip` to select another destination.
+`port` selects the destination UDP port. `timeout` is a finite, nonnegative
+receive window in seconds.
+
+```python
+from endpilot.transport.raknet import discover_lan_servers
+
+for server in await discover_lan_servers():
+    print(server.reply_address, server.status.motd, server.status.ipv4_port)
+```
+
+The immutable result tuple is ordered by first valid reply. Each
+`DiscoveredRakNetServer` contains the Pong's actual UDP `reply_address` and
+`server_guid`, plus its immutable `RakNetServerStatus`. The reply port and
+advertised game port are separate fields. A repeat from the same address,
+port, and GUID keeps the first valid announcement. Empty, malformed, and
+unmatched replies are ignored.
+
+The window returns the replies it collected, including an empty tuple if
+none matched. Cancellation releases the discovery socket. Local bind or
+send errors propagate to the caller. Discovery requires no `Bot` or login.
+
 ## Inspect the world before spawn
 
 `join_address`, `join_nethernet`, and `join_raknet` accept a synchronous

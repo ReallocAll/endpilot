@@ -3,6 +3,10 @@
 import asyncio
 from dataclasses import dataclass
 import hashlib
+from ipaddress import IPv4Address
+from math import isfinite
+from secrets import randbits, token_bytes
+import socket
 import struct
 
 import raknet
@@ -26,6 +30,20 @@ class RakNetServerStatus:
     max_players: int
     ipv4_port: int | None = None
     ipv6_port: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveredRakNetServer:
+    """One LAN Pong's UDP source, RakNet GUID, and Bedrock advertisement."""
+
+    reply_address: tuple[str, int]
+    server_guid: int
+    status: RakNetServerStatus
+
+
+_OFFLINE_MAGIC = bytes.fromhex("00ffff00fefefefefdfdfdfd12345678")
+_PONG_HEADER = struct.Struct(">B8sQ16sH")
+_WSAECONNRESET = 10054
 
 
 def _checksum(counter: int, payload: bytes, key: bytes) -> bytes:
@@ -180,6 +198,16 @@ def _advertised_port(columns: list[str], index: int) -> int | None:
     return port or None
 
 
+def _parse_server_status(body: bytes) -> RakNetServerStatus:
+    columns = body.decode("utf-8").split(";")
+    edition, motd, protocol, game_version, online, maximum = columns[:6]
+    number, online_players, max_players = int(protocol), int(online), int(maximum)
+    if edition != "MCPE" or not game_version or number <= 0 or min(online_players, max_players) < 0:
+        raise ValueError("invalid Bedrock status fields")
+    return RakNetServerStatus(motd, number, game_version, online_players, max_players,
+                              _advertised_port(columns, 10), _advertised_port(columns, 11))
+
+
 async def query_server_status(host: str, port: int, *, timeout: float = 5) -> RakNetServerStatus | None:
     """Query one endpoint without joining, returning None for an empty Pong.
 
@@ -195,15 +223,67 @@ async def query_server_status(host: str, port: int, *, timeout: float = 5) -> Ra
     if not body:
         return None
     try:
-        columns = body.decode("utf-8").split(";")
-        edition, motd, protocol, game_version, online, maximum = columns[:6]
-        number, online_players, max_players = int(protocol), int(online), int(maximum)
-        if edition != "MCPE" or not game_version or number <= 0 or min(online_players, max_players) < 0:
-            raise ValueError("invalid Bedrock status fields")
-        return RakNetServerStatus(motd, number, game_version, online_players, max_players,
-                                  _advertised_port(columns, 10), _advertised_port(columns, 11))
+        return _parse_server_status(body)
     except ValueError as error:
         raise ValueError(f"Invalid RakNet server status advertisement from {host}:{port}") from error
+
+
+def _read_lan_pong(data: bytes, echo: bytes) -> tuple[int, RakNetServerStatus] | None:
+    if len(data) <= _PONG_HEADER.size:
+        return None
+    packet_id, reply_echo, guid, magic, size = _PONG_HEADER.unpack_from(data)
+    if packet_id != 0x1C or reply_echo != echo or magic != _OFFLINE_MAGIC or size != len(data) - _PONG_HEADER.size:
+        return None
+    try:
+        return guid, _parse_server_status(data[_PONG_HEADER.size:])
+    except ValueError:
+        return None
+
+
+async def discover_lan_servers(*, local_ip: str = "0.0.0.0", broadcast_ip: str = "255.255.255.255",
+                               port: int = 19132, timeout: float = 2.0) -> tuple[DiscoveredRakNetServer, ...]:
+    """Send one IPv4 LAN Ping and collect matching Bedrock Pongs in arrival order."""
+    if not isinstance(local_ip, str) or not isinstance(broadcast_ip, str):
+        raise TypeError("local_ip and broadcast_ip must be IPv4 literals")
+    local, destination = str(IPv4Address(local_ip)), str(IPv4Address(broadcast_ip))
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("port must be an integer in 1..65535")
+    if not isfinite(timeout) or timeout < 0:
+        raise ValueError("timeout must be finite and nonnegative")
+
+    # Servers echo the timestamp field verbatim. Distinguish scans even when a port is reused.
+    echo = struct.pack(">Q", randbits(63))
+    ping = b"\x01" + echo + _OFFLINE_MAGIC + token_bytes(8)
+    loop = asyncio.get_running_loop()
+    servers: dict[tuple[tuple[str, int], int], DiscoveredRakNetServer] = {}
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.setblocking(False)
+        sock.bind((local, 0))
+        await loop.sock_sendto(sock, ping, (destination, port))
+        deadline = loop.time() + timeout
+        window = asyncio.timeout_at(deadline)
+        try:
+            async with window:
+                # Ready datagrams can be received without yielding to the timer.
+                while loop.time() < deadline:
+                    try:
+                        data, address = await loop.sock_recvfrom(sock, 65535)
+                    except ConnectionResetError as error:
+                        # On this unconnected UDP socket, Winsock reports ICMP port unreachable as a reset.
+                        if getattr(error, "winerror", None) != _WSAECONNRESET:
+                            raise
+                        continue
+                    if loop.time() >= deadline:
+                        break
+                    pong = _read_lan_pong(data, echo)
+                    if pong is not None:
+                        guid, status = pong
+                        servers.setdefault((address, guid), DiscoveredRakNetServer(address, guid, status))
+        except TimeoutError:
+            if not window.expired():
+                raise
+    return tuple(servers.values())
 
 
 async def advertised_protocol(host: str, port: int, *, timeout: float = 5) -> int:
