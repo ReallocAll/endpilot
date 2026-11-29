@@ -32,6 +32,7 @@ WEB = 0x38FA6D0A
 RAW_IRON_ITEM, IRON_ORE_ITEM, DEEPSLATE_IRON_ORE_ITEM = 1300, 1301, 1302
 DIAMOND_ITEM, DIAMOND_ORE_ITEM, DEEPSLATE_DIAMOND_ORE_ITEM = 1303, 1304, 1305
 STRING_ITEM, WEB_ITEM = 1306, 1307
+COBBLESTONE_ITEM = 1308
 EMPTY_USER_DATA = bytes(10)  # No NBT and two empty restriction lists.
 
 
@@ -79,6 +80,7 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
             DEEPSLATE_DIAMOND_ORE_ITEM: "minecraft:deepslate_diamond_ore",
             STRING_ITEM: "minecraft:string",
             WEB_ITEM: "minecraft:web",
+            COBBLESTONE_ITEM: "minecraft:cobblestone",
             299: "test:iron_pickaxe",
         }
         self.stream.close = self.close_stream
@@ -137,6 +139,13 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         )
         self.emit(b.InventorySlotPacket(inventory_id=b.ContainerID.INVENTORY, slot=slot,
                                         full_container_name=None, storage_item=None, item=item))
+
+    def equipment(self, slot, item=None, *, player=1):
+        b = self.binding
+        if item is None:
+            item = b.SerializedNetworkItemStackDescriptor(id=0, stack_size=0)
+        self.emit(b.MobEquipmentPacket(runtime_id=player, item=item, slot=slot, selected_slot=slot,
+                                       container_id=b.ContainerID.INVENTORY))
 
     def open_window(self, container_type, container_id):
         b = self.binding
@@ -690,13 +699,18 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.best_harvest_tool(POSITION, require_harvest=False),
                          HarvestTool(4, "minecraft:golden_pickaxe", 12))
 
-    async def test_clear_tool_with_a_full_inventory_can_swap_but_cannot_select_bare_hands(self):
+    async def test_clear_tool_with_a_full_inventory_can_keep_held_item_or_swap(self):
         bot = await self.connect()
         self.block(IRON_ORE)
         for slot in range(36):
-            self.inventory_slot(slot, 299)
-        self.assertEqual(bot.best_harvest_tool(POSITION, require_harvest=False), HarvestTool(None, None, 1))
-        self.assertIsNone(await bot.equip_harvest_tool(POSITION, require_harvest=False))
+            self.inventory_slot(slot, 299, user_data=EMPTY_USER_DATA)
+        await bot.select_hotbar(0)
+        self.stream.sent.clear()
+        held = HarvestTool(0, "test:iron_pickaxe", 1)
+        self.assertEqual(bot.best_harvest_tool(POSITION, require_harvest=False), held)
+        self.assertEqual(await bot.equip_harvest_tool(POSITION, require_harvest=False), held)
+        self.assertIsNone(bot.best_harvest_tool(POSITION, requested_drop_id=RAW_IRON_ITEM))
+        self.assertIsNone(await bot.equip_harvest_tool(POSITION, requested_drop_id=RAW_IRON_ITEM))
         self.assertEqual(self.stream.sent, [])
 
         self.inventory_slot(0, 1212)
@@ -714,6 +728,213 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.inventory_slots[12].id, 1212)
         self.assertTrue(all(bot.inventory_slots[slot].id == 299 for slot in range(36) if slot not in (0, 12)))
         self.assertIsNone(bot.open_window)
+
+    async def test_full_inventory_prefers_the_held_equivalent_item_until_an_axe_is_available(self):
+        bot = await self.connect()
+        self.block(OAK_LOG)
+        for slot in range(36):
+            self.inventory_slot(slot, COBBLESTONE_ITEM, 64, user_data=EMPTY_USER_DATA)
+        await bot.select_hotbar(4)
+        self.stream.sent.clear()
+
+        cobblestone = HarvestTool(4, "minecraft:cobblestone", 1)
+        self.assertEqual(bot.best_harvest_tool(POSITION), cobblestone)
+        self.assertEqual(await bot.equip_harvest_tool(POSITION), cobblestone)
+        self.assertEqual(self.stream.sent, [])
+
+        self.inventory_slot(1, 1204, user_data=EMPTY_USER_DATA)
+        axe = HarvestTool(1, "minecraft:iron_axe", 6)
+        self.assertEqual(bot.best_harvest_tool(POSITION), axe)
+        self.assertEqual(await bot.equip_harvest_tool(POSITION), axe)
+        packet, = self.stream.sent
+        self.assertIsInstance(packet, self.binding.MobEquipmentPacket)
+        self.assertEqual((packet.selected_slot, packet.item.id), (1, 1204))
+
+    async def test_ordinary_axe_selection_does_not_require_unrelated_slots_to_be_trusted(self):
+        bot = await self.connect(native_writes=True)
+        self.block(OAK_LOG)
+        for slot in range(36):
+            self.inventory_slot(slot, COBBLESTONE_ITEM, 64, user_data=EMPTY_USER_DATA)
+        self.inventory_slot(1, 1204, user_data=EMPTY_USER_DATA)
+        self.inventory_slot(35, COBBLESTONE_ITEM, 64, user_data=EMPTY_USER_DATA, net_id=-1)
+
+        expected = HarvestTool(1, "minecraft:iron_axe", 6)
+        self.assertEqual(bot.best_harvest_tool(POSITION), expected)
+        self.assertEqual(await bot.equip_harvest_tool(POSITION), expected)
+        notice, = self.stream.sent
+        self.assertEqual((notice.selected_slot, notice.item.id), (1, 1204))
+
+    async def test_ordinary_axe_write_checks_only_the_candidate_slot(self):
+        for report in ("other slot", "candidate equipment", "candidate inventory"):
+            with self.subTest(report=report):
+                bot = await self.connect(native_writes=True)
+                self.block(OAK_LOG)
+                self.inventory_slot(1, 1204, user_data=EMPTY_USER_DATA)
+                self.inventory_slot(4, COBBLESTONE_ITEM, 64, user_data=EMPTY_USER_DATA)
+                axe = HarvestTool(1, "minecraft:iron_axe", 6)
+                self.assertEqual(bot.best_harvest_tool(POSITION), axe)
+                send = self.stream.send
+
+                async def observe_at_transport(packet, **kwargs):
+                    if report == "candidate inventory":
+                        self.inventory_slot(1, COBBLESTONE_ITEM, 64, user_data=EMPTY_USER_DATA)
+                    else:
+                        self.equipment(4 if report == "other slot" else 1)
+                    await send(packet, **kwargs)
+
+                with patch.object(self.stream, "send", observe_at_transport):
+                    if report != "other slot":
+                        with self.assertRaisesRegex(RuntimeError, "harvest equipment in slot 1 changed before selection"):
+                            await bot.equip_harvest_tool(POSITION)
+                        self.assertEqual(self.stream.sent, [])
+                    else:
+                        self.assertEqual(await bot.equip_harvest_tool(POSITION), axe)
+                        notice, = self.stream.sent
+                        self.assertEqual((notice.selected_slot, notice.item.id), (1, 1204))
+                await bot.close()
+
+    async def test_full_inventory_fallback_requires_every_slot_to_be_confirmed_current(self):
+        bot = await self.connect()
+        self.block(OAK_LOG)
+        b = self.binding
+        bare_hands = HarvestTool(None, None, 1)
+        held = HarvestTool(0, "minecraft:cobblestone", 1)
+        for slot in range(35):
+            self.inventory_slot(slot, COBBLESTONE_ITEM, 64, user_data=EMPTY_USER_DATA)
+        self.assertEqual(bot.best_harvest_tool(POSITION), bare_hands)
+        self.assertIsNone(await bot.equip_harvest_tool(POSITION))
+        self.assertEqual(self.stream.sent, [])
+
+        for item, net_id in ((0, None), (COBBLESTONE_ITEM, -1), (2999, None)):
+            with self.subTest(item=item, net_id=net_id):
+                self.inventory_slot(35, item, 64, user_data=EMPTY_USER_DATA, net_id=net_id)
+                self.assertEqual(bot.best_harvest_tool(POSITION), bare_hands)
+        self.inventory_slot(35, COBBLESTONE_ITEM, 64, user_data=EMPTY_USER_DATA)
+        self.assertEqual(bot.best_harvest_tool(POSITION), held)
+
+        await bot.drop_selected_item(whole_stack=True)
+        self.assertEqual(bot.held_item.predicted_count, 0)
+        self.assertEqual(bot.inventory_slots[0].stack_size, 64)
+        self.assertEqual(bot.best_harvest_tool(POSITION), bare_hands)
+        self.inventory_slot(0, COBBLESTONE_ITEM, 64, user_data=EMPTY_USER_DATA)
+        self.assertEqual(bot.best_harvest_tool(POSITION), held)
+
+        sent = asyncio.Event()
+        send = self.stream.send
+
+        async def record(packet, **kwargs):
+            await send(packet, **kwargs)
+            if isinstance(packet, b.ItemStackRequestPacket):
+                sent.set()
+
+        with patch.object(self.stream, "send", record):
+            swap = asyncio.create_task(bot.swap_inventory_items(12, 35))
+            try:
+                await asyncio.sleep(0)
+                self.assertFalse(sent.is_set())
+                self.assertEqual(bot.best_harvest_tool(POSITION), bare_hands)
+                await asyncio.wait_for(sent.wait(), 1)
+                self.assertEqual(bot.best_harvest_tool(POSITION), bare_hands)
+                request, = self.stream.sent[-1].requests
+                self.emit(b.ItemStackResponsePacket(responses=[b.ItemStackResponseInfo(
+                    client_request_id=request.client_request_id, result=b.ItemStackNetResult.ERROR,
+                )]))
+                self.assertEqual((await swap).result.name, "ERROR")
+            finally:
+                swap.cancel()
+                await asyncio.gather(swap, return_exceptions=True)
+        self.assertEqual(bot.best_harvest_tool(POSITION), held)
+
+    async def test_full_inventory_uses_newest_same_slot_equipment_and_inventory_reports(self):
+        bot = await self.connect()
+        self.block(OAK_LOG)
+        for slot in range(36):
+            self.inventory_slot(slot, COBBLESTONE_ITEM, 64, user_data=EMPTY_USER_DATA)
+        await bot.select_hotbar(0)
+        self.stream.sent.clear()
+        cobble = HarvestTool(0, "minecraft:cobblestone", 1)
+        hands = HarvestTool(None, None, 1)
+
+        self.equipment(0, player=2)
+        self.assertEqual(bot.best_harvest_tool(POSITION), cobble)
+        self.assertEqual(await bot.equip_harvest_tool(POSITION), cobble)
+        self.assertEqual(self.stream.sent, [])
+        for _ in range(2):
+            self.equipment(0)
+            self.assertEqual(bot.inventory_slots[0].id, COBBLESTONE_ITEM)
+            self.assertEqual(bot.best_harvest_tool(POSITION), hands)
+            self.assertIsNone(await bot.equip_harvest_tool(POSITION))
+            self.assertEqual(self.stream.sent, [])
+
+        self.inventory_slot(0, COBBLESTONE_ITEM, 64, user_data=EMPTY_USER_DATA)
+        self.assertEqual(bot.best_harvest_tool(POSITION), cobble)
+        self.assertEqual(await bot.equip_harvest_tool(POSITION), cobble)
+        notice, = self.stream.sent
+        self.assertEqual((notice.selected_slot, notice.item.id, notice.item.net_id_variant), (0, COBBLESTONE_ITEM, 100))
+        self.stream.sent.clear()
+
+        self.equipment(0)
+        b = self.binding
+        self.emit(b.InventoryContentPacket(inventory_id=b.ContainerID.INVENTORY,
+                                           slots=[bot.inventory_slots[slot] for slot in range(36)]))
+        self.assertEqual(bot.best_harvest_tool(POSITION), cobble)
+        self.equipment(0, bot.inventory_slots[0])
+        self.assertEqual(bot.best_harvest_tool(POSITION), cobble)
+        self.assertEqual(await bot.equip_harvest_tool(POSITION), cobble)
+        self.assertEqual(self.stream.sent, [])
+
+        self.inventory_slot(0, 1204, user_data=EMPTY_USER_DATA)
+        self.equipment(0)
+        self.assertEqual(bot.best_harvest_tool(POSITION), hands)
+        self.assertIsNone(await bot.equip_harvest_tool(POSITION))
+        self.assertEqual(self.stream.sent, [])
+        self.inventory_slot(0, 0)
+        self.assertEqual(bot.best_harvest_tool(POSITION), hands)
+        self.assertEqual(await bot.equip_harvest_tool(POSITION), HarvestTool(0, None, 1))
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_full_inventory_equipment_rechecks_target_and_latest_selected_stack_at_write(self):
+        for change in ("own empty", "other empty", "own same", "slot corrected", "opened space", "target", "selection"):
+            with self.subTest(change=change):
+                bot = await self.connect(native_writes=True)
+                b = self.binding
+                self.block(OAK_LOG)
+                for slot in range(36):
+                    self.inventory_slot(slot, COBBLESTONE_ITEM, 64, user_data=EMPTY_USER_DATA)
+                cobble = HarvestTool(0, "minecraft:cobblestone", 1)
+                self.assertEqual(bot.best_harvest_tool(POSITION), cobble)
+                send = self.stream.send
+
+                async def observe_at_transport(packet, **kwargs):
+                    if isinstance(packet, b.MobEquipmentPacket):
+                        if change == "own empty":
+                            self.equipment(0)
+                        if change == "other empty":
+                            self.equipment(0, player=2)
+                        if change == "own same":
+                            self.equipment(0, bot.inventory_slots[0])
+                        if change == "slot corrected":
+                            self.equipment(0)
+                            self.inventory_slot(0, COBBLESTONE_ITEM, 64, user_data=EMPTY_USER_DATA)
+                        if change == "opened space":
+                            self.inventory_slot(35, 0)
+                        if change == "target":
+                            self.block(DIRT)
+                        if change == "selection":
+                            self.equipment(1, bot.inventory_slots[1])
+                            self.equipment(0, bot.inventory_slots[0])
+                    await send(packet, **kwargs)
+
+                with patch.object(self.stream, "send", observe_at_transport):
+                    actual = await bot.equip_harvest_tool(POSITION)
+                if change in ("own empty", "opened space", "target", "selection"):
+                    self.assertIsNone(actual)
+                    self.assertEqual(self.stream.sent, [])
+                else:
+                    self.assertEqual(actual, cobble)
+                    notice, = self.stream.sent
+                    self.assertEqual((notice.selected_slot, notice.item.id, notice.item.net_id_variant), (0, COBBLESTONE_ITEM, 100))
+                await bot.close()
 
     async def test_efficiency_preserves_eligibility_ties_and_base_speed(self):
         bot = await self.connect()
@@ -998,8 +1219,8 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         existing = bot.open_window
         original_send = self.stream.send
 
-        async def send(packet):
-            await original_send(packet)
+        async def send(packet, *, _before_send=None):
+            await original_send(packet, _before_send=_before_send)
             if isinstance(packet, b.ItemStackRequestPacket):
                 task.cancel()
 
@@ -1022,12 +1243,12 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
                 original_send = self.stream.send
                 submitted = asyncio.Event()
 
-                async def send(packet):
+                async def send(packet, *, _before_send=None):
                     if cancel_at == "transfer" and isinstance(packet, b.ItemStackRequestPacket):
                         self.stream.sent.append(packet)
                         equip.cancel()
                         return
-                    await original_send(packet)
+                    await original_send(packet, _before_send=_before_send)
                     if isinstance(packet, b.InteractPacket):
                         submitted.set()
 
@@ -1153,6 +1374,108 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await bot.equip_harvest_tool(POSITION), HarvestTool(3, None, 1))
         self.assertEqual([int(packet.selected_slot) for packet in self.stream.sent], [3])
         self.assertEqual(bot.inventory_slots[0].id, 1200)
+
+    async def test_hands_skip_an_empty_slot_disproved_by_own_equipment(self):
+        bot = await self.connect()
+        self.block(OAK_LOG)
+        for slot in range(36):
+            self.inventory_slot(slot, COBBLESTONE_ITEM, 64, user_data=EMPTY_USER_DATA)
+        self.inventory_slot(7, 0)
+        self.equipment(7, bot.inventory_slots[0])
+
+        self.assertEqual(bot.best_harvest_tool(POSITION), HarvestTool(None, None, 1))
+        self.assertIsNone(await bot.equip_harvest_tool(POSITION))
+        self.assertEqual(self.stream.sent, [])
+
+        self.inventory_slot(8, 0)
+        self.assertEqual(await bot.equip_harvest_tool(POSITION), HarvestTool(8, None, 1))
+        notice, = self.stream.sent
+        self.assertEqual((notice.selected_slot, notice.item.id), (8, 0))
+
+        self.inventory_slot(8, COBBLESTONE_ITEM, 64, user_data=EMPTY_USER_DATA)
+        self.inventory_slot(7, 0)
+        self.stream.sent.clear()
+        self.assertEqual(await bot.equip_harvest_tool(POSITION), HarvestTool(7, None, 1))
+        notice, = self.stream.sent
+        self.assertEqual((notice.selected_slot, notice.item.id), (7, 0))
+
+    async def test_empty_hotbar_slot_must_still_agree_with_equipment_at_write(self):
+        for operation in ("select bare hands", "move axe"):
+            with self.subTest(operation=operation):
+                bot = await self.connect(native_writes=True)
+                self.block(OAK_LOG)
+                for slot in range(9):
+                    self.inventory_slot(slot, COBBLESTONE_ITEM, 64, user_data=EMPTY_USER_DATA)
+                self.inventory_slot(7, 0)
+                if operation == "move axe":
+                    self.inventory_slot(12, 1204, user_data=EMPTY_USER_DATA)
+                    self.open_window(self.binding.ContainerType.INVENTORY, 2)
+                    expected_packet = self.binding.ItemStackRequestPacket
+                    error = "inventory slot 7 changed before harvest tool transfer"
+                else:
+                    expected_packet = self.binding.MobEquipmentPacket
+                    error = "harvest equipment in slot 7 changed before selection"
+                send = self.stream.send
+
+                async def observe_at_transport(packet, **kwargs):
+                    self.assertIsInstance(packet, expected_packet)
+                    self.equipment(7, bot.inventory_slots[0])
+                    await send(packet, **kwargs)
+
+                with patch.object(self.stream, "send", observe_at_transport):
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        await bot.equip_harvest_tool(POSITION)
+                self.assertEqual(self.stream.sent, [])
+                self.assertEqual(bot.inventory_slots[7].id, 0)
+                if operation == "move axe":
+                    self.inventory_slot(8, 0)
+                    self.reply_to_transfers(bot, "SUCCESS")
+                    self.assertEqual(await bot.equip_harvest_tool(POSITION), HarvestTool(8, "minecraft:iron_axe", 6))
+                    transfer, notice = self.stream.sent
+                    action, = transfer.requests[0].actions
+                    self.assertEqual((action.source.slot, action.destination.slot, notice.selected_slot), (12, 8, 8))
+                await bot.close()
+
+    async def test_harvest_swap_rechecks_only_its_endpoints_at_write(self):
+        for change in ("destination equipment", "source inventory", "unrelated inventory"):
+            with self.subTest(change=change):
+                bot = await self.connect(native_writes=True)
+                b = self.binding
+                self.block(OAK_LOG)
+                for slot in range(36):
+                    self.inventory_slot(slot, COBBLESTONE_ITEM, 64, user_data=EMPTY_USER_DATA)
+                self.inventory_slot(12, 1204, user_data=EMPTY_USER_DATA)
+                self.equipment(4, bot.inventory_slots[4])
+                self.open_window(b.ContainerType.INVENTORY, 2)
+                self.reply_to_transfers(bot, "SUCCESS")
+                send = self.stream.send
+
+                async def observe_at_transport(packet, **kwargs):
+                    if isinstance(packet, b.ItemStackRequestPacket):
+                        if change == "destination equipment":
+                            self.equipment(4)
+                        elif change == "source inventory":
+                            self.inventory_slot(12, COBBLESTONE_ITEM, 64, user_data=EMPTY_USER_DATA, net_id=555)
+                        else:
+                            self.inventory_slot(35, COBBLESTONE_ITEM, 64, user_data=EMPTY_USER_DATA, net_id=-1)
+                    await send(packet, **kwargs)
+
+                with patch.object(self.stream, "send", observe_at_transport):
+                    if change == "unrelated inventory":
+                        self.assertEqual(await bot.equip_harvest_tool(POSITION), HarvestTool(4, "minecraft:iron_axe", 6))
+                        transfer, notice = self.stream.sent
+                        action, = transfer.requests[0].actions
+                        self.assertIsInstance(action, b.ItemStackRequestCereal.SwapActionData)
+                        self.assertEqual((action.source.slot, action.source.net_id_variant,
+                                          action.destination.slot, action.destination.net_id_variant), (12, 112, 4, 104))
+                        self.assertEqual((notice.selected_slot, notice.item.id), (4, 1204))
+                    else:
+                        with self.assertRaises(RuntimeError) as failure:
+                            await bot.equip_harvest_tool(POSITION)
+                        self.assertEqual([type(packet).__name__ for packet in self.stream.sent], [])
+                        slot = 4 if change == "destination equipment" else 12
+                        self.assertIn(f"inventory slot {slot} changed before harvest tool transfer", str(failure.exception))
+                await bot.close()
 
     async def test_hands_can_stow_the_selected_stack(self):
         bot = await self.connect()

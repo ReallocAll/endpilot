@@ -60,6 +60,11 @@ A held tool below the threshold or a missing required observation leaves the
 choice to the normal speed ranking.
 Equipping an ordinary selection that already matches the full confirmed hand
 stack sends no equipment packet.
+When all 36 main inventory slots are confirmed occupied, ranking considers
+the eligible items already carried. For example, it can keep the selected
+cobblestone stack when breaking an oak log. A qualifying axe still ranks
+ahead of cobblestone. An observed empty slot or incomplete inventory evidence
+keeps bare hands eligible under the usual rules.
 
 Pass `requested_drop_id` to `bot.best_harvest_tool(position)` or
 `await bot.equip_harvest_tool(position)` to choose for an observed block and a

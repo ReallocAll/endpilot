@@ -243,17 +243,18 @@ class HarvestTools:
     ) -> HarvestTool | None:
         target = self._blocks.observed_block(position)
         rule = self._mining_rule(target, requested_drop_id=requested_drop_id, strict_drop=strict_drop)
-        return None if rule is None else self._rank_tools(
-            target, rule, slots, require_harvest=require_harvest, keep_current=requested_drop_id is None,
-        )
+        if rule is None:
+            return None
+        tool, _ = self._rank_tools(target, rule, slots, require_harvest=require_harvest,
+                                   keep_current=requested_drop_id is None)
+        return tool
 
     def _rank_tools(self, target, rule, slots, *, require_harvest, keep_current):
-        best = self._best_in_inventory(rule, slots, require_harvest=require_harvest)
-        if not keep_current or best is None or best.item_name is None:
-            return best
-        if (held := self._first_tick_held_tool(target, rule, slots, best)) is not None:
-            return held
-        return best
+        best, full_fallback = self._rank_inventory(rule, slots, require_harvest=require_harvest)
+        if keep_current and not full_fallback and best is not None and best.item_name is not None:
+            if (held := self._first_tick_held_tool(target, rule, slots, best)) is not None:
+                return held, False
+        return best, full_fallback
 
     def _first_tick_held_tool(self, target, rule, slots, best) -> HarvestTool | None:
         blocks, inventory = self._blocks, self._inventory
@@ -261,7 +262,8 @@ class HarvestTools:
         if slot == best.slot or blocks._custom_blocks or self._ordinary_mining is None:
             return None
         current = slots.get(slot)
-        if not inventory._has_confirmed_selection(slot, current):
+        if not (inventory._has_confirmed_selection(slot, current)
+                and inventory._main_slot_agrees_with_equipment(slot, _stack_snapshot(current))):
             return None
         name = self._item_names.get(int(current.id), "")
         state = blocks._vanilla_state(target.runtime_id)
@@ -383,25 +385,45 @@ class HarvestTools:
     def _available_inventory_slots(self, slots: dict[int, object], *, for_write=False) -> dict[int, object]:
         inventory = self._inventory
         return {slot: item for slot, item in slots.items()
-                if 0 <= slot < _MAIN_INVENTORY_SIZE and (
+                if 0 <= slot < _MAIN_INVENTORY_SIZE
+                and inventory._main_slot_agrees_with_equipment(slot, _stack_snapshot(item)) and (
                     inventory._can_plan_main_slot_write(slot) if for_write
                     else not inventory._main_transfer_slot_is_unconfirmed(slot)
                 )}
 
+    def _current_occupied_inventory(self, slots):
+        inventory = self._inventory
+        indices = range(_MAIN_INVENTORY_SIZE)
+        if len(slots) < _MAIN_INVENTORY_SIZE or not inventory._main_inventory_is_known_full():
+            return False
+        return all((item := slots.get(slot)) is not None and item.id in self._item_names
+                   and _stack_snapshot(item) == inventory._observed_stack(slot) for slot in indices)
+
     def _best_in_inventory(
         self, rule: MiningRule, slots: dict[int, object], *, require_harvest: bool = True,
     ) -> HarvestTool | None:
-        return self._best_in_slots(
-            rule, self._available_inventory_slots(slots),
-            selected=self._inventory.selected_slot, require_harvest=require_harvest,
-        )
+        best, _ = self._rank_inventory(rule, slots, require_harvest=require_harvest)
+        return best
+
+    def _rank_inventory(self, rule, slots, *, require_harvest):
+        inventory = self._inventory
+        slots = self._available_inventory_slots(slots)
+        selected = inventory.selected_slot
+        best = self._best_in_slots(rule, slots, selected=selected, require_harvest=require_harvest)
+        if best is None or best.slot is not None or not self._current_occupied_inventory(slots):
+            return best, False
+
+        # In the current rules, a bare-hand winner ties the selected carried item.
+        carried = self._best_in_slots(rule, slots, selected=selected, require_harvest=require_harvest,
+                                      allow_bare_hands=False)
+        return (carried, True) if carried is not None else (best, False)
 
     def _best_in_slots(
         self, rule: MiningRule, slots: dict[int, object], *, selected: int | None = None,
-        require_harvest: bool = True,
+        require_harvest: bool = True, allow_bare_hands: bool = True,
     ) -> HarvestTool | None:
         required = rule.required
-        best = HarvestTool(None, None, 1.0) if required is None or not require_harvest else None
+        best = HarvestTool(None, None, 1.0) if allow_bare_hands and (required is None or not require_harvest) else None
         best_score = 1.0 if require_harvest else (10 if required is None else 3)
         efficiency_id = int(self._inventory.packets.protocol.binding.Enchant.Type.EFFICIENCY)
         # Ties favor bare hands when available, then the selected slot, then the lowest index.
@@ -919,7 +941,7 @@ class HarvestTools:
             return None
         slots = self._available_inventory_slots(inventory.slots, for_write=True)
         ordinary = keep_equipped and requested_drop_id is None
-        tool = self._rank_tools(target, rule, slots, require_harvest=require_harvest, keep_current=ordinary)
+        tool, full_fallback = self._rank_tools(target, rule, slots, require_harvest=require_harvest, keep_current=ordinary)
         if tool is None:
             return None
         if ordinary:
@@ -928,9 +950,27 @@ class HarvestTools:
             if (item is not None and (tool.slot is not None or item.id == 0)
                     and inventory._has_confirmed_selection(slot, item)):
                 return replace(tool, slot=slot)
+        if full_fallback:
+            epoch = blocks._mining_epoch
+            selection = inventory.selection_revision
+            item = slots[tool.slot]
+            expected = _stack_snapshot(item)
+
+            def require_fallback():
+                if (inventory.selection_revision != selection or blocks._mining_epoch != epoch
+                        or blocks.observed_block(position) != target or not self._current_occupied_inventory(inventory.slots)):
+                    raise _InventoryMoveNotSubmitted("full harvest selection changed")
+                self._require_slot_at_write(tool.slot, expected)
+
+            try:
+                await inventory.announce_equipment(tool.slot, item, _before_send=require_fallback)
+                require_fallback()
+            except _InventoryMoveNotSubmitted:
+                return None
+            return tool
+
         if not strict_drop or requested_drop_id is None:
             return await self._equip_tool(tool, slots, timeout=timeout)
-
         if tool.slot is None:
             return None
         epoch = blocks._mining_epoch
@@ -992,13 +1032,15 @@ class HarvestTools:
         inventory = self._inventory
         return (inventory._can_plan_main_slot_write(slot)
                 and _same_slot(item, inventory.slots.get(slot))
-                and _same_slot(item, inventory.item_or_empty(slot)))
+                and _same_slot(item, inventory.item_or_empty(slot))
+                and inventory._main_slot_agrees_with_equipment(slot, _stack_snapshot(item)))
 
     def _require_slot_at_write(self, slot: int, expected: HeldItemStack | None) -> None:
         inventory = self._inventory
         if (not inventory._can_plan_main_slot_write(slot)
                 or inventory._observed_stack(slot) != expected
-                or _stack_snapshot(inventory.item_or_empty(slot)) != expected):
+                or _stack_snapshot(inventory.item_or_empty(slot)) != expected
+                or not inventory._main_slot_agrees_with_equipment(slot, expected)):
             raise _InventoryMoveNotSubmitted(f"harvest inventory slot {slot} changed")
 
     async def _select(self, tool: HarvestTool, slot: int, item, *, before_slot_use=None, before_write=None) -> HarvestTool:
@@ -1018,7 +1060,12 @@ class HarvestTools:
 
         if not self._matches_slot(slot, item):
             raise _HarvestEquipUnavailable(f"inventory slot {slot} changed before selecting the harvest tool")
-        await self._inventory.select_hotbar(slot)
+
+        def require_equipment():
+            if not self._matches_slot(slot, item):
+                raise _HarvestEquipUnavailable(f"harvest equipment in slot {slot} changed before selection")
+
+        await self._inventory.announce_equipment(slot, item, _before_send=require_equipment)
         if not self._matches_slot(slot, item):
             raise _HarvestEquipUnavailable(f"inventory slot {slot} changed while equipping the harvest tool")
         return replace(tool, slot=slot)
@@ -1072,6 +1119,11 @@ class HarvestTools:
             if before_slot_use is not None:
                 before_slot_use(source, destination)
 
+            def require_transfer_slots():
+                for slot in (source, destination):
+                    if not self._matches_slot(slot, slots[slot]):
+                        raise _HarvestEquipUnavailable(f"inventory slot {slot} changed before harvest tool transfer")
+
             def require_transfer() -> None:
                 require_current_slots()
                 if containers.window is not window:
@@ -1080,19 +1132,17 @@ class HarvestTools:
             if before_write is not None:
                 require_transfer()
             else:
-                for slot in (source, destination):
-                    if not self._matches_slot(slot, slots[slot]):
-                        raise _HarvestEquipUnavailable(f"inventory slot {slot} changed before harvest tool transfer")
+                require_transfer_slots()
 
-            transfer_guard = {"_at_write": require_transfer} if before_write is not None else {}
+            at_write = require_transfer if before_write is not None else require_transfer_slots
             if int(slots[destination].id) == 0:
                 response = await inventory.move_item(
                     source, destination, int(slots[source].stack_size), timeout=timeout,
-                    _on_confirmed=capture_held_stack, **transfer_guard,
+                    _on_confirmed=capture_held_stack, _at_write=at_write,
                 )
             else:
                 response = await inventory.swap_items(
-                    source, destination, timeout=timeout, _on_confirmed=capture_held_stack, **transfer_guard,
+                    source, destination, timeout=timeout, _on_confirmed=capture_held_stack, _at_write=at_write,
                 )
             if response.result.name != "SUCCESS":
                 raise _HarvestEquipUnavailable(f"harvest tool transfer rejected: {response.result.name}")
