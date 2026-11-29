@@ -33,7 +33,9 @@ RAW_IRON_ITEM, IRON_ORE_ITEM, DEEPSLATE_IRON_ORE_ITEM = 1300, 1301, 1302
 DIAMOND_ITEM, DIAMOND_ORE_ITEM, DEEPSLATE_DIAMOND_ORE_ITEM = 1303, 1304, 1305
 STRING_ITEM, WEB_ITEM = 1306, 1307
 COBBLESTONE_ITEM = 1308
+IRON_HELMET = 1309
 EMPTY_USER_DATA = bytes(10)  # No NBT and two empty restriction lists.
+AQUA_HELMET_DATA = bytes.fromhex("ffff010a0000090400656e63680a01000000020200696408000203006c766c010000000000000000000000")
 
 
 def enchantment_data(binding, level, *, enchantment=None, additional=()):
@@ -87,6 +89,7 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
             STRING_ITEM: "minecraft:string",
             WEB_ITEM: "minecraft:web",
             COBBLESTONE_ITEM: "minecraft:cobblestone",
+            IRON_HELMET: "minecraft:iron_helmet",
             299: "test:iron_pickaxe",
         }
         self.stream.close = self.close_stream
@@ -136,15 +139,22 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
                                     effect_duration_ticks=200, event_id=(b.MobEffectPacket.Event.REMOVE if remove
                                                                         else b.MobEffectPacket.Event.ADD)))
 
-    def inventory_slot(self, slot, item_id, count=1, *, user_data=b"", net_id=None):
+    def inventory_slot(self, slot, item_id, count=1, *, user_data=b"", net_id=None, container_id=None):
         b = self.binding
         item = b.SerializedNetworkItemStackDescriptor(
             id=item_id, stack_size=count if item_id else 0, aux_value=0,
             net_id_variant=(slot + 100 if net_id is None else net_id) if item_id else None, block_runtime_id=0,
             user_data_buffer=user_data,
         )
-        self.emit(b.InventorySlotPacket(inventory_id=b.ContainerID.INVENTORY, slot=slot,
+        self.emit(b.InventorySlotPacket(inventory_id=b.ContainerID.INVENTORY if container_id is None else container_id, slot=slot,
                                         full_container_name=None, storage_item=None, item=item))
+
+    def source_pool(self):
+        for x in (-1, 0, 1):
+            for y in (100, 101, 102):
+                for z in (-1, 0, 1):
+                    self.world_block((x, y, z), WATER)
+                    self.world_block((x, y, z), HASHED_AIR_RUNTIME_ID, layer=1)
 
     def equipment(self, slot, item=None, *, player=1):
         b = self.binding
@@ -355,6 +365,114 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.stream.sent, [])
         old = await self.connect(protocol=2193)
         self.assertIsNone(old.estimate_mining_ticks(POSITION))
+
+    async def test_submerged_mining_estimate_scales_speed_before_rounding(self):
+        for block, tool, dry_ticks, wet_ticks in ((IRON_ORE, 1201, 15, 75), (DIRT, 1206, 3, 13)):
+            with self.subTest(block=block, tool=tool):
+                bot = await self.connect()
+                self.ordinary_pose()
+                self.block(block)
+                self.inventory_slot(0, tool, user_data=EMPTY_USER_DATA)
+                self.equipment(0, bot.inventory_slots[0])
+                self.assertEqual(bot.estimate_mining_ticks(POSITION), dry_ticks)
+                self.source_pool()
+                self.assertIsNone(bot.estimate_mining_ticks(POSITION))
+                armor = self.binding.ContainerID.ARMOR
+                self.inventory_slot(0, IRON_HELMET, user_data=EMPTY_USER_DATA, container_id=armor)
+                self.assertEqual(bot.estimate_mining_ticks(POSITION), wet_ticks)
+                self.inventory_slot(0, IRON_HELMET, user_data=AQUA_HELMET_DATA, container_id=armor)
+                self.assertEqual(bot.estimate_mining_ticks(POSITION), dry_ticks)
+                self.assertEqual(self.stream.sent, [])
+
+    async def test_submerged_mining_estimate_requires_current_pool_head_and_hand_observations(self):
+        bot = await self.connect()
+        self.ordinary_pose()
+        self.block(IRON_ORE)
+        self.source_pool()
+        self.inventory_slot(0, 1201, user_data=EMPTY_USER_DATA)
+        self.equipment(0, bot.inventory_slots[0])
+        b = self.binding
+        armor = b.ContainerID.ARMOR
+        estimate = bot.estimate_mining_ticks
+
+        self.inventory_slot(0, IRON_HELMET, user_data=AQUA_HELMET_DATA, container_id=armor)
+        self.assertEqual(estimate(POSITION), 15)
+        changed = b.SerializedNetworkItemStackDescriptor(id=IRON_HELMET, stack_size=1, net_id_variant=200,
+                                                         user_data_buffer=EMPTY_USER_DATA)
+        bot._inventory._set_armor_slot(0, changed)  # A reconstructed verdict supplies no fresh NBT observation.
+        self.assertIsNone(estimate(POSITION))
+        for item, data in ((0, b""), (299, EMPTY_USER_DATA), (IRON_HELMET, b""),
+                           (IRON_HELMET, enchantment_data(b, 2, enchantment=b.Enchant.Type.AQUA_AFFINITY)),
+                           (IRON_HELMET, enchantment_data(b, 1, enchantment=b.Enchant.Type.RESPIRATION))):
+            with self.subTest(item=item, data=data):
+                self.inventory_slot(0, item, user_data=data, container_id=armor)
+                self.assertIsNone(estimate(POSITION))
+        self.inventory_slot(0, IRON_HELMET, user_data=EMPTY_USER_DATA, container_id=armor)
+        self.assertEqual(estimate(POSITION), 75)
+
+        for cell, layer, runtime_id, restored in (
+            ((0, 101, 0), 0, HASHED_AIR_RUNTIME_ID, WATER),
+            ((1, 101, 0), 0, 1150386979, WATER),  # Observed non-source water.
+            ((0, 102, 0), 1, HASHED_UNKNOWN_RUNTIME_ID, HASHED_AIR_RUNTIME_ID),
+            ((0, 99, 0), 1, WATER, HASHED_AIR_RUNTIME_ID),
+        ):
+            with self.subTest(cell=cell, layer=layer):
+                self.world_block(cell, runtime_id, layer=layer)
+                self.assertIsNone(estimate(POSITION))
+                self.world_block(cell, restored, layer=layer)
+
+        self.effect()
+        self.assertIsNone(estimate(POSITION))
+        self.effect(remove=True)
+        self.emit(b.MovePlayerPacket(player_id=1, pos=b.Vec3(x=.5, y=101.62, z=.5), on_ground=False))
+        self.assertIsNone(estimate(POSITION))
+        self.emit(b.MovePlayerPacket(player_id=1, pos=b.Vec3(x=.5, y=101.62, z=.5), on_ground=True))
+        self.assertEqual(estimate(POSITION), 75)
+
+        damage = bytes.fromhex("ffff010a000003060044616d61676501000000000000000000000000")
+        self.inventory_slot(0, 1201, user_data=damage)
+        self.assertIsNone(estimate(POSITION))  # Same network stack ID, newer durability.
+        self.equipment(0, bot.inventory_slots[0])
+        self.assertEqual(estimate(POSITION), 75)
+        for tool, data in ((0, b""), (1200, EMPTY_USER_DATA), (1201, enchantment_data(b, 1))):
+            with self.subTest(tool=tool, data=data):
+                self.inventory_slot(0, tool, user_data=data)
+                self.equipment(0, bot.inventory_slots[0])
+                self.assertIsNone(estimate(POSITION))
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_submerged_mining_estimate_waits_for_head_swap(self):
+        bot = await self.connect()
+        self.ordinary_pose()
+        self.block(DIRT)
+        self.source_pool()
+        self.inventory_slot(0, 1206, user_data=EMPTY_USER_DATA)
+        self.equipment(0, bot.inventory_slots[0])
+        self.inventory_slot(2, IRON_HELMET, user_data=EMPTY_USER_DATA)
+        b = self.binding
+        armor = b.ContainerID.ARMOR
+        self.inventory_slot(0, IRON_HELMET, user_data=AQUA_HELMET_DATA, net_id=200, container_id=armor)
+        self.assertEqual(bot.estimate_mining_ticks(POSITION), 3)
+
+        swap = asyncio.create_task(bot.equip_armor(2, 0))
+        try:
+            async with asyncio.timeout(2):
+                while not self.stream.sent:
+                    await asyncio.sleep(0)
+            request, = self.stream.sent
+            self.assertIsInstance(request, b.ItemStackRequestPacket)
+            self.assertIsNone(bot.estimate_mining_ticks(POSITION))
+            self.emit(b.ItemStackResponsePacket(responses=[b.ItemStackResponseInfo(
+                client_request_id=request.requests[0].client_request_id, result=b.ItemStackNetResult.ERROR,
+            )]))
+            self.assertEqual((await swap).result, b.ItemStackNetResult.ERROR)
+            self.inventory_slot(0, IRON_HELMET, user_data=AQUA_HELMET_DATA, net_id=200, container_id=armor)
+            self.assertEqual(bot.estimate_mining_ticks(POSITION), 3)
+            self.assertEqual(self.stream.sent, [request])
+        finally:
+            if not swap.done():
+                swap.cancel()
+                await asyncio.gather(swap, return_exceptions=True)
 
     async def test_nominal_mining_ticks_wait_for_fresh_stationary_correction_after_own_motion(self):
         bot = await self.connect()

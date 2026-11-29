@@ -14,7 +14,8 @@ from .block_catalog import vanilla_blocks
 from .blocks import BlockObservation, Blocks, _ORDINARY_MINING_REACH
 from .containers import Containers, ContainerWindow, _same_slot
 from .inventory import (
-    HeldItemStack, Inventory, _InventoryMoveNotSubmitted, _MAIN_INVENTORY_SIZE, _PLAYER_CONTAINERS, _stack_snapshot,
+    HeldItemStack, Inventory, _DAMAGE_ARMOR_SLOTS, _InventoryMoveNotSubmitted, _MAIN_INVENTORY_SIZE,
+    _PLAYER_CONTAINERS, _stack_snapshot,
 )
 from .item_user_data import read_item_user_data
 from .range_transfer import (
@@ -334,6 +335,7 @@ class HarvestTools:
             bonus = _ordinary_efficiency_bonus(data, efficiency_id)
             if bonus is None:
                 return None
+            unenchanted_tool = bonus == 0
             speed = properties.speed_multiplier
             if _efficiency_applies(name, speed):
                 speed += bonus
@@ -344,12 +346,43 @@ class HarvestTools:
             if measured is None or measured.qualifies_for_drops is None:
                 return None
             speed, qualifies = 1, state.mining_rule.required is None
+            unenchanted_tool = False
 
-        if (blocks.movement is None or not blocks.movement._can_send_input or not self._ordinary_mining_stance()):
+        if blocks.movement is None or not blocks.movement._can_send_input:
             return None
+        if not self._ordinary_mining_stance():
+            if (effect != "no_observed_effect" or not qualifies or not unenchanted_tool
+                    or not self._ordinary_mining_stance(submerged=True)):
+                return None
+            divisor = self._submerged_mining_speed_divisor()
+            if divisor is None:
+                return None
+            speed /= divisor
         if effect == "haste_i":
             speed *= _HASTE_I_SPEED_MULTIPLIER
         return max(1, ceil(known.hardness * (30 if qualifies else 100) / speed))
+
+    def _submerged_mining_speed_divisor(self) -> int | None:
+        inventory = self._inventory
+        endpoint = _DAMAGE_ARMOR_SLOTS[0]
+        if inventory._swap_slots_need_observation((endpoint,)) or inventory._requests_for_endpoints((endpoint,)):
+            return None
+        # A reconstructed armor verdict does not establish the head slot's NBT.
+        head = _stack_snapshot(inventory._damage_descriptors.get(endpoint))
+        if (head is None or head != _stack_snapshot(inventory.armor_slots.get(0)) or head.count != 1
+                or self._item_names.get(head.item_id) != "minecraft:iron_helmet" or len(head.user_data_buffer) < 10):
+            return None
+        try:
+            nbt = read_item_user_data(head.user_data_buffer, _strict_enchantments=True)
+        except ValueError:
+            return None
+        if nbt.keys() - {"Damage", "ench"}:
+            return None
+        enchants = nbt.get("ench", [])
+        if not enchants:
+            return 5
+        aqua_affinity_id = int(inventory.packets.protocol.binding.Enchant.Type.AQUA_AFFINITY)
+        return 1 if enchants == [{"id": aqua_affinity_id, "lvl": 1}] else None
 
     def _best(
         self, position: tuple[int, int, int], slots: dict[int, object], *, requested_drop_id: int | None = None,
@@ -429,7 +462,7 @@ class HarvestTools:
             return None
         return HarvestTool(slot, name, rule.speeds[name])
 
-    def _ordinary_mining_stance(self) -> bool:
+    def _ordinary_mining_stance(self, *, submerged: bool = False) -> bool:
         blocks = self._blocks
         movement = blocks.movement
         # A pose request can be pending while the last actor data still reports standing.
@@ -447,8 +480,16 @@ class HarvestTools:
         if abs(y - feet[1]) > .01 or any(abs(value - cell - .5) >= .19 for value, cell in ((x, feet[0]), (z, feet[2]))):
             return False
         support = (feet[0], feet[1] - 1, feet[2])
-        return (blocks._flat_stance(feet) is True
-                and blocks._stance_air(blocks.observed_block(support, layer=1)) is True)
+        if submerged:
+            # The surrounding source blocks and the layer above the head establish the still pool.
+            x, y, z = feet
+            supported = blocks.hashed_runtime_ids and blocks._stance_support(support) is True and all(
+                blocks._still_water((x + dx, y + dy, z + dz)) is True
+                for dx in (-1, 0, 1) for dy in (0, 1, 2) for dz in (-1, 0, 1)
+            )
+        else:
+            supported = blocks._flat_stance(feet) is True
+        return supported and blocks._stance_air(blocks.observed_block(support, layer=1)) is True
 
     def _mining_rule(
         self, block: BlockObservation | None, *, requested_drop_id: int | None = None,

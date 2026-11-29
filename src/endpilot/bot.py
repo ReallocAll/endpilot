@@ -3231,11 +3231,19 @@ class Bot:
     def estimate_mining_ticks(self, position: tuple[int, int, int]) -> int | None:
         """Estimate nominal break ticks for the current hand and observed block.
 
-        Uses supported vanilla protocol 2225 states and dry, grounded,
-        stationary survival with no observed effects or only observed Haste I.
-        Unknown conditions yield None. The query sends no packets and preserves
-        the current aim.
-        Server completion ticks and network latency are separate observations.
+        Requires a supported vanilla protocol 2225 block and a stationary,
+        grounded survival stance. Dry estimates support applicable Efficiency
+        I–V and either no observed status effects or only Haste I.
+
+        Fully submerged estimates require a verified vanilla hashed palette,
+        a confirmed still source-water pool with known support, an unenchanted
+        tool that qualifies for drops, and no observed status effects. A
+        confirmed plain iron helmet divides speed by five before rounding.
+        A confirmed iron helmet with only Aqua Affinity I uses the dry speed.
+
+        Unknown conditions yield None. The query sends no packets and
+        preserves the current aim and mining target. Nominal ticks are
+        separate from server completion ticks and network latency.
         """
         position = _mining_position(position)
         tools, session = self._harvest_tools, self._session_end_state

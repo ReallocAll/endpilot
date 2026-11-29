@@ -50,10 +50,11 @@ produces drops.
 confirmed main-hand stack or bare hand. It reads the current dimension's
 observed primary block without sending packets, changing the aim, or changing
 the held mining target. The query uses exact states observed to break in
-vanilla protocol 2225 and a dry, stationary, grounded survival stance with no
-observed status effects or only observed Haste I. It supports unenchanted tools
-from the measured catalog and applicable Efficiency I–V. Missing observations,
-unsupported equipment or effects, and unknown harvest eligibility yield `None`.
+vanilla protocol 2225 and a stationary, grounded survival stance. In dry
+conditions it supports unenchanted tools from the measured catalog and
+applicable Efficiency I–V, with no observed status effects or only Haste I.
+Missing observations, unsupported equipment or effects, and unknown harvest
+eligibility yield `None`.
 After the server reports nonzero motion for the local player, estimates resume with
 a fresh grounded correction that reports zero movement and matches the
 current observed position.
@@ -65,6 +66,17 @@ The query rounds the unquantized value up to at least one tick. An iron axe
 on the verified oak log state takes 10 nominal ticks without effects and 7
 under Haste I. Use `can_mine_block` for reach and aim. Server completion events
 and network elapsed time are separate observations.
+
+In fully submerged conditions, the query requires a verified vanilla hashed
+palette, an observed still pool of source water around the feet and head, an
+unenchanted tool that qualifies for drops, and no observed status effects.
+The pool must include adjacent cells and the layer above the head, with known
+support beneath the feet. The query reads a confirmed iron helmet from the
+head slot. A plain iron helmet divides the effective speed by five before
+rounding. An iron helmet with only Aqua Affinity I uses the dry speed. For
+example, an iron shovel on ordinary dirt takes three nominal ticks in dry
+conditions or with Aqua Affinity I, and thirteen ticks in source water with
+a plain iron helmet.
 
 `await bot.mine_block(position, face=None)` selects an observed reachable
 face and aims without moving. It raises `MiningFaceUnavailable` before
