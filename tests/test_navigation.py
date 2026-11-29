@@ -3,6 +3,7 @@ import asyncio
 from dataclasses import FrozenInstanceError
 from fractions import Fraction
 import math
+import struct
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -28,6 +29,7 @@ from endpilot.protocol import Protocol, RawPacket
 from endpilot.trading import Trading
 from test_block_state_lookup import state as vanilla_state_tag
 from test_scheduled_input import ManualClock
+from test_subchunks import signed_varint
 
 
 class BlocksSnapshot:
@@ -6216,6 +6218,52 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(plans), 1)
         self.assertIn((5, 100, 0), plans[0].nodes)
         self.assertFalse(self.blocks._block_observers)
+
+    async def test_navigate_rechecks_replaced_sections_on_its_flat_route(self):
+        binding = self.binding
+        goal = FootGoal((6, 100, 0))
+        obstacle = (4, 100, 0)
+        plans = []
+
+        def deliver_section(chunk_x, blocked=False):
+            words = [0] * 128
+            for x in range(16):
+                for z in range(16):
+                    index = (x << 8) | (z << 4) | 3  # Stone floor at Y99.
+                    words[index // 32] |= 1 << (index % 32)
+            if blocked:
+                index = (4 << 8) | 4
+                words[index // 32] |= 1 << (index % 32)
+            palette = b"".join(signed_varint(value - (1 << 32)) for value in (self.AIR, self.STONE))
+            data = bytes((9, 1, 6, 3)) + struct.pack("<128I", *words) + signed_varint(2) + palette
+            packet = binding.SubChunkPacket(
+                dimension_type=0, center_pos=binding.SubChunkPos(x=chunk_x, y=6, z=0),
+                sub_chunk_data=[binding.SubChunkPacket.SubChunkPacketData(
+                    sub_chunk_pos_offset=binding.SubChunkPacket.SubChunkPosOffset(x=0, y=0, z=0),
+                    result=binding.SubChunkPacket.SubChunkRequestResult.SUCCESS, serialized_sub_chunk=data,
+                )],
+            )
+            self.blocks._on_packet(self.stream.protocol.encode(packet))
+
+        def refresh():
+            if len(self.stream.sent) == 1:
+                deliver_section(0)
+                deliver_section(1, blocked=True)
+            elif len(self.stream.sent) == 2:
+                deliver_section(0, blocked=True)
+
+        deliver_section(0)
+        deliver_section(1)
+        self.stream.on_send = refresh
+        result = await self.bot.navigate(goal, ticks=28,
+                                         on_plan=lambda plan: plans.append((len(self.stream.sent), plan)))
+
+        self.assertEqual(result.status, "budget")
+        self.assertEqual([n for n, _ in plans], [0, 2])
+        self.assertIn(obstacle, plans[0][1].nodes)
+        self.assertNotIn(obstacle, plans[1][1].nodes)
+        self.assertFalse(self.blocks._section_replacement_observers)
+        self.assert_released()
 
     async def test_navigate_observes_the_single_node_route_when_already_at_the_goal(self):
         self.prepare_terrain()

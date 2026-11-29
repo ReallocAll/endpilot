@@ -464,6 +464,7 @@ class Blocks:
         self._coverage: dict[tuple[int, int], _ColumnCoverage] = {}
         self._column_waiters: dict[tuple[int, int], list[_CoverageWaiter]] = {}
         self._column_observers: list[Callable[[ColumnCoverageEvent], None]] = []
+        self._section_replacement_observers: list[Callable[[int, tuple[int, int, int]], None]] = []
         self._stationary_jump_section_observer: Callable[[tuple[int, int, int]], None] | None = None
         self._stationary_jump_unload_observer: Callable[[Callable[[tuple[int, int]], bool]], None] | None = None
         self._block_observers: dict[
@@ -528,6 +529,7 @@ class Blocks:
         self._invalidate_columns(self.dimension_id, failure, lambda column: True)
         self._column_observers.clear()
         self._block_observers.clear()
+        self._section_replacement_observers.clear()
         self._stationary_jump_section_observer = None
         self._stationary_jump_unload_observer = None
         for remove in self._block_entity_observers.values():
@@ -805,6 +807,7 @@ class Blocks:
                 self._notify_observers(self._block_observers, BlockChange(self.dimension_id, before, after))
 
     def _set_sub_chunk(self, key: tuple[int, int, int], chunk: SubChunk | None, block_entities=None) -> None:
+        replacing = key in self._sub_chunks
         self._sub_chunks[key] = chunk
         for pos in tuple(self._updates):
             if (pos[0] >> 4, pos[1] >> 4, pos[2] >> 4) == key:
@@ -832,6 +835,8 @@ class Blocks:
         x, y, z = key
         column = (x, z)
         state = self._coverage.setdefault(column, _ColumnCoverage())
+        if replacing and self._section_replacement_observers:
+            self._notify_observers(self._section_replacement_observers, self.dimension_id, key)
         if y in state.received:
             return
         kind = "coverage" if state.received else "loaded"
@@ -1005,6 +1010,13 @@ class Blocks:
         if self._closed:
             raise ConnectionError("world observation ended")
         return PacketConnection._subscribe(self._column_observers, callback)
+
+    def _subscribe_section_replacements(
+        self, callback: Callable[[int, tuple[int, int, int]], None],
+    ) -> Callable[[], None]:
+        if self._closed:
+            raise ConnectionError("world observation ended")
+        return PacketConnection._subscribe(self._section_replacement_observers, callback)
 
     def subscribe_block_changes(
         self, callback: Callable[[BlockChange], None], *, dimension_id: int | None = None,

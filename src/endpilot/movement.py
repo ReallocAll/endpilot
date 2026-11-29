@@ -3399,6 +3399,7 @@ class Movement:
         pending_error = None
 
         flat_columns = set()
+        flat_sections = {}
         changed_columns = set()
 
         def notice_block_change(change):
@@ -3407,25 +3408,32 @@ class Movement:
             if route is not None and accepted_level - 1 <= y <= accepted_level + 1 and column in flat_columns:
                 changed_columns.add(column)
 
+        def notice_section_replacement(observed_dimension, section):
+            if observed_dimension == dimension and route is not None:
+                changed_columns.update(flat_sections.get(section, ()))
+
         @asynccontextmanager
         async def watch_flat_route():
-            unsubscribe = None
-            if foot_goal is not None and not legacy:
-                unsubscribe = blocks.subscribe_block_changes(notice_block_change, dimension_id=dimension)
-            try:
+            with ExitStack() as watches:
+                if foot_goal is not None and not legacy:
+                    watches.callback(blocks.subscribe_block_changes(notice_block_change, dimension_id=dimension))
+                    watches.callback(blocks._subscribe_section_replacements(notice_section_replacement))
                 yield
-            finally:
-                if unsubscribe is not None:
-                    unsubscribe()
 
         def update_flat_watch(nodes):
             changed_columns.clear()
             flat_columns.clear()
+            flat_sections.clear()
             # Other transitions can depend on more than their node columns;
             # they retain their existing per-action checks.
             if all(a[1] == b[1] and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
                    for a, b in zip(nodes, nodes[1:])):
-                flat_columns.update((x, z) for x, _, z in nodes)
+                for x, y, z in nodes:
+                    column = (x, z)
+                    flat_columns.add(column)
+                    # Support or head clearance can be in a neighboring Y section.
+                    for sy in range((y - 1) >> 4, ((y + 1) >> 4) + 1):
+                        flat_sections.setdefault((x >> 4, sy, z >> 4), set()).add(column)
 
         def blocked_flat_suffix():
             if not changed_columns:
