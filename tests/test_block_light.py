@@ -12,6 +12,12 @@ import test_world_observation as world
 AIR = (18894, 3690217760)
 STONE = (3317, 2150698529)
 GLOWSTONE = (9287, 2254044004)
+SEA_LANTERN = (21906, 3369464788)
+END_RODS = (
+    (16111, 617576502), (16112, 556101679), (16113, 740526148),
+    (16114, 679051325), (16115, 863475794), (16116, 802000971),
+)
+SOURCE_WATER = (14122, 1211861802)
 GLASS = (17896, 927668178)
 TINTED_GLASS = (16408, 2136584036)
 SOUL_TORCH_TOP = (11711, 2855573232)
@@ -154,6 +160,35 @@ class BlockLightTests(unittest.IsolatedAsyncioTestCase):
                     await self.deliver(self.update(source, bulb, hashed=hashed))
                     self.assertEqual([self.query(cell) for cell in (target, wall, source)], wanted)
                 await self.bot.close()
+
+    async def test_sea_lantern_and_six_end_rod_facings_in_a_sealed_corridor(self):
+        source, one_step, two_steps = (6, 70, 8), (7, 70, 8), (8, 70, 8)
+        points = (source, one_step, two_steps)
+        shell = set(product(range(5, 10), range(69, 72), range(7, 10))) - set(points)
+        for hashed in (False, True):
+            with self.subTest(hashed=hashed):
+                await self.connect(hashed_runtime_ids=hashed)
+                await self.deliver(self.air(4), *(self.update(cell, STONE, hashed=hashed) for cell in sorted(shell)))
+                await self.deliver(self.update(source, SEA_LANTERN, hashed=hashed))
+                self.assertEqual([self.query(cell) for cell in points], [0, 14, 13])
+                for facing, rod in enumerate(END_RODS):
+                    with self.subTest(facing=facing):
+                        await self.deliver(self.update(source, rod, hashed=hashed))
+                        self.assertEqual([self.query(cell) for cell in points], [14, 13, 12])
+                await self.deliver(self.update(source, AIR, hashed=hashed))
+                self.assertEqual([self.query(cell) for cell in points], [0, 0, 0])
+                await self.bot.close()
+
+    async def test_sea_lantern_and_end_rod_require_observed_air_in_the_extra_layer(self):
+        await self.connect(hashed_runtime_ids=True)
+        for position, state, level in (((6, 70, 8), SEA_LANTERN, 0), ((8, 70, 8), END_RODS[0], 14)):
+            with self.subTest(runtime_id=state[True]):
+                await self.deliver(self.update(position, state))
+                self.assertIsNone(self.query(position))
+                await self.deliver(self.update(position, SOURCE_WATER, layer=1))
+                self.assertIsNone(self.query(position))
+                await self.deliver(self.update(position, AIR, layer=1))
+                self.assertEqual(self.query(position), level)
 
     async def test_only_verified_wall_and_torch_permutations_determine_the_result(self):
         await self.connect(hashed_runtime_ids=True)

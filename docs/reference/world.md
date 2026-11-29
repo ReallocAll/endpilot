@@ -67,12 +67,12 @@ The query is synchronous and sends no packets.
 MCP scripts can call `bot.block_light([x, y, z])` with the same integer coordinates.
 
 The calculation uses verified dry states from the protocol 2225 vanilla palette.
-Air, ordinary glass, standard upright or wall torches, and upright soul torches
-transmit light. Stone, cobblestone, vertical deepslate, dirt, oak planks,
-granite, white wool, and tinted glass block propagation. Glowstone and the
-unpowered, unoxidized copper bulb also block propagation. They can light nearby
-cells, and querying their own cells returns `0` whether they emit light or are
-dark.
+Air, ordinary glass, standard upright or wall torches, upright soul torches,
+and end rods in all six orientations transmit light. Stone, cobblestone,
+vertical deepslate, dirt, oak planks, granite, white wool, and tinted glass block
+propagation. Glowstone, sea lanterns, and the unpowered, unoxidized copper bulb
+also block propagation. They can light nearby cells, and querying their own
+cells returns `0` whether they emit light or are dark.
 
 Light loses one level per step. The strongest contribution wins, including
 light received by a transmitting source such as a soul torch. Other block
