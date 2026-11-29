@@ -571,11 +571,11 @@ class CreativeGridClearTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await task).result.name, "ERROR")
                 await self.bot.close()
 
-    async def test_uncertain_recipe_submission_reserves_only_personal_grid_input(self):
+    async def test_uncertain_recipe_transfer_reserves_both_endpoints_but_allows_disjoint_slots(self):
         for failure in ("transport", "decode"):
             with self.subTest(failure=failure):
                 await self.bot.close()
-                await self.ready(self.grid_slot(29, 7))
+                await self.ready(self.grid_slot(28, 7, net_id=41), self.grid_slot(29, 7, net_id=42))
                 if failure == "transport":
                     send = self.transport.send
 
@@ -594,19 +594,24 @@ class CreativeGridClearTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaisesRegex(ValueError, "could not decode item-stack response"):
                         await stage
 
-                with self.assertRaisesRegex(RuntimeError, "pending item-stack request"):
-                    await self.clear()
+                await self.deliver(self.grid_slot(28, 7, net_id=41), self.observed_slot(1, 7))
+                with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                    await self.edit("return")
+                with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                    await self.bot.return_crafting_ingredient(29, 1)
                 self.assertTrue(self.transport.sent.empty())
-                returning = asyncio.create_task(self.bot.return_crafting_ingredient(29, 1, timeout=0.25))
+                returning = asyncio.create_task(self.bot.return_crafting_ingredient(29, 0, timeout=0.25))
                 await self.deliver(self.response(await self.request_for(returning), result="ERROR"))
                 self.assertEqual((await returning).result.name, "ERROR")
 
-                # A failed request still owns its personal grid endpoint until this verdict arrives.
-                await self.deliver(self.response(old, (GRID, 28, 0, None), (PLAYER, 1, 0, None)))
+                await self.deliver(self.response(old, (GRID, 28, 4, 41), (PLAYER, 1, 2, 22)))
                 self.assertEqual(self.bot.inventory_slots[1].stack_size, 3)
+                self.assertIsNone(self.bot._inventory._known_main_transfer_slot(1))
+                self.assertIsNone(self.bot._recipes._grid_slots.get(28))
+                await self.deliver(self.grid_slot(28, 7, net_id=43))
                 clear = asyncio.create_task(self.clear())
                 request = await self.request()
-                self.check_action(request, "DestroyActionData", GRID, 28, 22, 3)
+                self.check_action(request, "DestroyActionData", GRID, 28, 43, 3)
                 await self.deliver(self.response(request, result="ERROR"))
                 await self.deliver(self.response(await self.request(), result="ERROR"))
                 self.assertEqual((await clear).crafting_grid[0].status, "rejected")
@@ -625,7 +630,7 @@ class CreativeGridClearTests(unittest.IsolatedAsyncioTestCase):
         await self.deliver(self.response(request, result="ERROR"))
         self.assertEqual((await second).result.name, "ERROR")
 
-    async def test_undecodable_workbench_verdict_releases_legacy_request(self):
+    async def test_undecodable_workbench_verdict_keeps_its_own_transfer_slots_reserved(self):
         await self.ready()
         b = self.b
         await self.deliver(
@@ -633,14 +638,20 @@ class CreativeGridClearTests(unittest.IsolatedAsyncioTestCase):
             self.grid_slot(32, 7), self.grid_slot(33, 7),
         )
         first = asyncio.create_task(self.bot.return_crafting_ingredient(32, 1))
-        await self.request()
+        old = await self.request()
         await self.deliver(RawPacket(b.ItemStackResponsePacket.ID, b""))
         with self.assertRaisesRegex(ValueError, "could not decode item-stack response"):
             await first
-        second = asyncio.create_task(self.bot.return_crafting_ingredient(33, 1, timeout=0.25))
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+            await self.bot.return_crafting_ingredient(33, 1)
+        second = asyncio.create_task(self.bot.return_crafting_ingredient(33, 0, timeout=0.25))
         request = await self.request_for(second)
         await self.deliver(self.response(request, result="ERROR"))
         self.assertEqual((await second).result.name, "ERROR")
+        await self.deliver(self.response(old, result="ERROR"), self.observed_slot(1, 7))
+        retry = asyncio.create_task(self.bot.return_crafting_ingredient(33, 1, timeout=0.25))
+        await self.deliver(self.response(await self.request_for(retry), result="ERROR"))
+        self.assertEqual((await retry).result.name, "ERROR")
 
     async def test_disjoint_slots_and_legacy_multi_craft_window_guard(self):
         await self.ready(self.grid_slot(30), self.observed_slot(28))

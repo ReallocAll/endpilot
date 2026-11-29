@@ -38,6 +38,9 @@ class CraftingSlotInterleaveTests(unittest.IsolatedAsyncioTestCase):
                 results=[b.SerializedNetworkItemInstanceDescriptor(id=planks, stack_size=4)],
             )]),
             self.open_packet("WORKBENCH"),
+            b.SetPlayerGameTypePacket(player_game_type=b.GameType.SURVIVAL),
+            self.slot(0, self.item(1, 54, item_id=log), inventory_id=b.ContainerID.PLAYER_ONLY_UI),
+            self.slot(40, self.item(), inventory_id=b.ContainerID.PLAYER_ONLY_UI),
             self.slot(grid, self.item(1, 53, item_id=log), inventory_id=b.ContainerID.PLAYER_ONLY_UI),
             self.slot(destination, self.item(), inventory_id=player),
             self.slot(unrelated, self.item(2, 70, item_id=iron), inventory_id=player),
@@ -52,6 +55,8 @@ class CraftingSlotInterleaveTests(unittest.IsolatedAsyncioTestCase):
                           consume.source.net_id_variant, consume.amount), ("CRAFTING_INPUT_CONTAINER", grid, 53, 1))
         self.assertEqual((place.destination.full_container_name.name.name, place.destination.slot, place.amount),
                          (container_events.PLAYER, destination, 4))
+        with self.assertRaisesRegex(RuntimeError, "unsettled"):
+            await self.bot.click_window_slot(40, area="crafting")
 
         await self.deliver(self.slot(unrelated, self.item(5, 71, item_id=iron), inventory_id=player))
         self.assertEqual(self.carried_stacks(destination, unrelated), ((0, 0, None), (iron, 5, 71)))

@@ -20,7 +20,7 @@ from .inventory import (
     HeldItemStack, _CraftingGridEndpoint, _InventoryMoveNotSubmitted, _stack_snapshot, _valid_transfer_stack,
 )
 from .item_user_data import _read_name_only_item_data
-from .recipes import _PERSONAL_GRID_SLOTS
+from .recipes import _PERSONAL_GRID_SLOTS, _WORKBENCH_GRID_SLOTS
 
 if TYPE_CHECKING:
     from .bot import Bot
@@ -174,22 +174,26 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
         raise ValueError("timeout must be finite and nonnegative")
     chest_slot = area == "container"
     crafting_slot = area == "crafting"
-    slots = _PERSONAL_GRID_SLOTS if crafting_slot else range(_DOUBLE_CHEST_SIZE if chest_slot else _PLAYER_SIZE)
+    inventory, window, containers = bot._inventory, bot.open_window, bot._containers
+    workbench = window is not None and window.container_type == "WORKBENCH"
+    if crafting_slot:
+        slots = _WORKBENCH_GRID_SLOTS if workbench else _PERSONAL_GRID_SLOTS
+    else:
+        slots = range(_DOUBLE_CHEST_SIZE if chest_slot else _PLAYER_SIZE)
     if type(slot) is not int or slot not in slots:
         raise ValueError(f"slot must be within {slots.start}..{slots.stop - 1} for {area}")
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
 
-    inventory, window, containers = bot._inventory, bot.open_window, bot._containers
     if (inventory is None or window is None or inventory._cursor_window is not window
             or bot.protocol.number != 2225):
         raise RuntimeError("open a protocol 2225 personal inventory, workbench or observed ordinary chest before clicking")
     crafting = bot._recipes if crafting_slot else None
     if crafting_slot:
-        if not containers._is_personal_inventory_window(window):
-            raise RuntimeError("open the personal inventory before clicking a crafting slot")
+        if not (containers._is_personal_inventory_window(window) or containers._is_workbench_window(window)):
+            raise RuntimeError("open the personal inventory or a workbench before clicking a crafting slot")
         if bot.game_mode != GameType.SURVIVAL:
-            raise RuntimeError("clicking the personal crafting grid requires survival mode")
+            raise RuntimeError("clicking a crafting grid requires survival mode")
         creative = bot._creative
         mode_generation = creative._game_mode_generation
     chest = window.container_type == "CONTAINER"
@@ -210,7 +214,7 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
                 )))
 
     if crafting_slot:
-        peer_endpoint = _CraftingGridEndpoint(id(window), slot, personal=True)
+        peer_endpoint = _CraftingGridEndpoint(id(window), slot, personal=not workbench)
         peer = crafting._known_grid_slot(window, slot)
     elif chest_slot:
         peer_endpoint = containers._block_transfer_endpoint(slot)

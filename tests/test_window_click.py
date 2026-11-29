@@ -53,7 +53,8 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
     async def test_click_take_place_and_merge_use_one_request_across_windows(self):
         pending = self.hold_requests()
         for window, area, slot in (
-            ("WORKBENCH", "inventory", 12), ("INVENTORY", "inventory", 12), ("INVENTORY", "crafting", 31),
+            ("WORKBENCH", "inventory", 12), ("WORKBENCH", "crafting", 40),
+            ("INVENTORY", "inventory", 12), ("INVENTORY", "crafting", 31),
             ("single", "inventory", 12), ("single", "container", 12), ("double", "container", 40),
         ):
             with self.subTest(window=window, area=area):
@@ -274,7 +275,7 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot._inventory._cursor_item.net_id_variant, 41)
         self.assertEqual(len(self.outgoing()), 1)
 
-    async def test_crafting_click_requires_a_survival_personal_window_and_a_known_cell(self):
+    async def test_crafting_click_requires_a_survival_crafting_window_and_a_known_cell(self):
         click = self.bot.click_window_slot
         for slot in (True, 0, 27, 32, 50):
             with self.assertRaisesRegex(ValueError, "28..31"):
@@ -283,8 +284,22 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
         self.open_window("WORKBENCH", width=None)
         self.cursor()
         self.grid(28)
-        with self.assertRaisesRegex(RuntimeError, "personal inventory"):
-            await click(28, area="crafting")
+        for slot in (28, 31, 41, 50):
+            with self.assertRaisesRegex(ValueError, "32..40"):
+                await click(slot, area="crafting")
+        with self.assertRaisesRegex(RuntimeError, "observed"):
+            await click(40, area="crafting")
+        self.grid(40)
+        self.game_mode("CREATIVE")
+        with self.assertRaisesRegex(RuntimeError, "survival"):
+            await click(40, area="crafting")
+        self.game_mode("SURVIVAL")
+        self.assertIsNone(await click(40, area="crafting"))
+        self.open_window("WORKBENCH", width=None, entity_unique_id=52)
+        self.cursor()
+        self.grid(40)
+        with self.assertRaises(RuntimeError):
+            await click(40, area="crafting")
         self.open_chest()
         self.cursor()
         self.grid(28)
@@ -316,6 +331,152 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "compatibility"):
             await click(28, area="crafting")
         self.assertEqual(self.outgoing(), [])
+
+    async def test_workbench_click_and_staging_conflict_on_the_same_observed_grid_slot(self):
+        self.open_window("WORKBENCH", width=None)
+        self.game_mode("SURVIVAL")
+        self.cursor()
+        self.grid(32)
+        self.grid(40)
+        self.player_slot(0, self.stack(ranges.PAPER, 5, 31))
+        pending = self.hold_requests()
+        staging = self.start(self.bot.stage_crafting_ingredient(0, 32, 5))
+        request = await asyncio.wait_for(pending.get(), 1)
+        with self.assertRaisesRegex(RuntimeError, "unsettled"):
+            await self.bot.click_window_slot(32, area="crafting")
+        self.assertIsNone(await self.bot.click_window_slot(40, area="crafting"))
+        self.reply(request, [(ranges.PLAYER, 0, 0, None), (GRID, 32, 5, 31)])
+        self.assertEqual((await staging).result.name, "SUCCESS")
+
+        taking = self.start(self.bot.click_window_slot(32, area="crafting", button="right"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        action, = request.actions
+        self.assertEqual((type(action).__name__, action.amount, self.address(action.source), self.address(action.destination)),
+                         ("TakeActionData", 3, (GRID, 32, 31), (CURSOR, 0, 0)))
+        self.player_slot(0, self.stack(ranges.PAPER, 3, 41))
+        self.grid(32, ranges.PAPER, 5, 31)
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+            await self.bot.stage_crafting_ingredient(0, 32)
+        self.reply(request, [(GRID, 32, 2, 31), (CURSOR, 0, 3, 42)])
+        self.assertEqual((await taking).result.name, "SUCCESS")
+        self.assertIsNone(self.grid_item(32))
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed crafting inputs"):
+            await self.bot.stage_crafting_ingredient(0, 32)
+        self.assertEqual(len(self.outgoing()), 2)
+
+    async def test_workbench_late_grid_verdict_cannot_repair_or_modify_a_reopened_window(self):
+        self.open_window("WORKBENCH", width=None)
+        self.game_mode("SURVIVAL")
+        self.cursor(ranges.PAPER, 3, 31)
+        self.grid(40)
+        pending = self.hold_requests()
+        placing = self.start(self.bot.click_window_slot(40, area="crafting", button="right"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        placing.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await placing
+        old = self.bot.open_window
+        self.open_window("WORKBENCH", width=None)
+        self.assertEqual(self.bot.open_window, old)
+        self.assertIsNot(self.bot.open_window, old)
+        self.cursor()
+        self.reply(request, [(CURSOR, 0, 2, 31), (GRID, 40, 1, 42)])
+        with self.assertRaisesRegex(RuntimeError, "observed"):
+            await self.bot.click_window_slot(40, area="crafting")
+        self.grid(40)
+        self.assertIsNone(await self.bot.click_window_slot(40, area="crafting"))
+        self.assertEqual(len(self.outgoing()), 1)
+
+    async def test_failed_grid_transfers_cannot_authorize_writes_with_reannounced_old_stacks(self):
+        self.game_mode("SURVIVAL")
+        b = self.b
+        self.emit(b.CraftingDataPacket(shapeless_recipes=[b.ShapelessRecipePayload(
+            recipe_id="test:paper", net_id=17, tag="crafting_table",
+            ingredients=[b.SerializedRecipeIngredient(descriptor={"name": "minecraft:paper"}, stack_size=1)],
+            results=[b.SerializedNetworkItemInstanceDescriptor(id=ranges.STICK, stack_size=1)],
+        )]))
+        pending = self.hold_requests()
+        for window, cell in (("WORKBENCH", 32), ("INVENTORY", 28)):
+            for into_grid in (True, False):
+                for failure in ("send", "decode"):
+                    with self.subTest(window=window, into_grid=into_grid, failure=failure):
+                        self.open_window(window, width=None)
+                        main = (ranges.PAPER, 4, 61) if into_grid else ()
+                        grid = () if into_grid else (ranges.PAPER, 2, 63)
+                        self.player_slot(0, self.stack(*main))
+                        self.grid(cell, *grid)
+                        self.cursor(ranges.PAPER, 2, 51)
+                        call = (self.bot.stage_crafting_ingredient(0, cell) if into_grid
+                                else self.bot.return_crafting_ingredient(cell, 0))
+                        if failure == "send":
+                            request = await self.fail_submitted_cursor_call(call, pending, failure)
+                        else:
+                            transferring = self.start(call)
+                            request = await asyncio.wait_for(pending.get(), 1)
+                            self.stream.emit(RawPacket(self.b.ItemStackResponsePacket.ID, b"\x01"))
+                            with self.assertRaisesRegex(ValueError, "could not decode"):
+                                await transferring
+                        self.player_slot(0, self.stack(*main))
+                        self.grid(cell, *grid)
+                        rows = [(ranges.PLAYER, 0, 3, 61), (GRID, cell, 1, 63)] if into_grid else (
+                            [(ranges.PLAYER, 0, 1, 64), (GRID, cell, 1, 63)]
+                        )
+                        self.reply(request, rows)
+                        before = len(self.outgoing())
+                        try:
+                            with self.assertRaisesRegex(RuntimeError, "observed"):
+                                await self.bot.click_window_slot(cell, area="crafting", button="right", timeout=.05)
+                        finally:
+                            if len(self.outgoing()) > before:
+                                wrong = await asyncio.wait_for(pending.get(), 1)
+                                action, = wrong.actions
+                                self.reply(wrong, verdict="FAILED_TO_VALIDATE_DST_SLOT")
+                                self.fail(f"click submitted {self.address(action.destination)} after an ambiguous transfer")
+                        self.assertIsNone(self.bot._inventory._known_main_transfer_slot(0))
+                        if into_grid:
+                            with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                                await self.bot.stage_crafting_ingredient(0, cell)
+                        else:
+                            with self.assertRaisesRegex(ValueError, "no observed item"):
+                                await self.bot.return_crafting_ingredient(cell, 0)
+                        with self.assertRaisesRegex(RuntimeError, "unconfirmed crafting inputs"):
+                            await self.bot.craft_recipe_grid(17, 2)
+                        self.assertEqual(len(self.outgoing()), before)
+                        self.player_slot(0, self.stack(ranges.PAPER, rows[0][2], rows[0][3]))
+                        self.grid(cell, ranges.PAPER, 64, rows[1][3])
+                        self.assertIsNone(await self.bot.click_window_slot(cell, area="crafting"))
+
+    async def test_late_grid_transfer_preserves_independently_observed_slots_in_their_context(self):
+        self.game_mode("SURVIVAL")
+        pending = self.hold_requests()
+        scenarios = ("new main", "new grid", "reopened", "mode changed", "unseen destination")
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                self.open_window("WORKBENCH", width=None)
+                before = (ranges.PAPER, 4, 61)
+                self.player_slot(0, self.stack(*before))
+                if scenario != "unseen destination":
+                    self.grid(32)
+                request = await self.fail_submitted_cursor_call(self.bot.stage_crafting_ingredient(0, 32),
+                                                                pending, "send")
+                if scenario == "reopened":
+                    self.open_window("WORKBENCH", width=None)
+                elif scenario == "mode changed":
+                    self.game_mode("CREATIVE")
+                    self.game_mode("SURVIVAL")
+                self.player_slot(0, self.stack(*before, user_data=named("fresh paper") if scenario == "new main" else b""))
+                if scenario == "new grid":
+                    self.grid(32, ranges.STICK, 2, 71)
+                else:
+                    self.grid(32)
+                player = self.bot.inventory_slots[0]
+                grid = self.grid_item(32)
+                self.reply(request, [(ranges.PLAYER, 0, 3, 61), (GRID, 32, 1, 63)])
+                kept_player = scenario in ("new main", "reopened", "mode changed")
+                kept_grid = scenario in ("new grid", "reopened", "mode changed")
+                self.assertIs(self.bot._inventory._known_main_transfer_slot(0), player if kept_player else None)
+                self.assertIs(self.grid_item(32), grid if kept_grid else None)
+
 
     async def test_crafting_click_swaps_both_complete_descriptions_and_keeps_main_slot_independent(self):
         self.open_window("INVENTORY", width=None)

@@ -23,6 +23,7 @@ from .inventory import (
 )
 from .item_user_data import read_item_user_data
 from .protocol import _supports_feature
+from .recipes import _WORKBENCH_GRID_SLOTS
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,16 +313,17 @@ class Containers:
                     self._entities is not None and window.entity_unique_id == self._entities._own_entity_id
                 )))
 
+    def _is_workbench_window(self, window: ContainerWindow | None) -> bool:
+        return (window is not None and window.container_type == "WORKBENCH" and window.position is not None
+                and window.entity_unique_id == -1 and self.packets.protocol.number == 2225)
+
     def _set_window(self, window: ContainerWindow | None) -> None:
         for stop in tuple(self._transfer_block_watches):
             stop()
         self.window = window
         self._window_close_requested = False
         if self.inventory is not None:
-            workbench = (window is not None and window.container_type == "WORKBENCH"
-                         and window.position is not None and window.entity_unique_id == -1
-                         and self.packets.protocol.number == 2225)
-            cursor_window = workbench or self._is_personal_inventory_window(window)
+            cursor_window = self._is_workbench_window(window) or self._is_personal_inventory_window(window)
             self.inventory._set_cursor_window(window if cursor_window else None)
         self._slot_observers.clear()
         self._furnace_progress_observers.clear()
@@ -1523,12 +1525,19 @@ class Containers:
                 self._inventory_open = None
                 request.completion.set_result(confirmed)
 
-    async def refresh_personal_inventory(self, *, timeout: float = 15) -> None:
+    async def refresh_personal_inventory(self, *, timeout: float = 15, crafting=None) -> None:
         window = self.window
+        workbench = crafting is not None and self._is_workbench_window(window)
         if (self.inventory is None or self._window_close_requested
-                or not self._is_personal_inventory_window(window)):
-            raise RuntimeError("open a current protocol 2225 personal inventory window before refreshing")
-        await self.inventory._refresh_personal_inventory(window, timeout=timeout)
+                or not (workbench or self._is_personal_inventory_window(window))):
+            raise RuntimeError("open a current protocol 2225 personal inventory window or workbench before refreshing")
+        if workbench:
+            await self.inventory._refresh_personal_inventory(
+                window, timeout=timeout, grid_slots=_WORKBENCH_GRID_SLOTS,
+                read_grid_slot=lambda slot: crafting._known_grid_slot(window, slot),
+            )
+        else:
+            await self.inventory._refresh_personal_inventory(window, timeout=timeout)
 
     async def wait_for_close(self, *, timeout: float = 15, _expected_window: ContainerWindow | None = None):
         """Await the active window's server close packet, without requesting a close.

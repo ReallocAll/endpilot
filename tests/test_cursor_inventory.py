@@ -242,7 +242,9 @@ class CursorInventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.refreshes), 1)
 
     async def test_personal_refresh_rejects_other_windows_and_late_prewrite_evidence(self):
-        for window in (None, self.window(), self.personal_window(owner=19)):
+        wrong_workbench = self.window()
+        wrong_workbench.entity_unique_id = 19
+        for window in (None, wrong_workbench, self.personal_window(owner=19)):
             if window is not None:
                 await self.deliver(window)
             with self.assertRaisesRegex(RuntimeError, "personal inventory window"):
@@ -283,6 +285,51 @@ class CursorInventoryTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "window changed"):
                 await stale
             self.assertEqual(len(self.refreshes), 1)
+
+    async def test_workbench_refresh_requires_latest_complete_grid_and_same_window(self):
+        await self.deliver(self.window())
+        main, cursor = self.personal_contents()
+        ui = [self.apple() for _ in range(41)]
+        ui[32], ui[40] = self.apple(5, 31), self.apple(1, 32)
+        omitted = self.content(*ui[:-1], container="PLAYER_ONLY_UI")
+        complete = self.content(*ui, container="PLAYER_ONLY_UI")
+        invalid = ui.copy()
+        invalid[40] = self.apple(1)
+        invalid = self.content(*invalid, container="PLAYER_ONLY_UI")
+
+        refreshing = self.start(self.bot.refresh_personal_inventory())
+        await self.wait_for_refresh(1)
+        self.assertEqual(self.bot.protocol.encode(self.refreshes[0]).body.hex(), "00000100")
+        await self.deliver(complete, omitted, main)
+        self.assertFalse(refreshing.done())
+        await self.deliver(cursor, invalid)
+        self.assertFalse(refreshing.done())
+        await self.deliver(complete)
+        self.assertIsNone(await refreshing)
+
+        refreshing = self.start(self.bot.refresh_personal_inventory())
+        await self.wait_for_refresh(2)
+        await self.deliver(complete, self.slot(40, self.apple(1), "PLAYER_ONLY_UI"), main)
+        self.assertFalse(refreshing.done())
+        await self.deliver(self.slot(40, self.apple(1, 32), "PLAYER_ONLY_UI"))
+        self.assertIsNone(await refreshing)
+
+        refreshing = self.start(self.bot.refresh_personal_inventory())
+        await self.wait_for_refresh(3)
+        await self.deliver(complete)
+        previous = self.bot.open_window
+        await self.deliver(self.window())
+        self.assertEqual(self.bot.open_window, previous)
+        self.assertIsNot(self.bot.open_window, previous)
+        with self.assertRaisesRegex(RuntimeError, "window changed"):
+            await refreshing
+        new = self.start(self.bot.refresh_personal_inventory())
+        await self.wait_for_refresh(4)
+        await self.deliver(main)
+        self.assertFalse(new.done())
+        await self.deliver(complete)
+        self.assertIsNone(await new)
+        self.assertEqual(len(self.refreshes), 4)
 
     async def test_personal_refresh_never_combines_contents_across_window_generations(self):
         main, cursor = self.personal_contents()

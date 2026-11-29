@@ -140,14 +140,15 @@ class _PendingStackRequest:
     exact_offhand_take: bool = False
     exclusive_exchange: bool = False
     creative_armor: bool = False
-    cursor_transaction: bool = False
+    on_failed_submission: Callable[[], None] | None = None
 
     def retain_uncertain_submission(self) -> bool:
         # Only the write hook establishes a possible submission for these endpoints.
         if not (self.checked_at_write and self.submitted):
             return False
-        if self.cursor_transaction:
-            # A late verdict can disprove a report for either endpoint.
+        if self.on_failed_submission is not None:
+            # A later verdict can disprove an observation for either endpoint.
+            self.exclusive_exchange = True
             return True
         self.endpoints = frozenset(
             endpoint for endpoint in self.endpoints
@@ -315,7 +316,7 @@ class Inventory:
         self._cursor_window = window
         self._cursor_item = None
 
-    async def _refresh_personal_inventory(self, window, *, timeout: float) -> None:
+    async def _refresh_personal_inventory(self, window, *, timeout: float, grid_slots=(), read_grid_slot=None) -> None:
         if not isfinite(timeout) or timeout < 0:
             raise ValueError("timeout must be finite and nonnegative")
         loop = asyncio.get_running_loop()
@@ -338,23 +339,25 @@ class Inventory:
         )
         updated = loop.create_future()
         self._personal_inventory_refresh = updated
-        submitted = sent = main_complete = cursor_complete = False
+        submitted = sent = main_complete = ui_complete = False
+        ui_slots = (0, *grid_slots)
 
         def wake_if_observed():
-            if sent and main_complete and cursor_complete and not updated.done():
+            if sent and main_complete and ui_complete and not updated.done():
                 updated.set_result(None)
 
         def observe(raw):
-            nonlocal main_complete, cursor_complete
+            nonlocal main_complete, ui_complete
             if not submitted or self._cursor_window is not window:
                 return
             if raw.packet_id == b.InventoryContentPacket.ID:
                 packet = self.packets.protocol.decode(raw)
                 inventory_id = int(packet.inventory_id)
+                slots = packet.slots
                 if inventory_id == int(b.ContainerID.INVENTORY):
-                    main_complete = len(packet.slots) == _MAIN_INVENTORY_SIZE and all(map(_valid_transfer_stack, packet.slots))
+                    main_complete = len(slots) == _MAIN_INVENTORY_SIZE and all(map(_valid_transfer_stack, slots))
                 elif inventory_id == int(b.ContainerID.PLAYER_ONLY_UI):
-                    cursor_complete = bool(packet.slots) and _valid_transfer_stack(packet.slots[0])
+                    ui_complete = len(slots) > ui_slots[-1] and all(_valid_transfer_stack(slots[slot]) for slot in ui_slots)
                 else:
                     return
             elif raw.packet_id not in (b.InventorySlotPacket.ID, b.InventoryTransactionPacket.ID,
@@ -392,8 +395,9 @@ class Inventory:
                     if loop.time() >= deadline:
                         raise TimeoutError
                     # A later packet can supersede a report before this waiter resumes.
-                    if (main_complete and cursor_complete and _valid_transfer_stack(self._cursor_item)
-                            and all(self._known_main_transfer_slot(slot) is not None for slot in range(_MAIN_INVENTORY_SIZE))):
+                    if (main_complete and ui_complete and _valid_transfer_stack(self._cursor_item)
+                            and all(self._known_main_transfer_slot(slot) is not None for slot in range(_MAIN_INVENTORY_SIZE))
+                            and all(_valid_transfer_stack(read_grid_slot(slot)) for slot in grid_slots)):
                         return
                     updated = self._personal_inventory_refresh = loop.create_future()
         finally:
@@ -450,9 +454,9 @@ class Inventory:
                     continue
                 reply = pending.reply
                 answered = reply.done()
-                failed_cursor = (answered and pending.cursor_transaction and not reply.cancelled()
+                settle_failed = (answered and pending.on_failed_submission is not None and not reply.cancelled()
                                  and reply.exception() is not None)
-                if answered and not failed_cursor:
+                if answered and not settle_failed:
                     self._pending_requests.pop(request_id)
                     if pending.exclusive_exchange and response.result.name == "SUCCESS":
                         pending.on_unconfirmed()
@@ -732,8 +736,11 @@ class Inventory:
         reply.exception()
 
     def _fail_stack_request(self, pending, error):
-        if pending.exclusive_exchange and pending.submitted:
-            pending.on_unconfirmed()
+        if pending.submitted:
+            if pending.on_failed_submission is not None:
+                pending.on_failed_submission()
+            elif pending.exclusive_exchange:
+                pending.on_unconfirmed()
         self._fail_request(pending.reply, error)
 
     def _fail_pending_requests(self, error_type, message, cause, *, retain_submitted_ownership=False):
@@ -827,7 +834,7 @@ class Inventory:
                                   after_send=None, _endpoints=None, _range_step=False,
                                   _wait_for=(), _on_unconfirmed=None, _on_slot_observed=None,
                                   _at_write=None, _automatic_unequip=False, _exact_offhand_take=False,
-                                  _exclusive_exchange=False, _creative_armor=False, _cursor_transaction=False):
+                                  _exclusive_exchange=False, _creative_armor=False, _on_failed_submission=None):
         """Own pending replies for inventory, containers, trading, recipes, enchanting and creative actions.
 
         The operation owns its slot/window checks and supplies synchronous hooks.
@@ -843,8 +850,9 @@ class Inventory:
 
         Caller timeout or cancellation withdraws only an unsubmitted deferred or
         write-checked request. Other requests may still send or apply a late
-        verdict. A submitted cursor transaction also checks its matching verdict
-        after a send or decode error, without reopening the caller's reply.
+        verdict. After a send or decode error, a request with an
+        _on_failed_submission hook keeps its endpoints and checks its matching
+        late verdict without reopening the caller's reply.
         Disconnect or reader end fails pending replies and cancels sends.
         A creative armor request cannot overlap a submitted request for the same armor slot.
         """
@@ -869,7 +877,7 @@ class Inventory:
             reply, apply, endpoints, _range_step, _on_unconfirmed, _on_slot_observed,
             checked_at_write=_at_write is not None, automatic_unequip=_automatic_unequip,
             exact_offhand_take=_exact_offhand_take, exclusive_exchange=_exclusive_exchange,
-            creative_armor=_creative_armor, cursor_transaction=_cursor_transaction,
+            creative_armor=_creative_armor, on_failed_submission=_on_failed_submission,
         )
         self._pending_requests[request_id] = pending
         if queued:
@@ -1525,7 +1533,7 @@ class Inventory:
             deadline = loop.time() + timeout
         if crafting is not None:
             peer_domains = ("CRAFTING_INPUT_CONTAINER",)
-            peer_endpoint = _CraftingGridEndpoint(id(window), slot, personal=True)
+            peer_endpoint = _CraftingGridEndpoint(id(window), slot, personal=window.container_type == "INVENTORY")
 
             def known_peer(index):
                 return crafting._known_grid_slot(window, index)
@@ -1662,8 +1670,8 @@ class Inventory:
         return await self._request_item_stack(
             request, apply, timeout=timeout if deadline is None else max(0, deadline - loop.time()),
             _endpoints=frozenset(endpoints), _at_write=at_write,
-            _range_step=True, _exclusive_exchange=True, _cursor_transaction=True,
-            _on_unconfirmed=mark_conflict, _on_slot_observed=observe,
+            _range_step=True, _exclusive_exchange=True,
+            _on_unconfirmed=mark_conflict, _on_slot_observed=observe, _on_failed_submission=mark_conflict,
         )
 
     async def _move_cursor_step(self, window, index, amount, *, take, peer_item, cursor_item, timeout,
@@ -1675,7 +1683,7 @@ class Inventory:
         loop = asyncio.get_running_loop()
         if crafting is not None:
             peer_domains = ("CRAFTING_INPUT_CONTAINER",)
-            peer_endpoint = _CraftingGridEndpoint(id(window), index, personal=True)
+            peer_endpoint = _CraftingGridEndpoint(id(window), index, personal=window.container_type == "INVENTORY")
 
             def known_peer(slot):
                 return crafting._known_grid_slot(window, slot)
@@ -1829,8 +1837,9 @@ class Inventory:
 
         return await self._request_item_stack(
             request, apply, timeout=timeout if deadline is None else max(0, deadline - loop.time()),
-            _endpoints=frozenset(endpoints), _range_step=True, _exclusive_exchange=True, _cursor_transaction=True,
+            _endpoints=frozenset(endpoints), _range_step=True, _exclusive_exchange=True,
             _on_unconfirmed=mark_overlap, _on_slot_observed=observe, _at_write=at_write,
+            _on_failed_submission=mark_overlap,
         )
 
     async def move_item(

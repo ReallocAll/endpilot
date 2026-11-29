@@ -207,10 +207,12 @@ and local cancellation. Close with `await bot.close_container()` when done.
 In Python or an MCP script, open your personal inventory with
 `await bot.open_inventory_screen()`. The server can open it without describing
 the cursor. Call `await bot.refresh_personal_inventory(timeout=15)` in the
-open protocol 2225 window to request inventory content without moving items.
-It returns `None` after receiving all 36 main inventory slots and a complete
-cursor description after submission in that window. The two reports can
-arrive in either order, alongside other normal inventory updates.
+open protocol 2225 personal inventory or workbench to request inventory
+content without moving items. It returns `None` after receiving all 36 main
+inventory slots and a complete cursor description after submission in that
+window. At a workbench, the UI report must also describe all nine input
+slots. The main inventory and UI reports can arrive in either order,
+alongside other normal inventory updates.
 
 Only one refresh can be pending for the window. A close request, another
 window, a dimension change, or disconnection ends the wait. The timeout covers
@@ -231,10 +233,13 @@ both participating slots need current server observations.
 
 In your own protocol 2225 survival inventory, use
 `await bot.click_window_slot(28, area="crafting")` to click the personal
-2×2 crafting input grid. The native input slots are 28–31. Use
+2×2 crafting input grid. The native input slots are 28–31. At an open
+workbench in survival, use the same area with native slots 32–40 for the
+3×3 grid. Use
 [`refresh_personal_inventory`](#refresh-a-personal-inventory-window) to
-obtain current grid and cursor descriptions. These clicks move ingredients
-between the selected grid cell and the cursor.
+obtain current grid and cursor descriptions, including after closing and
+reopening a workbench. These clicks move ingredients between the selected
+input cell and the cursor.
 
 An empty cursor picks up the entire stack with a left-click, or half rounded
 up with a right-click. An occupied cursor left-click fills a compatible slot
@@ -242,7 +247,7 @@ up to its stack limit, or places the entire stack in an empty slot. A
 right-click places one item. Both buttons swap entire incompatible stacks
 when the item types differ or when two otherwise identical name-only
 descriptions have different custom names in the main inventory or ordinary
-chests. In the personal crafting grid, exchange requires different item
+chests. In a crafting grid, exchange requires different item
 IDs. Compatible stacks have matching
 item IDs, auxiliary values, block runtime IDs and serialized item data.
 

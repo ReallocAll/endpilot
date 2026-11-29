@@ -654,6 +654,7 @@ class Bot:
             session.packets, session.item_names, session.crafting_data_packets,
             inventory=self._inventory, containers=self._containers, environment=self._environment,
             vanilla_recipe_tags=session.vanilla_recipe_tags, initial_inventory_packets=initial_grid_packets,
+            game_mode_generation=lambda: creative._game_mode_generation,
         )
         session.crafting_data_packets.clear()
         session.inventory_packets.clear()
@@ -2525,9 +2526,10 @@ class Bot:
         self, slot: int, *, area: Literal["inventory", "container", "crafting"] = "inventory",
         button: Literal["left", "right"] = "left", timeout: float = 15,
     ):
-        """Click an observed main inventory, ordinary chest or personal crafting slot.
+        """Click an observed main inventory, ordinary chest or crafting input slot.
 
-        Personal crafting accepts native slots 28–31 in a survival inventory window.
+        Crafting uses native slots 28–31 in a survival inventory window or
+        slots 32–40 at a workbench in survival.
         Return the matching BDS item-stack verdict, or None for two empty slots
         or an observed compatible full stack. Each click submits at most one request.
         """
@@ -2613,10 +2615,13 @@ class Bot:
         return await self._containers.open_inventory_screen(timeout=timeout)
 
     async def refresh_personal_inventory(self, *, timeout: float = 15) -> None:
-        """Request fresh main inventory and cursor content for the current protocol 2225 personal window."""
+        """Refresh main inventory and cursor content in a protocol 2225 personal inventory or workbench.
+
+        At a workbench, also wait for all nine input slots in the player UI.
+        """
         if self._containers is None:
             raise RuntimeError("bot is not joined")
-        await self._containers.refresh_personal_inventory(timeout=timeout)
+        await self._containers.refresh_personal_inventory(timeout=timeout, crafting=self._recipes)
 
     async def close_container(self, *, timeout: float = 15) -> ContainerWindow | None:
         """Close the active window; wait for the matching server close packet."""

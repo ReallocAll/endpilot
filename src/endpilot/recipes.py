@@ -23,6 +23,7 @@ _RECIPE_KINDS = (
 )
 _CRAFTING_GRID_KINDS = ("shaped_recipes", "shapeless_recipes", "user_data_shapeless_recipes")
 _PERSONAL_GRID_SLOTS = range(28, 32)
+_WORKBENCH_GRID_SLOTS = range(32, 41)
 _ANY_AUX_VALUE = 32767
 
 
@@ -150,12 +151,13 @@ def _craft_result_actions(binding, recipe, times, destinations, request_id, slot
 
 class Recipes:
     def __init__(self, packets, item_names: dict[int, str], initial_packets=(), inventory=None, containers=None,
-                 *, environment=None, vanilla_recipe_tags=False, initial_inventory_packets=()):
+                 *, environment=None, vanilla_recipe_tags=False, initial_inventory_packets=(), game_mode_generation=None):
         self.packets = packets
         self.item_names = item_names
         self.inventory = inventory
         self.containers = containers
         self.environment = environment
+        self._game_mode_generation = game_mode_generation
         self._tag_members = _vanilla_recipe_tags() if vanilla_recipe_tags else {}
         self._unlocked: set[str] = set()
         self._grid_slots = {}  # Server-described player UI slots (124), plus confirmed request slots.
@@ -999,8 +1001,11 @@ class Recipes:
         inventory = self.inventory
         if inventory is None:
             raise RuntimeError("crafting requires player inventory")
-        grid_slots = (range(32, 41) if window.container_type == "WORKBENCH"
-                      else range(28, 32))
+        workbench = window.container_type == "WORKBENCH"
+        personal = window.container_type == "INVENTORY"
+        grid_slots = _WORKBENCH_GRID_SLOTS if workbench else _PERSONAL_GRID_SLOTS
+        checked = (personal or workbench) and getattr(self.packets.protocol, "number", None) == 2225
+        checked_workbench = workbench and checked
         if grid_slot not in grid_slots:
             raise ValueError(f"active crafting grid slots are {grid_slots.start} through {grid_slots.stop - 1}")
         if not 0 <= player_slot <= 255:
@@ -1034,14 +1039,66 @@ class Recipes:
             actions=[action],
             strings_to_filter=[], strings_to_filter_origin=b.TextProcessingEventOrigin.UNKNOWN,
         )
-        personal = window.container_type == "INVENTORY"
         grid_endpoint = _CraftingGridEndpoint(id(window), grid_slot, personal=personal)
         player_endpoint = (None, player_slot)
         expected_grid = {grid_slot: self._grid_state(grid_slot)}
         stages_into_observed_empty = personal and into_grid and _observed_empty(original_grid)
+        mode = self._game_mode_generation
+        generation = mode() if mode is not None else None
+        failed = False
+        player_observed = player_observed_outside_window = False
+        player_before = _stack_snapshot(original_player)
+        grid_before = _stack_snapshot(original_grid)
+
+        def same_context():
+            return (self._sync_grid_window() is window and not self.containers._window_close_requested
+                    and (mode is None or mode() is generation))
+
+        def observe(endpoint, item):
+            nonlocal player_observed, player_observed_outside_window
+            if endpoint == player_endpoint:
+                player_observed = True
+                player_observed_outside_window = _valid_transfer_stack(item) and not same_context()
+
+        def still_unconfirmed(item, before):
+            if item is None:
+                return True
+            return _observed_empty(item) if before is None else _stack_snapshot(item) == before
+
+        def invalidate_unchanged():
+            if inventory._request_stream_ended:
+                return
+            if same_context() and still_unconfirmed(self._grid_slots.get(grid_slot), grid_before):
+                self._invalidate_grid_slot(grid_slot)
+            if (not player_observed_outside_window
+                    and still_unconfirmed(inventory.slots.get(player_slot), player_before)):
+                inventory._unconfirmed_swap_slots.add(player_endpoint)
+
+        def on_failed_submission():
+            nonlocal failed
+            failed = True
+            invalidate_unchanged()
 
         def apply(reply):
+            if failed:
+                # An ambiguous submission can refute an old report without supplying a fresh descriptor.
+                if reply.result.name != "SUCCESS":
+                    return
+                groups = reply.containers or ()
+                if len(groups) != 2 or any(len(group.slots) != 1 for group in groups):
+                    return
+                grid_row = _exchange_receipt(reply, (grid_label,), grid_slot)
+                player_row = _exchange_receipt(reply, _PLAYER_CONTAINERS, player_slot)
+                if grid_row is not None and player_row is not None:
+                    grid_delta = grid_row.amount - (grid_before.count if grid_before is not None else 0)
+                    player_delta = player_row.amount - (player_before.count if player_before is not None else 0)
+                    moved = grid_delta if into_grid else player_delta
+                    if grid_delta + player_delta == 0 and 0 < moved <= amount:
+                        invalidate_unchanged()
+                return
             grid_is_current = self._grid_state_is_current(window, grid_slot, expected_grid[grid_slot])
+            if checked:
+                grid_is_current = grid_is_current and same_context()
             check_empty_proof = (grid_is_current and stages_into_observed_empty
                                  and grid_slot in self._uncertain_empty_grid_slots)
 
@@ -1058,6 +1115,10 @@ class Recipes:
                     index = int(slot.slot)
                     if name in ("HOTBAR_CONTAINER", "INVENTORY_CONTAINER", player_label) and index == player_slot:
                         current = inventory.slots.get(index)
+                        if checked and player_observed and (
+                            not same_context() or _stack_snapshot(current) != player_before
+                        ):
+                            continue
                         item = (correct(current, slot) if current is original_player
                                 else _correct_observed_item(b, current, slot))
                         inventory._set_slot(index, item)
@@ -1073,35 +1134,53 @@ class Recipes:
             if self.containers.window is not window:
                 raise RuntimeError("the crafting window changed before returning ingredients")
 
-        public_return = not into_grid and not queued
-        expected = (_stack_snapshot(original_grid), _stack_snapshot(original_player)) if public_return else None
+        checked_return = not into_grid and (checked or not queued)
+        expected = (grid_before, player_before) if checked_return else None
 
         def at_write():
-            nonlocal original_player
-            if personal:
+            nonlocal original_player, player_before
+            if personal or checked_workbench:
+                if checked and self.containers._window_close_requested:
+                    raise RuntimeError("the crafting window is closing")
+                if checked and mode is not None and mode() is not generation:
+                    raise RuntimeError("the game mode changed before crafting transfer submission")
                 self._require_grid_state(window, expected_grid)
-                if grid_slot in self._unconfirmed_grid_slots:
+                if (grid_slot in self._unconfirmed_grid_slots
+                        or checked and original_grid is not None and not _valid_transfer_stack(original_grid)):
                     raise RuntimeError("unconfirmed crafting inputs require a new observation")
+            if personal:
                 self._require_no_grid_destroy((grid_endpoint,))
-                if stages_into_observed_empty:
-                    self._uncertain_empty_grid_slots.add(grid_slot)
-            if not public_return:
+            if checked and into_grid:
+                current = inventory._known_main_transfer_slot(player_slot)
+                snapshot = _stack_snapshot(current)
+                if (snapshot is None or player_before is None
+                        or replace(snapshot, count=player_before.count) != player_before):
+                    raise RuntimeError("the crafting source changed before submission")
+                original_player, player_before = current, snapshot
+            if stages_into_observed_empty:
+                self._uncertain_empty_grid_slots.add(grid_slot)
+            if not checked_return:
                 return
             check_return_window()
             grid_item = self._grid_slots.get(grid_slot)
             player_item = inventory.slots.get(player_slot)
             if (_stack_snapshot(grid_item), _stack_snapshot(player_item)) != expected:
                 raise RuntimeError("crafting transfer slots changed before returning ingredients")
+            if checked and player_item is not None and inventory._known_main_transfer_slot(player_slot) is None:
+                raise RuntimeError("unconfirmed player slot requires a new observation")
             owner = inventory._pending_requests[request_id]
             if any(pending is not owner for pending in inventory._requests_for_endpoints((player_endpoint,))):
                 raise RuntimeError("the player slot has a pending item-stack request")
             original_player = player_item
+            player_before = _stack_snapshot(player_item)
 
         return await inventory._request_item_stack(
             request, apply, timeout=timeout, queued=queued,
-            before_send=check_return_window if not personal and not into_grid and queued else None,
-            _at_write=at_write if personal or public_return else None,
+            before_send=check_return_window if not (personal or checked_workbench or into_grid) and queued else None,
+            _at_write=at_write if personal or checked_workbench or checked_return else None,
             _endpoints=frozenset((player_endpoint, grid_endpoint)),
+            _on_slot_observed=observe if checked else None,
+            _on_failed_submission=on_failed_submission if checked else None,
         )
 
     async def craft_grid(self, recipe_id: str | int, destination_slot: int, *,
@@ -1132,8 +1211,7 @@ class Recipes:
             _validate_multi_result_slots(recipe, destination_slots)
         if any(not 1 <= output.count * times <= 255 for output in recipe.results):
             raise ValueError("result stack count must fit in a byte")
-        grid_slots = (range(32, 41) if window.container_type == "WORKBENCH"
-                      else range(28, 32))
+        grid_slots = _WORKBENCH_GRID_SLOTS if window.container_type == "WORKBENCH" else _PERSONAL_GRID_SLOTS
         if not self._unconfirmed_grid_slots.isdisjoint(grid_slots):
             raise RuntimeError("unconfirmed crafting inputs require a new observation")
 
@@ -1208,7 +1286,7 @@ class Recipes:
         personal = window.container_type == "INVENTORY"
         grid_endpoints = {_CraftingGridEndpoint(id(window), slot, personal=personal) for slot in grid}
         reserved_grid = grid_endpoints
-        if personal:
+        if personal or (window.container_type == "WORKBENCH" and getattr(self.packets.protocol, "number", None) == 2225):
             reserved_grid = grid_endpoints | {_CraftingGridEndpoint(id(window), slot) for slot in grid_slots if slot not in grid}
         player_endpoints = {(None, slot) for slot in destination_slots}
         expected_grid = {slot: self._grid_state(slot) for slot in grid}
