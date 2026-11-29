@@ -17,7 +17,10 @@ FURNACE_INPUT = "FURNACE_INGREDIENT_CONTAINER"
 FUEL = "FURNACE_FUEL_CONTAINER"
 FURNACE_RESULT = "FURNACE_RESULT_CONTAINER"
 BREWING_RESULT = "BREWING_STAND_RESULT_CONTAINER"
+BREWING_INPUT = "BREWING_STAND_INPUT_CONTAINER"
+BREWING_FUEL = "BREWING_STAND_FUEL_CONTAINER"
 POTION, SPLASH_POTION, LINGERING_POTION = 430, 571, 572
+NETHER_WART, BLAZE_POWDER = 294, 433
 SPECIALIZED_INPUTS = (
     ("SMOKER", "minecraft:smoker", "SMOKER_INGREDIENT_CONTAINER", 730, "minecraft:beef", "minecraft:raw_gold"),
     ("BLAST_FURNACE", "minecraft:blast_furnace", "BLAST_FURNACE_INGREDIENT_CONTAINER", 731,
@@ -1064,9 +1067,12 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "observed cursor and slot"):
             await click(1, area="container")
         self.cursor()
-        for slot, area in ((0, "container"), (4, "container"), (5, "container"), (1, "inventory")):
+        for slot, area in ((5, "container"), (1, "inventory")):
             with self.subTest(slot=slot, area=area), self.assertRaisesRegex(RuntimeError, "current ordinary brewing stand"):
                 await click(slot, area=area)
+        for slot in (0, 4):
+            with self.subTest(slot=slot), self.assertRaisesRegex(RuntimeError, "requires an occupied cursor"):
+                await click(slot, area="container")
         self.game_mode("CREATIVE")
         with self.assertRaisesRegex(RuntimeError, "survival mode"):
             await click(1, area="container")
@@ -1128,6 +1134,104 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.container_slots[1].net_id_variant, 9)
         self.assertEqual(self.bot._inventory._cursor_item.net_id_variant, 8)
         self.assertEqual(len(self.outgoing()), 5)
+
+    async def test_brewing_material_click_respects_compatible_stacks_and_capacity(self):
+        click = self.bot.click_window_slot
+        place = self.bot.place_one_from_cursor
+        pending = self.hold_requests()
+        supplies = {NETHER_WART: "minecraft:nether_wart", BLAZE_POWDER: "minecraft:blaze_powder"}
+        self.bot._session.item_registry = ItemRegistrySnapshot(supplies)
+        for slot, domain, material in ((0, BREWING_INPUT, NETHER_WART), (4, BREWING_FUEL, BLAZE_POWDER)):
+            with self.subTest(slot=slot):
+                self.open_brewing_stand()
+                self.cursor(material, 3, 7)
+                with self.assertRaisesRegex(ValueError, "compatible destination stack"):
+                    await click(slot, area="container")
+                self.cursor(ranges.PAPER, 3, 7)
+                with self.assertRaisesRegex(ValueError, "requires an observed stack"):
+                    await click(slot, area="container", button="right")
+                with self.assertRaisesRegex(ValueError, "requires an observed stack"):
+                    await place(slot, destination_area="container")
+                self.cursor(material, 65, 7)
+                with self.assertRaisesRegex(ValueError, "requires an observed stack"):
+                    await click(slot, area="container", button="right")
+                self.cursor(material, 3, 7, user_data=named("Brew"))
+                self.set_slot(2, slot, self.stack(material, 63, 8))
+                with self.assertRaisesRegex(ValueError, "compatible stacks"):
+                    await click(slot, area="container", button="right")
+                report = await place(slot, destination_area="container")
+                self.assertEqual((report.stop_reason, report.steps), ("destination_full", ()))
+
+                self.cursor(material, 3, 7)
+                before = len(self.outgoing())
+                with self.assertRaisesRegex(ValueError, "room for the entire cursor stack"):
+                    await click(slot, area="container")
+                self.assertEqual(len(self.outgoing()), before)
+                placing = self.start(place(slot, destination_area="container"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                action, = request.actions
+                self.assertIsInstance(action, self.b.ItemStackRequestCereal.PlaceActionData)
+                self.assertEqual((action.amount, self.address(action.source), self.address(action.destination)),
+                                 (1, (CURSOR, 0, 7), (domain, slot, 8)))
+                self.reply(request, [(CURSOR, 0, 2, 7), (domain, slot, 64, 8)])
+                result = await placing
+                self.assertEqual((result.confirmed_count, result.stop_reason), (1, "complete"))
+                self.assertEqual(self.bot.container_slots[slot].stack_size, 64)
+                self.assertEqual(self.bot.last_cursor_observation.count, 2)
+                self.assertIsNone(await click(slot, area="container"))
+                report = await place(slot, destination_area="container")
+                self.assertEqual((report.stop_reason, report.steps), ("destination_full", ()))
+                self.assertEqual(len(self.outgoing()), before + 1)
+
+    async def test_place_brewing_material_requires_a_confirmed_cursor_and_matching_receipt(self):
+        self.open_brewing_stand()
+        self.bot._session.item_registry = ItemRegistrySnapshot({NETHER_WART: "minecraft:nether_wart"})
+        place = self.bot.place_one_from_cursor
+        report = await place(0, destination_area="container")
+        self.assertEqual((report.stop_reason, report.steps), ("unobserved", ()))
+        self.cursor(NETHER_WART, 3, 7)
+        pending = self.hold_requests()
+        placing = self.start(place(0, destination_area="container"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.reply(request, [(CURSOR, 0, 2, 7), (BREWING_RESULT, 0, 1, 8)])
+        result = await placing
+        self.assertEqual((result.stop_reason, result.confirmed_count), ("unconfirmed", 0))
+        self.assertEqual((result.steps[0].request_id, result.steps[0].verdict), (request.client_request_id.raw_id, "SUCCESS"))
+        self.assertEqual(self.bot.container_slots[0].id, 0)
+        self.assertIsNone(self.bot._inventory._cursor_item)
+        self.cursor(NETHER_WART, 2, 7)
+        report = await place(0, destination_area="container")
+        self.assertEqual((report.stop_reason, report.steps), ("unobserved", ()))
+        self.assertEqual(len(self.outgoing()), 1)
+
+    async def test_brewing_material_rechecks_state_before_sending(self):
+        send = self.stream.send
+        for method in ("click", "place"):
+            for change in ("registry", "mode", "window"):
+                with self.subTest(method=method, change=change):
+                    self.open_brewing_stand()
+                    self.bot._session.item_registry = ItemRegistrySnapshot({NETHER_WART: "minecraft:nether_wart"})
+                    self.cursor(NETHER_WART, 3, 7)
+
+                    async def replace_state(packet, **kwargs):
+                        if isinstance(packet, self.b.ItemStackRequestPacket):
+                            if change == "registry":
+                                self.bot._session.item_registry = ItemRegistrySnapshot({NETHER_WART: "minecraft:paper"})
+                            elif change == "mode":
+                                self.game_mode("CREATIVE")
+                            else:
+                                self.open_brewing_stand()
+                        await send(packet, **kwargs)
+
+                    with patch.object(self.stream, "send", replace_state):
+                        if method == "click":
+                            with self.assertRaises(RuntimeError):
+                                await self.bot.click_window_slot(0, area="container", button="right", timeout=1)
+                        else:
+                            result = await self.bot.place_one_from_cursor(0, destination_area="container", timeout=1)
+                            self.assertEqual(result.stop_reason, "unconfirmed" if change == "registry" else "window_changed")
+                            self.assertEqual(result.steps, ())
+        self.assertEqual(self.outgoing(), [])
 
     async def test_furnace_result_receipt_retires_stale_empty_cursor_when_smelting_adds_output(self):
         click = self.bot.click_window_slot

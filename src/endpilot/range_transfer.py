@@ -13,8 +13,8 @@ from bedrock_protocol import GameType
 
 from ._stack_limits_2225 import STACK_LIMITS
 from .containers import (
-    _BREWING_RESULT, _BREWING_SLOTS, _ENDER_CHEST, _FURNACE_SLOTS, _LLAMA, _PACK_ANIMALS, _PAIRED_CHEST_BLOCKS,
-    _PLAYER_CONTAINERS, _SHULKER_BOXES, _SHULKER_CONTAINER, _same_slot, _storage_window_domain,
+    _BREWING_FUEL, _BREWING_INPUT, _BREWING_RESULT, _BREWING_SLOTS, _ENDER_CHEST, _FURNACE_SLOTS, _LLAMA, _PACK_ANIMALS,
+    _PAIRED_CHEST_BLOCKS, _PLAYER_CONTAINERS, _SHULKER_BOXES, _SHULKER_CONTAINER, _same_slot, _storage_window_domain,
 )
 from .inventory import (
     HeldItemStack, _CraftingGridEndpoint, _DAMAGE_ARMOR_SLOTS, _DAMAGE_OFFHAND_SLOT, _InventoryMoveNotSubmitted,
@@ -37,6 +37,7 @@ _UTILITY_BLOCK_LAYOUTS = {
 }
 _PLAYER_SIZE = 36
 _MAX_STEP = 255
+_BREWING_CURSOR_MATERIALS = {_BREWING_INPUT: "minecraft:nether_wart", _BREWING_FUEL: "minecraft:blaze_powder"}
 
 # Inputs of the protocol 2225 vanilla r26_u6 smoker and blast_furnace recipes.
 _SPECIALIZED_FURNACE_INPUTS = {
@@ -117,6 +118,22 @@ def _same_occupied_stack_net_id(first, second):
 def _registered_stack_limit(bot: Bot, item_id: int) -> int | None:
     registry = bot.item_registry
     return None if registry is None else STACK_LIMITS.get(registry.name_for_id(item_id))
+
+
+def _brewing_material_guard(bot: Bot, cursor, expected_name: str) -> Callable[[], None]:
+    def matches():
+        registry = bot.item_registry
+        return (registry is not None and registry.name_for_id(cursor.id) == expected_name
+                and cursor.stack_size <= STACK_LIMITS[expected_name])
+
+    if not matches():
+        raise ValueError("this brewing-stand slot requires an observed stack of " + expected_name)
+
+    def check():
+        if not matches():
+            raise _InventoryMoveNotSubmitted("unconfirmed")
+
+    return check
 
 
 def _plan_step(source, destination, item_id, remaining, limit, source_slots, destination_slots, *,
@@ -255,12 +272,16 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
         raise RuntimeError("clicking a furnace requires slot 0, 1 or 2 of a current ordinary furnace, "
                            "smoker or blast furnace in survival mode")
     brewing = window.container_type == "BREWING_STAND"
+    brewing_result = False
+    brewing_material = None
     if brewing:
-        if (not chest_slot or slot >= len(_BREWING_SLOTS) or _BREWING_SLOTS[slot] != _BREWING_RESULT
+        if (not chest_slot or slot >= len(_BREWING_SLOTS)
                 or bot.game_mode != GameType.SURVIVAL or not containers._cursor_workstation_is_current(window)):
-            raise RuntimeError("clicking a brewing-stand bottle requires slot 1, 2 or 3 of a current ordinary "
-                               "brewing stand in survival mode")
-        if button != "left":
+            raise RuntimeError("clicking a brewing stand requires a slot of a current ordinary brewing stand in survival mode")
+        domain = _BREWING_SLOTS[slot]
+        brewing_result = domain == _BREWING_RESULT
+        brewing_material = _BREWING_CURSOR_MATERIALS.get(domain)
+        if brewing_result and button != "left":
             raise RuntimeError("clicking a brewing-stand bottle requires a left click with an empty cursor")
     furnace_input = furnace and slot == 0
     furnace_result = furnace and slot == 2
@@ -326,13 +347,19 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
     take = not cursor.id
     if furnace_result and not take:
         raise ValueError("clicking a furnace result requires a left click with an empty cursor")
-    if brewing:
+    if brewing_result:
         if not take:
             raise RuntimeError("clicking a brewing-stand bottle requires a left click with an empty cursor")
         if peer.id and peer.stack_size != 1:
             raise RuntimeError("clicking a brewing-stand bottle requires an observed single-item result")
     peer_container = containers if chest_slot else None
     validate_at_write = None
+    if brewing_material is not None:
+        if take:
+            raise RuntimeError("placing a brewing material requires an occupied cursor")
+        if not right and not peer.id:
+            raise ValueError("left-clicking a brewing material slot requires a compatible destination stack")
+        validate_at_write = _brewing_material_guard(bot, cursor, brewing_material)
     ingredients = _SPECIALIZED_FURNACE_INPUTS.get(window.container_type) if furnace_input else None
     if ingredients is not None and not take:
         def ingredient_name():
@@ -376,6 +403,8 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
     else:
         source_key, target_key = _merge_key(cursor), _merge_key(peer)
         if source_key != target_key:
+            if brewing_material is not None:
+                raise ValueError("placing a brewing material requires compatible stacks")
             if furnace_input:
                 raise ValueError("clicking a furnace input cannot swap incompatible stacks")
             if furnace:
@@ -406,6 +435,8 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
             return None
         if furnace_input and not right and amount < cursor.stack_size:
             raise ValueError("clicking a furnace input requires room for the entire stack")
+        if brewing_material is not None and not right and amount < cursor.stack_size:
+            raise ValueError("left-clicking a brewing material slot requires room for the entire cursor stack")
 
         check_ingredient = validate_at_write
 
@@ -457,7 +488,17 @@ async def _transfer_cursor(
     furnace = (returning_to_main and window is not None and containers is not None
                and window.container_type in _FURNACE_SLOTS and bot.game_mode == GameType.SURVIVAL
                and containers._cursor_workstation_is_current(window))
-    block_window = ((chest or workbench or furnace) and window.position is not None
+    brewing = (place_one and to_chest_slot and window is not None and containers is not None
+               and window.container_type == "BREWING_STAND" and bot.game_mode == GameType.SURVIVAL
+               and containers._cursor_workstation_is_current(window))
+    brewing_material = None
+    if brewing:
+        if slots.start < len(_BREWING_SLOTS):
+            brewing_material = _BREWING_CURSOR_MATERIALS.get(_BREWING_SLOTS[slots.start])
+        if brewing_material is None:
+            raise RuntimeError("placing a brewing material requires the input or fuel slot")
+    workstation = furnace or brewing
+    block_window = ((chest or workbench or workstation) and window.position is not None
                     and window.entity_unique_id == -1 and bot.protocol.number == 2225)
     if inventory is None or not (personal or block_window):
         if returning_to_main:
@@ -467,7 +508,7 @@ async def _transfer_cursor(
         raise RuntimeError("open a protocol 2225 workbench, observed ordinary chest or personal inventory for cursor transfers")
     chest_width = containers._ordinary_chest_width(window) if chest else None
     layout = containers._layout_token if chest else None
-    mode_generation = inventory._game_mode_generation() if furnace else None
+    mode_generation = inventory._game_mode_generation() if workstation else None
     if to_chest_slot and chest_width is not None:
         if take and slots >= chest_width:
             raise ValueError(f"source_slot must be within 0..{chest_width - 1} for this chest")
@@ -478,7 +519,7 @@ async def _transfer_cursor(
         return (inventory._cursor_window is window and (not chest or (
             containers._layout_token is layout and containers._ordinary_chest_width(window) == chest_width
             and chest_width is not None
-        )) and (not furnace or (
+        )) and (not workstation or (
             inventory._game_mode_generation() is mode_generation
             and containers._cursor_workstation_is_current(window)
         )))
@@ -515,6 +556,7 @@ async def _transfer_cursor(
         return result("source_exhausted" if take or place_one else "complete")
 
     item_id = int(source_item.id)
+    check_material = _brewing_material_guard(bot, cursor_item, brewing_material) if brewing_material is not None else None
     limit = None if furnace else _registered_stack_limit(bot, item_id)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
@@ -537,7 +579,7 @@ async def _transfer_cursor(
                 writable_destinations = {
                     index for index, item in destinations.items()
                     if writable(index, exclusive_only=False)
-                    and not (furnace and _same_occupied_stack_net_id(cursor_item, item))
+                    and not (workstation and _same_occupied_stack_net_id(cursor_item, item))
                 }
                 plan = _plan_step({0: cursor_item}, destinations, item_id, remaining, limit, range(1), slots,
                                   writable_destination=writable_destinations)
@@ -561,10 +603,13 @@ async def _transfer_cursor(
                 nonlocal confirmed, expected_cursor
                 confirmed, expected_cursor = moved, cursor_after
 
-            def validate_merge_capacity():
-                current_limit = _registered_stack_limit(bot, item_id)
-                if current_limit is None or peer_item.stack_size + amount > current_limit:
-                    raise _InventoryMoveNotSubmitted("unconfirmed")
+            def validate_station_placement():
+                if check_material is not None:
+                    check_material()
+                if peer_item.id:
+                    current_limit = _registered_stack_limit(bot, item_id)
+                    if current_limit is None or peer_item.stack_size + amount > current_limit:
+                        raise _InventoryMoveNotSubmitted("unconfirmed")
 
             def record_reply(reply):
                 verdict = reply.result.name
@@ -583,8 +628,8 @@ async def _transfer_cursor(
                     window, index, amount, take=take, peer_item=peer_item, cursor_item=cursor_item,
                     timeout=time_left, on_submitted=record_submission, on_confirmed=confirm,
                     window_is_current=window_is_current, containers=containers if to_chest_slot else None,
-                    strict=furnace, furnace=furnace,
-                    validate_at_write=validate_merge_capacity if furnace and peer_item.id else None,
+                    strict=workstation, furnace=furnace,
+                    validate_at_write=validate_station_placement if brewing or (furnace and peer_item.id) else None,
                 )
             except _InventoryMoveNotSubmitted as stopped:
                 steps.pop()

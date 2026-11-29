@@ -192,6 +192,11 @@ one item in chest slot 14. Chest actions require the current window's complete
 27-slot single chest or verified 54-slot double chest layout. Either half
 opens a verified double chest with the same slot ordering.
 
+In a current ordinary brewing stand in survival, `place_one_from_cursor`
+also accepts `destination_area="container"` with slot 0 for nether wart or
+slot 4 for blaze powder. The window needs all five slots and a current cursor
+description. The destination must be empty or hold a compatible stack with room.
+
 Call `await bot.return_cursor_to_inventory(range(13, 15))` to place the cursor
 stack in main inventory slots 13 and 14, or call
 `await bot.return_cursor_to_container(range(13, 15))` for chest slots 13 and 14.
@@ -310,6 +315,13 @@ moves one observed bottle onto an empty cursor. The window needs the observed
 vanilla block, all five slots and a cursor description received since it
 opened. A confirmed empty bottle slot returns `None` without a request. A
 submitted take returns the matching server verdict, including a rejection.
+
+In the same brewing stand window, use
+`await bot.click_window_slot(0, area="container", button="right")` to place one
+observed nether wart from the cursor into slot 0. Use slot 4 for blaze powder.
+Right-click accepts an empty destination or a compatible stack with room.
+Left-click merges the entire cursor stack into a compatible destination stack
+with enough room. A submitted click returns the matching item-stack verdict.
 
 In your own protocol 2225 survival inventory, use
 `await bot.click_window_slot(28, area="crafting")` to click the personal
