@@ -2720,16 +2720,16 @@ class Containers:
                 )))
 
     async def _move_within_container(self, window, source, destination, amount, *, domain, timeout, expected,
-                                     window_is_current, on_submitted, on_confirmed, llama=None):
+                                     window_is_current, on_submitted, on_confirmed, animal=None):
         indices = source, destination
         originals = dict(zip(indices, expected, strict=True))
-        if llama is None:
+        if animal is None:
             anchor, target_endpoint = (self._block_transfer_endpoint(index, domain=domain) for index in indices)
             endpoints = (anchor, target_endpoint)
             if None in endpoints:
                 raise _InventoryMoveNotSubmitted("window_changed")
         else:
-            endpoints = tuple((llama.instance, index) for index in indices)
+            endpoints = tuple((animal.instance, index) for index in indices)
             if originals[source].net_id_variant == originals[destination].net_id_variant:
                 raise _InventoryMoveNotSubmitted("unobserved")
         indexed_endpoints = dict(zip(endpoints, indices, strict=True))
@@ -2765,13 +2765,13 @@ class Containers:
                 raise _InventoryMoveNotSubmitted("unconfirmed")
             # A replaced descriptor is a newer observation even when its values repeat.
             if any(self._slots.get(index) is not originals[index] or (
-                not self._can_plan_container_slot(index) if llama is None
+                not self._can_plan_container_slot(index) if animal is None
                 else self._transfer_slot_is_unconfirmed(index, None)
             ) for index in indices):
                 raise _InventoryMoveNotSubmitted("unobserved")
             on_submitted(own.reply)
 
-        def mark_llama_slots_unconfirmed():
+        def mark_animal_slots_unconfirmed():
             # A repeated pre-move descriptor does not resolve a possible write.
             self._unconfirmed_transfer_slots.update(
                 index for index in indices if _same_slot(self._slots.get(index), originals[index])
@@ -2779,12 +2779,12 @@ class Containers:
 
         def mark_conflict():
             nonlocal conflicted
-            if llama is not None:
+            if animal is not None:
                 pending = inventory._pending_requests.get(request_id)
                 if pending is not None and not pending.submitted:
                     return
                 if window_is_current():
-                    mark_llama_slots_unconfirmed()
+                    mark_animal_slots_unconfirmed()
             conflicted = True
 
         def observe(endpoint, item):
@@ -2799,7 +2799,7 @@ class Containers:
         def apply(response):
             if response.result.name != "SUCCESS":
                 return
-            if llama is not None:
+            if animal is not None:
                 if not window_is_current():
                     return
                 corrections = {index: _exchange_receipt(response, (domain,), index) for index in indices}
@@ -2825,7 +2825,7 @@ class Containers:
                 if conflicted:
                     return None
                 receipts = tuple(map(corrections.get, indices))
-                if llama is not None:
+                if animal is not None:
                     moved = _confirmed_animal_move(
                         originals[source], originals[destination], receipts, amount,
                         ((self._slots, indices), (inventory.slots, ())),
@@ -2854,8 +2854,8 @@ class Containers:
             moved = apply_endpoints()
             if moved is not None:
                 on_confirmed(moved)
-            elif llama is not None:
-                mark_llama_slots_unconfirmed()
+            elif animal is not None:
+                mark_animal_slots_unconfirmed()
             else:
                 for endpoint, index in indexed_endpoints.items():
                     if current[index] is originals[index]:
@@ -2863,7 +2863,7 @@ class Containers:
 
             # Unrelated corrections can resolve a known stack, but do not
             # establish that another pending request moved it.
-            if llama is None:
+            if animal is None:
                 for index, slot in corrections.items():
                     if index in originals:
                         continue
@@ -2877,7 +2877,7 @@ class Containers:
         return await inventory._request_item_stack(
             request, apply, timeout=timeout, _endpoints=frozenset(endpoints), _range_step=True,
             _on_unconfirmed=mark_conflict, _on_slot_observed=observe, _at_write=at_write,
-            _exclusive_exchange=llama is not None,
+            _exclusive_exchange=animal is not None, _on_failed_submission=mark_conflict if animal is not None else None,
         )
 
     def close(self) -> None:

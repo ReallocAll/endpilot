@@ -886,8 +886,9 @@ async def transfer_container_range(
     shulker box or personal ender chest, or an ordinary double chest with
     both halves observed and paired. Observe the ender chest block before
     opening the window. Use the server's 54-slot order for double chests.
-    On protocol 2225, a chested llama needs its complete observed layout
-    and both ranges must use cargo slots starting at 1.
+    On protocol 2225, a chested donkey or mule needs its complete 16-slot
+    window and a chested llama needs its full strength-based layout. Both
+    ranges use animal cargo slots starting at 1.
     Fill compatible stacks before empty slots and count only moves
     confirmed by matching corrections to both slots. The optional
     synchronous match and transfer_progress follow transfer_inventory_range.
@@ -938,21 +939,21 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
         inventory, containers = bot._inventory, bot._containers
         window = bot.open_window
         kind = "CONTAINER" if in_container else "INVENTORY"
-        llama = None
+        animal = None
         if in_container and containers is not None and window is not None and window.container_type == "HORSE":
             entity = containers._entity_container
-            if entity is not None and entity.actor_type == _LLAMA:
-                llama = entity
+            if entity is not None and entity.actor_type in (*_PACK_ANIMALS, _LLAMA):
+                animal = entity
         if (inventory is None or containers is None or window is None
-                or (window.container_type != kind and llama is None)):
+                or (window.container_type != kind and animal is None)):
             target = "a block storage window" if in_container else "the player inventory"
             raise RuntimeError(f"open {target} before transferring items")
         name = domain = None
         paired = False
-        if llama is not None:
-            if not llama.is_visible() or containers._window_close_requested:
+        if animal is not None:
+            if not animal.is_visible() or containers._window_close_requested:
                 return result("window_changed")
-            slot_count = containers._animal_cargo_slot_count(window, llama)
+            slot_count = containers._animal_cargo_slot_count(window, animal)
             if slot_count is None or not containers._equipment_layout_is_known(slot_count):
                 return result("unobserved")
             _check_range(source_slots, slot_count, "source_slots", start=1)
@@ -1000,16 +1001,16 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
                     and containers.window is window and containers._layout_token is layout
                     and not target_replaced
                     and (not paired or containers._paired_chest_window_is_current(window))
-                    and (not in_container or llama is not None or (not containers._storage_block_replaced
+                    and (not in_container or animal is not None or (not containers._storage_block_replaced
                                                                    and containers._current_window_block_name(window) == name))
-                    and (llama is None or (containers._animal_cargo_slot_count(window, llama) == slot_count
+                    and (animal is None or (containers._animal_cargo_slot_count(window, animal) == slot_count
                                            and containers._equipment_layout_is_known(slot_count))))
 
         registry = bot.item_registry
         item_id = None if registry is None else registry.id_for_name(item)
         if not item_id:
             return result("unobserved")
-        if (in_container and llama is None and name != _ENDER_CHEST
+        if (in_container and animal is None and name != _ENDER_CHEST
                 and (name != "minecraft:chest" or containers._storage_block_replaced is None)):
             stop_watching = containers._watch_transfer_block(window.position, observe_target)
         limit = STACK_LIMITS.get(item) if bot.protocol.number == 2225 else None
@@ -1019,7 +1020,7 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
         while remaining:
             if not window_is_current():
                 return result("window_changed")
-            if llama is not None:
+            if animal is not None:
                 slots = containers.slots
 
                 def writable(index):
@@ -1096,7 +1097,7 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
                     reply = await containers._move_within_container(
                         window, origin, target, amount, domain=domain, timeout=time_left, expected=expected,
                         window_is_current=window_is_current, on_submitted=retain_watch_until,
-                        on_confirmed=confirm_container, llama=llama,
+                        on_confirmed=confirm_container, animal=animal,
                     )
                 else:
                     reply = await inventory.move_item(

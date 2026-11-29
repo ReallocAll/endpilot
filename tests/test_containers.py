@@ -458,7 +458,9 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
         marker = self.b.SetTimePacket()
         passed = asyncio.create_task(self.bot.packets.wait_for_packet(marker.ID, timeout=1))
         await asyncio.sleep(0)
-        self.wire.incoming.put_nowait(write_batch(map(self.bot.protocol.encode, (*packets, marker))))
+        self.wire.incoming.put_nowait(write_batch(
+            packet if isinstance(packet, RawPacket) else self.bot.protocol.encode(packet) for packet in (*packets, marker)
+        ))
         await passed
 
     def start(self, operation):
@@ -1162,6 +1164,9 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(OSError, "failed after"):
                 await self.reorder_llama()
         sent = list(self.wire.sent)
+        request, = self.wire.sent[-1].requests
+        await self.deliver(contents)
+        await self.reply_stack(request, ("LEVEL_ENTITY_CONTAINER", 1, 4, 31), ("LEVEL_ENTITY_CONTAINER", 3, 7, 33))
         self.assertEqual((await asyncio.wait_for(self.reorder_llama(), .2)).stop_reason, "unobserved")
         self.assertEqual(self.wire.sent, sent)
 
@@ -1742,6 +1747,179 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
         opening = await self.start_open(36)
         await self.deliver(self.pack_animal_equipment(), self.storage_content(16, (15, 7, 13)))
         return await opening
+
+    def reorder_pack_cargo(self, source=range(15, 16), destination=range(12, 14), *, count=4):
+        return transfer_container_range(self.bot, item="minecraft:paper", count=count, source_slots=source,
+                                        destination_slots=destination, timeout=2)
+
+    async def test_pack_cargo_reorder_requires_all_sixteen_slots_and_rejects_saddle_ranges(self):
+        b = self.b
+        await self.prepare_pack_animal(animal="mule")
+        await self.deliver(b.ItemRegistryPacket(items=[b.ItemData(id=306, name="minecraft:paper")]))
+        opening = await self.start_open(36)
+        await self.deliver(self.pack_animal_equipment(), self.pack_animal_chested(True),
+                           self.storage_content(15, (12, 62, 41)))
+        await opening
+        sent = list(self.wire.sent)
+        self.assertEqual((await self.reorder_pack_cargo()).stop_reason, "unobserved")
+        await self.deliver(self.storage_content(16, (12, 62, 41), (15, 7, 42)))
+        for source, destination in ((range(0, 1), range(12, 14)), (range(15, 16), range(0, 1)),
+                                    (range(15, 17), range(12, 14))):
+            with self.assertRaisesRegex(ValueError, "half-open range within 1..16"):
+                await self.reorder_pack_cargo(source, destination)
+        self.assertEqual(self.wire.sent, sent)
+        await self.deliver(self.horse_closed())
+
+        opening = await self.start_open(36)
+        await self.deliver(self.pack_animal_equipment(), self.pack_animal_chested(False), self.storage_content(1))
+        await opening
+        sent = list(self.wire.sent)
+        self.assertEqual((await self.reorder_pack_cargo()).stop_reason, "unobserved")
+        self.assertEqual(self.wire.sent, sent)
+
+    async def test_pack_cargo_reorder_keeps_confirmed_prefix_when_chest_is_lost_at_write(self):
+        b = self.b
+        cargo = "LEVEL_ENTITY_CONTAINER"
+        await self.open_full_pack_animal("donkey")
+        await self.deliver(b.ItemRegistryPacket(items=[b.ItemData(id=306, name="minecraft:paper")]),
+                           self.storage_content(16, (12, 62, 41), (14, 8, 40), (15, 7, 42)),
+                           b.InventorySlotPacket(inventory_id=2, slot=0, item=self.saddle(net=33)),
+                           self.main_slot(13, self.storage_item(3, 50)))
+        move, first = await self.submit_stack(self.reorder_pack_cargo())
+        sent = list(self.wire.sent)
+        send = self.bot.packets.send
+
+        async def lose_chest_before_write(packet, **options):
+            if isinstance(packet, b.ItemStackRequestPacket):
+                await self.deliver(self.pack_animal_chested(False), self.pack_animal_chested(True))
+            return await send(packet, **options)
+
+        with patch.object(self.bot.packets, "send", lose_chest_before_write):
+            await self.reply_stack(first, (cargo, 15, 5, 42), (cargo, 12, 64, 41))
+            result = await move
+        self.assertEqual((result.confirmed_count, result.stop_reason), (2, "window_changed"))
+        step, = result.steps
+        self.assertEqual((step.source_slot, step.destination_slot, step.confirmed), (15, 12, 2))
+        self.assertEqual(self.wire.sent, sent)
+        self.assertEqual([self.bot.container_slots[i].net_id_variant for i in (0, 14, 15)], [33, 40, 42])
+        self.assertEqual(self.bot.inventory_slots[13].net_id_variant, 50)
+
+    async def test_pack_cargo_reorder_old_success_cannot_change_replacement_animal_window(self):
+        b = self.b
+        cargo = "LEVEL_ENTITY_CONTAINER"
+        old = await self.open_full_pack_animal("mule")
+        await self.deliver(b.ItemRegistryPacket(items=[b.ItemData(id=306, name="minecraft:paper")]),
+                           self.storage_content(16, (12, 62, 41), (15, 7, 42)))
+        move, request = await self.submit_stack(self.reorder_pack_cargo())
+        await self.deliver(self.horse_closed(), b.RemoveActorPacket(entity_id=-206))
+        local = await self.open_full_pack_animal("mule")
+        self.assertEqual(local, old)
+        self.assertIsNot(local, old)
+        await self.deliver(self.storage_content(16, (12, 9, 51), (15, 8, 52)))
+        await self.reply_stack(request, (cargo, 15, 5, 42), (cargo, 12, 64, 41))
+        result = await move
+        self.assertEqual((result.stop_reason, result.confirmed_count), ("window_changed", 0))
+        self.assertEqual([(self.bot.container_slots[i].stack_size, self.bot.container_slots[i].net_id_variant)
+                          for i in (12, 15)], [(9, 51), (8, 52)])
+        next_move, request = await self.submit_stack(self.reorder_pack_cargo(count=2))
+        await self.reply_stack(request, (cargo, 15, 6, 52), (cargo, 12, 11, 51))
+        self.assertEqual((await next_move).confirmed_count, 2)
+
+    async def start_failed_pack_cargo_reorder(self, animal, failure):
+        old = await self.open_full_pack_animal(animal)
+        contents = self.storage_content(16, (12, 62, 41), (14, 8, 44), (15, 7, 42))
+        await self.deliver(self.b.ItemRegistryPacket(items=[self.b.ItemData(id=306, name="minecraft:paper")]), contents)
+        if failure == "write":
+            send = self.wire.send
+
+            async def fail_after_write(batch):
+                await send(batch)
+                if isinstance(self.wire.sent[-1], self.b.ItemStackRequestPacket):
+                    raise OSError("transport failed after writing the request")
+
+            with patch.object(self.wire, "send", fail_after_write):
+                with self.assertRaisesRegex(OSError, "failed after writing"):
+                    await self.reorder_pack_cargo(destination=range(13, 14), count=2)
+            request, = self.wire.sent[-1].requests
+        else:
+            move, request = await self.submit_stack(self.reorder_pack_cargo(destination=range(13, 14), count=2))
+            await self.deliver(RawPacket(self.b.ItemStackResponsePacket.ID, b""))
+            with self.assertRaisesRegex(ValueError, "could not decode item-stack response"):
+                await move
+        return old, contents, request
+
+    async def test_donkey_reorder_write_error_keeps_late_verdict_ownership(self):
+        await self.check_failed_pack_cargo_reorder("donkey", "write")
+
+    async def test_mule_reorder_decode_error_keeps_late_verdict_ownership(self):
+        await self.check_failed_pack_cargo_reorder("mule", "decode")
+
+    async def check_failed_pack_cargo_reorder(self, animal, failure):
+        cargo = "LEVEL_ENTITY_CONTAINER"
+        old, contents, request = await self.start_failed_pack_cargo_reorder(animal, failure)
+        await self.deliver(contents)
+        sent = list(self.wire.sent)
+        await self.reply_stack(request, (cargo, 15, 5, 42), (cargo, 13, 2, 43))
+        self.assertEqual((await asyncio.wait_for(self.reorder_pack_cargo(destination=range(13, 14)), .2)).stop_reason,
+                         "unobserved")
+        self.assertEqual((await asyncio.wait_for(self.reorder_pack_cargo(range(14, 15), range(13, 14)), .2)).stop_reason,
+                         "unobserved")
+        self.assertEqual(self.wire.sent, sent)
+        self.assertIs(self.bot.open_window, old)
+        self.assertEqual(self.bot.container_slots[14].net_id_variant, 44)
+
+        await self.deliver(self.storage_content(16, (12, 62, 41), (13, 2, 43), (14, 8, 44), (15, 5, 42)))
+        repaired, request = await self.submit_stack(self.reorder_pack_cargo(destination=range(13, 14), count=1))
+        await self.reply_stack(request, (cargo, 15, 4, 42), (cargo, 13, 3, 43))
+        self.assertEqual((await repaired).confirmed_count, 1)
+
+    async def test_failed_pack_cargo_reorder_preserves_a_fresh_slot_without_releasing_the_other(self):
+        cargo = "LEVEL_ENTITY_CONTAINER"
+        _, contents, request = await self.start_failed_pack_cargo_reorder("mule", "decode")
+        await self.deliver(contents, self.b.InventorySlotPacket(inventory_id=2, slot=15, item=self.storage_item(5, 42)))
+        sent = list(self.wire.sent)
+        self.assertEqual((await asyncio.wait_for(self.reorder_pack_cargo(destination=range(12, 13)), .2)).stop_reason,
+                         "unconfirmed")
+        self.assertEqual(self.wire.sent, sent)
+        await self.reply_stack(request, (cargo, 15, 5, 42))
+        self.assertEqual((await self.reorder_pack_cargo(destination=range(13, 14))).stop_reason, "unobserved")
+        self.assertEqual(self.wire.sent, sent)
+        move, request = await self.submit_stack(self.reorder_pack_cargo(destination=range(12, 13), count=1))
+        await self.reply_stack(request, (cargo, 15, 4, 42), (cargo, 12, 63, 41))
+        self.assertEqual((await move).confirmed_count, 1)
+
+    async def test_failed_pack_cargo_reorder_keeps_newer_full_contents_on_late_success(self):
+        cargo = "LEVEL_ENTITY_CONTAINER"
+        window, _, request = await self.start_failed_pack_cargo_reorder("mule", "decode")
+        await self.deliver(self.storage_content(16, (12, 62, 41), (13, 4, 53), (14, 8, 44), (15, 8, 52)))
+        await self.reply_stack(request, (cargo, 15, 5, 42), (cargo, 13, 2, 43))
+        self.assertIs(self.bot.open_window, window)
+        self.assertEqual([(self.bot.container_slots[i].stack_size, self.bot.container_slots[i].net_id_variant)
+                          for i in (15, 13)], [(8, 52), (4, 53)])
+        move, request = await self.submit_stack(self.reorder_pack_cargo(destination=range(13, 14), count=2))
+        await self.reply_stack(request, (cargo, 15, 6, 52), (cargo, 13, 6, 53))
+        self.assertEqual((await move).confirmed_count, 2)
+
+    async def test_failed_pack_cargo_reorder_late_verdict_does_not_invalidate_new_window(self):
+        b = self.b
+        cargo = "LEVEL_ENTITY_CONTAINER"
+        old, contents, request = await self.start_failed_pack_cargo_reorder("donkey", "write")
+        await self.deliver(self.pack_animal_chested(False), self.pack_animal_chested(True), contents)
+        sent = list(self.wire.sent)
+        with self.assertRaisesRegex(RuntimeError, "storage window"):
+            await self.reorder_pack_cargo()
+        self.assertEqual(self.wire.sent, sent)
+
+        await self.deliver(self.horse_closed(), b.RemoveActorPacket(entity_id=-206))
+        new = await self.open_full_pack_animal("donkey")
+        await self.deliver(contents)
+        self.assertEqual(new, old)
+        self.assertIsNot(new, old)
+        await self.reply_stack(request, (cargo, 15, 5, 42), (cargo, 13, 2, 43))
+        self.assertEqual((self.bot.container_slots[15].stack_size, self.bot.container_slots[13].id), (7, 0))
+        move, request = await self.submit_stack(self.reorder_pack_cargo(destination=range(13, 14), count=2))
+        await self.reply_stack(request, (cargo, 15, 5, 42), (cargo, 13, 2, 51))
+        self.assertEqual((await move).confirmed_count, 2)
 
     async def test_mule_chest_clear_revokes_writes_until_a_new_complete_window(self):
         await self.check_chest_clear_requires_reopen("mule")

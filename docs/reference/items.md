@@ -74,8 +74,8 @@ For a double chest, the SDK must observe both halves and their pairing
 before the window opens. For an ender chest, the SDK must observe the
 block before opening and receive the complete 27-slot contents.
 On protocol 2225, the two ranges can also be in the complete cargo layout
-of the same tracked chested llama. Use slots `1` through the last reported
-slot. Slot `0` is reserved for the carpet.
+of the same tracked chested donkey, mule, or llama. Use slots `1` through
+the last reported slot. Slot `0` holds the saddle or carpet.
 Use `await bot.wait_for_container_slots()` after opening the window. The
 helper fills compatible stacks before using observed empty slots and can
 move items across multiple stacks. Check `confirmed_count` and
@@ -335,6 +335,9 @@ item type. The server decides whether the stacks can merge, including stacks
 with custom names, and can move fewer items when capacity is limited. Both
 calls return the matching server verdict. Check its two slot counts for the
 actual move.
+
+Use `transfer_container_range()` to move items between two disjoint cargo
+ranges in the same complete 16-slot donkey or mule window.
 
 When the server reports a chest state that conflicts with the open layout,
 the current window becomes read-only. Reopen it and wait for complete contents
