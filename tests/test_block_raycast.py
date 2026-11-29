@@ -1,10 +1,11 @@
 import unittest
 from itertools import product
 from math import cos, inf, nextafter, radians
+from unittest.mock import patch
 
 from endpilot import BlockRaycastResult, Bot
-from endpilot.block_raycast import trace_blocks
-from endpilot.blocks import Blocks
+from endpilot.block_raycast import trace_block_visibility, trace_blocks
+from endpilot.blocks import HASHED_AIR_RUNTIME_ID, HASHED_UNKNOWN_RUNTIME_ID, Blocks
 from endpilot.movement import Movement
 
 from test_blocks import PacketStream
@@ -52,6 +53,20 @@ class RaycastBoundaryTests(unittest.TestCase):
         terrain = {(-2, 0, 0): self.cube, (-1, 0, 1): self.cube}
         hit = self.cast(terrain, 0., eye=(-1., 0.5, -0.5))
         self.assertEqual(hit, BlockRaycastResult("hit", 0, (-1, 0, 1), 2, (0., 0.5, 0.), 1.5))
+
+    def test_visibility_stops_at_exact_cell_entry_and_ignores_target_overhang(self):
+        target = (1, 0, 0)
+        terrain = {target: ((-0.5, 0., 0., 1., 1., 1.), False)}
+
+        def visible():
+            return trace_block_visibility((0.5, 0.125, 0.5), target, dimension_id=0,
+                                          outline_at=lambda position: terrain.get(position, self.air))
+
+        self.assertIs(visible(), True)
+        terrain[(0, 0, 0)] = ((0., 0.3125, 0., 1., 1., 1.), False)
+        self.assertIs(visible(), True)  # The surface is reached exactly on entering the target.
+        terrain[(0, 0, 0)] = ((0., nextafter(0.3125, -inf), 0., 1., 1., 1.), False)
+        self.assertIs(visible(), False)
 
 
 class BlockRaycastTests(unittest.IsolatedAsyncioTestCase):
@@ -101,6 +116,110 @@ class BlockRaycastTests(unittest.IsolatedAsyncioTestCase):
         self.deliver(self.b.UpdateBlockPacket(
             pos=self.b.BlockPos(x=x, y=y, z=z), runtime_id=runtime_id, layer=layer,
         ))
+
+    async def test_can_see_block_excludes_an_observed_plant_target(self):
+        self.move((-14.5, 221.5, -8.5))
+        self.air_section()
+        target, front = (-12, 221, -9), (-13, 221, -9)
+        self.update(target, 2667808960)
+        self.assertEqual(self.bot.observed_block_state(target).name, "minecraft:azure_bluet")
+        self.assertEqual(self.bot.raycast_block_towards((-11.5, 221.5, -8.5)),
+                         BlockRaycastResult("unknown", 0, target))
+        self.assertIs(self.bot.can_see_block(target), True)
+        self.update(front, 2150698529)
+        self.assertIs(self.bot.can_see_block(target), False)
+        self.update(front, 2667808960)
+        self.assertIsNone(self.bot.can_see_block(target))
+        self.update(front, HASHED_AIR_RUNTIME_ID)
+        self.assertIs(self.bot.can_see_block(target), True)
+        self.assertEqual(self.movement.rotation, (0., 0.))
+
+    async def test_can_see_block_prefers_a_proven_blocker_in_the_current_step(self):
+        for eye_x, blocker_x, unknown_x, target_x in (
+            (-14.5, -13, -12, -10),
+            (-9.5, -12, -13, -15),
+        ):
+            self.move((eye_x, 221.5, -8.5))
+            self.air_section()
+            target = (target_x, 221, -9)
+            self.update(target, 2150698529)  # Stone.
+            for blocked, unknown, expected in (
+                (False, False, True), (True, False, False), (False, True, None), (True, True, False),
+            ):
+                with self.subTest(eye_x=eye_x, blocked=blocked, unknown=unknown):
+                    self.update((blocker_x, 221, -9), 1741778478 if blocked else HASHED_AIR_RUNTIME_ID)
+                    self.update((unknown_x, 221, -9), 2667808960 if unknown else HASHED_AIR_RUNTIME_ID)
+                    self.assertIs(self.bot.can_see_block(target), expected)
+                    if blocked and unknown:
+                        hit = self.bot.raycast_block_towards((target_x + 0.5, 221.5, -8.5))
+                        self.assertEqual(hit, BlockRaycastResult("unknown", 0, (unknown_x, 221, -9)))
+
+    async def test_can_see_block_checks_an_unknown_owner_before_or_after_a_known_outline(self):
+        self.move((-14.5, 221.09375, -8.5))
+        self.air_section()
+        target, wheat = (-13, 221, -9), (-15, 220, -9)
+        self.update(target, 2150698529)
+        self.update(wheat, 1670228562)  # Mature wheat extends into the eye's cell.
+        point = (-12.5, 221.5, -8.5)
+        self.assertEqual(self.bot.raycast_block_towards(point).position, wheat)
+        for z in (-10, -8):
+            with self.subTest(unknown_z=z):
+                owner = (-15, 220, z)
+                self.update(owner, 2667808960)
+                self.assertIs(self.bot.can_see_block(target), False)
+                self.assertEqual(self.bot.raycast_block_towards(point), BlockRaycastResult("unknown", 0, owner))
+                self.update(owner, HASHED_AIR_RUNTIME_ID)
+
+    async def test_can_see_block_requires_observation_and_stops_at_the_target(self):
+        target = (-1, 221, -9)
+        self.assertIsNone(Bot("Unjoined", protocol=2225).can_see_block(target))
+        self.air_section()
+        self.assertIsNone(self.bot.can_see_block(target))
+        self.move((-14.5, 221.5, -8.5))
+        self.assertIs(self.bot.observed_block(target).is_air, True)
+        self.assertIsNone(self.bot.observed_block((0, 221, -9)))
+        self.assertIs(self.bot.can_see_block(target), True)  # Thirteen blocks, with unknown beyond.
+        self.assertIs(self.bot.can_see_block(iter((-15, 221, -9))), True)
+        self.assertIsNone(self.bot.can_see_block((0, 221, -9)))
+        self.update(target, HASHED_UNKNOWN_RUNTIME_ID)
+        self.assertIsNone(self.bot.can_see_block(target))
+        self.update(target, HASHED_AIR_RUNTIME_ID)
+        for invalid in ((True, 221, -9), (-1., 221, -9), (-1, 221), (-1, 221, -9, 0)):
+            with self.subTest(position=invalid), self.assertRaisesRegex(ValueError, "three integer coordinates"):
+                self.bot.can_see_block(invalid)
+
+        far = (30_000_000, 221, -9)
+        self.update(far, 2150698529)
+        observe = self.blocks._public_raycast_outline_at
+
+        def bounded(position):
+            self.assertLess(position[0], 2, "visibility continued past the first unknown section")
+            return observe(position)
+
+        with patch.object(self.blocks, "_public_raycast_outline_at", side_effect=bounded):
+            self.assertIsNone(self.bot.can_see_block(far))
+        with patch.object(self.stream, "_reader_end_result", return_value=(True, None)):
+            self.assertIsNone(self.bot.can_see_block(target))
+        self.deliver(self.b.ChangeDimensionPacket(dimension_id=1))
+        self.assertIsNone(self.bot.can_see_block(target))
+
+    async def test_can_see_block_uses_thin_and_exact_corner_outlines(self):
+        target = (-11, 221, -9)
+        self.air_section()
+        self.update((-13, 221, -9), 577382071)  # Stone button, with no collision box.
+        self.move((-14.5, 221.5, -9.25))
+        self.assertIs(self.bot.can_see_block(target), False)
+        self.move((-14.5, 221.5, -9.125))
+        self.assertIs(self.bot.can_see_block(target), True)
+
+        diagonal = (-13, 221, -7)
+        self.air_section()
+        self.update((-14, 221, -9), 2150698529)
+        self.update((-15, 221, -8), 2150698529)
+        self.move((-14.5, 221.5, -8.5))
+        self.assertIs(self.bot.can_see_block(diagonal), True)
+        self.move((-14.5, 221.5, -8.499))
+        self.assertIs(self.bot.can_see_block(diagonal), False)
 
     async def test_thin_button_or_barrel_through_the_same_cell(self):
         self.move((-14.5, 221.5, -8.5))

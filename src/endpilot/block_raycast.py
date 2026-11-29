@@ -205,6 +205,31 @@ def trace_blocks_towards(
                          direction_length_squared=length_squared)
 
 
+def trace_block_visibility(
+    eye: Point | None, target: Position, *, dimension_id: int, outline_at: Callable[[Position], OutlineObservation],
+) -> bool | None:
+    """Trace the open segment up to the entrance of the target's unit cell."""
+    if eye is None or not all(map(isfinite, eye)):
+        return None
+    if tuple(map(floor, eye)) == target:
+        return True
+    origin = tuple(map(Fraction, eye))
+    direction = tuple(Fraction(2 * cell + 1, 2) - start for cell, start in zip(target, origin, strict=True))
+    front = _intersection(origin, direction, target, _UNIT_BOX, Fraction)
+    assert front is not None
+    if front[0] == 0:
+        return True
+
+    def visibility_outline(position):
+        # Exclude the target as a possible owner even in an earlier traversed cell.
+        return ((), False) if position == target else outline_at(position)
+
+    hit = _trace_blocks(origin, direction, dimension_id, inf, visibility_outline,
+                        direction_length_squared=sum(component * component for component in direction),
+                        visibility_end=front[0])
+    return None if hit.status == "unknown" else hit.status == "miss"
+
+
 def _face_samples(low, high, axis, plane):
     side, other = (index for index in range(3) if index != axis)
     points = []
@@ -380,13 +405,16 @@ def _trace_blocks(
     eye: _Vector, direction: _Vector, dimension_id: int, max_distance: float,
     outline_at: Callable[[Position], OutlineObservation], *, direction_length_squared: Fraction | None = None,
     stop_at_point: bool = False, any_known_hit: bool = False, visit_cell: Callable[[], None] | None = None,
+    visibility_end: _Scalar | None = None,
 ) -> BlockRaycastResult:
     coordinate = float if direction_length_squared is None else Fraction
     # Compare against the exact world range without rounding the direction or plane parameter.
-    parameter_limit_squared = (None if direction_length_squared is None
+    parameter_limit_squared = (None if direction_length_squared is None or visibility_end is not None
                                else 1 if stop_at_point else Fraction(max_distance) ** 2 / direction_length_squared)
 
     def in_range(parameter: _Scalar) -> bool:
+        if visibility_end is not None:
+            return parameter < visibility_end
         if parameter_limit_squared is None:
             return parameter <= max_distance
         return parameter * parameter <= parameter_limit_squared
@@ -425,7 +453,7 @@ def _trace_blocks(
             owner = (cells[0] + dx, cells[1] + dy, cells[2] + dz)
             outline, unresolved_overhang = observe(owner)
             if outline is None and (owner == position or unresolved_overhang):
-                if not any_known_hit:
+                if not any_known_hit and visibility_end is None:
                     return BlockRaycastResult("unknown", dimension_id, owner)
                 # A known hit still rules out a clear segment.
                 if unresolved is None:
@@ -448,7 +476,9 @@ def _trace_blocks(
             distance = (float(parameter) if direction_length_squared is None
                         else _reaching_distance(parameter * parameter * direction_length_squared))
             return BlockRaycastResult("hit", dimension_id, owner, face, click, distance)
-        if not crossing_in_range:
+        # Block visibility gives a hit in this cell precedence over its unknowns,
+        # then stops before following the ray into an uncertain region.
+        if not crossing_in_range or (visibility_end is not None and unresolved is not None):
             if unresolved is not None:
                 return BlockRaycastResult("unknown", dimension_id, unresolved)
             return BlockRaycastResult("miss", dimension_id)

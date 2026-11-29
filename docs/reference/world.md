@@ -115,6 +115,21 @@ doors, pistons, shulker boxes and scaffolding, yield `None`. Use the raycast
 methods for selection outlines. A stone button can be selected and has an
 empty collision tuple. [Pinned data and regeneration](block-data.md)
 
+## Check visibility to a block cell
+
+`bot.can_see_block((x, y, z))` traces from the current input eye toward the
+center of an observed primary-layer cell, including known air. It returns
+`True` when the line reaches that cell, `False` when a known selection outline
+blocks it before entry, or `None` when the eye, target, or intervening terrain
+is unknown or the session is inactive. Use integer block coordinates in the
+current dimension.
+
+The target's own outline is ignored, including any portion that extends
+beyond its cell. The trace stops at entry and has no fixed reach limit.
+A confirmed blocker still yields `False` when another outline considered
+in the same traversed cell is unknown.
+The query keeps the current aim and sends no packets.
+
 ## Observe block entity updates
 
 `bot.observed_block_entity((x, y, z))` reads an independent native NBT copy

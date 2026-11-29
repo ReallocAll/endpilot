@@ -17,8 +17,8 @@ from .block_data import (
     _vanilla_state_properties, _vanilla_state_survival_break_observed, vanilla_block_state,
 )
 from .block_raycast import (
-    BlockRaycastResult, MiningFaceResult, OutlineObservation, _UNIT_BOX, _plant_raycast_outline, trace_blocks,
-    trace_blocks_towards, trace_mining_face,
+    BlockRaycastResult, MiningFaceResult, OutlineObservation, _UNIT_BOX, _plant_raycast_outline,
+    trace_block_visibility, trace_blocks, trace_blocks_towards, trace_mining_face,
 )
 from .compression import PacketConnection
 from .protocol import RawPacket
@@ -105,10 +105,10 @@ def _column_in_bounds(bounds: tuple[int, int, int, int] | None, x: int, z: int) 
     return min_x <= x <= max_x and min_z <= z <= max_z
 
 
-def _mining_position(position) -> tuple[int, int, int]:
+def _mining_position(position, *, label: str = "mining position") -> tuple[int, int, int]:
     position = tuple(position)
     if len(position) != 3 or any(type(axis) is not int for axis in position):
-        raise ValueError("mining position must contain three integer coordinates")
+        raise ValueError(f"{label} must contain three integer coordinates")
     return position
 
 
@@ -1279,6 +1279,16 @@ class Blocks:
         eye, _ = self.movement.raycast_pose
         return trace_blocks_towards(eye, point, dimension_id=self.dimension_id,
                                     max_distance=max_distance, outline_at=self._public_raycast_outline_at)
+
+    def can_see_block(self, position: tuple[int, int, int]) -> bool | None:
+        if self._closed or self.packets._reader_end_result()[0] or not self.movement._can_send_input:
+            return None
+        target = self.observed_block(position)
+        if target is None or target.is_air is None:
+            return None
+        eye, _ = self.movement.raycast_pose
+        return trace_block_visibility(eye, position, dimension_id=self.dimension_id,
+                                      outline_at=self._public_raycast_outline_at)
 
     def _explosion_collision_at(
         self, position: tuple[int, int, int],
