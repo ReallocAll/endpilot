@@ -393,10 +393,12 @@ observed in the current dimension with matching facing. The panel uses the
 lower half's facing and open state and the upper half's hinge. An unresolved
 pair yields `unknown` if the ray enters the door's cell.
 
-The same queries resolve thin, leafless bamboo with `age_bit=false` from
-its observed block coordinates on the verified vanilla protocol 2225 palette.
-The outline uses Bedrock's world-coordinate float32 precision. If rounding
-collapses it at a large coordinate, the outline stays unknown.
+The same queries resolve bamboo, dandelions, and poppies from their observed
+block coordinates on the verified vanilla protocol 2225 palette. Thin,
+leafless bamboo with `age_bit=false` uses its observed primary layer. The
+other eleven bamboo permutations and both flowers also require an observed
+empty secondary layer. Plant outlines use Bedrock's world-coordinate
+float32 precision. If rounding collapses the outline, the result stays unknown.
 
 ## Observe remote player equipment
 

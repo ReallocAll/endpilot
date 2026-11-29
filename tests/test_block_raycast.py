@@ -1,4 +1,5 @@
 import unittest
+from itertools import product
 from math import cos, inf, nextafter, radians
 
 from endpilot import BlockRaycastResult, Bot
@@ -95,10 +96,10 @@ class BlockRaycastTests(unittest.IsolatedAsyncioTestCase):
                 for sz in range((z - 6) >> 4, ((z + 6) >> 4) + 1):
                     self.air_section((sx, sy, sz))
 
-    def update(self, position, runtime_id):
+    def update(self, position, runtime_id, *, layer=0):
         x, y, z = position
         self.deliver(self.b.UpdateBlockPacket(
-            pos=self.b.BlockPos(x=x, y=y, z=z), runtime_id=runtime_id, layer=0,
+            pos=self.b.BlockPos(x=x, y=y, z=z), runtime_id=runtime_id, layer=layer,
         ))
 
     async def test_thin_button_or_barrel_through_the_same_cell(self):
@@ -147,7 +148,7 @@ class BlockRaycastTests(unittest.IsolatedAsyncioTestCase):
         position, wall = (-17, 0, -16), (-17, 0, -15)
         # Adjacent world float32 inputs at the stock BDS north-face edges.
         lanes = (-16.683334350585938, -16.683332443237305, -16.558332443237305, -16.558330535888672)
-        for hashed, bamboo, stone, other_bamboo in (
+        for hashed, bamboo, stone, additional_bamboo in (
             (True, 1993764742, 2150698529, (494219781, 3505466069, 331964203)),
             (False, 7074, 3317, (7075, 7076, 7080)),
         ):
@@ -176,14 +177,62 @@ class BlockRaycastTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(self.bot.raycast_block_towards(point).status, "unknown")
                 finally:
                     self.blocks._custom_blocks = False
-                for runtime_id in other_bamboo:
+                for runtime_id in additional_bamboo:
                     self.update(position, runtime_id)
-                    self.assertEqual(self.bot.raycast_block_towards(point), BlockRaycastResult("unknown", 0, position))
+                    hit = self.bot.raycast_block_towards(point)
+                    self.assertEqual((hit.status, hit.position), ("hit", position))
                 self.update(position, bamboo)
                 self.assertEqual(self.bot.raycast_block_towards(point).position, position)
                 self.deliver(self.b.ChangeDimensionPacket(dimension_id=1))
                 self.assertEqual(self.bot.raycast_block_towards(point), BlockRaycastResult("unknown", 1))
                 self.deliver(self.b.ChangeDimensionPacket(dimension_id=0))
+
+    async def test_new_plant_outlines_require_observed_air_in_the_extra_layer(self):
+        plant, wall = (16, 0, 31), (16, 0, 32)
+        eye, point = (16.625, .5, 30.), (16.625, .5, 33.)
+        for hashed, air, water, stone, legacy, thick, dandelion, poppy, orchid in (
+            (True, 3690217760, 1211861802, 2150698529, 1993764742, 494219781, 2383143704, 3417975282, 1273766654),
+            (False, 18894, 14122, 3317, 7074, 7075, 23959, 7303, 9602),
+        ):
+            with self.subTest(hashed=hashed):
+                self.blocks.hashed_runtime_ids = hashed
+                self.deliver(self.b.ChangeDimensionPacket(dimension_id=1))
+                self.deliver(self.b.ChangeDimensionPacket(dimension_id=0))
+                for position in product(range(15, 18), range(-1, 2), range(29, 34)):
+                    self.update(position, air)
+                self.update(wall, stone)
+                self.move(eye)
+                await self.bot.look_at(point)
+                unknown = BlockRaycastResult("unknown", 0, plant)
+                for extra in (None, water, air):
+                    if extra is not None:
+                        self.update(plant, extra, layer=1)
+                    for runtime_id in (legacy, thick, dandelion, poppy, orchid):
+                        self.update(plant, runtime_id)
+                        toward = self.bot.raycast_block_towards(point)
+                        self.assertEqual(self.bot.raycast_block(), toward)
+                        if runtime_id == orchid or (extra != air and runtime_id != legacy):
+                            self.assertEqual(toward, unknown)
+                        else:
+                            self.assertEqual((toward.status, toward.position, toward.face), ("hit", plant, 2))
+                            self.assertIsNone(self.bot.observed_block_collision_boxes(plant))
+                            self.assertEqual(self.bot.mining_face(plant).status, "unknown")
+
+    async def test_flower_height_keeps_a_clear_ray_above_the_top(self):
+        plant, wall = (16, 0, 31), (16, 0, 32)
+        self.air_near(plant)
+        self.update(wall, 2150698529)
+        inside, top, outside = 0.5999999642372131, 0.6000000238418579, 0.6000000834465027
+        for runtime_id in (2383143704, 3417975282):
+            with self.subTest(runtime_id=runtime_id):
+                self.update(plant, runtime_id)
+                for y, expected in ((inside, plant), (outside, wall)):
+                    self.move((16.625, y, 30.))
+                    hit = self.bot.raycast_block_towards((16.625, y, 33.))
+                    self.assertEqual((hit.status, hit.position, hit.face), ("hit", expected, 2))
+                self.move((16.625, 2., 31.625))
+                top_hit = self.bot.raycast_block_towards((16.625, 0., 31.625))
+                self.assertEqual(top_hit, BlockRaycastResult("hit", 0, plant, 1, (.625, top, .625), 2. - top))
 
     async def test_thin_bamboo_vertical_translation_and_collapsed_large_world_box(self):
         position = (16, -61, 31)

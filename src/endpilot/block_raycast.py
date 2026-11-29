@@ -1,6 +1,6 @@
 """Read-only ray traversal through observed primary block outlines."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Context, Decimal
 from fractions import Fraction
@@ -26,6 +26,9 @@ _U64_MASK = (1 << 64) - 1
 _SEED_SALT = 0x6A09E667F3BCC909
 _SEED_STEP = 0x9E3779B97F4A7C15
 _FLOAT32 = Struct("<f")
+_BAMBOO_OUTLINE_MAX = {"thin": 0.625, "thick": 0.6875}
+_BAMBOO_LEAVES = frozenset({"no_leaves", "small_leaves", "large_leaves"})
+_FLOWER_OUTLINE = (0.15, 0., 0.15, 0.7, 0.6, 0.7)
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,7 +55,7 @@ class MiningFaceResult:
     distance: float | None = None
 
 
-def _mix_bamboo_seed(value: int) -> int:
+def _mix_position_seed(value: int) -> int:
     value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & _U64_MASK
     value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & _U64_MASK
     return value ^ (value >> 31)
@@ -66,17 +69,17 @@ def _float32(value: float) -> float:
     return _FLOAT32.unpack(_FLOAT32.pack(value))[0]
 
 
-_BAMBOO_OFFSET_STEP = _float32(0.5 / 15)
+_PLANT_OFFSET_STEP = _float32(0.5 / 15)
 
 
-def _thin_bamboo_outline(position: Position) -> OutlineObservation:
-    """Apply Bedrock 2225's block-position offset to the thin bamboo selection box."""
+def _offset_plant_outline(position: Position, base: tuple[float, ...]) -> OutlineObservation:
+    """Translate a Bedrock 2225 selection box using native world float32 precision."""
     x, y, z = position
     hashed = (3129871 * x) ^ (116129781 * z)
     seed = ((hashed * (42317861 * hashed + 11)) & _U64_MASK) >> 16
     seed = ((seed & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000  # Sign-extend the low 32 bits.
     seed = (seed ^ _SEED_SALT) & _U64_MASK
-    a, b = _mix_bamboo_seed(seed), _mix_bamboo_seed((seed + _SEED_STEP) & _U64_MASK)
+    a, b = _mix_position_seed(seed), _mix_position_seed((seed + _SEED_STEP) & _U64_MASK)
     if not (a or b):
         a, b = _SEED_STEP, _SEED_SALT
     # The first random output supplies X. Skip the second for the horizontal Z offset.
@@ -87,17 +90,39 @@ def _thin_bamboo_outline(position: Position) -> OutlineObservation:
     z_step = ((a + _rotate_u64((a + b) & _U64_MASK, 17)) & _U64_MASK) >> 60
 
     def offset_world(cell: int, step: int) -> float:
-        offset = _float32(-0.25 + _float32(step * _BAMBOO_OFFSET_STEP))
+        offset = _float32(-0.25 + _float32(step * _PLANT_OFFSET_STEP))
         return _float32(_float32(cell) + offset)
 
-    ox, oy, oz = offset_world(x, x_step), _float32(y), offset_world(z, z_step)
+    translated = (offset_world(x, x_step), _float32(y), offset_world(z, z_step))
     # Round the translated world endpoints before returning a block-local box.
-    low = (_float32(ox + 0.5) - x, oy - y, _float32(oz + 0.5) - z)
-    high = (_float32(ox + 0.625) - x, _float32(oy + 1) - y, _float32(oz + 0.625) - z)
+    low = tuple(_float32(origin + _float32(bound)) - cell
+                for origin, bound, cell in zip(translated, base[:3], position, strict=True))
+    high = tuple(_float32(origin + _float32(bound)) - cell
+                 for origin, bound, cell in zip(translated, base[3:], position, strict=True))
     # At large coordinates, a float32 step can collapse a dimension of the outline.
     if any(lo >= hi for lo, hi in zip(low, high, strict=True)):
         return None, True
     return (*low, *high), False
+
+
+def _plant_raycast_outline(
+    position: Position, name: str, properties: Mapping[str, int | str], *, empty_extra_layer: bool,
+) -> OutlineObservation:
+    """Resolve a verified block permutation for the public selection ray."""
+    if name == "minecraft:bamboo" and properties.keys() == {"bamboo_stalk_thickness", "bamboo_leaf_size", "age_bit"}:
+        thickness = properties["bamboo_stalk_thickness"]
+        leaves = properties["bamboo_leaf_size"]
+        age = properties["age_bit"]
+        if thickness not in _BAMBOO_OUTLINE_MAX or leaves not in _BAMBOO_LEAVES or age not in (0, 1):
+            return None, True
+        # Existing thin, leafless young bamboo selection uses its primary layer alone.
+        if not empty_extra_layer and (thickness, leaves, age) != ("thin", "no_leaves", 0):
+            return None, True
+        upper = _BAMBOO_OUTLINE_MAX[thickness]
+        return _offset_plant_outline(position, (0.5, 0., 0.5, upper, 1., upper))
+    if empty_extra_layer and not properties and name in ("minecraft:dandelion", "minecraft:poppy"):
+        return _offset_plant_outline(position, _FLOWER_OUTLINE)
+    return None, True
 
 
 def _sin_cos(degrees: float) -> tuple[float, float]:
