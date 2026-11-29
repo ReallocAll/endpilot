@@ -77,6 +77,107 @@ class VehicleTests(unittest.IsolatedAsyncioTestCase):
         ), *startup)
         await self.deliver(b.MovePlayerPacket(player_id=9, pos=b.Vec3(x=4, y=81, z=7)))
 
+    def horse_flags(self, *names):
+        b = self.binding
+        flags = sum(1 << getattr(b.ActorFlags, name) for name in names)
+        return b.SynchedActorData.CopyableDataList(data=[
+            b.DataItemEntry(id=0, payload=b.DataItemInt64Payload(value=flags)),
+        ])
+
+    async def join_on_horse(self, role="RIDING", *, flags=("TAMED", "SADDLED")):
+        b = self.binding
+        await self.join(b.AddActorPacket(
+            entity_id=-4001, runtime_id=50, actor_type="minecraft:horse",
+            pos=b.Vec3(x=4, y=80, z=7), data=self.horse_flags(*flags),
+            links=[self.link(-4001, -2001, role)],
+        ))
+        await self.deliver(b.MovePlayerPacket(player_id=9, pos=b.Vec3(x=4, y=81, z=7)))
+
+    def assert_horse_frame(self, frame, movement):
+        b = self.binding
+        for vector in (frame.move, frame.raw_move_vector, frame.analog_move_vector):
+            self.assertEqual((vector.x, vector.y), (0, movement))
+        directions = b.PlayerAuthInputPacket.InputData
+        self.assertEqual(directions.UP in frame.input_data, movement > 0)
+        self.assertEqual(directions.DOWN in frame.input_data, movement < 0)
+        self.assertNotIn(directions.IS_IN_CLIENT_PREDICTED_VEHICLE, frame.input_data)
+        self.assertIsNone(frame.vehicle_rot)
+        self.assertIsNone(frame.client_predicted_vehicle)
+        self.assertEqual((frame.pos.x, frame.pos.y, frame.pos.z), (4, 81, 7))
+        self.assertEqual((frame.pos_delta.x, frame.pos_delta.y, frame.pos_delta.z), (0, 0, 0))
+
+    async def test_horse_direction_only_changes_mounted_frame_vectors_and_flags(self):
+        clock = ManualClock()
+        self.enterContext(clock.patch_scheduler())
+        await self.join_on_horse()
+        b = self.binding
+        for moment, direction, expected in ((50, "forward", 1), (100, "backward", -1), (150, None, 0)):
+            start = len(self.outgoing)
+            await self.bot.set_horse_input(direction)
+            self.assertEqual(len(self.outgoing), start)
+            await clock.wake_at(moment)
+            self.assert_horse_frame(self.sent(b.PlayerAuthInputPacket)[-1], expected)
+        await self.bot.set_horse_input("forward")
+        await self.bot.stop_moving()
+        await clock.wake_at(200)
+        self.assert_horse_frame(self.sent(b.PlayerAuthInputPacket)[-1], 0)
+        self.assertEqual(self.bot.vehicle.vehicle_entity_id, -4001)
+
+    async def test_horse_controls_require_the_observed_saddled_adult_driver(self):
+        clock = ManualClock()
+        self.enterContext(clock.patch_scheduler())
+        b = self.binding
+        await self.join_on_horse("PASSENGER")
+        with self.assertRaisesRegex(RuntimeError, "driver seat"):
+            await self.bot.set_horse_input("forward")
+        await self.deliver(b.SetActorLinkPacket(link=self.link(-4001, -2001, "RIDING")))
+        for flags in (("TAMED",), ("SADDLED",), ("TAMED", "SADDLED", "BABY")):
+            await self.deliver(b.SetActorDataPacket(id=50, packed_items=self.horse_flags(*flags)))
+            with self.assertRaisesRegex(RuntimeError, "driver seat"):
+                await self.bot.set_horse_input("backward")
+        await self.deliver(b.SetActorLinkPacket(link=self.link(-4001, -2001, "NONE")))
+        with self.assertRaisesRegex(RuntimeError, "driver seat"):
+            await self.bot.set_horse_input("forward")
+        with self.assertRaises(ValueError):
+            await self.bot.set_horse_input("left")
+        await clock.wake_at(50)
+        self.assert_horse_frame(self.sent(b.PlayerAuthInputPacket)[-1], 0)
+
+    async def test_horse_control_loss_discards_direction_before_remount_or_saddle_restore(self):
+        clock = ManualClock()
+        self.enterContext(clock.patch_scheduler())
+        b = self.binding
+        await self.join_on_horse()
+        await self.bot.set_horse_input("forward")
+        await self.deliver(b.SetActorDataPacket(id=50, packed_items=self.horse_flags("TAMED")),
+                           b.SetActorDataPacket(id=50, packed_items=self.horse_flags("TAMED", "SADDLED")))
+        await clock.wake_at(50)
+        self.assert_horse_frame(self.sent(b.PlayerAuthInputPacket)[-1], 0)
+        await self.bot.set_horse_input("backward")
+        await self.deliver(b.SetActorLinkPacket(link=self.link(-4001, -2001, "NONE")),
+                           b.SetActorLinkPacket(link=self.link(-4001, -2001, "RIDING")))
+        await clock.wake_at(100)
+        self.assert_horse_frame(self.sent(b.PlayerAuthInputPacket)[-1], 0)
+        await self.bot.set_horse_input("backward")
+        await self.deliver(b.AddActorPacket(
+            entity_id=-4001, runtime_id=50, actor_type="minecraft:horse",
+            pos=b.Vec3(x=4, y=80, z=7), data=self.horse_flags("TAMED", "SADDLED"),
+            links=[self.link(-4001, -2001, "RIDING")],
+        ))
+        await clock.wake_at(150)
+        self.assert_horse_frame(self.sent(b.PlayerAuthInputPacket)[-1], 0)
+        await self.bot.set_horse_input("backward")
+        await self.deliver(b.RemoveActorPacket(entity_id=-4001), b.AddActorPacket(
+            entity_id=-4002, runtime_id=50, actor_type="minecraft:boat",
+            pos=b.Vec3(x=4, y=80, z=7), links=[self.link(-4002, -2001, "RIDING")],
+        ))
+        with self.assertRaisesRegex(RuntimeError, "driver seat"):
+            await self.bot.set_horse_input("forward")
+        await self.bot.set_boat_input(turn="left")
+        await clock.wake_at(200)
+        frame = self.sent(b.PlayerAuthInputPacket)[-1]
+        self.assertEqual((frame.move.x, frame.move.y, frame.client_predicted_vehicle), (1, 0, -4002))
+
     async def test_boat_control_uses_scheduled_frames_and_server_vehicle_correction(self):
         clock = ManualClock()
         self.enterContext(clock.patch_scheduler())

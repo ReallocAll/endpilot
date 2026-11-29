@@ -15,6 +15,15 @@ python examples/walk.py raknet://127.0.0.1:19132
 `querytarget` to compare the player's position before and after the walk.
 [Walk example](../../examples/walk.py)
 
+## Ride a saddled horse
+
+On protocol 2225, `await bot.set_horse_input("forward")` and
+`await bot.set_horse_input("backward")` hold a direction on scheduled input
+frames for the observed driver of a saddled, tamed adult horse. Use
+`await bot.set_horse_input()` to release it while mounted. `stop_moving()`
+also releases it. Losing the seat or the observed saddle discards input.
+Observe the horse's position to confirm movement and stopping.
+
 ## Switch flight on or off
 
 Use `await bot.set_flying(True)` to submit a flight start and `False` to

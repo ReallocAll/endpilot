@@ -12,7 +12,7 @@ from time import perf_counter_ns
 from typing import Literal
 
 from .client_clock import ClientClock, TICK_PERIOD_NS
-from .entities import Entities, EntityState, VehicleLinkChange
+from .entities import Entities, EntityLifecycleEvent, EntityState, VehicleLinkChange
 from .expression import animation
 from .stair_motion import is_stair_ascent, stair_height
 from .navigation import (
@@ -210,6 +210,14 @@ class _BoatInput:
     player_pose_anchor: EntityState | None = None
 
 
+@dataclass(slots=True)
+class _HorseInput:
+    entity_id: int
+    runtime_id: int
+    direction: int
+    unsubscribe: tuple[Callable[[], None], ...]
+
+
 class _FollowTargetLost(Exception):
     pass
 
@@ -312,6 +320,7 @@ class Movement:
         self._entities = entities
         self._boat_input: _BoatInput | None = None
         self._unsubscribe_boat = None
+        self._horse_input: _HorseInput | None = None
         self._awaiting_dismount_pose = False
         self._respawn_pending = False
 
@@ -326,6 +335,7 @@ class Movement:
 
     def _reader_ended(self, reader) -> None:
         self._qa_jump_presses.clear()
+        self._clear_horse_input()
         self._clear_pose_observations()
         if reader.cancelled() and self._ticker is not None:
             self._ticker.cancel()
@@ -407,6 +417,48 @@ class Movement:
             self._clear_boat_input()
             return None
         return boat
+
+    def _observed_driver_horse(self) -> EntityState | None:
+        if self._entities is None:
+            return None
+        link = self._entities.vehicle()
+        if link is None or link.role != "RIDING" or link.vehicle_runtime_id is None:
+            return None
+        horse = self._entities.get(link.vehicle_runtime_id)
+        if horse is None or horse.entity_id != link.vehicle_entity_id or horse.actor_type != "minecraft:horse":
+            return None
+        metadata = self._entities.observed_entity_metadata(horse.runtime_id)
+        flags = None if metadata is None else metadata.get(_ACTOR_FLAGS)
+        if flags is None or flags.type_id != 7:  # The actor's low flag word is a wire int64.
+            return None
+        bits = flags.value
+        b = self.packets.protocol.binding.ActorFlags
+        required = (1 << b.TAMED) | (1 << b.SADDLED)
+        if bits & required == required and not bits & (1 << b.BABY):
+            return horse
+        return None
+
+    def _clear_horse_input(self, _change: VehicleLinkChange | None = None) -> None:
+        controls, self._horse_input = self._horse_input, None
+        if controls is not None:
+            for stop in controls.unsubscribe:
+                stop()
+
+    def _horse_direction(self) -> int:
+        controls = self._horse_input
+        if controls is None:
+            return 0
+        horse = self._observed_driver_horse()
+        if horse is None or (horse.entity_id, horse.runtime_id) != (controls.entity_id, controls.runtime_id):
+            self._clear_horse_input()
+            return 0
+        return controls.direction
+
+    def _on_horse_lifecycle(self, event: EntityLifecycleEvent) -> None:
+        controls = self._horse_input
+        if (controls is not None and event.kind == "left"
+                and (event.entity.entity_id, event.entity.runtime_id) == (controls.entity_id, controls.runtime_id)):
+            self._clear_horse_input()
 
     def _require_ground_input(self) -> None:
         if self._entities is not None and self._entities.vehicle() is not None:
@@ -619,6 +671,7 @@ class Movement:
             self._clear_pose_observations(keep_actor_flags=startup)
             self._velocity = (0.0, 0.0, 0.0)
             self._clear_manual_input()
+            self._clear_horse_input()
             self._finish_jump()
             self._jump_was_pressed = False
             self._pending_landing = None
@@ -645,6 +698,7 @@ class Movement:
             self._velocity = (0.0, 0.0, 0.0)
             self._stop_requested = True
             self._clear_manual_input()
+            self._clear_horse_input()
             self._finish_jump()
             self._sprint_jump_extra = (0.0, 0.0)
             self._respawn_pending = self._respawn_pending or packet.respawn
@@ -1013,6 +1067,10 @@ class Movement:
             # authoritative boat pose and velocity independently of the camera.
             next_pos = boat.position
             dx, dy, dz = boat.boat_velocity
+        if horse_direction := self._horse_direction():
+            # The server drives the horse from the input vectors. Keep the ordinary player pose and delta.
+            scale, strafe, direction = 1.0, 0, horse_direction
+            forward, backward = direction > 0, direction < 0
         movement = b.Vec2(x=scale * strafe, y=scale * direction)
         flags = ([b.PlayerAuthInputPacket.InputData.UP] if forward else
                  [b.PlayerAuthInputPacket.InputData.DOWN] if backward else [])
@@ -1469,6 +1527,35 @@ class Movement:
             else:
                 self._boat_input.directions = directions
 
+    async def set_horse_input(self, direction: Literal["forward", "backward"] | None) -> None:
+        if direction not in (None, "forward", "backward"):
+            raise ValueError("horse direction must be forward, backward, or None")
+        async with self._action_lock:
+            self._require_input()
+            if self._input_source is not None:
+                raise RuntimeError("the scheduled input source owns movement")
+            horse = self._observed_driver_horse() if self.packets.protocol.number == 2225 else None
+            if horse is None:
+                self._clear_horse_input()
+                raise RuntimeError("horse input requires an observed saddled adult horse driver seat")
+            if direction is None:
+                self._clear_horse_input()
+                return
+            value = 1 if direction == "forward" else -1
+            if self._horse_direction():
+                self._horse_input.direction = value
+                return
+            stop_metadata = self._entities.subscribe_entity_metadata_updates(
+                lambda _update: self._horse_direction(), runtime_id=horse.runtime_id,
+            )
+            stop_links = self._entities.subscribe_vehicle_links(
+                self._clear_horse_input, rider_entity_id=self._entities._own_entity_id, vehicle_entity_id=None,
+            )
+            stop_lifecycle = self._entities.subscribe_entity_lifecycle(self._on_horse_lifecycle)
+            self._clear_manual_input()
+            self._horse_input = _HorseInput(horse.entity_id, horse.runtime_id, value,
+                                            (stop_metadata, stop_links, stop_lifecycle))
+
     async def move_to(self, position: tuple[float, float, float]) -> None:
         """Set a same-level feet target for the scheduled ordinary movement."""
         target = tuple(map(float, position))
@@ -1834,6 +1921,7 @@ class Movement:
 
     async def stop_moving(self) -> None:
         """Release held directions and wait for an active action's release frames."""
+        self._clear_horse_input()
         if self._boat_input is not None:
             self._boat_input.directions = (0.0, 0.0)
         done = self._active_done
@@ -4800,6 +4888,7 @@ class Movement:
         self._finish_jump()
         self._pending_landing = None
         self._clear_boat_input()
+        self._clear_horse_input()
         self._server_grounding = None
         self._ground_correction_tick = None
         self._clear_pose_observations()
