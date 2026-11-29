@@ -74,19 +74,28 @@ class DirectedBlockRayTests(unittest.IsolatedAsyncioTestCase):
             unpack=flags, abilities_data=b.SerializedAbilitiesData(target_player=108),
         ))
         lower, upper = (-13, 220, -9), (-13, 221, -9)
-        self.update(upper, 2480035209)  # North, upper, hinge 0.
         unknown = BlockRaycastResult("unknown", 0, upper)
-        self.assertEqual(self.bot.raycast_player_view(8), unknown)
-        self.assertEqual(self.bot.raycast_entity_view(8), unknown)
-        self.update(lower, 1424728638)
-        hit = self.bot.raycast_player_view(8)
-        self.assertEqual((hit.status, hit.position, hit.face), ("hit", upper, 4))
-        self.assertAlmostEqual(hit.click_pos[0], .8175)
-        self.assertEqual(self.bot.raycast_entity_view(8), hit)
-        self.update(lower, 1649868947)
-        hit = self.bot.raycast_player_view(8)
-        self.assertEqual((hit.status, hit.position, hit.face), ("hit", self.BARREL, 4))
-        self.assertEqual(self.bot.raycast_entity_view(8), hit)
+        for closed, opened, hinge, other_material in (
+            (1424728638, 1649868947, 2480035209, 1832207010),  # North-facing oak.
+            (1832207010, 2660215111, 2887513581, 1424728638),  # North-facing acacia.
+        ):
+            with self.subTest(upper_runtime_id=hinge):
+                self.update(lower, 0xDBF44120)  # Air.
+                self.update(upper, hinge)
+                self.assertEqual(self.bot.raycast_player_view(8), unknown)
+                self.assertEqual(self.bot.raycast_entity_view(8), unknown)
+                self.update(lower, other_material)
+                self.assertEqual(self.bot.raycast_player_view(8), unknown)
+                self.assertEqual(self.bot.raycast_entity_view(8), unknown)
+                self.update(lower, closed)
+                hit = self.bot.raycast_player_view(8)
+                self.assertEqual((hit.status, hit.position, hit.face), ("hit", upper, 4))
+                self.assertAlmostEqual(hit.click_pos[0], .8175)
+                self.assertEqual(self.bot.raycast_entity_view(8), hit)
+                self.update(lower, opened)
+                hit = self.bot.raycast_player_view(8)
+                self.assertEqual((hit.status, hit.position, hit.face), ("hit", self.BARREL, 4))
+                self.assertEqual(self.bot.raycast_entity_view(8), hit)
 
     async def test_remote_view_waits_for_ground_after_unlisted_rider_unlinks(self):
         self.prepare()

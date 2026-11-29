@@ -385,11 +385,13 @@ Bedrock's Script API can return no block along an oblique ray that reaches
 a surface within the same Euclidean distance.
 
 The four block ray queries (`raycast_block`, `raycast_block_towards`,
-`raycast_player_view`, and `raycast_entity_view`) resolve an ordinary oak
-door on a verified vanilla protocol 2225 palette when both matching halves
-are observed in the current dimension. The panel uses the lower half's
-facing and open state and the upper half's hinge. An unresolved pair yields
-`unknown` if the ray enters the door's cell.
+`raycast_player_view`, and `raycast_entity_view`) resolve ordinary wooden
+doors on a verified vanilla protocol 2225 palette. The supported materials
+are oak, acacia, bamboo, birch, cherry, crimson, dark oak, jungle, mangrove,
+pale oak, poplar, spruce, and warped. Both same-material halves must be
+observed in the current dimension with matching facing. The panel uses the
+lower half's facing and open state and the upper half's hinge. An unresolved
+pair yields `unknown` if the ray enters the door's cell.
 
 ## Observe remote player equipment
 

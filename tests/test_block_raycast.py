@@ -135,7 +135,7 @@ class BlockRaycastTests(unittest.IsolatedAsyncioTestCase):
                     self.move((-14.5, 221.96, -8.5))
                     self.assertEqual(self.bot.raycast_block_towards((-11.5, 221.96, -8.5)).status, "miss")
 
-    async def test_paired_oak_door_selection_in_both_id_modes(self):
+    async def test_paired_wood_door_selection_in_both_id_modes(self):
         # Stock BDS first hits at the low, center and high lanes on +X and +Z.
         cases = (
             ("north", 0, (1424728638, 1649868947, 2480035209), (7402, 7406, 7410), "DDD SSD", "SSD DDD"),
@@ -146,6 +146,7 @@ class BlockRaycastTests(unittest.IsolatedAsyncioTestCase):
             ("east", 1, (2818213227, 2640321750, 673026855), (7403, 7407, 7427), "SSD DDD", "DDD SSD"),
             ("west", 0, (3654233977, 3072172284, 2598927406), (7401, 7405, 7409), "DSS DDD", "DDD SSD"),
             ("west", 1, (3654233977, 3072172284, 601105893), (7401, 7405, 7425), "DSS DDD", "DDD DSS"),
+            ("north acacia", 0, (1832207010, 2660215111, 2887513581), (10620, 10624, 10628), "DDD SSD", "SSD DDD"),
         )
         lower, upper = (-13, 220, -9), (-13, 221, -9)
         for hashed, stone in ((True, 2150698529), (False, 17896)):
@@ -205,6 +206,16 @@ class BlockRaycastTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.raycast_block(), hit)
         self.deliver(self.b.ChangeDimensionPacket(dimension_id=1))
         self.assertEqual(self.bot.raycast_block(), BlockRaycastResult("unknown", 1))
+
+    async def test_paired_metal_doors_remain_unknown(self):
+        lower, upper = (-13, 220, -9), (-13, 221, -9)
+        self.air_section()
+        self.move((-14.5, 221.5, -8.5))
+        ahead = (-11.5, 221.5, -8.5)
+        for closed, top in ((1609016616, 2664323187), (2269426287, 1214119716)):  # Iron, copper.
+            self.update(lower, closed)
+            self.update(upper, top)
+            self.assertEqual(self.bot.raycast_block_towards(ahead), BlockRaycastResult("unknown", 0, upper))
 
     async def test_pending_pose_and_unknown_neighbors_are_conservative(self):
         self.assertEqual(self.bot.raycast_block(), BlockRaycastResult("unknown", 0))

@@ -38,8 +38,14 @@ _ORDINARY_FLUID_BLOCKS = frozenset({
     "minecraft:water", "minecraft:flowing_water", "minecraft:lava", "minecraft:flowing_lava",
 })
 _CREATIVE_MINING_OBSERVATION_TIMEOUT = 15
-# Pinned vanilla oak-door outline thickness, confirmed by stock ray hits on the high sides.
-_OAK_DOOR_OUTLINE_THICKNESS = 0.1825
+# Ordinary wood doors verified against protocol 2225 vanilla ray hits.
+_WOOD_DOOR_OUTLINE_NAMES = frozenset({
+    "minecraft:acacia_door", "minecraft:bamboo_door", "minecraft:birch_door", "minecraft:cherry_door",
+    "minecraft:crimson_door", "minecraft:dark_oak_door", "minecraft:jungle_door", "minecraft:mangrove_door",
+    "minecraft:pale_oak_door", "minecraft:poplar_door", "minecraft:spruce_door", "minecraft:warped_door",
+    "minecraft:wooden_door",
+})
+_WOOD_DOOR_OUTLINE_THICKNESS = 0.1825
 # Inclusive lower and exclusive upper section indices for vanilla dimensions.
 _VANILLA_SECTION_RANGES = {0: (-4, 20), 1: (0, 8), 2: (0, 16)}
 # Bedrock r26_u6 palette indices and collision boxes checked against vanilla explosion exposure.
@@ -1157,7 +1163,7 @@ class Blocks:
             return outline
         block = self.observed_block(position)
         state = None if block is None else self._vanilla_state(block.runtime_id)
-        if state is None or state.name != "minecraft:wooden_door":
+        if state is None or state.name not in _WOOD_DOOR_OUTLINE_NAMES:
             return outline
         half = _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids)
         x, y, z = position
@@ -1179,9 +1185,9 @@ class Blocks:
             low_side = facing in ("south", "west")
         box = list(_UNIT_BOX)
         if low_side:
-            box[axis + 3] = _OAK_DOOR_OUTLINE_THICKNESS
+            box[axis + 3] = _WOOD_DOOR_OUTLINE_THICKNESS
         else:
-            box[axis] = 1 - _OAK_DOOR_OUTLINE_THICKNESS
+            box[axis] = 1 - _WOOD_DOOR_OUTLINE_THICKNESS
         return tuple(box), False
 
     def _raycast_public_view(
