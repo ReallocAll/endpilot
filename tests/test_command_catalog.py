@@ -1148,7 +1148,7 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/shell run test:probe g", "g", ())
         query("/shell run shared g", "g", ("guard",))
 
-    async def test_tickingarea_name_and_absolute_rotation_use_advertised_slots(self):
+    async def test_tickingarea_name_and_rotation_use_advertised_slots(self):
         packet = self.b.AvailableCommandsPacket
         values = ("add", "circle", "true", "false", "preload", "rotated", "align", "run")
         add, circle, boolean, preload, rotated, align, run = (0x00300000 + i for i in range(7))
@@ -1214,13 +1214,21 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/execute rotated +.25 -90.0 r", "r", ("rotated", "run"))
         query("/execute run execute rotated 0 0 run sa", "sa", ("say",))
         query("/execute rotated 0 0", "0", ())
-        for invalid in ("~", "1e2", '"0"', "inf", ".25"):
+        for angles in ("~ ~", "0 ~", "0~", "~.25 ~-.5", "~15~-0.5"):
+            query(f"/execute rotated {angles} r", "r", ("rotated", "run"))
+        query("/execute rotated ~ ~1r", "r", ("rotated", "run"))
+        query("/execute run execute rotated ~~run sa", "sa", ("say",))
+        query("/execute rotated ~~", "~~", ())
+        query("/execute rotated ~ r", "r", ())
+        query("/execute rotated ~ 0r", "0r", ())
+        for invalid in ("1e2", '"0"', "inf", ".25", "^", "~1e2", "~+", "~.", "~1.2.3"):
             query(f"/execute rotated 0 {invalid} r", "r", ())
         query("/execute align xyz r", "r", ())
         query("/execute align named-iron r", "r", ())
 
         await self.deliver(advertise(pitch=integer))
         query("/execute rotated 0 0 r", "r", ())
+        query("/execute rotated ~ ~ r", "r", ())
 
     async def test_scoreboard_continuation_uses_advertised_operator_and_range_slots(self):
         packet = self.b.AvailableCommandsPacket
@@ -1352,6 +1360,7 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
             query("/measure +.25", "+.25", ())
             query("/measure +.25 ", "", ("legend",))
             query("/relative 0.25 l", "l", ())
+            query("/relative ~0.25 l", "l", ())
 
     async def test_position_parameters_consume_three_complete_words_per_position(self):
         packet = self.b.AvailableCommandsPacket

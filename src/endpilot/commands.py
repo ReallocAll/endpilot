@@ -97,7 +97,7 @@ class CommandCompletion:
 # accepts a plain literal name where the existing positional grammar supports one.
 type _EnumRef = tuple[str, ...] | int
 type _CompletionRef = _EnumRef | Literal[
-    "@s", "self-or-player", "selection", "execute-target", "integer", "decimal", "position",
+    "@s", "self-or-player", "selection", "execute-target", "integer", "decimal", "position", "rotation",
     "block-states", "tickingarea-name", "scoreboard-operator", "score-comparison", "score-range",
 ] | None
 type _CompletionPrefix = tuple[_CompletionRef, ...]
@@ -157,6 +157,12 @@ class _CommandAdvertisement:
         for index, ref in enumerate(parameters):
             if ref == "position":
                 consumed = _consume_position(words, prefix, position, offset)
+                if consumed is None:
+                    return None
+                position, offset = consumed
+                continue
+            if ref == "rotation":
+                consumed = _consume_rotation(spans, position, offset, end)
                 if consumed is None:
                     return None
                 position, offset = consumed
@@ -365,8 +371,8 @@ def _matches_integer_argument(argument: str) -> bool:
     return len(digits) < len(limit) or (len(digits) == len(limit) and digits <= limit)
 
 
-def _matches_decimal_argument(argument: str) -> bool:
-    if argument.startswith(".") or _DECIMAL_NUMBER.fullmatch(argument) is None:
+def _matches_decimal_argument(argument: str, *, allow_leading_dot: bool = False) -> bool:
+    if (not allow_leading_dot and argument.startswith(".")) or _DECIMAL_NUMBER.fullmatch(argument) is None:
         return False
     magnitude = Decimal(argument).copy_abs()
     return magnitude.is_zero() or _FLOAT32_ZERO_MIDPOINT < magnitude < _FLOAT32_OVERFLOW_MIDPOINT
@@ -542,6 +548,41 @@ def _consume_score_range(spans: list[re.Match[str]], position: int, offset: int,
     return _word_position_after(spans, position, end, separator.end(), allow_remainder=True)
 
 
+def _consume_rotation(spans: list[re.Match[str]], position: int, offset: int, end: int) -> _WordPosition | None:
+    for axis in range(2):
+        if position >= len(spans):
+            return None
+        word = spans[position]
+        text = word.string
+        start = word.start() + offset
+        relative = text.startswith("~", start)
+        number_start = start + 1 if relative else start
+        number = _DECIMAL_NUMBER.match(text, number_start, word.end())
+        if number is None:
+            if not relative:
+                return None
+            closing = number_start
+        else:
+            if not _matches_decimal_argument(number[0], allow_leading_dot=relative):
+                return None
+            closing = number.end()
+        if closing < word.end():
+            following = text[closing]
+            if axis == 0:
+                if following != "~":
+                    return None
+            elif (
+                not relative or not following.isascii() or not following.isalpha()
+                or _COORDINATE_EXPONENT.match(text, closing, word.end())
+            ):
+                return None
+        consumed = _word_position_after(spans, position, end, closing, allow_remainder=True)
+        if consumed is None:
+            return None
+        position, offset = consumed
+    return position, offset
+
+
 def _is_scoreboard_objective(packet, ref: _CompletionRef) -> bool:
     return isinstance(ref, int) and packet.soft_enums[ref].name == "ScoreboardObjectives"
 
@@ -664,8 +705,7 @@ def _chained_groups(packet, record, hard_enums, soft_enum_count: int, protocol_n
                     ("chainedCommand", 0x08100000 + index, False),
                 )
             ):
-                # Absolute rotation uses the same decimal words as Val.
-                overloads.append(_ChainedOverload((first_values, "decimal", "decimal"), index))
+                overloads.append(_ChainedOverload((first_values, "rotation"), index))
                 continue
             if (
                 protocol_number == 2225 and native_execute and all(value in ("if", "unless") for value in first_values)
