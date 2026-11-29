@@ -2421,7 +2421,7 @@ class Movement:
                                allow_gap=calibrated, allow_stone_ledge_drop=calibrated, allow_ladder=calibrated,
                                allow_lower_slab_lane=calibrated,
                                allow_short_descent=calibrated and isinstance(goal, FootGoal),
-                               allow_door=calibrated and isinstance(goal, FootGoal),
+                               allow_door=calibrated and isinstance(goal, (FootGoal, BlockInteractionGoal)),
                                allow_water=calibrated and rules.allow_swimming and self._water_ready(),
                                grass_path_walking=grass_path_walking, carpet_walking=carpets)
         current_goal = self._navigation_goal(blocks, goal, visibility_budget=_VisibilityScanBudget(rules.max_expansions))
@@ -2587,7 +2587,7 @@ class Movement:
                                allow_gap=calibrated, allow_stone_ledge_drop=calibrated, allow_ladder=calibrated,
                                allow_lower_slab_lane=calibrated,
                                allow_short_descent=calibrated and isinstance(goal, FootGoal),
-                               allow_door=calibrated and isinstance(goal, FootGoal),
+                               allow_door=calibrated and isinstance(goal, (FootGoal, BlockInteractionGoal)),
                                allow_water=calibrated and rules.allow_swimming and self._water_ready(),
                                grass_path_walking=grass_path_walking,
                                carpet_walking=not legacy and self._carpet_walking(blocks, goal, rules))
@@ -2724,9 +2724,15 @@ class Movement:
                     if cell not in corridor or not stance(cell):
                         raise _StraightWalkUnsafe
 
+        def walk_leg(source, destination):
+            if source == destination and graph.is_door(source):
+                return graph.walk_stance(source)
+            return graph.edge(source, destination)
+
         def check_door_step(origin, proposal, source, destination):
-            if (proposal[1] != origin[1] or self._observed_ground is not True
-                    or not self._standard_ground_motion(blocks) or graph.edge(source, destination) is not True):
+            if (proposal[1] != origin[1] or self._observed_ground is False
+                    or not self._at_standing_height(source[1])
+                    or not self._standard_ground_motion(blocks) or walk_leg(source, destination) is not True):
                 raise _StraightWalkUnsafe
             # A neutral input keeps coasting along this vector after the proposed step.
             end = tuple(a + (b - a) / (1 - _GROUND_FRICTION) for a, b in zip(origin, proposal))
@@ -4138,7 +4144,7 @@ class Movement:
                             if (self._teleport_pending is not None or current not in (anchor, next_cell)
                                     or (anchor != next_cell and off_axis > 0.12)):
                                 invalidate("position_changed")
-                            elif graph.edge(anchor, next_cell) is not True:
+                            elif walk_leg(anchor, next_cell) is not True:
                                 invalidate("edge_unavailable")
                             elif graph.check_goal(current_goal, route[-1])[0] is not True:
                                 invalidate("goal_unmatched")
@@ -4277,11 +4283,11 @@ class Movement:
                                     and blocks._flat_stance(first, allow_vegetation=True) is True):
                                 walk_height = partial(path_height, second, first)
                         walk_args = {} if walk_height is None else {"walk_height": walk_height}
-                        if use_ground_velocity:
-                            # Keep the observed ground velocity through steering and braking.
+                        door_exit = graph.is_door(anchor)
+                        door_entry = graph.is_door(route[0])
+                        if use_ground_velocity or door_entry or door_exit:
+                            # Door motion must use the swept check even without ground velocity.
                             dx, dz = cell_x + 0.5 - x, cell_z + 0.5 - z
-                            door_exit = graph.is_door(anchor)
-                            door_entry = graph.is_door(route[0])
                             if door_entry and not door_exit and current == anchor:
                                 axis, low_side = blocks._open_door_panel(route[0])
                                 offset = self._input_position[axis] - (anchor[axis] + .5)
@@ -4293,6 +4299,8 @@ class Movement:
                             directions = self._ground_target_directions(dx, dz, yaw)
                             if directions is None:
                                 return abandon("unreachable", "edge_unavailable")
+                            if door_exit and anchor != route[0]:
+                                directions = tuple(max(-.65, min(.65, v)) for v in directions)
                             rolling |= extra is not None
                             validate = None
                             if door_entry or door_exit:

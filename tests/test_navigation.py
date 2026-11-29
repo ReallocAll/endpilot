@@ -413,6 +413,17 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(self.stream.sent, [])
         self.assertEqual(result.stand_position, goal.position)
 
+    async def test_open_door_exit_does_not_bypass_explicit_airborne_state(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.prepare_vegetation_corridor(hashed=True)
+        self.set_position(1.5, 0.5, on_ground=False)
+        self.set_block((1, 100, 0), 2660215111)
+        self.set_block((1, 101, 0), 749571807)
+        result = await self.bot.navigate(FootGoal((2, 100, 0)))
+        self.assertEqual((result.status, result.frames), ("unknown", 0))
+        self.assertFalse(any(packet.move.x or packet.move.y for packet in self.stream.sent))
+
     async def test_open_oak_door_requires_matching_halves_and_dry_floor(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
