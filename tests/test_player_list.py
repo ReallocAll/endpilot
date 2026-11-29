@@ -300,6 +300,52 @@ class PlayerListTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raw_roster, self.bot.observed_players)
         self.assertEqual(raw_roster[0], expected[-1])
 
+    async def test_player_change_callbacks_see_committed_actor_metadata_in_both_spawn_orders(self):
+        b = self.binding
+        peer = UUID(int=110)
+        runtime_id = 10
+        initial = self.roster(entries=[self.add(peer, "Peer", id=110)])
+        spawn = self.player_spawn(peer, runtime_id, 110, b.GameType.CREATIVE)
+        spawn.unpack = b.SynchedActorData.CopyableDataList(data=[
+            b.DataItemEntry(id=4, payload=b.DataItemStringPayload(value="peer-110")),
+        ])
+        first_conflict = self.add(peer, "Corrected", id=111)
+        conflicts = self.roster(entries=[first_conflict, first_conflict, self.add(peer, "Renamed", id=111)])
+
+        for roster_first in (True, False):
+            with self.subTest(roster_first=roster_first):
+                await self.join()
+                calls = []
+
+                def snapshot(kind, player):
+                    current, = self.bot.observed_players
+                    actor = next((actor for actor in self.bot.observed_entities if actor.runtime_id == runtime_id), None)
+                    metadata = self.bot.observed_entity_metadata(runtime_id)
+                    calls.append((kind, current is player, player.name, player.game_mode,
+                                  None if actor is None else actor.entity_id,
+                                  None if actor is None else actor.name_tag,
+                                  None if metadata is None else metadata[4].value))
+
+                self.bot.subscribe_player_membership(lambda event: snapshot(event.kind, event.player), player_uuid=peer)
+                self.bot.subscribe_player_changes(lambda entry: snapshot("changed", entry), uuid=peer)
+                order = (initial, spawn) if roster_first else (spawn, initial)
+                await self.deliver_through(*order, self.mode_update(110, b.GameType.ADVENTURE), conflicts)
+
+                if roster_first:
+                    expected = [
+                        ("joined", True, "Peer", None, None, None, None),
+                        ("changed", True, "Peer", b.GameType.CREATIVE, 110, "peer-110", "peer-110"),
+                    ]
+                else:
+                    expected = [("joined", True, "Peer", b.GameType.CREATIVE, 110, "peer-110", "peer-110")]
+                expected.extend((
+                    ("changed", True, "Peer", b.GameType.ADVENTURE, 110, "peer-110", "peer-110"),
+                    ("changed", True, "Corrected", None, 111, None, None),
+                    ("changed", True, "Renamed", None, 111, None, None),
+                ))
+                await self.bot.close()
+                self.assertEqual(calls, expected)
+
     async def test_mode_update_requires_a_single_current_remote_target(self):
         mode = self.binding.GameType
         local, peer, other, without_id = self.bot.identity.uuid, UUID(int=110), UUID(int=111), UUID(int=112)

@@ -258,10 +258,10 @@ add entry and through `observed_players`.
 `PlayerListEntry` when an already-listed member's remote game mode, skin, or
 roster metadata changes. Omit `uuid` to observe all listed members. Initial
 adds, removals, and repeated values emit no snapshot. The callback runs after
-each changed member snapshot is applied to `observed_players`. If a roster
-packet updates the same UUID more than once, each change has its own snapshot
-in packet order. A player-list packet subscription still sees the whole
-applied packet.
+applying each changed member to `observed_players` and committing the related
+actor state for that entry or spawn. If a roster packet updates the same UUID
+more than once, each change has its own snapshot in packet order. A player-list
+packet subscription still sees the whole applied packet.
 
 `bot.subscribe_player_membership(callback, player_uuid=...)` observes when a
 UUID enters or leaves the server's player list. The callback receives a
@@ -544,6 +544,38 @@ A dimension change ends filtered subscriptions and raises `RuntimeError` in
 pending waits. Unfiltered subscriptions continue across dimensions. A
 deadline raises `TimeoutError`. Use `timeout=None` to wait without a deadline.
 Disconnection ends subscriptions and raises `ConnectionError` in pending waits.
+
+## Observe entity metadata reports
+
+`bot.observed_entity_metadata(runtime_id)` returns a read-only snapshot indexed
+by numeric Bedrock metadata key. An observed remote instance with no reported
+fields has an empty mapping. An unknown, local, or no-longer-visible actor or
+one with a conflicting player identity yields `None`. Retained snapshots keep
+their previous values when later packets update the actor.
+
+Each `EntityMetadataValue` exposes its numeric wire `type_id` and decoded
+`value`. Types 0, 1, 2, and 7 are byte, short, int, and int64 values returned as
+Python integers. Type 3 is a float and type 4 is a string. Type 5 returns an
+independent `bedrock_protocol.nbt.CompoundTag` on each read. Types 6 and 8 are
+three-element tuples of integer block coordinates and floating-point vector
+components, respectively. Numeric keys are preserved even when the SDK has
+no specialized interpretation for them.
+
+`bot.subscribe_entity_metadata_updates(callback, runtime_id=...)` calls a
+synchronous callback with an `EntityMetadataUpdate` after applying the entire
+live `SetActorData` packet. The event exposes the committed `entity`, the
+server's packet `tick`, its `reported_keys` in wire order including duplicates,
+and the full `metadata` snapshot. A duplicate key's last value in the packet
+wins. Empty and repeated reports each produce one event. Spawn and login
+reports establish the initial snapshot silently. The metadata is already
+available in an entity lifecycle entry callback.
+
+A runtime filter binds to the current remote instance and raises
+`LookupError` if that instance cannot be confirmed. It ends when the actor
+leaves, is replaced, loses its confirmed identity or changes dimension.
+Subscriptions without a filter continue across dimension changes. The
+returned unsubscribe function is idempotent and the session ends all
+subscriptions. Both methods send zero packets.
 
 ## Observe attached fireworks
 

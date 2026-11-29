@@ -48,7 +48,8 @@ from .entity_registry import EntityRegistrySnapshot
 from .entities import (
     ActorEquipmentSnapshot, Entities, EntityActorEvent, EntityAttributeUpdate, EntityCriticalEffect,
     EntityCriticalEffectKind, EntityCursorResult, EntityEffectUpdate, EntityHealthEvent, EntityHealthEventKind, EntityLifecycleEvent,
-    EntityMovement, EntityMovementUpdate, EntitySpawn, EntityState, EntitySwing, EntityVisibleEffectUpdate, ItemPickup,
+    EntityMetadataUpdate, EntityMetadataValue, EntityMovement, EntityMovementUpdate, EntitySpawn, EntityState,
+    EntitySwing, EntityVisibleEffectUpdate, ItemPickup,
     PlayerEquipmentSnapshot, PlayerListChange, PlayerListEntry, PlayerMembershipEvent, ShieldBlockEvent,
     VehicleLink, VehicleLinkChange,
 )
@@ -3697,6 +3698,23 @@ class Bot:
         if self._entities is None:
             raise RuntimeError("player has not joined")
         return self._entities.snapshot()
+
+    def observed_entity_metadata(self, runtime_id: int) -> Mapping[int, EntityMetadataValue] | None:
+        """Return the current remote actor's immutable metadata, or None if it is unconfirmed."""
+        return None if self._entities is None else self._entities.observed_entity_metadata(runtime_id)
+
+    def subscribe_entity_metadata_updates(
+        self, callback: Callable[[EntityMetadataUpdate], None], *, runtime_id: int | None = None,
+    ) -> Callable[[], None]:
+        """Call back once per live SetActorData report after applying the packet.
+
+        A runtime filter binds the current remote actor instance. Unfiltered
+        subscriptions continue across dimensions. The returned function is
+        idempotent and the subscription ends with the session.
+        """
+        if self._entities is None:
+            raise RuntimeError("player has not joined")
+        return self._entities.subscribe_entity_metadata_updates(callback, runtime_id=runtime_id)
 
     def subscribe_entity_lifecycle(self, callback: Callable[[EntityLifecycleEvent], None]) -> Callable[[], None]:
         """Observe future entries and departures of visible remote actors in this session.

@@ -32,7 +32,8 @@ from .enchanting import EnchantOption, Enchantment
 from .entities import (
     ActorEquipmentSnapshot, EntityActorEvent, EntityAttribute, EntityAttributeModifier, EntityAttributeUpdate,
     EntityCriticalEffect, EntityCursorResult, EntityEffectUpdate, EntityHealthEvent, EntityLifecycleEvent,
-    EntityMovementUpdate, EntitySwing, EntityVisibleEffectUpdate, ItemPickup, PaintingSnapshot, PlayerEquipmentSnapshot,
+    EntityMetadataUpdate, EntityMetadataValue, EntityMovementUpdate, EntitySwing, EntityVisibleEffectUpdate, ItemPickup,
+    PaintingSnapshot, PlayerEquipmentSnapshot,
     PlayerListChange, PlayerListEntry, PlayerMembershipEvent, ShieldBlockEvent, VehicleLink, VehicleLinkChange,
 )
 from .entity_registry import (
@@ -153,6 +154,8 @@ __all__ = [
     "EntityEffectUpdate",
     "EntityHealthEvent",
     "EntityLifecycleEvent",
+    "EntityMetadataUpdate",
+    "EntityMetadataValue",
     "EntityMovementUpdate",
     "EntityNearGoal",
     "EntityPlacementResult",

@@ -7,7 +7,9 @@ import unittest
 from unittest.mock import patch
 from uuid import UUID
 
-from endpilot import Bot, EntityLifecycleEvent, PaintingSnapshot
+from bedrock_protocol import DecodeError, nbt
+
+from endpilot import Bot, EntityLifecycleEvent, EntityMetadataUpdate, EntityMetadataValue, PaintingSnapshot
 from endpilot.entities import EntityState
 from endpilot.protocol import RawPacket, write_batch
 from test_scheduled_input import ManualClock, Wire
@@ -81,6 +83,185 @@ class EntityLifecycleTests(unittest.IsolatedAsyncioTestCase):
     def name_update(self, runtime_id, label=None, **fields):
         return self.b.SetActorDataPacket(id=runtime_id, packed_items=self.name_metadata(label, **fields))
 
+    async def test_metadata_starts_with_all_spawn_families_and_silent_login_reports(self):
+        b = self.b
+        self.assertIsNone(self.bot.observed_entity_metadata(8))
+        with self.assertRaises(RuntimeError):
+            self.bot.subscribe_entity_metadata_updates(lambda _: None)
+        cow = self.actor(actor_type="minecraft:cow")
+        cow.data = self.name_metadata("spawn")
+        await self.join(cow, self.name_update(8, "login update"))
+        self.assertEqual(self.bot.observed_entity_metadata(8)[4], EntityMetadataValue(4, "login update"))
+        entered, updates = [], []
+
+        def observe_entry(event):
+            if event.kind == "entered":
+                entered.append((event.entity.runtime_id, self.bot.observed_entity_metadata(event.entity.runtime_id)))
+
+        self.bot.subscribe_entity_lifecycle(observe_entry)
+        self.bot.subscribe_entity_metadata_updates(updates.append)
+        peer = self.player(UUID(int=10), 10, 110)
+        peer.unpack = self.name_metadata("player")
+        item = self.item()
+        item.data = self.name_metadata("item")
+        await self.deliver(self.roster_add(peer.uuid, 110), peer, item,
+                           b.AddPaintingPacket(entity_id=111, runtime_id=11, motif="unpacked"),
+                           self.player(UUID(int=7), 7, 17))
+        self.assertEqual(entered, [(10, {4: EntityMetadataValue(4, "player")}),
+                                   (9, {4: EntityMetadataValue(4, "item")}), (11, {})])
+        self.assertEqual(updates, [])
+        self.assertIsNone(self.bot.observed_entity_metadata(7))
+        self.assertIsNone(self.bot.observed_entity_metadata(999))
+
+    async def test_metadata_reports_keep_all_wire_types_order_and_independent_nbt(self):
+        b = self.b
+        cow = self.actor(actor_type="minecraft:cow")
+        cow.data = self.name_metadata("original")
+        await self.join(cow)
+        initial = self.bot.observed_entity_metadata(8)
+        root = nbt.CompoundTag({"child": nbt.CompoundTag({"value": nbt.Int64Tag(2**60 + 3)})})
+        cases = (
+            (40000, b.DataItemBytePayload(value=42), 42),
+            (7, b.DataItemShortPayload(value=300), 300),
+            (40002, b.DataItemIntPayload(value=-12345), -12345),
+            (40003, b.DataItemFloatPayload(value=1.25), 1.25),
+            (4, b.DataItemStringPayload(value="final"), "final"),
+            (40005, b.DataItemCompoundTagPayload(value=root), root),
+            (40006, b.DataItemPosPayload(value=b.BlockPos(x=-2, y=222, z=3)), (-2, 222, 3)),
+            (131, b.DataItemInt64Payload(value=2**60 + 1), 2**60 + 1),
+            (40008, b.DataItemVec3Payload(value=b.Vec3(x=-1.5, y=2, z=3.125)), (-1.5, 2.0, 3.125)),
+        )
+        duplicate = b.DataItemEntry(id=4, payload=b.DataItemStringPayload(value="earlier"))
+        entries = [duplicate, *(b.DataItemEntry(id=key, payload=payload) for key, payload, _ in cases)]
+        report = b.SetActorDataPacket(id=8, tick=2**42 + 5, packed_items=b.SynchedActorData.CopyableDataList(data=entries))
+        seen, scoped = [], []
+
+        def observe(event):
+            seen.append((event, self.bot.observed_entities[0], self.bot.observed_entity_metadata(8)))
+
+        self.bot.subscribe_entity_metadata_updates(observe)
+        stop = self.bot.subscribe_entity_metadata_updates(scoped.append, runtime_id=8)
+        before = len(self.wire.sent)
+        malformed = RawPacket(b.SetActorDataPacket.ID, bytes((8, 1, 4, 127)))
+        with self.assertRaises(DecodeError):
+            self.protocol.decode(malformed)
+        with patch.object(asyncio.get_running_loop(), "call_exception_handler"):
+            await self.deliver(malformed)
+        self.assertEqual(seen, [])
+        self.assertIs(self.bot.observed_entity_metadata(8), initial)
+        await self.deliver(
+            b.SetActorDataPacket(id=7, packed_items=report.packed_items),
+            b.SetActorDataPacket(id=99, packed_items=report.packed_items),
+            report, report, b.SetActorDataPacket(id=8, tick=9),
+        )
+        update, current, queried = seen[0]
+        self.assertIsInstance(update, EntityMetadataUpdate)
+        self.assertIs(update.entity, current)
+        self.assertIs(update.metadata, queried)
+        self.assertEqual(update.tick, 2**42 + 5)
+        self.assertEqual(update.reported_keys, (4, *(key for key, _, _ in cases)))
+        self.assertEqual((update.entity.name_tag, update.entity.visible_effects_value), ("final", 2**60 + 1))
+        self.assertEqual({key: (item.type_id, item.value) for key, item in update.metadata.items()},
+                         {key: (type_id, value) for type_id, (key, _, value) in enumerate(cases)})
+        self.assertEqual([event for event, _, _ in seen], scoped)
+        self.assertEqual([event.reported_keys for event in scoped], [update.reported_keys, update.reported_keys, ()])
+        self.assertEqual([event.tick for event in scoped], [2**42 + 5, 2**42 + 5, 9])
+        self.assertEqual(scoped[1].metadata, update.metadata)
+        self.assertIs(scoped[2].metadata, scoped[1].metadata)
+        self.assertEqual(initial, {4: EntityMetadataValue(4, "original")})
+
+        with self.assertRaises(TypeError):
+            update.metadata[4] = update.metadata[7]
+        with self.assertRaises(FrozenInstanceError):
+            update.metadata[4].type_id = 3
+        with self.assertRaises(FrozenInstanceError):
+            update.tick = 30
+        independent = update.metadata[40005].value
+        child = independent["child"]
+        child["value"] = nbt.Int64Tag(17)
+        independent["child"] = child
+        self.assertEqual(update.metadata[40005].value["child"]["value"].value, 2**60 + 3)
+        self.assertEqual(self.bot.observed_entity_metadata(8)[40005].value["child"]["value"].value, 2**60 + 3)
+        wrapped = EntityMetadataValue(5, root)
+        root["child"] = child
+        self.assertEqual(wrapped.value["child"]["value"].value, 2**60 + 3)
+        stop()
+        stop()
+        await self.deliver(self.name_update(8, "later"))
+        self.assertEqual(len(scoped), 3)
+        self.assertEqual(self.bot.observed_entity_metadata(8)[4].value, "later")
+        self.assertEqual(update.metadata[4].value, "final")
+        self.assertIs(self.bot.observed_entity_metadata(8)[40005], scoped[2].metadata[40005])
+        self.assertEqual(len(self.wire.sent), before)
+
+    async def test_metadata_observes_post_commit_player_state_and_rejects_identity_conflicts(self):
+        b = self.b
+        peer_uuid = UUID(int=10)
+        peer = self.player(peer_uuid, 10, 110)
+        flags = b.DataItemEntry(id=0, payload=b.DataItemInt64Payload(value=0))
+        peer.unpack = self.name_metadata("peer", other=(flags,))
+        await self.join(self.roster_add(peer_uuid, 110), peer)
+        broad, scoped = [], []
+        self.bot.subscribe_entity_metadata_updates(broad.append)
+        self.bot.subscribe_entity_metadata_updates(scoped.append, runtime_id=10)
+        received = asyncio.Queue()
+        self.bot.subscribe_entity_metadata_updates(received.put_nowait, runtime_id=10)
+        crouch = b.DataItemEntry(id=0, payload=b.DataItemInt64Payload(value=1 << int(b.ActorFlags.SNEAKING)))
+        affected = b.DataItemEntry(id=131, payload=b.DataItemInt64Payload(value=3))
+        send = asyncio.create_task(self.deliver(self.name_update(10, "changed", other=(crouch, affected))))
+        update = await asyncio.wait_for(received.get(), 1)
+        await send
+        self.assertIs(update.entity, self.bot.observed_entities[0])
+        self.assertEqual((update.entity.name_tag, update.entity.sneaking, update.entity.visible_effect_ids),
+                         ("changed", True, (1,)))
+        self.assertEqual(update.reported_keys, (0, 131, 4))
+        self.assertEqual((broad, scoped), ([update], [update]))
+
+        await self.deliver(self.roster_add(peer_uuid, 111), self.name_update(10, "late conflict"))
+        self.assertIsNone(self.bot.observed_entity_metadata(10))
+        self.assertEqual((broad, scoped), ([update], [update]))
+        with self.assertRaises(LookupError):
+            self.bot.subscribe_entity_metadata_updates(broad.append, runtime_id=10)
+        conflicted = self.player(UUID(int=12), 12, 112)
+        conflicted.unpack = self.name_metadata("conflicting spawn")
+        await self.deliver(self.roster_add(conflicted.uuid, 113), conflicted, self.name_update(12, "conflicting report"))
+        self.assertIsNone(self.bot.observed_entity_metadata(12))
+        self.assertEqual(broad, [update])
+
+        restored = self.player(peer_uuid, 10, 111)
+        restored.unpack = self.name_metadata("fresh")
+        await self.deliver(restored, self.name_update(10, "recovered"))
+        self.assertEqual([event.metadata[4].value for event in broad], ["changed", "recovered"])
+        self.assertEqual(scoped, [update])
+        self.assertEqual(update.metadata[4].value, "changed")
+
+    async def test_metadata_filters_end_on_same_id_replacement_removal_dimension_and_disconnect(self):
+        b = self.b
+        actor = self.actor()
+        actor.data = self.name_metadata("first")
+        await self.join(actor)
+        broad, scoped = [], []
+        self.bot.subscribe_entity_metadata_updates(broad.append)
+        self.bot.subscribe_entity_metadata_updates(scoped.append, runtime_id=8)
+        await self.deliver(self.name_update(8, "old"), self.actor(), self.name_update(8, "new"))
+        self.assertEqual([event.metadata[4].value for event in broad], ["old", "new"])
+        self.assertEqual(scoped, broad[:1])
+        self.bot.subscribe_entity_metadata_updates(scoped.append, runtime_id=8)
+        await self.deliver(b.RemoveActorPacket(entity_id=108), self.name_update(8, "removed"))
+        self.assertIsNone(self.bot.observed_entity_metadata(8))
+        await self.deliver(self.actor())
+        self.assertEqual(self.bot.observed_entity_metadata(8), {})
+        self.bot.subscribe_entity_metadata_updates(scoped.append, runtime_id=8)
+        await self.deliver(b.ChangeDimensionPacket(dimension_id=1), self.name_update(8, "old dimension"),
+                           self.actor(), self.name_update(8, "new dimension"))
+        self.assertEqual([event.metadata[4].value for event in broad], ["old", "new", "new dimension"])
+        self.assertEqual(scoped, broad[:1])
+
+        await self.deliver(b.DisconnectPacket(), self.name_update(8, "disconnected"))
+        self.assertIsNone(self.bot.observed_entity_metadata(8))
+        self.assertEqual(len(broad), 3)
+        self.assertEqual(broad[0].metadata[4].value, "old")
+
     async def test_name_tag_edits_apply_to_the_complete_snapshot_and_preserve_sparse_values(self):
         b = self.b
         cow = self.actor(actor_type="minecraft:cow")
@@ -110,6 +291,7 @@ class EntityLifecycleTests(unittest.IsolatedAsyncioTestCase):
                            self.name_update(8, other=(malformed,)))
         self.assertEqual(seen, [changed])
         self.assertEqual(self.bot.observed_entities, (changed,))
+        self.assertEqual(self.bot.observed_entity_metadata(8)[4], EntityMetadataValue(2, 5))
 
         await self.deliver(self.name_update(8, ""))
         self.assertEqual([event.name_tag for event in seen], ["Meadow Birch", ""])
@@ -586,6 +768,9 @@ class EntityLifecycleTests(unittest.IsolatedAsyncioTestCase):
         projected = replace(remote, entity_id=17, pitch=None, yaw=None, head_yaw=None, reported_velocity=None)
         self.assertEqual([state for state in self.bot.observed_entities if state.runtime_id == 8], [projected])
         self.assertEqual(seen, [(entered, (remote,))])
+        self.assertIsNone(self.bot.observed_entity_metadata(8))
+        with self.assertRaises(LookupError):
+            self.bot.subscribe_entity_metadata_updates(lambda _: None, runtime_id=8)
 
         await self.deliver(b.ChangeDimensionPacket(dimension_id=1))
         left = EntityLifecycleEvent(kind="left", entity=projected, reason="dimension_changed")

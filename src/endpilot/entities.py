@@ -3,13 +3,18 @@
 import asyncio
 import math
 from collections import deque
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from struct import pack, unpack
+from types import MappingProxyType
 from typing import Literal
 from uuid import UUID
 
-from bedrock_protocol import ActorSwingSource, DecodeError, GameType, HandSlot, PlayerListPacketType
+from bedrock_protocol import (
+    ActorSwingSource, DataItemBytePayload, DataItemCompoundTagPayload, DataItemFloatPayload, DataItemInt64Payload,
+    DataItemIntPayload, DataItemPosPayload, DataItemShortPayload, DataItemStringPayload, DataItemVec3Payload,
+    DecodeError, GameType, HandSlot, PlayerListPacketType, nbt,
+)
 
 from .block_raycast import _direction
 from .entity_cursor import Box, expanded_box, trace_entities
@@ -291,6 +296,58 @@ class EntityVisibleEffectUpdate:
     tick: int
 
 
+type _MetadataPayload = int | float | str | tuple[int, int, int] | tuple[float, float, float] | nbt.CompoundTag
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class EntityMetadataValue:
+    """One wire-typed actor metadata value. Reading an NBT value returns an independent copy."""
+
+    type_id: int
+    _value: _MetadataPayload = field(repr=False)
+
+    def __init__(self, type_id: int, value: _MetadataPayload) -> None:
+        object.__setattr__(self, "type_id", type_id)
+        object.__setattr__(self, "_value", nbt.CompoundTag(value) if isinstance(value, nbt.CompoundTag) else value)
+
+    @property
+    def value(self) -> _MetadataPayload:
+        return nbt.CompoundTag(self._value) if isinstance(self._value, nbt.CompoundTag) else self._value
+
+
+@dataclass(frozen=True, slots=True)
+class EntityMetadataUpdate:
+    """One SetActorData report and the actor's committed state and metadata snapshot."""
+
+    entity: EntityState
+    tick: int
+    reported_keys: tuple[int, ...]
+    metadata: Mapping[int, EntityMetadataValue]
+
+
+_EMPTY_METADATA: Mapping[int, EntityMetadataValue] = MappingProxyType({})
+_METADATA_TYPE_IDS = {payload_type: type_id for type_id, payload_type in enumerate((
+    DataItemBytePayload, DataItemShortPayload, DataItemIntPayload, DataItemFloatPayload, DataItemStringPayload,
+    DataItemCompoundTagPayload, DataItemPosPayload, DataItemInt64Payload, DataItemVec3Payload,
+))}
+
+
+def _merge_entity_metadata(
+    previous: Mapping[int, EntityMetadataValue], entries,
+) -> Mapping[int, EntityMetadataValue]:
+    if not entries:
+        return previous
+    merged = dict(previous)
+    for entry in entries:
+        payload = entry.payload
+        type_id = _METADATA_TYPE_IDS[type(payload)]
+        value = payload.value
+        if type_id in (6, 8):
+            value = (value.x, value.y, value.z)
+        merged[int(entry.id)] = EntityMetadataValue(type_id, value)
+    return MappingProxyType(merged)
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class _EntityObserver[Event]:
     runtime_id: int | None
@@ -483,6 +540,7 @@ class _ActorInstance:
     equipment: ActorEquipmentSnapshot | None = None
     cow_view_feet_known: bool = False
     llama_inventory: _LlamaInventory | None = None
+    metadata: Mapping[int, EntityMetadataValue] = field(default_factory=lambda: _EMPTY_METADATA)
 
 
 @dataclass(frozen=True, slots=True)
@@ -755,6 +813,7 @@ class Entities:
         self._attribute_observers: list[_EntityObserver[EntityAttributeUpdate]] = []
         self._effect_observers: list[_EntityObserver[EntityEffectUpdate]] = []
         self._visible_effect_observers: list[_EntityObserver[EntityVisibleEffectUpdate]] = []
+        self._metadata_observers: list[_EntityObserver[EntityMetadataUpdate]] = []
         self._glide_observers: list[Callable[[EntityState], None]] = []
         self._crouch_observers: list[_EntityObserver[EntityState]] = []
         self._sleep_observers: list[_EntityObserver[EntityState]] = []
@@ -812,6 +871,7 @@ class Entities:
                           self._name_tag_observers,
                           self._attached_firework_observers,
                           self._shield_block_observers, self._visible_effect_observers,
+                          self._metadata_observers,
                           self._actor_equipment_observers):
             self._end_entity_observers(observers, lambda _: True, ConnectionError, "entity session is closed", _cause)
         self._shield_block_asserted.clear()
@@ -834,8 +894,7 @@ class Entities:
 
     def _record_player_list_add(
         self, player: PlayerListEntry, runtime_id: int | None,
-        observers: tuple[Callable[[PlayerListEntry], None], ...],
-    ) -> PlayerListEntry | None:
+    ) -> tuple[PlayerListEntry, PlayerListEntry | None]:
         previous = self._players_by_uuid.get(player.uuid)
         instance = self._actor_instances.get(runtime_id)
         pending = None
@@ -849,11 +908,7 @@ class Entities:
             mode = pending[1]
         updated = replace(player, game_mode=mode) if mode is not None else player
         self._players_by_uuid[player.uuid] = updated
-        if previous is None:
-            return updated
-        if observers and updated != previous:
-            self.packets._notify(observers, updated)
-        return None
+        return updated, previous
 
     def _associate_player_list_actor(
         self, player: PlayerListEntry, runtime_id: int | None,
@@ -1220,6 +1275,27 @@ class Entities:
         self._require_live()
         if runtime_id is not None and not self._is_confirmed_remote_entity(runtime_id):
             raise LookupError("remote entity is not currently observed")
+
+    def _metadata_instance(self, runtime_id: int) -> _ActorInstance | None:
+        if not self._is_confirmed_remote_entity(runtime_id):
+            return None
+        if (self._own_entity_id and self._animation_entity_id(runtime_id) == self._own_entity_id
+                or self._own_uuid is not None and self._player_uuid_by_runtime.get(runtime_id) == self._own_uuid):
+            return None
+        return self._actor_instances[runtime_id]
+
+    def observed_entity_metadata(self, runtime_id: int) -> Mapping[int, EntityMetadataValue] | None:
+        self._sync_reader_end()
+        instance = self._metadata_instance(runtime_id)
+        return None if instance is None else instance.metadata
+
+    def subscribe_entity_metadata_updates(
+        self, callback: Callable[[EntityMetadataUpdate], None], *, runtime_id: int | None = None,
+    ) -> Callable[[], None]:
+        self._require_live()
+        if runtime_id is not None and self._metadata_instance(runtime_id) is None:
+            raise LookupError("remote entity is not currently observed")
+        return self.packets._subscribe(self._metadata_observers, _EntityObserver(runtime_id, callback))
 
     def subscribe_entity_visible_effect_changes(
         self, callback: Callable[[EntityVisibleEffectUpdate], None], *, runtime_id: int | None = None,
@@ -1935,6 +2011,7 @@ class Entities:
     def _record(self, state: EntityState, *, player_uuid: UUID | None = None,
                 player_feet: _PlayerFeet | None = None, new_instance: bool = True,
                 unlisted_entity_id: int | None = None, identity_matches: bool = True,
+                spawn_metadata=(),
                 lifecycle_events: list[EntityLifecycleEvent] | None = None) -> None:
         runtime_id = state.runtime_id
         previous = self._by_runtime.get(runtime_id)
@@ -1976,6 +2053,7 @@ class Entities:
             self._forget_entity_observers(self._attribute_observers, runtime_id)
             self._forget_entity_observers(self._effect_observers, runtime_id)
             self._forget_entity_observers(self._visible_effect_observers, runtime_id)
+            self._forget_entity_observers(self._metadata_observers, runtime_id)
             self._forget_entity_observers(self._crouch_observers, runtime_id)
             self._forget_entity_observers(self._sleep_observers, runtime_id)
             self._forget_entity_observers(self._item_use_observers, runtime_id)
@@ -1987,6 +2065,7 @@ class Entities:
                 state = replace(state, attributes=(), status_effects=(), visible_effects_value=None,
                                 pitch=None, yaw=None, head_yaw=None, name_tag=None, reported_velocity=None,
                                 using_item=None)
+                self._actor_instances[runtime_id].metadata = _EMPTY_METADATA
         if lifecycle_events is not None and new_instance:
             outgoing = self._by_runtime.get(runtime_id)
             if outgoing is not None:
@@ -1999,6 +2078,8 @@ class Entities:
             self._cursor_bodies.pop(runtime_id, None)
             self._actor_instances[runtime_id] = _ActorInstance(
                 state.actor_type in _ACTOR_SPAWN_FEET_TYPES and state.entity_id not in self._rides,
+                metadata=_merge_entity_metadata(_EMPTY_METADATA, spawn_metadata)
+                if identity_matches and runtime_id != self._own_runtime_id else _EMPTY_METADATA,
             )
         if unlisted_entity_id is not None:
             self._unlisted_player_runtime_by_id[unlisted_entity_id] = runtime_id
@@ -2023,6 +2104,7 @@ class Entities:
         self._forget_entity_observers(self._attribute_observers, runtime_id)
         self._forget_entity_observers(self._effect_observers, runtime_id)
         self._forget_entity_observers(self._visible_effect_observers, runtime_id)
+        self._forget_entity_observers(self._metadata_observers, runtime_id)
         self._forget_entity_observers(self._crouch_observers, runtime_id)
         self._forget_entity_observers(self._sleep_observers, runtime_id)
         self._forget_entity_observers(self._item_use_observers, runtime_id)
@@ -2097,10 +2179,13 @@ class Entities:
                     observed_changes.append(change)
                 runtime_id = self._player_runtime_by_uuid.get(change.uuid)
                 if change.player is not None:
-                    joined = self._record_player_list_add(change.player, runtime_id, player_observers)
+                    updated, previous = self._record_player_list_add(change.player, runtime_id)
                     self._associate_player_list_actor(change.player, runtime_id, lifecycle_events)
-                    if joined is not None and membership_observers:
-                        self.packets._notify(membership_observers, PlayerMembershipEvent("joined", joined))
+                    if previous is None:
+                        if membership_observers:
+                            self.packets._notify(membership_observers, PlayerMembershipEvent("joined", updated))
+                    elif player_observers and updated != previous:
+                        self.packets._notify(player_observers, updated)
                 else:
                     removed = self._players_by_uuid.pop(change.uuid, None)
                     if removed is not None and (runtime_id is None
@@ -2166,14 +2251,8 @@ class Entities:
                 using_item=_player_using_item(words, b),
             ), player_uuid=player_uuid, player_feet=feet,
                 unlisted_entity_id=entity_id if entity_id and not listed_id else None,
-                identity_matches=identity_matches, lifecycle_events=lifecycle_events)
+                identity_matches=identity_matches, spawn_metadata=metadata, lifecycle_events=lifecycle_events)
             mode = getattr(player, "player_game_type", None)
-            if (entity_id and entity_id != self._own_entity_id and player_uuid != self._own_uuid
-                    and mode in _EXPLICIT_GAME_MODES):
-                if listed is None:
-                    self._actor_instances[runtime_id].unlisted_game_mode = entity_id, mode
-                elif listed_id == entity_id:
-                    self._record_player_game_mode(listed, mode, startup=startup)
             if getattr(self.packets.protocol, "number", None) == 2225:
                 self._cursor_bodies[runtime_id] = _cursor_body(metadata, b)
             if identity_matches:
@@ -2194,10 +2273,22 @@ class Entities:
                 )
                 if _player_flag(words, b.ActorFlags.BLOCKED_USING_SHIELD):
                     self._shield_block_asserted.add(runtime_id)
+            if (entity_id and entity_id != self._own_entity_id and player_uuid != self._own_uuid
+                    and mode in _EXPLICIT_GAME_MODES):
+                if listed is None:
+                    self._actor_instances[runtime_id].unlisted_game_mode = entity_id, mode
+                elif listed_id == entity_id:
+                    self._record_player_game_mode(listed, mode, startup=startup)
         elif packet_id == b.SetActorDataPacket.ID:
             packet = self.packets.protocol.decode(raw)
             runtime_id = int(packet.id)
             metadata = packet.packed_items.data
+            metadata_instance = self._metadata_instance(runtime_id)
+            metadata_observers = ()
+            if metadata_instance is not None:
+                metadata_instance.metadata = _merge_entity_metadata(metadata_instance.metadata, metadata)
+                if not startup:
+                    metadata_observers = tuple(self._metadata_observers)
             shield_observers = ()
             if self._shield_block_edge(runtime_id, metadata, b) and not startup and self._shield_block_observers:
                 shield_observers = tuple(self._shield_block_observers)
@@ -2309,6 +2400,12 @@ class Entities:
                 self._notify_entity_observers(visible_observers, event, runtime_id, "visible effect observer failed")
             if name_tag_observers and not self._closed:
                 self._notify_entity_observers(name_tag_observers, state, runtime_id, "entity name tag observer failed")
+            if metadata_observers and not self._closed and self._metadata_instance(runtime_id) is metadata_instance:
+                event = EntityMetadataUpdate(
+                    self._by_runtime[runtime_id], int(packet.tick), tuple(int(entry.id) for entry in metadata),
+                    metadata_instance.metadata,
+                )
+                self._notify_entity_observers(metadata_observers, event, runtime_id, "entity metadata observer failed")
         elif packet_id == b.MobEquipmentPacket.ID:
             packet = self.packets.protocol.decode(raw)
             runtime_id = int(packet.runtime_id)
@@ -2349,16 +2446,17 @@ class Entities:
         elif packet_id == b.AddActorPacket.ID:
             actor = self.packets.protocol.decode(raw)
             runtime_id = int(actor.runtime_id)
+            metadata = getattr(getattr(actor, "data", None), "data", ())
             owner = None
             if actor.actor_type in (_WOLF, "minecraft:fishing_hook"):
-                owner = _owner_entity_id(actor.data.data, b)
+                owner = _owner_entity_id(metadata, b)
             trade_tier, trade_experience = (
-                _villager_trade_progress(actor.data.data, b) if actor.actor_type == _VILLAGER else (None, None)
+                _villager_trade_progress(metadata, b) if actor.actor_type == _VILLAGER else (None, None)
             )
             attachment = None
             if actor.actor_type == _FIREWORK:
                 # Fireworks use this metadata for the attached actor's unique ID.
-                attachment = next((int(entry.payload.value) for entry in actor.data.data
+                attachment = next((int(entry.payload.value) for entry in metadata
                                    if int(entry.id) == int(b.ActorDataIDs.CUSTOM_DISPLAY)
                                    and isinstance(entry.payload, b.DataItemInt64Payload)), None)
             is_boat = actor.actor_type == "minecraft:boat"
@@ -2379,13 +2477,12 @@ class Entities:
                 if is_boat else (0.0, 0.0, 0.0),
                 attributes=tuple(attributes.values()),
                 firework_attached_entity_id=None if attachment == -1 else attachment,
-                visible_effects_value=_visible_effects_value(getattr(getattr(actor, "data", None), "data", ()), b)
-                if runtime_id != self._own_runtime_id else None,
-                sitting=_wolf_sitting(actor.data.data, b) if actor.actor_type == _WOLF else None,
+                visible_effects_value=_visible_effects_value(metadata, b) if runtime_id != self._own_runtime_id else None,
+                sitting=_wolf_sitting(metadata, b) if actor.actor_type == _WOLF else None,
                 trade_tier=trade_tier,
                 trade_experience=trade_experience,
                 pitch=pitch, yaw=yaw, head_yaw=head_yaw,
-                name_tag=_actor_name_tag(getattr(getattr(actor, "data", None), "data", ()), b),
+                name_tag=_actor_name_tag(metadata, b),
                 reported_velocity=_spawn_velocity(actor),
             )
             if (not startup and self._attached_firework_observers and self._own_entity_id
@@ -2395,16 +2492,16 @@ class Entities:
                         or previous.firework_attached_entity_id != state.firework_attached_entity_id):
                     attached_firework = state
                     firework_observers = tuple(self._attached_firework_observers)
-            self._record(state, lifecycle_events=lifecycle_events)
+            self._record(state, spawn_metadata=metadata, lifecycle_events=lifecycle_events)
             if (actor.actor_type == _LLAMA and runtime_id != self._own_runtime_id
                     and self.packets.protocol.number == 2225):
-                self._actor_instances[runtime_id].llama_inventory = _llama_inventory(actor.data.data, b)
+                self._actor_instances[runtime_id].llama_inventory = _llama_inventory(metadata, b)
             riding_block = getattr(actor, "passenger_of_block_data", None) is not None
             if actor.actor_type in _ACTOR_SPAWN_FEET_TYPES and riding_block:
                 self._actor_instances[runtime_id].feet_known = False
             if actor.actor_type in _CURSOR_BODY_TYPES and getattr(self.packets.protocol, "number", None) == 2225:
                 body = self._cursor_bodies[runtime_id] = _cursor_body(
-                    actor.data.data, b,
+                    metadata, b,
                     _CursorBody(riding_block=riding_block and actor.actor_type in _BLOCK_RIDER_CURSOR_TYPES),
                 )
                 instance = self._actor_instances[runtime_id]
@@ -2442,9 +2539,10 @@ class Entities:
         elif packet_id == b.AddItemActorPacket.ID:
             packet = self.packets.protocol.decode(raw)
             state = self._item_state(packet)
-            self._record(state, lifecycle_events=lifecycle_events)
+            metadata = getattr(getattr(packet, "data", None), "data", ())
+            self._record(state, spawn_metadata=metadata, lifecycle_events=lifecycle_events)
             if getattr(self.packets.protocol, "number", None) == 2225:
-                body = _cursor_body(packet.data.data, b)
+                body = _cursor_body(metadata, b)
                 if not _player_flag(body.flags, b.ActorFlags.RIDING):
                     self._actor_instances[state.runtime_id].feet_known = True
                     self._cursor_bodies[state.runtime_id] = body
@@ -2480,6 +2578,8 @@ class Entities:
                                        RuntimeError, "dimension changed while waiting for an entity effect update")
             self._end_entity_observers(self._visible_effect_observers, dimension_bound,
                                        RuntimeError, "dimension changed while waiting for a visible effect change")
+            self._end_entity_observers(self._metadata_observers, dimension_bound,
+                                       RuntimeError, "dimension changed while observing entity metadata")
             self._end_entity_observers(self._crouch_observers, dimension_bound,
                                        RuntimeError, "dimension changed while waiting for an entity crouch change")
             self._end_entity_observers(self._sleep_observers, dimension_bound,
