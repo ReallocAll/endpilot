@@ -2897,9 +2897,12 @@ class Bot:
     ) -> EntityPlacementResult:
         """Place a supported held item with one click on observed terrain.
 
-        On protocol 2225, Creative supports only cow eggs and armor stands on
-        stone tops with observed clearance. Completion observes a matching
-        spawn and a full inventory packet repeating the submitted stack.
+        On protocol 2225, Creative uses face ``1`` for cow eggs and armor
+        stands on stone with observed clearance, all 22 supported boats and
+        rafts on source water, and plain, chest, and hopper minecarts on
+        ordinary straight ``minecraft:rail`` with ``rail_direction=0``.
+        Completion observes a matching initial spawn and a full 36-slot main
+        inventory packet repeating the submitted stack.
 
         In Survival, plain, chest, and hopper minecarts use ordinary, powered,
         activator, or inactive detector rails.
@@ -2953,10 +2956,12 @@ class Bot:
         """Observe complete results from this Bot's entity placements in the joined session.
 
         The synchronous callback receives the same immutable result once before
-        a ``place_entity`` or ``place_oak_boat`` call returns with a matching spawn
-        and a selected slot decrease. Set ``include_creative=True`` to also receive
-        completions with a matching spawn and a full inventory report of the
-        unchanged stack. The observations carry no server attribution.
+        a successful Survival ``place_entity`` or ``place_oak_boat`` call returns
+        with a matching spawn and a selected slot decrease. Set
+        ``include_creative=True`` to also receive ``place_entity`` completions
+        in Creative, including supported boats, rafts, and minecarts. These
+        require a matching initial spawn and a full 36-slot main inventory
+        report of the unchanged stack. The observations carry no server attribution.
         The returned unsubscriber can be called repeatedly. Registrations end
         with the session.
         """

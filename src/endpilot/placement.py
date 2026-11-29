@@ -38,6 +38,10 @@ _WATERCRAFT = {
     )
     for prefix, actor_type in (("", "minecraft:boat"), ("chest_", "minecraft:chest_boat"))
 }
+_MINECARTS = frozenset({"minecraft:minecart", "minecraft:chest_minecart", "minecraft:hopper_minecart"})
+_CREATIVE_ENTITY_ITEMS_2225 = frozenset({
+    "minecraft:cow_spawn_egg", "minecraft:armor_stand", *_WATERCRAFT, *_MINECARTS,
+})
 _SPAWN_EGGS = {
     "minecraft:cow_spawn_egg": "minecraft:cow",
     "minecraft:pig_spawn_egg": "minecraft:pig",
@@ -630,7 +634,7 @@ async def observe_entity_placement[Result: EntityPlacementResult](
     item_name = registry_name(before.item_id)
     legacy_oak_boat = result_type is BoatPlacementResult
     if in_creative and (packets.protocol.number != 2225 or legacy_oak_boat or face != 1
-                        or item_name not in ("minecraft:cow_spawn_egg", "minecraft:armor_stand")
+                        or item_name not in _CREATIVE_ENTITY_ITEMS_2225
                         or not creative_stack_is_current()):
         return result("precondition_failed")
     mode_generation = creative._game_mode_generation if in_creative else None
@@ -664,8 +668,10 @@ async def observe_entity_placement[Result: EntityPlacementResult](
             if not legacy_oak_boat:
                 variant = hull_variant
             click_pos = spawn_offset = (0.5, 0.875, 0.5)
-        case "minecraft:minecart" | "minecraft:chest_minecart" | "minecraft:hopper_minecart":
-            if not _is_minecart_rail(clicked):
+        case _ if item_name in _MINECARTS:
+            if (not _is_minecart_rail(clicked)
+                or (in_creative and (clicked.name != "minecraft:rail"
+                                     or clicked.properties["rail_direction"] != 0))):
                 return result("precondition_failed")
             actor_type = item_name
             click_pos = (0.5, 0.125, 0.5)

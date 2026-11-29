@@ -251,8 +251,10 @@ precondition before submission. The face must be an integer from `0` through
 `5`. Booleans, floats, and out-of-range values raise `ValueError`.
 
 Creative on protocol 2225 supports cow spawn eggs and armor stands on a
-`minecraft:stone` top face. The same observed clearance and selected stack
-checks apply. The placements in the table below otherwise describe Survival.
+`minecraft:stone` top face, all 22 watercraft listed below on source water,
+and plain, chest, and hopper minecarts on ordinary straight `minecraft:rail`
+with `rail_direction=0`. These use face `1` and the placement geometry below.
+Survival supports the broader set of surfaces and items in the table.
 
 | Held item | Observed block | Local click point | Matching `AddActorPacket` |
 | --- | --- | --- | --- |

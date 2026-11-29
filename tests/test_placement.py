@@ -623,6 +623,20 @@ class _EntityPlacementHarness(_PlacementHarness):
             entity_id=entity_id, runtime_id=-entity_id, actor_type=actor_type, pos=self.b.Vec3(x=x, y=y, z=z),
         )
 
+    def spawn_with_variant(self, entity_id, payload, *, position=BOAT_POSITION, actor_type="minecraft:boat"):
+        b = self.b
+        packet = self.spawn(entity_id, position=position, actor_type=actor_type)
+        packet.data = b.SynchedActorData.CopyableDataList(data=[
+            b.DataItemEntry(id=int(b.ActorDataIDs.VARIANT), payload=payload),
+        ])
+        return packet
+
+    def rail_runtime_id(self, name, direction, power=None):
+        properties = {"rail_direction": nbt.IntTag(direction)}
+        if power is not None:
+            properties["rail_data_bit"] = nbt.ByteTag(power)
+        return lookup_vanilla_block_state(vanilla_state_tag(f"minecraft:{name}", properties))[1]
+
     def place_boat(self, timeout=0.6):
         return self.bot.place_oak_boat(SUPPORT, timeout=timeout)
 
@@ -866,12 +880,6 @@ class BoatPlacementTests(_EntityPlacementHarness):
 
 
 class EntityPlacementTests(_EntityPlacementHarness):
-    def rail_runtime_id(self, name, direction, power=None):
-        properties = {"rail_direction": nbt.IntTag(direction)}
-        if power is not None:
-            properties["rail_data_bit"] = nbt.ByteTag(power)
-        return lookup_vanilla_block_state(vanilla_state_tag(f"minecraft:{name}", properties))[1]
-
     async def arm_entity(self, *, surface, click_height):
         pending = await self.arm_click(self.bot.place_entity(SUPPORT, timeout=0.6))
         packet, = self.wire.sent
@@ -910,14 +918,6 @@ class EntityPlacementTests(_EntityPlacementHarness):
         self.assertEqual([(event.kind, event.entity.entity_id) for event in events], [("entered", -40)])
         self.assertEqual(self.completions, [])
         self.assertEqual(self.wire.sent, [])
-
-    def spawn_with_variant(self, entity_id, payload, *, actor_type="minecraft:boat"):
-        b = self.b
-        packet = self.spawn(entity_id, actor_type=actor_type)
-        packet.data = b.SynchedActorData.CopyableDataList(data=[
-            b.DataItemEntry(id=int(b.ActorDataIDs.VARIANT), payload=payload),
-        ])
-        return packet
 
     async def test_spruce_boat_requires_the_integer_variant_in_its_spawn(self):
         b = self.b
@@ -1801,11 +1801,72 @@ class CreativeEntityPlacementTests(_EntityPlacementHarness):
         await self.prepare("minecraft:pig_spawn_egg")
         self.assert_partial(await self.place(), "precondition_failed", submitted=False)
         await self.prepare("minecraft:oak_boat")
+        await self.deliver(self.block(SUPPORT, WATER))
         self.assert_partial(await self.place_boat(), "precondition_failed", submitted=False)
         await self.prepare()
         with patch.object(self.bot.protocol, "number", 2193):
             self.assert_partial(await self.place(), "precondition_failed", submitted=False)
         self.assertEqual(self.wire.sent, [])
+        self.assert_creative_cleanup()
+
+    async def test_creative_watercraft_match_integer_variant_type_and_initial_position(self):
+        b = self.b
+        chest_boat = "minecraft:chest_boat"
+        await self.prepare("minecraft:bamboo_chest_raft")
+        await self.deliver(self.report(stack_size=1), self.block(SUPPORT, WATER_DEPTH_ONE))
+        self.assert_partial(await self.place(), "precondition_failed", submitted=False)
+        await self.deliver(self.block(SUPPORT, WATER))
+        self.assert_partial(await self.place(face=5), "precondition_failed", submitted=False)
+        self.assertEqual(self.wire.sent, [])
+        pending = await self.arm_click(self.place())
+        click, = self.wire.sent
+        tx = click.variant_transaction
+        self.assertEqual((tx.face, tx.target_block_id, tx.click_pos.y), (1, WATER, 0.875))
+        outside = (BOAT_POSITION[0] - 0.5, *BOAT_POSITION[1:])
+        await self.deliver(
+            self.spawn_with_variant(-110, b.DataItemIntPayload(value=7)),
+            self.spawn_with_variant(-111, b.DataItemIntPayload(value=0), actor_type=chest_boat),
+            self.spawn_with_variant(-112, b.DataItemBytePayload(value=7), actor_type=chest_boat),
+            self.spawn_with_variant(-113, b.DataItemIntPayload(value=7), position=outside, actor_type=chest_boat),
+            b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(runtime_id=113, new_position_x=BOAT_POSITION[0])),
+            self.report(stack_size=1),
+        )
+        self.assertFalse(pending.done())
+        await self.deliver(self.spawn_with_variant(-114, b.DataItemIntPayload(value=7), actor_type=chest_boat))
+        result = await pending
+        self.assert_partial(result, "creative_observations_complete", spawn=True, report=True)
+        self.assertEqual(result.spawn, EntitySpawn(-114, 114, chest_boat, BOAT_POSITION))
+        self.assertEqual(self.creative_completions, [result])
+        self.assertEqual(self.completions, [])
+        self.assert_creative_cleanup()
+
+    async def test_creative_cart_rejects_unverified_rails_and_keeps_partial_result_on_mode_change(self):
+        item = "minecraft:chest_minecart"
+        await self.prepare(item)
+        await self.deliver(self.report(stack_size=1))
+        for name, direction, power in (("rail", 1, None), ("rail", 2, None), ("rail", 6, None), ("golden_rail", 0, 0),
+                                       ("activator_rail", 0, 0), ("detector_rail", 0, 0)):
+            with self.subTest(name=name, direction=direction):
+                await self.deliver(self.block(SUPPORT, self.rail_runtime_id(name, direction, power)))
+                self.assert_partial(await self.place(), "precondition_failed", submitted=False)
+                self.assertEqual(self.wire.sent, [])
+
+        rail = self.rail_runtime_id("rail", 0)
+        await self.deliver(self.block(SUPPORT, rail))
+        pending = await self.arm_click(self.place())
+        click, = self.wire.sent
+        tx = click.variant_transaction
+        self.assertEqual((tx.face, tx.target_block_id, tx.click_pos.y), (1, rail, 0.125))
+        center = tuple(axis + 0.5 for axis in SUPPORT)
+        low = (center[0], SUPPORT[1] + 0.125, center[2])
+        await self.deliver(self.spawn(-120, position=center, actor_type="minecraft:minecart"),
+                           self.spawn(-121, position=low, actor_type=item), self.report(stack_size=1))
+        self.assertFalse(pending.done())
+        await self.deliver(self.mode("SURVIVAL"), self.mode("CREATIVE"),
+                           self.spawn(-122, position=center, actor_type=item))
+        self.assert_partial(await pending, "game_mode_changed", report=True)
+        self.assertEqual(self.creative_completions, [])
+        self.assertEqual(self.completions, [])
         self.assert_creative_cleanup()
 
     async def test_creative_concurrent_calls_may_share_observations_and_emit_once_each(self):
