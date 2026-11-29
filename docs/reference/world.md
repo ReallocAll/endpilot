@@ -95,9 +95,11 @@ The target needs known air in its extra layer. A column of dry air or default
 ordinary glass open through Y319 receives `15` at every directly exposed cell.
 Dry upper and lower oak slabs, default powder snow and oak leaves with
 `persistent_bit=1, update_bit=0` pass light with a one-level loss, even on a
-downward step from direct light. Entering dry default ice or a full water
-cauldron loses three levels. Entering a full lava cauldron loses fourteen
-levels. These cauldrons have `fill_level=6` and known air in the extra layer.
+downward step from direct light. A primary-layer `minecraft:water` source
+with `liquid_depth=0` and known air in the extra layer has the same one-level
+loss. Entering dry default ice or a full water cauldron loses three levels.
+Entering a full lava cauldron loses fourteen levels. These cauldrons have
+`fill_level=6` and known air in the extra layer.
 Outside a direct column, entering air or ordinary glass loses one level. Light
 takes the path with the smallest total loss. Default dry stone, oak planks,
 cobblestone and tinted glass block propagation and return `0` at their own

@@ -68,7 +68,7 @@ _BLOCK_LIGHT_MATERIALS = {
     "minecraft:soul_torch": (True, {"torch_facing_direction": {"top"}}),
 }
 _MAX_LIGHT = 15
-# Exact dry states and entry costs verified against structural sky light in protocol 2225.
+# Exact primary states and entry costs verified with an empty extra layer in protocol 2225.
 # Zero preserves direct sky light, and a cost of 15 blocks propagation.
 _SKY_LIGHT_MATERIALS = {
     "minecraft:glass": ((0, {}),),
@@ -81,6 +81,7 @@ _SKY_LIGHT_MATERIALS = {
     ),
     "minecraft:powder_snow": ((1, {}),),
     "minecraft:oak_leaves": ((1, {"persistent_bit": 1, "update_bit": 0}),),
+    "minecraft:water": ((1, {"liquid_depth": 0}),),
     "minecraft:ice": ((3, {}),),
     "minecraft:cauldron": (
         (3, {"cauldron_liquid": "water", "fill_level": 6}),
