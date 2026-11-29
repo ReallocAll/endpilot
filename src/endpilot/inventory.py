@@ -240,6 +240,12 @@ def _valid_transfer_stack(item) -> bool:
     return 0 < item.stack_size <= 255 and net_id > 0
 
 
+def _stack_id_in_use(item, other_slots) -> bool:
+    if item is None or not item.id or not item.net_id_variant:
+        return False
+    return any(other is not None and other.id and other.net_id_variant == item.net_id_variant for other in other_slots)
+
+
 def _exchange_receipt(response, names, index, *, required_name=None):
     matches = [(group, slot) for group in response.containers or ()
                if group.full_container_name.name.name in names
@@ -2021,6 +2027,7 @@ class Inventory:
         workstation_slot = containers is not None and (furnace or window.container_type == "BREWING_STAND")
         furnace_input = furnace and containers is not None and index == 0
         furnace_return = furnace and containers is None
+        furnace_result_take = furnace and containers is not None and window.container_type == "FURNACE" and index == 2 and take
         peer_index = _OFFHAND_REQUEST_SLOT if offhand else index
         if crafting is not None:
             peer_domains = ("CRAFTING_INPUT_CONTAINER",)
@@ -2175,6 +2182,16 @@ class Inventory:
             return (moved, _response_item(b, peer_item, source_item, peer_receipt),
                     _response_item(b, cursor_item, source_item, cursor_receipt))
 
+        def retire_conflicting_result_ids(peer, cursor):
+            other_slots = (*self._slots.values(), *(stack for slot, stack in containers._slots.items() if slot != index))
+            cursor_conflict = _stack_id_in_use(cursor, (*other_slots, peer))
+            peer_conflict = _stack_id_in_use(peer, (*other_slots, cursor))
+            if cursor_conflict and _stack_id_in_use(self._cursor_item, (cursor,)):
+                self._cursor_item = None
+            if peer_conflict and _stack_id_in_use(known_peer(index), (peer,)):
+                self._invalidate_cursor_peer(peer_endpoint, crafting)
+            return cursor_conflict or peer_conflict
+
         def apply_pair(response):
             current_window = self._cursor_window is window if offhand else is_current()
             if not current_window and not offhand:
@@ -2230,6 +2247,8 @@ class Inventory:
                         endpoints, originals, current, (None, None), disproved, crafting=crafting,
                     )
             if move is None:
+                if furnace_result_take:
+                    retire_conflicting_result_ids(known_peer(index), self._cursor_item)
                 return
             reported = observations.keys() - {peer_endpoint} if retain_input else observations
             if overlapped or any(observations.get(endpoint) and latest != final
@@ -2241,6 +2260,11 @@ class Inventory:
                 if (not preserve_observations and cursor_endpoint in observations
                         and current[0] != originals[0] and observed_cursor is not None):
                     self._cursor_item = observed_cursor
+                if furnace_result_take:
+                    retire_conflicting_result_ids(known_peer(index), self._cursor_item)
+                return
+            # Retained endpoints agree with the corrections here. A whole take vacates the result slot.
+            if furnace_result_take and retire_conflicting_result_ids(peer_after, cursor_after):
                 return
             if (crafting is None and not armor and not offhand and not workstation_slot) or cursor_endpoint not in observations:
                 self._cursor_item = cursor_after
@@ -2430,10 +2454,7 @@ class Inventory:
             # A correction may leave a newer description at either endpoint in place.
             slots_after = self._slots | corrections
             for index in (source, destination):
-                item = slots_after.get(index)
-                if (item is not None and item.id and item.net_id_variant
-                        and any(other != index and stack is not None and stack.id
-                                and stack.net_id_variant == item.net_id_variant for other, stack in slots_after.items())):
+                if _stack_id_in_use(slots_after.get(index), (stack for other, stack in slots_after.items() if other != index)):
                     self._unconfirmed_transfer_slots.update((source, destination))
                     return
             for index, corrected in corrections.items():

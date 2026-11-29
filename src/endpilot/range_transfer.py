@@ -297,7 +297,7 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
             raise RuntimeError("clicking a brewing-stand bottle requires a left click with an empty cursor")
     furnace_input = furnace and slot == 0
     furnace_result = furnace and slot == 2
-    if furnace_result and button != "left":
+    if furnace_result and button != "left" and window.container_type != "FURNACE":
         raise ValueError("clicking a furnace result requires a left click with an empty cursor")
     crafting = bot._recipes if crafting_slot else None
     if crafting_slot:
@@ -356,7 +356,7 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
     right = button == "right"
     take = not cursor.id
     if furnace_result and not take:
-        raise ValueError("clicking a furnace result requires a left click with an empty cursor")
+        raise ValueError("clicking a furnace result requires an empty cursor")
     if brewing_result:
         if not take:
             raise RuntimeError("clicking a brewing-stand bottle requires a left click with an empty cursor")

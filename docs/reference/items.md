@@ -319,10 +319,10 @@ The server reports the click outcome and any subsequent smelting updates. Use
 stack to the specified main inventory slots while the furnace remains open.
 
 Use `await bot.click_window_slot(2, area="container")` to left-click the result
-slot with an observed empty cursor. This takes the whole result stack or
-returns `None` if the result slot is already empty. Other result clicks are
-outside the supported gestures. The server determines any experience
-awarded for taking a result.
+slot with an observed empty cursor and take the whole stack. In a current
+ordinary furnace, add `button="right"` to take half of the observed result
+stack, rounded up. An empty result slot with an empty cursor returns `None`.
+The server determines any experience awarded for taking a result.
 
 Use `await bot.click_window_slot(1, area="container")` to left-click a bottle
 slot (1–3) in a current protocol 2225 brewing stand in survival. The take
