@@ -16,6 +16,11 @@ OFFHAND = "OFFHAND_CONTAINER"
 FURNACE_INPUT = "FURNACE_INGREDIENT_CONTAINER"
 FUEL = "FURNACE_FUEL_CONTAINER"
 FURNACE_RESULT = "FURNACE_RESULT_CONTAINER"
+SPECIALIZED_INPUTS = (
+    ("SMOKER", "minecraft:smoker", "SMOKER_INGREDIENT_CONTAINER", 730, "minecraft:beef", "minecraft:raw_gold"),
+    ("BLAST_FURNACE", "minecraft:blast_furnace", "BLAST_FURNACE_INGREDIENT_CONTAINER", 731,
+     "minecraft:raw_gold", "minecraft:beef"),
+)
 COAL, IRON_INGOT = 304, 307
 IRON_HELMET, GOLD_HELMET, IRON_CHEST, GOLD_CHEST = 346, 354, 347, 355
 ARROW, SHIELD, TOTEM, DIRT = 303, 358, 578, 3
@@ -82,8 +87,8 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
         self.game_mode("SURVIVAL")
         self.open_window(window_type, *slots, width=width)
 
-    def seed_furnace_return(self):
-        self.open_furnace()
+    def seed_furnace_return(self, *, window_type="FURNACE", block="minecraft:furnace"):
+        self.open_furnace(window_type=window_type, block=block)
         self.bot._session.item_registry = ItemRegistrySnapshot({IRON_INGOT: "minecraft:iron_ingot"})
         self.cursor(IRON_INGOT, 4, 6)
         self.player_slot(11, self.stack())
@@ -667,12 +672,12 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((len(self.outgoing()), self.bot.last_cursor_observation.count, self.bot.inventory_slots[13].stack_size),
                          (1, 3, 63))
 
-    async def test_furnace_return_is_scoped_to_current_complete_ordinary_survival_window(self):
+    async def test_furnace_return_is_scoped_to_current_complete_survival_window(self):
         returning = self.bot.return_cursor_to_inventory
         for kind, block, width in (("FURNACE", "minecraft:furnace", 2),
                                    ("FURNACE", "minecraft:lit_smoker", 3),
-                                   ("SMOKER", "minecraft:smoker", 3),
-                                   ("BLAST_FURNACE", "minecraft:blast_furnace", 3)):
+                                   ("SMOKER", "minecraft:smoker", 2),
+                                   ("BLAST_FURNACE", "minecraft:smoker", 3)):
             with self.subTest(kind=kind, block=block, width=width):
                 self.open_furnace(window_type=kind, block=block, width=width)
                 self.cursor(IRON_INGOT, 4, 6)
@@ -719,38 +724,47 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_furnace_return_stops_unwritten_remainder_when_the_furnace_or_mode_is_replaced(self):
         pending = self.hold_requests()
-        for change in ("block", "contents", "mode"):
-            with self.subTest(change=change):
-                self.seed_furnace_return()
-                sent = len(self.outgoing())
-                entered, release = asyncio.Event(), asyncio.Event()
-                send = self.stream.send
+        furnaces = (("FURNACE", "minecraft:furnace"), *(case[:2] for case in SPECIALIZED_INPUTS))
+        for kind, block in furnaces:
+            for change in ("block", "contents", "mode"):
+                with self.subTest(kind=kind, change=change):
+                    self.seed_furnace_return(window_type=kind, block=block)
+                    sent = len(self.outgoing())
+                    entered, release = asyncio.Event(), asyncio.Event()
+                    send = self.stream.send
 
-                async def pause_second(packet, **kwargs):
-                    if packet.requests[0].actions[0].destination.slot == 13:
-                        entered.set()
-                        await release.wait()
-                    await send(packet, **kwargs)
+                    async def pause_second(packet, **kwargs):
+                        request, = packet.requests
+                        second = request.actions[0].destination.slot == 13
+                        if second:
+                            entered.set()
+                            await release.wait()
+                        await send(packet, **kwargs)
+                        if second:
+                            submitted = pending.get_nowait()
+                            self.reply(submitted, [(CURSOR, 0, 0, None), (ranges.PLAYER, 13, 3, 6)])
 
-                with patch.object(self.stream, "send", pause_second):
-                    returning = self.start(self.bot.return_cursor_to_inventory(range(12, 14)))
-                    merge = await asyncio.wait_for(pending.get(), 1)
-                    self.reply(merge, [(CURSOR, 0, 3, 6), (ranges.PLAYER, 12, 64, 4)])
-                    await asyncio.wait_for(entered.wait(), 1)
-                    if change == "block":
-                        self.observe_block("minecraft:stone")
-                        self.observe_block("minecraft:furnace")
-                    elif change == "contents":
-                        self.content(width=2)
-                        self.content(width=3)
-                    else:
-                        self.game_mode("CREATIVE")
-                        self.game_mode("SURVIVAL")
-                    release.set()
-                    result = await returning
-                self.assertEqual((result.requested, result.confirmed_count, result.stop_reason), (4, 1, "window_changed"))
-                self.assertEqual(len(self.outgoing()), sent + 1)
-                self.assertEqual(len(result.steps), 1)
+                    with patch.object(self.stream, "send", pause_second):
+                        returning = self.start(self.bot.return_cursor_to_inventory(range(12, 14)))
+                        merge = await asyncio.wait_for(pending.get(), 1)
+                        self.reply(merge, [(CURSOR, 0, 3, 6), (ranges.PLAYER, 12, 64, 4)])
+                        await asyncio.wait_for(entered.wait(), 1)
+                        if change == "block":
+                            self.observe_block("minecraft:stone")
+                            self.observe_block(block)
+                        elif change == "contents":
+                            self.content(width=2)
+                            self.content(width=3)
+                        else:
+                            self.game_mode("CREATIVE")
+                            self.game_mode("SURVIVAL")
+                        release.set()
+                        result = await returning
+                    self.assertEqual(len(self.outgoing()), sent + 1)
+                    self.assertEqual((result.requested, result.confirmed_count, result.stop_reason),
+                                     (4, 1, "window_changed"))
+                    self.assertEqual(len(result.steps), 1)
+                    self.assertEqual(self.bot.inventory_slots[13].stack_size, 0)
 
     async def test_furnace_return_ignores_late_step_on_a_reopened_same_number_window(self):
         self.seed_furnace_return()
@@ -1102,6 +1116,110 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
                 await clicking
         self.assertEqual(self.outgoing(), [])
         self.assertEqual(self.bot._containers._known_container_cursor_slot(0).net_id_variant, 8)
+
+    async def test_specialized_furnace_input_click_and_return_use_the_native_domains(self):
+        pending = self.hold_requests()
+        click = self.bot.click_window_slot
+        for kind, block, domain, item_id, name, _ in SPECIALIZED_INPUTS:
+            with self.subTest(kind=kind):
+                self.open_furnace(self.stack(item_id, 5, 4), self.stack(), self.stack(COAL, 2, 8),
+                                  window_type=kind, block=block)
+                self.cursor()
+                self.player_slot(12, self.stack())
+                self.bot._session.item_registry = ItemRegistrySnapshot({item_id: name})
+                output = self.bot.container_slots[2]
+
+                taking = self.start(click(0, area="container", button="right"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                action, = request.actions
+                self.assertEqual((action.amount, self.address(action.source), self.address(action.destination)),
+                                 (3, (domain, 0, 4), (CURSOR, 0, 0)))
+                self.reply(request, [(domain, 0, 2, 4), (CURSOR, 0, 3, 5)])
+                self.assertEqual((await taking).result.name, "SUCCESS")
+
+                placing = self.start(click(0, area="container", button="right"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                action, = request.actions
+                self.assertEqual((action.amount, self.address(action.source), self.address(action.destination)),
+                                 (1, (CURSOR, 0, 5), (domain, 0, 4)))
+                self.reply(request, [(domain, 0, 3, 4), (CURSOR, 0, 2, 5)])
+                self.assertEqual((await placing).result.name, "SUCCESS")
+
+                returning = self.start(self.bot.return_cursor_to_inventory(range(12, 13)))
+                request = await asyncio.wait_for(pending.get(), 1)
+                action, = request.actions
+                self.assertEqual((action.amount, self.address(action.source), self.address(action.destination)),
+                                 (2, (CURSOR, 0, 5), (ranges.PLAYER, 12, 0)))
+                self.reply(request, [(CURSOR, 0, 0, None), (ranges.PLAYER, 12, 2, 5)])
+                result = await returning
+                self.assertEqual((result.confirmed_count, result.stop_reason), (2, "complete"))
+                self.assertEqual((self.bot.container_slots[0].stack_size, self.bot.inventory_slots[12].id), (3, item_id))
+                self.assertIs(self.bot.container_slots[2], output)
+
+    async def test_specialized_furnace_checks_ingredient_registry_at_the_transport_write(self):
+        self.addCleanup(self.stream.subscribe_raw(self.bot._session._on_item_registry))
+        click = self.bot.click_window_slot
+        for kind, block, _, item_id, name, wrong_station in SPECIALIZED_INPUTS:
+            for occupied in (False, True):
+                with self.subTest(kind=kind, occupied=occupied):
+                    item = self.stack(item_id, 2, 4) if occupied else self.stack()
+                    self.open_furnace(item, window_type=kind, block=block)
+                    self.cursor(item_id, 3, 5)
+                    for excluded in (wrong_station, "minecraft:paper", "custom:" + name.split(":")[1]):
+                        self.bot._session.item_registry = ItemRegistrySnapshot({item_id: excluded})
+                        with self.assertRaisesRegex(ValueError, "no known recipe"):
+                            await click(0, area="container", button="right")
+                    self.bot._session.item_registry = ItemRegistrySnapshot({item_id: name})
+                    started, release = asyncio.Event(), asyncio.Event()
+                    send = self.stream.send
+
+                    async def defer(packet, **kwargs):
+                        started.set()
+                        await release.wait()
+                        await send(packet, **kwargs)
+
+                    with patch.object(self.stream, "send", defer):
+                        placing = self.start(click(0, area="container", button="right"))
+                        await asyncio.wait_for(started.wait(), 1)
+                        self.emit(self.b.ItemRegistryPacket(items=[self.b.ItemData(id=item_id, name=wrong_station)]))
+                        release.set()
+                        with self.assertRaisesRegex(RuntimeError, "ingredient registry changed"):
+                            await placing
+                    self.assertEqual(self.bot._inventory._cursor_item.net_id_variant, 5)
+                    self.assertIsNotNone(self.bot._containers._known_container_cursor_slot(0))
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_specialized_furnace_wrong_domain_and_replaced_window_do_not_confirm_a_move(self):
+        pending = self.hold_requests()
+        click = self.bot.click_window_slot
+        for kind, block, domain, item_id, _, _ in SPECIALIZED_INPUTS:
+            with self.subTest(kind=kind):
+                self.open_furnace(self.stack(item_id, 5, 4), window_type=kind, block=block)
+                self.cursor()
+                taking = self.start(click(0, area="container", button="right"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                self.reply(request, [(FURNACE_INPUT, 0, 2, 4), (CURSOR, 0, 3, 5)])
+                self.assertEqual((await taking).result.name, "SUCCESS")
+                self.assertIsNone(self.bot._containers._known_container_cursor_slot(0))
+                self.cursor()
+                with self.assertRaisesRegex(RuntimeError, "observed cursor and slot"):
+                    await click(0, area="container")
+
+                self.set_slot(2, 0, self.stack(item_id, 5, 6))
+                taking = self.start(click(0, area="container"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                self.observe_block("minecraft:stone")
+                self.observe_block(block)
+                self.cursor()
+                with self.assertRaises(RuntimeError):
+                    await click(0, area="container")
+                self.open_furnace(self.stack(item_id, 7, 8), window_type=kind, block=block)
+                self.cursor()
+                self.reply(request, [(domain, 0, 0, None), (CURSOR, 0, 5, 6)])
+                self.assertEqual((await taking).result.name, "SUCCESS")
+                self.assertEqual(self.bot._inventory._cursor_item.id, 0)
+                self.assertEqual(self.bot._containers._known_container_cursor_slot(0).net_id_variant, 8)
+        self.assertEqual(len(self.outgoing()), 4)
 
     async def test_furnace_input_can_reuse_the_report_after_a_confirmed_intermediate_stack(self):
         self.bot._session.item_registry = ItemRegistrySnapshot({516: "minecraft:raw_iron"})

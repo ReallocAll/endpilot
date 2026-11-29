@@ -260,11 +260,12 @@ chest, pass `area="container"` to click a chest slot. The chest layout and
 both participating slots need current server observations.
 
 In survival, use `await bot.click_window_slot(1, area="container")` for the
-fuel slot of an observed ordinary furnace. The protocol 2225 window needs
-all three furnace slots and a cursor description received since it opened.
-The same window remains eligible when the observed furnace lights or goes
-out at its bound position. With an empty cursor, left-click takes the full
-stack and right-click takes half rounded up. With an occupied cursor,
+fuel slot of an observed ordinary furnace, smoker or blast furnace. The
+protocol 2225 window type must match the observed block, and the window needs
+all three slots and a cursor description received since it opened. The same
+window remains eligible when the bound furnace lights or goes out. With an
+empty cursor, left-click takes the full stack and right-click takes half
+rounded up. With an occupied cursor,
 left-click places up to the available capacity and right-click places one.
 With two occupied stacks,
 the item and its metadata must match. An empty fuel slot with an empty
@@ -272,16 +273,19 @@ cursor or a compatible full stack is a no-op. The server decides whether an
 item can be used as fuel. The matching verdict, including a rejection, is
 returned to the caller.
 
-Use `await bot.click_window_slot(0, area="container")` for the input slot of
-the same ordinary furnace. With an empty cursor, take the whole stack with
-a left-click or half rounded up with a right-click. With an item on the
+Use `await bot.click_window_slot(0, area="container")` for the input slot.
+With an empty cursor, take the whole stack with a left-click or half rounded
+up with a right-click. With an item on the
 cursor, left-click to place the whole stack into an empty slot or compatible
 stack with enough room, and right-click to place one. Compatible stacks
 must match in item and metadata. An occupied incompatible input or a
 left-click that would only fit part of the held stack fails before sending a
-request. A compatible full input is a no-op. The furnace can accept an
-input item without having a recipe for it, as with paper. The server
-reports the click outcome and any subsequent smelting updates.
+request. A compatible full input is a no-op. Items placed in a smoker or
+blast furnace must have a known vanilla recipe for that station. An ordinary
+furnace can accept an input item without having a recipe for it, as with paper.
+The server reports the click outcome and any subsequent smelting updates. Use
+`await bot.return_cursor_to_inventory(range(12, 13))` to return the cursor
+stack to the specified main inventory slots while the furnace remains open.
 
 Use `await bot.click_window_slot(2, area="container")` to left-click the result
 slot with an observed empty cursor. This takes the whole result stack or

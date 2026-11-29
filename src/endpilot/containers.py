@@ -190,7 +190,11 @@ _FURNACE_SLOTS = {
     "SMOKER": ("SMOKER_INGREDIENT_CONTAINER", "FURNACE_FUEL_CONTAINER", "FURNACE_RESULT_CONTAINER"),
     "BLAST_FURNACE": ("BLAST_FURNACE_INGREDIENT_CONTAINER", "FURNACE_FUEL_CONTAINER", "FURNACE_RESULT_CONTAINER"),
 }
-_ORDINARY_FURNACE_BLOCKS = frozenset({"minecraft:furnace", "minecraft:lit_furnace"})
+_FURNACE_BLOCKS = {
+    "FURNACE": frozenset({"minecraft:furnace", "minecraft:lit_furnace"}),
+    "SMOKER": frozenset({"minecraft:smoker", "minecraft:lit_smoker"}),
+    "BLAST_FURNACE": frozenset({"minecraft:blast_furnace", "minecraft:lit_blast_furnace"}),
+}
 _FURNACE_FIELDS = {0: "cook_ticks", 1: "burn_remaining_ticks", 2: "burn_total_ticks"}
 _BREWING_SLOTS = (
     "BREWING_STAND_INPUT_CONTAINER",
@@ -549,12 +553,12 @@ class Containers:
             return width
         return None
 
-    def _ordinary_furnace_window_is_current(self, window: ContainerWindow) -> bool:
-        name = self._window_open_block_name
-        return (self.window is window and window.container_type == "FURNACE" and not self._window_close_requested
-                and name in _ORDINARY_FURNACE_BLOCKS and self._storage_block_replaced is False
-                and self._current_window_block_name(window) in _ORDINARY_FURNACE_BLOCKS
-                and self._equipment_layout_is_known(len(_FURNACE_SLOTS["FURNACE"])))
+    def _furnace_window_is_current(self, window: ContainerWindow) -> bool:
+        blocks = _FURNACE_BLOCKS.get(window.container_type)
+        return (self.window is window and not self._window_close_requested and blocks is not None
+                and self._window_open_block_name in blocks and self._storage_block_replaced is False
+                and self._current_window_block_name(window) in blocks
+                and self._equipment_layout_is_known(len(_FURNACE_SLOTS[window.container_type])))
 
     def _fail_progress_waiters(
         self, error_type: type[Exception], message: str, cause: BaseException | None = None,
@@ -938,18 +942,19 @@ class Containers:
             window = self._decode_open(raw)
             self._set_window(window)
             block_name = self._window_open_block_name = self._observed_window_block_name(window)
-            if (window.container_type == "FURNACE" and self.packets.protocol.number == 2225
+            furnace_blocks = _FURNACE_BLOCKS.get(window.container_type)
+            if (furnace_blocks is not None and self.packets.protocol.number == 2225
                     and window.entity_unique_id == -1 and self.inventory is not None and self._blocks is not None
                     and not self._blocks._custom_blocks
                     and int(b.ContainerID.FIRST) <= window.container_id <= int(b.ContainerID.LAST)
-                    and (furnace_name := self._current_window_block_name(window)) in _ORDINARY_FURNACE_BLOCKS):
+                    and (furnace_name := self._current_window_block_name(window)) in furnace_blocks):
                 self._window_open_block_name = furnace_name
                 furnace = self._storage_block_observation = _StorageBlockObservation()
                 # The native cursor description can precede the furnace contents.
                 self.inventory._set_cursor_window(window)
 
                 def observe_furnace(name):
-                    if name is not None and name not in _ORDINARY_FURNACE_BLOCKS:
+                    if name is not None and name not in furnace_blocks:
                         furnace.replaced = True
                         if self.inventory._cursor_window is window:
                             self.inventory._set_cursor_window(None)
@@ -1060,7 +1065,8 @@ class Containers:
                     self._pack_animal_chested_before_contents = None
                 before = (self._slots or {}) if self._slot_observers else None
                 if self._window_slot_count != count:
-                    if (self._window_slot_count is not None and window.container_type in ("CONTAINER", "FURNACE")
+                    if (self._window_slot_count is not None
+                            and (window.container_type == "CONTAINER" or window.container_type in _FURNACE_SLOTS)
                             and self.inventory is not None and self.inventory._cursor_window is window):
                         self.inventory._set_cursor_window(None)
                     if self._window_slot_count == 54 and self._window_chest_halves is not None:

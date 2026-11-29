@@ -2013,13 +2013,13 @@ class Inventory:
 
     async def _move_cursor_step(self, window, index, amount, *, take, peer_item, cursor_item, timeout,
                                 window_is_current, on_submitted=None, on_confirmed=None, containers=None,
-                                crafting=None, armor=False, offhand=False, deadline=None, strict=False,
+                                crafting=None, armor=False, offhand=False, furnace=False, deadline=None, strict=False,
                                 validate_at_write: Callable[[], None] | None = None):
         b = self.packets.protocol.binding
         cereal = b.ItemStackRequestCereal
         loop = asyncio.get_running_loop()
-        furnace_slot = containers is not None and window.container_type == "FURNACE" and 0 <= index < 3
-        furnace_return = strict and containers is None and not take and window.container_type == "FURNACE"
+        furnace_slot = furnace and containers is not None
+        furnace_return = furnace and containers is None
         peer_index = _OFFHAND_REQUEST_SLOT if offhand else index
         if crafting is not None:
             peer_domains = ("CRAFTING_INPUT_CONTAINER",)

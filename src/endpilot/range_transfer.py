@@ -13,7 +13,7 @@ from bedrock_protocol import GameType
 
 from ._stack_limits_2225 import STACK_LIMITS
 from .containers import (
-    _ENDER_CHEST, _LLAMA, _PACK_ANIMALS, _PAIRED_CHEST_BLOCKS, _PLAYER_CONTAINERS, _SHULKER_BOXES,
+    _ENDER_CHEST, _FURNACE_SLOTS, _LLAMA, _PACK_ANIMALS, _PAIRED_CHEST_BLOCKS, _PLAYER_CONTAINERS, _SHULKER_BOXES,
     _SHULKER_CONTAINER, _same_slot, _storage_window_domain,
 )
 from .inventory import (
@@ -37,6 +37,26 @@ _UTILITY_BLOCK_LAYOUTS = {
 }
 _PLAYER_SIZE = 36
 _MAX_STEP = 255
+
+# Inputs of the protocol 2225 vanilla r26_u6 smoker and blast_furnace recipes.
+_SPECIALIZED_FURNACE_INPUTS = {
+    kind: frozenset(f"minecraft:{name}" for name in names.split())
+    for kind, names in {
+        "SMOKER": "beef chicken cod kelp mutton porkchop potato rabbit salmon",
+        "BLAST_FURNACE": """
+            ancient_debris chainmail_boots chainmail_chestplate chainmail_helmet chainmail_leggings coal_ore
+            copper_axe copper_boots copper_chestplate copper_helmet copper_hoe copper_horse_armor copper_leggings
+            copper_nautilus_armor copper_ore copper_pickaxe copper_shovel copper_spear copper_sword
+            deepslate_coal_ore deepslate_copper_ore deepslate_diamond_ore deepslate_emerald_ore deepslate_gold_ore
+            deepslate_iron_ore deepslate_lapis_ore deepslate_redstone_ore diamond_ore emerald_ore gold_ore
+            golden_axe golden_boots golden_chestplate golden_helmet golden_hoe golden_horse_armor golden_leggings
+            golden_nautilus_armor golden_pickaxe golden_shovel golden_spear golden_sword
+            iron_axe iron_boots iron_chestplate iron_helmet iron_hoe iron_horse_armor iron_leggings iron_nautilus_armor
+            iron_ore iron_pickaxe iron_shovel iron_spear iron_sword lapis_ore nether_gold_ore quartz_ore
+            raw_copper raw_gold raw_iron redstone_ore
+        """,
+    }.items()
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,10 +249,11 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
     if (inventory is None or window is None or inventory._cursor_window is not window
             or bot.protocol.number != 2225):
         raise RuntimeError("open a supported protocol 2225 inventory or container window before clicking")
-    furnace = window.container_type == "FURNACE"
-    if furnace and (not chest_slot or slot >= 3 or bot.game_mode != GameType.SURVIVAL
-                    or not containers._ordinary_furnace_window_is_current(window)):
-        raise RuntimeError("clicking a furnace requires slot 0, 1 or 2 of a current ordinary furnace in survival mode")
+    furnace = window.container_type in _FURNACE_SLOTS
+    if furnace and (not chest_slot or slot >= len(_FURNACE_SLOTS[window.container_type])
+                    or bot.game_mode != GameType.SURVIVAL or not containers._furnace_window_is_current(window)):
+        raise RuntimeError("clicking a furnace requires slot 0, 1 or 2 of a current ordinary furnace, "
+                           "smoker or blast furnace in survival mode")
     furnace_input = furnace and slot == 0
     furnace_result = furnace and slot == 2
     if furnace_result and button != "left":
@@ -265,7 +286,7 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
                 and (not mode_sensitive or creative._game_mode_generation is mode_generation)
                 and (not chest or (
                     containers._layout_token is layout and containers._ordinary_chest_width(window) == width
-                )) and (not furnace or containers._ordinary_furnace_window_is_current(window)))
+                )) and (not furnace or containers._furnace_window_is_current(window)))
 
     if crafting_slot:
         peer_endpoint = _CraftingGridEndpoint(id(window), slot, personal=not workbench)
@@ -298,6 +319,21 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
         raise ValueError("clicking a furnace result requires a left click with an empty cursor")
     peer_container = containers if chest_slot else None
     validate_at_write = None
+    ingredients = _SPECIALIZED_FURNACE_INPUTS.get(window.container_type) if furnace_input else None
+    if ingredients is not None and not take:
+        def ingredient_name():
+            registry = bot.item_registry
+            return None if registry is None else registry.name_for_id(cursor.id)
+
+        name = ingredient_name()
+        if name not in ingredients:
+            raise ValueError("the held item has no known recipe for this furnace input")
+
+        def check_ingredient_name():
+            if ingredient_name() != name:
+                raise _InventoryMoveNotSubmitted("furnace ingredient registry changed before click submission")
+
+        validate_at_write = check_ingredient_name
     if armor_slot:
         occupied = tuple(item for item in (cursor, peer) if item.id)
 
@@ -357,7 +393,11 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
         if furnace_input and not right and amount < cursor.stack_size:
             raise ValueError("clicking a furnace input requires room for the entire stack")
 
+        check_ingredient = validate_at_write
+
         def check_merge_amount():
+            if check_ingredient is not None:
+                check_ingredient()
             if merge_amount() != amount:
                 raise _InventoryMoveNotSubmitted("stack capacity changed before click submission")
 
@@ -366,7 +406,7 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
     return await inventory._move_cursor_step(
         window, slot, amount, take=take, peer_item=peer, cursor_item=cursor, timeout=timeout,
         window_is_current=window_is_current, containers=peer_container, crafting=crafting,
-        armor=armor_slot, offhand=offhand_slot,
+        armor=armor_slot, offhand=offhand_slot, furnace=furnace,
         deadline=deadline, strict=True, validate_at_write=validate_at_write,
     )
 
@@ -401,13 +441,14 @@ async def _transfer_cursor(
     personal = not to_chest_slot and containers is not None and containers._is_personal_inventory_window(window)
     returning_to_main = mode == "return" and not to_chest_slot
     furnace = (returning_to_main and window is not None and containers is not None
-               and bot.game_mode == GameType.SURVIVAL and containers._ordinary_furnace_window_is_current(window))
+               and bot.game_mode == GameType.SURVIVAL and containers._furnace_window_is_current(window))
     block_window = ((chest or workbench or furnace) and window.position is not None
                     and window.entity_unique_id == -1 and bot.protocol.number == 2225)
     if inventory is None or not (personal or block_window):
         if returning_to_main:
             raise RuntimeError("open a protocol 2225 workbench, observed ordinary chest, personal inventory "
-                               "or current ordinary furnace in survival mode to return the cursor to main inventory")
+                               "or current ordinary furnace, smoker or blast furnace in survival mode "
+                               "to return the cursor to main inventory")
         raise RuntimeError("open a protocol 2225 workbench, observed ordinary chest or personal inventory for cursor transfers")
     chest_width = containers._ordinary_chest_width(window) if chest else None
     layout = containers._layout_token if chest else None
@@ -424,7 +465,7 @@ async def _transfer_cursor(
             and chest_width is not None
         )) and (not furnace or (
             inventory._game_mode_generation() is mode_generation
-            and containers._ordinary_furnace_window_is_current(window)
+            and containers._furnace_window_is_current(window)
         )))
 
     steps = []
@@ -526,7 +567,8 @@ async def _transfer_cursor(
                 reply = await inventory._move_cursor_step(
                     window, index, amount, take=take, peer_item=peer_item, cursor_item=cursor_item,
                     timeout=time_left, on_submitted=record_submission, on_confirmed=confirm,
-                    window_is_current=window_is_current, containers=containers if to_chest_slot else None, strict=furnace,
+                    window_is_current=window_is_current, containers=containers if to_chest_slot else None,
+                    strict=furnace, furnace=furnace,
                     validate_at_write=validate_merge_capacity if furnace and peer_item.id else None,
                 )
             except _InventoryMoveNotSubmitted as stopped:
