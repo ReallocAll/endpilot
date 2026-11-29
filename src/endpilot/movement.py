@@ -3792,6 +3792,49 @@ class Movement:
                     # The deadline may end before a neutral frame can be submitted.
                     self._sprint_release_pending = self._sprinting
 
+        async def descend_stair(source, landing):
+            nonlocal accepted_level, remaining, submitted, release_input, use_ground_velocity
+            sx, sy, sz = source[0] + .5, source[1] + 1.62, source[2] + .5
+            dx, dz = (landing[0] - source[0]) / 2, (landing[2] - source[2]) / 2
+            x, y, z = self._input_position
+            if (not reached_cell(source, x, z) or not self._at_standing_height(source[1], tolerance=.005)
+                    or self._observed_ground is not True or self._teleport_pending is not None):
+                return abandon("unknown", "position_changed")
+            self._rotation = (0., math.degrees(math.atan2(-dx, dz)))
+            first_tick = self._tick
+            braking = False
+            for _ in range(30):
+                if (stop := interrupted()) is not None:
+                    return stop
+                safe = graph.edge(source, landing)
+                if safe is not True or not self._standard_ground_motion(blocks):
+                    return abandon("unknown" if safe is None else "unreachable", "edge_unavailable")
+                x, y, z = self._input_position
+                along = (x - sx) * dx + (z - sz) * dz
+                across = (x - sx) * dz - (z - sz) * dx
+                if self._teleport_pending is not None or abs(across) > .10 or not -.12 <= along <= 2.48:
+                    return abandon("unknown", "position_changed")
+                ground = self._server_grounding
+                if ground is not None:
+                    tick, grounded, (gx, gy, gz), _ = ground
+                    if (tick >= first_tick and grounded and self._foot_cell((gx, gy, gz)) == landing
+                            and abs(gy - landing[1] - 1.62) < .005
+                            and self._at_standing_height(landing[1], tolerance=.005)):
+                        braking = True
+                        if horizontal_speed() < _REST_SPEED:
+                            accepted_level = landing[1]
+                            use_ground_velocity = True
+                            return None
+                braking |= along >= 1.80
+                if remaining <= 0:
+                    return outcome("budget")
+                await send_input(not braking)
+                remaining -= 1
+                submitted += not braking
+                release_input = True
+                await asyncio.sleep(.05)
+            return abandon("unknown", "edge_unavailable")
+
         async def cross_stair(source, landing):
             nonlocal accepted_level, remaining, submitted, release_input
             tx, ty, tz = landing[0] + .5, landing[1] + 1.62, landing[2] + .5
@@ -4367,6 +4410,8 @@ class Movement:
 
                         if is_stair_ascent(anchor, route[0]):
                             transition = cross_stair
+                        elif is_stair_ascent(route[0], anchor):
+                            transition = descend_stair
                         elif _is_gap_jump(anchor, route[0]):
                             transition = cross_gap
                         elif _is_stone_ledge_drop(anchor, route[0]):

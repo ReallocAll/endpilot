@@ -672,6 +672,8 @@ class _StandingGraph:
             return False
         if is_stair_ascent(source, destination):
             return stair_edge(self.blocks, source, destination) if self.allow_gap and self.allow_vertical else False
+        if is_stair_ascent(destination, source):
+            return stair_edge(self.blocks, destination, source) if self.allow_gap and self.allow_vertical else False
         if self.is_door(source) or self.is_door(destination):
             if source[1] != destination[1] or abs(source[0] - destination[0]) + abs(source[2] - destination[2]) != 1:
                 return False
@@ -833,6 +835,7 @@ class _StandingGraph:
             steps.extend((-height, _LADDER_STRIDE, height * down) for height in _LADDER_DESCENT_HEIGHTS)
         if self.allow_gap and self.allow_vertical:
             steps.append((1, 2, max(2 * walk, walk + up)))
+            steps.append((-1, 2, max(2 * walk, walk + down)))
         uncertain = stance is None
         water_steps = (*steps, (0, _WATER_STRIDE, _WATER_STRIDE * walk))
         if isinstance(goal.goal, FootGoal):

@@ -494,6 +494,40 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result.status, result.frames), ("unknown", 1))
         self.assertEqual(sum(bool(f.move.x or f.move.y) for f in self.stream.sent), 1)
 
+    async def test_oak_stair_descent_requires_fresh_grounding_before_recentering(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.prepare_multilevel((3, 100, 3), ((0, 99, 0), (1, 99, 0), (2, 100, 0)), 6)
+        self.set_block((1, 100, 0), 4172483059)  # Straight upright oak stairs.
+        goal = FootGoal((0, 100, 0))
+        for fresh in (True, False):
+            with self.subTest(fresh=fresh):
+                self.set_position(2.5, .5, y=102.62, on_ground=True)
+                self.stream.sent.clear()
+                first_tick = self.movement._tick
+                landing_at = None
+
+                def on_send():
+                    nonlocal landing_at
+                    f = self.stream.sent[-1]
+                    if landing_at is None and f.pos.x <= .7 and not (f.move.x or f.move.y):
+                        landing_at = len(self.stream.sent)
+                        self.correct_position(.12, 101.62, .5, on_ground=True, tick=f.client_tick)
+                        if not fresh:
+                            _, grounded, position, velocity = self.movement._server_grounding
+                            self.movement._server_grounding = (first_tick - 1, grounded, position, velocity)
+
+                self.stream.on_send = on_send
+                result = await self.bot.navigate(goal, rules=NavigationRules(4, 1))
+                self.assertIsNotNone(landing_at)
+                recenters = any(f.move.x or f.move.y for f in self.stream.sent[landing_at:])
+                if fresh:
+                    self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                    self.assertTrue(recenters)
+                else:
+                    self.assertEqual(result.status, "unknown")
+                    self.assertFalse(recenters)
+
     async def test_dry_carpet_uses_raised_feet_on_entry_and_low_feet_on_exit(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
