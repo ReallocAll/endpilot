@@ -256,11 +256,11 @@ class Recipes:
     def _grid_state_is_current(self, window, slot, expected):
         return self._sync_grid_window() is window and self._grid_state(slot) == expected
 
-    def _require_grid_state(self, window, expected):
+    def _require_grid_state(self, window, expected, *, changed_message=None):
         if self._sync_grid_window() is not window:
             raise RuntimeError("the crafting window changed before submission")
         if any(self._grid_state(slot) != state for slot, state in expected.items()):
-            raise RuntimeError("crafting inputs changed before submission")
+            raise RuntimeError(changed_message or "crafting inputs changed before submission")
 
     def _require_no_grid_destroy(self, endpoints):
         if any(pending.submitted and any(
@@ -1136,6 +1136,7 @@ class Recipes:
 
         checked_return = not into_grid and (checked or not queued)
         expected = (grid_before, player_before) if checked_return else None
+        return_slots_changed = "crafting transfer slots changed before returning ingredients"
 
         def at_write():
             nonlocal original_player, player_before
@@ -1144,7 +1145,10 @@ class Recipes:
                     raise RuntimeError("the crafting window is closing")
                 if checked and mode is not None and mode() is not generation:
                     raise RuntimeError("the game mode changed before crafting transfer submission")
-                self._require_grid_state(window, expected_grid)
+                self._require_grid_state(
+                    window, expected_grid,
+                    changed_message=return_slots_changed if checked_workbench and checked_return else None,
+                )
                 if (grid_slot in self._unconfirmed_grid_slots
                         or checked and original_grid is not None and not _valid_transfer_stack(original_grid)):
                     raise RuntimeError("unconfirmed crafting inputs require a new observation")
@@ -1165,7 +1169,7 @@ class Recipes:
             grid_item = self._grid_slots.get(grid_slot)
             player_item = inventory.slots.get(player_slot)
             if (_stack_snapshot(grid_item), _stack_snapshot(player_item)) != expected:
-                raise RuntimeError("crafting transfer slots changed before returning ingredients")
+                raise RuntimeError(return_slots_changed)
             if checked and player_item is not None and inventory._known_main_transfer_slot(player_slot) is None:
                 raise RuntimeError("unconfirmed player slot requires a new observation")
             owner = inventory._pending_requests[request_id]
