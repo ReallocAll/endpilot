@@ -17,6 +17,10 @@ END_RODS = (
     (16111, 617576502), (16112, 556101679), (16113, 740526148),
     (16114, 679051325), (16115, 863475794), (16116, 802000971),
 )
+LANTERN = (19979, 4077620580)
+LANTERN_HANGING = (19980, 837959855)
+SOUL_LANTERN = (14823, 3342854247)
+SOUL_LANTERN_HANGING = (14824, 2287547676)
 SOURCE_WATER = (14122, 1211861802)
 GLASS = (17896, 927668178)
 TINTED_GLASS = (16408, 2136584036)
@@ -179,9 +183,36 @@ class BlockLightTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([self.query(cell) for cell in points], [0, 0, 0])
                 await self.bot.close()
 
-    async def test_sea_lantern_and_end_rod_require_observed_air_in_the_extra_layer(self):
+    async def test_lanterns_emit_and_transmit_light_in_both_hanging_states(self):
+        target, lantern, far = (6, 70, 8), (7, 70, 8), (8, 70, 8)
+        points = (target, lantern, far)
+        shell = set(product(range(5, 10), range(69, 72), range(7, 10))) - set(points)
+        fixtures = ((LANTERN, 15), (LANTERN_HANGING, 15), (SOUL_LANTERN, 10), (SOUL_LANTERN_HANGING, 10))
+        for hashed in (False, True):
+            with self.subTest(hashed=hashed):
+                await self.connect(hashed_runtime_ids=hashed)
+                await self.deliver(self.air(4), *(self.update(cell, STONE, hashed=hashed) for cell in sorted(shell)))
+                for state, emission in fixtures:
+                    with self.subTest(runtime_id=state[hashed]):
+                        await self.deliver(self.update(lantern, state, hashed=hashed))
+                        own_light = [emission - 1, emission, emission - 1]
+                        self.assertEqual([self.query(cell) for cell in points], own_light)
+                        await self.deliver(self.update(lantern, SOURCE_WATER, hashed=hashed, layer=1))
+                        self.assertEqual([self.query(cell) for cell in points], [None, None, None])
+                        await self.deliver(self.update(lantern, AIR, hashed=hashed, layer=1),
+                                           self.update(far, GLOWSTONE, hashed=hashed))
+                        self.assertEqual([self.query(cell) for cell in points],
+                                         [max(emission - 1, 13), max(emission, 14), 0])
+                        await self.deliver(self.update(far, AIR, hashed=hashed))
+                await self.deliver(self.update(lantern, AIR, hashed=hashed))
+                self.assertEqual([self.query(cell) for cell in points], [0, 0, 0])
+                await self.bot.close()
+
+    async def test_light_sources_require_observed_air_in_the_extra_layer(self):
         await self.connect(hashed_runtime_ids=True)
-        for position, state, level in (((6, 70, 8), SEA_LANTERN, 0), ((8, 70, 8), END_RODS[0], 14)):
+        fixtures = (((6, 70, 8), SEA_LANTERN, 0), ((8, 70, 8), END_RODS[0], 14),
+                    ((10, 70, 8), LANTERN, 15))
+        for position, state, level in fixtures:
             with self.subTest(runtime_id=state[True]):
                 await self.deliver(self.update(position, state))
                 self.assertIsNone(self.query(position))

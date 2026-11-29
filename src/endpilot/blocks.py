@@ -61,6 +61,8 @@ _BLOCK_LIGHT_MATERIALS = {
     "minecraft:sea_lantern": (False, {}),
     "minecraft:copper_bulb": (False, {"lit": {0, 1}, "powered_bit": {0}}),
     "minecraft:end_rod": (True, {"facing_direction": {0, 1, 2, 3, 4, 5}}),
+    "minecraft:lantern": (True, {"hanging": {0, 1}}),
+    "minecraft:soul_lantern": (True, {"hanging": {0, 1}}),
     "minecraft:torch": (True, {"torch_facing_direction": {"top", "east", "west", "north", "south"}}),
     "minecraft:soul_torch": (True, {"torch_facing_direction": {"top"}}),
 }
