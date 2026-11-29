@@ -1232,15 +1232,17 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_camera_rotation_continues_to_advertised_offsets(self):
         packet = self.b.AvailableCommandsPacket
-        values = ("set", "rot", "view_offset", "entity_offset", "other_offset", "run")
-        set_camera, rot, view, entity, other, run = (0x00300000 + index for index in range(len(values)))
+        values = ("set", "rot", "view_offset", "entity_offset", "other_offset", "run", "ease", "linear")
+        set_camera, rot, view, entity, other, run, ease, linear = (
+            0x00300000 + index for index in range(len(values))
+        )
         selection, val, rval = 0x00100008, 0x00100003, 0x00100004
         view_offset = (("view_offset", view), ("xViewOffset", val), ("yViewOffset", val))
         entity_offset = (("entity_offset", entity), ("xEntityOffset", val), ("yEntityOffset", val), ("zEntityOffset", val))
 
-        def advertise(*tails, y_rot=rval, preset_enum="CameraPresets"):
+        def advertise(*tails, y_rot=rval, preset_enum="CameraPresets", before_rotation=()):
             prefix = (
-                ("players", selection), ("set", set_camera), ("preset", 0x04100000),
+                ("players", selection), ("set", set_camera), ("preset", 0x04100000), *before_rotation,
                 ("rot", rot), ("xRot", rval), ("yRot", y_rot),
             )
             overloads = [
@@ -1294,6 +1296,18 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query(stem + "~ ~ v", "v", ())
         await self.deliver(advertise(view_offset, preset_enum="OtherPresets"))
         query(stem + "~ ~ v", "v", ())
+
+        easing = (("ease", ease), ("easeTime", val), ("easeType", linear))
+        await self.deliver(advertise(view_offset, entity_offset, view_offset + entity_offset, before_rotation=easing))
+        eased = "/camera @s set minecraft:free ease 0.25 linear rot "
+        query(eased + "~ ~ v", "v", ("view_offset",))
+        query("/execute run " + eased[1:] + "0~.5 e", "e", ("entity_offset",))
+        query(eased + "~ ~ view_offset 0.25 -0.5 e", "e", ("entity_offset",))
+        query(eased.replace("linear", "unknown") + "~ ~ v", "v", ())
+        query(eased.replace("0.25", "~0.25") + "~ ~ v", "v", ())
+        unknown_duration = (("ease", ease), ("easeTime", 0x100038), ("easeType", linear))
+        await self.deliver(advertise(view_offset, before_rotation=unknown_duration))
+        query(eased + "~ ~ v", "v", ())
 
     async def test_teleport_rotation_continues_to_advertised_booleans(self):
         packet = self.b.AvailableCommandsPacket
