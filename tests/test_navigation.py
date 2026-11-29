@@ -2167,11 +2167,22 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
         self.assertEqual(self.stream.sent, [])
 
-    async def run_lower_slab_lane(self, correction, *, early_overlap=False, span=4):
+    async def run_lower_slab_lane(self, correction, *, early_overlap=False, span=4, follow=None):
         self.prepare_lower_slab_lane(span=span)
         self.stream.sent.clear()
-        goal = FootGoal((5 + span, 220, 7))
-        rules = NavigationRules(search_radius=span, vertical_radius=2)
+        bank = 5 + span
+        goal = FootGoal((bank, 220, 7))
+        if follow is not None:
+            dx, dz = follow
+            for step in (1, 2):
+                x, z = bank + dx * step, 7 + dz * step
+                self.set_block((x, 219, z), self.STONE)
+                for y in (219, 220, 221):
+                    self.set_block((x, y, z), self.AIR, layer=1)
+                    if y > 219:
+                        self.set_block((x, y, z), self.AIR)
+            goal = FootGoal((bank + 2 * dx, 220, 7 + 2 * dz))
+        rules = NavigationRules(search_radius=span + (2 if follow else 0), vertical_radius=2)
         half_tick = exit_tick = None
         overlap_reported = False
         exit_eye = 221.62 if early_overlap else 221.12
@@ -2251,6 +2262,16 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         result, low, high = await self.run_lower_slab_lane("missing_exit", span=5)
         self.assertLess(low, high)
         self.assertEqual((result.status, result.stand_position), ("unknown", None))
+
+    async def test_lower_slab_exit_omits_extra_settle_only_for_confirmed_straight_runout(self):
+        for follow, first_drive_delay in (((1, 0), 1), ((0, 1), 7)):
+            with self.subTest(follow=follow):
+                result, _, proof = await self.run_lower_slab_lane("matched", span=5, follow=follow)
+                self.assertEqual(result.status, "reached")
+                self.assertIsNotNone(proof)
+                direction = next(f.client_tick for f in self.stream.sent
+                                 if f.client_tick > proof and max(abs(f.move.x), abs(f.move.y)) > .01)
+                self.assertEqual(direction - proof, first_drive_delay)
 
     async def test_lower_slab_lane_stops_after_contradictory_ground_report(self):
         result, half_tick, exit_tick = await self.run_lower_slab_lane("contradicted_half")

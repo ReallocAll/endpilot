@@ -7,6 +7,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
+from itertools import islice
 from time import perf_counter_ns
 from typing import Literal
 
@@ -3998,7 +3999,7 @@ class Movement:
                             await self._send_input(False)
                         remaining -= 1
 
-        async def cross_lower_slab_lane(source, landing):
+        async def cross_lower_slab_lane(source, landing, *, follow=()):
             nonlocal remaining, submitted, release_input, use_ground_velocity
             sx, sy, sz = source
             lx, _, lz = landing
@@ -4033,6 +4034,13 @@ class Movement:
 
             def on_exit(position):
                 return progress(position) >= exit_column and abs(position[1] - bank_eye) <= 0.05
+
+            def has_straight_runout():
+                first = (lx + dx, sy, lz + dz)
+                second = (first[0] + dx, sy, first[2] + dz)
+                return (isinstance(original_goal, FootGoal) and follow == (first, second)
+                        and graph.edge(landing, first) is True and graph.edge(first, second) is True
+                        and all(map(dry_cruise_stance, (landing, first, second))))
 
             def observe(tick, on_ground, position, _vertical_delta):
                 nonlocal low_tick, exit_tick, departed
@@ -4122,7 +4130,7 @@ class Movement:
                         if resting_on_exit:
                             if settled_at is None or math.dist(position, settled_at) > 0.025:
                                 settled_at, settled_frames = position, 0
-                            if settled_frames >= _LOWER_SLAB_SETTLE_FRAMES:
+                            if has_straight_runout() or settled_frames >= _LOWER_SLAB_SETTLE_FRAMES:
                                 self._pending_landing = None
                                 return None
                         else:
@@ -4478,7 +4486,10 @@ class Movement:
                         else:
                             transition = None
                         if transition is not None:
-                            result = await transition(anchor, route[0])
+                            if transition is cross_lower_slab_lane:
+                                result = await transition(anchor, route[0], follow=tuple(islice(route, 1, 3)))
+                            else:
+                                result = await transition(anchor, route[0])
                             if isinstance(result, str):
                                 invalidate(result)
                             elif result is not None:
