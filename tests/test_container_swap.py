@@ -1,8 +1,11 @@
 import asyncio
+from itertools import product
 import unittest
+from unittest.mock import patch
 
 from endpilot import RecipeItemAmount, transfer_container_range, transfer_inventory_range, transfer_item, transfer_range
 from endpilot.harvest import equip_harvest_tool_from_chest
+from endpilot.protocol import RawPacket
 
 import test_range_transfer as range_tests
 
@@ -12,10 +15,10 @@ PLAYER = range_tests.PLAYER
 PAPER = range_tests.PAPER
 STICK = range_tests.STICK
 DIAMOND = range_tests.DIAMOND
+CHEST_MINECART = "minecraft:chest_minecart"
 
 
 class ContainerSwapTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp = range_tests.RangeTransferTests.asyncSetUp
     observe_block = range_tests.RangeTransferTests.observe_block
     observe_chest_pair = range_tests.RangeTransferTests.observe_chest_pair
     observe_chest_pair_root = range_tests.RangeTransferTests.observe_chest_pair_root
@@ -31,9 +34,326 @@ class ContainerSwapTests(unittest.IsolatedAsyncioTestCase):
     hold_requests = range_tests.RangeTransferTests.hold_requests
     start = range_tests.RangeTransferTests.start
 
+    async def asyncSetUp(self):
+        await range_tests.RangeTransferTests.asyncSetUp(self)
+        self.stream._reader_task = None
+
     def occupied_chest(self, *, width=27):
         self.open_chest(self.stack(PAPER, 5, 31), self.stack(STICK, 7, 39),
                         self.stack(DIAMOND, 2, 44), width=width)
+
+    def observe_storage_actor(self, entity_id, runtime_id, kind=CHEST_MINECART):
+        self.emit(self.b.AddActorPacket(entity_id=entity_id, runtime_id=runtime_id, actor_type=kind,
+                                        pos=self.b.Vec3(x=1.5, y=100, z=0.5)))
+
+    def open_cart_slots(self, entity_id=-201, *, width=27, window_type="CONTAINER", ids=(37, 63)):
+        slots = [self.stack() for _ in range(width or 0)]
+        for index, stack in ((0, self.stack(PAPER, 7, ids[0])), (2, self.stack(DIAMOND, 9, 81)),
+                             (26, self.stack(STICK, 11, ids[1]))):
+            if index < len(slots):
+                slots[index] = stack
+        self.open_window(window_type, *slots, width=width, entity_unique_id=entity_id)
+
+    async def test_bound_chest_minecart_swaps_whole_stacks_at_arbitrary_slots(self):
+        self.observe_storage_actor(-201, 31)
+        self.open_cart_slots()
+        self.set_slot(2, 3, self.stack(PAPER, 7, 87, user_data=b"paper"))
+        self.set_slot(2, 24, self.stack(STICK, 11, 88, user_data=b"stick"))
+        self.player_slot(9, self.stack(DIAMOND, 2, 52))
+        before = {index: self.descriptor(item) for index, item in self.bot.container_slots.items()}
+        main = self.bot.inventory_slots
+        pending = self.hold_requests()
+        task = self.start(self.bot.swap_container_items(3, 24))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.assert_action(request, (CHEST, 3, 87), (CHEST, 24, 88))
+        self.reply(request, [(CHEST, 3, 11, 88), (CHEST, 24, 7, 87)])
+        self.assertEqual((await task).result.name, "SUCCESS")
+        before[3], before[24] = before[24], before[3]
+        self.assertEqual({index: self.descriptor(item) for index, item in self.bot.container_slots.items()}, before)
+        self.assertEqual(self.bot.inventory_slots, main)
+        self.assertIsNone(self.bot.last_cursor_observation)
+
+    async def test_chest_minecart_swap_requires_its_bound_window_and_full_27_slots(self):
+        swap = self.bot.swap_container_items
+        self.observe_storage_actor(-202, 32)
+        with self.assertRaisesRegex(RuntimeError, "bound chest minecart"):
+            await swap(0, 26)
+        self.open_cart_slots()
+        self.observe_storage_actor(-201, 31)
+        with self.assertRaisesRegex(RuntimeError, "bound chest minecart"):
+            await swap(0, 26)
+
+        for width in (None, 26, 28):
+            with self.subTest(width=width):
+                self.open_cart_slots(width=width)
+                self.set_slot(2, 0, self.stack(PAPER, 7, 37))
+                self.set_slot(2, 26, self.stack(STICK, 11, 63))
+                with self.assertRaisesRegex(RuntimeError, "bound chest minecart"):
+                    await swap(0, 26)
+
+        self.open_cart_slots()
+        self.player_slot(9, self.stack(DIAMOND, 2, 52))
+        with self.assertRaisesRegex(RuntimeError, "same-window swap"):
+            await swap(0, 9, other_area="inventory")
+        with self.assertRaisesRegex(ValueError, "0..26"):
+            await swap(0, 27)
+        with self.assertRaisesRegex(RuntimeError, "ordinary single or verified double chest"):
+            await self.bot.swap_cursor_with_container(0)
+
+        for uid, runtime, kind, type_, width in (
+            (-203, 33, "minecraft:hopper_minecart", "HOPPER", 5),
+            (-204, 34, "minecraft:chest_boat", "CONTAINER", 27),
+            (-205, 35, "minecraft:minecart", "CONTAINER", 27),
+        ):
+            with self.subTest(kind=kind):
+                self.observe_storage_actor(uid, runtime, kind)
+                self.open_cart_slots(uid, width=width, window_type=type_)
+                with self.assertRaisesRegex(RuntimeError, "bound chest minecart"):
+                    await swap(0, 2)
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_chest_minecart_at_write_checks_actor_instance(self):
+        self.observe_storage_actor(-201, 31)
+        self.open_cart_slots()
+        send = self.stream.send
+
+        async def replace_cart(packet, **kwargs):
+            self.emit(self.b.RemoveActorPacket(entity_id=-201))
+            self.observe_storage_actor(-201, 31)
+            await send(packet, **kwargs)
+
+        self.stream.send = replace_cart
+        with self.assertRaisesRegex(RuntimeError, "window changed before submission"):
+            await self.bot.swap_container_items(0, 26)
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_cancelled_minecart_swap_cannot_apply_a_late_receipt_to_a_reopened_window(self):
+        pending = self.hold_requests()
+        self.observe_storage_actor(-201, 31)
+        self.open_cart_slots()
+        old_window = self.bot.open_window
+        task = self.start(self.bot.swap_container_items(0, 26))
+        request = await asyncio.wait_for(pending.get(), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.open_cart_slots(ids=(91, 92))
+        self.assertIsNot(self.bot.open_window, old_window)
+        self.assertEqual(self.bot.open_window.container_id, old_window.container_id)
+        with self.assertRaisesRegex(RuntimeError, "unsettled"):
+            await self.bot.swap_container_items(0, 26)
+        self.reply(request, [(CHEST, 0, 11, 63), (CHEST, 26, 7, 37)])
+        self.assertEqual([self.bot.container_slots[index].net_id_variant for index in (0, 26)], [91, 92])
+
+        task = self.start(self.bot.swap_container_items(0, 26))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.assert_action(request, (CHEST, 0, 91), (CHEST, 26, 92))
+        self.reply(request, [(CHEST, 0, 11, 92)])
+        self.assertEqual((await task).result.name, "SUCCESS")
+        self.assertEqual([self.bot.container_slots[index].net_id_variant for index in (0, 26)], [91, 92])
+        with self.assertRaisesRegex(RuntimeError, "observed occupied"):
+            await self.bot.swap_container_items(0, 26)
+        self.set_slot(2, 0, self.stack(PAPER, 7, 91))
+        self.set_slot(2, 26, self.stack(STICK, 11, 92))
+        task = self.start(self.bot.swap_container_items(0, 26))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.reply(request, [(CHEST, 0, 11, 92), (CHEST, 26, 7, 91)])
+        self.assertEqual((await task).result.name, "SUCCESS")
+        self.assertEqual([self.bot.container_slots[index].net_id_variant for index in (0, 26)], [92, 91])
+
+    async def submit_swap(self, operation, pending, *, failure=None):
+        if failure == "send":
+            send = self.stream.send
+            transport_error = OSError("controlled transport failure after the write")
+
+            async def fail_after_write(packet, **kwargs):
+                await send(packet, **kwargs)
+                if isinstance(packet, self.b.ItemStackRequestPacket):
+                    raise transport_error
+
+            with patch.object(self.stream, "send", fail_after_write):
+                call = self.start(operation)
+                request = await asyncio.wait_for(pending.get(), 1)
+                with self.assertRaises(OSError) as raised:
+                    await call
+            self.assertIs(raised.exception, transport_error)
+        else:
+            call = self.start(operation)
+            request = await asyncio.wait_for(pending.get(), 1)
+            if failure == "decode":
+                self.stream.emit(RawPacket(self.b.ItemStackResponsePacket.ID, b"\x01"))
+                with self.assertRaisesRegex(ValueError, "could not decode item-stack response") as raised:
+                    await call
+                self.assertIsNotNone(raised.exception.__cause__)
+        return call, request
+
+    async def test_old_repeats_after_swap_submission_cannot_authorize_another_write(self):
+        pending = self.hold_requests()
+        self.observe_storage_actor(-201, 31)
+        outcomes = ("waiting", "cancelled", "send", "decode")
+        for layout, outcome in product(("minecart", "chest", "mixed"), outcomes):
+            with self.subTest(layout=layout, outcome=outcome):
+                if layout == "minecart":
+                    self.open_cart_slots()
+                    second, domain, count, net_id = 26, CHEST, 11, 63
+                else:
+                    self.occupied_chest()
+                    second, domain, count, net_id = 1, CHEST, 7, 39
+                source_count, source_id = (7, 37) if layout == "minecart" else (5, 31)
+                if layout == "mixed":
+                    domain, net_id = PLAYER, 97
+                    self.player_slot(second, self.stack(STICK, count, net_id))
+                refresh_second = self.player_slot if domain == PLAYER else lambda slot, item: self.set_slot(2, slot, item)
+                area = "inventory" if domain == PLAYER else "container"
+
+                swap, request = await self.submit_swap(
+                    self.bot.swap_container_items(0, second, other_area=area), pending, failure=outcome,
+                )
+                if outcome == "cancelled":
+                    swap.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await swap
+                self.set_slot(2, 0, self.stack(PAPER, source_count, source_id))
+                refresh_second(second, self.stack(STICK, count, net_id))
+                self.reply(request, [(CHEST, 0, count, net_id), (domain, second, source_count, source_id)])
+                if outcome == "waiting":
+                    self.assertEqual((await swap).result.name, "SUCCESS")
+                self.assertEqual(self.bot.container_slots[0].net_id_variant, source_id)
+                sent = len(self.outgoing())
+                with self.assertRaisesRegex(RuntimeError, "observed occupied"):
+                    try:
+                        await self.bot.swap_container_items(0, second, other_area=area, timeout=.05)
+                    except TimeoutError:
+                        stale, = self.outgoing()[sent:]
+                        pending.get_nowait()
+                        self.reply(stale, verdict="ERROR")
+                        action, = stale.actions
+                        self.fail("obsolete swap endpoints reached the transport: "
+                                  f"{action.source.slot}/{action.source.net_id_variant} -> "
+                                  f"{action.destination.slot}/{action.destination.net_id_variant}")
+                self.assertEqual(len(self.outgoing()), sent)
+
+                self.set_slot(2, 0, self.stack(STICK, count, net_id))
+                with self.assertRaisesRegex(RuntimeError, "observed occupied"):
+                    await self.bot.swap_container_items(0, second, other_area=area, timeout=.05)
+                refresh_second(second, self.stack(PAPER, source_count, source_id))
+                retry = self.start(self.bot.swap_container_items(0, second, other_area=area))
+                fresh = await asyncio.wait_for(pending.get(), 1)
+                self.assert_action(fresh, (CHEST, 0, net_id), (domain, second, source_id))
+                self.reply(fresh, [(CHEST, 0, source_count, source_id), (domain, second, count, net_id)])
+                self.assertEqual((await retry).result.name, "SUCCESS")
+
+    async def test_minecart_swap_preserves_new_slots_after_observed_exchange(self):
+        self.observe_storage_actor(-201, 31)
+        pending = self.hold_requests()
+        for failure in (None, "send", "decode"):
+            with self.subTest(failure=failure):
+                self.open_cart_slots()
+                swap, request = await self.submit_swap(self.bot.swap_container_items(0, 26), pending, failure=failure)
+                self.set_slot(2, 0, self.stack(STICK, 11, 63))
+                self.set_slot(2, 26, self.stack(PAPER, 7, 37))
+                self.set_slot(2, 0, self.stack(PAPER, 7, 37))
+                self.set_slot(2, 26, self.stack(STICK, 9, 63))
+                self.reply(request, [(CHEST, 0, 11, 63), (CHEST, 26, 7, 37)])
+                if failure is None:
+                    self.assertEqual((await swap).result.name, "SUCCESS")
+                self.assertEqual([self.bot.container_slots[index].stack_size for index in (0, 26)], [7, 9])
+
+                retry, request = await self.submit_swap(self.bot.swap_container_items(0, 26), pending)
+                self.assert_action(request, (CHEST, 0, 37), (CHEST, 26, 63))
+                self.reply(request, [(CHEST, 0, 9, 63), (CHEST, 26, 7, 37)])
+                self.assertEqual((await retry).result.name, "SUCCESS")
+                self.assertEqual([self.bot.container_slots[index].stack_size for index in (0, 26)], [9, 7])
+
+    async def test_minecart_partial_success_only_retires_a_disproved_observation(self):
+        self.observe_storage_actor(-201, 31)
+        pending = self.hold_requests()
+        for failure in (None, "send", "decode"):
+            with self.subTest(failure=failure):
+                self.open_cart_slots()
+                swap, request = await self.submit_swap(self.bot.swap_container_items(0, 26), pending, failure=failure)
+                self.set_slot(2, 0, self.stack(PAPER, 7, 37))
+                self.set_slot(2, 26, self.stack(STICK, 11, 63))
+                sent = len(self.outgoing())
+                if failure is not None:
+                    with self.assertRaisesRegex(RuntimeError, "unsettled"):
+                        await self.bot.swap_container_items(0, 26, timeout=.05)
+                self.reply(request, [(CHEST, 0, 11, 63)])
+                if failure is None:
+                    self.assertEqual((await swap).result.name, "SUCCESS")
+                self.assertEqual([self.bot.container_slots[index].net_id_variant for index in (0, 26)], [37, 63])
+                with self.assertRaisesRegex(RuntimeError, "observed occupied"):
+                    await self.bot.swap_container_items(0, 26)
+                self.assertEqual(len(self.outgoing()), sent)
+
+                self.set_slot(2, 0, self.stack(PAPER, 7, 37))
+                retry, request = await self.submit_swap(self.bot.swap_container_items(0, 26), pending)
+                self.assert_action(request, (CHEST, 0, 37), (CHEST, 26, 63))
+                self.set_slot(2, 0, self.stack(PAPER, 7, 37))
+                self.set_slot(2, 26, self.stack(STICK, 11, 63))
+                self.reply(request, verdict="ERROR")
+                self.assertEqual((await retry).result.name, "ERROR")
+                retry, request = await self.submit_swap(self.bot.swap_container_items(0, 26), pending)
+                self.assert_action(request, (CHEST, 0, 37), (CHEST, 26, 63))
+                self.reply(request, [(CHEST, 0, 11, 63), (CHEST, 26, 7, 37)])
+                self.assertEqual((await retry).result.name, "SUCCESS")
+
+    async def test_swap_write_failure_does_not_reserve_unsubmitted_or_settled_endpoints(self):
+        self.observe_storage_actor(-201, 31)
+        self.open_cart_slots()
+        transport_error = OSError("controlled transport failure")
+
+        async def fail_before_write(packet, **kwargs):
+            raise transport_error
+
+        with patch.object(self.stream, "send", fail_before_write):
+            with self.assertRaises(OSError) as raised:
+                await self.bot.swap_container_items(0, 26)
+        self.assertIs(raised.exception, transport_error)
+        self.assertEqual(len(self.outgoing()), 0)
+
+        send = self.stream.send
+
+        async def verdict_before_write_failure(packet, **kwargs):
+            await send(packet, **kwargs)
+            request, = packet.requests
+            self.assert_action(request, (CHEST, 0, 37), (CHEST, 26, 63))
+            self.reply(request, [(CHEST, 0, 11, 63), (CHEST, 26, 7, 37)])
+            raise transport_error
+
+        with patch.object(self.stream, "send", verdict_before_write_failure):
+            self.assertEqual((await self.bot.swap_container_items(0, 26)).result.name, "SUCCESS")
+
+        pending = self.hold_requests()
+        retry, request = await self.submit_swap(self.bot.swap_container_items(0, 26), pending)
+        self.assert_action(request, (CHEST, 0, 63), (CHEST, 26, 37))
+        self.reply(request, [(CHEST, 0, 7, 37), (CHEST, 26, 11, 63)])
+        self.assertEqual((await retry).result.name, "SUCCESS")
+
+    async def test_retained_minecart_verdict_stays_with_its_window_and_stream(self):
+        self.observe_storage_actor(-201, 31)
+        self.open_cart_slots()
+        pending = self.hold_requests()
+        _, request = await self.submit_swap(self.bot.swap_container_items(0, 26), pending, failure="send")
+
+        self.open_cart_slots(ids=(91, 92))
+        observed = self.bot.container_slots
+        unrelated = self.b.ItemStackResponseInfo(
+            client_request_id=self.b.ItemStackRequestId(raw_id=-999), result=self.b.ItemStackNetResult.ERROR,
+        )
+        self.emit(self.b.ItemStackResponsePacket(responses=[unrelated]))
+        with self.assertRaisesRegex(RuntimeError, "unsettled"):
+            await self.bot.swap_container_items(0, 26, timeout=.05)
+        self.reply(request, [(CHEST, 0, 11, 63), (CHEST, 26, 7, 37)])
+        self.assertEqual(self.bot.container_slots, observed)
+        self.assertEqual(len(self.outgoing()), 1)
+
+        _, request = await self.submit_swap(self.bot.swap_container_items(0, 26), pending, failure="decode")
+        self.assert_action(request, (CHEST, 0, 91), (CHEST, 26, 92))
+        inventory = self.bot._inventory
+        self.assertIn(int(request.client_request_id.raw_id), inventory._pending_requests)
+        await self.bot.close()
+        self.assertEqual(inventory._pending_requests, {})
 
     def occupied_double_chest(self, *, position=range_tests.POSITION, paper_id=52, stick_id=80):
         cells = [self.stack() for _ in range(41)]
@@ -400,6 +720,7 @@ class ContainerSwapTests(unittest.IsolatedAsyncioTestCase):
         pending = self.hold_requests()
         swap = self.start(self.bot.swap_container_items(0, 0, other_area="inventory"))
         request = await asyncio.wait_for(pending.get(), 1)
+        self.player_slot(0, self.stack(DIAMOND, 9, 52))
         self.player_slot(0, self.stack(PAPER, 5, 31))
         received = self.bot.inventory_slots[0]
         self.reply(request, [(CHEST, 0, 9, 52), (PLAYER, 0, 5, 31)])

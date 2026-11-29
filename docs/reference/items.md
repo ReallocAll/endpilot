@@ -128,7 +128,7 @@ error reports the snapshot under
 `error.attributes.transfer_progress` in `observe_script`. Use `stop_script`
 to terminate the worker and drain its actions on the resident connection.
 
-## Swap occupied slots in an ordinary chest window
+## Swap occupied slots in a chest or chest minecart
 
 On protocol 2225, observe the ordinary chest before opening it and use
 `await bot.wait_for_container_slots()` to wait for all 27 single chest slots
@@ -143,6 +143,9 @@ stack network IDs.
   slot 12 with main inventory slot 12 in a single chest. In a verified double
   chest, `await bot.swap_container_items(31, 31, other_area="inventory")`
   swaps chest slot 31 with main inventory slot 31.
+- Open an observed chest minecart with `open_entity_container()` and wait
+  for its 27 slots. `await bot.swap_container_items(0, 26)` swaps two slots
+  in that same minecart window.
 
 The call sends one whole-stack exchange and returns the matching BDS verdict.
 The SDK publishes exchanged slot descriptions when both corrections corroborate

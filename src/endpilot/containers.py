@@ -1732,11 +1732,23 @@ class Containers:
             raise ValueError("other_area must be 'container' or 'inventory'")
         other_is_container = other_area == "container"
         window = self.window
-        width = self._ordinary_chest_width(window) if window is not None else None
+        entity = self._entity_container
+        cart = entity if (other_is_container and entity is not None and entity.actor_type == "minecraft:chest_minecart") else None
+
+        def swap_width():
+            if cart is None:
+                return self._ordinary_chest_width(window) if window is not None else None
+            size = cart.slot_count(window)
+            if (size is not None and self.window is window and self._entity_container is cart
+                    and not self._window_close_requested and cart.is_visible() and self._equipment_layout_is_known(size)):
+                return size
+            return None
+
+        width = swap_width()
         chest_size = width if width is not None else 54
         other_size = chest_size if other_is_container else _MAIN_INVENTORY_SIZE
+        chest = "chest minecart" if cart is not None else "single chest" if chest_size == 27 else "chest"
         if type(container_slot) is not int or not 0 <= container_slot < chest_size:
-            chest = "single chest" if chest_size == 27 else "chest"
             raise ValueError(f"container_slot must be a {chest} slot within 0..{chest_size - 1}")
         if type(other_slot) is not int or not 0 <= other_slot < other_size:
             raise ValueError(f"other_slot must be within 0..{other_size - 1} for {other_area}")
@@ -1747,23 +1759,33 @@ class Containers:
 
         if self.packets.protocol.number != 2225 or width is None:
             raise RuntimeError("open an observed ordinary single chest with all 27 slots "
-                               "or a verified double chest with all 54 slots before swapping")
+                               "or a verified double chest with all 54 slots before swapping. "
+                               "A same-window swap can also use a bound chest minecart with all 27 slots")
         layout = self._layout_token
 
         def window_is_current():
-            return self._layout_token is layout and self._ordinary_chest_width(window) == width
+            return self._layout_token is layout and swap_width() == width
 
         inventory = self.inventory
         chest_domain = "LEVEL_ENTITY_CONTAINER"
         domains = chest_domain, chest_domain if other_is_container else _PLAYER_CONTAINERS[0]
         indices = container_slot, other_slot
-        endpoints = (self._block_transfer_endpoint(container_slot, domain=chest_domain),
-                     self._block_transfer_endpoint(other_slot, domain=chest_domain)
+        def container_endpoint(index):
+            return ((cart.instance, index) if cart is not None
+                    else self._block_transfer_endpoint(index, domain=chest_domain))
+
+        endpoints = (container_endpoint(container_slot), container_endpoint(other_slot)
                      if other_is_container else (None, other_slot))
         if None in endpoints:
             raise RuntimeError("could not identify the container swap slots")
 
         def read_slot(endpoint, *, confirmed=False):
+            if cart is not None:
+                index = endpoint[1]
+                if confirmed and (self._transfer_slot_is_unconfirmed(index, None)
+                                  or inventory._swap_slots_need_observation((endpoint,))):
+                    return None
+                return self._slots.get(index)
             if isinstance(endpoint, _BlockTransferEndpoint):
                 if confirmed and self._transfer_slot_is_unconfirmed(endpoint.slot, endpoint):
                     return None
@@ -1797,6 +1819,8 @@ class Containers:
         )
         observations = {}
         expected = dict(zip(endpoints, snapshots, strict=True))
+        exchanged = dict(zip(endpoints, reversed(snapshots), strict=True))
+        observed_exchange = set()
         conflicted = False
 
         def at_write():
@@ -1820,34 +1844,50 @@ class Containers:
             if not window_is_current():
                 return
             snapshot = _stack_snapshot(item)
-            if endpoint in observations and observations[endpoint] != snapshot:
+            previous = observations.get(endpoint, expected[endpoint])
+            if previous != expected[endpoint] and previous != snapshot:
                 mark_conflict()
-            if snapshot != expected[endpoint]:
-                observations[endpoint] = snapshot
+            observations[endpoint] = snapshot
+            if snapshot == exchanged[endpoint]:
+                observed_exchange.add(endpoint)
 
         def apply(response):
-            if not window_is_current() or conflicted or response.result.name != "SUCCESS":
+            if not window_is_current() or response.result.name != "SUCCESS":
                 return
             receipts = tuple(_exchange_receipt(response, (domain,), index)
                              for domain, index in zip(domains, indices, strict=True))
+            verified = tuple(
+                _stack_snapshot(opposite) == transferred and receipt is not None
+                and receipt.amount == transferred.count and receipt.item_stack_net_id is not None
+                and int(receipt.item_stack_net_id.raw_id) == transferred.net_id
+                for opposite, transferred, receipt in zip(originals[::-1], snapshots[::-1], receipts, strict=True)
+            )
+            current = tuple(map(read_slot, endpoints))
+            latest = tuple(map(_stack_snapshot, current))
+            # An unchanged report can clear the pending mark before the receipt disproves it.
+            # A witnessed exchange followed by another report establishes a different ordering.
+            inventory._unconfirmed_swap_slots.update(
+                endpoint for endpoint, item, original, snapshot, confirmed in zip(
+                    endpoints, current, originals, latest, verified, strict=True,
+                ) if (confirmed and snapshot == expected[endpoint] and endpoint not in observed_exchange
+                      and (endpoint in observations or item is not original))
+            )
+            if conflicted or not all(verified):
+                return
             updates = []
-            for endpoint, original, opposite, transferred, receipt in zip(
-                endpoints, originals, originals[::-1], snapshots[::-1], receipts, strict=True,
+            for endpoint, item, original, snapshot, opposite, receipt in zip(
+                endpoints, current, originals, latest, originals[::-1], receipts, strict=True,
             ):
-                if (_stack_snapshot(opposite) != transferred
-                        or receipt is None or receipt.amount != transferred.count or receipt.item_stack_net_id is None
-                        or int(receipt.item_stack_net_id.raw_id) != transferred.net_id):
-                    return
-                current = read_slot(endpoint)
-                if _stack_snapshot(current) == transferred:
+                if snapshot == exchanged[endpoint]:
                     continue
-                if (endpoint in observations or current is not original
-                        or _stack_snapshot(current) != expected[endpoint]):
+                if endpoint in observations or item is not original or snapshot != expected[endpoint]:
                     return
                 updates.append((endpoint, _response_item(b, opposite, opposite, receipt)))
             before = {} if self._slot_observers else None
             for endpoint, updated in updates:
-                if isinstance(endpoint, _BlockTransferEndpoint):
+                if cart is not None:
+                    self._write_window_correction(endpoint[1], updated, before)
+                elif isinstance(endpoint, _BlockTransferEndpoint):
                     self._write_window_correction(endpoint.slot, updated, before)
                 else:
                     inventory._set_slot(endpoint[1], updated)
@@ -1857,6 +1897,7 @@ class Containers:
         return await inventory._request_item_stack(
             request, apply, timeout=timeout, _endpoints=frozenset(endpoints), _at_write=at_write,
             _range_step=True, _exclusive_exchange=True, _on_unconfirmed=mark_conflict, _on_slot_observed=observe,
+            _on_failed_submission=mark_conflict,
         )
 
     def preview_anvil(

@@ -2708,10 +2708,11 @@ class Bot:
         self, container_slot: int, other_slot: int, *,
         other_area: Literal["container", "inventory"] = "container", timeout: float = 15,
     ):
-        """Swap two occupied, different stacks in an observed ordinary chest window.
+        """Swap two occupied, different stacks using an observed storage window.
 
-        Use a single chest or a verified double chest. The other slot can be
-        in the same chest or in main inventory.
+        Use a single chest or a verified double chest with the other slot in
+        the same chest or in main inventory. A bound chest minecart needs
+        all 27 observed slots and both slots in the same minecart window.
         Return the matching BDS verdict. Matched corrections to both endpoints
         update the observed slots when they corroborate the exchange.
         """
