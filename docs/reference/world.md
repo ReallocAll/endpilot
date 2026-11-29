@@ -76,8 +76,11 @@ Glowstone, sea lanterns, and the unpowered, unoxidized copper bulb also block
 propagation. They can light nearby cells, and querying their own cells returns
 `0` whether they emit light or are dark.
 
-Light loses one level per step. The strongest contribution wins, including
-light received by a transmitting source such as a soul torch. Other block
+Light loses one level when entering air or an ordinary transmitting state.
+Entering default ice or a full water cauldron costs three levels.
+A full lava cauldron emits `15` and its own cell reads `15`.
+The strongest contribution wins, including light received by a transmitting
+source such as a soul torch. Other block
 states and missing layer observations are unknown. If a reachable unknown cell
 could contribute more than the best known source, the result is `None`. A later
 query uses the terrain then in the cache. Sky light and live server lighting

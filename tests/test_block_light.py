@@ -42,6 +42,11 @@ DIRT = (14825, 2186211206)
 OAK_PLANKS = (21899, 1921718966)
 GRANITE = (284, 3385275638)
 WHITE_WOOL = (13455, 2425811598)
+ICE = (18893, 107547877)
+WATER_CAULDRON_FULL = (21774, 1645864760)
+WATER_CAULDRON_PARTIAL = (21769, 1215540999)
+LAVA_CAULDRON_FULL = (21781, 2151896)
+LAVA_CAULDRON_PARTIAL = (21776, 3866795431)
 
 
 class BlockLightTests(unittest.IsolatedAsyncioTestCase):
@@ -181,6 +186,52 @@ class BlockLightTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual([self.query(cell) for cell in points], [14, 13, 12])
                 await self.deliver(self.update(source, AIR, hashed=hashed))
                 self.assertEqual([self.query(cell) for cell in points], [0, 0, 0])
+                await self.bot.close()
+
+    async def test_a_longer_air_route_can_beat_a_shorter_route_through_filters(self):
+        target, ice, water, junction, source = ((6, 70, z) for z in (8, 7, 6, 5, 4))
+        detour = {(7, 70, z) for z in range(5, 9)}
+        unreachable_until_opened = (6, 70, 9)
+        room = set(product(range(5, 9), range(69, 72), range(3, 10)))
+        shell = room - {target, ice, water, junction, source} - detour
+        await self.connect(hashed_runtime_ids=True)
+        await self.deliver(self.air(4), *(self.update(cell, STONE) for cell in sorted(shell)),
+                           self.update(ice, ICE), self.update(water, WATER_CAULDRON_FULL),
+                           self.update(source, GLOWSTONE))
+        # The longer path reaches the same junction for less total cost.
+        self.assertEqual(self.query(target), 9)
+        await self.deliver(*(self.update(cell, STONE) for cell in sorted(detour)))
+        self.assertEqual([self.query(cell) for cell in (source, junction, water, ice, target)], [0, 14, 11, 8, 7])
+        await self.deliver(self.update(unreachable_until_opened, WATER_CAULDRON_PARTIAL))
+        self.assertIsNone(self.query(target))
+        await self.deliver(self.update(unreachable_until_opened, STONE))
+        self.assertEqual(self.query(target), 7)
+
+    async def test_full_cauldron_sources_and_filter_costs_cross_columns_in_both_id_modes(self):
+        left, water, lava, right = ((x, 70, 8) for x in range(14, 18))
+        points = (left, water, lava, right)
+        shell = set(product(range(13, 19), range(69, 72), range(7, 10))) - set(points)
+        for hashed in (False, True):
+            with self.subTest(hashed=hashed):
+                await self.connect(hashed_runtime_ids=hashed)
+                await self.deliver(self.air(4), self.air(4, column=(1, 0)),
+                                   *(self.update(cell, STONE, hashed=hashed) for cell in sorted(shell)),
+                                   self.update(water, WATER_CAULDRON_FULL, hashed=hashed),
+                                   self.update(lava, LAVA_CAULDRON_FULL, hashed=hashed))
+                self.assertEqual([self.query(cell) for cell in points], [11, 12, 15, 14])
+                await self.deliver(self.update(left, WATER_CAULDRON_PARTIAL, hashed=hashed))
+                # The unknown cell could contribute 12 into the filter, equal to the proven source.
+                self.assertEqual(self.query(water), 12)
+                await self.deliver(self.update(lava, LAVA_CAULDRON_PARTIAL, hashed=hashed))
+                self.assertIsNone(self.query(water))
+                self.assertIsNone(self.query(lava))
+                await self.deliver(self.update(left, AIR, hashed=hashed),
+                                   self.update(lava, LAVA_CAULDRON_FULL, hashed=hashed),
+                                   self.update(lava, SOURCE_WATER, hashed=hashed, layer=1))
+                self.assertEqual([self.query(cell) for cell in points], [None] * 4)
+                await self.deliver(self.update(lava, AIR, hashed=hashed, layer=1),
+                                   self.update(water, WATER_CAULDRON_PARTIAL, hashed=hashed))
+                self.assertEqual([self.query(cell) for cell in points], [None, None, 15, 14])
                 await self.bot.close()
 
     async def test_lanterns_emit_and_transmit_light_in_both_hanging_states(self):

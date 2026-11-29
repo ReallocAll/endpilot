@@ -47,25 +47,27 @@ _ORDINARY_MINING_REACH = 4.5
 _ORDINARY_FLUID_BLOCKS = frozenset({
     "minecraft:water", "minecraft:flowing_water", "minecraft:lava", "minecraft:flowing_lava",
 })
-# Transmission and allowed properties of the observed dry permutations.
+# Entry cost and allowed properties of observed dry permutations. None blocks propagation.
 _BLOCK_LIGHT_MATERIALS = {
-    "minecraft:stone": (False, {}),
-    "minecraft:cobblestone": (False, {}),
-    "minecraft:deepslate": (False, {"pillar_axis": {"y"}}),
-    "minecraft:dirt": (False, {}),
-    "minecraft:oak_planks": (False, {}),
-    "minecraft:granite": (False, {}),
-    "minecraft:white_wool": (False, {}),
-    "minecraft:tinted_glass": (False, {}),
-    "minecraft:glass": (True, {}),
-    "minecraft:glowstone": (False, {}),
-    "minecraft:sea_lantern": (False, {}),
-    "minecraft:copper_bulb": (False, {"lit": {0, 1}, "powered_bit": {0}}),
-    "minecraft:end_rod": (True, {"facing_direction": {0, 1, 2, 3, 4, 5}}),
-    "minecraft:lantern": (True, {"hanging": {0, 1}}),
-    "minecraft:soul_lantern": (True, {"hanging": {0, 1}}),
-    "minecraft:torch": (True, {"torch_facing_direction": {"top", "east", "west", "north", "south"}}),
-    "minecraft:soul_torch": (True, {"torch_facing_direction": {"top"}}),
+    "minecraft:stone": (None, {}),
+    "minecraft:cobblestone": (None, {}),
+    "minecraft:deepslate": (None, {"pillar_axis": {"y"}}),
+    "minecraft:dirt": (None, {}),
+    "minecraft:oak_planks": (None, {}),
+    "minecraft:granite": (None, {}),
+    "minecraft:white_wool": (None, {}),
+    "minecraft:tinted_glass": (None, {}),
+    "minecraft:glowstone": (None, {}),
+    "minecraft:sea_lantern": (None, {}),
+    "minecraft:copper_bulb": (None, {"lit": {0, 1}, "powered_bit": {0}}),
+    "minecraft:glass": (1, {}),
+    "minecraft:end_rod": (1, {"facing_direction": {0, 1, 2, 3, 4, 5}}),
+    "minecraft:lantern": (1, {"hanging": {0, 1}}),
+    "minecraft:soul_lantern": (1, {"hanging": {0, 1}}),
+    "minecraft:torch": (1, {"torch_facing_direction": {"top", "east", "west", "north", "south"}}),
+    "minecraft:soul_torch": (1, {"torch_facing_direction": {"top"}}),
+    "minecraft:ice": (3, {}),
+    "minecraft:cauldron": (3, {"cauldron_liquid": {"water"}, "fill_level": {6}}),
 }
 _MAX_LIGHT = 15
 # Exact primary states and entry costs verified with an empty extra layer in protocol 2225.
@@ -1154,7 +1156,8 @@ class Blocks:
 
     def _block_light_material(
         self, position: tuple[int, int, int],
-    ) -> tuple[bool, int] | None:
+    ) -> tuple[int | None, int, int] | None:
+        """Return entry cost, emission to neighbors, and the cell's own minimum light."""
         primary = self.observed_block(position)
         if primary is None:
             return None
@@ -1162,56 +1165,65 @@ class Blocks:
         if extra is None or extra.is_air is not True:
             return None
         if primary.is_air is True:
-            return True, 0
-        state = self._vanilla_state(primary.runtime_id)
+            return 1, 0, 0
+        state = self._block_state_details(primary.runtime_id)
         if state is None:
             return None
-        material = _BLOCK_LIGHT_MATERIALS.get(state.name)
+        name, properties = state
+        if name == "minecraft:cauldron" and properties == {"cauldron_liquid": "lava", "fill_level": 6}:
+            # Its own light already dominates every path through the cell, whatever the entry cost.
+            return None, _MAX_LIGHT, _MAX_LIGHT
+        material = _BLOCK_LIGHT_MATERIALS.get(name)
         if material is None:
             return None
-        transmits, allowed = material
-        properties = _vanilla_state_properties(state.name, primary.runtime_id, hashed=self.hashed_runtime_ids)
+        entry_cost, allowed = material
         if properties.keys() != allowed.keys() or any(value not in allowed[key] for key, value in properties.items()):
             return None
         emission, _ = self._state_light(primary.runtime_id)
-        return None if emission is None else (transmits, emission)
+        return None if emission is None else (entry_cost, emission, emission if entry_cost is not None else 0)
 
     def block_light(self, position: tuple[int, int, int]) -> int | None:
         if (self._closed or self._protocol != 2225 or self._custom_blocks
                 or not isinstance(position, tuple) or len(position) != 3
                 or any(type(axis) is not int for axis in position)):
             return None
-        target = self._block_light_material(position)
+        material_at = cache(self._block_light_material)
+        target = material_at(position)
         if target is None:
             return None
-        transmits, best = target
-        if not transmits:
-            return 0
+        entry_cost, _, best = target
+        if entry_cost is None or best == _MAX_LIGHT:
+            return best
 
-        frontier = [position]
-        seen = {position}
+        frontiers = [[] for _ in range(_MAX_LIGHT)]
+        frontiers[0].append((position, entry_cost))
+        cheapest = {position: 0}
         unknown_bound = 0
-        for distance in range(1, _MAX_LIGHT):
-            upper = _MAX_LIGHT - distance
-            # A farther source cannot change the answer once it falls below an earlier unknown bound.
-            if not frontier or best >= upper or unknown_bound > upper:
+        for cost, frontier in enumerate(frontiers):
+            if best >= _MAX_LIGHT - cost or unknown_bound > _MAX_LIGHT - cost:
                 break
-            next_frontier = []
-            for x, y, z in frontier:
+            for point, entry_cost in frontier:
+                if cheapest[point] != cost:
+                    continue
+                # Searching backward crosses the edge that entered the current cell.
+                next_cost = cost + entry_cost
+                upper = _MAX_LIGHT - next_cost
+                if upper <= best or upper < unknown_bound:
+                    continue
+                x, y, z = point
                 for dx, dy, dz in FACE_OFFSETS.values():
                     neighbor = (x + dx, y + dy, z + dz)
-                    if neighbor in seen:
+                    if next_cost >= cheapest.get(neighbor, _MAX_LIGHT):
                         continue
-                    seen.add(neighbor)
-                    material = self._block_light_material(neighbor)
+                    cheapest[neighbor] = next_cost
+                    material = material_at(neighbor)
                     if material is None:
                         unknown_bound = max(unknown_bound, upper)
                         continue
-                    transmits, emission = material
-                    best = max(best, emission - distance)
-                    if transmits:
-                        next_frontier.append(neighbor)
-            frontier = next_frontier
+                    neighbor_cost, emission, _ = material
+                    best = max(best, emission - next_cost)
+                    if neighbor_cost is not None:
+                        frontiers[next_cost].append((neighbor, neighbor_cost))
         return best if best >= unknown_bound else None
 
     def _sky_light_material(self, position: tuple[int, int, int]) -> int | None:
