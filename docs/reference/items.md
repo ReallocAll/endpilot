@@ -632,6 +632,14 @@ matching item-stack verdict. If the server sends only a verdict, call
 `refresh_personal_inventory()` to request complete slot observations before
 using the newly staged stack in a grid operation.
 
+Pass `replace=True` to destroy an observed occupied input and place the
+catalog item in that slot in one request. The old stack needs a known
+network ID. Check the matching verdict and refresh the grid before reusing
+an uncertain slot, including after rejection, timeout, or cancellation.
+Use `await bot.clear_creative_grid_slot(28)` to destroy only that input's
+observed stack. It returns the matching verdict or `None` for a confirmed
+empty input. Both actions require the current personal inventory window.
+
 `await bot.equip_creative_armor(helmet, 0)` equips a current catalog item
 directly in its observed empty armor slot, including with a full main
 inventory. Use 0 for head, 1 for chest, 2 for legs, or 3 for feet. On

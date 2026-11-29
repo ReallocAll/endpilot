@@ -373,7 +373,7 @@ class CreativeInventory:
         return await self._request(request_id, window, slot, observed, output, actions, entry,
                                    timeout=timeout, queued=queued, progress=progress)
 
-    async def take_to_grid(self, entry, slot, amount, *, crafting, timeout):
+    async def take_to_grid(self, entry, slot, amount, *, replace, crafting, timeout):
         window = self._window()
         deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
         mode_generation = self._game_mode_generation
@@ -390,9 +390,15 @@ class CreativeInventory:
                 raise ValueError(f"amount must be between 1 and {limit} for this creative item")
 
         require_action()
-        if type(slot) is not int or slot not in _PERSONAL_GRID_SLOTS:
-            raise ValueError("personal crafting grid slot must be between 28 and 31")
-        if not crafting._has_observed_empty_grid_slot(window, slot):
+        self._check_grid_slot(slot)
+        if type(replace) is not bool:
+            raise ValueError("replace must be a boolean")
+        original = crafting._known_grid_slot(window, slot)
+        replacing = replace and not self._grid_empty(original)
+        if replacing:
+            if not _valid_transfer_stack(original) or not original.id:
+                raise ValueError("crafting grid replacement requires an observed stack with a valid network ID")
+        elif not self._grid_empty(original):
             raise ValueError("the crafting grid slot must be observed empty")
 
         inventory = self._inventory
@@ -401,31 +407,39 @@ class CreativeInventory:
         b = self._binding
         cereal = b.ItemStackRequestCereal
         request_id = inventory._allocate_request_id()
+        old_net_id = int(original.net_id_variant) if replacing else None
+        actions = []
+        if replacing:
+            actions.append(cereal.DestroyActionData(
+                amount=int(original.stack_size), source=self._slot_info("CRAFTING_INPUT_CONTAINER", slot, old_net_id),
+            ))
+        actions.extend((
+            cereal.CraftCreativeActionData(creative_item_net_id=entry.net_id, num_crafts=1),
+            cereal.PlaceActionData(amount=amount, source=self._slot_info("CREATED_OUTPUT_CONTAINER", 50, request_id),
+                                   destination=self._slot_info("CRAFTING_INPUT_CONTAINER", slot, 0)),
+        ))
         request = b.ItemStackRequestPacketData.RequestData(
-            client_request_id=b.ItemStackRequestId(raw_id=request_id),
-            actions=[cereal.CraftCreativeActionData(creative_item_net_id=entry.net_id, num_crafts=1),
-                     cereal.PlaceActionData(amount=amount,
-                                            source=self._slot_info("CREATED_OUTPUT_CONTAINER", 50, request_id),
-                                            destination=self._slot_info("CRAFTING_INPUT_CONTAINER", slot, 0))],
+            client_request_id=b.ItemStackRequestId(raw_id=request_id), actions=actions,
             strings_to_filter=[], strings_to_filter_origin=b.TextProcessingEventOrigin.UNKNOWN,
         )
         observed_occupied = False
 
         def observe(_, item):
             nonlocal observed_occupied
-            if _valid_transfer_stack(item) and item.id:
+            if _valid_transfer_stack(item) and item.id and item.net_id_variant != old_net_id:
                 observed_occupied = True
 
         def unconfirmed():
-            if (self._game_mode_generation is mode_generation and not observed_occupied
-                    and not inventory._request_stream_ended and self._containers.window is window
-                    and not self._containers._window_close_requested
-                    and crafting._has_observed_empty_grid_slot(window, slot)):
-                # An empty report may have preceded the placement. The verdict alone cannot identify the stack.
+            if not self._grid_action_is_current(window, mode_generation):
+                return
+            item = crafting._known_grid_slot(window, slot)
+            old_stack = replacing and item is not None and item.net_id_variant == old_net_id
+            if old_stack or (not observed_occupied and self._grid_empty(item)):
+                # A report of the destroyed stack or the empty slot may predate the placement.
                 crafting._invalidate_grid_slot(slot)
 
         def apply(reply):
-            if reply.result.name == "SUCCESS":
+            if replacing or reply.result.name == "SUCCESS":
                 unconfirmed()
 
         def at_write():
@@ -434,7 +448,9 @@ class CreativeInventory:
             owner = inventory._pending_requests[request_id]
             if inventory._has_submitted_request(endpoints, except_request=owner):
                 raise RuntimeError("the crafting grid slot has a pending item-stack request")
-            if not crafting._has_observed_empty_grid_slot(window, slot):
+            if replacing and crafting._known_grid_slot(window, slot) is None:
+                raise RuntimeError("the crafting grid slot is no longer observed")
+            if not replacing and not crafting._has_observed_empty_grid_slot(window, slot):
                 raise RuntimeError("the crafting grid slot is no longer observed empty")
             crafting._invalidate_grid_slot(slot)
 
@@ -442,6 +458,7 @@ class CreativeInventory:
             return await inventory._request_item_stack(
                 request, apply, timeout=None, _endpoints=endpoints, _at_write=at_write,
                 _exclusive_exchange=True, _on_unconfirmed=unconfirmed, _on_slot_observed=observe,
+                _on_failed_submission=unconfirmed if replacing else None,
             )
 
     async def destroy(self, slot, amount, *, timeout, queued=False, progress=None):
@@ -671,6 +688,27 @@ class CreativeInventory:
         if observed.id:
             return await self.destroy(slot, int(observed.stack_size), timeout=timeout)
         return None
+
+    async def clear_grid_slot(self, slot, *, crafting, timeout):
+        window = self._window()
+        self._require_personal_action(window, None, "creative grid clear")
+        self._check_grid_slot(slot)
+        endpoint = _CraftingGridEndpoint(id(window), slot)
+        if self._inventory._has_submitted_request((endpoint,)):
+            raise RuntimeError("the crafting grid slot has a pending item-stack request")
+        observed = crafting._known_grid_slot(window, slot)
+        if not _valid_transfer_stack(observed):
+            raise ValueError("the crafting grid slot needs an observed stack or confirmed empty slot")
+        if not observed.id:
+            return None
+        deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
+        progress = _Progress()
+        try:
+            async with asyncio.timeout_at(deadline):
+                return await self._destroy_grid(crafting, window, slot, observed, progress, single=True, deadline=deadline)
+        except (Exception, asyncio.CancelledError) as error:
+            progress.attach(error)
+            raise
 
     def _clear_verdict(self, slot, reply):
         if reply.result.name != "SUCCESS":
@@ -908,10 +946,20 @@ class CreativeInventory:
     def _grid_empty(item):
         return item is not None and not item.id and not item.stack_size and not item.net_id_variant
 
-    async def _destroy_grid(self, crafting, window, slot, item, progress):
+    @staticmethod
+    def _check_grid_slot(slot):
+        if type(slot) is not int or slot not in _PERSONAL_GRID_SLOTS:
+            raise ValueError("personal crafting grid slot must be between 28 and 31")
+
+    def _grid_action_is_current(self, window, mode_generation):
+        return (self._game_mode_generation is mode_generation and not self._inventory._request_stream_ended
+                and self._containers.window is window and not self._containers._window_close_requested)
+
+    async def _destroy_grid(self, crafting, window, slot, item, progress, *, single=False, deadline=None):
         inventory = self._inventory
         expected = {slot: crafting._grid_state(slot)}
         b = self._binding
+        mode_generation = self._game_mode_generation
         request_id = inventory._allocate_request_id()
         action = b.ItemStackRequestCereal.DestroyActionData(
             amount=int(item.stack_size),
@@ -923,21 +971,49 @@ class CreativeInventory:
         )
         endpoints = frozenset((_CraftingGridEndpoint(id(window), slot, personal=True, destroy=True),))
         update_progress = progress.start(slot, "destroy_grid", request_id)
+        submission_uncertain = False
+
+        def invalidate_old():
+            if self._grid_action_is_current(window, mode_generation):
+                current = crafting._known_grid_slot(window, slot)
+                if current is not None and current.net_id_variant == item.net_id_variant:
+                    crafting._invalidate_grid_slot(slot)
+
+        def failed_submission():
+            nonlocal submission_uncertain
+            submission_uncertain = True
+            invalidate_old()
 
         def at_write():
-            self._require_window(window)
+            if single:
+                self._require_personal_action(window, deadline, "creative grid clear")
+                if self._game_mode_generation is not mode_generation:
+                    raise RuntimeError("the creative grid clear's mode changed before submission")
+            else:
+                self._require_window(window)
             crafting._require_grid_state(window, expected)
+            if single and crafting._known_grid_slot(window, slot) is None:
+                raise RuntimeError("the crafting grid slot is no longer observed")
             if any(pending.submitted for pending in inventory._requests_for_endpoints(endpoints)):
                 raise RuntimeError("a crafting input has a pending item-stack request")
             update_progress(None)
 
         def apply(reply):
             update_progress(True, reply)
+            if single:
+                if not self._grid_action_is_current(window, mode_generation):
+                    return
+                if ((submission_uncertain or reply.result.name == "SUCCESS")
+                        and not crafting._grid_state_is_current(window, slot, expected[slot])):
+                    invalidate_old()
+                    return
             crafting._apply_grid_destroy(window, slot, expected[slot], reply)
 
         return await inventory._request_item_stack(
             request, apply, timeout=None, _endpoints=endpoints, _at_write=at_write,
             after_send=lambda: update_progress(True),
+            _exclusive_exchange=single, _on_unconfirmed=invalidate_old if single else None,
+            _on_failed_submission=failed_submission if single else None,
         )
 
     def _armor_empty(self, index):

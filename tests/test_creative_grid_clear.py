@@ -27,11 +27,15 @@ class CreativeGridClearTests(unittest.IsolatedAsyncioTestCase):
     transfer_reply = creative.CreativeInventoryTests.transfer_reply
     check_action = creative.CreativeInventoryTests.check_armor_action
 
-    def grid_slot(self, slot, item_id=0, *, net_id=22):
+    def grid_slot(self, slot, item_id=0, *, net_id=22, amount=3):
         item = self.observed_slot(slot, item_id).item
         if item_id:
             item.net_id_variant = net_id
+            item.stack_size = amount
         return self.b.InventorySlotPacket(inventory_id=self.b.ContainerID.PLAYER_ONLY_UI, slot=slot, item=item)
+
+    def current_grid_slot(self, slot=28):
+        return self.bot._recipes._grid_slot(self.bot.open_window, slot)
 
     def response(self, request, *corrections, result="SUCCESS"):
         b = self.b
@@ -127,6 +131,199 @@ class CreativeGridClearTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "player's own inventory window"):
             await self.bot.take_creative_item_to_grid(entry, 29)
         self.assertTrue(self.transport.sent.empty())
+
+    async def test_catalog_grid_replace_destroys_one_input_then_places_in_the_same_request(self):
+        entry = await self.catalog_grid_ready(self.grid_slot(30, 9, net_id=82), self.observed_slot(28, 7))
+        main, side = self.bot.inventory_slots[28], self.current_grid_slot(30)
+        task = asyncio.create_task(self.bot.take_creative_item_to_grid(entry, 28, amount=1, replace=True))
+        request = await self.request_for(task)
+        destroy, craft, place = request.actions
+        self.assertIsInstance(destroy, self.b.ItemStackRequestCereal.DestroyActionData)
+        self.assertEqual((destroy.source.full_container_name.name.name, destroy.source.slot,
+                          destroy.source.net_id_variant, destroy.amount), (GRID, 28, 22, 3))
+        self.assertIsInstance(craft, self.b.ItemStackRequestCereal.CraftCreativeActionData)
+        self.assertEqual((craft.creative_item_net_id, craft.num_crafts), (entry.net_id, 1))
+        self.assertIsInstance(place, self.b.ItemStackRequestCereal.PlaceActionData)
+        self.assertEqual((place.amount, place.source.full_container_name.name.name, place.source.slot,
+                          place.source.net_id_variant, place.destination.full_container_name.name.name,
+                          place.destination.slot, place.destination.net_id_variant),
+                         (1, "CREATED_OUTPUT_CONTAINER", 50, request.client_request_id.raw_id, GRID, 28, 0))
+        self.assertIsNone(self.current_grid_slot())
+        await self.deliver(self.response(request, (GRID, 28, 1, 84)))
+        reply = await task
+        self.assertEqual((reply.result.name, reply.client_request_id.raw_id), ("SUCCESS", request.client_request_id.raw_id))
+        self.assertIsNone(self.current_grid_slot())
+        await self.deliver(self.grid_slot(28, 5, amount=1, net_id=84))
+        final = self.current_grid_slot()
+        self.assertEqual((final.id, final.stack_size, final.net_id_variant), (5, 1, 84))
+        self.assertIs(self.current_grid_slot(30), side)
+        self.assertIs(self.bot.inventory_slots[28], main)
+        self.assertTrue(self.transport.sent.empty())
+
+    async def test_catalog_grid_replace_requires_bool_and_observed_network_id(self):
+        entry = await self.catalog_grid_ready(self.grid_slot(28, 7, net_id=None))
+        with self.assertRaisesRegex(ValueError, "replace must be a boolean"):
+            await self.bot.take_creative_item_to_grid(entry, 29, replace=1)
+        with self.assertRaisesRegex(ValueError, "valid network ID"):
+            await self.bot.take_creative_item_to_grid(entry, 28, replace=True)
+        self.assertTrue(self.transport.sent.empty())
+        task = asyncio.create_task(self.bot.take_creative_item_to_grid(entry, 29, replace=True))
+        request = await self.request_for(task)
+        self.assertEqual([type(action).__name__ for action in request.actions], ["CraftCreativeActionData", "PlaceActionData"])
+        await self.deliver(self.response(request, result="ERROR"))
+        self.assertEqual((await task).result.name, "ERROR")
+
+    async def test_catalog_grid_replace_rechecks_entry_and_occupied_stack_at_write(self):
+        entry = await self.catalog_grid_ready()
+        for updates, error_type, match in (
+            ((self.grid_slot(28, 8, net_id=55), self.grid_slot(28, 7)), RuntimeError, "inputs changed"),
+            ((self.catalog(5),), ValueError, "current creative catalog"),
+        ):
+            async with self.hold_next_write() as (held, release):
+                task = asyncio.create_task(self.bot.take_creative_item_to_grid(entry, 28, replace=True))
+                await asyncio.wait_for(held.wait(), 1)
+                await self.deliver(*updates)
+                release.set()
+                with self.assertRaisesRegex(error_type, match):
+                    await task
+        self.assertTrue(self.transport.sent.empty())
+
+    async def test_catalog_grid_replace_late_reply_does_not_reuse_old_network_id(self):
+        for failure in ("cancel", "timeout", "malformed response"):
+            with self.subTest(failure=failure):
+                entry = await self.catalog_grid_ready()
+                task = asyncio.create_task(self.bot.take_creative_item_to_grid(
+                    entry, 28, replace=True, timeout=.25 if failure == "timeout" else 2,
+                ))
+                request = await self.request_for(task)
+                if failure == "cancel":
+                    task.cancel("stop replacing")
+                    with self.assertRaisesRegex(asyncio.CancelledError, "stop replacing"):
+                        await task
+                elif failure == "timeout":
+                    with self.assertRaises(TimeoutError):
+                        await task
+                else:
+                    await self.deliver(RawPacket(self.b.ItemStackResponsePacket.ID, b""))
+                    with self.assertRaisesRegex(ValueError, "could not decode"):
+                        await task
+                await self.deliver(self.grid_slot(28, 7, net_id=22, amount=2))
+                with self.assertRaisesRegex(RuntimeError, "pending item-stack request"):
+                    await self.bot.clear_creative_grid_slot(28)
+                verdict = "ERROR" if failure == "malformed response" else "SUCCESS"
+                await self.deliver(self.response(request, (GRID, 28, 1, 84), result=verdict))
+                self.assertIsNone(self.current_grid_slot())
+                with self.assertRaisesRegex(ValueError, "observed stack"):
+                    await self.bot.take_creative_item_to_grid(entry, 28, replace=True)
+                self.assertTrue(self.transport.sent.empty())
+                await self.bot.close()
+
+    async def test_catalog_grid_replace_retains_new_full_evidence_but_invalidates_a_repeated_old_stack(self):
+        for reports, expected in (("old", None), ("empty", None), ("new", (5, 84)),
+                                  ("new then old", None), ("new then empty", (0, None))):
+            with self.subTest(reports=reports):
+                entry = await self.catalog_grid_ready()
+                task = asyncio.create_task(self.bot.take_creative_item_to_grid(entry, 28, replace=True))
+                request = await self.request_for(task)
+                old, new, empty = self.grid_slot(28, 7), self.grid_slot(28, 5, net_id=84), self.grid_slot(28)
+                await self.deliver(*{"old": (old,), "empty": (empty,), "new": (new,), "new then old": (new, old),
+                                     "new then empty": (new, empty)}[reports], self.response(request, (GRID, 28, 1, 84)))
+                self.assertEqual((await task).result.name, "SUCCESS")
+                observed = self.current_grid_slot()
+                self.assertEqual(None if observed is None else (observed.id, observed.net_id_variant), expected)
+                await self.bot.close()
+
+    async def test_clear_one_grid_slot_returns_native_verdict_or_none_for_observed_empty(self):
+        await self.ready(self.grid_slot(30, 9, net_id=82), self.observed_slot(28, 7))
+        main, side = self.bot.inventory_slots[28], self.current_grid_slot(30)
+        self.assertIsNone(await self.bot.clear_creative_grid_slot(29))
+        self.assertIsNone(await self.bot.clear_creative_grid_slot(29, timeout=0))
+        for invalid in (0, 32, 28.0, True):
+            with self.assertRaisesRegex(ValueError, "between 28 and 31"):
+                await self.bot.clear_creative_grid_slot(invalid)
+        self.assertTrue(self.transport.sent.empty())
+        with self.assertRaises(TimeoutError):
+            await self.bot.clear_creative_grid_slot(28, timeout=0)
+        self.assertTrue(self.transport.sent.empty())
+        task = asyncio.create_task(self.bot.clear_creative_grid_slot(28))
+        request = await self.request_for(task)
+        self.check_action(request, "DestroyActionData", GRID, 28, 22, 3)
+        await self.deliver(self.grid_slot(28))
+        with self.assertRaisesRegex(RuntimeError, "pending item-stack request"):
+            await self.bot.clear_creative_grid_slot(28)
+        await self.deliver(self.response(request, (GRID, 28, 0, None)))
+        reply = await task
+        self.assertEqual((reply.result.name, reply.client_request_id.raw_id), ("SUCCESS", request.client_request_id.raw_id))
+        self.assertIsNone(await self.bot.clear_creative_grid_slot(28))
+        self.assertIs(self.bot.inventory_slots[28], main)
+        self.assertIs(self.current_grid_slot(30), side)
+        self.assertTrue(self.transport.sent.empty())
+
+    async def test_clear_one_grid_slot_rechecks_the_window_at_write_and_requires_an_observation(self):
+        await self.ready()
+        with self.assertRaisesRegex(ValueError, "observed stack"):
+            await self.bot.clear_creative_grid_slot(30)
+        async with self.hold_next_write() as (held, release):
+            task = asyncio.create_task(self.bot.clear_creative_grid_slot(28))
+            await asyncio.wait_for(held.wait(), 1)
+            await self.deliver(self.close(), self.open(), self.grid_slot(28, 9, net_id=95))
+            release.set()
+            with self.assertRaisesRegex(RuntimeError, "window changed") as caught:
+                await task
+        step, = caught.exception.creative_progress.requests
+        self.assertEqual((step.slot, step.action, step.submitted, step.verdict), (28, "destroy_grid", False, None))
+        self.assertEqual(self.current_grid_slot().net_id_variant, 95)
+        self.assertTrue(self.transport.sent.empty())
+
+    async def test_clear_one_grid_slot_keeps_a_repeated_old_network_id_unconfirmed(self):
+        for malformed in (False, True):
+            with self.subTest(malformed=malformed):
+                await self.ready()
+                task = asyncio.create_task(self.bot.clear_creative_grid_slot(28))
+                request = await self.request_for(task)
+                if malformed:
+                    await self.deliver(RawPacket(self.b.ItemStackResponsePacket.ID, b""))
+                    with self.assertRaisesRegex(ValueError, "could not decode") as caught:
+                        await task
+                    step, = caught.exception.creative_progress.requests
+                    self.assertEqual((step.submitted, step.verdict), (True, None))
+                await self.deliver(self.grid_slot(28, 7, net_id=22, amount=2))
+                with self.assertRaisesRegex(RuntimeError, "pending item-stack request"):
+                    await self.bot.clear_creative_grid_slot(28)
+                verdict = "ERROR" if malformed else "SUCCESS"
+                await self.deliver(self.response(request, (GRID, 28, 0, None), result=verdict))
+                if not malformed:
+                    self.assertEqual((await task).result.name, "SUCCESS")
+                self.assertIsNone(self.current_grid_slot())
+                with self.assertRaisesRegex(ValueError, "observed stack"):
+                    await self.bot.clear_creative_grid_slot(28)
+                self.assertTrue(self.transport.sent.empty())
+                await self.bot.close()
+
+    async def test_late_creative_grid_verdict_cannot_change_another_window_with_the_same_id(self):
+        for operation in ("replace", "clear"):
+            with self.subTest(operation=operation):
+                entry = await self.catalog_grid_ready()
+                previous = self.bot.open_window
+                task = asyncio.create_task(self.bot.take_creative_item_to_grid(entry, 28, replace=True) if operation == "replace"
+                                           else self.bot.clear_creative_grid_slot(28))
+                old = await self.request_for(task)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                await self.deliver(self.close(), self.open(), self.grid_slot(28, 9, net_id=95))
+                self.assertEqual(self.bot.open_window.container_id, previous.container_id)
+                self.assertIsNot(self.bot.open_window, previous)
+                proof = (GRID, 28, 1, 84) if operation == "replace" else (GRID, 28, 0, None)
+                await self.deliver(self.response(old, proof))
+                self.assertEqual((self.current_grid_slot().id, self.current_grid_slot().net_id_variant), (9, 95))
+                new = asyncio.create_task(self.bot.clear_creative_grid_slot(28))
+                request = await self.request_for(new)
+                self.check_action(request, "DestroyActionData", GRID, 28, 95, 3)
+                await self.deliver(self.response(request, (GRID, 28, 0, None)))
+                self.assertEqual((await new).result.name, "SUCCESS")
+                self.assertTrue(self.transport.sent.empty())
+                await self.bot.close()
 
     async def test_catalog_grid_rechecks_window_mode_entry_and_deadline_at_write(self):
         entry = await self.catalog_grid_ready()

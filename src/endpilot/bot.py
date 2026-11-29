@@ -2059,14 +2059,15 @@ class Bot:
         return await self._require_creative_inventory().take(entry, slot, amount, timeout=timeout)
 
     async def take_creative_item_to_grid(
-        self, entry: CreativeEntry, slot: int, amount: int = 1, *, timeout: float = 15,
+        self, entry: CreativeEntry, slot: int, amount: int = 1, *, replace: bool = False, timeout: float = 15,
     ):
-        """Place a catalog item in an observed empty personal crafting slot (28–31).
+        """Place a catalog item in an observed personal crafting slot (28–31).
 
+        Pass replace=True to destroy the observed old stack in the same request.
         Return BDS's matching verdict. The stack itself needs a complete server slot observation.
         """
         return await self._require_creative_inventory().take_to_grid(
-            entry, slot, amount, crafting=self._recipes, timeout=timeout,
+            entry, slot, amount, replace=replace, crafting=self._recipes, timeout=timeout,
         )
 
     async def equip_creative_armor(
@@ -2099,6 +2100,13 @@ class Bot:
     async def clear_creative_slot(self, slot: int, *, timeout: float = 15):
         """Destroy the observed stack, or return None for a confirmed empty slot."""
         return await self._require_creative_inventory().clear(slot, timeout=timeout)
+
+    async def clear_creative_grid_slot(self, slot: int, *, timeout: float = 15):
+        """Destroy the observed stack in one personal crafting input (28–31).
+
+        Return BDS's matching verdict, or None for a confirmed empty input.
+        """
+        return await self._require_creative_inventory().clear_grid_slot(slot, crafting=self._recipes, timeout=timeout)
 
     async def clear_creative_inventory(
         self, slots: Iterable[int] | None = None, *, include_armor: bool = False,
