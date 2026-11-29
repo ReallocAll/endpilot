@@ -762,13 +762,17 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
         source = b.InventorySlotPacket(inventory_id=b.ContainerID.INVENTORY, slot=9, item=self.stack(50))
         source_only = [self.correction("COMBINED_HOTBAR_AND_INVENTORY_CONTAINER", 9, 0, None)]
         unrelated = b.InventorySlotPacket(inventory_id=b.ContainerID.ARMOR, slot=0)
+        empty = b.SerializedNetworkItemStackDescriptor()
+        new_armor = self.armor(empty, chest.item, empty, empty)
 
         for name, result, corrections, newer, expected in (
             ("success without corrections", b.ItemStackNetResult.SUCCESS, [], (), None),
             ("success with source correction", b.ItemStackNetResult.SUCCESS, source_only, (unrelated,), None),
             ("success after destination slot packet", b.ItemStackNetResult.SUCCESS, [], (chest,), 7.278402328491211),
-            ("success after armor content packet", b.ItemStackNetResult.SUCCESS, source_only,
-             (self.armor(),), raw_damage),
+            ("success after repeated empty armor content", b.ItemStackNetResult.SUCCESS, source_only,
+             (self.armor(),), None),
+            ("success after changed armor content", b.ItemStackNetResult.SUCCESS, source_only,
+             (new_armor,), 7.278402328491211),
             ("failure", b.ItemStackNetResult.ERROR, None, (), raw_damage),
         ):
             with self.subTest(name=name):
@@ -786,6 +790,7 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
                     await self.apply(chest)
                     expected = 7.278402328491211
                 self.assertAlmostEqual(self.estimate(), expected, delta=0.00002)
+                self.assertEqual(self.estimate(raw=True), raw_damage)
 
     async def test_repeated_armor_report_cannot_supply_damage_after_opposite_endpoint_success(self):
         b = self.b
