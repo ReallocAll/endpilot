@@ -43,13 +43,6 @@ _SILK_TOUCH_ORE_DROPS = {
     "minecraft:deepslate_iron_ore": "minecraft:raw_iron",
 }
 _HASTE_I_SPEED_MULTIPLIER = 1.44
-_HASTE_II_SPEED_MULTIPLIER = 2.016
-_MINING_FATIGUE_I_SPEED_MULTIPLIER = 0.21
-_DRY_MINING_EFFECT_MULTIPLIERS = {
-    ((3, 1),): _HASTE_II_SPEED_MULTIPLIER,
-    ((4, 0),): _MINING_FATIGUE_I_SPEED_MULTIPLIER,
-    ((3, 1), (4, 0)): _HASTE_II_SPEED_MULTIPLIER * _MINING_FATIGUE_I_SPEED_MULTIPLIER,
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,13 +320,21 @@ class HarvestTools:
         effects = None if self._ordinary_mining_effects is None else self._ordinary_mining_effects()
         if not effects:
             return None
-        multiplier = _DRY_MINING_EFFECT_MULTIPLIERS.get(tuple((effect.id, effect.amplifier) for effect in effects))
-        if multiplier is None:
-            return None
         now = monotonic()
+        multiplier = 1.0
         for effect in effects:
+            level = effect.amplifier + 1
+            if not 1 <= level <= 3:
+                return None
             observed = self._mining_effect_deadlines.get(effect.id)
             if observed is None or observed[0] != effect or now >= observed[1]:
+                return None
+            if effect.id == 3:
+                # (1 + 0.2 times level) times 1.2 to the power of level.
+                multiplier *= (5 + level) * 6**level / 5**(level + 1)
+            elif effect.id == 4:
+                multiplier *= 21**level / 100**level
+            else:
                 return None
         return multiplier
 

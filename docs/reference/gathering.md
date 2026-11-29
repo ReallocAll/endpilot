@@ -53,10 +53,11 @@ the held mining target. The query uses exact states observed to break in
 vanilla protocol 2225 and a stationary, grounded survival stance. In dry
 conditions it supports unenchanted tools from the measured catalog and
 applicable Efficiency I–V, with no observed status effects or only Haste I.
-Dry estimates with Haste II, Mining Fatigue I, or both require a confirmed
-unenchanted tool that qualifies for drops. Each of these effects needs a
-current local add or update report. When its reported duration elapses from
-local receipt, the estimate returns `None` until a supporting update or
+With a confirmed unenchanted tool that qualifies for drops, dry estimates
+also support Haste II–III, Mining Fatigue I–III, and Haste I–III combined
+with Mining Fatigue I–III. In these cases each active effect needs a current
+add or update report for the local player. When its reported duration elapses
+from local receipt, the estimate returns `None` until a supporting update or
 removal is observed.
 Missing observations, unsupported equipment or effects, and unknown harvest
 eligibility yield `None`.
@@ -65,10 +66,11 @@ a fresh grounded correction that reports zero movement and matches the
 current observed position.
 
 The estimate divides hardness times 30 by effective speed when the tool
-qualifies and uses 100 when it can break the block without qualifying. Haste I
-multiplies the effective speed by 1.44 after applicable Efficiency bonuses.
-Haste II multiplies speed by 2.016, and Mining Fatigue I multiplies it by
-0.21. Both factors apply when they coexist. The query assumes the current
+qualifies and uses 100 when it can break the block without qualifying. For
+verified levels `h` and `f`, Haste multiplies speed by `(1 + 0.2 × h) × 1.2^h`
+and Mining Fatigue multiplies it by `0.21^f`. Haste I alone multiplies the
+effective speed by 1.44 after applicable Efficiency bonuses. When both effects
+are present their factors multiply. The query assumes the current
 conditions persist and rounds up to at least one tick after applying the
 speed factors. An iron axe on the verified oak log state takes 10 nominal
 ticks without effects and 7 under Haste I. Use `can_mine_block` for reach

@@ -3341,9 +3341,10 @@ class Bot:
         Requires a supported vanilla protocol 2225 block and a stationary,
         grounded survival stance. Dry estimates support applicable Efficiency
         I–V and either no observed status effects or only Haste I.
-        A confirmed unenchanted tool that qualifies for drops also supports
-        Haste II, Mining Fatigue I, and both together while their latest
-        local effect reports remain current.
+        With a confirmed unenchanted tool that qualifies for drops, dry
+        estimates also support Haste II–III, Mining Fatigue I–III, and Haste
+        I–III combined with Mining Fatigue I–III. Each effect in these cases
+        needs a current report for the local player.
 
         Fully submerged estimates require a verified vanilla hashed palette,
         a confirmed still source-water pool with known support, an unenchanted
