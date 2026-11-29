@@ -40,7 +40,7 @@ _WATERCRAFT = {
 }
 _MINECARTS = frozenset({"minecraft:minecart", "minecraft:chest_minecart", "minecraft:hopper_minecart"})
 _CREATIVE_ENTITY_ITEMS_2225 = frozenset({
-    "minecraft:cow_spawn_egg", "minecraft:armor_stand", *_WATERCRAFT, *_MINECARTS,
+    "minecraft:cow_spawn_egg", "minecraft:armor_stand", "minecraft:end_crystal", *_WATERCRAFT, *_MINECARTS,
 })
 _SPAWN_EGGS = {
     "minecraft:cow_spawn_egg": "minecraft:cow",

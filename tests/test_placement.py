@@ -1667,6 +1667,56 @@ class CreativeEntityPlacementTests(_EntityPlacementHarness):
         self.assertEqual(self.creative_completions, [])
         self.assert_creative_cleanup()
 
+    async def test_creative_end_crystal_matches_supported_top_and_both_observations(self):
+        actor = "minecraft:ender_crystal"
+        for ix, surface in enumerate((2781850042, 4121722107)):  # Obsidian and bedrock.
+            with self.subTest(surface=surface):
+                self.wire.sent.clear()
+                await self.prepare("minecraft:end_crystal")
+                await self.deliver(self.block(SUPPORT, surface))
+                pending = await self.arm_click(self.place())
+                click, = self.wire.sent
+                tx = click.variant_transaction
+                self.assertEqual((tx.face, tx.target_block_id, tx.click_pos.y), (1, surface, 1.0))
+                spawn = self.born(-190 - ix, actor=actor)
+                if ix == 0:
+                    await self.deliver(self.report(), self.born(-180, actor="minecraft:armor_stand"),
+                                       self.spawn(-181, position=self.HEAD, actor_type=actor))
+                    self.assertFalse(pending.done())
+                    await self.deliver(spawn)
+                else:
+                    await self.deliver(spawn, self.report(size=9), self.boat_slot(2))
+                    self.assertFalse(pending.done())
+                    await self.deliver(self.report())
+                result = await pending
+                self.assert_partial(result, "creative_observations_complete", spawn=True, report=True)
+                self.assertEqual(result.spawn, EntitySpawn(-190 - ix, 190 + ix, actor, self.CENTER))
+                self.assertIs(self.creative_completions[ix], result)
+                self.assertEqual(len(self.creative_completions), ix + 1)
+                self.assertEqual(self.completions, [])
+                self.assert_creative_cleanup()
+
+    async def test_creative_end_crystal_rejects_stone_sides_and_blocked_layers_before_sending(self):
+        await self.prepare("minecraft:end_crystal")
+        self.assert_partial(await self.place(), "precondition_failed", submitted=False)
+        obsidian = 2781850042
+        await self.deliver(self.block(SUPPORT, obsidian))
+        self.assert_partial(await self.place(face=5), "precondition_failed", submitted=False)
+        for cell, layer in ((TARGET, 0), (self.HEAD, 0), (TARGET, 1), (self.HEAD, 1), (SUPPORT, 1)):
+            with self.subTest(cell=cell, layer=layer):
+                await self.deliver(self.block(cell, STONE, layer=layer))
+                self.assert_partial(await self.place(), "precondition_failed", submitted=False)
+                await self.deliver(self.block(cell, layer=layer))
+
+        async def obstruct_during_sync(*, timeout):
+            await self.deliver(self.block(self.HEAD, STONE, layer=1))
+
+        self.movement.wait_for_position_sync.side_effect = obstruct_during_sync
+        self.assert_partial(await self.place(), "precondition_failed", submitted=False)
+        self.assertEqual(self.wire.sent, [])
+        self.assertEqual(self.creative_completions, [])
+        self.assert_creative_cleanup()
+
     async def test_creative_report_only_progress_survives_timeout_and_cancellation(self):
         pending = await self.arm_click(self.place(timeout=.10))
         await self.deliver(self.report())
