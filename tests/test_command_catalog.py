@@ -901,6 +901,77 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
             query("/execute as @e[type=cow, tag=Probe, tag=!Other] r", "r", ())
             query("/execute as @e[tag=!Probe] r", "r", ())
 
+    async def test_positioned_as_continues_after_an_online_one_word_name(self):
+        packet = self.b.AvailableCommandsPacket
+        positioned, as_, rotated, run = (0x00300000 + index for index in range(4))
+        selection, continuation = 0x00100008, 0x08100000
+
+        def advertise(origin_name="origin"):
+            return packet(
+                enum_values=("positioned", "as", "rotated", "run"),
+                chained_subcommand_values=("positioned", "rotated", "run"),
+                enums=[
+                    packet.EnumData(name=name, values=(index,))
+                    for index, name in enumerate(("Option_Positioned", "Option_As", "Option_Rotated", "Option_Run"))
+                ],
+                chained_subcommands=[packet.ChainedSubcommandData(name="ExecuteChainedOption_0", values=[
+                    packet.ChainedSubcommandRelationship(sub_command_first_value=value, sub_command_second_value=enum)
+                    for value, enum in ((0, 0), (1, 2), (2, 3))
+                ])],
+                commands=[
+                    packet.CommandData(name="execute", alias_enum=-1, chained_subcommand_indexes=(0,), overloads=[
+                        packet.OverloadData(is_chaining=True, params=[
+                            packet.ParamData(name="subcommand", parse_symbol=positioned),
+                            packet.ParamData(name="secondary subcommand", parse_symbol=as_),
+                            packet.ParamData(name=origin_name, parse_symbol=selection),
+                            packet.ParamData(name="chainedCommand", parse_symbol=continuation),
+                        ]),
+                        self.overload(rotated, as_, selection, continuation, chaining=True),
+                        self.overload(run, 0x0010005A, chaining=True),
+                    ]),
+                    packet.CommandData(name="say", alias_enum=-1),
+                ],
+            )
+
+        await self.join(advertise())
+
+        def query(text, active, tokens=()):
+            with self.subTest(text=text):
+                sent = tuple(self.wire.sent)
+                self.assertEqual(self.bot.complete_command(text), tokens)
+                self.assertEqual(self.bot.complete_command_with_span(text),
+                                 CommandCompletion(len(text)-len(active), len(text), tokens))
+                self.assertEqual(tuple(self.wire.sent), sent)
+
+        command = "/execute positioned as"
+        chain = ("rotated", "run")
+        query(f"{command} @s r", "r", chain)
+        query(f"{command} Live_Name r", "r")
+
+        players, actions = self.b.PlayerListPacket, self.b.PlayerListPacketType
+        await self.deliver(players(entries=[
+            players.AddEntry(action=actions.ADD, uuid=UUID(int=1), name="Live_Name"),
+            players.AddEntry(action=actions.ADD, uuid=UUID(int=2), name="Live Space"),
+        ]))
+        query(f"{command} Live_Name r", "r", chain)
+        query(" \t/execute run execute positioned as\tLive_Name run sa", "sa", ("say",))
+        query(f"{command} Live_", "Live_")
+        query(f"{command} Live_Name", "Live_Name")
+        query(f"{command} Live_Namer", "Live_Namer")
+        for target in ('"Live_Name"', '"Live_Name', '"Live Space"', "Live Space", "live_name", "@p"):
+            query(f"{command} {target} r", "r")
+        query("/execute rotated as Live_Name r", "r")
+        query("/execute rotated as @s r", "r", chain)
+
+        await self.deliver(advertise(origin_name="target"))
+        query(f"{command} Live_Name r", "r")
+        query(f"{command} @s r", "r", chain)
+        await self.deliver(advertise(), players(entries=[
+            players.RemoveEntry(action=actions.REMOVE, uuid=UUID(int=1)),
+        ]))
+        query(f"{command} Live_Name r", "r")
+        query(f"{command} @s r", "r", chain)
+
     async def test_block_states_continue_advertised_ordinary_overloads(self):
         packet = self.b.AvailableCommandsPacket
         position, block_states, unsupported = 0x00100040, 0x00100054, 0x0010004A

@@ -126,8 +126,11 @@ and replace the quoted target in the original text.
 For advertised position parameters, completion continues after all three
 coordinate components. Both `/execute positioned ~ ~ ~ r` and
 `/execute positioned ~~~r` can return `rotated` and `run`. In either form,
-the replacement covers `r`. Completion stops along a branch when an earlier
-argument requires unsupported parsing.
+the replacement covers `r`. On protocol 2225, an advertised
+`/execute positioned as` branch also continues after `@s` or an exact,
+unquoted one-word name from the current player list and a separator.
+Completion stops along a branch when an earlier argument requires unsupported
+parsing.
 
 On protocol 2225, completion continues after a closed block-state list at an advertised
 block-state parameter in an ordinary overload or the native

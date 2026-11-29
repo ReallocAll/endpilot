@@ -97,8 +97,8 @@ class CommandCompletion:
 # accepts a plain literal name where the existing positional grammar supports one.
 type _EnumRef = tuple[str, ...] | int
 type _CompletionRef = _EnumRef | Literal[
-    "@s", "selection", "execute-target", "integer", "decimal", "position", "block-states", "tickingarea-name",
-    "scoreboard-operator", "score-comparison", "score-range",
+    "@s", "self-or-player", "selection", "execute-target", "integer", "decimal", "position",
+    "block-states", "tickingarea-name", "scoreboard-operator", "score-comparison", "score-range",
 ] | None
 type _CompletionPrefix = tuple[_CompletionRef, ...]
 type _WordPosition = tuple[int, int]
@@ -129,11 +129,17 @@ class _CommandAdvertisement:
             return self.soft_enums[ref][1]
         return ref if isinstance(ref, tuple) else ()
 
-    def matches_argument(self, ref: _CompletionRef, argument: str) -> bool:
+    def matches_argument(
+        self, ref: _CompletionRef, argument: str, *, player_names: Collection[str] | None = None,
+    ) -> bool:
         if ref is None:
             return argument == "@s" or all(character.isalnum() or character == "_" for character in argument)
         if ref == "@s":
             return argument == "@s"
+        if ref == "self-or-player":
+            return argument == "@s" or (
+                player_names is not None and argument in player_names and _literal_player_token(argument) == argument
+            )
         if ref == "integer":
             return _matches_integer_argument(argument)
         if ref == "decimal":
@@ -201,7 +207,7 @@ class _CommandAdvertisement:
                 if candidates:
                     matches.setdefault(prefix_start + offset, []).extend(candidates)
                 return None
-            if not self.matches_argument(ref, argument):
+            if not self.matches_argument(ref, argument, player_names=player_names):
                 return None
             position += 1
             offset = 0
@@ -701,6 +707,13 @@ def _chained_groups(packet, record, hard_enums, soft_enum_count: int, protocol_n
                 )
                 if target.parse_symbol == _SELECTION_SYMBOL and not target.optional and (origin_branch or entity_branch):
                     parameters[-1] = "execute-target"
+                elif (
+                    protocol_number == 2225 and len(rest) == 3 and first_values == ("positioned",)
+                    and parameters[1] == ("as",) and rest[0].name == "secondary subcommand" and not rest[0].optional
+                    and target.name == "origin" and target.parse_symbol == _SELECTION_SYMBOL and not target.optional
+                    and rest[-1].name == "chainedCommand" and not rest[-1].optional
+                ):
+                    parameters[-1] = "self-or-player"
             overloads.append(_ChainedOverload(tuple(parameters), continuation))
         if overloads:
             groups[index] = tuple(overloads)
