@@ -72,6 +72,17 @@ def _symbol_code(value) -> str | None:
     return None
 
 
+def _join_failure_code(details: JoinFailureDetails) -> str | None:
+    source = details.code_source
+    if source in ("verify_code", "errno", "winerror", "http_status") and type(details.code) is int:
+        return f"{source}={details.code}"
+    if source in ("openssl_reason", "raknet_result", "nethernet_session_error"):
+        code = _symbol_code(details.code)
+        if code is not None:
+            return f"{source}={code}"
+    return None
+
+
 def _os_error_code(error: OSError) -> tuple[str | None, int | None]:
     for source in ("winerror", "errno"):
         code = getattr(error, source, None)

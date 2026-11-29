@@ -217,10 +217,21 @@ python -m pip install -e ".[mcp]"
 ```
 
 Configure your MCP client to launch `python -m endpilot.mcp_server` over stdio
-using the Python environment where you installed the SDK. Call `connect` with a
-NetherNet signaling URL or a `raknet://host:port` address. The default player
-name is `EndPilot` and the default locale is `en_US`. Call `disconnect` when
-finished.
+using the Python environment where you installed the SDK. Call `connect` with
+`host:port` or `[IPv6]:port` to use the SDK's HTTPS, HTTP, then RakNet selection
+rules. Use `https://host:port` or `http://host:port` for explicit NetherNet
+signaling, or `raknet://host:port` for explicit RakNet. A port number alone does
+not identify the transport. The default player name is `EndPilot` and the
+default locale is `en_US`. Call `disconnect` when finished.
+
+When a join fails, the tool error and `session_status.last_join_failure.diagnostic`
+describe the known transport and failure stage, with machine codes when
+available. Session status shows the server authority and omits refusal messages
+for URLs containing user information, a non-root path, a query or a fragment.
+If the server requires Xbox
+authentication, use `account_list` to find a remembered XUID, then call
+`switch_account(xuid=...)` for the last server or `connect(url=..., xuid=...)`.
+`reconnect` reuses the last address and identity.
 
 To render translated chat entries, add a local Bedrock `.lang` file to the MCP
 server's launch arguments. Repeat `--chat-language` to provide other locales.

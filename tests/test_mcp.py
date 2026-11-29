@@ -53,6 +53,10 @@ class FakeBot:
         self.url = (host, port)
         self.locale = locale
 
+    async def join_address(self, address, *, locale="en_US"):
+        self.url = address
+        self.locale = locale
+
     async def wait_for_block_update(self, position, *, layer, timeout):
         async with asyncio.timeout(timeout):
             await self.updated.wait()
@@ -178,28 +182,31 @@ class MCPPlayerTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "connect a player"):
                 await player.place_against(2, 99, 0)
 
-    async def test_connect_raknet_addresses_use_the_sdk_endpoint_rules(self):
+    async def test_connect_addresses_preserve_the_sdk_endpoint_rules(self):
         authenticated_url = "https://fixture:secret@localhost:443/lobby/%2Fbedrock?profile=fixture#section"
         ipv6_url = "http://[::1]:19132/signaling"
         with patch("endpilot.mcp_server.Bot", FakeBot):
             player = MCPPlayer()
-            for address, endpoint in (
-                ("raknet://[::1]", ("::1", 19132)),
-                ("raknet://[::1]:19140", ("::1", 19140)),
-                ("raknet://127.0.0.1", ("127.0.0.1", 19132)),
-                ("http://localhost:19132/signaling", "http://localhost:19132/signaling"),
-                (authenticated_url, authenticated_url),
-                (ipv6_url, ipv6_url),
+            for address, endpoint, observed in (
+                ("raknet://[::1]", ("::1", 19132), "raknet://[::1]"),
+                ("raknet://[::1]:19140", ("::1", 19140), "raknet://[::1]:19140"),
+                ("raknet://127.0.0.1", ("127.0.0.1", 19132), "raknet://127.0.0.1"),
+                ("http://localhost:19132/signaling", "http://localhost:19132/signaling", "http://localhost:19132"),
+                (authenticated_url, authenticated_url, "https://localhost:443"),
+                (ipv6_url, ipv6_url, "http://[::1]:19132"),
+                ("PLAY.example:19132", "PLAY.example:19132", "play.example:19132"),
+                ("[2001:0DB8::1]:19140", "[2001:0DB8::1]:19140", "[2001:db8::1]:19140"),
             ):
                 with self.subTest(address=address):
                     await player.connect(address)
                     try:
                         self.assertEqual(player.bot.url, endpoint)
                         self.assertEqual(player.bot.locale, "en_US")
+                        self.assertEqual((await player.session_status())["server"], observed)
                     finally:
                         await player.disconnect()
 
-    async def test_connect_rejects_invalid_or_missing_explicit_address(self):
+    async def test_connect_rejects_invalid_addresses_without_creating_a_bot(self):
         with patch("endpilot.mcp_server.Bot", wraps=FakeBot) as bot_factory:
             for address in (
                 "http://:19132/signaling",
@@ -210,14 +217,26 @@ class MCPPlayerTests(unittest.IsolatedAsyncioTestCase):
                 "http://bad\rhost.invalid:19132/signaling",
                 "https://localhost:65536/signaling",
                 "http://localhost:0/signaling",
-                "localhost:19132",
+                "localhost",
+                "localhost:0",
+                "localhost:65536",
+                "localhost:19132/signaling",
+                "localhost:19132?private-query",
+                "user:private-password@localhost:19132",
+                "[::z]:19132",
+                "::1:19132",
                 "ftp://localhost:19132",
             ):
                 with self.subTest(address=address):
                     player = MCPPlayer()
-                    with self.assertRaises(ValueError):
+                    with self.assertRaises(ValueError) as error:
                         await player.connect(address)
                     self.assertIsNone(player.bot)
+                    status = await player.session_status()
+                    self.assertEqual(status["state"], "join_failed")
+                    failure = status["last_join_failure"]
+                    self.assertEqual(failure["reason_name"], "INVALID_ADDRESS")
+                    self.assertEqual(failure["diagnostic"], str(error.exception))
             bot_factory.assert_not_called()
 
     async def test_connect_keeps_locale_and_host_language_bytes_for_replacement(self):

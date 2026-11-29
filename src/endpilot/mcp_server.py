@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypedDict
 from urllib.parse import urlsplit
 
 from ._join_address import _parse_join_address
+from ._join_failure import JoinFailureDetails, _join_failure_code, _symbol_code
 from ._mcp_accounts import AccountError, MCPAccounts
 from .authentication import DEFAULT_LOCALE, _validate_locale
 from .blocks import BlockChange, BlockUpdate
@@ -28,6 +29,16 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _PACK_HASH_MISMATCH = "resource-pack SHA-256 does not match the received archive"
+_JOIN_ADDRESS_HELP = (
+    "Use host:port (or [IPv6]:port), https://host:port or http://host:port for NetherNet signaling, "
+    "or raknet://host:port for RakNet."
+)
+_JOIN_TRANSPORTS = {"nethernet_https": "NetherNet HTTPS", "nethernet_http": "NetherNet HTTP", "raknet": "RakNet"}
+_EXPLICIT_TRANSPORTS = {"https": "nethernet_https", "http": "nethernet_http", "raknet": "raknet"}
+_XBOX_JOIN_HELP = (
+    "account_list to find a remembered Xbox XUID, then call switch_account(xuid=...) for this server "
+    "or connect(url=..., xuid=...)."
+)
 
 
 class _JoinError(RuntimeError):
@@ -57,6 +68,58 @@ class _JoinFailure(TypedDict):
     error_type: str
     reason_name: str | None
     message: str | None
+    diagnostic: str
+
+
+def _join_diagnostic(error: Exception, details: JoinFailureDetails | None, scheme: str | None,
+                     xuid: str | None, reason_name: str | None) -> str:
+    transport = _JOIN_TRANSPORTS.get(_EXPLICIT_TRANSPORTS.get(scheme))
+    if transport is None and details is not None:
+        transport = _JOIN_TRANSPORTS.get(details.transport)
+    over = f" over {transport}" if transport else ""
+    if isinstance(error, LoginRefused):
+        if details is not None and details.stage == "network_settings_wait":
+            message = f"Bedrock rejected the connection{over} while negotiating network settings."
+        else:
+            message = f"Bedrock login was refused{over}."
+        if xuid is None and (
+            reason_name in ("NOT_AUTHENTICATED", "NOT_AUTHENTICATED_FAST_FAIL")
+            or error.server_message == "disconnectionScreen.notAuthenticated"
+        ):
+            return f"{message} The server requires authentication. Use {_XBOX_JOIN_HELP}"
+        return f"{message} Check the server's login requirements."
+    if isinstance(error, AccountError):
+        return str(error)
+    if reason_name == "IDENTITY_NOT_ALLOWED" and transport in ("NetherNet HTTPS", "NetherNet HTTP"):
+        message = f"{transport} rejected the player identity."
+        if xuid is None:
+            return f"{message} If the server requires Xbox authentication, use {_XBOX_JOIN_HELP}"
+        return f"{message} Check whether this Xbox account is authorized by the server."
+    if details is not None:
+        stage = details.stage
+        if stage in ("signaling_discovery", "signaling_connect"):
+            phase = "discovery" if stage == "signaling_discovery" else "setup"
+            cause = {
+                "tls_certificate_verification": " because TLS certificate verification failed",
+                "tls_handshake": " during the TLS handshake",
+            }.get(details.reason, "")
+            if details.code_source == "http_status" and type(details.code) is int and 100 <= details.code <= 599:
+                cause = f" (HTTP {details.code})"
+            message = f"{transport or 'NetherNet'} signaling {phase} failed{cause}. Check the server's signaling URL."
+            if (transport == "NetherNet HTTPS" and details.reason != "tls_certificate_verification"
+                    and not (details.code_source == "http_status" and details.code in (401, 403))):
+                message += " If the server operator confirms HTTP signaling, use an explicit http://host:port URL."
+            return message
+        if stage == "transport_send":
+            return f"Transport send failed{over}. Check the server connection before retrying."
+        if stage in ("transport_discovery", "transport_connect"):
+            phase = "discovery" if stage == "transport_discovery" else "connection"
+            return f"Transport {phase} failed{over}. Confirm the address and transport with the server operator."
+        if stage in ("protocol_selection", "network_settings_send", "network_settings_wait", "login"):
+            phase = "login" if stage == "login" else "negotiation"
+            return f"Bedrock {phase} did not complete{over}. Check the server's Bedrock settings and compatibility."
+    join = f"{transport} join" if transport else "join"
+    return f"The {join} failed at an unknown stage. Confirm the server address and transport."
 
 
 class _ShutdownReply(TypedDict):
@@ -221,8 +284,11 @@ class MCPPlayer:
             state = "idle"
         server = None
         if target is not None:
-            url = urlsplit(target.url)
-            server = f"{url.scheme}://{url.netloc.rsplit('@', 1)[-1]}"
+            if "://" in target.url:
+                url = urlsplit(target.url)
+                server = f"{url.scheme}://{url.netloc.rsplit('@', 1)[-1]}"
+            else:
+                server = _parse_join_address(target.url).authority
         name = None if target is None else target.name
         if state == "connected" and target is not None and target.xuid is not None:
             name = bot.identity.name
@@ -233,7 +299,7 @@ class MCPPlayer:
 
     async def connect(self, url: str, name: str = "EndPilot", xuid: str | None = None, *,
                       accept_resource_packs: bool = False, locale: str = DEFAULT_LOCALE) -> dict:
-        """Join a server explicitly, optionally accepting its resource packs."""
+        """Join a server by address, optionally accepting its resource packs."""
         if type(accept_resource_packs) is not bool:
             raise TypeError("accept_resource_packs must be a boolean")
         _validate_locale(locale)
@@ -286,18 +352,19 @@ class MCPPlayer:
                 if any(ord(char) < 32 or ord(char) == 127 for char in url):
                     raise ValueError
                 address = urlsplit(url)
-                if address.scheme == "raknet":
-                    raknet_address = _parse_join_address(url)
-                elif address.scheme in ("http", "https"):
-                    raknet_address = None
+                if "://" in url and address.scheme in ("http", "https"):
+                    endpoint = None
+                    scheme = address.scheme
                     host = address.hostname
                     if not host or address.port == 0 or any(char.isspace() for char in host):
                         raise ValueError
                 else:
-                    raise ValueError
+                    endpoint = _parse_join_address(url)
+                    scheme = endpoint.scheme
             except ValueError:
-                self._join_failure = {"error_type": "ValueError", "reason_name": "INVALID_ADDRESS", "message": None}
-                raise ValueError("use a valid NetherNet signaling URL or raknet://host:port") from None
+                self._join_failure = {"error_type": "ValueError", "reason_name": "INVALID_ADDRESS", "message": None,
+                                      "diagnostic": _JOIN_ADDRESS_HELP}
+                raise ValueError(_JOIN_ADDRESS_HELP) from None
 
             self._target = target
             try:
@@ -312,10 +379,12 @@ class MCPPlayer:
                     options["credential_provider"] = self._accounts.credential_provider(bot, xuid=target.xuid)
                 if target.accept_resource_packs:
                     options["on_resource_packs"] = lambda _offer: ResourcePackDecision.ACCEPT
-                if raknet_address is not None:
-                    await bot.join_raknet(raknet_address.host, raknet_address.port, **options)
-                else:
+                if endpoint is None:
                     await bot.join_nethernet(url, **options)
+                elif endpoint.scheme == "raknet":
+                    await bot.join_raknet(endpoint.host, endpoint.port, **options)
+                else:
+                    await bot.join_address(url, **options)
             except asyncio.CancelledError:
                 if bot is not None:
                     await self._finish_cleanup(bot.close())
@@ -323,23 +392,38 @@ class MCPPlayer:
             except Exception as error:
                 reason = getattr(error, "error", None)
                 reason_name = reason.name if isinstance(reason, Enum) else None
+                metadata = getattr(error, "join_failure", None)
+                details = metadata if isinstance(metadata, JoinFailureDetails) else None
+                if (reason_name is None and details is not None
+                        and details.code_source in ("raknet_result", "nethernet_session_error")):
+                    reason_name = _symbol_code(details.code)
                 message = None
                 if isinstance(error, LoginRefused):
                     reason_name = error.reason_name
-                    message = error.server_message
+                    # A refusal can reflect any part of a full signaling URL.
+                    if not address.netloc or (address.username is None and address.path in ("", "/")
+                                              and "?" not in url and "#" not in url):
+                        message = error.server_message
                 elif isinstance(error, AccountError):
                     message = str(error)
                 elif isinstance(error, ResourcePackError) and str(error) == _PACK_HASH_MISMATCH:
                     message = _PACK_HASH_MISMATCH
+                diagnostic = _join_diagnostic(error, details, scheme, target.xuid, reason_name)
+                if details is not None and details.code_source != "http_status":
+                    code = _join_failure_code(details)
+                    if code is not None:
+                        diagnostic += f" [{code}]"
                 self._join_failure = {"error_type": type(error).__name__, "reason_name": reason_name,
-                                      "message": message}
+                                      "message": message, "diagnostic": diagnostic}
                 if bot is not None:
                     try:
                         await self._finish_cleanup(bot.close())
                     except Exception as cleanup_error:
                         _LOGGER.error("Failed to close unjoined player (%s)", type(cleanup_error).__name__)
-                detail = ": ".join(part for part in (type(error).__name__, reason_name, message) if part)
-                raise _JoinError(f"Join failed ({detail})") from None
+                notice = None if isinstance(error, LoginRefused) else message
+                detail = ": ".join(part for part in (type(error).__name__, reason_name, notice) if part)
+                suffix = "" if diagnostic == notice else f". {diagnostic}"
+                raise _JoinError(f"Join failed ({detail}){suffix}") from None
             self.bot = bot
             self._actions = set()
             self._session_watch = asyncio.create_task(self._watch_session_end(bot))
@@ -654,7 +738,12 @@ def create_server(*extensions: Callable[["MCPServer", MCPPlayer], None],
 
     async def connect(url: str, name: str = "EndPilot", xuid: str | None = None, *,
                       accept_resource_packs: StrictBool = False, locale: str = DEFAULT_LOCALE) -> dict:
-        """Join a server explicitly. Use xuid for a remembered Xbox account.
+        """Join a Bedrock server. Use xuid for a remembered Xbox account.
+
+        Use host:port (or [IPv6]:port) to try NetherNet HTTPS, NetherNet HTTP,
+        then RakNet under the SDK's connection rules. Use https://host:port,
+        http://host:port, or raknet://host:port to select just that transport.
+        A port number alone does not identify the transport.
 
         Set accept_resource_packs to true to download and verify the server's resource packs.
         Set locale to the Bedrock language code for this connection.

@@ -1,11 +1,13 @@
 import asyncio
 from contextlib import asynccontextmanager
+import errno
 from hashlib import sha256
 from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
 import socket
+import ssl
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -111,12 +113,15 @@ class MCPSessionTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(watcher, 2)
         self.assertEqual((await player.session_status())["state"], "disconnected")
         self.assertTrue(old.closed)
-        with self.assertRaisesRegex(RuntimeError, "NOT_ALLOWED: join refused on fixture server"):
+        with self.assertRaisesRegex(RuntimeError, "NOT_ALLOWED") as error:
             await player.reconnect()
+        self.assertNotIn("join refused on fixture server", str(error.exception))
         status = await player.session_status()
         self.assertEqual((status["state"], status["last_end"]), ("join_failed", end))
-        self.assertEqual(status["last_join_failure"], {"error_type": "LoginRefused", "reason_name": "NOT_ALLOWED",
-                                                       "message": "join refused on fixture server"})
+        self.assertEqual(status["last_join_failure"], {
+            "error_type": "LoginRefused", "reason_name": "NOT_ALLOWED", "message": "join refused on fixture server",
+            "diagnostic": "Bedrock login was refused over RakNet. Check the server's login requirements.",
+        })
         self.assertTrue(refused.closed)
 
     async def test_join_does_not_expose_transport_error_text_or_url_credentials(self):
@@ -125,13 +130,88 @@ class MCPSessionTests(unittest.IsolatedAsyncioTestCase):
         bot.join_nethernet = AsyncMock(side_effect=OSError("fixture-private-query"))
         self.factory.side_effect = None
         self.factory.return_value = bot
-        with self.assertRaisesRegex(RuntimeError, r"^Join failed \(OSError\)$") as error:
+        with self.assertRaisesRegex(RuntimeError, r"^Join failed \(OSError\)\. The NetherNet HTTPS join failed") as error:
             await player.connect("https://user:fixture-private-password@localhost:8443/a?fixture-private-query")
         self.assertTrue(error.exception.__suppress_context__)
         status = await player.session_status()
         self.assertEqual(status["server"], "https://localhost:8443")
-        self.assertEqual(status["last_join_failure"], {"error_type": "OSError", "reason_name": None, "message": None})
+        self.assertEqual(status["last_join_failure"], {
+            "error_type": "OSError", "reason_name": None, "message": None,
+            "diagnostic": "The NetherNet HTTPS join failed at an unknown stage. Confirm the server address and transport.",
+        })
+        self.assertIn(status["last_join_failure"]["diagnostic"], str(error.exception))
+        self.assertNotIn("fixture-private", str(error.exception))
         self.assertTrue(bot.closed)
+
+    async def test_bare_join_keeps_unknown_stage_when_no_candidate_is_attributed(self):
+        bot = FakeBot("Player")
+        bot.join_address = AsyncMock(side_effect=OSError("private adapter data"))
+        self.factory.side_effect = [bot]
+        with self.assertRaisesRegex(RuntimeError, "at an unknown stage") as error:
+            await self.player.connect("[::1]:19132")
+        status = await self.player.session_status()
+        self.assertEqual(status["server"], "[::1]:19132")
+        self.assertEqual(status["last_join_failure"]["diagnostic"],
+                         "The join failed at an unknown stage. Confirm the server address and transport.")
+        for value in ("NetherNet", "RakNet", "private adapter data"):
+            self.assertNotIn(value, str(error.exception))
+
+    async def test_join_refusal_with_a_selected_account_keeps_reason_without_offline_advice(self):
+        bot = FakeBot("Player")
+        denial = LoginRefused("private packet repr")
+        denial.reason_name = "NOT_AUTHENTICATED"
+        denial.server_message = "The server refused the supplied profile"
+        bot.join_nethernet = AsyncMock(side_effect=denial)
+        self.factory.side_effect = [bot]
+        with (patch.object(self.player._accounts, "credential_provider"),
+              self.assertRaisesRegex(RuntimeError, "Bedrock login was refused over NetherNet HTTP") as error):
+            await self.player.connect("http://localhost:19132", xuid="123")
+        status = await self.player.session_status()
+        self.assertEqual(status["xuid"], "123")
+        self.assertEqual(status["last_join_failure"]["reason_name"], "NOT_AUTHENTICATED")
+        self.assertNotIn("account_list", str(error.exception))
+        self.assertNotIn("private packet repr", str(error.exception))
+
+    async def test_join_refusal_does_not_repeat_credentials_echoed_by_server(self):
+        denial = LoginRefused("private packet repr")
+        denial.reason_name = "NOT_ALLOWED"
+        for url, reflected in (
+            ("https://name:fixture-pass@localhost:8443", "fixture-pass"),
+            ("https://localhost:8443/signaling/secret-path", "secret-path"),
+            ("https://localhost:8443?key=secret%20query%2F", "secret%20query"),
+            ("https://localhost:8443#secret-fragment", "secret-fragment"),
+        ):
+            with self.subTest(url=url):
+                bot = FakeBot("Player")
+                denial.server_message = f"The join used {reflected}"
+                bot.join_nethernet = AsyncMock(side_effect=denial)
+                self.factory.side_effect = [bot]
+                with self.assertRaisesRegex(RuntimeError, "NOT_ALLOWED") as error:
+                    await self.player.connect(url)
+                status = await self.player.session_status()
+                self.assertEqual(status["server"], "https://localhost:8443")
+                self.assertIsNone(status["last_join_failure"]["message"])
+                self.assertNotIn(reflected, str(status))
+                self.assertNotIn(reflected, str(error.exception))
+
+    async def test_canonical_authentication_message_does_not_reclassify_other_server_text(self):
+        denial = LoginRefused("private packet repr")
+        denial.reason_name = "DISCONNECTED"
+        for message, xbox_required in (
+            ("disconnectionScreen.notAuthenticated", True),
+            ("Another player mentioned disconnectionScreen.notAuthenticated", False),
+        ):
+            with self.subTest(message=message):
+                bot = FakeBot("Player")
+                denial.server_message = message
+                bot.join_nethernet = AsyncMock(side_effect=denial)
+                self.factory.side_effect = [bot]
+                with self.assertRaisesRegex(RuntimeError, "Bedrock login was refused") as error:
+                    await self.player.connect("http://localhost:19132")
+                failure = (await self.player.session_status())["last_join_failure"]
+                self.assertEqual((failure["reason_name"], failure["message"]), ("DISCONNECTED", message))
+                self.assertEqual("account_list" in failure["diagnostic"], xbox_required)
+                self.assertNotIn(message, str(error.exception))
 
     async def test_switch_account_closes_old_bot_then_uses_new_credentials(self):
         player = self.player
@@ -277,6 +357,130 @@ class MCPSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await player.session_status())["last_end"], SessionEnd("local_close"))
 
 
+@unittest.skipUnless(find_spec("nethernet") and find_spec("aiohttp"), "requires local NetherNet HTTP transport")
+class MCPJoinDiagnosticTransportTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from aiortc import RTCIceGatherer
+
+        self.enterContext(patch.object(RTCIceGatherer, "getDefaultIceServers", return_value=[]))
+        self.enterContext(patch("aioice.ice.get_host_addresses", return_value=["127.0.0.1"]))
+
+    @unittest.skipUnless(find_spec("raknet"), "requires local RakNet transport")
+    async def test_raknet_dial_and_send_preserve_os_codes_and_distinct_stages(self):
+        player = MCPPlayer()
+        self.addAsyncCleanup(player.disconnect)
+        for phase, source, code in (("connection", "winerror", 10054), ("send", "errno", errno.EMSGSIZE)):
+            with self.subTest(phase=phase):
+                cause = OSError(errno.EMSGSIZE, "private adapter data")
+                if source == "winerror":
+                    cause.winerror = code
+                connection = SimpleNamespace(send=AsyncMock(), close=AsyncMock())
+                peer = SimpleNamespace(connect=AsyncMock(return_value=connection), close=AsyncMock())
+                failed_call = peer.connect if phase == "connection" else connection.send
+                failed_call.side_effect = cause
+                with (patch("endpilot.transport.raknet._create_peer", return_value=peer),
+                      self.assertRaisesRegex(RuntimeError, f"Transport {phase} failed over RakNet") as error):
+                    await player.connect("raknet://127.0.0.1:19132")
+                failure = (await player.session_status())["last_join_failure"]
+                self.assertIn(f"[{source}={code}]", failure["diagnostic"])
+                self.assertIn(failure["diagnostic"], str(error.exception))
+                self.assertNotIn("private adapter data", str(error.exception))
+
+    async def test_no_signaling_channel_preserves_http_status(self):
+        from aiohttp import web
+        from test_join_address import _listen
+
+        async def deny(_request):
+            return web.Response(status=403, text="private HTTP response")
+
+        player = MCPPlayer()
+        self.addAsyncCleanup(player.disconnect)
+        async with _listen([web.get("/fixture/v1/join", deny)]) as authority:
+            with self.assertRaisesRegex(RuntimeError, "NO_SIGNALING_CHANNEL.*HTTP 403") as error:
+                await player.connect(f"http://{authority}/fixture")
+        status = await player.session_status()
+        self.assertEqual(status["server"], f"http://{authority}")
+        failure = status["last_join_failure"]
+        self.assertEqual(failure["reason_name"], "NO_SIGNALING_CHANNEL")
+        self.assertIn("NetherNet HTTP signaling discovery failed (HTTP 403)", failure["diagnostic"])
+        self.assertIsNone(failure["message"])
+        self.assertNotIn("private HTTP response", str(error.exception))
+
+    async def test_bare_untrusted_tls_retains_https_and_does_not_downgrade(self):
+        from test_join_address import _listen, _untrusted_tls
+        from endpilot.transport.nethernet import _check_signaling_endpoint
+
+        player = MCPPlayer()
+        self.addAsyncCleanup(player.disconnect)
+        with TemporaryDirectory() as directory:
+            context = _untrusted_tls(Path(directory))
+            async with _listen([], ssl_context=context) as authority:
+                with (patch("endpilot.transport.nethernet._check_signaling_endpoint", wraps=_check_signaling_endpoint) as probe,
+                      patch("endpilot.transport.raknet.connect") as raknet,
+                      self.assertRaisesRegex(RuntimeError, "NetherNet HTTPS signaling discovery.*certificate") as error):
+                    await player.connect(authority)
+        probe.assert_awaited_once_with(f"https://{authority}")
+        raknet.assert_not_awaited()
+        failure = (await player.session_status())["last_join_failure"]
+        self.assertIn(failure["diagnostic"], str(error.exception))
+        self.assertNotIn("http://host:port", failure["diagnostic"])
+        self.assertIsNone(failure["message"])
+
+    async def test_https_signaling_preserves_tls_alert_and_http_guidance(self):
+        from test_join_address import _untrusted_tls
+
+        player = MCPPlayer()
+        self.addAsyncCleanup(player.disconnect)
+        with TemporaryDirectory() as directory, socket.create_server(("127.0.0.1", 0)) as listener:
+            context = _untrusted_tls(Path(directory))
+            context.maximum_version = ssl.TLSVersion.TLSv1_2
+            # The server's ECDSA certificate cannot use this RSA-only cipher.
+            context.set_ciphers("ECDHE-RSA-AES256-GCM-SHA384")
+            listener.settimeout(3)
+            authority = f"127.0.0.1:{listener.getsockname()[1]}"
+
+            def serve():
+                connection, _ = listener.accept()
+                with connection:
+                    connection.settimeout(3)
+                    with self.assertRaises(ssl.SSLError) as error:
+                        with context.wrap_socket(connection, server_side=True):
+                            self.fail("fixture accepted the mismatched TLS cipher")
+                    return error.exception.reason
+
+            server = asyncio.create_task(asyncio.to_thread(serve))
+            try:
+                with self.assertRaisesRegex(RuntimeError, "NetherNet HTTPS signaling discovery.*TLS handshake") as error:
+                    await player.connect(f"https://{authority}")
+            finally:
+                self.assertEqual(await server, "NO_SHARED_CIPHER")
+        failure = (await player.session_status())["last_join_failure"]
+        self.assertIn("[openssl_reason=SSLV3_ALERT_HANDSHAKE_FAILURE]", failure["diagnostic"])
+        self.assertIn("If the server operator confirms HTTP signaling", failure["diagnostic"])
+        self.assertIn(failure["diagnostic"], str(error.exception))
+
+    async def test_nethernet_identity_rejection_is_distinct_from_bedrock_login(self):
+        from nethernet import ConnectionFailed, SessionError
+        from test_join_address import JoinAddressTests
+
+        player = MCPPlayer()
+        self.addAsyncCleanup(player.disconnect)
+        refusal = ConnectionFailed(SessionError.IDENTITY_NOT_ALLOWED)
+        connection = JoinAddressTests._mock_connection()
+        connection._await_connected.side_effect = refusal
+        with (patch("endpilot.transport._nethernet_http._make_http_session", return_value=connection),
+              patch("endpilot.transport._nethernet_http._request_answer", return_value="v=0"),
+              patch("endpilot.transport.nethernet.PlayerSigner", return_value=Mock(sign=str)),
+              self.assertRaisesRegex(RuntimeError, "IDENTITY_NOT_ALLOWED") as error):
+            await player.connect("http://127.0.0.1:19132")
+        failure = (await player.session_status())["last_join_failure"]
+        self.assertEqual((failure["reason_name"], failure["message"]), ("IDENTITY_NOT_ALLOWED", None))
+        self.assertIn("NetherNet HTTP rejected the player identity", failure["diagnostic"])
+        self.assertIn("If the server requires Xbox authentication, use account_list", failure["diagnostic"])
+        self.assertIn(failure["diagnostic"], str(error.exception))
+        self.assertNotIn("Bedrock login", failure["diagnostic"])
+
+
 @unittest.skipUnless(find_spec("mcp") and find_spec("raknet"), "optional MCP and RakNet dependencies unavailable")
 class MCPSessionStdioTests(unittest.IsolatedAsyncioTestCase):
     async def test_transport_close_without_disconnect_packet_reports_reader_end(self):
@@ -362,6 +566,128 @@ class MCPStandaloneShutdownTests(unittest.IsolatedAsyncioTestCase):
                 except TimeoutError:
                     process.kill()
                     await process.communicate()
+
+    @unittest.skipUnless(all(find_spec(name) for name in ("nethernet", "aiohttp", "raknet")),
+                         "requires local NetherNet and RakNet transports")
+    async def test_join_address_diagnostics_and_xbox_retry_over_stdio(self):
+        from aiortc import RTCIceGatherer
+        from nethernet import serve_http
+
+        entry = f"import sys\nsys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n" + """
+import asyncio
+from unittest.mock import patch
+
+from aiortc import RTCIceGatherer
+from nethernet import PlayerSigner
+from raknet.asyncio import Peer
+from endpilot._mcp_accounts import _Account, _LegacyAccount
+from endpilot.mcp_server import _run_stdio
+from test_join import _online_identity
+
+identity = _online_identity()
+async def account_list(self) -> list[_Account | _LegacyAccount]:
+    return [{"xuid": identity._xuid, "gamertag": identity.name}]
+
+async def acquire(provider):
+    assert provider == identity._xuid
+    return identity
+
+dial = Peer.connect
+async def fast_dial(self, address):
+    return await dial(self, address, attempts=3, attempt_interval=0.05)
+
+with (patch.object(RTCIceGatherer, "getDefaultIceServers", return_value=[]),
+      patch("aioice.ice.get_host_addresses", return_value=["127.0.0.1"]),
+      patch.object(Peer, "connect", fast_dial),
+      patch("endpilot._mcp_accounts.MCPAccounts.account_list", account_list),
+      patch("endpilot._mcp_accounts.MCPAccounts.credential_provider", lambda self, bot, *, xuid: xuid),
+      patch("endpilot.bot.acquire_online_identity", acquire),
+      patch("endpilot.transport.nethernet._OnlinePlayerSigner",
+            lambda key, token, issuer: PlayerSigner(key, domain="self"))):
+    asyncio.run(_run_stdio())
+"""
+        protocol = Protocol(2225)
+        b = protocol.binding
+        offers, logins = [], []
+        denial = b.DisconnectPacket(
+            reason=b.DisconnectFailReason.NOT_AUTHENTICATED,
+            messages=b.DisconnectPacketMessages(
+                message="Sign in to Xbox to join this fixture.", filtered_message="private filtered text",
+            ),
+        )
+
+        async def validate_offer(_offer):
+            offers.append("http")
+
+        async def peer(connection):
+            async def receive():
+                raw, = read_batch(await connection.recv())
+                return protocol.decode(raw)
+
+            async def send(*packets):
+                await connection.send(write_batch(protocol.encode(packet) for packet in packets))
+
+            self.assertIsInstance(await receive(), b.RequestNetworkSettingsPacket)
+            await send(b.NetworkSettingsPacket(compression_algorithm=b.PacketCompressionAlgorithm.NONE))
+            login = await receive()
+            self.assertIsInstance(login, b.LoginPacket)
+            length = int.from_bytes(login.connection_request[:4], "little")
+            kind = json.loads(login.connection_request[4:4 + length])["AuthenticationType"]
+            logins.append(kind)
+            if kind == 2:
+                await send(denial)
+            else:
+                self.assertEqual(kind, 0)
+                await send(b.StartGamePacket(runtime_id=123, entity_id=123),
+                           b.PlayStatusPacket(status=b.PlayStatus.PLAYER_SPAWN))
+            async for _ in connection:
+                pass
+
+        with (patch.object(RTCIceGatherer, "getDefaultIceServers", return_value=[]),
+              patch("aioice.ice.get_host_addresses", return_value=["127.0.0.1"])):
+            async with asyncio.timeout(35), serve_http(peer, host="127.0.0.1", ice_servers=[],
+                                                       validate_offer=validate_offer) as server:
+                authority = f"127.0.0.1:{server.bound_port}"
+                # Reserve the peer's UDP address without opening a RakNet listener.
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                    udp.bind(("127.0.0.1", server.bound_port))
+                    async with self.host("-c", entry) as (process, call, send, _):
+                        tools = (await send("tools/list", {}, "tools"))["result"]["tools"]
+                        self.assertEqual(len(tools), 27)
+                        connect = next(tool for tool in tools if tool["name"] == "connect")
+                        for term in ("host:port", "[IPv6]:port", "https://host:port", "http://host:port",
+                                     "raknet://host:port", "does not identify"):
+                            self.assertIn(term, connect["description"])
+
+                        async def failure(url, *words):
+                            response = await call("connect", url=url, error=True)
+                            status = await call("session_status")
+                            self.assertEqual((status["state"], status["server"]), ("join_failed", url))
+                            row = status["last_join_failure"]
+                            self.assertIn(row["diagnostic"], response)
+                            for word in words:
+                                self.assertIn(word, row["diagnostic"])
+                            return row, response
+
+                        row, _ = await failure(f"raknet://{authority}", "Transport connection failed over RakNet")
+                        self.assertEqual((row["error_type"], row["reason_name"]),
+                                         ("ConnectError", "ID_CONNECTION_ATTEMPT_FAILED"))
+                        await failure(f"https://{authority}", "NetherNet HTTPS signaling discovery", "confirms HTTP signaling")
+                        self.assertEqual((offers, logins), ([], []))
+                        for url in (authority, f"http://{authority}"):
+                            row, error = await failure(url, "Bedrock login was refused over NetherNet HTTP",
+                                                       "account_list", "switch_account(xuid=...)", "connect(url=..., xuid=...)")
+                            self.assertEqual((row["reason_name"], row["message"]),
+                                             ("NOT_AUTHENTICATED", denial.messages.message))
+                            self.assertNotIn("private filtered text", error)
+                        self.assertEqual((offers, logins), (["http", "http"], [2, 2]))
+                        account, = (await call("account_list"))["result"]
+                        joined = await call("switch_account", xuid=account["xuid"])
+                        self.assertEqual(joined, {"name": account["gamertag"], "player_id": 123})
+                        self.assertEqual((await call("session_status"))["xuid"], account["xuid"])
+                        self.assertEqual((offers, logins), (["http", "http", "http"], [2, 2, 0]))
+                        self.assertEqual(await call("shutdown"), {"shutdown": True})
+                        self.assertEqual(await asyncio.wait_for(process.wait(), 8), 0)
 
     @unittest.skipUnless(find_spec("raknet"), "optional RakNet dependency unavailable")
     async def test_shutdown_flushes_reply_with_stdin_open_and_drains_worker_and_player(self):

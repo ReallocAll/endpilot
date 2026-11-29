@@ -14,7 +14,7 @@ from ._cli_terminal import (
     _can_read_terminal, _device_terminal, _print_remember_notice, _print_status, _show_device_code, _write_notice,
 )
 from ._join_address import _parse_join_address
-from ._join_failure import _symbol_code
+from ._join_failure import _join_failure_code
 from .skin import _SkinModel
 
 
@@ -98,13 +98,8 @@ def _join_failure_message(error: BaseException) -> str | None:
         "timeout": "timed out",
         "os_error": "reported an OS error",
     }.get(details.reason, "failed")
-    code: int | str | None = None
-    source = details.code_source
-    if source in ("verify_code", "errno", "winerror", "http_status") and type(details.code) is int:
-        code = details.code
-    elif source in ("openssl_reason", "raknet_result", "nethernet_session_error"):
-        code = _symbol_code(details.code)
-    suffix = f" [{source}={code}]" if code is not None else ""
+    code = _join_failure_code(details)
+    suffix = f" [{code}]" if code is not None else ""
     return f"{transport} {reason} during {stage}{suffix}."
 
 
