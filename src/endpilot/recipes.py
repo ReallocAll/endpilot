@@ -13,8 +13,9 @@ from typing import TYPE_CHECKING, Literal
 
 from .compression import PacketConnection
 from .inventory import (
-    HeldItemStack, _MAIN_INVENTORY_SIZE, _PLAYER_CONTAINERS, _CraftingGridEndpoint, _InventoryMoveNotSubmitted,
-    _correct_observed_item, _exchange_receipt, _response_item, _stack_snapshot, _valid_transfer_stack,
+    HeldItemStack, _CURSOR_CONTAINER, _MAIN_INVENTORY_SIZE, _PLAYER_CONTAINERS, _CraftingGridEndpoint,
+    _InventoryMoveNotSubmitted, _correct_observed_item, _exchange_receipt, _response_item, _single_cursor_receipt,
+    _stack_snapshot, _valid_transfer_stack,
 )
 
 if TYPE_CHECKING:
@@ -127,7 +128,7 @@ def _observed_empty(item):
     return item is not None and not (item.id or item.stack_size or item.net_id_variant)
 
 
-def _craft_result_actions(binding, recipe, times, destinations, request_id, slot_info):
+def _craft_result_actions(binding, recipe, times, destinations, request_id, slot_info, *, to_cursor=False):
     cereal = binding.ItemStackRequestCereal
     output_descriptors = {}
     results, placements = [], []
@@ -143,7 +144,7 @@ def _craft_result_actions(binding, recipe, times, destinations, request_id, slot
             item_descriptor=cereal.ItemNameDescriptorData(full_name=output.name or "", aux_value=output.aux_value),
             stack_size=output.count, block_runtime_id=runtime_id, user_data_buffer=output.user_data_buffer,
         ))
-        container = "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
+        container = _CURSOR_CONTAINER if to_cursor else "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
         if multiple:
             placements.append(cereal.CreateActionData(results_index=result_index))
             container = "HOTBAR_CONTAINER" if slot < 9 else "INVENTORY_CONTAINER"
@@ -1526,6 +1527,157 @@ class Recipes:
         return await inventory._request_item_stack(
             request, apply_multiple, timeout=timeout, queued=_queued,
             _endpoints=frozenset(protected_endpoints | reserved_grid), _at_write=at_write,
+        )
+
+    def _cursor_craft_consumes(self, recipe, grid, layout, width):
+        materials = {slot: (self.item_names.get(int(stack.id)), int(stack.aux_value)) for slot, stack in grid.items()}
+        if recipe.kind == "shaped_recipes":
+            positions = [divmod(slot - layout.start, width) for slot in grid]
+            top = min(row for row, _ in positions)
+            left = min(column for _, column in positions)
+            if top + recipe.height > width or left + recipe.width > width:
+                return None
+            ingredients = {}
+            for index, ingredient in enumerate(recipe.shape):
+                if ingredient is not None:
+                    row, column = divmod(index, recipe.width)
+                    ingredients[layout.start + (top + row) * width + left + column] = ingredient
+            if ingredients.keys() != grid.keys():
+                return None
+            for slot, ingredient in ingredients.items():
+                name, aux = materials[slot]
+                names = (self._tag_members.get(ingredient.tag, ()) if ingredient.tag is not None
+                         else (ingredient._item_name,))
+                if (name is None or name not in names or ingredient.aux_value not in (_ANY_AUX_VALUE, aux)
+                        or grid[slot].stack_size < ingredient.count):
+                    return None
+            return {slot: ingredient.count for slot, ingredient in ingredients.items()}
+
+        if len(grid) != len(recipe.ingredients) or any(ingredient.count != 1 for ingredient in recipe.ingredients):
+            return None
+        # A shapeless ingredient occupies one distinct observed cell, even if
+        # a cell holds a stack that could supply multiple ingredients by count.
+        positions = Counter({(name, aux, slot): 1 for slot, (name, aux) in materials.items() if name is not None})
+        if self._allocate_materials(recipe, positions, 1) is None:
+            return None
+        return dict.fromkeys(grid, 1)
+
+    async def craft_grid_to_cursor(self, recipe_id: str | int, *, timeout: float = 15):
+        recipe = self.get(recipe_id)
+        if recipe is None:
+            raise KeyError(f"the server sent no recipe {recipe_id!r}")
+        window = self._sync_grid_window()
+        layout = self._grid_layout(window)
+        inventory = self.inventory
+        if layout is None or inventory is None or inventory._cursor_window is not window:
+            raise RuntimeError("open a personal inventory screen or workbench before crafting to the cursor")
+        personal = layout == _PERSONAL_GRID_SLOTS
+        width = 2 if personal else 3
+        if (len(recipe.results) != 1 or recipe.kind not in ("shaped_recipes", "shapeless_recipes")
+                or not _fits_crafting_grid(recipe, width)):
+            raise ValueError("crafting to the cursor requires a supported single-result recipe for the active grid")
+        output, = recipe.results
+        if not output.item_id or not output.name or not 1 <= output.count <= 255:
+            raise ValueError("the crafting result requires a known item and valid count")
+        cursor = inventory._cursor_item
+        if not _observed_empty(cursor):
+            raise ValueError("the cursor must be confirmed empty")
+        grid = {slot: self._known_grid_slot(window, slot) for slot in layout}
+        if not all(_valid_transfer_stack(item) for item in grid.values()):
+            raise ValueError("all crafting grid slots must be confirmed")
+        inputs = {slot: item for slot, item in grid.items() if item.id}
+        if not inputs:
+            raise ValueError("no observed crafting ingredients in the active grid")
+        consumes = self._cursor_craft_consumes(recipe, inputs, layout, width)
+        if consumes is None:
+            raise ValueError("observed crafting ingredients do not match the recipe")
+
+        b = self.packets.protocol.binding
+        cereal = b.ItemStackRequestCereal
+        request_id = inventory._allocate_request_id()
+
+        def slot_info(name, slot, net_id):
+            return cereal.SlotInfoData(full_container_name=b.FullContainerName(name=b.ContainerEnumName[name]),
+                                       slot=slot, net_id_variant=net_id)
+
+        output_descriptors, results, placements = _craft_result_actions(
+            b, recipe, 1, {0: cursor}, request_id, slot_info, to_cursor=True,
+        )
+        grid_container = "CRAFTING_INPUT_CONTAINER"
+        actions = [cereal.CraftRecipeActionData(recipe_net_id=recipe.net_id, num_crafts=1), results]
+        actions.extend(cereal.ConsumeActionData(
+            amount=amount, source=slot_info(grid_container, slot, int(inputs[slot].net_id_variant)),
+        ) for slot, amount in sorted(consumes.items()))
+        request = b.ItemStackRequestPacketData.RequestData(
+            client_request_id=b.ItemStackRequestId(raw_id=request_id), actions=actions + placements,
+            strings_to_filter=[], strings_to_filter_origin=b.TextProcessingEventOrigin.UNKNOWN,
+        )
+        cursor_endpoint = (id(window), 0)
+        grid_endpoints = {slot: _CraftingGridEndpoint(id(window), slot, personal=personal) for slot in layout}
+        endpoints = frozenset((cursor_endpoint, *grid_endpoints.values()))
+        originals = {cursor_endpoint: _stack_snapshot(cursor)}
+        originals.update((grid_endpoints[slot], _stack_snapshot(item)) for slot, item in inputs.items())
+        expected_grid = {slot: self._grid_state(slot) for slot in layout}
+        newer = set()
+        mode = self._game_mode_generation
+        generation = None if mode is None else mode()
+
+        def current_window():
+            return (self._sync_grid_window() is window and inventory._cursor_window is window
+                    and not self.containers._window_close_requested and (mode is None or mode() is generation))
+
+        def at_write():
+            if not current_window():
+                raise RuntimeError("the crafting window or game mode changed before submission")
+            self._require_grid_state(window, expected_grid)
+            if any(self._known_grid_slot(window, slot) is None for slot in layout):
+                raise RuntimeError("crafting inputs are no longer confirmed")
+            if self.get(recipe_id) != recipe or self._cursor_craft_consumes(recipe, inputs, layout, width) != consumes:
+                raise RuntimeError("the crafting recipe or item registry changed before submission")
+            if not _observed_empty(inventory._cursor_item):
+                raise RuntimeError("the cursor is no longer confirmed empty")
+            owner = inventory._pending_requests[request_id]
+            if inventory._has_submitted_request(endpoints, except_request=owner):
+                raise RuntimeError("the crafting grid or cursor has a pending item-stack request")
+            inventory._cursor_item = None
+            for slot in inputs:
+                self._invalidate_grid_slot(slot)
+
+        def observe(endpoint, item):
+            if endpoint in originals and _stack_snapshot(item) != originals[endpoint]:
+                newer.add(endpoint)
+
+        def retire_repeated():
+            if not current_window():
+                return
+            inventory._retire_repeated_cursor(window, originals[cursor_endpoint])
+            for slot, item in inputs.items():
+                if _stack_snapshot(self._grid_slots.get(slot)) == _stack_snapshot(item):
+                    self._invalidate_grid_slot(slot)
+
+        def apply(reply):
+            if not current_window() or reply.result.name != "SUCCESS":
+                return
+            # A late verdict can disprove a repeated pre-request report. It
+            # cannot replace a newer independent description or a new window.
+            retire_repeated()
+            for slot, amount in consumes.items():
+                if grid_endpoints[slot] in newer:
+                    continue
+                row = _exchange_receipt(reply, (grid_container,), slot)
+                item = inputs[slot]
+                if row is not None and row.amount == item.stack_size - amount:
+                    updated = _correct_observed_item(b, item, row)
+                    if updated is not None:
+                        self._set_grid_slot(slot, updated)
+
+            row = _single_cursor_receipt(reply)
+            if cursor_endpoint not in newer and row is not None and row.amount == output.count:
+                inventory._cursor_item = _response_item(b, cursor, output_descriptors[0], row)
+
+        return await inventory._request_item_stack(
+            request, apply, timeout=timeout, _endpoints=endpoints, _at_write=at_write, _exclusive_exchange=True,
+            _on_slot_observed=observe, _on_failed_submission=retire_repeated,
         )
 
     def close(self) -> None:

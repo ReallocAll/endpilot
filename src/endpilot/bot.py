@@ -1369,6 +1369,18 @@ class Bot:
                                               additional_destination_slots=additional_destination_slots,
                                               times=times, timeout=timeout)
 
+    async def craft_recipe_grid_to_cursor(self, recipe_id: str | int, *, timeout: float = 15):
+        """Craft one single-result recipe from observed inputs into the empty cursor.
+
+        The personal inventory or workbench must be open in Survival. Return
+        the matching BDS item-stack verdict.
+        """
+        if self._recipes is None:
+            raise RuntimeError("player has not joined")
+        if self.game_mode != GameType.SURVIVAL:
+            raise RuntimeError("crafting to the cursor requires Survival mode")
+        return await self._recipes.craft_grid_to_cursor(recipe_id, timeout=timeout)
+
     @property
     def player_id(self) -> int:
         if self._session is None or self._session.player_id is None:

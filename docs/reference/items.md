@@ -618,6 +618,21 @@ verdict = await bot.craft_recipe_grid(
 )
 ```
 
+To craft one result stack directly into the empty cursor in Survival, open
+the personal inventory or a workbench and stage the announced ingredients in
+the active grid. If the grid or cursor is unknown, call
+`await bot.refresh_personal_inventory()` while the same window is open. For
+example, with an oak log staged in personal grid slot 28 or workbench slot 32:
+
+```python
+verdict = await bot.craft_recipe_grid_to_cursor("minecraft:oak_planks")
+```
+
+The call requires one ordinary shaped or shapeless result, a confirmed matching
+grid, and an empty observed cursor. It returns the matching BDS verdict. A
+rejected or incomplete verdict can leave affected slots awaiting fresh server
+observations.
+
 To undo part of a manually staged grid without closing the screen, use
 `await bot.return_crafting_ingredient(32, 9, amount=1)`. This returns one
 item from workbench grid slot 32 to main inventory slot 9 if BDS accepts the

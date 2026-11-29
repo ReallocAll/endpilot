@@ -218,6 +218,176 @@ class CraftingSlotInterleaveTests(unittest.IsolatedAsyncioTestCase):
         stacks = (slots[index] for index in indices)
         return tuple((stack.id, stack.stack_size, stack.net_id_variant) for stack in stacks)
 
+    async def observe_cursor_craft(self, kind="INVENTORY", *, grid_count=1, cursor=None, missing_ui=False):
+        b = self.b
+        slot = 28 if kind == "INVENTORY" else 32
+        ui = [self.item()] * (31 if missing_ui else 41)
+        ui[0] = self.item() if cursor is None else cursor
+        ui[slot] = self.item(grid_count, 53 if grid_count else None, item_id=1 if grid_count else 0)
+        await self.deliver(
+            b.SetPlayerGameTypePacket(player_game_type=b.GameType.SURVIVAL),
+            b.ItemRegistryPacket(items=[b.ItemData(id=1, name="minecraft:oak_log"),
+                                        b.ItemData(id=2, name="minecraft:oak_planks")]),
+            b.CraftingDataPacket(shapeless_recipes=[b.ShapelessRecipePayload(
+                recipe_id="minecraft:oak_planks", net_id=19, tag="crafting_table",
+                ingredients=[b.SerializedRecipeIngredient(descriptor={"name": "minecraft:oak_log"}, stack_size=1)],
+                results=[b.SerializedNetworkItemInstanceDescriptor(id=2, stack_size=4)],
+            )]),
+            self.open_packet(kind),
+            self.content(self.item(3, 62), *([self.item()] * 35), inventory_id=b.ContainerID.INVENTORY),
+            self.content(*ui, inventory_id=b.ContainerID.PLAYER_ONLY_UI),
+        )
+        return slot
+
+    async def test_craft_to_cursor_in_both_windows_uses_only_the_grid_and_cursor(self):
+        for kind, count in (("INVENTORY", 1), ("WORKBENCH", 2)):
+            with self.subTest(window=kind):
+                slot = await self.observe_cursor_craft(kind, grid_count=count)
+                inventory = self.bot._inventory
+                main = self.carried_stacks(*range(36))
+                pending, request = await self.submit(self.bot.craft_recipe_grid_to_cursor(19))
+                craft, results, consume, place = request.actions
+                self.assertEqual((craft.recipe_net_id, craft.num_crafts, results.craft_results[0].stack_size), (19, 1, 4))
+                self.assertEqual((consume.source.full_container_name.name.name, consume.source.slot,
+                                  consume.source.net_id_variant, consume.amount), ("CRAFTING_INPUT_CONTAINER", slot, 53, 1))
+                self.assertEqual((place.source.full_container_name.name.name, place.source.slot,
+                                  place.source.net_id_variant), ("CREATED_OUTPUT_CONTAINER", 50, request.client_request_id.raw_id))
+                self.assertEqual((place.destination.full_container_name.name.name, place.destination.slot,
+                                  place.destination.net_id_variant, place.amount), ("CURSOR_CONTAINER", 0, 0, 4))
+                await self.deliver(self.b.ItemStackResponsePacket(responses=[self.response(
+                    request, ("CRAFTING_INPUT_CONTAINER", slot, count - 1, 53 if count == 2 else None),
+                    ("CURSOR_CONTAINER", 0, 4, 54),
+                )]))
+                self.assertEqual((await pending).result.name, "SUCCESS")
+                self.assertEqual(self.carried_stacks(*range(36)), main)
+                self.assertEqual(self.bot.crafting_slots[slot].count, count - 1)
+                self.assertEqual((inventory._cursor_item.id, inventory._cursor_item.stack_size,
+                                  inventory._cursor_item.net_id_variant), (2, 4, 54))
+
+    async def test_craft_to_cursor_rejects_unconfirmed_or_ineligible_staging_without_sending(self):
+        b = self.b
+        ui = b.ContainerID.PLAYER_ONLY_UI
+        operation = self.bot.craft_recipe_grid_to_cursor
+        for setup, changes, error in (
+            ({"cursor": self.item(1, 59)}, (), "cursor must be confirmed empty"),
+            ({}, (self.open_packet("INVENTORY"),), "cursor must be confirmed empty"),
+            ({"grid_count": 0}, (), "no observed crafting ingredients"),
+            ({"missing_ui": True}, (), "all crafting grid slots must be confirmed"),
+            ({}, (self.slot(28, self.item(1, 59, item_id=2), inventory_id=ui),), "do not match"),
+            ({}, (self.slot(29, self.item(1, 59, item_id=1), inventory_id=ui),), "do not match"),
+        ):
+            with self.subTest(error=error):
+                await self.observe_cursor_craft(**setup)
+                if changes:
+                    await self.deliver(*changes)
+                sent = list(self.wire.sent)
+                with self.assertRaisesRegex(ValueError, error):
+                    await operation(19)
+                self.assertEqual(self.wire.sent, sent)
+        await self.stage_two_result_recipe()
+        sent = list(self.wire.sent)
+        with self.assertRaisesRegex(ValueError, "single-result recipe"):
+            await operation(3415)
+        self.assertEqual(self.wire.sent, sent)
+
+    async def test_craft_to_cursor_rechecks_window_and_cursor_when_sending(self):
+        b = self.b
+        for change, message in (
+            (self.open_packet("WORKBENCH"), "window or game mode changed"),
+            (b.SetPlayerGameTypePacket(player_game_type=b.GameType.CREATIVE), "window or game mode changed"),
+            (self.slot(0, self.item(1, 59), inventory_id=b.ContainerID.PLAYER_ONLY_UI), "no longer confirmed empty"),
+            (self.slot(33, self.item(1, 59, item_id=1), inventory_id=b.ContainerID.PLAYER_ONLY_UI), "inputs changed"),
+        ):
+            with self.subTest(change=type(change).__name__):
+                await self.observe_cursor_craft("WORKBENCH")
+                sent = list(self.wire.sent)
+                waiting, release = asyncio.Event(), asyncio.Event()
+                send = self.bot.packets.send
+
+                async def stall_request(packet, **kwargs):
+                    waiting.set()
+                    await release.wait()
+                    await send(packet, **kwargs)
+
+                with patch.object(self.bot.packets, "send", new=stall_request):
+                    task = asyncio.create_task(self.bot.craft_recipe_grid_to_cursor(19))
+                    try:
+                        await asyncio.wait_for(waiting.wait(), 1)
+                        await self.deliver(change)
+                    finally:
+                        release.set()
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        await task
+                self.assertEqual(self.wire.sent, sent)
+
+    async def test_craft_to_cursor_keeps_pending_endpoints_and_does_not_guess_a_partial_result(self):
+        b = self.b
+        ui = b.ContainerID.PLAYER_ONLY_UI
+        slot = await self.observe_cursor_craft()
+        pending, request = await self.submit(self.bot.craft_recipe_grid_to_cursor(19))
+        await self.deliver(self.slot(0, self.item(), inventory_id=ui),
+                           self.slot(slot, self.item(1, 53, item_id=1), inventory_id=ui))
+        sent = list(self.wire.sent)
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed|pending"):
+            await self.bot.craft_recipe_grid_to_cursor(19)
+        self.assertEqual(self.wire.sent, sent)
+
+        await self.deliver(b.ItemStackResponsePacket(responses=[self.response(request, ("CURSOR_CONTAINER", 0, 4, 54))]))
+        self.assertEqual((await pending).result.name, "SUCCESS")
+        self.assertEqual(self.bot._inventory._cursor_item.stack_size, 4)
+        self.assertIsNone(self.bot._recipes._known_grid_slot(self.bot.open_window, slot))
+
+    async def test_craft_to_cursor_rejects_a_pending_click_even_after_an_empty_cursor_report(self):
+        b = self.b
+        await self.observe_cursor_craft()
+        pending, request = await self.submit(self.bot.click_window_slot(0))
+        await self.deliver(self.slot(0, self.item(), inventory_id=b.ContainerID.PLAYER_ONLY_UI))
+        sent = list(self.wire.sent)
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed|pending"):
+            await self.bot.craft_recipe_grid_to_cursor(19)
+        self.assertEqual(self.wire.sent, sent)
+        rejection = self.response(request)
+        rejection.result = b.ItemStackNetResult.ERROR
+        await self.deliver(b.ItemStackResponsePacket(responses=[rejection]))
+        self.assertEqual((await pending).result.name, "ERROR")
+
+    async def test_craft_to_cursor_requires_an_exact_output_receipt_and_preserves_rejections(self):
+        b = self.b
+        for status in (b.ItemStackNetResult.SUCCESS, b.ItemStackNetResult.ERROR):
+            with self.subTest(status=status.name):
+                slot = await self.observe_cursor_craft()
+                pending, request = await self.submit(self.bot.craft_recipe_grid_to_cursor(19))
+                response = self.response(request, ("CRAFTING_INPUT_CONTAINER", slot, 0, None),
+                                         ("CURSOR_CONTAINER", 0, 3, 54))
+                response.result = status
+                await self.deliver(b.ItemStackResponsePacket(responses=[response]))
+                self.assertEqual((await pending).result, status)
+                self.assertIsNone(self.bot._inventory._cursor_item)
+                item = self.bot._recipes._known_grid_slot(self.bot.open_window, slot)
+                if status == b.ItemStackNetResult.SUCCESS:
+                    self.assertEqual(item.stack_size, 0)
+                else:
+                    self.assertIsNone(item)
+
+    async def test_craft_to_cursor_late_result_keeps_new_window_and_new_slot_reports(self):
+        b = self.b
+        ui = b.ContainerID.PLAYER_ONLY_UI
+        for reopen in (False, True):
+            with self.subTest(reopen=reopen):
+                slot = await self.observe_cursor_craft()
+                pending, request = await self.submit(self.bot.craft_recipe_grid_to_cursor(19))
+                if reopen:
+                    await self.deliver(self.open_packet("INVENTORY"))
+                await self.deliver(self.slot(0, self.item(5, 64, item_id=17), inventory_id=ui),
+                                   self.slot(slot, self.item(3, 63, item_id=1), inventory_id=ui),
+                                   b.ItemStackResponsePacket(responses=[self.response(
+                                       request, ("CRAFTING_INPUT_CONTAINER", slot, 0, None),
+                                       ("CURSOR_CONTAINER", 0, 4, 54),
+                                   )]))
+                self.assertEqual((await pending).result.name, "SUCCESS")
+                self.assertEqual(self.bot._inventory._cursor_item.net_id_variant, 64)
+                self.assertEqual(self.bot.crafting_slots[slot].net_id, 63)
+
     async def test_workbench_craft_preserves_an_unrelated_inventory_slot_update(self):
         b = self.b
         player = b.ContainerID.INVENTORY
