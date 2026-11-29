@@ -3122,7 +3122,7 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
 
         for item, count, slot, custom in (
             (IRON_CHEST, 1, 0, None), (IRON_HELMET, 2, 0, None),
-            (IRON_CHEST, 1, 1, "custom:iron_chestplate"), (IRON_CHEST, 1, 1, "minecraft:elytra"),
+            (IRON_CHEST, 1, 1, "custom:iron_chestplate"),
         ):
             with self.subTest(item=item, count=count, custom=custom):
                 self.armor(slot)
@@ -3141,6 +3141,86 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
             await self.bot.click_window_slot(0, area="armor")
         self.assertEqual(self.outgoing(), [])
         self.assertEqual(self.bot.inventory_slots[0].id, ranges.PAPER)
+
+    async def test_special_wearable_click_moves_one_item_between_its_armor_slot_and_cursor(self):
+        self.game_mode("SURVIVAL")
+        pending = self.hold_requests()
+        for item, name, slot, wrong, ordinary in (
+            (574, "minecraft:elytra", 1, 0, IRON_CHEST),
+            (-155, "minecraft:carved_pumpkin", 0, 1, IRON_HELMET),
+        ):
+            with self.subTest(item=name):
+                self.open_window("INVENTORY", width=None)
+                self.bot._session.item_registry = ItemRegistrySnapshot({
+                    item: name, IRON_HELMET: "minecraft:iron_helmet", IRON_CHEST: "minecraft:iron_chestplate",
+                })
+                self.armor(wrong)
+                self.armor(slot)
+                self.cursor(item, 1, 7)
+                click = self.bot.click_window_slot
+                before = len(self.outgoing())
+                for button in ("left", "right"):
+                    with self.assertRaisesRegex(ValueError, "matching the selected slot"):
+                        await click(wrong, area="armor", button=button)
+                    self.armor(slot, ordinary, 1, 8)
+                    with self.assertRaisesRegex(ValueError, "matching the selected slot"):
+                        await click(slot, area="armor", button=button)
+                    self.armor(slot, item, 1, 8)
+                    with self.assertRaisesRegex(ValueError, "matching the selected slot"):
+                        await click(slot, area="armor", button=button)
+                    self.armor(slot)
+                self.cursor(item, 2, 7)
+                with self.assertRaisesRegex(ValueError, "matching the selected slot"):
+                    await click(slot, area="armor", button="right")
+                self.cursor(item, 1, 7)
+                self.game_mode("CREATIVE")
+                with self.assertRaisesRegex(RuntimeError, "survival mode"):
+                    await click(slot, area="armor")
+                self.game_mode("SURVIVAL")
+                self.armor(slot)
+                self.cursor(item, 1, 7)
+                self.assertEqual(len(self.outgoing()), before)
+
+                placing = self.start(click(slot, area="armor", button="left"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                action, = request.actions
+                self.assertIsInstance(action, self.b.ItemStackRequestCereal.PlaceActionData)
+                self.assertEqual((action.amount, self.address(action.source), self.address(action.destination)),
+                                 (1, (CURSOR, 0, 7), (ARMOR, slot, 0)))
+                self.reply(request, [(CURSOR, 0, 0, None), (ARMOR, slot, 1, 7)])
+                self.assertEqual((await placing).result.name, "SUCCESS")
+                self.assertEqual(self.bot.armor_slots[slot].id, item)
+
+                taking = self.start(click(slot, area="armor", button="right"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                action, = request.actions
+                self.assertIsInstance(action, self.b.ItemStackRequestCereal.TakeActionData)
+                self.assertEqual((action.amount, self.address(action.source), self.address(action.destination)),
+                                 (1, (ARMOR, slot, 7), (CURSOR, 0, 0)))
+                self.reply(request, [(ARMOR, slot, 0, None), (CURSOR, 0, 1, 7)])
+                self.assertEqual((await taking).result.name, "SUCCESS")
+                self.assertEqual(self.bot.armor_slots[slot].id, 0)
+                self.assertEqual(self.bot._inventory._cursor_item.id, item)
+
+    async def test_special_wearable_click_rechecks_registry_before_sending(self):
+        self.addCleanup(self.stream.subscribe_raw(self.bot._session._on_item_registry))
+        self.game_mode("SURVIVAL")
+        self.open_window("INVENTORY", width=None)
+        self.emit(self.b.ItemRegistryPacket(items=[self.b.ItemData(id=574, name="minecraft:elytra")]))
+        self.armor(1)
+        self.cursor(574, 1, 7)
+        send = self.stream.send
+
+        async def change_registry(packet, **kwargs):
+            self.emit(self.b.ItemRegistryPacket(items=[self.b.ItemData(id=574, name="minecraft:paper")]))
+            await send(packet, **kwargs)
+
+        with patch.object(self.stream, "send", change_registry):
+            with self.assertRaisesRegex(RuntimeError, "armor item registry changed"):
+                await self.bot.click_window_slot(1, area="armor", timeout=1)
+        self.assertEqual(self.outgoing(), [])
+        self.assertEqual(self.bot._inventory._cursor_item.net_id_variant, 7)
+        self.assertEqual(self.bot.armor_slots[1].id, 0)
 
     async def test_armor_click_confirms_a_whole_move_and_preserves_authoritative_reports(self):
         self.addCleanup(self.stream.subscribe_raw(self.bot._session._on_item_registry))

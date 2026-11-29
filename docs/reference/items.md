@@ -356,6 +356,10 @@ Clicking an occupied slot with a different armor item for the same body slot
 swaps the two items. A piece for another body slot fails before sending a
 request. Refresh the personal inventory to get current descriptions.
 
+Either button also moves a single elytra between the cursor and chest slot
+`1`, or a single carved pumpkin between the cursor and head slot `0`. The
+destination must be observed empty in the same survival inventory window.
+
 Use `await bot.click_window_slot(0, area="offhand")` in your own open
 protocol 2225 survival inventory. Slot `0` selects the offhand. The click
 uses the observed offhand and the current window's cursor, so it can move

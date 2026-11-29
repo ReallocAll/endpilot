@@ -38,6 +38,7 @@ _UTILITY_BLOCK_LAYOUTS = {
 _PLAYER_SIZE = 36
 _MAX_STEP = 255
 _BREWING_CURSOR_MATERIALS = {_BREWING_INPUT: "minecraft:nether_wart", _BREWING_FUEL: "minecraft:blaze_powder"}
+_SPECIAL_WEARABLE_ARMOR_SLOTS = {"minecraft:carved_pumpkin": 0, "minecraft:elytra": 1}
 
 # Inputs of the protocol 2225 vanilla r26_u6 smoker and blast_furnace recipes.
 _SPECIALIZED_FURNACE_INPUTS = {
@@ -383,8 +384,9 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
             return tuple(None if registry is None else registry.name_for_id(item.id) for item in occupied)
 
         names = armor_names()
-        if any(item.stack_size != 1 or not _normal_armor_fits_slot(name, slot)
-               for item, name in zip(occupied, names, strict=True)):
+        special_move = len(occupied) == 1 and _SPECIAL_WEARABLE_ARMOR_SLOTS.get(names[0]) == slot
+        if (any(item.stack_size != 1 for item in occupied)
+                or (not special_move and any(not _normal_armor_fits_slot(name, slot) for name in names))):
             raise ValueError("clicking armor requires single pieces of ordinary armor matching the selected slot")
 
         def check_armor_names():
