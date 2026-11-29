@@ -77,15 +77,23 @@ class BlockRaycastTests(unittest.IsolatedAsyncioTestCase):
         x, y, z = position
         self.deliver(self.b.MovePlayerPacket(player_id=7, pos=self.b.Vec3(x=x, y=y, z=z)))
 
-    def air_section(self):
+    def air_section(self, section=(-1, 13, -1)):
         b = self.b
+        x, y, z = section
         self.deliver(b.SubChunkPacket(
-            dimension_type=0, center_pos=b.SubChunkPos(x=-1, y=13, z=-1),
+            dimension_type=0, center_pos=b.SubChunkPos(x=x, y=y, z=z),
             sub_chunk_data=[b.SubChunkPacket.SubChunkPacketData(
                 sub_chunk_pos_offset=b.SubChunkPacket.SubChunkPosOffset(x=0, y=0, z=0),
                 result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR,
             )],
         ))
+
+    def air_near(self, position):
+        x, y, z = position
+        for sx in range((x - 6) >> 4, ((x + 6) >> 4) + 1):
+            for sy in range((y - 6) >> 4, ((y + 6) >> 4) + 1):
+                for sz in range((z - 6) >> 4, ((z + 6) >> 4) + 1):
+                    self.air_section((sx, sy, sz))
 
     def update(self, position, runtime_id):
         x, y, z = position
@@ -134,6 +142,67 @@ class BlockRaycastTests(unittest.IsolatedAsyncioTestCase):
 
                     self.move((-14.5, 221.96, -8.5))
                     self.assertEqual(self.bot.raycast_block_towards((-11.5, 221.96, -8.5)).status, "miss")
+
+    async def test_thin_bamboo_float32_edge_and_scope_in_both_id_modes(self):
+        position, wall = (-17, 0, -16), (-17, 0, -15)
+        # Adjacent world float32 inputs at the stock BDS north-face edges.
+        lanes = (-16.683334350585938, -16.683332443237305, -16.558332443237305, -16.558330535888672)
+        for hashed, bamboo, stone, other_bamboo in (
+            (True, 1993764742, 2150698529, (494219781, 3505466069, 331964203)),
+            (False, 7074, 3317, (7075, 7076, 7080)),
+        ):
+            with self.subTest(hashed=hashed):
+                self.blocks.hashed_runtime_ids = hashed
+                self.air_near(position)
+                self.update(position, bamboo)
+                self.update(wall, stone)
+                for lane, front in zip(lanes, (False, True, True, False), strict=True):
+                    self.move((lane, .5, -17))
+                    point = (lane, .5, -15)
+                    await self.bot.look_at(point)
+                    relative_z = .6833333969116211 if front else 0.
+                    expected = BlockRaycastResult("hit", 0, position if front else wall, 2,
+                                                  (lane + 17, .5, relative_z), 1 + relative_z if front else 2.)
+                    self.assertEqual(self.bot.raycast_block_towards(point), expected)
+                    self.assertEqual(self.bot.raycast_block(), expected)
+
+                self.assertIsNone(self.bot.observed_block_collision_boxes(position))
+                self.assertEqual(self.bot.mining_face(position).status, "unknown")
+                self.assertEqual(self.bot.find_block("bamboo", center=position, radius=0).matches[0].position, position)
+                self.move((lanes[1], .5, -17))
+                point = (lanes[1], .5, -15)
+                self.blocks._custom_blocks = True
+                try:
+                    self.assertEqual(self.bot.raycast_block_towards(point).status, "unknown")
+                finally:
+                    self.blocks._custom_blocks = False
+                for runtime_id in other_bamboo:
+                    self.update(position, runtime_id)
+                    self.assertEqual(self.bot.raycast_block_towards(point), BlockRaycastResult("unknown", 0, position))
+                self.update(position, bamboo)
+                self.assertEqual(self.bot.raycast_block_towards(point).position, position)
+                self.deliver(self.b.ChangeDimensionPacket(dimension_id=1))
+                self.assertEqual(self.bot.raycast_block_towards(point), BlockRaycastResult("unknown", 1))
+                self.deliver(self.b.ChangeDimensionPacket(dimension_id=0))
+
+    async def test_thin_bamboo_vertical_translation_and_collapsed_large_world_box(self):
+        position = (16, -61, 31)
+        self.air_near(position)
+        self.update(position, 1993764742)
+        # The stock downward center ray for (16, 0, 31), translated vertically.
+        x, _, z = 16.612499237060547, 0., 31.8125
+        self.move((x, -59., z))
+        self.assertEqual(self.bot.raycast_block_towards((x, -61., z)), BlockRaycastResult(
+            "hit", 0, position, 1, (.6124992370605469, 1., .8125), 1.,
+        ))
+
+        # Here world float32 spacing is two blocks. The two X bounds round to one plane.
+        x = 1 << 24
+        position = (x, 60, 31)
+        self.air_near(position)
+        self.update(position, 1993764742)
+        self.move((x, 60.5, 30.))
+        self.assertEqual(self.bot.raycast_block_towards((x, 60.5, 33.)), BlockRaycastResult("unknown", 0, position))
 
     async def test_paired_wood_door_selection_in_both_id_modes(self):
         # Stock BDS first hits at the low, center and high lanes on +X and +Z.

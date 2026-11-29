@@ -393,6 +393,11 @@ observed in the current dimension with matching facing. The panel uses the
 lower half's facing and open state and the upper half's hinge. An unresolved
 pair yields `unknown` if the ray enters the door's cell.
 
+The same queries resolve thin, leafless bamboo with `age_bit=false` from
+its observed block coordinates on the verified vanilla protocol 2225 palette.
+The outline uses Bedrock's world-coordinate float32 precision. If rounding
+collapses it at a large coordinate, the outline stays unknown.
+
 ## Observe remote player equipment
 
 `bot.observed_player_equipment(runtime_id)` reads the latest immutable

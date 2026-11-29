@@ -17,8 +17,8 @@ from .block_data import (
     _vanilla_state_properties, _vanilla_state_survival_break_observed, vanilla_block_state,
 )
 from .block_raycast import (
-    BlockRaycastResult, MiningFaceResult, OutlineObservation, _UNIT_BOX, trace_blocks, trace_blocks_towards,
-    trace_mining_face,
+    BlockRaycastResult, MiningFaceResult, OutlineObservation, _UNIT_BOX, _thin_bamboo_outline, trace_blocks,
+    trace_blocks_towards, trace_mining_face,
 )
 from .compression import PacketConnection
 from .protocol import RawPacket
@@ -53,6 +53,7 @@ _WOOD_DOOR_OUTLINE_NAMES = frozenset({
     "minecraft:wooden_door",
 })
 _WOOD_DOOR_OUTLINE_THICKNESS = 0.1825
+_THIN_BAMBOO_OUTLINE_STATES = {"age_bit": 0, "bamboo_leaf_size": "no_leaves", "bamboo_stalk_thickness": "thin"}
 # Inclusive lower and exclusive upper section indices for vanilla dimensions.
 _VANILLA_SECTION_RANGES = {0: (-4, 20), 1: (0, 8), 2: (0, 16)}
 # Bedrock r26_u6 palette indices and collision boxes checked against vanilla explosion exposure.
@@ -1187,11 +1188,16 @@ class Blocks:
 
     def _public_raycast_outline_at(self, position: tuple[int, int, int]) -> OutlineObservation:
         outline = self._outline_at(position)
-        if outline != (None, False) or self._custom_blocks:
+        if outline[0] is not None or self._custom_blocks:
             return outline
         block = self.observed_block(position)
         state = None if block is None else self._vanilla_state(block.runtime_id)
-        if state is None or state.name not in _WOOD_DOOR_OUTLINE_NAMES:
+        if state is None:
+            return outline
+        if state.name == "minecraft:bamboo":
+            properties = _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids)
+            return _thin_bamboo_outline(position) if properties == _THIN_BAMBOO_OUTLINE_STATES else outline
+        if outline[1] or state.name not in _WOOD_DOOR_OUTLINE_NAMES:
             return outline
         half = _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids)
         x, y, z = position

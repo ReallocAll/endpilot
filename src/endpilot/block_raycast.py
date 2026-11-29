@@ -7,6 +7,7 @@ from fractions import Fraction
 from functools import cache
 from itertools import product
 from math import copysign, cos, floor, inf, isfinite, nextafter, radians, remainder, sin, sqrt
+from struct import Struct
 from typing import Literal
 
 
@@ -21,6 +22,10 @@ _FACES = ((4, 5), (0, 1), (2, 3))
 _NEIGHBORS = ((0, 0, 0),) + tuple(offset for offset in product((-1, 0, 1), repeat=3) if any(offset))
 _FACE_SAMPLES = ((2, 2), (1, 1), (1, 3), (3, 1), (3, 3))
 _UNIT_BOX = (0, 0, 0, 1, 1, 1)
+_U64_MASK = (1 << 64) - 1
+_SEED_SALT = 0x6A09E667F3BCC909
+_SEED_STEP = 0x9E3779B97F4A7C15
+_FLOAT32 = Struct("<f")
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +50,54 @@ class MiningFaceResult:
     face: int | None = None
     click_pos: Point | None = None
     distance: float | None = None
+
+
+def _mix_bamboo_seed(value: int) -> int:
+    value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & _U64_MASK
+    value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & _U64_MASK
+    return value ^ (value >> 31)
+
+
+def _rotate_u64(value: int, amount: int) -> int:
+    return ((value << amount) | (value >> (64 - amount))) & _U64_MASK
+
+
+def _float32(value: float) -> float:
+    return _FLOAT32.unpack(_FLOAT32.pack(value))[0]
+
+
+_BAMBOO_OFFSET_STEP = _float32(0.5 / 15)
+
+
+def _thin_bamboo_outline(position: Position) -> OutlineObservation:
+    """Apply Bedrock 2225's block-position offset to the thin bamboo selection box."""
+    x, y, z = position
+    hashed = (3129871 * x) ^ (116129781 * z)
+    seed = ((hashed * (42317861 * hashed + 11)) & _U64_MASK) >> 16
+    seed = ((seed & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000  # Sign-extend the low 32 bits.
+    seed = (seed ^ _SEED_SALT) & _U64_MASK
+    a, b = _mix_bamboo_seed(seed), _mix_bamboo_seed((seed + _SEED_STEP) & _U64_MASK)
+    if not (a or b):
+        a, b = _SEED_STEP, _SEED_SALT
+    # The first random output supplies X. Skip the second for the horizontal Z offset.
+    x_step = ((a + _rotate_u64((a + b) & _U64_MASK, 17)) & _U64_MASK) >> 60
+    for _ in range(2):
+        t = a ^ b
+        a, b = (t ^ _rotate_u64(a, 49) ^ (t << 21)) & _U64_MASK, _rotate_u64(t, 28)
+    z_step = ((a + _rotate_u64((a + b) & _U64_MASK, 17)) & _U64_MASK) >> 60
+
+    def offset_world(cell: int, step: int) -> float:
+        offset = _float32(-0.25 + _float32(step * _BAMBOO_OFFSET_STEP))
+        return _float32(_float32(cell) + offset)
+
+    ox, oy, oz = offset_world(x, x_step), _float32(y), offset_world(z, z_step)
+    # Round the translated world endpoints before returning a block-local box.
+    low = (_float32(ox + 0.5) - x, oy - y, _float32(oz + 0.5) - z)
+    high = (_float32(ox + 0.625) - x, _float32(oy + 1) - y, _float32(oz + 0.625) - z)
+    # At large coordinates, a float32 step can collapse a dimension of the outline.
+    if any(lo >= hi for lo, hi in zip(low, high, strict=True)):
+        return None, True
+    return (*low, *high), False
 
 
 def _sin_cos(degrees: float) -> tuple[float, float]:
