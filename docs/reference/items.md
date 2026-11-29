@@ -255,6 +255,19 @@ obtain current grid and cursor descriptions, including after closing and
 reopening a workbench. These clicks move ingredients between the selected
 input cell and the cursor.
 
+`bot.crafting_slots` returns an independent dictionary of the last observed
+input stacks in the current window. Each value is an immutable `HeldItemStack`.
+A count-zero stack is an observed empty input. Missing indices have no
+observation. The property returns `None` when there is no supported open
+window or no input observation. It leaves out the cursor and crafting result.
+
+Use `bot.subscribe_crafting_slot_changes(callback, slot=28)` to observe future
+changes to that input, or omit `slot` for all inputs in the current window.
+The callback receives `ContainerSlotChange` with the window, native slot, and
+immutable `before` and `after` snapshots. Closing or replacing the window
+ends its subscriptions. The snapshots retain observations through pending
+writes. A write still needs a current confirmed slot.
+
 Use `await bot.click_window_slot(0, area="armor")` in your own open protocol
 2225 survival inventory. Slots `0`, `1`, `2` and `3` select head, chest, legs
 and feet. The armor slot and cursor need current server descriptions in the

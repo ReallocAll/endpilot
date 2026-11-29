@@ -1,8 +1,10 @@
 import asyncio
+from dataclasses import FrozenInstanceError
 import unittest
 from unittest.mock import patch
 
 import test_container_slot_events as container_events
+from endpilot import ContainerSlotChange, HeldItemStack
 from endpilot.protocol import RawPacket, write_batch
 
 
@@ -11,9 +13,205 @@ class CraftingSlotInterleaveTests(unittest.IsolatedAsyncioTestCase):
     deliver = container_events.ContainerSlotEventsTests.deliver
     item = container_events.ContainerSlotEventsTests.item
     open_packet = container_events.ContainerSlotEventsTests.open_packet
+    content = container_events.ContainerSlotEventsTests.content
     response = container_events.ContainerSlotEventsTests.response
     slot = container_events.ContainerSlotEventsTests.slot
     submit = container_events.ContainerSlotEventsTests.submit
+    transaction = container_events.ContainerSlotEventsTests.transaction
+
+    async def test_crafting_observations_are_scoped_to_the_active_input_layout(self):
+        b = self.b
+        ui = b.ContainerID.PLAYER_ONLY_UI
+        subscribe = self.bot.subscribe_crafting_slot_changes
+        self.assertIsNone(self.bot.crafting_slots)
+        with self.assertRaisesRegex(RuntimeError, "no crafting window is open"):
+            subscribe(self.fail)
+
+        foreign = self.open_packet("INVENTORY")
+        foreign.entity_unique_id = 12345
+        await self.deliver(foreign, self.slot(28, self.item(1, 9), inventory_id=ui))
+        self.assertIsNone(self.bot.crafting_slots)
+        with self.assertRaisesRegex(RuntimeError, "no crafting window is open"):
+            subscribe(self.fail)
+
+        await self.deliver(self.open_packet("WORKBENCH"))
+        first = self.bot.open_window
+        self.assertIsNone(self.bot.crafting_slots)
+        for invalid in (28, 41, 50, True):
+            with self.assertRaisesRegex(ValueError, "32 through 40"):
+                subscribe(self.fail, slot=invalid)
+        seen, snapshots = [], []
+
+        def observe(change):
+            seen.append(change)
+            snapshots.append(self.bot.crafting_slots)
+
+        old = subscribe(observe)
+        contents = [self.item()] * 51
+        contents[32], contents[40], contents[50] = self.item(2, 53), self.item(1, 58), self.item(1, -5)
+        before_send = tuple(self.wire.sent)
+        await self.deliver(self.content(*contents, inventory_id=ui))
+        self.assertEqual([event.slot for event in seen], list(range(32, 41)))
+        self.assertTrue(all(event.window is first and event.before is None for event in seen))
+        snapshot = self.bot.crafting_slots
+        self.assertEqual(snapshots, [snapshot] * 9)
+        self.assertEqual((snapshot[32].count, snapshot[33].count, snapshot[40].net_id), (2, 0, 58))
+        self.assertIsInstance(snapshot[32], HeldItemStack)
+        with self.assertRaises(FrozenInstanceError):
+            snapshot[32].count = 8
+        snapshot.pop(33)
+        self.assertIn(33, self.bot.crafting_slots)
+        await self.deliver(self.content(*contents[:40], inventory_id=ui))
+        self.assertEqual(seen[-1], ContainerSlotChange(first, 40, snapshot[40], None))
+        self.assertNotIn(40, self.bot.crafting_slots)
+        self.assertEqual(tuple(self.wire.sent), before_send)
+
+        await self.deliver(self.open_packet("WORKBENCH"))
+        self.assertEqual(self.bot.open_window, first)
+        self.assertIsNot(self.bot.open_window, first)
+        self.assertIsNone(self.bot.crafting_slots)
+        replacement = []
+        subscribe(replacement.append, slot=40)
+        old()
+        old()
+        await self.deliver(self.slot(40, self.item(3, 81), inventory_id=ui))
+        self.assertEqual(len(seen), 10)
+        self.assertEqual((replacement[0].before, replacement[0].after.count), (None, 3))
+
+    async def test_crafting_observers_deduplicate_and_can_unsubscribe_in_callbacks(self):
+        b = self.b
+        ui = b.ContainerID.PLAYER_ONLY_UI
+        await self.deliver(self.open_packet("INVENTORY"), self.slot(28, self.item(2, 42), inventory_id=ui))
+        subscribe = self.bot.subscribe_crafting_slot_changes
+        calls, errors = [], []
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        self.addCleanup(loop.set_exception_handler, previous)
+        loop.set_exception_handler(lambda _loop, context: errors.append(context))
+
+        def cancel(change):
+            calls.append(change)
+            cancel_own()
+            cancel_other()
+
+        def fail(_change):
+            raise ValueError("callback error")
+
+        cancel_own = subscribe(cancel, slot=28)
+        cancel_other = subscribe(self.fail, slot=28)
+        subscribe(fail, slot=28)
+        final = []
+        subscribe(final.append)
+        # A request-local stack ID and slot 50 are not authoritative crafting inputs.
+        await self.deliver(self.slot(28, self.item(4, -5), inventory_id=ui), self.slot(50, self.item(2, 55), inventory_id=ui),
+                           self.slot(28, self.item(2, 42), inventory_id=ui))
+        self.assertEqual((calls, final, errors), ([], [], []))
+        await self.deliver(self.transaction((ui, 28, 2, 1, 42), (ui, 28, 1, 3, 42)))
+        self.assertEqual([(event.slot, event.before.count, event.after.count) for event in final], [(28, 2, 3)])
+        self.assertEqual(calls, final)
+        self.assertEqual([str(context["exception"]) for context in errors], ["callback error"])
+
+        close = b.ContainerClosePacket(container_id=self.bot.open_window.container_id,
+                                       container_type=b.ContainerType.INVENTORY, server_initiated_close=True)
+        await self.deliver(close, self.slot(28, self.item(2, 42), inventory_id=ui))
+        self.assertIsNone(self.bot.crafting_slots)
+        await self.deliver(self.open_packet("INVENTORY"), self.slot(28, self.item(1, 61), inventory_id=ui))
+        self.assertEqual((len(final), len(errors)), (1, 1))
+
+    async def test_crafting_receipts_publish_after_all_corrections_and_skip_old_windows(self):
+        b = self.b
+        ui = b.ContainerID.PLAYER_ONLY_UI
+        material = self.item(2, 24)
+        await self.deliver(self.open_packet("INVENTORY"), self.slot(28, self.item(), inventory_id=ui),
+                           self.slot(9, material, inventory_id=b.ContainerID.INVENTORY))
+        changes = []
+        self.bot.subscribe_crafting_slot_changes(lambda event: changes.append((event, self.bot.inventory_slots[9].stack_size)))
+        stage, request = await self.submit(self.bot.stage_crafting_ingredient(9, 28))
+        self.assertEqual(changes, [])
+        await self.deliver(b.ItemStackResponsePacket(responses=[self.response(
+            request, ("CRAFTING_INPUT_CONTAINER", 28, 1, 81), ("INVENTORY_CONTAINER", 9, 1, 24),
+        )]))
+        self.assertEqual((await stage).result.name, "SUCCESS")
+        (event, remaining), = changes
+        self.assertEqual((event.before.count, event.after.count, event.after.net_id, remaining), (0, 1, 81, 1))
+        await self.deliver(self.slot(28, self.item(1, 81), inventory_id=ui))
+        self.assertEqual(len(changes), 1)
+
+        returning, request = await self.submit(self.bot.return_crafting_ingredient(28, 9))
+        await self.deliver(self.open_packet("INVENTORY"))
+        self.assertIsNone(self.bot.crafting_slots)
+        replacement = []
+        self.bot.subscribe_crafting_slot_changes(replacement.append)
+        await self.deliver(b.ItemStackResponsePacket(responses=[self.response(request, ("CRAFTING_INPUT_CONTAINER", 28, 0, None))]))
+        self.assertEqual((await returning).result.name, "SUCCESS")
+        self.assertEqual((len(changes), replacement), (1, []))
+        self.assertIsNone(self.bot.crafting_slots)
+
+    async def test_stage_split_requires_a_complete_static_grid_receipt(self):
+        b = self.b
+        ui = b.ContainerID.PLAYER_ONLY_UI
+        for label, requested, dynamic_id, count, net_id in (
+            ("missing stack ID", 28, None, 1, None),
+            ("wrong requested slot", 29, None, 1, 81),
+            ("dynamic container", 28, 2, 1, 81),
+            ("source ID reused", 28, None, 1, 24),
+            ("wrong amount", 28, None, 2, 81),
+            ("confirmed split", 28, None, 1, 81),
+        ):
+            with self.subTest(receipt=label):
+                await self.deliver(self.open_packet("INVENTORY"), self.slot(28, self.item(), inventory_id=ui),
+                                   self.slot(30, self.item(2, 70), inventory_id=ui),
+                                   self.slot(9, self.item(2, 24), inventory_id=b.ContainerID.INVENTORY))
+                before = self.bot.crafting_slots
+                changes = []
+                self.bot.subscribe_crafting_slot_changes(changes.append, slot=28)
+                stage, request = await self.submit(self.bot.stage_crafting_ingredient(9, 28))
+                reply = self.response(request, ("INVENTORY_CONTAINER", 9, 1, 24))
+                reply.containers = [*reply.containers, b.ItemStackResponseContainerInfo(
+                    full_container_name=b.FullContainerName(name=b.ContainerEnumName.CRAFTING_INPUT_CONTAINER,
+                                                            dynamic_id=dynamic_id),
+                    slots=[b.ItemStackResponseSlotInfo(
+                        requested_slot=requested, slot=28, amount=count,
+                        item_stack_net_id=None if net_id is None else b.ItemStackNetId(raw_id=net_id),
+                    )],
+                )]
+                await self.deliver(b.ItemStackResponsePacket(responses=[reply]))
+                self.assertEqual((await stage).result.name, "SUCCESS")
+                self.assertEqual(self.carried_stacks(9), ((17, 1, 24),))
+                self.assertEqual(self.bot.crafting_slots[30], before[30])
+                if label != "confirmed split":
+                    self.assertEqual(changes, [])
+                    self.assertEqual(self.bot.crafting_slots, before)
+                    sent = tuple(self.wire.sent)
+                    with self.assertRaisesRegex(ValueError, "no observed item"):
+                        await self.bot.return_crafting_ingredient(28, 10, timeout=0.1)
+                    with self.assertRaisesRegex(RuntimeError, "unconfirmed crafting inputs"):
+                        await self.bot.stage_crafting_ingredient(9, 28, timeout=0.1)
+                    self.assertEqual(tuple(self.wire.sent), sent)
+                complete = [self.item()] * 32
+                complete[28], complete[30] = self.item(1, 81), self.item(2, 70)
+                await self.deliver(self.content(*complete, inventory_id=ui))
+                event, = changes
+                self.assertEqual((event.before, event.after), (before[28], self.bot.crafting_slots[28]))
+                self.assertEqual((event.after.count, event.after.net_id), (1, 81))
+
+    async def test_return_split_does_not_publish_a_grid_remainder_without_its_stack_id(self):
+        b = self.b
+        ui = b.ContainerID.PLAYER_ONLY_UI
+        await self.deliver(self.open_packet("WORKBENCH"), self.slot(32, self.item(2, 51), inventory_id=ui),
+                           self.slot(9, self.item(), inventory_id=b.ContainerID.INVENTORY))
+        changes = []
+        self.bot.subscribe_crafting_slot_changes(changes.append)
+        returning, request = await self.submit(self.bot.return_crafting_ingredient(32, 9))
+        await self.deliver(b.ItemStackResponsePacket(responses=[self.response(
+            request, ("CRAFTING_INPUT_CONTAINER", 32, 1, None), ("INVENTORY_CONTAINER", 9, 1, 81),
+        )]))
+        self.assertEqual((await returning).result.name, "SUCCESS")
+        self.assertEqual(self.carried_stacks(9), ((17, 1, 81),))
+        self.assertEqual((changes, self.bot.crafting_slots[32].count), ([], 2))
+        await self.deliver(self.slot(32, self.item(1, 51), inventory_id=ui))
+        event, = changes
+        self.assertEqual((event.before.count, event.after.count, event.after.net_id), (2, 1, 51))
 
     def carried_stacks(self, *indices):
         slots = self.bot.inventory_slots

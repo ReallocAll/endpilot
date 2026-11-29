@@ -59,7 +59,7 @@ from .forms import Forms
 from .game_hp_estimate import TntDamageEstimate, _estimate_sourceless_explosion_damage, _estimate_tnt_base_damage
 from .harvest import HarvestTool, HarvestToolChest, HarvestTools
 from .inventory import (
-    CursorObservation, EquipmentSlotChange, HeldItemSnapshot, Inventory, InventorySlotChange, _EquipmentSlot,
+    CursorObservation, EquipmentSlotChange, HeldItemSnapshot, HeldItemStack, Inventory, InventorySlotChange, _EquipmentSlot,
 )
 from .item_registry import ItemRegistrySnapshot
 from .item_use import ItemConsumption, ItemCooldownEvent, ItemUse
@@ -2339,6 +2339,19 @@ class Bot:
         if self._containers is None:
             raise RuntimeError("player has not joined")
         return self._containers.subscribe_slot_changes(callback, slot=slot)
+
+    @property
+    def crafting_slots(self) -> dict[int, HeldItemStack] | None:
+        """Return the last observed input stacks for the open crafting window."""
+        return None if self._recipes is None else self._recipes.crafting_slots
+
+    def subscribe_crafting_slot_changes(
+        self, callback: Callable[[ContainerSlotChange], None], *, slot: int | None = None,
+    ) -> Callable[[], None]:
+        """Observe crafting input changes until the current window closes or changes."""
+        if self._recipes is None:
+            raise RuntimeError("player has not joined")
+        return self._recipes.subscribe_crafting_slot_changes(callback, slot=slot)
 
     @property
     def enchantment_seed_at_join(self) -> int | None:

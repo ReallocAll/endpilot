@@ -2,18 +2,23 @@
 
 import asyncio
 from collections import Counter, defaultdict, deque
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import cache
 from importlib.resources import files
 import json
 from math import gcd
 from operator import index
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
+from .compression import PacketConnection
 from .inventory import (
-    _MAIN_INVENTORY_SIZE, _PLAYER_CONTAINERS, _CraftingGridEndpoint, _InventoryMoveNotSubmitted, _correct_observed_item,
-    _exchange_receipt, _response_item, _stack_snapshot, _valid_transfer_stack,
+    HeldItemStack, _MAIN_INVENTORY_SIZE, _PLAYER_CONTAINERS, _CraftingGridEndpoint, _InventoryMoveNotSubmitted,
+    _correct_observed_item, _exchange_receipt, _response_item, _stack_snapshot, _valid_transfer_stack,
 )
+
+if TYPE_CHECKING:
+    from .containers import ContainerSlotChange, _ContainerSlotObserver
 
 
 _RECIPE_KINDS = (
@@ -161,6 +166,10 @@ class Recipes:
         self._tag_members = _vanilla_recipe_tags() if vanilla_recipe_tags else {}
         self._unlocked: set[str] = set()
         self._grid_slots = {}  # Server-described player UI slots (124), plus confirmed request slots.
+        # Write-side invalidation can withdraw an actionable descriptor without changing the last observation.
+        self._grid_observations: dict[int, HeldItemStack] = {}
+        self._grid_observation_before: dict[int, HeldItemStack | None] = {}
+        self._grid_observers: list[_ContainerSlotObserver] = []
         # A semantic change still supersedes a receipt if the slot later returns to its original value.
         self._grid_versions: dict[int, int] = {}
         self._unconfirmed_grid_slots: set[int] = set()
@@ -186,9 +195,16 @@ class Recipes:
                 if raw.packet_id in (protocol.binding.InventoryContentPacket.ID, protocol.binding.InventorySlotPacket.ID):
                     self._on_packet(raw)
         self._unsubscribe = packets.subscribe_raw(self._on_packet)
+        subscribe_reader_end = getattr(packets, "subscribe_reader_end", None)
+        self._unsubscribe_reader_end = (
+            None if subscribe_reader_end is None else subscribe_reader_end(self._on_reader_end)
+        )
 
     def _clear_grid_observations(self):
         self._grid_slots.clear()
+        self._grid_observations.clear()
+        self._grid_observation_before.clear()
+        self._grid_observers.clear()
         self._grid_versions.clear()
         self._unconfirmed_grid_slots.clear()
         self._uncertain_empty_grid_slots.clear()
@@ -211,11 +227,41 @@ class Recipes:
                 self._clear_grid_observations()
             self._first_personal_grid_seed = False
             self._grid_window = window
+            if self._grid_layout(window) == _PERSONAL_GRID_SLOTS:
+                self._grid_observations.update((slot, _stack_snapshot(item)) for slot, item in self._grid_slots.items())
         return window
 
-    def _set_grid_slot(self, slot, item):
+    def _grid_layout(self, window):
+        containers = self.containers
+        if (containers is not None and window is not None and containers.window is window
+                and getattr(self.packets.protocol, "number", None) == 2225):
+            if containers._is_personal_inventory_window(window):
+                return _PERSONAL_GRID_SLOTS
+            if containers._is_workbench_window(window):
+                return _WORKBENCH_GRID_SLOTS
+        return None
+
+    @property
+    def crafting_slots(self) -> dict[int, HeldItemStack] | None:
+        self._sync_grid_window()
+        return dict(self._grid_observations) if self._grid_observations else None
+
+    def subscribe_crafting_slot_changes(
+        self, callback: Callable[["ContainerSlotChange"], None], *, slot: int | None = None,
+    ) -> Callable[[], None]:
+        from .containers import _ContainerSlotObserver
+
+        layout = self._grid_layout(self._sync_grid_window())
+        if layout is None:
+            raise RuntimeError("no crafting window is open")
+        if slot is not None and (type(slot) is not int or slot not in layout):
+            raise ValueError(f"active crafting grid slots are {layout.start} through {layout.stop - 1}")
+        return PacketConnection._subscribe(self._grid_observers, _ContainerSlotObserver(slot, callback))
+
+    def _set_grid_slot(self, slot, item, *, omitted=False):
         previous = self._grid_slots.get(slot)
-        if previous is not item and _stack_snapshot(previous) != _stack_snapshot(item):
+        snapshot = _stack_snapshot(item)
+        if previous is not item and _stack_snapshot(previous) != snapshot:
             self._grid_versions[slot] = self._grid_versions.get(slot, 0) + 1
         if item is None:
             self._grid_slots.pop(slot, None)
@@ -223,6 +269,41 @@ class Recipes:
             self._grid_slots[slot] = item
             self._unconfirmed_grid_slots.discard(slot)
             self._uncertain_empty_grid_slots.discard(slot)
+
+        layout = self._grid_layout(self._grid_window)
+        if layout is None or slot not in layout or (not omitted and not _valid_transfer_stack(item)):
+            return
+        before = self._grid_observations.get(slot)
+        if before == snapshot:
+            return
+        if self._grid_observers:
+            self._grid_observation_before.setdefault(slot, before)
+        if snapshot is None:
+            self._grid_observations.pop(slot, None)
+        else:
+            self._grid_observations[slot] = snapshot
+
+    def _notify_grid_observers(self):
+        before, self._grid_observation_before = self._grid_observation_before, {}
+        if not before:
+            return
+        # Containers depends on the recipe slot ranges. Resolve the event after both modules are loaded.
+        from .containers import ContainerSlotChange
+
+        window = self._grid_window
+        observers = tuple(self._grid_observers)
+        changes = [ContainerSlotChange(window, slot, before[slot], self._grid_observations.get(slot))
+                   for slot in sorted(before) if before[slot] != self._grid_observations.get(slot)]
+        for change in changes:
+            for observer in observers:
+                if observer not in self._grid_observers or (observer.slot is not None and observer.slot != change.slot):
+                    continue
+                try:
+                    observer.callback(change)
+                except (Exception, asyncio.CancelledError) as error:
+                    asyncio.get_running_loop().call_exception_handler({
+                        "message": "crafting slot observer failed", "exception": error, "callback": observer.callback,
+                    })
 
     def _grid_slot(self, window, slot):
         if self._sync_grid_window() is window:
@@ -242,11 +323,12 @@ class Recipes:
         self._set_grid_slot(slot, None)
         self._unconfirmed_grid_slots.add(slot)
 
-    def _observe_grid_slot(self, window, slot, item):
+    def _observe_grid_slot(self, window, slot, item, *, omitted=False):
         if slot in self._unconfirmed_grid_slots and not _valid_transfer_stack(item):
-            self._invalidate_grid_slot(slot)
+            self._set_grid_slot(slot, None, omitted=omitted)
+            self._unconfirmed_grid_slots.add(slot)
         else:
-            self._set_grid_slot(slot, item)
+            self._set_grid_slot(slot, item, omitted=omitted)
         if self.inventory is not None and window is not None:
             self.inventory._observe_transfer_slot(_CraftingGridEndpoint(id(window), slot), item)
 
@@ -302,13 +384,15 @@ class Recipes:
                     slot: item for slot, item in enumerate(packet.slots)
                     if 28 <= slot <= 40
                 }
-                for slot in self._grid_slots.keys() | self._unconfirmed_grid_slots | slots.keys():
-                    self._observe_grid_slot(window, slot, slots.get(slot))
+                for slot in self._grid_slots.keys() | self._unconfirmed_grid_slots | self._grid_observations.keys() | slots.keys():
+                    self._observe_grid_slot(window, slot, slots.get(slot), omitted=slot not in slots)
+                self._notify_grid_observers()
         elif raw.packet_id == b.InventorySlotPacket.ID:
             packet = self.packets.protocol.decode(raw)
             if int(packet.inventory_id) == 124 and 28 <= int(packet.slot) <= 40:
                 window = self._sync_grid_window()
                 self._observe_grid_slot(window, int(packet.slot), packet.item)
+                self._notify_grid_observers()
         elif raw.packet_id == b.InventoryTransactionPacket.ID:
             packet = self.packets.protocol.decode(raw)
             transaction = getattr(packet.variant_transaction, "transaction", None)
@@ -319,12 +403,22 @@ class Recipes:
                         and int(source.container_id) == 124 and 28 <= int(action.slot) <= 40):
                     window = self._sync_grid_window()
                     self._observe_grid_slot(window, int(action.slot), action.to_item_descriptor)
+            self._notify_grid_observers()
+        elif raw.packet_id == b.ItemStackResponsePacket.ID:
+            # Inventory applies matching receipts before the grid events are delivered.
+            self._sync_grid_window()
+            self._notify_grid_observers()
         elif raw.packet_id in (b.ChangeDimensionPacket.ID, b.DisconnectPacket.ID):
             self._first_personal_grid_seed = False
             self._clear_grid_observations()
             self._sync_grid_window()
-        elif raw.packet_id in (b.ContainerOpenPacket.ID, b.ContainerClosePacket.ID):
+        elif raw.packet_id in (b.ContainerOpenPacket.ID, b.ContainerClosePacket.ID,
+                               b.UpdateTradePacket.ID, b.UpdateEquipPacket.ID):
             self._sync_grid_window()
+
+    def _on_reader_end(self, _cause):
+        self._first_personal_grid_seed = False
+        self._clear_grid_observations()
 
     def _refresh_result_names(self):
         for recipe_id, recipe in self._by_id.items():
@@ -1079,6 +1173,54 @@ class Recipes:
             failed = True
             invalidate_unchanged()
 
+        def checked_correction(previous, material, row, *, receive):
+            if row is None or not _valid_transfer_stack(material):
+                return None
+            count = 0 if previous is None else int(previous.stack_size)
+            moved = int(row.amount) - count if receive else count - int(row.amount)
+            if not 0 < moved <= min(amount, int(material.stack_size)):
+                return None
+            if not receive:
+                return _response_item(b, previous, previous, row)
+            if previous is not None and previous.id:
+                return _correct_observed_item(b, previous, row)
+            if moved < material.stack_size and row.item_stack_net_id.raw_id == material.net_id_variant:
+                # A split cannot give the destination the ID still held by the source.
+                return None
+            return _response_item(b, previous or inventory.item_or_empty(-1), material, row)
+
+        def apply_checked(reply, grid_is_current):
+            grid_row = _exchange_receipt(reply, (grid_label,), grid_slot)
+            player_row = _exchange_receipt(reply, _PLAYER_CONTAINERS, player_slot)
+            player_current = inventory.slots.get(player_slot)
+            preserve_player = player_observed and (not same_context() or _stack_snapshot(player_current) != player_before)
+            if reply.result.name == "SUCCESS":
+                material = original_player if into_grid else original_grid
+                grid_item = checked_correction(original_grid, material, grid_row, receive=into_grid)
+                player_item = checked_correction(original_player, material, player_row, receive=not into_grid)
+                if grid_is_current and grid_item is not None and player_item is not None:
+                    before_count = (0 if grid_before is None else grid_before.count) + (
+                        0 if player_before is None else player_before.count
+                    )
+                    same_id = grid_item.id and player_item.id and grid_item.net_id_variant == player_item.net_id_variant
+                    if grid_item.stack_size + player_item.stack_size != before_count or same_id:
+                        grid_item = player_item = None
+                if grid_is_current and grid_item is None:
+                    self._invalidate_grid_slot(grid_slot)
+                if not preserve_player and player_item is None and still_unconfirmed(player_current, player_before):
+                    inventory._unconfirmed_swap_slots.add(player_endpoint)
+            else:
+                grid_item = (None if grid_row is None else _correct_observed_item(b, original_grid, grid_row))
+                player_item = (None if player_row is None else _correct_observed_item(b, original_player, player_row))
+
+            if grid_is_current and grid_item is not None:
+                self._set_grid_slot(grid_slot, grid_item)
+            if not preserve_player and player_item is not None:
+                if player_current is not original_player:
+                    player_item = _correct_observed_item(b, player_current, player_row)
+                if player_item is not None:
+                    inventory._set_slot(player_slot, player_item)
+
         def apply(reply):
             if failed:
                 # An ambiguous submission can refute an old report without supplying a fresh descriptor.
@@ -1098,7 +1240,8 @@ class Recipes:
                 return
             grid_is_current = self._grid_state_is_current(window, grid_slot, expected_grid[grid_slot])
             if checked:
-                grid_is_current = grid_is_current and same_context()
+                apply_checked(reply, grid_is_current and same_context())
+                return
             check_empty_proof = (grid_is_current and stages_into_observed_empty
                                  and grid_slot in self._uncertain_empty_grid_slots)
 
@@ -1115,10 +1258,6 @@ class Recipes:
                     index = int(slot.slot)
                     if name in ("HOTBAR_CONTAINER", "INVENTORY_CONTAINER", player_label) and index == player_slot:
                         current = inventory.slots.get(index)
-                        if checked and player_observed and (
-                            not same_context() or _stack_snapshot(current) != player_before
-                        ):
-                            continue
                         item = (correct(current, slot) if current is original_player
                                 else _correct_observed_item(b, current, slot))
                         inventory._set_slot(index, item)
@@ -1391,5 +1530,8 @@ class Recipes:
 
     def close(self) -> None:
         self._unsubscribe()
+        if self._unsubscribe_reader_end is not None:
+            self._unsubscribe_reader_end()
+        self._on_reader_end(None)
         if self._qa_recipe_aliases is not None:
             self._qa_recipe_aliases.clear()
