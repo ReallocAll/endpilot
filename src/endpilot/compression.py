@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from math import isfinite
 from typing import Literal, TYPE_CHECKING
 from weakref import ref
 import zlib
@@ -35,12 +36,16 @@ class TeleportAcknowledgement:
 
 @dataclass(frozen=True, slots=True)
 class SubmittedMovementInput:
-    """A decoded PlayerAuthInput frame successfully submitted to the transport."""
+    """A decoded PlayerAuthInput frame successfully submitted to the transport.
+
+    Rotation is the (pitch, yaw) pair in degrees when both axes are finite.
+    """
 
     client_tick: int
     position: tuple[float, float, float]
     pos_delta: tuple[float, float, float]
     input_flags: tuple[str, ...]
+    rotation: tuple[float, float] | None = None
 
 
 _CallbackKind = Literal["credentials", "join", "send", "recv", "encryption", "close"]
@@ -219,8 +224,13 @@ class PacketConnection:
             self._notify(acknowledgements, TeleportAcknowledgement(tick, position))
         if movement_inputs:
             delta = packet.pos_delta
-            event = SubmittedMovementInput(tick, position, (delta.x, delta.y, delta.z),
-                                           tuple(flag.name for flag in flags))
+            rot = packet.rot
+            pitch, yaw = rot.x, rot.y
+            rotation = (pitch, yaw) if isfinite(pitch) and isfinite(yaw) else None
+            event = SubmittedMovementInput(
+                tick, position, (delta.x, delta.y, delta.z), tuple(flag.name for flag in flags),
+                rotation=rotation,
+            )
             self._notify(movement_inputs, event)
 
     async def _read_wire(self, *, _end_on_close: bool = False) -> RawPacket | None:

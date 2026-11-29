@@ -1,5 +1,7 @@
 import asyncio
+from dataclasses import asdict
 import json
+from math import isnan
 import os
 from pathlib import Path
 import tempfile
@@ -1178,34 +1180,62 @@ async def main(bot):
         self.assertEqual(notices, ["unsubscribed"])
 
     async def test_submitted_movement_input_crosses_the_worker(self):
+        angles = {
+            7137: (-22.125, 109.75),
+            7138: (float("nan"), -12.5),
+            7139: (7.125, float("inf")),
+            7140: (float("-inf"), 15.75),
+            7141: (17.25, -155.5),
+        }
         run = await self.start("""
 import asyncio
 
-async def main(bot):
+async def main(bot, ticks):
     received = asyncio.get_running_loop().create_future()
+    events = []
     def capture(event):
-        if event.client_tick == 7137:
-            unsubscribe()
-            received.set_result(event)
+        if event.client_tick in ticks:
+            events.append(event)
+            if len(events) == len(ticks):
+                unsubscribe()
+                received.set_result(events)
     unsubscribe = bot.subscribe_movement_inputs(capture)
     print("observing input submissions")
     return await received
-""")
+""", args=[list(angles)])
         await self.wait_for(run, lambda status: "observing input submissions" in self.text(status))
+        observed = []
+        self.addCleanup(self.bot.subscribe_movement_inputs(observed.append))
         protocol = self.bot.packets.protocol
         b = protocol.binding
         flags = b.PlayerAuthInputPacket.InputData
-        frame = protocol.encode(b.PlayerAuthInputPacket(
-            client_tick=7137, pos=b.Vec3(x=0.5, y=102.125, z=1.5),
-            pos_delta=b.Vec3(x=0, y=-0.125, z=0.25), input_data=[flags.UP, flags.JUMP_RELEASED_RAW],
-        ))
-        await self.bot.packets.send(frame)
+        for tick, (pitch, yaw) in angles.items():
+            frame = protocol.encode(b.PlayerAuthInputPacket(
+                client_tick=tick, pos=b.Vec3(x=0.5, y=102.125, z=1.5), rot=b.Vec2(x=pitch, y=yaw),
+                pos_delta=b.Vec3(x=0, y=-0.125, z=0.25), input_data=[flags.UP, flags.JUMP_RELEASED_RAW],
+            ))
+            await self.bot.packets.send(frame)
         status = await self.completed(run)
         self.assertEqual(status["state"], "succeeded", status)
-        self.assertEqual(status["result"], {
-            "client_tick": 7137, "position": [0.5, 102.125, 1.5], "pos_delta": [0.0, -0.125, 0.25],
-            "input_flags": ["UP", "JUMP_RELEASED_RAW"],
-        })
+        submitted = {frame.client_tick: (frame.rot.x, frame.rot.y) for frame in self.wire.sent
+                     if isinstance(frame, b.PlayerAuthInputPacket) and frame.client_tick in angles}
+        self.assertEqual(list(submitted), list(angles))
+        for tick, pair in angles.items():
+            for wire_angle, sent_angle in zip(submitted[tick], pair, strict=True):
+                if isnan(sent_angle):
+                    self.assertTrue(isnan(wire_angle))
+                else:
+                    self.assertEqual(wire_angle, sent_angle)
+        events = [event for event in observed if event.client_tick in angles]
+        self.assertEqual([event.client_tick for event in events], list(angles))
+        expected = [angles[7137], None, None, None, angles[7141]]
+        self.assertEqual([event.rotation for event in events], expected)
+        self.assertEqual(status["result"], [
+            {"client_tick": tick, "position": [0.5, 102.125, 1.5], "pos_delta": [0.0, -0.125, 0.25],
+             "input_flags": ["UP", "JUMP_RELEASED_RAW"], "rotation": None if rotation is None else list(rotation)}
+            for tick, rotation in zip(angles, expected, strict=True)
+        ])
+        self.assertEqual(status["result"], json.loads(json.dumps([asdict(event) for event in events], allow_nan=False)))
 
     async def test_predicted_landing_crosses_the_worker_and_matches_jump(self):
         await test_scheduled_input.ScheduledInputTests().prepare_stationary_jump(self.bot, self.wire)

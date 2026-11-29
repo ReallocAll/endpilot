@@ -1,6 +1,6 @@
 import asyncio
 import base64
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, asdict
 import errno
 import json
 import struct
@@ -1150,6 +1150,7 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
         original = input_type(
             client_tick=71, pos=b.Vec3(x=8.2, y=221.62, z=9.3),
             pos_delta=b.Vec3(x=0.1, y=-0.075444065, z=0.3),
+            rot=b.Vec2(x=-17.123456789, y=127.75),
             input_data=[input_type.InputData.HANDLED_TELEPORT, input_type.InputData.UP],
         )
         raw = protocol.encode(original)
@@ -1158,8 +1159,11 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
         self.assertCountEqual([flag.name for flag in decoded.input_data], ["UP", "HANDLED_TELEPORT"])
         movement = SubmittedMovementInput(
             71, expected.position, (decoded.pos_delta.x, decoded.pos_delta.y, decoded.pos_delta.z),
-            tuple(flag.name for flag in decoded.input_data),
+            tuple(flag.name for flag in decoded.input_data), (decoded.rot.x, decoded.rot.y),
         )
+        legacy = SubmittedMovementInput(71, movement.position, movement.pos_delta, movement.input_flags)
+        self.assertIsNone(legacy.rotation)
+        self.assertIsNone(json.loads(json.dumps(asdict(legacy)))["rotation"])
         with patch.object(protocol, "decode", wraps=protocol.decode) as decode:
             await packets.send(raw)
             decode.assert_not_called()
@@ -1186,7 +1190,10 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
         await packets.send(RawPacket(input_type.ID, b""))
         self.assertEqual(observed, [])
         self.assertEqual(sent, [input_type.ID] * 3)
-        self.assertEqual(inputs, [SubmittedMovementInput(tick, (0., 0., 0.), (0., 0., 0.), ()) for tick in (72, 73)])
+        self.assertEqual(inputs, [
+            SubmittedMovementInput(72, (0., 0., 0.), (0., 0., 0.), (), (0., 0.)),
+            SubmittedMovementInput(73, (0., 0., 0.), (0., 0., 0.), (), (25., 40.)),
+        ])
         inputs.clear()
 
         with patch.object(wire, "send", side_effect=OSError("transport refused")):
@@ -1227,6 +1234,7 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
                     original.client_tick = 99
                     original.pos = b.Vec3()
                     original.pos_delta = b.Vec3()
+                    original.rot = b.Vec2(x=80, y=30)
                     original.input_data = []
                     release.set()
                 stop_broken_input()
@@ -1242,7 +1250,7 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(FrozenInstanceError):
             observed[0].client_tick = 0
         with self.assertRaises(FrozenInstanceError):
-            inputs[0].position = ()
+            inputs[0].rotation = (0., 0.)
         stop_broken()
 
         late, late_inputs = [], []

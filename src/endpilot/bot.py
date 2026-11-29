@@ -5351,8 +5351,9 @@ class Bot:
         """Observe successfully submitted PlayerAuthInput frames on the joined connection.
 
         The synchronous callback receives an immutable snapshot of the encoded
-        input's tick, position, delta and flag names. The returned function
-        unsubscribes, and subscriptions end with the session.
+        input's tick, position, delta, flag names and (pitch, yaw) rotation in
+        degrees when both axes are finite. The returned function unsubscribes,
+        and subscriptions end with the session.
         Raise RuntimeError without an active joined connection.
         """
         session = self._session

@@ -422,8 +422,11 @@ callback receives an immutable `SubmittedMovementInput` for each decodable
 `PlayerAuthInput` frame after its transport send succeeds. It contains the
 encoded `client_tick`, `position` and `pos_delta` as `(x, y, z)` tuples, and
 the set flags in `input_flags` as a tuple of protocol flag names, such as
-`START_JUMPING`. The MCP script worker exposes the same fields on its event
-record, with the vectors and flag names as lists.
+`START_JUMPING`. The `rotation` field is the encoded `(pitch, yaw)` pair in
+degrees. If either axis is non-finite, the event still includes the other fields
+and `rotation` is `None`. It also defaults to `None` when constructing a record
+without a rotation. MCP script worker events expose the vectors, flag names and
+angle pair as lists and serialize an unavailable rotation as JSON `null`.
 
 ```python
 submitted = []

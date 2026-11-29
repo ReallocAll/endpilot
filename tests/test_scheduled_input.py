@@ -444,6 +444,9 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
                     wire = await self.join(bot, position=(0.5, 101.62, 0.5))
                     try:
                         await bot.wait_for_position_sync()
+                        observed = []
+                        stop = bot.subscribe_movement_inputs(lambda event: observed.append((event, bot.rotation)))
+                        self.addCleanup(stop)
                         await bot.set_rotation(6, 150)
                         await clock.wake_at(50)
                         turn = asyncio.create_task(bot.set_rotation_and_wait(-30, -150, max_step=(pitch_step, yaw_step)))
@@ -457,6 +460,10 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual((frame.rot.x, frame.rot.y), angles)
                             self.assertEqual((frame.interact_rotation.x, frame.interact_rotation.y), angles)
                             self.assertEqual(frame.y_head_rot, angles[1])
+                            event, prior = observed[index]
+                            self.assertEqual(event.client_tick, frame.client_tick)
+                            self.assertEqual(event.rotation, angles)
+                            self.assertEqual(prior, observed[index - 1][0].rotation)
                             self.assertEqual(bot.rotation, angles)
                             if index < frames:
                                 self.assertFalse(turn.done())
@@ -1050,6 +1057,7 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(submission.client_tick, frame.client_tick)
                 self.assertEqual(submission.position, (frame.pos.x, frame.pos.y, frame.pos.z))
                 self.assertEqual(submission.pos_delta, (frame.pos_delta.x, frame.pos_delta.y, frame.pos_delta.z))
+                self.assertEqual(submission.rotation, (frame.rot.x, frame.rot.y))
                 self.assertIn("START_JUMPING", submission.input_flags)
                 self.assertIs(bot.movement_state.on_ground, True)
             finally:
