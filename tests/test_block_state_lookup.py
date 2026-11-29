@@ -1,7 +1,9 @@
 import unittest
+from types import MappingProxyType
 
 from bedrock_protocol import nbt
 
+from endpilot import BlockState, vanilla_block_state_from_properties
 from endpilot.block_data import lookup_vanilla_block_state, vanilla_block_state
 
 
@@ -69,3 +71,64 @@ class BlockStateLookupTests(unittest.TestCase):
             nbt.CompoundTag({"name": name, "states": props, "version": version, "extra": version}),
         ):
             self.assertIsNone(lookup_vanilla_block_state(malformed))
+
+    def test_public_offline_lookup_returns_exact_ids_properties_and_light(self):
+        cases = (
+            ("minecraft:cyan_terracotta", {}, (0, 973836165), (0, 15)),
+            ("minecraft:pumpkin", {"minecraft:cardinal_direction": "south"}, (11066, 2970556485), (0, 15)),
+            ("minecraft:pumpkin", {"minecraft:cardinal_direction": "north"}, (11068, 721887527), (0, 15)),
+            ("minecraft:water", {"liquid_depth": 1}, (14123, 1150386979), (0, 1)),
+            ("minecraft:blue_candle", {"lit": 1, "candles": 2}, (8, 3164727462), (9, 0)),
+            ("minecraft:blue_candle", {"lit": 1, "candles": 3}, (9, 609583601), (12, 0)),
+        )
+        for name, properties, ids, light in cases:
+            for hashed in (False, True):
+                with self.subTest(name=name, properties=properties, hashed=hashed):
+                    found = vanilla_block_state_from_properties(name, MappingProxyType(properties), hashed=hashed)
+                    self.assertIs(type(found), BlockState)
+                    self.assertEqual((found.runtime_id, found.name, found.properties), (ids[hashed], name, properties))
+                    self.assertEqual((found.light_emission, found.light_filter), light)
+
+    def test_public_lookup_normalizes_booleans_and_keeps_independent_snapshots(self):
+        name = "minecraft:stone_button"
+        properties = {"button_pressed_bit": True, "facing_direction": 1}
+        pressed = vanilla_block_state_from_properties(name, properties, hashed=True)
+        properties["button_pressed_bit"] = False
+        released = vanilla_block_state_from_properties(name, properties, hashed=True)
+        self.assertEqual((pressed.runtime_id, released.runtime_id), (4252161312, 700331717))
+        self.assertIs(type(pressed.properties["button_pressed_bit"]), int)
+        self.assertIs(type(released.properties["button_pressed_bit"]), int)
+        self.assertEqual((pressed.properties["button_pressed_bit"], released.properties["button_pressed_bit"]), (1, 0))
+        self.assertIsNot(pressed.properties, released.properties)
+        with self.assertRaises(TypeError):
+            pressed.properties["button_pressed_bit"] = 0
+        self.assertEqual(vanilla_block_state_from_properties(name, pressed.properties, hashed=True), pressed)
+        self.assertEqual(vanilla_block_state_from_properties(name, released.properties, hashed=True), released)
+
+    def test_public_lookup_rejects_invalid_states_selectors_and_protocols(self):
+        for name, properties in (
+            ("minecraft:blue_candle", {"lit": 1}),
+            ("minecraft:blue_candle", {"lit": 1, "same_count_wrong_key": 2}),
+            ("minecraft:blue_candle", {"lit": 1, "candles": 2, "extra": 0}),
+            ("minecraft:blue_candle", {"lit": 1, "candles": True}),
+            ("minecraft:blue_candle", {"lit": 1.0, "candles": 2}),
+            ("minecraft:blue_candle", {"lit": 2, "candles": 2}),
+            ("minecraft:blue_candle", {"lit": nbt.ByteTag(1), "candles": 2}),
+            ("minecraft:blue_candle", {"lit": 1, "candles": "2"}),
+            ("minecraft:pumpkin", {"minecraft:cardinal_direction": "North"}),
+            ("minecraft:pumpkin", {"minecraft:cardinal_direction": 1}),
+            ("minecraft:cyan_terracotta", []),
+            ("cyan_terracotta", {}),
+            ("custom:cyan_terracotta", {}),
+            ("minecraft:unknown", {}),
+            ("minecraft:not_registered", {}),
+            (None, {}),
+        ):
+            with self.subTest(name=name, properties=properties):
+                self.assertIsNone(vanilla_block_state_from_properties(name, properties, hashed=False))
+                self.assertIsNone(vanilla_block_state_from_properties(name, properties, hashed=True))
+        self.assertIsNone(vanilla_block_state_from_properties("minecraft:air", {}, hashed=0))
+        for protocol in (2193, "2225", 2225.0):
+            with self.subTest(protocol=protocol):
+                with self.assertRaisesRegex(ValueError, "unsupported vanilla block protocol"):
+                    vanilla_block_state_from_properties("minecraft:air", {}, hashed=False, protocol=protocol)

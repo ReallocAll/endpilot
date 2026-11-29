@@ -13,9 +13,9 @@ from typing import Literal
 
 from bedrock_protocol import DecodeError, nbt
 
-from .block_catalog import _blocks_2225, vanilla_blocks
+from .block_catalog import _blocks_2225, _check_protocol, vanilla_blocks
 from .block_data import (
-    BlockCollisionBoxes, VanillaBlockState, _catalog, _state_lookup, _vanilla_state_light,
+    BlockCollisionBoxes, VanillaBlockState, _catalog, _lookup_state_ids, _state_lookup, _vanilla_state_light,
     _vanilla_state_properties, _vanilla_state_survival_break_observed, vanilla_block_state,
 )
 from .block_raycast import (
@@ -178,7 +178,7 @@ class BlockStateObservation:
 
 @dataclass(frozen=True, slots=True)
 class BlockState:
-    """A vanilla block state identified by its session's network runtime ID."""
+    """An independent vanilla block state with a runtime ID and exact properties."""
 
     runtime_id: int
     name: str
@@ -188,6 +188,23 @@ class BlockState:
 
     def __post_init__(self):
         object.__setattr__(self, "properties", MappingProxyType(dict(self.properties)))
+
+
+def vanilla_block_state_from_properties(
+    name: str, properties: Mapping[str, bool | int | str], *, hashed: bool, protocol: int = 2225,
+) -> BlockState | None:
+    """Resolve an exact vanilla block state offline, or return None if it is unknown."""
+    _check_protocol(protocol)
+    if type(name) is not str or not isinstance(properties, Mapping) or type(hashed) is not bool:
+        return None
+    ids = _lookup_state_ids(name, properties)
+    if ids is None:
+        return None
+    index, network_hash = ids
+    canonical = _vanilla_state_properties(name, index, hashed=False)
+    emission, light_filter = _vanilla_state_light(index, hashed=False)
+    return BlockState(network_hash if hashed else index, name, canonical,
+                      light_emission=emission, light_filter=light_filter)
 
 
 @dataclass(frozen=True, slots=True)

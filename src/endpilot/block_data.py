@@ -20,6 +20,7 @@ _PISTON_FACINGS = {
     0x8CDA3C06: 0, 0x893033FF: 1, 0x942E4C14: 3, 0x9084440D: 2, 0x9B825C22: 5, 0x97D8541B: 4,
 }
 _STATE_TAGS = {"byte": nbt.ByteTag, "int": nbt.IntTag, "string": nbt.StringTag}
+_STATE_PROPERTY_TYPES = {"byte": (bool, int), "int": (int,), "string": (str,)}
 
 type BlockCollisionBoxes = tuple[tuple[float, float, float, float, float, float], ...]
 
@@ -158,16 +159,10 @@ def _vanilla_state_survival_break_observed(runtime_id: int, *, hashed: bool) -> 
     return index in _state_lookup()[4]
 
 
-def lookup_vanilla_block_state(state: nbt.CompoundTag) -> tuple[int, int] | None:
-    """Resolve an exact 2225 block-state tag to (palette index, network hash)."""
-    if type(state) is not nbt.CompoundTag or set(state.keys()) != {"name", "states", "version"}:
-        return None
-    name, properties, version = state["name"], state["states"], state["version"]
-    if type(name) is not nbt.StringTag or type(properties) is not nbt.CompoundTag or type(version) is not nbt.IntTag:
-        return None
-    expected_version, by_name, hashes, *_ = _state_lookup()
-    block = by_name.get(name.value)
-    if version.value != expected_version or block is None:
+def _lookup_state_ids(name: str, properties, *, tagged: bool = False) -> tuple[int, int] | None:
+    _, by_name, hashes, *_ = _state_lookup()
+    block = by_name.get(name)
+    if block is None:
         return None
     first, layout = block
     if len(properties) != len(layout):
@@ -177,12 +172,28 @@ def lookup_vanilla_block_state(state: nbt.CompoundTag) -> tuple[int, int] | None
         if key not in properties:
             return None
         prop = properties[key]
-        if type(prop) is not _STATE_TAGS[kind]:
+        if tagged:
+            if type(prop) is not _STATE_TAGS[kind]:
+                return None
+            prop = prop.value
+        elif type(prop) not in _STATE_PROPERTY_TYPES[kind]:
             return None
         try:
-            ordinal = values.index(prop.value)
+            ordinal = values.index(prop)
         except ValueError:
             return None
         offset = offset * len(values) + ordinal
     index = first + offset
     return index, hashes[index]
+
+
+def lookup_vanilla_block_state(state: nbt.CompoundTag) -> tuple[int, int] | None:
+    """Resolve an exact 2225 block-state tag to (palette index, network hash)."""
+    if type(state) is not nbt.CompoundTag or set(state.keys()) != {"name", "states", "version"}:
+        return None
+    name, properties, version = state["name"], state["states"], state["version"]
+    if type(name) is not nbt.StringTag or type(properties) is not nbt.CompoundTag or type(version) is not nbt.IntTag:
+        return None
+    if version.value != _state_lookup()[0]:
+        return None
+    return _lookup_state_ids(name.value, properties, tagged=True)

@@ -56,6 +56,31 @@ explicit ID on an unverified palette has `None` for both even when the name
 and properties are available. These are static state values. Ambient light,
 sky light and propagation through the current world are separate.
 
+## Resolve a vanilla block state offline
+
+`vanilla_block_state_from_properties(name, properties, *, hashed, protocol=2225)`
+returns an immutable `BlockState` with the exact name, canonical properties,
+runtime ID, `light_emission` and `light_filter`. Use `hashed=False` for the
+sequential palette index or `hashed=True` for the unsigned network hash.
+The function uses the packaged palette and works without a joined session.
+Each result has its own read-only copy of the canonical properties.
+
+Supply a namespaced name and every property of the state. Byte properties
+accept booleans or their integer values `0` and `1`. Returned byte properties
+are integers. Int and String properties require Python `int` and `str`
+values. Unknown names, missing or extra keys, and invalid values return `None`.
+An unsupported protocol raises `ValueError`.
+
+```python
+from endpilot import vanilla_block_state_from_properties
+
+state = vanilla_block_state_from_properties(
+    "minecraft:stone_button", {"facing_direction": 1, "button_pressed_bit": True},
+    hashed=True,
+)
+state.runtime_id   # 4252161312
+```
+
 ## Calculate block light at an observed position
 
 `bot.block_light((x, y, z))` calculates the settled block light from current

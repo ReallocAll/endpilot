@@ -11,7 +11,7 @@ from .blocks import (
     BlockChange, BlockEntityUpdate, BlockMatch, BlockObservation, BlockSearchResult, BlockState, BlockStateObservation,
     ColumnCoverage,
     ColumnCoverageEvent, ColumnCoverageInvalidated, DimensionBounds, MiningAborted, MiningEvent, MiningFaceUnavailable,
-    MiningTarget,
+    MiningTarget, vanilla_block_state_from_properties,
 )
 from .books import BookSnapshot
 from .boss_bars import BossBar, BossBarEvent, BossBarEventKind
@@ -281,6 +281,7 @@ __all__ = [
     "transfer_range",
     "vanilla_biomes",
     "vanilla_block_drops",
+    "vanilla_block_state_from_properties",
     "vanilla_blocks",
     "vanilla_entity_dimensions",
     "vanilla_entity_type_families",
