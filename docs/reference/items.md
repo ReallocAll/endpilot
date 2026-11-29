@@ -666,6 +666,16 @@ descriptions take precedence. An incomplete replacement receipt can leave
 the slot unknown until a new full description arrives. A second write to the
 same armor slot is rejected while a creative equip for it is in flight.
 
+On protocol 2225, `await bot.clear_creative_armor_slot("head")` destroys
+just the observed equipment in that slot, even when the main inventory is
+full. Open the player's own creative inventory first. Use `head`, `chest`, `legs`, `feet`
+or the corresponding numbers `0`–`3`. The method returns the matching
+server verdict, or `None` when the slot is already confirmed empty.
+Read `bot.armor_slots` for the server-observed result. A submitted clear
+can leave its slot unknown until a fresh server description arrives.
+If the call is interrupted, `creative_progress` records the prepared
+request, its submission state, and any matched verdict.
+
 On protocol 2225, `await bot.equip_creative_offhand(entry, amount=1)` equips
 one plain shield or up to 64 ordinary arrows from the current creative
 catalog. The player's own inventory window must be open, and the offhand
@@ -692,20 +702,27 @@ an already empty slot, an unknown slot, a rejection, or an unconfirmed result.
 `result.complete` requires each selected slot to be observed empty at return.
 
 Pass `include_armor=True` to clear head, chest, legs and feet after the selected
-main inventory slots. Pass `[]` to select armor only. Each equipped piece is
-moved to a confirmed empty main inventory slot, which may be outside the
-selection. The server's receipt must identify that moved stack before the SDK
-destroys it. Clearing the offhand requires a separate opt-in.
+main inventory slots. Pass `[]` to select armor only. When a confirmed empty
+main inventory slot is available, the SDK moves each equipped piece there,
+including to a slot outside the selection. The server's receipt must
+identify the moved stack before the SDK destroys it. On protocol 2225, when
+all 36 main inventory slots are confirmed occupied, the SDK destroys each equipped
+piece in its own armor slot and requires a matching zero-quantity verdict
+and a server observation of the empty slot. Clearing the offhand requires
+a separate opt-in.
 
 With this option, `result.armor` reports the four armor outcomes in order.
 `result.slots` still reports the selected main inventory slots. Each armor
 outcome has a `staging_slot` and `unequip` and `destroy` request progress when
-those steps were prepared. `staged` is `"confirmed"` when the moved stack is
+those steps were prepared. Direct destruction records `destroy` with action
+`"destroy_armor"` and leaves `staging_slot` and `unequip` empty.
+`staged` is `"confirmed"` when the moved stack is
 still observed there, `"unknown"` when its presence cannot be confirmed, and
 `None` when there is no outstanding staged stack to report. An unobserved armor
 slot is `"unknown"`. A rejection or an unconfirmed change stops further armor
-requests and leaves the remaining outcomes `"pending"`. If no empty staging
-slot is confirmed for an observed piece, the operation raises `RuntimeError`.
+requests and leaves the remaining outcomes `"pending"`. If there is neither
+a confirmed empty staging slot nor a confirmed full main inventory, the
+operation raises `RuntimeError`.
 `result.complete` also requires all four armor slots to be observed empty.
 
 Pass `include_crafting_grid=True` to clear the personal 2×2 crafting grid

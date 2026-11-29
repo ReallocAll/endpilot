@@ -2112,6 +2112,16 @@ class Bot:
         """
         return await self._require_creative_inventory().clear_grid_slot(slot, crafting=self._recipes, timeout=timeout)
 
+    async def clear_creative_armor_slot(
+        self, armor_slot: int | Literal["head", "chest", "legs", "feet"], *, timeout: float = 15,
+    ):
+        """Destroy the observed equipment in one slot of the player's creative inventory.
+
+        Return BDS's matching verdict, or None for a confirmed empty slot.
+        Read armor_slots for the resulting server observation.
+        """
+        return await self._require_creative_inventory().clear_armor_slot(armor_slot, timeout=timeout)
+
     async def clear_creative_inventory(
         self, slots: Iterable[int] | None = None, *, include_armor: bool = False,
         include_crafting_grid: bool = False, include_offhand: bool = False, timeout: float = 15,
@@ -2119,7 +2129,9 @@ class Bot:
         """Clear selected observed slots, defaulting to all main inventory slots.
 
         The result reports each selected slot in order. With include_armor,
-        four additional results report armor clearing after the main inventory.
+        four additional results report armor clearing after the selected main
+        slots. If all 36 main inventory slots are confirmed occupied, equipped
+        armor is destroyed directly in its slot.
         With include_crafting_grid, four results report the personal crafting
         grid (slots 28–31) after the main inventory and any selected armor.
         With include_offhand, the separate offhand result is checked last.

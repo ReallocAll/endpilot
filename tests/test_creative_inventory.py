@@ -667,19 +667,15 @@ class CreativeInventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.creative_progress.clear_result.offhand.status, "unconfirmed")
         self.assertEqual(self.bot.offhand_item.net_id_variant, 101)
 
-    async def test_armor_without_empty_staging_slot_preserves_original_runtime_error(self):
-        for count, message in ((35, "no empty main inventory slot is confirmed"), (36, "the main inventory is full")):
-            with self.subTest(count=count):
-                await self.join(self.mode.CREATIVE)
-                await self.deliver(self.open(), self.item_slot("ARMOR", 0, 25),
-                                   *(self.item_slot("INVENTORY", index, 50 + index) for index in range(count)))
-                with self.assertRaisesRegex(RuntimeError, message) as caught:
-                    await self.bot.clear_creative_inventory([], include_armor=True)
-                self.assertEqual(caught.exception.creative_progress.requests, ())
-                self.assertEqual([row.status for row in caught.exception.creative_progress.clear_result.armor],
-                                 ["pending"] * 4)
-                self.assertTrue(self.transport.sent.empty())
-                await self.bot.close()
+    async def test_armor_without_empty_staging_slot_preserves_unknown_inventory_error(self):
+        await self.join(self.mode.CREATIVE)
+        await self.deliver(self.open(), self.item_slot("ARMOR", 0, 25),
+                           *(self.item_slot("INVENTORY", index, 50 + index) for index in range(35)))
+        with self.assertRaisesRegex(RuntimeError, "no empty main inventory slot is confirmed") as caught:
+            await self.bot.clear_creative_inventory([], include_armor=True)
+        self.assertEqual(caught.exception.creative_progress.requests, ())
+        self.assertEqual([row.status for row in caught.exception.creative_progress.clear_result.armor], ["pending"] * 4)
+        self.assertTrue(self.transport.sent.empty())
 
     async def test_armor_rejections_stop_and_report_the_staged_piece(self):
         for reject in ("take", "destroy"):

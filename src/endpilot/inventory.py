@@ -79,6 +79,16 @@ def _normal_armor_fits_slot(name: str | None, slot: int) -> bool:
     return name in ARMOR_VALUES and name.endswith(_ARMOR_SUFFIXES[slot])
 
 
+def _armor_slot_index(slot: int | str) -> int:
+    if isinstance(slot, str):
+        if slot not in _ARMOR_SLOT_NAMES:
+            raise ValueError("armor slot must be head, chest, legs or feet")
+        slot = _ARMOR_SLOT_NAMES.index(slot)
+    if not 0 <= slot < len(_ARMOR_SLOT_NAMES):
+        raise ValueError("armor slot must be between 0 and 3")
+    return slot
+
+
 @dataclass(frozen=True, slots=True)
 class _BlockTransferEndpoint:
     dimension: int | None
@@ -315,12 +325,15 @@ class Inventory:
             self._drop_origins.pop(slot, None)
         else:
             self._drop_origins[slot] = drop_origin
+        if 0 <= slot < 9:
+            # A reconstructed verdict must not erase a newer observation
+            # that already disagreed with the previous inventory descriptor.
+            if received or self._main_slot_agrees_with_equipment(slot, self._observed_stack(slot)):
+                self._record_damage_descriptor((None, slot), item, received=received)
         if item is None:
             self._slots.pop(slot, None)
         else:
             self._slots[slot] = item
-        if 0 <= slot < 9:
-            self._record_damage_descriptor((None, slot), item, received=received)
         if received:
             self._count_observation_gaps.discard(slot)
         event = self._events.get(slot)
@@ -693,6 +706,16 @@ class Inventory:
 
     def _observed_stack(self, slot: int) -> HeldItemStack | None:
         return _stack_snapshot(self._slots.get(slot))
+
+    def _main_slot_agrees_with_equipment(
+        self, slot: int, expected: HeldItemStack | None, *, correction: HeldItemStack | None = None,
+    ) -> bool:
+        """Accept absent corroboration or an exact match to either allowed snapshot."""
+        equipped = self._damage_descriptors.get((None, slot))
+        if equipped is None:
+            return True
+        observed = _stack_snapshot(equipped)
+        return observed == expected or observed == correction
 
     def _has_confirmed_selection(self, slot: int, item) -> bool:
         expected = _stack_snapshot(item)
@@ -1242,21 +1265,32 @@ class Inventory:
 
         return await self._request_item_stack(request, apply, timeout=timeout, _on_slot_observed=observe)
 
-    def _empty_main_inventory_destination(self) -> int:
-        complete = True
+    def _find_empty_main_inventory_destination(self) -> tuple[int | None, bool]:
+        known_full = True
         for index in range(_MAIN_INVENTORY_SIZE):
             item = self._slots.get(index)
             if (item is None or self._main_transfer_slot_is_unconfirmed(index) or index in self._drop_key_counts
-                    or self._requests_for_endpoints(((None, index),))):
-                complete = False
+                    or index in self._count_observation_gaps or self._requests_for_endpoints(((None, index),))
+                    or not self._main_slot_agrees_with_equipment(index, _stack_snapshot(item))):
+                known_full = False
                 continue
             if not item.id and not item.stack_size and not item.net_id_variant:
-                return index
+                return index, False
             if not item.id or not item.stack_size:
-                complete = False
-        if complete:
+                known_full = False
+        return None, known_full
+
+    def _empty_main_inventory_destination(self) -> int:
+        slot, known_full = self._find_empty_main_inventory_destination()
+        if slot is not None:
+            return slot
+        if known_full:
             raise RuntimeError("the main inventory is full")
         raise RuntimeError("no empty main inventory slot is confirmed")
+
+    def _main_inventory_is_known_full(self) -> bool:
+        return (self._find_empty_main_inventory_destination() == (None, True)
+                and all(_valid_transfer_stack(self._slots[index]) for index in range(_MAIN_INVENTORY_SIZE)))
 
     async def unequip_armor(
         self, armor_slot: int | Literal["head", "chest", "legs", "feet"],
@@ -1271,12 +1305,7 @@ class Inventory:
 
     async def _unequip_armor(self, armor_slot, destination_slot=None, *, timeout,
                             before_write=None, track=None):
-        if isinstance(armor_slot, str):
-            if armor_slot not in _ARMOR_SLOT_NAMES:
-                raise ValueError("armor slot must be head, chest, legs or feet")
-            armor_slot = _ARMOR_SLOT_NAMES.index(armor_slot)
-        if not 0 <= armor_slot < 4:
-            raise ValueError("armor slot must be between 0 and 3")
+        armor_slot = _armor_slot_index(armor_slot)
         automatic = destination_slot is None
         if not automatic and not 0 <= destination_slot <= 255:
             raise ValueError("destination slot must fit in a byte")
@@ -1349,10 +1378,12 @@ class Inventory:
             if any(other is not pending for other in self._requests_for_endpoints(pending.endpoints)):
                 raise RuntimeError("an armor transfer slot has an item-stack request in flight")
             armor = self._armor_slots.get(armor_slot)
-            inventory = self._slots.get(destination_slot)
+            inventory = self._observed_stack(destination_slot)
             if (self._main_transfer_slot_is_unconfirmed(destination_slot) or destination_slot in self._drop_key_counts
+                    or destination_slot in self._count_observation_gaps
                     or _stack_snapshot(armor) != original[armor_endpoint]
-                    or _stack_snapshot(inventory) != original[inventory_endpoint]):
+                    or inventory != original[inventory_endpoint]
+                    or not self._main_slot_agrees_with_equipment(destination_slot, inventory)):
                 raise RuntimeError("an armor transfer slot changed before submission")
             if track is not None:
                 track(destination_slot, request_id, None)
@@ -1407,6 +1438,10 @@ class Inventory:
                             updated = None
                         else:
                             updated = _response_item(b, expected, expected, slot)
+                        if automatic and not self._main_slot_agrees_with_equipment(
+                            index, _stack_snapshot(current), correction=_stack_snapshot(updated),
+                        ):
+                            continue
                         self._set_slot(index, updated)
             retire_armor(response)
 

@@ -11,9 +11,8 @@ from ._armor_values_2225 import ARMOR_VALUES
 from ._stack_limits_2225 import STACK_LIMITS
 from .compression import PacketConnection
 from .inventory import (
-    _ARMOR_SLOT_NAMES, _DAMAGE_OFFHAND_SLOT, _CraftingGridEndpoint, _correct_observed_item, _exchange_receipt,
-    _normal_armor_fits_slot,
-    _response_item, _stack_snapshot, _valid_transfer_stack,
+    _ARMOR_SLOT_NAMES, _DAMAGE_OFFHAND_SLOT, _CraftingGridEndpoint, _armor_slot_index, _correct_observed_item,
+    _exchange_receipt, _normal_armor_fits_slot, _response_item, _stack_snapshot, _valid_transfer_stack,
 )
 from .item_user_data import read_item_user_data
 from .recipes import _PERSONAL_GRID_SLOTS
@@ -66,7 +65,7 @@ class CreativeCatalog:
 @dataclass(frozen=True, slots=True)
 class CreativeRequestProgress:
     slot: int
-    action: Literal["take", "destroy", "destroy_grid", "destroy_offhand"]
+    action: Literal["take", "destroy", "destroy_grid", "destroy_armor", "destroy_offhand"]
     request_id: int
     submitted: bool | None
     verdict: object | None = None
@@ -430,7 +429,7 @@ class CreativeInventory:
                 observed_occupied = True
 
         def unconfirmed():
-            if not self._grid_action_is_current(window, mode_generation):
+            if not self._personal_action_is_current(window, mode_generation):
                 return
             item = crafting._known_grid_slot(window, slot)
             old_stack = replacing and item is not None and item.net_id_variant == old_net_id
@@ -710,6 +709,28 @@ class CreativeInventory:
             progress.attach(error)
             raise
 
+    async def clear_armor_slot(self, slot, *, timeout):
+        window = self._window()
+        self._require_personal_action(window, None, "creative armor clear")
+        if type(slot) is not int and not isinstance(slot, str):
+            raise ValueError("armor slot must be a name or an integer from 0 to 3")
+        slot = _armor_slot_index(slot)
+        if self._inventory._has_submitted_request(((_ARMOR, slot),)):
+            raise RuntimeError("the armor slot has an item-stack request in flight")
+        observed = self._observed_armor_for_clear(slot)
+        if observed is None:
+            raise ValueError("the armor slot needs an observed single stack or confirmed empty slot")
+        if not observed.id:
+            return None
+        deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
+        progress = _Progress()
+        try:
+            async with asyncio.timeout_at(deadline):
+                return await self._destroy_armor(window, slot, observed, progress, deadline=deadline)
+        except (Exception, asyncio.CancelledError) as error:
+            progress.attach(error)
+            raise
+
     def _clear_verdict(self, slot, reply):
         if reply.result.name != "SUCCESS":
             return CreativeClearSlot(slot, "rejected", reply)
@@ -791,7 +812,16 @@ class CreativeInventory:
                     elif self._armor_empty(index):
                         armor[index] = replace(outcome, status="already_empty")
                     else:
-                        await self._clear_armor_slot(index, _stack_snapshot(observed), window, progress, armor)
+                        direct = self._observed_armor_for_clear(index) if (
+                            self._containers._is_personal_inventory_window(window)
+                            and not self._containers._window_close_requested
+                            and not self._inventory._requests_for_endpoints(((_ARMOR, index),))
+                            and self._inventory._main_inventory_is_known_full()
+                        ) else None
+                        if direct is None:
+                            await self._clear_armor_slot(index, _stack_snapshot(observed), window, progress, armor)
+                        else:
+                            await self._destroy_armor(window, index, direct, progress, deadline=budget.when(), bulk=armor)
                         if armor[index].status != "cleared":
                             break
                 for slot in grid:
@@ -951,7 +981,7 @@ class CreativeInventory:
         if type(slot) is not int or slot not in _PERSONAL_GRID_SLOTS:
             raise ValueError("personal crafting grid slot must be between 28 and 31")
 
-    def _grid_action_is_current(self, window, mode_generation):
+    def _personal_action_is_current(self, window, mode_generation):
         return (self._game_mode_generation is mode_generation and not self._inventory._request_stream_ended
                 and self._containers.window is window and not self._containers._window_close_requested)
 
@@ -974,7 +1004,7 @@ class CreativeInventory:
         submission_uncertain = False
 
         def invalidate_old():
-            if self._grid_action_is_current(window, mode_generation):
+            if self._personal_action_is_current(window, mode_generation):
                 current = crafting._known_grid_slot(window, slot)
                 if current is not None and current.net_id_variant == item.net_id_variant:
                     crafting._invalidate_grid_slot(slot)
@@ -1001,7 +1031,7 @@ class CreativeInventory:
         def apply(reply):
             update_progress(True, reply)
             if single:
-                if not self._grid_action_is_current(window, mode_generation):
+                if not self._personal_action_is_current(window, mode_generation):
                     return
                 if ((submission_uncertain or reply.result.name == "SUCCESS")
                         and not crafting._grid_state_is_current(window, slot, expected[slot])):
@@ -1020,6 +1050,78 @@ class CreativeInventory:
         item = self._inventory.armor_slots.get(index)
         return item is not None and not item.id and not item.stack_size and not item.net_id_variant
 
+    def _observed_armor_for_clear(self, slot):
+        inventory = self._inventory
+        endpoint = (_ARMOR, slot)
+        current = inventory._armor_slots.get(slot)
+        received = inventory._damage_descriptors.get(endpoint)
+        if (_valid_transfer_stack(current) and (not current.id or current.stack_size == 1)
+                and _stack_snapshot(current) == _stack_snapshot(received)
+                and not inventory._swap_slots_need_observation((endpoint,))):
+            return current
+        return None
+
+    async def _destroy_armor(self, window, slot, item, progress, *, deadline, bulk=None):
+        inventory = self._inventory
+        b = self._binding
+        mode_generation = self._game_mode_generation
+        endpoint = (_ARMOR, slot)
+        expected = _stack_snapshot(item)
+        request_id = inventory._allocate_request_id()
+        request = b.ItemStackRequestPacketData.RequestData(
+            client_request_id=b.ItemStackRequestId(raw_id=request_id),
+            actions=[b.ItemStackRequestCereal.DestroyActionData(
+                amount=1, source=self._slot_info(_ARMOR, slot, expected.net_id),
+            )],
+            strings_to_filter=[], strings_to_filter_origin=b.TextProcessingEventOrigin.UNKNOWN,
+        )
+        step = len(progress.requests)
+        update_progress = progress.start(slot, "destroy_armor", request_id)
+
+        def invalidate_old():
+            # Armor belongs to the player across inventory windows. An old
+            # receipt can disprove the same stack, but cannot replace a new one.
+            if _stack_snapshot(inventory._armor_slots.get(slot)) == expected:
+                inventory._set_armor_slot(slot, None)
+                inventory._unconfirmed_swap_slots.add(endpoint)
+
+        def at_write():
+            self._require_personal_action(window, deadline, "creative armor clear")
+            if self._game_mode_generation is not mode_generation:
+                raise RuntimeError("the creative armor clear's mode changed before submission")
+            if self._observed_armor_for_clear(slot) is not item:
+                raise RuntimeError("the creative armor stack changed before submission")
+            if bulk is not None and not inventory._main_inventory_is_known_full():
+                raise RuntimeError("the main inventory is no longer confirmed full")
+            invalidate_old()
+            update_progress(None)
+
+        def apply(reply):
+            update_progress(True, reply)
+            if reply.result.name == "SUCCESS":
+                invalidate_old()
+
+        try:
+            return await inventory._request_item_stack(
+                request, apply, timeout=None, _at_write=at_write, _exclusive_exchange=True, _creative_armor=True,
+                _on_unconfirmed=invalidate_old, _on_failed_submission=invalidate_old,
+                after_send=lambda: update_progress(True),
+            )
+        finally:
+            if bulk is not None:
+                destroy = progress.requests[step]
+                reply = destroy.verdict
+                status = "unconfirmed"
+                if reply is not None:
+                    if reply.result.name != "SUCCESS":
+                        status = "rejected"
+                    elif self._personal_action_is_current(window, mode_generation):
+                        receipt = _exchange_receipt(reply, (_ARMOR,), slot)
+                        observed = self._observed_armor_for_clear(slot)
+                        if receipt is not None and not receipt.amount and observed is not None and not observed.id:
+                            status = "cleared"
+                bulk[slot] = replace(bulk[slot], status=status, destroy=destroy)
+
     @staticmethod
     def _armor_transfer_target(source, slot, verdict):
         # The correction identifies the resulting stack, which can get a new ID.
@@ -1032,9 +1134,11 @@ class CreativeInventory:
         return replace(source, net_id=int(net_id.raw_id))
 
     def _staged_armor_matches(self, slot, expected):
-        return (expected is not None and not self._inventory._main_transfer_slot_is_unconfirmed(slot)
-                and slot not in self._inventory._drop_key_counts
-                and _stack_snapshot(self._inventory.slots.get(slot)) == expected)
+        inventory = self._inventory
+        return (expected is not None and not inventory._main_transfer_slot_is_unconfirmed(slot)
+                and slot not in inventory._drop_key_counts and slot not in inventory._count_observation_gaps
+                and inventory._observed_stack(slot) == expected
+                and inventory._main_slot_agrees_with_equipment(slot, expected))
 
     async def _clear_armor_slot(self, index, source, window, progress, results):
         take_step = len(progress.requests)
@@ -1089,10 +1193,9 @@ class CreativeInventory:
         if unequip.verdict is not None and unequip.verdict.result.name != "SUCCESS":
             status = "rejected"
         elif destroy is not None and destroy.verdict is not None and destroy.verdict.result.name == "SUCCESS":
-            observed = self._inventory.slots.get(slot)
-            empty = (observed is not None and not observed.id and not observed.stack_size and not observed.net_id_variant
-                     and not self._inventory._main_transfer_slot_is_unconfirmed(slot)
-                     and slot not in self._inventory._drop_key_counts)
+            observed = self._inventory._observed_stack(slot)
+            empty = (observed is not None and not observed.item_id and not observed.count and not observed.net_id
+                     and self._staged_armor_matches(slot, observed))
             if not empty:
                 staged = "unknown"
             elif self._armor_empty(index):
@@ -1188,7 +1291,11 @@ class CreativeInventory:
                 corrections = _player_slot_corrections(response, index)
                 current = self._inventory.slots.get(index)
                 if len(corrections) == 1 and _stack_snapshot(current) == original_snapshot:
-                    self._inventory._set_slot(index, _correct_observed_item(b, current, corrections[0]))
+                    updated = _correct_observed_item(b, current, corrections[0])
+                    if self._inventory._main_slot_agrees_with_equipment(
+                        index, original_snapshot, correction=_stack_snapshot(updated),
+                    ):
+                        self._inventory._set_slot(index, updated)
                 return
             for container in response.containers or ():
                 if container.full_container_name.name.name not in _PLAYER_CONTAINERS:
