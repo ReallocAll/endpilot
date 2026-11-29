@@ -1907,6 +1907,7 @@ class Inventory:
         cereal = b.ItemStackRequestCereal
         loop = asyncio.get_running_loop()
         furnace_slot = containers is not None and window.container_type == "FURNACE" and 0 <= index < 3
+        furnace_return = strict and containers is None and not take and window.container_type == "FURNACE"
         if crafting is not None:
             peer_domains = ("CRAFTING_INPUT_CONTAINER",)
             peer_endpoint = _CraftingGridEndpoint(id(window), index, personal=window.container_type == "INVENTORY")
@@ -2000,14 +2001,21 @@ class Inventory:
 
         def observe(endpoint, item):
             nonlocal observed_input_after_move
+            snapshot = _stack_snapshot(item)
             # Keep unchanged reports for invalidation if the pair cannot be reconciled.
             observations[endpoint] = (observations.get(endpoint, False) or preserve_observations
-                                      or _stack_snapshot(item) != expected[endpoint])
+                                      or snapshot != expected[endpoint])
+            if furnace_return and snapshot == expected[endpoint] and is_current():
+                # A repeated pre-write report cannot settle this transfer, even if its window closes.
+                if endpoint == cursor_endpoint:
+                    self._cursor_item = None
+                else:
+                    self._invalidate_cursor_peer(peer_endpoint, crafting)
             if furnace_slot and index == 0 and endpoint == peer_endpoint:
                 if not _valid_transfer_stack(item):
                     observed_input_after_move = None
                 elif item.stack_size == input_count_after_move:
-                    observed_input_after_move = _stack_snapshot(item)
+                    observed_input_after_move = snapshot
 
         def mark_overlap():
             nonlocal overlapped
@@ -2026,12 +2034,13 @@ class Inventory:
             if peer_delta + cursor_delta != 0 or not 0 < moved <= amount or (take and moved != amount):
                 return None
             source_item = peer_item if take else cursor_item
-            if crafting is not None or armor or furnace_slot:
+            if crafting is not None or armor or furnace_slot or furnace_return:
                 source_row, target_row = ((peer_receipt, cursor_receipt) if take else (cursor_receipt, peer_receipt))
                 target_item = cursor_item if take else peer_item
                 source_id = int(source_item.net_id_variant)
                 target_id = int(target_row.item_stack_net_id.raw_id)
-                if moved != amount or (source_row.amount and source_row.item_stack_net_id.raw_id != source_id):
+                if ((not furnace_return and moved != amount)
+                        or (source_row.amount and source_row.item_stack_net_id.raw_id != source_id)):
                     return None
                 if target_item.id:
                     if target_id != target_item.net_id_variant:

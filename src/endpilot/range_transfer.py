@@ -90,6 +90,15 @@ def _merge_key(stack):
     return stack.id, stack.aux_value, stack.block_runtime_id, bytes(stack.user_data_buffer)
 
 
+def _same_occupied_stack_net_id(first, second):
+    return first.id != 0 and second.id != 0 and first.net_id_variant == second.net_id_variant
+
+
+def _registered_stack_limit(bot: Bot, item_id: int) -> int | None:
+    registry = bot.item_registry
+    return None if registry is None else STACK_LIMITS.get(registry.name_for_id(item_id))
+
+
 def _plan_step(source, destination, item_id, remaining, limit, source_slots, destination_slots, *,
                match=None, window_is_current=None, writable_source=None, writable_destination=None):
     candidates = []
@@ -249,7 +258,7 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
     cursor = inventory._cursor_item
     if not (_valid_transfer_stack(cursor) and _valid_transfer_stack(peer)):
         raise RuntimeError("clicking requires observed cursor and slot descriptions with valid stack network IDs")
-    if cursor.id and peer.id and cursor.net_id_variant == peer.net_id_variant:
+    if _same_occupied_stack_net_id(cursor, peer):
         raise RuntimeError("occupied clicked slots require distinct stack network IDs")
 
     right = button == "right"
@@ -305,8 +314,7 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
             )
 
         def merge_amount():
-            registry = bot.item_registry
-            limit = None if registry is None else STACK_LIMITS.get(registry.name_for_id(cursor.id))
+            limit = _registered_stack_limit(bot, cursor.id)
             if limit is None or peer.stack_size > limit:
                 raise RuntimeError("clicking requires a known stack capacity")
             return min(1 if right else cursor.stack_size, limit - peer.stack_size)
@@ -358,12 +366,19 @@ async def _transfer_cursor(
              and containers._window_open_block_name == "minecraft:chest")
     workbench = window is not None and window.container_type == "WORKBENCH" and not to_chest_slot
     personal = not to_chest_slot and containers is not None and containers._is_personal_inventory_window(window)
-    block_window = ((chest or workbench) and window.position is not None
+    returning_to_main = mode == "return" and not to_chest_slot
+    furnace = (returning_to_main and window is not None and containers is not None
+               and bot.game_mode == GameType.SURVIVAL and containers._ordinary_furnace_window_is_current(window))
+    block_window = ((chest or workbench or furnace) and window.position is not None
                     and window.entity_unique_id == -1 and bot.protocol.number == 2225)
     if inventory is None or not (personal or block_window):
+        if returning_to_main:
+            raise RuntimeError("open a protocol 2225 workbench, observed ordinary chest, personal inventory "
+                               "or current ordinary furnace in survival mode to return the cursor to main inventory")
         raise RuntimeError("open a protocol 2225 workbench, observed ordinary chest or personal inventory for cursor transfers")
     chest_width = containers._ordinary_chest_width(window) if chest else None
     layout = containers._layout_token if chest else None
+    mode_generation = inventory._game_mode_generation() if furnace else None
     if to_chest_slot and chest_width is not None:
         if take and slots >= chest_width:
             raise ValueError(f"source_slot must be within 0..{chest_width - 1} for this chest")
@@ -374,6 +389,9 @@ async def _transfer_cursor(
         return (inventory._cursor_window is window and (not chest or (
             containers._layout_token is layout and containers._ordinary_chest_width(window) == chest_width
             and chest_width is not None
+        )) and (not furnace or (
+            inventory._game_mode_generation() is mode_generation
+            and containers._ordinary_furnace_window_is_current(window)
         )))
 
     steps = []
@@ -408,8 +426,7 @@ async def _transfer_cursor(
         return result("source_exhausted" if take or place_one else "complete")
 
     item_id = int(source_item.id)
-    registry = bot.item_registry
-    limit = None if registry is None else STACK_LIMITS.get(registry.name_for_id(item_id))
+    limit = None if furnace else _registered_stack_limit(bot, item_id)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     remaining = requested
@@ -426,9 +443,15 @@ async def _transfer_cursor(
             else:
                 destinations = {index: item for index in slots
                                 if (item := read_peer(index)) is not None}
+                if furnace:
+                    limit = _registered_stack_limit(bot, item_id)
+                writable_destinations = {
+                    index for index, item in destinations.items()
+                    if writable(index, exclusive_only=False)
+                    and not (furnace and _same_occupied_stack_net_id(cursor_item, item))
+                }
                 plan = _plan_step({0: cursor_item}, destinations, item_id, remaining, limit, range(1), slots,
-                                  writable_destination={index for index in destinations
-                                                        if writable(index, exclusive_only=False)})
+                                  writable_destination=writable_destinations)
                 if isinstance(plan, str):
                     return result(plan)
                 _, index, amount = plan
@@ -449,6 +472,11 @@ async def _transfer_cursor(
                 nonlocal confirmed, expected_cursor
                 confirmed, expected_cursor = moved, cursor_after
 
+            def validate_merge_capacity():
+                current_limit = _registered_stack_limit(bot, item_id)
+                if current_limit is None or peer_item.stack_size + amount > current_limit:
+                    raise _InventoryMoveNotSubmitted("unconfirmed")
+
             def record_reply(reply):
                 verdict = reply.result.name
                 current = window_is_current()
@@ -465,7 +493,8 @@ async def _transfer_cursor(
                 reply = await inventory._move_cursor_step(
                     window, index, amount, take=take, peer_item=peer_item, cursor_item=cursor_item,
                     timeout=time_left, on_submitted=record_submission, on_confirmed=confirm,
-                    window_is_current=window_is_current, containers=containers if to_chest_slot else None,
+                    window_is_current=window_is_current, containers=containers if to_chest_slot else None, strict=furnace,
+                    validate_at_write=validate_merge_capacity if furnace and peer_item.id else None,
                 )
             except _InventoryMoveNotSubmitted as stopped:
                 steps.pop()

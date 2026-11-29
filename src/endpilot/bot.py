@@ -2717,7 +2717,12 @@ class Bot:
     async def return_cursor_to_inventory(
         self, destination_slots: range, *, timeout: float = 15,
     ) -> RangeTransferResult:
-        """Return the observed cursor stack to compatible or empty main inventory slots in the range."""
+        """Return the observed cursor stack to compatible or empty main inventory slots in the range.
+
+        In survival this also accepts a current protocol 2225 ordinary furnace
+        with all three slots and a cursor observation in that same window.
+        Items that do not fit in the authorized slots stay on the cursor.
+        """
         return await _transfer_cursor(self, destination_slots, mode="return", timeout=timeout)
 
     async def return_cursor_to_container(

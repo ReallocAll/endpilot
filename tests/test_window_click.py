@@ -15,7 +15,7 @@ ARMOR = "ARMOR_CONTAINER"
 FURNACE_INPUT = "FURNACE_INGREDIENT_CONTAINER"
 FUEL = "FURNACE_FUEL_CONTAINER"
 FURNACE_RESULT = "FURNACE_RESULT_CONTAINER"
-COAL = 304
+COAL, IRON_INGOT = 304, 307
 IRON_HELMET, GOLD_HELMET, IRON_CHEST, GOLD_CHEST = 346, 354, 347, 355
 
 
@@ -70,6 +70,299 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
         self.observe_block(block)
         self.game_mode("SURVIVAL")
         self.open_window(window_type, *slots, width=width)
+
+    def seed_furnace_return(self):
+        self.open_furnace()
+        self.bot._session.item_registry = ItemRegistrySnapshot({IRON_INGOT: "minecraft:iron_ingot"})
+        self.cursor(IRON_INGOT, 4, 6)
+        self.player_slot(11, self.stack())
+        self.player_slot(12, self.stack(IRON_INGOT, 63, 4))
+        self.player_slot(13, self.stack())
+
+    def furnace_return_registry(self, name):
+        self.emit(self.b.ItemRegistryPacket(items=[self.b.ItemData(id=IRON_INGOT, name=name)]))
+        self.assertEqual(self.bot.item_registry.name_for_id(IRON_INGOT), name)
+
+    async def test_furnace_return_cannot_merge_two_slots_with_the_same_net_id(self):
+        self.seed_furnace_return()
+        self.player_slot(12, self.stack(IRON_INGOT, 63, 6))
+        send = self.stream.send
+
+        async def refuse_if_written(packet, **kwargs):
+            await send(packet, **kwargs)
+            request, = packet.requests
+            self.reply(request, verdict="FAILED_TO_VALIDATE_DST_SLOT")
+
+        with patch.object(self.stream, "send", refuse_if_written):
+            blocked = await self.bot.return_cursor_to_inventory(range(12, 13))
+        self.assertEqual([(action.amount, self.address(action.source), self.address(action.destination))
+                          for request in self.outgoing() for action in request.actions], [])
+        self.assertEqual((blocked.stop_reason, blocked.steps), ("unconfirmed", ()))
+
+        pending = self.hold_requests()
+        moving = self.start(self.bot.return_cursor_to_inventory(range(12, 14)))
+        request = await asyncio.wait_for(pending.get(), 1)
+        action, = request.actions
+        self.assertEqual((action.amount, self.address(action.destination)), (4, (ranges.PLAYER, 13, 0)))
+        self.reply(request, [(CURSOR, 0, 0, None), (ranges.PLAYER, 13, 4, 6)])
+        self.assertEqual((await moving).confirmed_count, 4)
+        self.assertEqual(self.bot.inventory_slots[12].stack_size, 63)
+
+    async def test_furnace_return_rechecks_merge_capacity_at_write_and_allows_an_empty_slot(self):
+        self.addCleanup(self.stream.subscribe_raw(self.bot._session._on_item_registry))
+        pending = self.hold_requests()
+        for latest_name in ("test:unknown", "minecraft:snowball"):
+            with self.subTest(latest_name=latest_name):
+                self.seed_furnace_return()
+                sent = len(self.outgoing())
+                send = self.stream.send
+
+                async def change_registry(packet, **kwargs):
+                    self.furnace_return_registry(latest_name)
+                    await send(packet, **kwargs)
+                    request = pending.get_nowait()
+                    self.reply(request, verdict="FAILED_TO_VALIDATE_DST_SLOT")
+
+                with patch.object(self.stream, "send", change_registry):
+                    result = await self.bot.return_cursor_to_inventory(range(12, 14))
+                self.assertEqual([(action.amount, self.address(action.destination))
+                                  for request in self.outgoing()[sent:] for action in request.actions], [])
+                self.assertEqual((result.stop_reason, result.steps), ("unconfirmed", ()))
+                self.assertEqual(self.bot.inventory_slots[12].stack_size, 63)
+
+                moving = self.start(self.bot.return_cursor_to_inventory(range(13, 14)))
+                request = await asyncio.wait_for(pending.get(), 1)
+                action, = request.actions
+                self.assertEqual((action.amount, self.address(action.destination)), (4, (ranges.PLAYER, 13, 0)))
+                self.reply(request, [(CURSOR, 0, 0, None), (ranges.PLAYER, 13, 4, 6)])
+                self.assertEqual((await moving).confirmed_count, 4)
+
+    async def test_furnace_return_keeps_confirmed_prefix_when_second_merge_loses_capacity(self):
+        self.seed_furnace_return()
+        self.player_slot(13, self.stack(IRON_INGOT, 63, 5))
+        self.addCleanup(self.stream.subscribe_raw(self.bot._session._on_item_registry))
+        pending = self.hold_requests()
+        send = self.stream.send
+
+        async def reannounce_registry(packet, **kwargs):
+            action, = packet.requests[0].actions
+            second = action.destination.slot == 13
+            self.furnace_return_registry("test:unknown" if second else "minecraft:iron_ingot")
+            await send(packet, **kwargs)
+            if second:
+                self.reply(pending.get_nowait(), verdict="FAILED_TO_VALIDATE_DST_SLOT")
+
+        with patch.object(self.stream, "send", reannounce_registry):
+            moving = self.start(self.bot.return_cursor_to_inventory(range(12, 14)))
+            first = await asyncio.wait_for(pending.get(), 1)
+            self.reply(first, [(CURSOR, 0, 3, 6), (ranges.PLAYER, 12, 64, 4)])
+            result = await moving
+        self.assertEqual((result.requested, result.confirmed_count, result.stop_reason), (4, 1, "unconfirmed"))
+        self.assertEqual([(step.destination_slot, step.confirmed) for step in result.steps], [(12, 1)])
+        self.assertEqual((len(self.outgoing()), self.bot.last_cursor_observation.count, self.bot.inventory_slots[13].stack_size),
+                         (1, 3, 63))
+
+    async def test_furnace_return_is_scoped_to_current_complete_ordinary_survival_window(self):
+        returning = self.bot.return_cursor_to_inventory
+        for kind, block, width in (("FURNACE", "minecraft:furnace", 2),
+                                   ("FURNACE", "minecraft:lit_smoker", 3),
+                                   ("SMOKER", "minecraft:smoker", 3),
+                                   ("BLAST_FURNACE", "minecraft:blast_furnace", 3)):
+            with self.subTest(kind=kind, block=block, width=width):
+                self.open_furnace(window_type=kind, block=block, width=width)
+                self.cursor(IRON_INGOT, 4, 6)
+                with self.assertRaisesRegex(RuntimeError, "current ordinary furnace"):
+                    await returning(range(11, 14))
+
+        self.seed_furnace_return()
+        self.game_mode("CREATIVE")
+        with self.assertRaisesRegex(RuntimeError, "survival"):
+            await returning(range(11, 14))
+        self.open_furnace()
+        self.assertEqual((await returning(range(11, 14))).stop_reason, "unobserved")
+        self.cursor(IRON_INGOT, 4, 6)
+        for method, argument in ((self.bot.take_inventory_to_cursor, 12), (self.bot.take_container_to_cursor, 1),
+                                 (self.bot.place_one_from_cursor, 13), (self.bot.return_cursor_to_container, range(1, 2)),
+                                 (self.bot.swap_cursor_with_inventory, 12), (self.bot.click_window_slot, 12)):
+            with self.subTest(action=method.__name__), self.assertRaises(RuntimeError):
+                await method(argument)
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_furnace_return_merges_before_earlier_empty_and_rechecks_natural_block_updates(self):
+        self.seed_furnace_return()
+        pending = self.hold_requests()
+        window = self.bot.open_window
+        returning = self.start(self.bot.return_cursor_to_inventory(range(11, 13)))
+        merge = await asyncio.wait_for(pending.get(), 1)
+        action, = merge.actions
+        self.assertEqual((action.amount, self.address(action.source), self.address(action.destination)),
+                         (1, (CURSOR, 0, 6), (ranges.PLAYER, 12, 4)))
+        self.observe_block("minecraft:lit_furnace")
+        self.reply(merge, [(CURSOR, 0, 3, 6), (ranges.PLAYER, 12, 64, 4)])
+        empty = await asyncio.wait_for(pending.get(), 1)
+        action, = empty.actions
+        self.assertEqual((action.amount, self.address(action.source), self.address(action.destination)),
+                         (3, (CURSOR, 0, 6), (ranges.PLAYER, 11, 0)))
+        self.observe_block("minecraft:furnace")
+        self.reply(empty, [(CURSOR, 0, 0, None), (ranges.PLAYER, 11, 3, 6)])
+        result = await returning
+        self.assertEqual((result.requested, result.confirmed_count, result.stop_reason), (4, 4, "complete"))
+        self.assertEqual([step.destination_slot for step in result.steps], [12, 11])
+        self.assertEqual((self.bot.inventory_slots[13].stack_size, self.bot.last_cursor_observation.count), (0, 0))
+        self.assertIs(self.bot.open_window, window)
+        self.assertEqual(len(self.outgoing()), 2)
+
+    async def test_furnace_return_stops_unwritten_remainder_when_the_furnace_or_mode_is_replaced(self):
+        pending = self.hold_requests()
+        for change in ("block", "contents", "mode"):
+            with self.subTest(change=change):
+                self.seed_furnace_return()
+                sent = len(self.outgoing())
+                entered, release = asyncio.Event(), asyncio.Event()
+                send = self.stream.send
+
+                async def pause_second(packet, **kwargs):
+                    if packet.requests[0].actions[0].destination.slot == 13:
+                        entered.set()
+                        await release.wait()
+                    await send(packet, **kwargs)
+
+                with patch.object(self.stream, "send", pause_second):
+                    returning = self.start(self.bot.return_cursor_to_inventory(range(12, 14)))
+                    merge = await asyncio.wait_for(pending.get(), 1)
+                    self.reply(merge, [(CURSOR, 0, 3, 6), (ranges.PLAYER, 12, 64, 4)])
+                    await asyncio.wait_for(entered.wait(), 1)
+                    if change == "block":
+                        self.observe_block("minecraft:stone")
+                        self.observe_block("minecraft:furnace")
+                    elif change == "contents":
+                        self.content(width=2)
+                        self.content(width=3)
+                    else:
+                        self.game_mode("CREATIVE")
+                        self.game_mode("SURVIVAL")
+                    release.set()
+                    result = await returning
+                self.assertEqual((result.requested, result.confirmed_count, result.stop_reason), (4, 1, "window_changed"))
+                self.assertEqual(len(self.outgoing()), sent + 1)
+                self.assertEqual(len(result.steps), 1)
+
+    async def test_furnace_return_ignores_late_step_on_a_reopened_same_number_window(self):
+        self.seed_furnace_return()
+        pending = self.hold_requests()
+        old = self.bot.open_window
+        returning = self.start(self.bot.return_cursor_to_inventory(range(12, 14)))
+        merge = await asyncio.wait_for(pending.get(), 1)
+        self.reply(merge, [(CURSOR, 0, 3, 6), (ranges.PLAYER, 12, 64, 4)])
+        empty = await asyncio.wait_for(pending.get(), 1)
+        self.emit(self.b.ContainerClosePacket(container_id=2, container_type=self.b.ContainerType.FURNACE))
+        self.open_furnace()
+        self.cursor(IRON_INGOT, 2, 71)
+        self.player_slot(13, self.stack(ranges.PAPER, 6, 81))
+        new = self.bot.open_window
+        self.assertIsNot(new, old)
+        self.assertEqual(new.container_id, old.container_id)
+        self.reply(empty, [(CURSOR, 0, 0, None), (ranges.PLAYER, 13, 3, 6)])
+        result = await returning
+        self.assertEqual((result.stop_reason, result.confirmed_count), ("window_changed", 1))
+        self.assertEqual([(step.request_id, step.confirmed) for step in result.steps], [(-1, 1), (-3, None)])
+        inventory = self.bot._inventory
+        self.assertEqual((inventory._cursor_item.net_id_variant, self.bot.inventory_slots[13].net_id_variant), (71, 81))
+        self.assertIs(self.bot.open_window, new)
+        self.assertEqual(len(self.outgoing()), 2)
+
+    async def test_furnace_return_needs_fresh_main_evidence_after_an_old_repeat_and_reopen(self):
+        pending = self.hold_requests()
+        for refresh_after_reopen in (False, True):
+            with self.subTest(refresh_after_reopen=refresh_after_reopen):
+                self.seed_furnace_return()
+                destination = range(13, 14)
+                returning = self.start(self.bot.return_cursor_to_inventory(destination))
+                old = await asyncio.wait_for(pending.get(), 1)
+                self.player_slot(13, self.stack())
+                self.emit(self.b.ContainerClosePacket(container_id=2, container_type=self.b.ContainerType.FURNACE))
+                self.open_furnace()
+                self.cursor(IRON_INGOT, 2, 71)
+                if refresh_after_reopen:
+                    self.player_slot(13, self.stack())
+                self.reply(old, [(CURSOR, 0, 0, None), (ranges.PLAYER, 13, 4, 6)])
+                self.assertEqual((await returning).stop_reason, "window_changed")
+                sent = len(self.outgoing())
+                if not refresh_after_reopen:
+                    blocked = await self.bot.return_cursor_to_inventory(destination)
+                    self.assertEqual((blocked.stop_reason, blocked.steps, len(self.outgoing())), ("unobserved", (), sent))
+                    self.player_slot(13, self.stack())
+                returning = self.start(self.bot.return_cursor_to_inventory(destination))
+                new = await asyncio.wait_for(pending.get(), 1)
+                action, = new.actions
+                self.assertEqual((action.amount, self.address(action.source), self.address(action.destination)),
+                                 (2, (CURSOR, 0, 71), (ranges.PLAYER, 13, 0)))
+                self.reply(new, [(CURSOR, 0, 0, None), (ranges.PLAYER, 13, 2, 71)])
+                self.assertEqual((await returning).confirmed_count, 2)
+
+    async def test_furnace_return_failed_second_step_preserves_progress_and_waits_for_both_slots(self):
+        pending = self.hold_requests()
+        for failure in ("cancel", "send", "decode"):
+            with self.subTest(failure=failure):
+                self.seed_furnace_return()
+                sent = len(self.outgoing())
+                send = self.stream.send
+                error = OSError("controlled failure after the second write")
+
+                async def possibly_fail(packet, **kwargs):
+                    await send(packet, **kwargs)
+                    if failure == "send" and packet.requests[0].actions[0].destination.slot == 13:
+                        raise error
+
+                with patch.object(self.stream, "send", possibly_fail):
+                    returning = self.start(self.bot.return_cursor_to_inventory(range(12, 14)))
+                    merge = await asyncio.wait_for(pending.get(), 1)
+                    self.reply(merge, [(CURSOR, 0, 3, 6), (ranges.PLAYER, 12, 64, 4)])
+                    empty = await asyncio.wait_for(pending.get(), 1)
+                    if failure == "cancel":
+                        returning.cancel()
+                    elif failure == "decode":
+                        self.stream.emit(RawPacket(self.b.ItemStackResponsePacket.ID, b"\x01"))
+                    error_type = {"cancel": asyncio.CancelledError, "send": OSError, "decode": ValueError}[failure]
+                    with self.assertRaises(error_type) as caught:
+                        await returning
+                if failure == "send":
+                    self.assertIs(caught.exception, error)
+                if failure == "decode":
+                    self.assertIsNotNone(caught.exception.__cause__)
+                progress = caught.exception.transfer_progress
+                self.assertEqual((progress.requested, progress.confirmed_count), (4, 1))
+                self.assertEqual([(step.request_id, step.confirmed) for step in progress.steps],
+                                 [(int(merge.client_request_id.raw_id), 1), (int(empty.client_request_id.raw_id), None)])
+
+                self.cursor(IRON_INGOT, 3, 6)
+                self.player_slot(13, self.stack())
+                blocked = await self.bot.return_cursor_to_inventory(range(13, 14))
+                self.assertEqual(blocked.stop_reason, "unconfirmed")
+                self.reply(empty, [(ranges.PLAYER, 13, 3, 6)])
+                blocked = await self.bot.return_cursor_to_inventory(range(13, 14))
+                self.assertEqual((blocked.stop_reason, blocked.steps), ("unobserved", ()))
+                self.cursor(IRON_INGOT, 3, 99)
+                blocked = await self.bot.return_cursor_to_inventory(range(13, 14))
+                self.assertEqual((blocked.stop_reason, blocked.steps), ("unobserved", ()))
+                self.assertEqual((len(self.outgoing()), progress.confirmed_count), (sent + 2, 1))
+
+    async def test_furnace_return_preserves_newer_descriptions_on_an_invalid_success(self):
+        self.seed_furnace_return()
+        pending = self.hold_requests()
+        returning = self.start(self.bot.return_cursor_to_inventory(range(12, 13)))
+        merge = await asyncio.wait_for(pending.get(), 1)
+        self.cursor(IRON_INGOT, 2, 81)
+        self.player_slot(12, self.stack(IRON_INGOT, 63, 4))
+        # The destination must retain its observed identity when a stack is merged.
+        self.reply(merge, [(CURSOR, 0, 3, 6), (ranges.PLAYER, 12, 64, 82)])
+        result = await returning
+        self.assertEqual((result.stop_reason, result.confirmed_count), ("unconfirmed", 0))
+        cursor = self.bot._inventory._cursor_item
+        self.assertEqual((cursor.stack_size, cursor.net_id_variant), (2, 81))
+        blocked = await self.bot.return_cursor_to_inventory(range(12, 13))
+        self.assertEqual((blocked.stop_reason, blocked.steps), ("unobserved", ()))
+        self.assertEqual(len(self.outgoing()), 1)
 
     async def test_click_furnace_takes_half_or_all_and_preserves_the_early_slot_report(self):
         self.content(self.stack(), self.stack(ranges.PAPER, 2, 8), width=36, inventory_id=self.b.ContainerID.INVENTORY)

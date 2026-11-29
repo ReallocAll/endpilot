@@ -187,6 +187,13 @@ and stop when authorized space runs out. Each call returns a
 cancellation carries `error.transfer_progress`. A step with a request ID and no
 verdict may still complete in the same window.
 
+In survival, `return_cursor_to_inventory` also works while an observed ordinary
+furnace is open on protocol 2225. Wait for all three furnace slots and a cursor
+description in the same window. For example, after taking iron ingots from the
+furnace result onto the cursor, return them to a main inventory range without
+closing the furnace. If the authorized slots fill up, the result reports
+`destination_full` and the remaining items stay on the cursor.
+
 After rejection or an incomplete receipt, wait for a fresh full cursor report
 in the current window before retrying. A main inventory or chest slot left
 unconfirmed also needs a fresh description or a matching correction.
