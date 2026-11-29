@@ -668,6 +668,13 @@ movement updates that position along the reported axes. Juveniles, reported
 airborne movement, and unverified position references can leave the result
 unknown.
 
+An adult chicken can be selected with its observed default width, height, and
+scale, an upright pose, and a grounded `MoveActorDeltaPacket` with no position
+components and no force flags set to confirm its spawn anchor. Rotation fields are
+optional and were present in the vanilla samples. A position update, forced
+delta, airborne report, or non-idle velocity invalidates that anchor. A fresh
+actor instance can establish a new spawn anchor with the same confirmation.
+
 The query checks the bounding box of the full view segment at the integer part
 of `max_distance` against each actor's observed box. The returned distance is
 the ray's first entry into the box extended by 0.10 blocks on every side, subject

@@ -202,10 +202,11 @@ class EntityCursorPacketTests(unittest.IsolatedAsyncioTestCase):
         ))
 
     def spawn_actor(self, runtime_id=8, entity_id=108, *, x=7.5, y=221, z=8.5,
-            width=0.9, height=1.3, scale=None, low=0, high=0, actor_type="minecraft:cow"):
+            width=0.9, height=1.3, scale=None, low=0, high=0, actor_type="minecraft:cow", velocity=None):
         self.deliver(self.b.AddActorPacket(
             runtime_id=runtime_id, entity_id=entity_id, actor_type=actor_type, pos=self.vec(x, y, z),
             data=self.metadata(width=width, height=height, scale=scale, low=low, high=high),
+            **({} if velocity is None else {"velocity": self.vec(*velocity)}),
         ))
 
     def put_block(self, runtime_id):
@@ -360,6 +361,71 @@ class EntityCursorPacketTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.query(), unknown)
                 self.spawn_actor(**spawn, scale=1.0)
                 self.assertEqual(self.query().entity.actor_type, kind)
+
+    async def test_chicken_requires_ground_confirmation_and_default_adult_geometry(self):
+        await self.view()
+        b = self.b
+        unknown = EntityCursorResult("unknown", 0)
+        spawn = dict(actor_type="minecraft:chicken", width=.6, height=.8, scale=1., velocity=(0., -1e-5, 0.))
+        for changes in (
+            {"width": None}, {"height": None}, {"scale": None}, {"scale": .5}, {"height": .9}, {"high": None},
+            {"low": 1 << int(b.ActorFlags.BABY)}, {"low": 1 << int(b.ActorFlags.SWIMMING)},
+            {"velocity": (.1, 0., 0.)},
+        ):
+            with self.subTest(changes=changes):
+                self.spawn_actor(**(spawn | changes))
+                self.delta(rot_y_head=1)
+                self.assertEqual(self.query(), unknown)
+                self.deliver(b.RemoveActorPacket(entity_id=108))
+
+        self.spawn_actor(**spawn)
+        self.assertEqual(self.query(), unknown)
+        self.delta(rot_y_head=1)
+        result = self.query()
+        self.assertEqual((result.status, result.entity.actor_type), ("hit", "minecraft:chicken"))
+        self.assertAlmostEqual(result.distance, 2.6)
+        self.assertIsNone(self.entities.entity_view_pose(8))
+        self.deliver(b.SetActorDataPacket(id=8, packed_items=self.metadata(low=1 << int(b.ActorFlags.BABY), high=None)))
+        self.assertEqual(self.query(), unknown)
+        self.deliver(b.SetActorDataPacket(id=8, packed_items=self.metadata(low=0, high=None)))
+        self.delta(rot_y_head=2)
+        self.assertEqual(self.query(), unknown)
+
+    async def test_chicken_updates_observed_movement_and_requires_new_instance_after_anchor_loss(self):
+        await self.view()
+        b = self.b
+        unknown = EntityCursorResult("unknown", 0)
+        spawn = dict(actor_type="minecraft:chicken", width=.6, height=.8, scale=1.)
+        moves = (
+            ("position delta", lambda: self.delta(x=8.0)),
+            ("forced relocation", lambda: self.delta(x=8., y=221., z=8.5, force_move=True)),
+            ("airborne rotation", lambda: self.delta(on_ground=False, rot_y_head=3)),
+            ("absolute", lambda: self.deliver(b.MoveActorAbsolutePacket(move_data=b.MoveActorAbsoluteData(
+                runtime_id=8, pos=self.vec(8, 221, 8.5),
+            )))),
+            ("non-idle velocity", lambda: self.deliver(b.SetActorMotionPacket(runtime_id=8, motion=self.vec(.1, 0, 0)))),
+        )
+        for name, invalidate in moves:
+            with self.subTest(name=name):
+                self.spawn_actor(**spawn)
+                self.delta(rot_y_head=1)
+                first = self.query(max_distance=8)
+                self.assertEqual(first.status, "hit")
+                invalidate()
+                self.assertEqual(self.query(max_distance=8), unknown)
+                if name == "position delta":
+                    self.assertEqual(self.bot.observed_entities[0].position, (8., 221., 8.5))
+                self.delta(rot_y_head=2)
+                self.assertEqual(self.query(max_distance=8), unknown)
+                self.delta(x=7.5, y=221., z=8.5, force_move=True)
+                self.assertEqual(self.query(max_distance=8), unknown)
+                self.deliver(b.RemoveActorPacket(entity_id=108))
+                self.assertEqual(self.query(max_distance=8), EntityCursorResult("miss", 0))
+
+        self.spawn_actor(**spawn)
+        self.assertEqual(self.query(max_distance=8), unknown)
+        self.delta(rot_y_head=4)
+        self.assertEqual(self.query(max_distance=8).entity.entity_id, 108)
 
     async def test_ground_actor_anchor_survives_walk_and_landing_but_requires_verified_relocation(self):
         await self.view()

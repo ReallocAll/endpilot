@@ -501,6 +501,7 @@ _COW = "minecraft:cow"
 _SHEEP = "minecraft:sheep"
 _PIG = "minecraft:pig"
 _MOOSHROOM = "minecraft:mooshroom"
+_CHICKEN = "minecraft:chicken"
 _VILLAGER = "minecraft:villager_v2"
 _FIREWORK = "minecraft:fireworks_rocket"
 _WOLF = "minecraft:wolf"
@@ -508,7 +509,7 @@ _LLAMA = "minecraft:llama"
 # Compare the measured defaults to the actual binary32 metadata.
 _STANDING_CURSOR_SIZES = {
     name: unpack("<ff", pack("<ff", *vanilla_entity_dimensions()[name]))
-    for name in (_COW, _SHEEP, _PIG, _MOOSHROOM, "minecraft:iron_golem")
+    for name in (_COW, _SHEEP, _PIG, _MOOSHROOM, _CHICKEN, "minecraft:iron_golem")
 }
 _CURSOR_BODY_TYPES = frozenset(_STANDING_CURSOR_SIZES)
 _STRICT_CURSOR_FEET_TYPES = _CURSOR_BODY_TYPES - {_COW}
@@ -716,6 +717,14 @@ def _spawn_velocity(packet) -> tuple[float, float, float] | None:
     if velocity is None:
         return None
     return float(velocity.x), float(velocity.y), float(velocity.z)
+
+
+def _idle_chicken_velocity(velocity: tuple[float, float, float] | None) -> bool:
+    # The grounded stock spawn reports a small downward drift in the velocity field.
+    if velocity is None:
+        return False
+    x, y, z = velocity
+    return x == z == 0 and -1e-5 <= y <= 0
 
 
 def _last_angle(reported: float | None, previous: float | None = None) -> float | None:
@@ -1714,7 +1723,8 @@ class Entities:
                     if body.scale != 1.0:
                         width, height = None, None
                     # Spawn reports establish the feet; an explicit airborne update limits selection.
-                    supported = (supported and body.on_ground is not False
+                    grounded = body.on_ground is True if state.actor_type == _CHICKEN else body.on_ground is not False
+                    supported = (supported and grounded
                                  and body.size == _STANDING_CURSOR_SIZES[state.actor_type] and body.scale == 1.0)
                 box = _upright_box(feet, width, height)
                 if supported and width is not None and height is not None:
@@ -2509,7 +2519,7 @@ class Entities:
                 if actor.actor_type == _COW:
                     # Cow selection has a broader feet reference than its own view.
                     instance.cow_view_feet_known = instance.feet_known and standing
-                elif not standing:
+                elif not standing or (actor.actor_type == _CHICKEN and not _idle_chicken_velocity(state.reported_velocity)):
                     instance.feet_known = False
             for link in actor.links:
                 self._observe_link(link)
@@ -2670,6 +2680,8 @@ class Entities:
             updates_boat = not startup and state.boat_rotation is not None
             if updates_report or updates_boat:
                 velocity = float(motion.motion.x), float(motion.motion.y), float(motion.motion.z)
+                if state.actor_type == _CHICKEN and runtime_id in self._cursor_bodies and not _idle_chicken_velocity(velocity):
+                    self._actor_instances[runtime_id].feet_known = False
                 self._by_runtime[runtime_id] = replace(
                     state,
                     reported_velocity=velocity if updates_report else state.reported_velocity,
@@ -2698,8 +2710,13 @@ class Entities:
                     float(value) if value is not None else old
                     for value, old in zip(axes, state.position)
                 )
-                # A delta with omitted axes can only keep a previously verified feet position.
-                if instance is not None:
+                if instance is not None and protocol_2225 and state.actor_type == _CHICKEN:
+                    # Stock confirms the grounded spawn anchor with rotation-only deltas.
+                    if (any(value is not None for value in axes) or not move.is_on_ground
+                            or move.force_move or move.force_completion or move.force_move_local_entity):
+                        instance.feet_known = False
+                elif instance is not None:
+                    # A delta with omitted axes can only keep a previously verified feet position.
                     strict_feet = state.actor_type in _STRICT_CURSOR_FEET_TYPES
                     complete_position = all(value is not None for value in axes)
                     if strict_feet and not protocol_2225:
