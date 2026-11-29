@@ -65,14 +65,15 @@ Both layers at the target must be observed air. The result is an integer from
 The query is synchronous and sends no packets.
 MCP scripts can call `bot.block_light([x, y, z])` with the same integer coordinates.
 
-The calculation uses the verified protocol 2225 vanilla palette. It recognizes
-air, stone and glowstone with an empty extra layer. Stone blocks propagation,
-and glowstone emits light that loses one level per step through air. The
-strongest contribution wins. Other block states and missing layer observations
-are unknown. If a reachable unknown cell could contribute more light than the
-best known source, the result is `None`. A later query uses the terrain then
-in the cache. This calculates block light only. Sky light and live server
-lighting samples are separate.
+The calculation uses the verified protocol 2225 vanilla palette and requires
+an observed empty extra layer. Stone, cobblestone, vertical deepslate, dirt,
+and oak planks block propagation. Glowstone emits level `15`, and upright
+torches and torches mounted in any of the four wall directions emit level `14`.
+Light loses one level per step through air, and the strongest contribution wins.
+Other block states and missing layer observations are unknown. If a reachable
+unknown cell could contribute more light than the best known source, the result
+is `None`. A later query uses the terrain then in the cache. This calculates
+block light only. Sky light and live server lighting samples are separate.
 
 ## Read observed block collision boxes
 

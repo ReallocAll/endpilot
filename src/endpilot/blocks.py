@@ -37,6 +37,13 @@ _ORDINARY_MINING_REACH = 4.5
 _ORDINARY_FLUID_BLOCKS = frozenset({
     "minecraft:water", "minecraft:flowing_water", "minecraft:lava", "minecraft:flowing_lava",
 })
+_BLOCK_LIGHT_WALL_STATES = {
+    "minecraft:cobblestone": {},
+    "minecraft:deepslate": {"pillar_axis": "y"},
+    "minecraft:dirt": {},
+    "minecraft:oak_planks": {},
+}
+_BLOCK_LIGHT_TORCH_DIRECTIONS = frozenset({"top", "east", "west", "north", "south"})
 _CREATIVE_MINING_OBSERVATION_TIMEOUT = 15
 # Ordinary wood doors verified against protocol 2225 vanilla ray hits.
 _WOOD_DOOR_OUTLINE_NAMES = frozenset({
@@ -1071,7 +1078,9 @@ class Blocks:
         properties = _vanilla_state_properties(state.name, runtime_id, hashed=self.hashed_runtime_ids)
         return state.name, properties
 
-    def _block_light_material(self, position: tuple[int, int, int]) -> str | None:
+    def _block_light_material(
+        self, position: tuple[int, int, int],
+    ) -> Literal["air", "opaque", "glowstone", "torch"] | None:
         primary = self.observed_block(position)
         if primary is None:
             return None
@@ -1079,15 +1088,28 @@ class Blocks:
         if extra is None or extra.is_air is not True:
             return None
         if primary.is_air is True:
-            return "minecraft:air"
+            return "air"
         state = self._vanilla_state(primary.runtime_id)
-        return state.name if state is not None and state.name in ("minecraft:stone", "minecraft:glowstone") else None
+        if state is None:
+            return None
+        if state.name == "minecraft:stone":
+            return "opaque"
+        if state.name == "minecraft:glowstone":
+            return "glowstone"
+        if state.name == "minecraft:torch" or state.name in _BLOCK_LIGHT_WALL_STATES:
+            properties = _vanilla_state_properties(state.name, primary.runtime_id, hashed=self.hashed_runtime_ids)
+            if state.name == "minecraft:torch":
+                if len(properties) == 1 and properties.get("torch_facing_direction") in _BLOCK_LIGHT_TORCH_DIRECTIONS:
+                    return "torch"
+            elif properties == _BLOCK_LIGHT_WALL_STATES[state.name]:
+                return "opaque"
+        return None
 
     def block_light(self, position: tuple[int, int, int]) -> int | None:
         if (self._closed or self._protocol != 2225 or self._custom_blocks
                 or not isinstance(position, tuple) or len(position) != 3
                 or any(type(axis) is not int for axis in position)
-                or self._block_light_material(position) != "minecraft:air"):
+                or self._block_light_material(position) != "air"):
             return None
 
         frontier = [position]
@@ -1095,6 +1117,7 @@ class Blocks:
         for level in range(14, 0, -1):
             next_frontier = []
             unknown = False
+            torch = False
             for x, y, z in frontier:
                 for dx, dy, dz in FACE_OFFSETS.values():
                     neighbor = (x + dx, y + dy, z + dz)
@@ -1102,16 +1125,21 @@ class Blocks:
                         continue
                     seen.add(neighbor)
                     material = self._block_light_material(neighbor)
-                    if material == "minecraft:glowstone":
+                    if material == "glowstone":
                         # A nearer unknown would already have ended the search.
                         # A source here attains this layer's upper bound.
                         return level
-                    if material == "minecraft:air":
+                    if material == "air":
                         next_frontier.append(neighbor)
+                    elif material == "torch":
+                        torch = True
                     elif material is None:
                         unknown = True
             if unknown:
                 return None
+            if torch:
+                # This layer is known. A torch ties the next layer's upper bound.
+                return level - 1
             if not next_frontier:
                 break
             frontier = next_frontier

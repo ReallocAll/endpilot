@@ -13,6 +13,17 @@ AIR = (18894, 3690217760)
 STONE = (3317, 2150698529)
 GLOWSTONE = (9287, 2254044004)
 GLASS = (17896, 927668178)
+TORCH_TOP = (3876, 4090812401)
+TORCH_EAST = (3873, 1452174040)
+TORCH_UNKNOWN = (3871, 3106938104)
+TORCH_WEST = (3872, 3604393666)
+TORCH_NORTH = (3874, 501794947)
+TORCH_SOUTH = (3875, 908039153)
+COBBLESTONE = (6797, 1741778478)
+DEEPSLATE_Y = (1633, 994207970)
+DEEPSLATE_X = (1634, 2049514541)
+DIRT = (14825, 2186211206)
+OAK_PLANKS = (21899, 1921718966)
 
 
 class BlockLightTests(unittest.IsolatedAsyncioTestCase):
@@ -73,6 +84,53 @@ class BlockLightTests(unittest.IsolatedAsyncioTestCase):
         await self.deliver(self.update(target, AIR, layer=1), self.update(opening, AIR))
         self.assertIsNone(self.query(target))
 
+    async def test_torch_compares_same_layer_and_ties_the_next_layer_bound(self):
+        target = (6, 70, 8)
+        below, above, east, two_above = (6, 69, 8), (6, 71, 8), (7, 70, 8), (6, 72, 8)
+        for hashed in (False, True):
+            with self.subTest(hashed=hashed):
+                await self.connect(hashed_runtime_ids=hashed)
+                await self.deliver(self.air(4), self.update(below, TORCH_TOP, hashed=hashed),
+                                   self.update(two_above, GLASS, hashed=hashed))
+                self.assertEqual(self.query(target), 13)
+                await self.deliver(self.update(above, GLASS, hashed=hashed))
+                self.assertIsNone(self.query(target))
+                await self.deliver(self.update(east, GLOWSTONE, hashed=hashed))
+                self.assertEqual(self.query(target), 14)
+                await self.deliver(self.update(above, AIR, hashed=hashed), self.update(east, AIR, hashed=hashed))
+                self.assertEqual(self.query(target), 13)
+                await self.deliver(self.update(below, AIR, hashed=hashed))
+                for torch in (TORCH_EAST, TORCH_WEST, TORCH_NORTH, TORCH_SOUTH):
+                    await self.deliver(self.update(east, torch, hashed=hashed))
+                    self.assertEqual(self.query(target), 13)
+                    self.assertIsNone(self.query(east))
+                await self.deliver(self.update(east, STONE, hashed=hashed, layer=1))
+                self.assertIsNone(self.query(target))
+                await self.bot.close()
+
+    async def test_only_verified_wall_and_torch_permutations_determine_the_result(self):
+        await self.connect(hashed_runtime_ids=True)
+        target = (0, 70, 8)
+        neighbors = ((0, 69, 8), (0, 71, 8), (0, 70, 7), (0, 70, 9), (1, 70, 8))
+        west = (-1, 70, 8)
+        await self.deliver(self.update(target, AIR), self.update(target, AIR, layer=1), *(
+            packet for point in neighbors for packet in (self.update(point, STONE), self.update(point, AIR, layer=1))
+        ))
+        self.assertIsNone(self.query(target))
+        for state in (COBBLESTONE, DEEPSLATE_Y, DIRT, OAK_PLANKS):
+            with self.subTest(runtime_id=state[True]):
+                await self.deliver(self.update(west, state))
+                self.assertIsNone(self.query(target))
+                await self.deliver(self.update(west, AIR, layer=1))
+                self.assertEqual(self.query(target), 0)
+                await self.deliver(self.update(west, STONE, layer=1))
+                self.assertIsNone(self.query(target))
+        await self.deliver(self.update(west, AIR, layer=1))
+        for state in (DEEPSLATE_X, TORCH_UNKNOWN):
+            with self.subTest(runtime_id=state[True]):
+                await self.deliver(self.update(west, state))
+                self.assertIsNone(self.query(target))
+
     async def test_current_coverage_and_dimension_replace_the_previous_result(self):
         await self.connect(hashed_runtime_ids=True)
         b = self.b
@@ -127,6 +185,8 @@ class BlockLightTests(unittest.IsolatedAsyncioTestCase):
 
         await self.deliver(self.update((14, 0, 0), GLOWSTONE))
         self.assertEqual(self.query(target), 1)
+        await self.deliver(self.update((14, 0, 0), TORCH_TOP))
+        self.assertEqual(self.query(target), 0)
         await self.deliver(self.update((14, 0, 0), AIR), self.update((15, 0, 0), GLOWSTONE))
         self.assertEqual(self.query(target), 0)
         await self.deliver(self.update((14, 0, 0), GLASS))
