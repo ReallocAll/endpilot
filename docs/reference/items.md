@@ -675,6 +675,15 @@ descriptions take precedence. An incomplete replacement receipt can leave
 the slot unknown until a new full description arrives. A second write to the
 same armor slot is rejected while a creative equip for it is in flight.
 
+In an MCP script, `await bot.equip_creative_armor_by_name("minecraft:iron_helmet", 0)`
+selects the unique entry with that exact namespaced name from the host's current
+catalog. A missing or ambiguous name or a duplicate catalog network ID prevents
+submission. Pass `replace=True` to authorize the same occupied-slot replacement
+as the SDK method. Use a finite timeout in seconds or `None` to wait without
+a deadline. A zero or negative timeout is due immediately. Read
+`verdict.result.name` and `verdict.client_request_id.raw_id`
+for the matching server result, or `bot.armor_slots` for the observed equipment.
+
 On protocol 2225, `await bot.clear_creative_armor_slot("head")` destroys
 just the observed equipment in that slot, even when the main inventory is
 full. Open the player's own creative inventory first. Use `head`, `chest`, `legs`, `feet`

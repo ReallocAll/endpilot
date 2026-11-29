@@ -1470,6 +1470,157 @@ async def main(bot, name):
         self.assertEqual(self.bot.offhand_item.id, 0)
         self.assertFalse(any(isinstance(packet, self.b.ItemStackRequestPacket) for packet in self.wire.sent))
 
+    async def prepare_creative_armor_by_name(self):
+        b = self.bot.protocol.binding
+        observe = test_scheduled_input.ScheduledInputTests().observe
+        self.bot._session._replace_item_registry(b.ItemRegistryPacket(items=[
+            b.ItemData(id=346, name="minecraft:iron_helmet"), b.ItemData(id=354, name="minecraft:golden_helmet"),
+        ]))
+        for packet in (
+            b.SetPlayerGameTypePacket(player_game_type=b.GameType.CREATIVE),
+            b.ContainerOpenPacket(container_id=4, type=b.ContainerType.INVENTORY, entity_unique_id=-1),
+            b.InventorySlotPacket(inventory_id=b.ContainerID.ARMOR, slot=0,
+                                  item=b.SerializedNetworkItemStackDescriptor(id=346, stack_size=1, net_id_variant=41)),
+        ):
+            await observe(self.bot, self.wire, packet)
+        self.assertFalse(hasattr(self.bot, "equip_creative_armor_by_name"))
+        return observe
+
+    def armor_catalog(self, *items):
+        b = self.bot.protocol.binding
+        return b.CreativeContentPacket(entries=[b.CreativeItemEntryPayload(
+            creative_item_net_id=net_id,
+            item_descriptor=b.SerializedNetworkItemInstanceDescriptor(id=item, stack_size=1, aux_value=aux),
+        ) for item, net_id, aux in items])
+
+    async def run_creative_armor_by_name(self, name, slot=0, **options):
+        return await self.start("""
+async def main(bot, name, slot, options):
+    assert not hasattr(bot, 'creative_catalog')
+    assert not hasattr(bot, 'equip_creative_armor')
+    return await bot.equip_creative_armor_by_name(name, slot, **options)
+""", args=[name, slot, options])
+
+    async def test_creative_armor_by_name_rejects_ambiguous_or_invalid_requests(self):
+        observe = await self.prepare_creative_armor_by_name()
+        catalog = self.armor_catalog((346, 73, 0), (354, 74, 0))
+        for announcement, name, slot, options, kind, detail in (
+            (None, "minecraft:iron_helmet", 0, {}, "RuntimeError", "catalog has not been observed"),
+            (catalog, "", 0, {}, "ValueError", "exact namespaced item name"),
+            (catalog, "iron_helmet", 0, {}, "ValueError", "exact namespaced item name"),
+            (catalog, "minecraft:missing", 0, {}, "ValueError", "exactly one"),
+            (self.armor_catalog((346, 73, 0), (346, 74, 1)), "minecraft:iron_helmet", 0, {}, "ValueError", "exactly one"),
+            (self.armor_catalog((346, 73, 0), (354, 73, 0)), "minecraft:iron_helmet", 0, {}, "ValueError", "duplicated"),
+            (self.armor_catalog((346, 73, 0), (354, 74, 0), (354, 74, 1)),
+             "minecraft:iron_helmet", 0, {}, "ValueError", "duplicated"),
+            (catalog, "minecraft:iron_helmet", 1, {}, "ValueError", "selected armor slot"),
+            (catalog, "minecraft:iron_helmet", 0, {"replace": 1}, "ValueError", "replace must be a boolean"),
+            (catalog, "minecraft:iron_helmet", 0, {}, "ValueError", "observed empty"),
+        ):
+            with self.subTest(name=name, detail=detail):
+                if announcement is not None:
+                    await observe(self.bot, self.wire, announcement)
+                final = await self.completed(await self.run_creative_armor_by_name(name, slot, **options))
+                self.assertEqual((final["state"], final["error"]["error_type"]), ("failed", kind), final)
+                self.assertIn(detail, final["error"]["message"])
+        self.assertEqual(self.bot.armor_slots[0].net_id_variant, 41)
+        self.assertFalse(any(isinstance(packet, self.bot.protocol.binding.ItemStackRequestPacket) for packet in self.wire.sent))
+
+    async def test_creative_armor_by_name_rechecks_the_catalog_and_old_stack_at_write(self):
+        observe = await self.prepare_creative_armor_by_name()
+        b = self.bot.protocol.binding
+        catalog = self.armor_catalog((354, 74, 0))
+        for change in ("current creative catalog", "armor slot changed"):
+            with self.subTest(change=change):
+                await observe(self.bot, self.wire, catalog)
+                entry, = self.bot.creative_catalog.entries
+                send = self.bot.packets.send
+                checked = asyncio.Event()
+
+                async def revise(packet, **kwargs):
+                    if isinstance(packet, b.ItemStackRequestPacket):
+                        checked.set()
+                        request, = packet.requests
+                        destroy, craft, _ = request.actions
+                        self.assertEqual((destroy.source.net_id_variant, craft.creative_item_net_id), (41, entry.net_id))
+                        if change == "current creative catalog":
+                            await observe(self.bot, self.wire, catalog)
+                        else:
+                            await observe(self.bot, self.wire, b.InventorySlotPacket(
+                                inventory_id=b.ContainerID.ARMOR, slot=0,
+                                item=b.SerializedNetworkItemStackDescriptor(id=346, stack_size=1, net_id_variant=57),
+                            ))
+                    return await send(packet, **kwargs)
+
+                with patch.object(self.bot.packets, "send", revise):
+                    final = await self.completed(await self.run_creative_armor_by_name("minecraft:golden_helmet", replace=True))
+                self.assertTrue(checked.is_set())
+                self.assertEqual((final["state"], final["error"]["error_type"]),
+                                 ("failed", "ValueError" if change == "current creative catalog" else "RuntimeError"), final)
+                self.assertIn(change, final["error"]["message"])
+                self.assertEqual(self.bot.armor_slots[0].net_id_variant, 41 if change == "current creative catalog" else 57)
+                self.assertFalse(any(isinstance(packet, b.ItemStackRequestPacket) for packet in self.wire.sent))
+
+    def assert_creative_armor_timeout_did_not_write(self):
+        b = self.bot.protocol.binding
+        requests = [request for packet in self.wire.sent if isinstance(packet, b.ItemStackRequestPacket)
+                    for request in packet.requests]
+        self.assertEqual([[type(action).__name__ for action in request.actions] for request in requests], [])
+        self.assertEqual((self.bot.armor_slots[0].id, self.bot.armor_slots[0].net_id_variant), (346, 41))
+
+    async def check_creative_armor_timeout_is_rejected(self, timeout):
+        observe = await self.prepare_creative_armor_by_name()
+        await observe(self.bot, self.wire, self.armor_catalog((354, 74, 0)))
+        value = await self.completed(await self.run_creative_armor_by_name(
+            "minecraft:golden_helmet", replace=True, timeout=timeout,
+        ))
+        self.assert_creative_armor_timeout_did_not_write()
+        self.assertEqual((value["state"], value["error"]["error_type"]), ("failed", "TypeError"), value)
+        self.assertIn("timeout", value["error"]["message"])
+
+    async def test_creative_armor_by_name_rejects_string_timeout_before_writing(self):
+        await self.check_creative_armor_timeout_is_rejected("15")
+
+    async def test_creative_armor_by_name_rejects_boolean_timeout_before_writing(self):
+        await self.check_creative_armor_timeout_is_rejected(True)
+
+    async def test_creative_armor_by_name_rejects_nonrepresentable_timeouts_before_writing(self):
+        observe = await self.prepare_creative_armor_by_name()
+        await observe(self.bot, self.wire, self.armor_catalog((354, 74, 0)))
+        value = await self.completed(await self.run_creative_armor_by_name(
+            "minecraft:golden_helmet", replace=True, timeout=10**400,
+        ))
+        self.assert_creative_armor_timeout_did_not_write()
+        self.assertEqual((value["state"], value["error"]["error_type"]), ("failed", "ValueError"), value)
+
+        for literal in ("nan", "inf", "-inf"):
+            with self.subTest(literal=literal):
+                value = await self.completed(await self.start("""
+async def main(bot, literal):
+    return await bot.equip_creative_armor_by_name('minecraft:golden_helmet', 0, replace=True, timeout=float(literal))
+""", args=[literal]))
+                self.assert_creative_armor_timeout_did_not_write()
+                self.assertEqual((value["state"], value["error"]["error_type"]), ("failed", "ValueError"), value)
+                with self.assertRaisesRegex(ValueError, "finite"):
+                    await _mcp_scripts._equip_creative_armor_by_name(None, "minecraft:golden_helmet", 0,
+                                                                   replace=True, timeout=float(literal))
+
+    async def check_creative_armor_delegates_expired_timeout(self, timeout):
+        observe = await self.prepare_creative_armor_by_name()
+        await observe(self.bot, self.wire, self.armor_catalog((354, 74, 0)))
+        with patch.object(self.bot, "equip_creative_armor", wraps=self.bot.equip_creative_armor) as equip:
+            value = await self.completed(await self.run_creative_armor_by_name(
+                "minecraft:golden_helmet", replace=True, timeout=timeout,
+            ))
+        self.assertEqual((value["state"], value["error"]["error_type"]), ("failed", "TimeoutError"), value)
+        equip.assert_awaited_once_with(self.bot.creative_catalog.entries[0], 0, replace=True, timeout=timeout)
+
+    async def test_creative_armor_by_name_delegates_negative_timeout(self):
+        await self.check_creative_armor_delegates_expired_timeout(-1)
+
+    async def test_creative_armor_by_name_delegates_zero_timeout(self):
+        await self.check_creative_armor_delegates_expired_timeout(0)
+
     async def check_cross_window_transfer(self, *, cargo):
         from bedrock_protocol import nbt
         from endpilot.block_data import _catalog

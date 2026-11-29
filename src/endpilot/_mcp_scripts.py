@@ -9,8 +9,10 @@ from fractions import Fraction
 from functools import partial
 import inspect
 import json
+from math import isfinite
 import multiprocessing
 from pathlib import Path
+import re
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NotRequired, TypedDict
 from uuid import uuid4
@@ -96,7 +98,7 @@ _MEMBERS = {
             wait_for_inventory_item_count select_hotbar wait_for_held_item_change move_inventory_item
             swap_inventory_items swap_cursor_with_inventory swap_cursor_with_container click_window_slot
             equip_armor unequip_armor equip_offhand unequip_offhand
-            equip_creative_offhand_by_name
+            equip_creative_offhand_by_name equip_creative_armor_by_name
             drop_inventory_item drop_selected_item use_item consume release_using_item
             wait_for_container_slots wait_for_furnace_progress wait_for_brewing_progress take_from_container
             put_into_container swap_container_items open_inventory_screen refresh_personal_inventory close_container open_container
@@ -163,6 +165,7 @@ _ITEM_VERDICTS = frozenset({
     "move_inventory_item", "swap_inventory_items", "swap_cursor_with_inventory", "swap_cursor_with_container",
     "click_window_slot",
     "equip_armor", "unequip_armor", "equip_offhand", "unequip_offhand", "equip_creative_offhand_by_name",
+    "equip_creative_armor_by_name",
     "drop_inventory_item",
     "take_from_container", "put_into_container", "swap_container_items",
     "craft_recipe_auto",
@@ -205,6 +208,35 @@ class _Observation(_Status):
 async def _equip_creative_offhand_by_name(bot: "Bot", name: str, amount: int = 1, *, timeout: float = 15):
     entry = bot._require_creative_inventory()._offhand_entry_by_name(name)
     return await bot.equip_creative_offhand(entry, amount, timeout=timeout)
+
+
+def _creative_armor_entry_by_name(bot: "Bot", name: str):
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9_.-]+:[a-z0-9_./-]+", name):
+        raise ValueError("name must be an exact namespaced item name")
+    catalog = bot.creative_catalog
+    if catalog is None:
+        raise RuntimeError("the creative catalog has not been observed")
+    matches = [entry for entry in catalog.entries if entry.item.name == name]
+    if len(matches) != 1:
+        raise ValueError(f"the creative catalog must contain exactly one {name} entry")
+    if len({entry.net_id for entry in catalog.entries}) != len(catalog.entries):
+        raise ValueError("a creative catalog network ID is duplicated")
+    return matches[0]
+
+
+async def _equip_creative_armor_by_name(bot: "Bot", name: str, armor_slot: int, *,
+                                       replace: bool = False, timeout: float | None = 15):
+    if timeout is not None:
+        if type(timeout) not in (int, float):
+            raise TypeError("timeout must be a number or None")
+        try:
+            valid = isfinite(timeout)
+        except OverflowError:
+            valid = False
+        if not valid:
+            raise ValueError("timeout must be finite")
+    entry = _creative_armor_entry_by_name(bot, name)
+    return await bot.equip_creative_armor(entry, armor_slot, replace=replace, timeout=timeout)
 
 
 def _record(values, *, item_buffer=False):
@@ -586,6 +618,8 @@ class _Run:
         transfer = _RANGE_TRANSFERS.get(name)
         if name == "equip_creative_offhand_by_name":
             member = partial(_equip_creative_offhand_by_name, self.bot)
+        elif name == "equip_creative_armor_by_name":
+            member = partial(_equip_creative_armor_by_name, self.bot)
         else:
             member = getattr(self.bot, name) if transfer is None else partial(transfer, self.bot)
         if op == "get":
