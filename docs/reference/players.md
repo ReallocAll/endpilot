@@ -664,9 +664,17 @@ Adult cows, sheep, pigs, mooshrooms, and iron golems can be selected with
 observed dimensions, upright posture, and a verified feet position. Pigs,
 mooshrooms, and iron golems require observed default dimensions and scale.
 Spawn and verified three-axis teleports establish their feet position. Ordinary
-movement updates that position along the reported axes. Juveniles, reported
-airborne movement, and unverified position references can leave the result
-unknown.
+movement updates that position along the reported axes. Reported airborne
+movement and unverified position references can leave the result unknown.
+
+Ordinary adult zombies and skeletons require default dimensions, scale 1,
+an upright pose, and reported ground contact. From an already confirmed
+grounded feet position, a forced one-axis horizontal update needs a later
+ordinary grounded delta with no position components before selection resumes.
+An upright baby pig uses its observed adult base dimensions at scale 0.5.
+The idle spawn anchors its feet, with a ground report or a fully observed
+support block at the spawn height. Position changes and incompatible poses
+invalidate the baby pig's spawn anchor.
 
 An adult chicken can be selected with its observed default width, height, and
 scale, an upright pose, and a grounded `MoveActorDeltaPacket` with no position
@@ -678,7 +686,9 @@ actor instance can establish a new spawn anchor with the same confirmation.
 The query checks the bounding box of the full view segment at the integer part
 of `max_distance` against each actor's observed box. The returned distance is
 the ray's first entry into the box extended by 0.10 blocks on every side, subject
-to observed block occlusion.
+to observed block occlusion. A paired wooden door blocks at its current leaf
+position using the door outline from `bot.raycast_block()`. Incomplete door
+state can leave the result unknown.
 
 `await bot.interact_entity(runtime_id, hit_height=0.5)` submits a right-click
 at a height above the tracked actor position. To supply a specific point, use

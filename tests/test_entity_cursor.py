@@ -391,6 +391,61 @@ class EntityCursorPacketTests(unittest.IsolatedAsyncioTestCase):
         self.delta(rot_y_head=2)
         self.assertEqual(self.query(), unknown)
 
+    async def test_adult_zombie_and_skeleton_use_observed_grounded_boxes(self):
+        await self.view()
+        self.spawn_actor()
+        b = self.b
+        unknown = EntityCursorResult("unknown", 0)
+        for kind in ("zombie", "skeleton"):
+            with self.subTest(kind=kind):
+                hostile = dict(runtime_id=9, entity_id=109, actor_type=f"minecraft:{kind}",
+                               width=.6, height=1.9, scale=1., velocity=(0., -1e-5, 0.))
+                self.spawn_actor(**hostile, x=6.25, z=13.5)
+                self.assertEqual(self.query(max_distance=8), unknown)
+                self.delta(runtime_id=9, rot_y_head=3)
+                self.assertEqual(self.query(max_distance=8).entity.entity_id, 108)
+                self.delta(runtime_id=9, z=8.5, force_move=True)
+                self.assertEqual(self.query(max_distance=8), unknown)
+                self.delta(runtime_id=9, rot_y_head=4)
+                result = self.query(max_distance=8)
+                self.assertEqual(result.entity.entity_id, 109)
+                self.assertAlmostEqual(result.distance, 1.35)
+                self.assertIsNone(self.entities.entity_view_pose(9))
+                self.delta(runtime_id=9, y=222, force_move=True)
+                self.delta(runtime_id=9, rot_y_head=5)
+                self.assertEqual(self.query(max_distance=8), unknown)
+                self.delta(runtime_id=9, x=6.25, y=221, z=8.5, force_move=True)
+                self.assertEqual(self.query(max_distance=8).entity.entity_id, 109)
+                self.delta(runtime_id=9, y=222, on_ground=False)
+                self.delta(runtime_id=9, y=221, on_ground=True)
+                self.assertEqual(self.query(max_distance=8), unknown)
+                self.deliver(b.RemoveActorPacket(entity_id=109))
+                self.assertEqual(self.query(max_distance=8).entity.entity_id, 108)
+
+    async def test_baby_pig_uses_scaled_dimensions_and_keeps_only_its_known_spawn_anchor(self):
+        await self.view(pitch=8)
+        b = self.b
+        unknown = EntityCursorResult("unknown", 0)
+        self.spawn_actor(9, 109, x=8.5)
+        self.spawn_actor(x=7.5, actor_type="minecraft:pig", height=.9, scale=1., velocity=(0., -1e-5, 0.))
+        baby = 1 << int(b.ActorFlags.BABY)
+        self.deliver(b.SetActorDataPacket(id=8, packed_items=self.metadata(low=baby, scale=.5)))
+        self.assertEqual(self.query(max_distance=8), unknown)  # No reported ground or known support at the spawn.
+        self.deliver(b.UpdateBlockPacket(pos=b.BlockPos(x=7, y=220, z=8), runtime_id=2150698529))
+        center = self.query(max_distance=8)
+        self.assertEqual(center.entity.entity_id, 108)
+        self.assertAlmostEqual(center.distance, 2.675 / math.cos(math.radians(8)))
+        self.assertIsNone(self.entities.entity_view_pose(8))
+        await self.view(air=False, z=8.875, pitch=8)
+        self.assertEqual(self.query(max_distance=8).entity.entity_id, 109)
+        self.deliver(b.SetActorDataPacket(id=8, packed_items=self.metadata(low=None, high=None, scale=.75)))
+        self.assertEqual(self.query(max_distance=8), unknown)
+        self.deliver(b.SetActorDataPacket(id=8, packed_items=self.metadata(low=None, high=None, scale=.5)))
+        self.assertEqual(self.query(max_distance=8).entity.entity_id, 109)
+        self.delta(x=7.6)
+        self.delta(rot_y_head=3)
+        self.assertEqual(self.query(max_distance=8), unknown)
+
     async def test_chicken_updates_observed_movement_and_requires_new_instance_after_anchor_loss(self):
         await self.view()
         b = self.b
@@ -614,6 +669,38 @@ class EntityCursorPacketTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.query(), unknown)
         self.spawn_actor(**sheep, low=None)
         self.assertEqual(self.query(), unknown)
+
+    async def test_paired_door_uses_its_current_outline_for_entity_occlusion(self):
+        await self.view()
+        self.player(8, 108)
+        b = self.b
+
+        def lower(runtime_id):
+            self.deliver(b.UpdateBlockPacket(pos=b.BlockPos(x=6, y=220, z=8), runtime_id=runtime_id, layer=0))
+
+        self.put_block(2887513581)  # North-facing acacia upper half, hinge bit 0.
+        self.assertEqual(self.query(), EntityCursorResult("unknown", 0))
+        lower(1832207010)
+        self.assertEqual(self.query(), EntityCursorResult("miss", 0))
+        lower(2660215111)
+        self.assertEqual(self.query().entity.entity_id, 108)
+        await self.view(air=False, z=8.90625)
+        self.player(8, 108, z=8.90625)
+        self.assertEqual(self.query(), EntityCursorResult("miss", 0))
+        await self.view(air=False)
+        self.player(8, 108)
+        lower(1832207010)
+        self.assertEqual(self.query(), EntityCursorResult("miss", 0))
+
+    async def test_poppy_outline_does_not_become_a_definite_entity_occluder(self):
+        await self.view(pitch=8)
+        self.spawn_actor()
+        self.assertEqual(self.query().entity.entity_id, 108)
+
+        self.put_block(3417975282)  # Vanilla poppy with dry air in the extra layer.
+        block = self.bot.raycast_block()
+        self.assertEqual((block.status, block.position), ("hit", (6, 221, 8)))
+        self.assertEqual(self.query(), EntityCursorResult("unknown", 0))
 
     async def test_visible_static_block_and_gap_use_measured_entity_occlusion(self):
         for runtime_id, through, surface, pitch in (

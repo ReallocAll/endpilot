@@ -1330,7 +1330,9 @@ class Blocks:
         state = self._vanilla_state(observation.runtime_id)
         return (None, True) if state is None else (state.outline, state.unresolved_overhang)
 
-    def _public_raycast_outline_at(self, position: tuple[int, int, int]) -> OutlineObservation:
+    def _public_raycast_outline_at(
+        self, position: tuple[int, int, int], *, include_plant_outlines: bool = True,
+    ) -> OutlineObservation:
         outline = self._outline_at(position)
         if outline[0] is not None or self._custom_blocks:
             return outline
@@ -1338,7 +1340,7 @@ class Blocks:
         state = None if block is None else self._vanilla_state(block.runtime_id)
         if state is None:
             return outline
-        if state.name in ("minecraft:bamboo", "minecraft:dandelion", "minecraft:poppy"):
+        if include_plant_outlines and state.name in ("minecraft:bamboo", "minecraft:dandelion", "minecraft:poppy"):
             properties = _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids)
             extra = self.observed_block(position, layer=1)
             return _plant_raycast_outline(position, state.name, properties,
@@ -1372,10 +1374,13 @@ class Blocks:
 
     def _raycast_public_view(
         self, pose: tuple[tuple[float, float, float] | None, tuple[float, float]] | None, max_distance: float,
+        *, include_plant_outlines: bool = True,
     ) -> BlockRaycastResult:
         eye, rotation = (None, (0.0, 0.0)) if pose is None else pose
-        return trace_blocks(eye, rotation, dimension_id=self.dimension_id,
-                            max_distance=max_distance, outline_at=self._public_raycast_outline_at)
+        return trace_blocks(
+            eye, rotation, dimension_id=self.dimension_id, max_distance=max_distance,
+            outline_at=lambda position: self._public_raycast_outline_at(position, include_plant_outlines=include_plant_outlines),
+        )
 
     def _raycast_public_towards(self, point: tuple[float, float, float], max_distance: float) -> BlockRaycastResult:
         eye, _ = self.movement.raycast_pose

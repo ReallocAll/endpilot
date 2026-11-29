@@ -502,6 +502,7 @@ _SHEEP = "minecraft:sheep"
 _PIG = "minecraft:pig"
 _MOOSHROOM = "minecraft:mooshroom"
 _CHICKEN = "minecraft:chicken"
+_HOSTILE_CURSOR_TYPES = frozenset({"minecraft:zombie", "minecraft:skeleton"})
 _VILLAGER = "minecraft:villager_v2"
 _FIREWORK = "minecraft:fireworks_rocket"
 _WOLF = "minecraft:wolf"
@@ -509,7 +510,7 @@ _LLAMA = "minecraft:llama"
 # Compare the measured defaults to the actual binary32 metadata.
 _STANDING_CURSOR_SIZES = {
     name: unpack("<ff", pack("<ff", *vanilla_entity_dimensions()[name]))
-    for name in (_COW, _SHEEP, _PIG, _MOOSHROOM, _CHICKEN, "minecraft:iron_golem")
+    for name in (_COW, _SHEEP, _PIG, _MOOSHROOM, _CHICKEN, "minecraft:iron_golem", *_HOSTILE_CURSOR_TYPES)
 }
 _CURSOR_BODY_TYPES = frozenset(_STANDING_CURSOR_SIZES)
 _STRICT_CURSOR_FEET_TYPES = _CURSOR_BODY_TYPES - {_COW}
@@ -540,6 +541,7 @@ class _ActorInstance:
     unlisted_game_mode: tuple[int, GameType] | None = None
     equipment: ActorEquipmentSnapshot | None = None
     cow_view_feet_known: bool = False
+    pig_spawn_feet_known: bool = False
     llama_inventory: _LlamaInventory | None = None
     metadata: Mapping[int, EntityMetadataValue] = field(default_factory=lambda: _EMPTY_METADATA)
 
@@ -696,10 +698,10 @@ def _unsupported_view_pose(words: _PlayerFlagWords, binding) -> bool:
                for flag in (flags.RIDING, flags.GLIDING, flags.SWIMMING, flags.SLEEPING, flags.CRAWLING))
 
 
-def _adult_cursor_pose(body: _CursorBody, binding, *, standing: bool) -> bool:
+def _cursor_pose(body: _CursorBody, binding, *, standing: bool, allow_baby: bool = False) -> bool:
     flags = binding.ActorFlags
     words = body.flags
-    if None in words or _player_flag(words, flags.BABY) or _unsupported_view_pose(words, binding):
+    if None in words or (not allow_baby and _player_flag(words, flags.BABY)) or _unsupported_view_pose(words, binding):
         return False
     if not standing:
         return True
@@ -719,8 +721,8 @@ def _spawn_velocity(packet) -> tuple[float, float, float] | None:
     return float(velocity.x), float(velocity.y), float(velocity.z)
 
 
-def _idle_chicken_velocity(velocity: tuple[float, float, float] | None) -> bool:
-    # The grounded stock spawn reports a small downward drift in the velocity field.
+def _idle_ground_cursor_velocity(velocity: tuple[float, float, float] | None) -> bool:
+    # Grounded stock spawns report a small downward drift in the velocity field.
     if velocity is None:
         return False
     x, y, z = velocity
@@ -1709,7 +1711,15 @@ class Entities:
                     continue
                 body = self._cursor_bodies.get(state.runtime_id)
                 width, height = (None, None) if body is None else body.size
-                if (state.actor_type == "minecraft:item" and width is not None and height is not None
+                baby_pig = (state.actor_type == _PIG and body is not None
+                            and _player_flag(body.flags, binding.ActorFlags.BABY))
+                if baby_pig:
+                    feet = self._baby_pig_cursor_feet(state, body, binding, blocks)
+                    supported = feet is not None
+                    if supported:
+                        assert width is not None and height is not None
+                        width, height = width * 0.5, height * 0.5
+                elif (state.actor_type == "minecraft:item" and width is not None and height is not None
                         and state.entity_id not in self._rides):
                     # Item coordinates anchor the box bottom; bound uncertainty without selecting the item.
                     feet, supported = state.position, False
@@ -1718,12 +1728,17 @@ class Entities:
                 if feet is None or not all(map(math.isfinite, feet)):
                     unresolved.append(_UNBOUNDED_BOX)
                     continue
-                if state.actor_type in _GROUND_CURSOR_TYPES:
+                if state.actor_type in _GROUND_CURSOR_TYPES and not baby_pig:
                     assert body is not None
                     if body.scale != 1.0:
                         width, height = None, None
                     # Spawn reports establish the feet; an explicit airborne update limits selection.
-                    grounded = body.on_ground is True if state.actor_type == _CHICKEN else body.on_ground is not False
+                    if state.actor_type in _HOSTILE_CURSOR_TYPES:
+                        grounded = body.on_ground is True
+                        if not grounded:
+                            width, height = None, None
+                    else:
+                        grounded = body.on_ground is True if state.actor_type == _CHICKEN else body.on_ground is not False
                     supported = (supported and grounded
                                  and body.size == _STANDING_CURSOR_SIZES[state.actor_type] and body.scale == 1.0)
                 box = _upright_box(feet, width, height)
@@ -1735,9 +1750,23 @@ class Entities:
                     unresolved.append(expanded_box(box))
         status, entity, distance = trace_entities(
             pose, candidates, unresolved, max_distance=max_distance,
-            trace_blocks=lambda reach: blocks._raycast_view(pose, reach),
+            trace_blocks=lambda reach: blocks._raycast_public_view(pose, reach, include_plant_outlines=False),
         )
         return EntityCursorResult(status, blocks.dimension_id, entity, distance)
+
+    def _baby_pig_cursor_feet(self, state: EntityState, body: _CursorBody, binding, blocks):
+        instance = self._actor_instances[state.runtime_id]
+        if (not instance.pig_spawn_feet_known or body.on_ground is False or body.scale != 0.5
+            or body.size != _STANDING_CURSOR_SIZES[_PIG] or not _cursor_pose(body, binding, standing=True, allow_baby=True)
+            or not state.entity_id or self._runtime_by_id.get(state.entity_id) != state.runtime_id
+            or state.entity_id in self._rides or not all(map(math.isfinite, state.position))):
+            return None
+        if body.on_ground is None:
+            x, y, z = state.position
+            # Stock can send only the idle spawn and baby metadata for a pig on a full block.
+            if y != math.floor(y) or blocks._placement_support((math.floor(x), int(y) - 1, math.floor(z))) is not True:
+                return None
+        return state.position
 
     def _cursor_feet(self, state: EntityState, binding):
         runtime_id, entity_id = state.runtime_id, state.entity_id
@@ -1756,7 +1785,7 @@ class Entities:
             body = self._cursor_bodies.get(runtime_id)
             feet = self._non_player_feet(state)
             if (body is not None and feet is not None
-                    and _adult_cursor_pose(body, binding, standing=state.actor_type in _STRICT_CURSOR_FEET_TYPES)):
+                    and _cursor_pose(body, binding, standing=state.actor_type in _STRICT_CURSOR_FEET_TYPES)):
                 return feet, bool(stable_identity)
         return None, False
 
@@ -1951,6 +1980,7 @@ class Entities:
                 if instance is not None:
                     instance.feet_known = False
                     instance.cow_view_feet_known = False
+                    instance.pig_spawn_feet_known = False
                 state = self._by_runtime.get(runtime_id)
                 if state is not None and state.actor_type == "minecraft:item":
                     self._cursor_bodies.pop(runtime_id, None)
@@ -2344,12 +2374,15 @@ class Entities:
                     self._cursor_bodies.pop(runtime_id)
                 else:
                     self._cursor_bodies[runtime_id] = body
-                    if actor_type in _CURSOR_BODY_TYPES and not _adult_cursor_pose(body, b, standing=True):
+                    if actor_type in _CURSOR_BODY_TYPES:
                         instance = self._actor_instances[runtime_id]
-                        if actor_type == _COW:
-                            instance.cow_view_feet_known = False
-                        else:
-                            instance.feet_known = False
+                        if not _cursor_pose(body, b, standing=True):
+                            if actor_type == _COW:
+                                instance.cow_view_feet_known = False
+                            else:
+                                instance.feet_known = False
+                        if actor_type == _PIG and not _cursor_pose(body, b, standing=True, allow_baby=True):
+                            instance.pig_spawn_feet_known = False
             view = self._player_views.get(runtime_id)
             if view is not None:
                 words = _player_flag_words(metadata, b, view.flags)
@@ -2515,12 +2548,16 @@ class Entities:
                     _CursorBody(riding_block=riding_block and actor.actor_type in _BLOCK_RIDER_CURSOR_TYPES),
                 )
                 instance = self._actor_instances[runtime_id]
-                standing = _adult_cursor_pose(body, b, standing=True)
+                standing = _cursor_pose(body, b, standing=True)
                 if actor.actor_type == _COW:
                     # Cow selection has a broader feet reference than its own view.
                     instance.cow_view_feet_known = instance.feet_known and standing
-                elif not standing or (actor.actor_type == _CHICKEN and not _idle_chicken_velocity(state.reported_velocity)):
+                elif not standing or ((actor.actor_type == _CHICKEN or actor.actor_type in _HOSTILE_CURSOR_TYPES)
+                                      and not _idle_ground_cursor_velocity(state.reported_velocity)):
                     instance.feet_known = False
+                if actor.actor_type == _PIG:
+                    instance.pig_spawn_feet_known = (not riding_block and _cursor_pose(body, b, standing=True, allow_baby=True)
+                                                     and _idle_ground_cursor_velocity(state.reported_velocity))
             for link in actor.links:
                 self._observe_link(link)
         elif packet_id == b.SetActorLinkPacket.ID:
@@ -2546,6 +2583,7 @@ class Entities:
                         instance.cow_view_feet_known = False
                     else:
                         instance.feet_known = False
+                    instance.pig_spawn_feet_known = False
         elif packet_id == b.AddItemActorPacket.ID:
             packet = self.packets.protocol.decode(raw)
             state = self._item_state(packet)
@@ -2680,8 +2718,11 @@ class Entities:
             updates_boat = not startup and state.boat_rotation is not None
             if updates_report or updates_boat:
                 velocity = float(motion.motion.x), float(motion.motion.y), float(motion.motion.z)
-                if state.actor_type == _CHICKEN and runtime_id in self._cursor_bodies and not _idle_chicken_velocity(velocity):
-                    self._actor_instances[runtime_id].feet_known = False
+                if runtime_id in self._cursor_bodies and not _idle_ground_cursor_velocity(velocity):
+                    if state.actor_type == _CHICKEN or state.actor_type in _HOSTILE_CURSOR_TYPES:
+                        self._actor_instances[runtime_id].feet_known = False
+                    elif state.actor_type == _PIG:
+                        self._actor_instances[runtime_id].pig_spawn_feet_known = False
                 self._by_runtime[runtime_id] = replace(
                     state,
                     reported_velocity=velocity if updates_report else state.reported_velocity,
@@ -2696,11 +2737,13 @@ class Entities:
             protocol_2225 = getattr(self.packets.protocol, "number", None) == 2225
             item = state.actor_type == "minecraft:item" and protocol_2225
             instance = self._actor_instances.get(runtime_id) if item or state.actor_type in _ACTOR_SPAWN_FEET_TYPES else None
+            pending_horizontal_force = False
             if packet_id == b.MoveActorAbsolutePacket.ID:
                 position = (float(move.pos.x), float(move.pos.y), float(move.pos.z))
                 if instance is not None:
                     instance.feet_known = False
                     instance.cow_view_feet_known = False
+                    instance.pig_spawn_feet_known = False
                 if state.actor_type == "minecraft:item":
                     # Only the spawn and delta references are verified for drops.
                     self._cursor_bodies.pop(runtime_id, None)
@@ -2719,14 +2762,31 @@ class Entities:
                     # A delta with omitted axes can only keep a previously verified feet position.
                     strict_feet = state.actor_type in _STRICT_CURSOR_FEET_TYPES
                     complete_position = all(value is not None for value in axes)
+                    if protocol_2225 and state.actor_type == _PIG and (
+                        any(value is not None for value in axes) or not move.is_on_ground
+                        or move.force_move or move.force_completion or move.force_move_local_entity
+                    ):
+                        instance.pig_spawn_feet_known = False
+                    hostile = protocol_2225 and state.actor_type in _HOSTILE_CURSOR_TYPES
+                    grounded_hostile = hostile and move.is_on_ground and all(map(math.isfinite, position))
+                    body = self._cursor_bodies.get(runtime_id)
+                    if hostile and (not grounded_hostile
+                                    or (body is not None and body.on_ground is None
+                                        and not move.force_move and any(value is not None for value in axes))):
+                        instance.feet_known = False
                     if strict_feet and not protocol_2225:
                         instance.feet_known = instance.feet_known and all(value is None for value in axes)
                     if (protocol_2225 and state.actor_type in _CURSOR_BODY_TYPES
                             and (move.force_move or move.force_completion or move.force_move_local_entity)):
-                        body = self._cursor_bodies.get(runtime_id)
+                        # Both stock hostile actors retained the grounded feet reference across
+                        # a single horizontal force, then confirmed it with an ordinary no-position delta.
+                        horizontal = (hostile and instance.feet_known and body is not None and body.on_ground is True
+                                      and axes[1] is None and ((axes[0] is None) != (axes[2] is None)))
                         known = (move.force_move and not move.force_completion and not move.force_move_local_entity
-                                 and complete_position and state.entity_id not in self._rides and body is not None
-                                 and _adult_cursor_pose(body, b, standing=True))
+                                 and (complete_position or horizontal) and state.entity_id not in self._rides and body is not None
+                                 and (not hostile or grounded_hostile)
+                                 and _cursor_pose(body, b, standing=True))
+                        pending_horizontal_force = known and horizontal
                         if strict_feet:
                             instance.feet_known = known
                         else:
@@ -2747,8 +2807,8 @@ class Entities:
             on_ground = (bool(getattr(move, "header", 0) & 1) if packet_id == b.MoveActorAbsolutePacket.ID
                          else bool(getattr(move, "is_on_ground", False)))
             if (state.actor_type in _CURSOR_BODY_TYPES and (body := self._cursor_bodies.get(runtime_id)) is not None
-                    and body.on_ground != on_ground):
-                self._cursor_bodies[runtime_id] = replace(body, on_ground=on_ground)
+                    and (pending_horizontal_force or body.on_ground != on_ground)):
+                self._cursor_bodies[runtime_id] = replace(body, on_ground=None if pending_horizontal_force else on_ground)
             self._observe_movement(state, angles, on_ground)
 
         # Other packet observers may already have changed the subscriptions.
