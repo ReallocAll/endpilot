@@ -867,7 +867,7 @@ class Movement:
                 waiter.cancel()
 
     def _aim_at(
-        self, target: tuple[float, float, float], origin: tuple[float, float, float] | None,
+        self, target: tuple[float, float, float], origin: tuple[float, float, float] | None = None,
     ) -> tuple[float, float]:
         x, y, z = self._input_position if origin is None else origin
         dx, dy, dz = (target[0] - x, target[1] - y, target[2] - z)
