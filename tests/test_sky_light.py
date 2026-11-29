@@ -15,8 +15,11 @@ OAK_LEAVES_PERSISTENT = (3598, 2148803874)
 OAK_LEAVES_UPDATING = (3599, 3204110445)
 OAK_LEAVES_DECAYABLE = (3596, 2110714365)
 WATER_DEPTH_ONE = (14123, 1150386979)
+WATER_DEPTH_TWO = (14124, 1334811448)
+WATER_DEPTH_THREE = (14125, 1273336625)
 FLOWING_WATER_DEPTH_ZERO = (11899, 1302137)
 FLOWING_WATER_DEPTH_ONE = (11900, 62776960)
+FLOWING_WATER_DEPTH_TWO = (11901, 4173319787)
 ICE = (18893, 107547877)
 WATER_CAULDRON_FULL = (21774, 1645864760)
 LAVA_CAULDRON_FULL = (21781, 2151896)
@@ -111,7 +114,7 @@ class SkyLightTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.query(*path), [15, 14, 0, 0, 0, 0])
                 await self.bot.close()
 
-    async def test_only_primary_static_source_water_attenuates_sky_light(self):
+    async def test_source_and_shallow_water_attenuate_sky_light_in_the_primary_layer(self):
         source, first, second = (6, 319, 8), (6, 318, 8), (6, 317, 8)
         side, below = (7, 317, 8), (7, 316, 8)
         path = (source, first, second, side, below)
@@ -119,7 +122,7 @@ class SkyLightTests(unittest.IsolatedAsyncioTestCase):
         for hashed in (False, True):
             with self.subTest(hashed=hashed):
                 await self.connect(hashed_runtime_ids=hashed)
-                await self.deliver(self.update(second, SOURCE_WATER, hashed=hashed))
+                await self.deliver(self.update(second, WATER_DEPTH_ONE, hashed=hashed))
                 self.assertIsNone(self.bot.observed_block(second, layer=1))
                 self.assertEqual(self.query(second), [None])
                 await self.deliver(self.air(19), *(self.update(cell, STONE, hashed=hashed) for cell in sorted(shell)))
@@ -131,14 +134,19 @@ class SkyLightTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.query(*path), [15, 15, 14, 13, 12])
                 await self.deliver(self.update(first, SOURCE_WATER, hashed=hashed))
                 self.assertEqual(self.query(*path), [15, 14, 13, 12, 11])
+                for upper, lower in ((WATER_DEPTH_ONE, WATER_DEPTH_TWO), (WATER_DEPTH_TWO, WATER_DEPTH_ONE)):
+                    await self.deliver(self.update(first, upper, hashed=hashed),
+                                       self.update(second, lower, hashed=hashed))
+                    self.assertEqual(self.query(*path), [15, 14, 13, 12, 11])
                 await self.deliver(self.update(second, SOURCE_WATER, hashed=hashed, layer=1))
                 self.assertEqual(self.query(*path), [15, 14, None, None, None])
                 await self.deliver(self.update(second, AIR, hashed=hashed, layer=1))
                 self.assertEqual(self.query(*path), [15, 14, 13, 12, 11])
                 for material, name, depth in (
-                    (WATER_DEPTH_ONE, "minecraft:water", 1),
+                    (WATER_DEPTH_THREE, "minecraft:water", 3),
                     (FLOWING_WATER_DEPTH_ZERO, "minecraft:flowing_water", 0),
                     (FLOWING_WATER_DEPTH_ONE, "minecraft:flowing_water", 1),
+                    (FLOWING_WATER_DEPTH_TWO, "minecraft:flowing_water", 2),
                 ):
                     with self.subTest(material=name, depth=depth):
                         await self.deliver(self.update(second, material, hashed=hashed))
@@ -155,7 +163,8 @@ class SkyLightTests(unittest.IsolatedAsyncioTestCase):
         for state, levels in (
             (AIR, [15, 15]), (OAK_SLAB_BOTTOM, [None, None]), (POWDER_SNOW, [None, None]),
             (OAK_LEAVES_PERSISTENT, [None, None]), (ICE, [None, None]), (WATER_CAULDRON_FULL, [None, None]),
-            (LAVA_CAULDRON_FULL, [None, None]), (SOURCE_WATER, [None, None]), (TINTED_GLASS, [0, 0]),
+            (LAVA_CAULDRON_FULL, [None, None]), (SOURCE_WATER, [None, None]),
+            (WATER_DEPTH_ONE, [None, None]), (WATER_DEPTH_TWO, [None, None]), (TINTED_GLASS, [0, 0]),
         ):
             await self.deliver(self.update(top, state))
             self.assertEqual(self.query(top, below), levels)

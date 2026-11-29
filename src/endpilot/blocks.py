@@ -83,7 +83,9 @@ _SKY_LIGHT_MATERIALS = {
     ),
     "minecraft:powder_snow": ((1, {}),),
     "minecraft:oak_leaves": ((1, {"persistent_bit": 1, "update_bit": 0}),),
-    "minecraft:water": ((1, {"liquid_depth": 0}),),
+    "minecraft:water": (
+        (1, {"liquid_depth": 0}), (1, {"liquid_depth": 1}), (1, {"liquid_depth": 2}),
+    ),
     "minecraft:ice": ((3, {}),),
     "minecraft:cauldron": (
         (3, {"cauldron_liquid": "water", "fill_level": 6}),
