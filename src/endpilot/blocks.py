@@ -67,21 +67,26 @@ _BLOCK_LIGHT_MATERIALS = {
     "minecraft:torch": (True, {"torch_facing_direction": {"top", "east", "west", "north", "south"}}),
     "minecraft:soul_torch": (True, {"torch_facing_direction": {"top"}}),
 }
-# Exact dry states verified against structural sky light in protocol 2225.
-_SkyLightMaterial = Literal["direct", "diffuse", "opaque"]
-_SKY_LIGHT_MATERIALS = {
-    "minecraft:glass": ("direct", ({},)),
-    "minecraft:stone": ("opaque", ({},)),
-    "minecraft:oak_planks": ("opaque", ({},)),
-    "minecraft:cobblestone": ("opaque", ({},)),
-    "minecraft:tinted_glass": ("opaque", ({},)),
-    "minecraft:oak_slab": ("diffuse", (
-        {"minecraft:vertical_half": "bottom"}, {"minecraft:vertical_half": "top"},
-    )),
-    "minecraft:powder_snow": ("diffuse", ({},)),
-    "minecraft:oak_leaves": ("diffuse", ({"persistent_bit": 1, "update_bit": 0},)),
-}
 _MAX_LIGHT = 15
+# Exact dry states and entry costs verified against structural sky light in protocol 2225.
+# Zero preserves direct sky light, and a cost of 15 blocks propagation.
+_SKY_LIGHT_MATERIALS = {
+    "minecraft:glass": ((0, {}),),
+    "minecraft:stone": ((_MAX_LIGHT, {}),),
+    "minecraft:oak_planks": ((_MAX_LIGHT, {}),),
+    "minecraft:cobblestone": ((_MAX_LIGHT, {}),),
+    "minecraft:tinted_glass": ((_MAX_LIGHT, {}),),
+    "minecraft:oak_slab": (
+        (1, {"minecraft:vertical_half": "bottom"}), (1, {"minecraft:vertical_half": "top"}),
+    ),
+    "minecraft:powder_snow": ((1, {}),),
+    "minecraft:oak_leaves": ((1, {"persistent_bit": 1, "update_bit": 0}),),
+    "minecraft:ice": ((3, {}),),
+    "minecraft:cauldron": (
+        (3, {"cauldron_liquid": "water", "fill_level": 6}),
+        (14, {"cauldron_liquid": "lava", "fill_level": 6}),
+    ),
+}
 _CREATIVE_MINING_OBSERVATION_TIMEOUT = 15
 # Ordinary wood doors verified against protocol 2225 vanilla ray hits.
 _WOOD_DOOR_OUTLINE_NAMES = frozenset({
@@ -1208,7 +1213,7 @@ class Blocks:
             frontier = next_frontier
         return best if best >= unknown_bound else None
 
-    def _sky_light_material(self, position: tuple[int, int, int]) -> _SkyLightMaterial | None:
+    def _sky_light_material(self, position: tuple[int, int, int]) -> int | None:
         primary = self.observed_block(position)
         if primary is None:
             return None
@@ -1216,16 +1221,15 @@ class Blocks:
         if extra is None or extra.is_air is not True:
             return None
         if primary.is_air is True:
-            return "direct"
+            return 0
         state = self._block_state_details(primary.runtime_id)
         if state is None:
             return None
         name, properties = state
-        material = _SKY_LIGHT_MATERIALS.get(name)
-        if material is None:
-            return None
-        transmission, states = material
-        return transmission if properties in states else None
+        for cost, supported in _SKY_LIGHT_MATERIALS.get(name, ()):
+            if properties == supported:
+                return cost
+        return None
 
     def sky_light(self, position: tuple[int, int, int]) -> int | None:
         if (self._closed or self._protocol != 2225 or self._custom_blocks or self.dimension_id != 0
@@ -1240,27 +1244,27 @@ class Blocks:
         top_y = bounds.max_y_exclusive - 1
 
         @cache
-        def material(point: tuple[int, int, int]) -> _SkyLightMaterial | None:
-            observed = self._sky_light_material(point)
+        def entry_cost(point: tuple[int, int, int]) -> int | None:
+            cost = self._sky_light_material(point)
             # Light entering a filter at the top of the world has not been verified.
-            return None if point[1] == top_y and observed == "diffuse" else observed
+            return None if point[1] == top_y and cost is not None and 0 < cost < _MAX_LIGHT else cost
 
-        target = material(position)
+        target = entry_cost(position)
         if target is None:
             return None
-        if target == "opaque":
+        if target == _MAX_LIGHT:
             return 0
 
-        def distance_to_sky(allow_unknown: bool, limit: int) -> int | None:
+        def cost_to_sky(allow_unknown: bool, limit: int) -> int | None:
             vertical: dict[tuple[int, int, int], bool] = {}
 
             def passes(point: tuple[int, int, int]) -> bool:
-                cell = material(point)
-                return cell in ("direct", "diffuse") or (cell is None and allow_unknown)
+                cost = entry_cost(point)
+                return allow_unknown if cost is None else cost < _MAX_LIGHT
 
             def passes_direct(point: tuple[int, int, int]) -> bool:
-                cell = material(point)
-                return cell == "direct" or (cell is None and allow_unknown)
+                cost = entry_cost(point)
+                return cost == 0 or (cost is None and allow_unknown)
 
             def direct(point: tuple[int, int, int]) -> bool:
                 x, y, z = point
@@ -1286,32 +1290,38 @@ class Blocks:
                 vertical.update(dict.fromkeys(ray, reaches_sky))
                 return reaches_sky
 
-            frontier = [position]
-            seen = {position}
-            for distance in range(limit + 1):
-                if any(direct(point) for point in frontier):
-                    return distance
-                if not frontier or distance == limit:
-                    break
-                following = []
-                for x, y, z in frontier:
+            frontiers = [[] for _ in range(limit + 1)]
+            frontiers[0].append(position)
+            cheapest = {position: 0}
+            for cost, frontier in enumerate(frontiers):
+                for point in frontier:
+                    if cheapest[point] != cost:
+                        continue
+                    if direct(point):
+                        return cost
+                    # Searching backward crosses the edge that entered the current cell.
+                    following_cost = cost + max(1, entry_cost(point) or 0)
+                    if following_cost > limit:
+                        continue
+                    x, y, z = point
                     for dx, dy, dz in FACE_OFFSETS.values():
                         neighbor = (x + dx, y + dy, z + dz)
-                        if neighbor in seen or not bounds.min_y <= neighbor[1] < bounds.max_y_exclusive:
+                        if not bounds.min_y <= neighbor[1] < bounds.max_y_exclusive:
                             continue
-                        seen.add(neighbor)
+                        if following_cost >= cheapest.get(neighbor, limit + 1):
+                            continue
                         if passes(neighbor):
-                            following.append(neighbor)
-                frontier = following
+                            cheapest[neighbor] = following_cost
+                            frontiers[following_cost].append(neighbor)
             return None
 
         # Treat unobserved cells as open for the brightest possible result.
-        # Only a known path at the same distance can prove that result.
-        closest = distance_to_sky(True, _MAX_LIGHT - 1)
-        if closest is None:
+        # Only a known path at the same cost can prove that result.
+        brightest = cost_to_sky(True, _MAX_LIGHT - 1)
+        if brightest is None:
             return 0
-        known = distance_to_sky(False, closest)
-        return _MAX_LIGHT - closest if known == closest else None
+        known = cost_to_sky(False, brightest)
+        return _MAX_LIGHT - brightest if known == brightest else None
 
     def observed_block_collision_boxes(
         self, position: tuple[int, int, int], *, layer: int = 0,

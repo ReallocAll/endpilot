@@ -95,16 +95,19 @@ The target needs known air in its extra layer. A column of dry air or default
 ordinary glass open through Y319 receives `15` at every directly exposed cell.
 Dry upper and lower oak slabs, default powder snow and oak leaves with
 `persistent_bit=1, update_bit=0` pass light with a one-level loss, even on a
-downward step from direct light. Each further step loses one level, including
-steps through air or glass. Default dry stone, oak planks, cobblestone and
-tinted glass block propagation and return `0` at their own positions.
+downward step from direct light. Entering dry default ice or a full water
+cauldron loses three levels. Entering a full lava cauldron loses fourteen
+levels. These cauldrons have `fill_level=6` and known air in the extra layer.
+Outside a direct column, entering air or ordinary glass loses one level. Light
+takes the path with the smallest total loss. Default dry stone, oak planks,
+cobblestone and tinted glass block propagation and return `0` at their own
+positions.
 
 The result is `None` for an unsupported target or if missing observations or
-other materials leave more than one possible light level. Light entering a
-slab, powder snow or the supported oak leaves at Y319 is also treated as
-unknown. The query uses current terrain observations. Time and weather affect
-the server's live lighting readings. This structural result stays the same
-when the terrain stays the same.
+other materials leave more than one possible light level. Light entering an
+attenuating block at Y319 is also treated as unknown. The query uses current
+terrain observations. Time and weather affect the server's live lighting
+readings. This structural result stays the same when the terrain stays the same.
 
 ## Read observed block collision boxes
 

@@ -14,6 +14,11 @@ POWDER_SNOW = (351, 196630051)
 OAK_LEAVES_PERSISTENT = (3598, 2148803874)
 OAK_LEAVES_UPDATING = (3599, 3204110445)
 OAK_LEAVES_DECAYABLE = (3596, 2110714365)
+ICE = (18893, 107547877)
+WATER_CAULDRON_FULL = (21774, 1645864760)
+LAVA_CAULDRON_FULL = (21781, 2151896)
+WATER_CAULDRON_PARTIAL = (21769, 1215540999)
+LAVA_CAULDRON_PARTIAL = (21776, 3866795431)
 
 
 class SkyLightTests(unittest.IsolatedAsyncioTestCase):
@@ -110,10 +115,51 @@ class SkyLightTests(unittest.IsolatedAsyncioTestCase):
         await self.deliver(self.air(19), *(self.update(wall, STONE) for wall in walls))
         for state, levels in (
             (AIR, [15, 15]), (OAK_SLAB_BOTTOM, [None, None]), (POWDER_SNOW, [None, None]),
-            (OAK_LEAVES_PERSISTENT, [None, None]), (TINTED_GLASS, [0, 0]),
+            (OAK_LEAVES_PERSISTENT, [None, None]), (ICE, [None, None]), (WATER_CAULDRON_FULL, [None, None]),
+            (LAVA_CAULDRON_FULL, [None, None]), (TINTED_GLASS, [0, 0]),
         ):
             await self.deliver(self.update(top, state))
             self.assertEqual(self.query(top, below), levels)
+
+    async def test_weighted_filters_charge_entry_to_each_exact_state(self):
+        source, first, second, below = ((6, y, 8) for y in range(319, 315, -1))
+        path = (source, first, second, below)
+        shell = set(product(range(5, 8), range(315, 320), range(7, 10))) - set(path)
+        for hashed in (False, True):
+            with self.subTest(hashed=hashed):
+                await self.connect(hashed_runtime_ids=hashed)
+                await self.deliver(self.air(19), *(self.update(cell, STONE, hashed=hashed) for cell in sorted(shell)))
+                for upper, lower in ((ICE, WATER_CAULDRON_FULL), (WATER_CAULDRON_FULL, ICE)):
+                    await self.deliver(self.update(first, upper, hashed=hashed),
+                                       self.update(second, lower, hashed=hashed))
+                    self.assertEqual(self.query(*path), [15, 12, 9, 8])
+                await self.deliver(self.update(first, LAVA_CAULDRON_FULL, hashed=hashed))
+                self.assertEqual(self.query(*path), [15, 1, 0, 0])
+                await self.deliver(self.update(first, SOURCE_WATER, hashed=hashed, layer=1))
+                self.assertEqual(self.query(*path), [15, None, None, None])
+                await self.deliver(self.update(first, AIR, hashed=hashed, layer=1))
+                for unverified in (WATER_CAULDRON_PARTIAL, LAVA_CAULDRON_PARTIAL):
+                    await self.deliver(self.update(first, unverified, hashed=hashed))
+                    self.assertEqual(self.query(*path), [15, None, None, None])
+                await self.bot.close()
+
+    async def test_weighted_search_prefers_a_longer_cheaper_path(self):
+        await self.connect(hashed_runtime_ids=True)
+        target, filter_cell, short_top = (8, 318, 8), (9, 318, 8), (9, 319, 8)
+        long_path = {(x, 318, 8) for x in range(5, 8)} | {(5, 319, 8)}
+        shell = set(product(range(4, 11), range(317, 320), range(7, 10))) - long_path
+        shell.difference_update((target, filter_cell, short_top))
+        await self.deliver(self.air(19), *(self.update(cell, STONE) for cell in sorted(shell)),
+                           self.update(filter_cell, ICE))
+        self.assertEqual(self.query(target, filter_cell), [12, 12])
+        await self.deliver(self.update(short_top, SOURCE_WATER, layer=1))
+        self.assertEqual(self.query(target), [12])
+        await self.deliver(self.update((6, 318, 8), STONE))
+        self.assertEqual(self.query(target), [None])
+        await self.deliver(self.update(short_top, AIR, layer=1))
+        self.assertEqual(self.query(target), [11])
+        await self.deliver(self.update(filter_cell, LAVA_CAULDRON_FULL))
+        self.assertEqual(self.query(target, filter_cell), [0, 1])
 
     async def test_single_passage_attenuates_side_and_down_to_distance_fourteen(self):
         await self.connect(hashed_runtime_ids=True)
