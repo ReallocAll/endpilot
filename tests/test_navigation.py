@@ -658,6 +658,52 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.stream.sent, [])
                 self.set_block(cell, ids[restore], layer=layer)
 
+    async def test_equivalent_foot_goals_keep_supported_standing_surfaces(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        ids = self.prepare_vegetation_corridor(hashed=True)
+        position = (1, 100, 0)
+        foot = FootGoal(position)
+        rules = NavigationRules(2, 0)
+        for name, floor, feet, height in (
+            ("carpet", ids["stone"], 1037929218, 101.62 + 1 / 16),
+            ("grass path", 0x73C709FB, ids["air"], 101.62 - 1 / 16),
+        ):
+            self.set_block((1, 99, 0), floor)
+            self.set_block(position, feet)
+            for goal in (foot, AnyGoal((foot,)), AllGoal((AnyGoal((foot,)),))):
+                with self.subTest(surface=name, goal=type(goal).__name__):
+                    self.set_position(1.5, .5, y=height, on_ground=True, teleport=True)
+                    self.stream.sent.clear()
+                    plan = self.bot.plan_navigation(goal, rules=rules)
+                    self.assertEqual((plan.goal, plan.status, plan.nodes), (goal, "found", (position,)))
+                    result = await self.bot.navigate(goal, rules=rules)
+                    self.assertEqual((result.status, result.stand_position, result.frames), ("reached", position, 0))
+
+    async def test_equivalent_foot_goals_keep_straight_cruise_and_public_goal(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        for x in range(5):
+            for y in (99, 100, 101):
+                self.set_block((x, y, 0), self.STONE if y == 99 else self.AIR)
+                self.set_block((x, y, 0), self.AIR, layer=1)
+        foot = FootGoal((4, 100, 0))
+        rules = NavigationRules(4, 0)
+        runs = []
+        for goal in (foot, AnyGoal((foot,)), AllGoal((AnyGoal((foot,)),))):
+            self.set_position(.5, .5, on_ground=True, teleport=True)
+            self.stream.sent.clear()
+            events = []
+            plan = self.bot.plan_navigation(goal, rules=rules)
+            result = await self.bot.navigate(goal, rules=rules, on_event=events.append)
+            self.assertEqual((plan.goal, plan.status, result.status, result.stand_position),
+                             (goal, "found", "reached", foot.position))
+            self.assertTrue(all(event.goal == goal for event in events))
+            runs.append((plan.nodes, plan.expanded, result.frames,
+                         [round(frame.pos.x, 5) for frame in self.stream.sent]))
+            self.assert_released()
+        self.assertEqual(runs, [runs[0]] * 3)
+
     async def test_interaction_goal_crosses_carpet_to_a_plain_floor_chest_stance(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
@@ -713,7 +759,8 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.set_block((carpet_x, 101, 0), self.AIR)
                 self.set_block((door_x, 100, 0), 2660215111)
                 self.set_block((door_x, 101, 0), 749571807)
-                result = await self.bot.navigate(goal, rules=rules)
+                destination = goal if door_x == 1 else AnyGoal((goal,))
+                result = await self.bot.navigate(destination, rules=rules)
                 self.assertEqual((result.status, result.stand_position), ("reached", (3, 100, 0)))
                 self.assertEqual([(m.position, m.face) for m in result.matches], [(chest, 4)])
                 self.assertTrue(any(abs(packet.pos.y - 101.6825) < .0001 for packet in self.stream.sent))

@@ -212,6 +212,12 @@ def _goal_group(values):
     return values
 
 
+def _singleton_goal(goal: NavigationGoal) -> NavigationGoal:
+    while isinstance(goal, (AllGoal, AnyGoal)) and len(goal.goals) == 1:
+        goal = goal.goals[0]
+    return goal
+
+
 def _require_goal(goal) -> None:
     if not isinstance(goal, NavigationGoal.__value__):
         raise TypeError("expected a navigation goal")
@@ -654,7 +660,7 @@ class _StandingGraph:
         visibility_standing: Callable[[], bool] | None = None,
     ) -> tuple[bool | None, tuple[BlockFaceMatch, ...]]:
         stance = True
-        if self.grass_path_walking is not None and isinstance(goal.goal, BlockInteractionGoal):
+        if self.grass_path_walking is not None and isinstance(_singleton_goal(goal.goal), BlockInteractionGoal):
             # A dry path can carry this route without becoming a raycast stance.
             stance = self.blocks._flat_stance(cell, allow_vegetation=True)
             if stance is False:
@@ -843,10 +849,11 @@ class _StandingGraph:
             steps.append((-1, 2, max(2 * walk, walk + down)))
         uncertain = stance is None
         water_steps = (*steps, (0, _WATER_STRIDE, _WATER_STRIDE * walk))
-        if isinstance(goal.goal, FootGoal):
-            goal_xz = (goal.goal.position[0], goal.goal.position[2])
-        elif isinstance(goal.goal, XZGoal):
-            goal_xz = goal.goal.position
+        destination = _singleton_goal(goal.goal)
+        if isinstance(destination, FootGoal):
+            goal_xz = (destination.position[0], destination.position[2])
+        elif isinstance(destination, XZGoal):
+            goal_xz = destination.position
         else:
             goal_xz = None
         searches = [(False, False)]

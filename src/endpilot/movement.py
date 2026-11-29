@@ -22,16 +22,9 @@ from .navigation import (
     _StandingGraph,
     _VisibilityBudgetExhausted, _VisibilityScanBudget, _WATER_DECK_LENGTH, _WATER_STRIDE, _aim_point,
     _block_face_cells, _is_gap_jump, _is_ladder_climb, _is_lower_slab_lane, _is_stone_ledge_drop,
-    _is_water_crossing, _ladder_descent_geometry, _require_goal, _resolve_goal, _runout,
+    _is_water_crossing, _ladder_descent_geometry, _require_goal, _resolve_goal, _runout, _singleton_goal,
 )
 from .player_state import PlayerState, movement_speed_attribute, swimming_metadata
-
-
-def _foot_descent_goal(goal: NavigationGoal) -> FootGoal | None:
-    # A singleton composition has the same destination as its child.
-    while isinstance(goal, (AllGoal, AnyGoal)) and len(goal.goals) == 1:
-        goal = goal.goals[0]
-    return goal if isinstance(goal, FootGoal) else None
 
 
 _HORIZONTAL_STEPS = ((0, 1), (1, 0), (0, -1), (-1, 0))
@@ -2487,12 +2480,12 @@ class Movement:
         return air is not None and air >= _WATER_MIN_AIR
 
     def _grass_path_walking(self, blocks, goal, rules):
-        if isinstance(goal, (FootGoal, BlockInteractionGoal)) and not rules.allow_swimming:
+        if isinstance(_singleton_goal(goal), (FootGoal, BlockInteractionGoal)) and not rules.allow_swimming:
             return partial(self._standard_ground_motion, blocks)
         return None
 
     def _carpet_walking(self, blocks, goal, rules):
-        return isinstance(goal, (FootGoal, BlockInteractionGoal)) and not rules.allow_swimming and self._standard_ground_motion(blocks)
+        return isinstance(_singleton_goal(goal), (FootGoal, BlockInteractionGoal)) and not rules.allow_swimming and self._standard_ground_motion(blocks)
 
     def plan_navigation(self, blocks, goal: NavigationGoal, rules: NavigationRules) -> NavigationPlan:
         _require_goal(goal)
@@ -2515,8 +2508,8 @@ class Movement:
         graph = _StandingGraph(blocks, start, rules, allow_vertical=not (self._sprint_key or self._sneaking),
                                allow_gap=calibrated, allow_stone_ledge_drop=calibrated, allow_ladder=calibrated,
                                allow_lower_slab_lane=calibrated,
-                               allow_short_descent=calibrated and _foot_descent_goal(goal) is not None,
-                               allow_door=calibrated and isinstance(goal, (FootGoal, BlockInteractionGoal)),
+                               allow_short_descent=calibrated and isinstance(_singleton_goal(goal), FootGoal),
+                               allow_door=calibrated and isinstance(_singleton_goal(goal), (FootGoal, BlockInteractionGoal)),
                                allow_water=calibrated and rules.allow_swimming and self._water_ready(),
                                grass_path_walking=grass_path_walking, carpet_walking=carpets)
         current_goal = self._navigation_goal(blocks, goal, visibility_budget=_VisibilityScanBudget(rules.max_expansions))
@@ -2678,12 +2671,13 @@ class Movement:
                              near_anchor=None, near_clearance=None, follow_wake: asyncio.Event | None = None,
                              grass_path_walking=None):
         calibrated = not legacy and self._standard_ground_motion(blocks)
-        foot_descent_goal = _foot_descent_goal(goal)
+        destination_goal = _singleton_goal(goal)
+        foot_goal = destination_goal if isinstance(destination_goal, FootGoal) else None
         graph = _StandingGraph(blocks, start, rules, allow_vertical=not (self._sprint_key or self._sneaking),
                                allow_gap=calibrated, allow_stone_ledge_drop=calibrated, allow_ladder=calibrated,
                                allow_lower_slab_lane=calibrated,
-                               allow_short_descent=calibrated and foot_descent_goal is not None,
-                               allow_door=calibrated and isinstance(goal, (FootGoal, BlockInteractionGoal)),
+                               allow_short_descent=calibrated and foot_goal is not None,
+                               allow_door=calibrated and isinstance(_singleton_goal(goal), (FootGoal, BlockInteractionGoal)),
                                allow_water=calibrated and rules.allow_swimming and self._water_ready(),
                                grass_path_walking=grass_path_walking,
                                carpet_walking=not legacy and self._carpet_walking(blocks, goal, rules))
@@ -2756,7 +2750,7 @@ class Movement:
             return dry_cruise_stance
 
         def cruise_target(anchor, route):
-            if (not isinstance(original_goal, FootGoal) or not use_ground_velocity or not calibrated
+            if (foot_goal is None or not use_ground_velocity or not calibrated
                     or self._observed_ground is not True or not self._standard_ground_motion(blocks)
                     or len(route) < 2):
                 return None
@@ -2993,8 +2987,8 @@ class Movement:
                             and blocks._dry_grass_path_stance(landing) is True)
             short = blocks._descent_landing(buffer, runout=True) is not True
             x, _, z = self._input_position
-            direct_stop = not short and (foot_descent_goal is not None
-                      and foot_descent_goal.position == landing and at_center(source, x, z)
+            direct_stop = not short and (foot_goal is not None
+                      and foot_goal.position == landing and at_center(source, x, z)
                       and self._observed_ground is not False
                       and self._standard_ground_motion(blocks)
                       and blocks._short_descent(source, landing, buffer) is True)
@@ -4119,7 +4113,7 @@ class Movement:
             def has_straight_runout():
                 first = (lx + dx, sy, lz + dz)
                 second = (first[0] + dx, sy, first[2] + dz)
-                return (isinstance(original_goal, FootGoal) and follow == (first, second)
+                return (foot_goal is not None and follow == (first, second)
                         and graph.edge(landing, first) is True and graph.edge(first, second) is True
                         and all(map(dry_cruise_stance, (landing, first, second))))
 
@@ -4596,7 +4590,7 @@ class Movement:
                             route = aimed_cell = None
                             continue
                         if remaining <= 0:
-                            if (isinstance(original_goal, FootGoal) and len(route) == 1 and current == route[0]
+                            if (foot_goal is not None and len(route) == 1 and current == route[0]
                                     and release_input and use_ground_velocity and at_center(current, x, z)
                                     and self._observed_ground is True and self._teleport_pending is None
                                     and dry_cruise_stance(current) and self._standard_ground_motion(blocks)):
