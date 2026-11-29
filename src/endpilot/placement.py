@@ -234,6 +234,7 @@ def _is_minecart_rail(state: BlockStateObservation) -> bool:
 
 def _dry_watercraft_spawn_offset(
     blocks: Blocks, position: tuple[int, int, int], origin: tuple[float, float, float] | None, item_name: str,
+    *, allow_corner_slab: bool,
 ) -> tuple[float, float, float] | None:
     eye, _ = blocks.movement.raycast_pose
     if origin is None or eye != origin:
@@ -241,7 +242,7 @@ def _dry_watercraft_spawn_offset(
     x, y, z = position
     corner = (x + 1, y + 1, z + 1)
     corner_half = None
-    if item_name == "minecraft:oak_boat":
+    if allow_corner_slab and item_name == "minecraft:oak_boat":
         state = blocks.observed_block_state(corner)
         if state is not None and state.name == "minecraft:smooth_stone_slab":
             half = state.properties.get("minecraft:vertical_half")
@@ -784,9 +785,11 @@ async def observe_entity_placement[Result: EntityPlacementResult](
             if _is_water_source(clicked):
                 click_pos = spawn_offset = (0.5, 0.875, 0.5)
             else:
-                if legacy_oak_boat or in_creative or packets.protocol.number != 2225:
+                if legacy_oak_boat or packets.protocol.number != 2225:
                     return result("precondition_failed")
-                dry_offset = _dry_watercraft_spawn_offset(blocks, position, movement.input_position, item_name)
+                dry_offset = _dry_watercraft_spawn_offset(
+                    blocks, position, movement.input_position, item_name, allow_corner_slab=not in_creative,
+                )
                 if dry_offset is None:
                     return result("precondition_failed")
                 dry_watercraft = True
@@ -971,7 +974,8 @@ async def observe_entity_placement[Result: EntityPlacementResult](
             or any(blocks.observed_block(block.position, layer=block.layer) != block for block in clearance)):
             raise _PreconditionChanged
         if dry_watercraft and (movement.input_position != origin
-                               or _dry_watercraft_spawn_offset(blocks, position, origin, item_name) != spawn_offset):
+                               or _dry_watercraft_spawn_offset(blocks, position, origin, item_name,
+                                                               allow_corner_slab=not in_creative) != spawn_offset):
             raise _PreconditionChanged
         if covered_sniffer:
             displaced = _covered_sniffer_spawn(blocks, position, origin, movement)

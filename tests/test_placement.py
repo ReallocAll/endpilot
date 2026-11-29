@@ -45,6 +45,7 @@ class _PlacementHarness(unittest.IsolatedAsyncioTestCase):
         self.movement = SimpleNamespace(
             _changing_dimension=False,
             input_position=(3.5, 92.62, 7.5),
+            raycast_pose=(None, (0.0, 0.0)),
             wait_for_position_sync=AsyncMock(return_value=(3.5, 92.62, 7.5)),
         )
         self.inventory = Inventory(self.packets, 7)
@@ -621,6 +622,23 @@ class _EntityPlacementHarness(_PlacementHarness):
             selected_slot=slot, container_id=self.b.ContainerID.INVENTORY, should_select_slot=True,
         )
 
+    async def prepare_open_dry_watercraft(self, support=STONE, *, item_name="minecraft:oak_boat"):
+        x, y, z = SUPPORT
+        await self.deliver(
+            self.registry_packet(item_name), self.boat_slot(1),
+            *(self.block((x + dx, y + dy, z + dz), layer=layer)
+              for dx, dy, dz, layer in product(range(-2, 4), range(-1, 4), range(-4, 4), (0, 1))),
+            *(self.block((x + dx, y, z + dz), support) for dx, dz in product((0, 1), repeat=2)),
+        )
+        self.movement.input_position = (x + .5, y + 2.62, z - 2.5)
+        self.movement.raycast_pose = (self.movement.input_position, (28.37, 0.0))
+
+    @staticmethod
+    def smooth_stone_slab(half):
+        return lookup_vanilla_block_state(vanilla_state_tag(
+            "minecraft:smooth_stone_slab", {"minecraft:vertical_half": nbt.StringTag(half)},
+        ))[1]
+
     def spawn(self, entity_id, *, position=BOAT_POSITION, actor_type="minecraft:boat"):
         x, y, z = position
         return self.b.AddActorPacket(
@@ -914,17 +932,6 @@ class EntityPlacementTests(_EntityPlacementHarness):
         self.assertEqual(len(self.wire.sent), 1)
         self.assert_observers_restored()
 
-    async def prepare_open_dry_watercraft(self, support=STONE, *, item_name="minecraft:oak_boat"):
-        x, y, z = SUPPORT
-        await self.deliver(
-            self.registry_packet(item_name), self.boat_slot(1),
-            *(self.block((x + dx, y + dy, z + dz), layer=layer)
-              for dx, dy, dz, layer in product(range(-2, 4), range(-1, 4), range(-4, 4), (0, 1))),
-            *(self.block((x + dx, y, z + dz), support) for dx, dz in product((0, 1), repeat=2)),
-        )
-        self.movement.input_position = (x + .5, y + 2.62, z - 2.5)
-        self.movement.raycast_pose = (self.movement.input_position, (28.37, 0.0))
-
     async def test_open_dry_watercraft_requires_exact_new_actor_variant_and_position(self):
         _, ice = lookup_vanilla_block_state(vanilla_state_tag("minecraft:packed_ice", {}))
         position = (4.699999809265137, 91.375, 7.699999809265137)
@@ -952,12 +959,6 @@ class EntityPlacementTests(_EntityPlacementHarness):
                 entity_id = old_id - 4
                 await self.deliver(self.spawn_with_variant(entity_id, valid, position=position, actor_type=actor_type))
                 self.assert_entity_placement_completed(await pending, EntitySpawn(entity_id, -entity_id, actor_type, position))
-
-    @staticmethod
-    def smooth_stone_slab(half):
-        return lookup_vanilla_block_state(vanilla_state_tag(
-            "minecraft:smooth_stone_slab", {"minecraft:vertical_half": nbt.StringTag(half)},
-        ))[1]
 
     async def test_dry_oak_boat_uses_southeast_slab_collision_to_match_initial_position(self):
         x, y, z = SUPPORT
@@ -1101,7 +1102,7 @@ class EntityPlacementTests(_EntityPlacementHarness):
                            self.spawn_with_variant(-260, self.b.DataItemIntPayload(value=0), position=position))
         self.assert_entity_placement_completed(await pending, EntitySpawn(-260, 260, "minecraft:boat", position))
 
-    async def test_open_dry_placement_is_limited_to_public_survival_watercraft_on_2225(self):
+    async def test_open_dry_placement_requires_public_supported_watercraft_on_2225(self):
         await self.prepare_open_dry_watercraft()
         legacy = await self.bot.place_oak_boat(SUPPORT, timeout=.1)
         self.assertEqual((legacy.reason, legacy.submitted), ("precondition_failed", False))
@@ -1112,13 +1113,6 @@ class EntityPlacementTests(_EntityPlacementHarness):
         for item in ("minecraft:boat", "minecraft:chest_boat"):
             await self.deliver(self.registry_packet(item))
             await self.assert_entity_placement_rejected()
-        b = self.b
-        slots = [b.SerializedNetworkItemStackDescriptor()] * 36
-        slots[BOAT_SLOT] = self.boat_slot(1).item
-        await self.deliver(self.registry_packet("minecraft:bamboo_chest_raft"),
-                           b.InventoryContentPacket(inventory_id=b.ContainerID.INVENTORY, slots=slots))
-        self.bot._creative = SimpleNamespace(game_mode=b.GameType.CREATIVE, _game_mode_generation=0)
-        await self.assert_entity_placement_rejected()
 
     async def test_unsolicited_entity_is_visible_without_a_placement_completion(self):
         events = []
@@ -2638,6 +2632,58 @@ class CreativeEntityPlacementTests(_EntityPlacementHarness):
         self.assertEqual(result.spawn, EntitySpawn(-114, 114, chest_boat, BOAT_POSITION))
         self.assertEqual(self.creative_completions, [result])
         self.assertEqual(self.completions, [])
+        self.assert_creative_cleanup()
+
+    async def test_creative_dry_chest_raft_needs_exact_spawn_and_unchanged_full_main_report(self):
+        b = self.b
+        _, ice = lookup_vanilla_block_state(vanilla_state_tag("minecraft:packed_ice", {}))
+        await self.prepare_open_dry_watercraft(ice, item_name="minecraft:bamboo_chest_raft")
+        await self.deliver(self.report(stack_size=1))
+        pending = await self.arm_click(self.place())
+        sent, = self.wire.sent
+        tx = sent.variant_transaction
+        self.assertEqual((tx.target_block_id, tx.face, tx.click_pos.x, tx.click_pos.y, tx.click_pos.z), (ice, 1, .5, 1., .5))
+        position = (4.699999809265137, 91.375, 7.699999809265137)
+        actor = "minecraft:chest_boat"
+        await self.deliver(
+            self.report(stack_size=1, net_id_variant=22), self.boat_slot(1),
+            self.spawn_with_variant(-600, b.DataItemIntPayload(value=7), position=position),
+            self.spawn_with_variant(-601, b.DataItemIntPayload(value=0), position=position, actor_type=actor),
+            self.spawn_with_variant(-602, b.DataItemBytePayload(value=7), position=position, actor_type=actor),
+            self.spawn_with_variant(-603, b.DataItemIntPayload(value=7), position=BOAT_POSITION, actor_type=actor),
+        )
+        self.assertFalse(pending.done())
+        await self.deliver(self.spawn_with_variant(-604, b.DataItemIntPayload(value=7), position=position, actor_type=actor))
+        self.assertFalse(pending.done())
+        await self.deliver(self.report(stack_size=1))
+        result = await pending
+        self.assert_partial(result, "creative_observations_complete", spawn=True, report=True)
+        self.assertEqual(result.spawn, EntitySpawn(-604, 604, actor, position))
+        self.assertEqual(self.creative_completions, [result])
+        self.assertIs(self.creative_completions[0], result)
+        self.assertEqual(self.completions, [])
+        self.assertEqual(len(self.wire.sent), 1)
+        self.assert_creative_cleanup()
+
+    async def test_creative_dry_oak_boat_rejects_corner_slabs_at_both_checks(self):
+        await self.prepare_open_dry_watercraft()
+        x, y, z = SUPPORT
+        corner = (x + 1, y + 1, z + 1)
+        await self.deliver(self.report(stack_size=1), self.block((x - 1, y, z), STONE), self.block((x - 1, y, z + 1), STONE))
+        for half in ("top", "bottom"):
+            await self.deliver(self.block(corner, self.smooth_stone_slab(half)))
+            self.assert_partial(await self.place(), "precondition_failed", submitted=False)
+        self.movement.wait_for_position_sync.assert_not_awaited()
+        await self.deliver(self.block(corner))
+
+        async def add_slab_during_sync(*, timeout):
+            await self.deliver(self.block(corner, self.smooth_stone_slab("top")))
+
+        self.movement.wait_for_position_sync.side_effect = add_slab_during_sync
+        self.assert_partial(await self.place(), "precondition_failed", submitted=False)
+        self.movement.wait_for_position_sync.assert_awaited_once()
+        self.assertEqual(self.wire.sent, [])
+        self.assertEqual(self.creative_completions, [])
         self.assert_creative_cleanup()
 
     async def test_creative_minecart_family_uses_verified_level_rails(self):

@@ -3334,7 +3334,8 @@ class Bot:
         stone tops with observed clearance. In Survival on protocol 2225,
         they also accept dry oak plank and dirt tops.
         End crystals need obsidian or bedrock with the same clearance.
-        Creative supports all 22 boats and rafts on source water. Plain,
+        Creative supports all 22 boats and rafts on source water and the
+        open dry floors described below. Plain,
         chest, and hopper minecarts use ordinary straight ``minecraft:rail``
         with ``rail_direction`` of ``0`` or ``1``, or powered east-west
         ``minecraft:golden_rail`` with ``rail_direction=1`` and
@@ -3345,11 +3346,11 @@ class Bot:
         In Survival, plain, chest, and hopper minecarts use ordinary, powered,
         activator, or inactive detector rails.
 
-        In Survival on protocol 2225, all 22 boats and rafts also use the
+        In Survival and Creative on protocol 2225, all 22 boats and rafts use the
         center of an open, dry stone or packed ice top with an observed level
         2-by-2 floor extending east and south from the clicked block, air
         in both layers directly above it, and clear surrounding collision.
-        A plain oak boat on dry stone also allows one upper or lower
+        In Survival, a plain oak boat on dry stone also allows one upper or lower
         ``minecraft:smooth_stone_slab`` directly above the southeast corner.
         An upper slab keeps the open-floor spawn position. A lower slab
         requires two more level, dry stone blocks immediately west of the

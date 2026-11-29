@@ -326,11 +326,11 @@ Armor stands use a dry `minecraft:stone` top face with observed clearance.
 On protocol 2225, Survival armor stands also use dry `minecraft:oak_planks`
 and `minecraft:dirt` tops. End crystals use obsidian or bedrock with
 observed clearance. All 22 watercraft listed below use
-source water. In Survival on protocol 2225, all 22 also support an observed
+source water. In Survival and Creative on protocol 2225, all 22 also support an observed
 dry, level 2-by-2 stone or packed ice floor extending east and south from the
 clicked block. The four cells directly above the floor must be air in both
 layers. The floor's extra layer must be air and nearby collision must be
-resolved and clear. A plain `minecraft:oak_boat` on dry stone also allows a
+resolved and clear. In Survival, a plain `minecraft:oak_boat` on dry stone also allows a
 single upper or lower `minecraft:smooth_stone_slab` in the primary layer above
 the southeast corner. A lower slab requires two additional dry, level stone
 supports immediately west of the floor, with air in both layers above them.
@@ -353,7 +353,7 @@ set of rail surfaces listed in the table.
 | --- | --- | --- | --- |
 | Plain watercraft below | Source water | `(0.5, 0.875, 0.5)` | `minecraft:boat` with the hull's integer `VARIANT` |
 | Chest watercraft below | Source water | `(0.5, 0.875, 0.5)` | `minecraft:chest_boat` with the hull's integer `VARIANT` |
-| All watercraft below in Survival | Open dry stone or packed ice floor described above | `(0.5, 1.0, 0.5)` | The same actor type and integer `VARIANT` as on source water |
+| All watercraft below in Survival and Creative | Open dry stone or packed ice floor described above | `(0.5, 1.0, 0.5)` | The same actor type and integer `VARIANT` as on source water |
 | `minecraft:minecart` | Ordinary, powered, activator, or inactive detector rail | `(0.5, 0.125, 0.5)` | `minecraft:minecart` |
 | `minecraft:chest_minecart` | Ordinary, powered, activator, or inactive detector rail | `(0.5, 0.125, 0.5)` | `minecraft:chest_minecart` |
 | `minecraft:hopper_minecart` | Ordinary, powered, activator, or inactive detector rail | `(0.5, 0.125, 0.5)` | `minecraft:hopper_minecart` |
