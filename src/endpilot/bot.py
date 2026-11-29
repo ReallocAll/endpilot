@@ -2035,7 +2035,9 @@ class Bot:
         terrain exposure and also supports observed standing remote players.
         Standing adult sheep and temperate adult cows and pigs are supported for
         script radii 0.25–2 in the vanilla 1.26.66 Overworld on Normal difficulty.
-        Animals need a trusted standing feet position and the latest reported
+        Standing iron golems with observed zero absorption are supported for
+        raw script radii 0.75–2 under the same world conditions.
+        These targets need a trusted standing feet position and the latest reported
         velocity must be consistent with standing.
         The default applies observed local armor under supported conditions.
         Unknown state yields None. The synchronous query sends no packets.

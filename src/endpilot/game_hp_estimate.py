@@ -17,8 +17,10 @@ if TYPE_CHECKING:
 # The standing position on the wire includes the player Y reference and its epsilon.
 _STANDING_Y_OFFSET = 1.62001
 _TNT_STRENGTH = 4.0
+_IRON_GOLEM = "minecraft:iron_golem"
 _RAW_MOB_RADIUS_RANGE = (0.25, 2.0)
-_RAW_MOB_MAX_HEALTH = {_COW: 10, _PIG: 10, _SHEEP: 8}
+_IRON_GOLEM_RADIUS_RANGE = (0.75, 2.0)
+_RAW_MOB_MAX_HEALTH = {_COW: 10, _PIG: 10, _SHEEP: 8, _IRON_GOLEM: 100}
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,7 +120,8 @@ def _base_damage(target, blocks, center, radius, *, distance_offset=0.0):
 
 def _raw_mob_damage(bot, session, state, center, radius):
     blocks, binding = bot._blocks, bot.protocol.binding
-    min_radius, max_radius = _RAW_MOB_RADIUS_RANGE
+    actor_type = state.actor_type
+    min_radius, max_radius = _IRON_GOLEM_RADIUS_RANGE if actor_type == _IRON_GOLEM else _RAW_MOB_RADIUS_RANGE
     if (not min_radius <= radius <= max_radius
             or session.reported_server_version != "1.26.66" or session.has_custom_blocks
             or blocks.dimension_id != 0 or bot.world_difficulty != int(binding.Difficulty.NORMAL)):
@@ -126,7 +129,6 @@ def _raw_mob_damage(bot, session, state, center, radius):
     entities = bot._entities
     if entities._is_local_actor(state):
         return None
-    actor_type = state.actor_type
     body = entities._cursor_bodies.get(state.runtime_id)
     feet, standing = entities._cursor_feet(state, binding)
     if (not standing or feet is None or body is None or body.size != _STANDING_CURSOR_SIZES[actor_type]
@@ -141,6 +143,10 @@ def _raw_mob_damage(bot, session, state, center, radius):
         # The cow cursor may retain a position after a partial forced move. Use the stricter feet reference.
         if actor_type == _COW and not instance.cow_view_feet_known:
             return None
+    if actor_type == _IRON_GOLEM and not any(
+        item.name == "minecraft:absorption" and item.current_value == 0 for item in state.attributes
+    ):
+        return None
     expected_health = _RAW_MOB_MAX_HEALTH[actor_type]
     if not any(item.name == "minecraft:health" and 0 < item.current_value <= item.max_value == expected_health
                for item in state.attributes):

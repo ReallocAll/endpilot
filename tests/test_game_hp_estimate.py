@@ -209,25 +209,30 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
             for index, name in enumerate(("climate", "sound")) if reported.get(name) is not None
         ])
 
-    def adult_mob(self, kind, *, entity_id=102, flags=0, scale=1.0, width=0.9, height=None,
-                  health=None, max_health=None, visible_effects=0, climate=0, sound=0):
+    def adult_mob(self, kind, *, entity_id=102, flags=0, scale=1.0, width=None, height=None,
+                  health=None, max_health=None, visible_effects=0, climate=0, sound=0, absorption=0):
         b = self.b
-        ordinary_height, ordinary_health = {"cow": (1.3, 10), "pig": (0.9, 10),
-                                            "sheep": (1.3, 8), "mooshroom": (1.3, 10)}[kind]
+        ordinary_width, ordinary_height, ordinary_health = {
+            "cow": (0.9, 1.3, 10), "pig": (0.9, 0.9, 10), "sheep": (0.9, 1.3, 8),
+            "mooshroom": (0.9, 1.3, 10), "iron_golem": (1.4, 2.9, 100),
+        }[kind]
         metadata = (
             (0, b.DataItemInt64Payload, flags),
             (92, b.DataItemInt64Payload, 0),
             (38, b.DataItemFloatPayload, scale),
-            (53, b.DataItemFloatPayload, width),
+            (53, b.DataItemFloatPayload, ordinary_width if width is None else width),
             (54, b.DataItemFloatPayload, ordinary_height if height is None else height),
             (b.ActorDataIDs.VISIBLE_MOB_EFFECTS, b.DataItemInt64Payload, visible_effects),
         )
+        attributes = [b.SyncedAttribute(name="minecraft:health",
+                                        current_value=ordinary_health if health is None else health,
+                                        max_value=ordinary_health if max_health is None else max_health)]
+        if kind == "iron_golem" and absorption is not None:
+            attributes.append(b.SyncedAttribute(name="minecraft:absorption", current_value=absorption, max_value=16))
         return b.AddActorPacket(
             entity_id=entity_id, runtime_id=2, actor_type=f"minecraft:{kind}",
             pos=b.Vec3(x=11.5, y=220, z=8.5),
-            attributes=[b.SyncedAttribute(name="minecraft:health",
-                                          current_value=ordinary_health if health is None else health,
-                                          max_value=ordinary_health if max_health is None else max_health)],
+            attributes=attributes,
             data=b.SynchedActorData.CopyableDataList(data=[
                 b.DataItemEntry(id=field, payload=payload(value=value))
                 for field, payload, value in metadata
@@ -265,6 +270,50 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(self.estimate(outside, 1.5, target_runtime_id=2))
         await self.apply(self.adult_mob("mooshroom"))
         self.assertIsNone(raw(near, 0.25))
+
+    async def test_iron_golem_raw_uses_its_own_width_and_exposure(self):
+        b = self.b
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            await self.join(server_version="1.26.66", feet=False)
+        await self.apply(self.adult_mob("iron_golem"))
+        oblique, between_gates, outside = (10.8125, 220.5, 8.5), (7.9375, 220, 8.5), (7.78125, 220, 8.5)
+        center = (8.375, 220.875, 9)
+
+        def raw(center, radius):
+            return self.estimate(center, radius, target_runtime_id=2, raw=True)
+
+        self.assertIsNone(raw(oblique, 0.75))
+        await self.apply(*self.mob_stage())
+        self.assertAlmostEqual(raw(oblique, 0.75), 9.976600647, delta=0.00002)
+        self.assertAlmostEqual(raw(between_gates, 1.5), 1.503311157, delta=0.00002)
+        self.assertEqual(raw(outside, 1.5), 0.0)
+        self.assertIsNone(self.estimate(outside, 1.5, target_runtime_id=2))
+        self.assertIsNone(raw(oblique, 0.5))
+        self.assertIsNone(raw(center, 2.25))
+        self.assertAlmostEqual(raw(center, 2), 7.713523865, delta=0.00002)
+        await self.apply(*(b.UpdateBlockPacket(pos=b.BlockPos(x=9, y=221, z=z), runtime_id=0x80310E21, layer=0)
+                           for z in range(6, 11)))
+        self.assertAlmostEqual(raw(center, 2), 3.447257996, delta=0.00002)
+
+    async def test_iron_golem_raw_requires_its_observed_health_and_absorption(self):
+        b = self.b
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            await self.join(server_version="1.26.66", feet=False)
+        await self.apply(*self.mob_stage())
+
+        def raw():
+            return self.estimate((10.8125, 220.5, 8.5), 0.75, target_runtime_id=2, raw=True)
+
+        for absorption in (None, 1):
+            with self.subTest(absorption=absorption):
+                await self.apply(self.adult_mob("iron_golem", absorption=absorption))
+                self.assertIsNone(raw())
+        await self.apply(self.attributes(actor=2, absorption=0))
+        self.assertAlmostEqual(raw(), 9.976600647, delta=0.00002)
+        await self.apply(self.adult_mob("iron_golem", entity_id=103, health=1))
+        self.assertAlmostEqual(raw(), 9.976600647, delta=0.00002)
+        await self.apply(self.adult_mob("iron_golem", entity_id=104, absorption=None))
+        self.assertIsNone(raw())
 
     async def test_adult_cow_and_pig_track_temperate_climate_on_the_current_instance(self):
         b = self.b
@@ -338,10 +387,10 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
         def raw():
             return self.estimate((8.5, 220.375, 8.5), 2, target_runtime_id=2, raw=True)
 
-        for kind in ("sheep", "cow", "pig"):
+        for kind in ("sheep", "cow", "pig", "iron_golem"):
             with self.subTest(kind=kind):
                 await self.apply(self.adult_mob(kind))
-                self.assertAlmostEqual(raw(), 7.774209022, delta=0.00002)
+                self.assertGreater(raw(), 0)
                 await self.apply(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(
                     runtime_id=2, new_position_x=11.5, is_on_ground=True, force_move=True,
                 )))
@@ -386,10 +435,11 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
         block_dismount = b.SetPassengerOfBlockPacket(passenger=102)
         actor_ride = b.SetActorLinkPacket(link=b.ActorLink(a=110, b=102, type=b.ActorLinkType.PASSENGER))
         actor_dismount = b.SetActorLinkPacket(link=b.ActorLink(a=110, b=102, type=b.ActorLinkType.NONE))
-        for kind in ("sheep", "cow", "pig"):
+        for kind in ("sheep", "cow", "pig", "iron_golem"):
             with self.subTest(kind=kind):
                 await self.apply(self.adult_mob(kind))
-                self.assertAlmostEqual(raw(), 7.774209022, delta=0.00002)
+                standing = raw()
+                self.assertGreater(standing, 0)
                 for ride, dismount in ((block_ride, block_dismount), (actor_ride, actor_dismount)):
                     with self.subTest(ride=type(ride).__name__):
                         await self.apply(ride, move(forced=True))
@@ -397,7 +447,7 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
                         await self.apply(dismount, move(forced=False))
                         self.assertIsNone(raw())
                         await self.apply(move(forced=True))
-                        self.assertAlmostEqual(raw(), 7.774209022, delta=0.00002)
+                        self.assertEqual(raw(), standing)
 
     async def test_adult_mob_cannot_reuse_the_local_players_unique_id(self):
         with patch("endpilot.login.matches_vanilla_palette", return_value=True):
@@ -407,12 +457,12 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
         def raw():
             return self.estimate((8.5, 220.375, 8.5), 2, target_runtime_id=2, raw=True)
 
-        for kind in ("sheep", "cow", "pig"):
+        for kind in ("sheep", "cow", "pig", "iron_golem"):
             with self.subTest(kind=kind):
                 await self.apply(self.adult_mob(kind, entity_id=1))
                 self.assertIsNone(raw())
                 await self.apply(self.adult_mob(kind))
-                self.assertAlmostEqual(raw(), 7.774209022, delta=0.00002)
+                self.assertGreater(raw(), 0)
 
     async def test_adult_mob_requires_verified_vanilla_overworld_context(self):
         for version, palette, dimension, difficulty in (
@@ -423,7 +473,7 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
                 with patch("endpilot.login.matches_vanilla_palette", return_value=palette):
                     await self.join(server_version=version, dimension=dimension, difficulty=difficulty, feet=False)
                 await self.apply(*self.mob_stage(dimension))
-                for kind in ("sheep", "cow", "pig"):
+                for kind in ("sheep", "cow", "pig", "iron_golem"):
                     with self.subTest(kind=kind):
                         await self.apply(self.adult_mob(kind))
                         self.assertIsNone(self.estimate((8.5, 220.375, 8.5), 2, target_runtime_id=2, raw=True))

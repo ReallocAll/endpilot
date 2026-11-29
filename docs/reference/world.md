@@ -292,6 +292,13 @@ collision data. It returns `None` when these conditions are unknown or
 unsupported.
 Use the entity's observed health to confirm the actual change.
 
+The same raw query supports a visible standing iron golem for radii 0.75
+through 2 under those world conditions. It needs an observed size of 1.4
+blocks wide and 2.9 blocks tall at ordinary scale, positive observed health
+with a maximum of 100, and observed zero absorption. The same standing,
+footing, and collision requirements apply. Its own width sets the distance
+adjustment and its own collision box supplies the exposure samples.
+
 ## Estimate damage near observed primed TNT
 
 On vanilla Bedrock 2225, `bot.estimate_tnt_base_damage(tnt_runtime_id)`
