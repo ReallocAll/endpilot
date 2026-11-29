@@ -1405,8 +1405,9 @@ class Blocks:
             outline_at=lambda position: self._public_raycast_outline_at(position, include_plant_outlines=include_plant_outlines),
         )
 
-    def _raycast_public_towards(self, point: tuple[float, float, float], max_distance: float) -> BlockRaycastResult:
-        eye, _ = self.movement.raycast_pose
+    def _raycast_public_towards(
+        self, eye: tuple[float, float, float] | None, point: tuple[float, float, float], max_distance: float,
+    ) -> BlockRaycastResult:
         return trace_blocks_towards(eye, point, dimension_id=self.dimension_id,
                                     max_distance=max_distance, outline_at=self._public_raycast_outline_at)
 

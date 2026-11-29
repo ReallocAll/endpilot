@@ -140,6 +140,21 @@ doors, pistons, shulker boxes and scaffolding, yield `None`. Use the raycast
 methods for selection outlines. A stone button can be selected and has an
 empty collision tuple. [Pinned data and regeneration](block-data.md)
 
+## Trace a block from the local player
+
+`bot.raycast_block(max_distance=5.0, source="input")` traces in the current
+input direction. `bot.raycast_block_towards(point, max_distance=5.0,
+source="input")` traces from the selected origin toward a world point.
+The default `"input"` uses the position associated with player input. Use
+`source="head"` for the observed head of a grounded standing or sneaking
+player with confirmed non-flying abilities. A missing or unsupported head
+pose gives `"unknown"`.
+
+Both queries use cached block outlines and a finite, nonnegative Euclidean
+distance in blocks. A hit returns the first block cell, face, local click
+point, and distance from the selected origin. Queries send no packets and
+keep the current aim.
+
 ## Check visibility to a block cell
 
 `bot.can_see_block((x, y, z))` traces from the current input eye toward the

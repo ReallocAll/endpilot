@@ -1963,16 +1963,32 @@ class Bot:
             position, max_blocks=max_blocks, max_distance=max_distance, flood_radius=flood_radius,
         )
 
-    def raycast_block(self, *, max_distance: float = 5.0) -> BlockRaycastResult:
+    def _own_block_ray_pose(
+        self, blocks: Blocks, source: Literal["input", "head"],
+    ) -> tuple[tuple[float, float, float] | None, tuple[float, float]] | None:
+        if source == "input":
+            return blocks.movement.raycast_pose
+        if source != "head":
+            raise ValueError("source must be 'input' or 'head'")
+        state = self._player_state
+        if state is None or state.abilities.flying is not False:
+            return None
+        return blocks.movement._entity_cursor_pose()
+
+    def raycast_block(
+        self, *, max_distance: float = 5.0, source: Literal["input", "head"] = "input",
+    ) -> BlockRaycastResult:
         """Trace the current eye and input facing through cached primary block outlines.
 
         A hit provides the first surface, Bedrock face, local click point and distance.
         A missing pose or insufficient local shape data yields unknown.
+        Use source="head" for the observed head of a grounded standing or sneaking player.
         The maximum distance must be finite and nonnegative.
         """
-        if self._blocks is None:
+        blocks = self._blocks
+        if blocks is None:
             raise RuntimeError("player has not joined")
-        return self._blocks._raycast_public_view(self._blocks.movement.raycast_pose, max_distance)
+        return blocks._raycast_public_view(self._own_block_ray_pose(blocks, source), max_distance)
 
     def estimate_sourceless_explosion_damage(
         self, center: tuple[float, float, float], radius: float, *,
@@ -2039,14 +2055,18 @@ class Bot:
 
     def raycast_block_towards(
         self, point: tuple[float, float, float], *, max_distance: float = 5.0,
+        source: Literal["input", "head"] = "input",
     ) -> BlockRaycastResult:
         """Read cached outlines along a ray from the current eye toward a world point.
 
-        The point sets the direction. The finite, nonnegative distance limits the ray.
+        The point sets the direction from the selected source. The finite,
+        nonnegative distance limits the ray. See raycast_block for the sources.
         """
-        if self._blocks is None:
+        blocks = self._blocks
+        if blocks is None:
             raise RuntimeError("player has not joined")
-        return self._blocks._raycast_public_towards(point, max_distance)
+        pose = self._own_block_ray_pose(blocks, source)
+        return blocks._raycast_public_towards(None if pose is None else pose[0], point, max_distance)
 
     def can_see_block(self, position: tuple[int, int, int]) -> bool | None:
         """Check the cached line from the current eye to the center of an observed cell.

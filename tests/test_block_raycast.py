@@ -1,6 +1,7 @@
 import unittest
 from itertools import product
-from math import cos, inf, nextafter, radians
+from math import cos, inf, nextafter, radians, tan
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from endpilot import BlockRaycastResult, Bot
@@ -116,6 +117,67 @@ class BlockRaycastTests(unittest.IsolatedAsyncioTestCase):
         self.deliver(self.b.UpdateBlockPacket(
             pos=self.b.BlockPos(x=x, y=y, z=z), runtime_id=runtime_id, layer=layer,
         ))
+
+    def grounded_eye(self, *, sneaking=False, flags_known=True):
+        b = self.b
+        self.deliver(b.MovePlayerPacket(player_id=7, on_ground=True,
+                                        pos=b.Vec3(x=6.5, y=221.62001, z=8.5)))
+        if flags_known:
+            value = 1 << int(b.ActorFlags.SNEAKING) if sneaking else 0
+            self.deliver(b.SetActorDataPacket(id=7, packed_items=b.SynchedActorData.CopyableDataList(data=[
+                b.DataItemEntry(id=key, payload=b.DataItemInt64Payload(value=word))
+                for key, word in ((0, value), (92, 0))
+            ])))
+
+    async def test_crouched_head_changes_first_block_for_facing_and_world_point(self):
+        self.bot._player_state = SimpleNamespace(abilities=SimpleNamespace(flying=False))
+        self.movement._sneaking = True
+        self.grounded_eye(sneaking=True)
+        self.air_section((0, 13, 0))
+        front, rear = (9, 221, 8), (11, 222, 8)
+        for cell in (front, rear):
+            self.update(cell, 2150698529)  # Stone.
+        await self.bot.set_rotation(-12, -90)
+
+        slope = tan(radians(12))
+        point = (20.5, 221.17 + 14 * slope, 8.5)
+        facing, towards = self.bot.raycast_block, self.bot.raycast_block_towards
+        self.assertEqual(facing(), facing(source="input"))
+        self.assertEqual(towards(point), towards(point, source="input"))
+        for cast, args in ((facing, ()), (towards, (point,))):
+            head = cast(*args, source="head")
+            self.assertEqual((head.status, head.position, head.face), ("hit", front, 4))
+            self.assertAlmostEqual(head.distance, 2.5 / cos(radians(12)), places=4)
+            self.assertEqual((cast(*args).position, cast(*args).face), (rear, 4))
+        self.assertAlmostEqual(facing().distance, 4.5 / cos(radians(12)), places=4)
+        self.assertNotEqual(towards(point).distance, facing().distance)
+        self.assertEqual(self.movement.rotation, (-12, -90))
+
+    async def test_head_requires_known_nonflying_and_grounded_pose(self):
+        self.grounded_eye(flags_known=False)
+        self.air_section((0, 13, 0))
+        self.update((6, 221, 10), 2150698529)
+        unknown = BlockRaycastResult("unknown", 0)
+        casts = ((self.bot.raycast_block, ()), (self.bot.raycast_block_towards, ((6.5, 221.62, 11),)))
+        for cast, args in casts:
+            self.assertEqual(cast(*args, source="head"), unknown)
+            with self.assertRaisesRegex(ValueError, "source must"):
+                cast(*args, source="eye")
+
+        self.bot._player_state = SimpleNamespace(abilities=SimpleNamespace(flying=False))
+        for cast, args in casts:
+            self.assertEqual(cast(*args, source="head"), unknown)  # Grounded, but no posture word.
+        self.grounded_eye()
+        for flying in (True, None, False):
+            self.bot._player_state.abilities.flying = flying
+            for cast, args in casts:
+                self.assertEqual(cast(*args, source="head").status, "hit" if flying is False else "unknown")
+                self.assertEqual(cast(*args), cast(*args, source="input"))
+                self.assertEqual(cast(*args).status, "hit")
+        self.move((6.5, 221.62, 8.5))  # Latest position reports no ground contact.
+        for cast, args in casts:
+            self.assertEqual(cast(*args, source="head"), unknown)
+            self.assertEqual(cast(*args).status, "hit")
 
     async def test_can_see_block_excludes_an_observed_plant_target(self):
         self.move((-14.5, 221.5, -8.5))

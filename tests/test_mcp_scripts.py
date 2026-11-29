@@ -209,6 +209,40 @@ async def main(bot):
         self.assertEqual([packet for packet in self.wire.sent[sent:]
                           if not isinstance(packet, b.PlayerAuthInputPacket)], [])
 
+    async def test_block_ray_sources_pass_through_the_script_entry_points(self):
+        from test_block_light import STONE
+
+        b = self.bot.protocol.binding
+        fixture = test_scheduled_input.ScheduledInputTests()
+        fixture.teleport(self.wire, (6.5, 101.62, 8.5))
+        await fixture.observe(self.bot, self.wire, b.SubChunkPacket(
+            dimension_type=0, center_pos=b.SubChunkPos(x=0, y=6, z=0),
+            sub_chunk_data=[b.SubChunkPacket.SubChunkPacketData(
+                sub_chunk_pos_offset=b.SubChunkPacket.SubChunkPosOffset(x=0, y=0, z=0),
+                result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR,
+            )],
+        ))
+        await self.update_block((8, 101, 8), STONE[0])
+        await self.bot.set_rotation(0, -90)
+        sent = len(self.wire.sent)
+        final = await self.completed(await self.start("""
+async def main(bot):
+    facing = bot.raycast_block(source='input', max_distance=3)
+    towards = bot.raycast_block_towards(point=[10, 101.62, 8.5], source='input', max_distance=3)
+    head_facing = bot.raycast_block(source='head', max_distance=3)
+    head_towards = bot.raycast_block_towards([10, 101.62, 8.5], source='head', max_distance=3)
+    for result in (facing, towards):
+        assert (result.status, tuple(result.position), result.face) == ('hit', (8, 101, 8), 4), repr(result)
+        assert abs(result.distance - 1.5) < 0.00001, repr(result)
+    assert head_facing.status == head_towards.status == 'unknown', repr((head_facing, head_towards))
+    return [facing.status, towards.status, head_facing.status, head_towards.status]
+"""))
+        self.assertEqual(final["state"], "succeeded", final)
+        self.assertEqual(final["result"], ["hit", "hit", "unknown", "unknown"])
+        self.assertEqual(self.bot.rotation, (0, -90))
+        self.assertEqual([packet for packet in self.wire.sent[sent:]
+                          if not isinstance(packet, b.PlayerAuthInputPacket)], [])
+
     async def test_world_entity_interaction_uses_the_resident_connection(self):
         b = self.bot.protocol.binding
         await test_scheduled_input.ScheduledInputTests().observe(
