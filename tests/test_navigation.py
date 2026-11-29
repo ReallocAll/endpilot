@@ -559,7 +559,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.set_block((1, 100, 0), 4172483059)
         self.set_block((2, 101, 0), 4172483059)
         goal, rules = FootGoal((0, 100, 1)), NavigationRules(5, 2)
-        for eye in (101.62, 102.12):
+        for eye in (101.62, 102.12, None):
             with self.subTest(eye=eye):
                 self.set_position(3.5, .5, y=103.62, on_ground=True)
                 self.stream.sent.clear()
@@ -569,12 +569,20 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 def on_send():
                     nonlocal landed
                     f = self.stream.sent[-1]
-                    if landed is None and f.pos.x <= .8 and not (f.move.x or f.move.y):
+                    # A stock server reported lower grounding after the 22nd input.
+                    # A server correction is not gated by predicted feet position.
+                    if eye is not None and len(self.stream.sent) == 22:
                         landed = len(self.stream.sent)
                         self.correct_position(.12, eye, .5, on_ground=True, tick=f.client_tick)
 
                 self.stream.on_send = on_send
                 result = await self.bot.navigate(goal, rules=rules, on_event=lambda e: events.append(e.kind))
+                if eye is None:
+                    self.assertEqual(result.status, "unknown")
+                    self.assertNotIn("transition_completed", events)
+                    self.assertFalse(any(abs(f.move.y) > 1e-5 or abs(f.move.x) > 1e-5
+                                         for f in self.stream.sent[22:]))
+                    continue
                 self.assertIsNotNone(landed)
                 if eye == 101.62:
                     self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
@@ -582,7 +590,37 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(result.status, "unknown")
                     self.assertNotIn("transition_completed", events)
-                    self.assertFalse(any(f.move.x or f.move.y for f in self.stream.sent[landed:]))
+                    self.assertFalse(any(abs(f.move.y) > 1e-5 or abs(f.move.x) > 1e-5
+                                         for f in self.stream.sent[landed:]))
+
+    async def test_intermediate_stair_feedback_does_not_extend_limited_thrust(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.prepare_multilevel((4, 100, 3), ((0, 99, 0), (1, 99, 0), (2, 100, 0),
+                                                 (3, 101, 0), (0, 99, 1)), 5)
+        self.set_block((1, 100, 0), 4172483059)
+        self.set_block((2, 101, 0), 4172483059)
+        self.set_position(3.39, .5, y=103.62, on_ground=True)
+        accepted = []
+
+        def report_intermediate_position():
+            frame = self.stream.sent[-1]
+            # Keep supplying fresh non-landing corrections once low thrust has begun.
+            if 15 <= len(self.stream.sent) <= 24:
+                self.correct_position(1.6, 102.12, .5, on_ground=True, tick=frame.client_tick)
+                accepted.append(self.movement._last_correction_tick == frame.client_tick)
+
+        self.stream.on_send = report_intermediate_position
+        events = []
+        result = await self.bot.navigate(FootGoal((0, 100, 1)), rules=NavigationRules(5, 2),
+                                         on_event=lambda event: events.append(event.kind))
+        self.assertEqual(accepted, [True] * 10)
+        self.assertEqual(result.status, "unknown")
+        self.assertNotIn("transition_completed", events)
+        phases = [i for i, f in enumerate(self.stream.sent) if .3 < f.move.y < .4]
+        self.assertEqual(phases, list(range(12, 17)))
+        self.assertFalse(any(abs(f.move.y) > 1e-5 or abs(f.move.x) > 1e-5
+                             for f in self.stream.sent[17:]))
 
     async def test_dry_carpet_uses_raised_feet_on_entry_and_low_feet_on_exit(self):
         self.blocks._player_game_type = "SURVIVAL"

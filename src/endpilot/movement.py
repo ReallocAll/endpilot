@@ -3822,6 +3822,9 @@ class Movement:
             self._rotation = (0., math.degrees(math.atan2(-dx, dz)))
             first_tick = self._tick
             braking = False
+            limited_thrust = False
+            start_progress = (x - sx) * dx + (z - sz) * dz
+            weak_frames = max(0, 8 - math.ceil(1.5 * max(0., start_progress) / .065))
             for _ in range(40 if span == 3 else 30):
                 if (stop := interrupted()) is not None:
                     return stop
@@ -3845,10 +3848,25 @@ class Movement:
                             accepted_level = landing[1]
                             use_ground_velocity = True
                             return None
+                if span == 3 and not braking:
+                    has_feedback = ground is not None and ground[0] >= first_tick
+                    elapsed = self._tick - first_tick
+                    # Intermediate corrections must not extend the low-thrust phase.
+                    if limited_thrust or (not has_feedback and elapsed >= 12):
+                        if (elapsed >= 12 + weak_frames or not graph.in_bounds(landing)
+                                or not dry_cruise_stance(landing)):
+                            braking = True
+                        else:
+                            limited_thrust = True
+                    if has_feedback and self._tick - ground[0] >= 7:
+                        braking = True
                 braking |= along >= span - (.30 if span == 3 else .20)
                 if remaining <= 0:
                     return outcome("budget")
-                await send_input(not braking)
+                if limited_thrust:
+                    await send_input(False, move_vector=(0., 0. if braking else .35))
+                else:
+                    await send_input(not braking)
                 remaining -= 1
                 submitted += not braking
                 release_input = True
