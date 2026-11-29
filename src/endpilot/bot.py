@@ -2185,7 +2185,7 @@ class Bot:
             return None
         if source == "input":
             return blocks.can_see_block(position)
-        pose = self._own_block_ray_pose(blocks, source)
+        pose = self._own_view_pose(blocks.movement, source)
         return None if pose is None or pose[0] is None else blocks.can_see_block(position, eye=pose[0])
 
     def column_coverage(self, column: tuple[int, int]) -> ColumnCoverage:
