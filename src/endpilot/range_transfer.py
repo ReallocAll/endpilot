@@ -13,8 +13,8 @@ from bedrock_protocol import GameType
 
 from ._stack_limits_2225 import STACK_LIMITS
 from .containers import (
-    _ENDER_CHEST, _FURNACE_SLOTS, _LLAMA, _PACK_ANIMALS, _PAIRED_CHEST_BLOCKS, _PLAYER_CONTAINERS, _SHULKER_BOXES,
-    _SHULKER_CONTAINER, _same_slot, _storage_window_domain,
+    _BREWING_RESULT, _BREWING_SLOTS, _ENDER_CHEST, _FURNACE_SLOTS, _LLAMA, _PACK_ANIMALS, _PAIRED_CHEST_BLOCKS,
+    _PLAYER_CONTAINERS, _SHULKER_BOXES, _SHULKER_CONTAINER, _same_slot, _storage_window_domain,
 )
 from .inventory import (
     HeldItemStack, _CraftingGridEndpoint, _DAMAGE_ARMOR_SLOTS, _DAMAGE_OFFHAND_SLOT, _InventoryMoveNotSubmitted,
@@ -251,9 +251,17 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
         raise RuntimeError("open a supported protocol 2225 inventory or container window before clicking")
     furnace = window.container_type in _FURNACE_SLOTS
     if furnace and (not chest_slot or slot >= len(_FURNACE_SLOTS[window.container_type])
-                    or bot.game_mode != GameType.SURVIVAL or not containers._furnace_window_is_current(window)):
+                    or bot.game_mode != GameType.SURVIVAL or not containers._cursor_workstation_is_current(window)):
         raise RuntimeError("clicking a furnace requires slot 0, 1 or 2 of a current ordinary furnace, "
                            "smoker or blast furnace in survival mode")
+    brewing = window.container_type == "BREWING_STAND"
+    if brewing:
+        if (not chest_slot or slot >= len(_BREWING_SLOTS) or _BREWING_SLOTS[slot] != _BREWING_RESULT
+                or bot.game_mode != GameType.SURVIVAL or not containers._cursor_workstation_is_current(window)):
+            raise RuntimeError("clicking a brewing-stand bottle requires slot 1, 2 or 3 of a current ordinary "
+                               "brewing stand in survival mode")
+        if button != "left":
+            raise RuntimeError("clicking a brewing-stand bottle requires a left click with an empty cursor")
     furnace_input = furnace and slot == 0
     furnace_result = furnace and slot == 2
     if furnace_result and button != "left":
@@ -267,12 +275,13 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
     if armor_slot or offhand_slot:
         if not containers._is_personal_inventory_window(window) or bot.game_mode != GameType.SURVIVAL:
             raise RuntimeError(f"clicking {area} requires an open personal inventory in survival mode")
-    mode_sensitive = crafting_slot or armor_slot or offhand_slot or furnace
+    workstation = furnace or brewing
+    mode_sensitive = crafting_slot or armor_slot or offhand_slot or workstation
     if mode_sensitive:
         creative = bot._creative
         mode_generation = creative._game_mode_generation
     chest = window.container_type == "CONTAINER"
-    if chest_slot and not (chest or furnace):
+    if chest_slot and not (chest or workstation):
         raise RuntimeError("open an observed ordinary chest or furnace before clicking a container slot")
     width = containers._ordinary_chest_width(window) if chest else None
     if chest and width is None:
@@ -286,7 +295,7 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
                 and (not mode_sensitive or creative._game_mode_generation is mode_generation)
                 and (not chest or (
                     containers._layout_token is layout and containers._ordinary_chest_width(window) == width
-                )) and (not furnace or containers._furnace_window_is_current(window)))
+                )) and (not workstation or containers._cursor_workstation_is_current(window)))
 
     if crafting_slot:
         peer_endpoint = _CraftingGridEndpoint(id(window), slot, personal=not workbench)
@@ -317,6 +326,11 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
     take = not cursor.id
     if furnace_result and not take:
         raise ValueError("clicking a furnace result requires a left click with an empty cursor")
+    if brewing:
+        if not take:
+            raise RuntimeError("clicking a brewing-stand bottle requires a left click with an empty cursor")
+        if peer.id and peer.stack_size != 1:
+            raise RuntimeError("clicking a brewing-stand bottle requires an observed single-item result")
     peer_container = containers if chest_slot else None
     validate_at_write = None
     ingredients = _SPECIALIZED_FURNACE_INPUTS.get(window.container_type) if furnace_input else None
@@ -441,7 +455,8 @@ async def _transfer_cursor(
     personal = not to_chest_slot and containers is not None and containers._is_personal_inventory_window(window)
     returning_to_main = mode == "return" and not to_chest_slot
     furnace = (returning_to_main and window is not None and containers is not None
-               and bot.game_mode == GameType.SURVIVAL and containers._furnace_window_is_current(window))
+               and window.container_type in _FURNACE_SLOTS and bot.game_mode == GameType.SURVIVAL
+               and containers._cursor_workstation_is_current(window))
     block_window = ((chest or workbench or furnace) and window.position is not None
                     and window.entity_unique_id == -1 and bot.protocol.number == 2225)
     if inventory is None or not (personal or block_window):
@@ -465,7 +480,7 @@ async def _transfer_cursor(
             and chest_width is not None
         )) and (not furnace or (
             inventory._game_mode_generation() is mode_generation
-            and containers._furnace_window_is_current(window)
+            and containers._cursor_workstation_is_current(window)
         )))
 
     steps = []

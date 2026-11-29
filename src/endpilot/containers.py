@@ -191,15 +191,17 @@ _FURNACE_SLOTS = {
     "SMOKER": ("SMOKER_INGREDIENT_CONTAINER", "FURNACE_FUEL_CONTAINER", "FURNACE_RESULT_CONTAINER"),
     "BLAST_FURNACE": ("BLAST_FURNACE_INGREDIENT_CONTAINER", "FURNACE_FUEL_CONTAINER", "FURNACE_RESULT_CONTAINER"),
 }
-_FURNACE_BLOCKS = {
+_CURSOR_WORKSTATION_BLOCKS = {
     "FURNACE": frozenset({"minecraft:furnace", "minecraft:lit_furnace"}),
     "SMOKER": frozenset({"minecraft:smoker", "minecraft:lit_smoker"}),
     "BLAST_FURNACE": frozenset({"minecraft:blast_furnace", "minecraft:lit_blast_furnace"}),
+    "BREWING_STAND": frozenset({"minecraft:brewing_stand"}),
 }
 _FURNACE_FIELDS = {0: "cook_ticks", 1: "burn_remaining_ticks", 2: "burn_total_ticks"}
+_BREWING_RESULT = "BREWING_STAND_RESULT_CONTAINER"
 _BREWING_SLOTS = (
     "BREWING_STAND_INPUT_CONTAINER",
-    "BREWING_STAND_RESULT_CONTAINER", "BREWING_STAND_RESULT_CONTAINER", "BREWING_STAND_RESULT_CONTAINER",
+    _BREWING_RESULT, _BREWING_RESULT, _BREWING_RESULT,
     "BREWING_STAND_FUEL_CONTAINER",
 )
 _BREWING_FIELDS = {0: "brew_ticks", 1: "fuel_amount", 2: "fuel_total"}
@@ -564,12 +566,12 @@ class Containers:
             return width
         return None
 
-    def _furnace_window_is_current(self, window: ContainerWindow) -> bool:
-        blocks = _FURNACE_BLOCKS.get(window.container_type)
+    def _cursor_workstation_is_current(self, window: ContainerWindow) -> bool:
+        blocks = _CURSOR_WORKSTATION_BLOCKS.get(window.container_type)
         return (self.window is window and not self._window_close_requested and blocks is not None
                 and self._window_open_block_name in blocks and self._storage_block_replaced is False
                 and self._current_window_block_name(window) in blocks
-                and self._equipment_layout_is_known(len(_FURNACE_SLOTS[window.container_type])))
+                and self._equipment_layout_is_known(len(_WINDOW_SLOT_NAMES[window.container_type])))
 
     def _fail_progress_waiters(
         self, error_type: type[Exception], message: str, cause: BaseException | None = None,
@@ -979,24 +981,24 @@ class Containers:
             window = self._decode_open(raw)
             self._set_window(window)
             block_name = self._window_open_block_name = self._observed_window_block_name(window)
-            furnace_blocks = _FURNACE_BLOCKS.get(window.container_type)
-            if (furnace_blocks is not None and self.packets.protocol.number == 2225
+            workstation_blocks = _CURSOR_WORKSTATION_BLOCKS.get(window.container_type)
+            if (workstation_blocks is not None and self.packets.protocol.number == 2225
                     and window.entity_unique_id == -1 and self.inventory is not None and self._blocks is not None
                     and not self._blocks._custom_blocks
                     and int(b.ContainerID.FIRST) <= window.container_id <= int(b.ContainerID.LAST)
-                    and (furnace_name := self._current_window_block_name(window)) in furnace_blocks):
-                self._window_open_block_name = furnace_name
-                furnace = self._storage_block_observation = _StorageBlockObservation()
-                # The native cursor description can precede the furnace contents.
+                    and (workstation_name := self._current_window_block_name(window)) in workstation_blocks):
+                self._window_open_block_name = workstation_name
+                workstation = self._storage_block_observation = _StorageBlockObservation()
+                # The native cursor description can precede the workstation contents.
                 self.inventory._set_cursor_window(window)
 
-                def observe_furnace(name):
-                    if name is not None and name not in furnace_blocks:
-                        furnace.replaced = True
+                def observe_workstation(name):
+                    if name is not None and name not in workstation_blocks:
+                        workstation.replaced = True
                         if self.inventory._cursor_window is window:
                             self.inventory._set_cursor_window(None)
 
-                self._watch_transfer_block(window.position, observe_furnace)
+                self._watch_transfer_block(window.position, observe_workstation)
             if block_name == "minecraft:chest":
                 # The UI cursor may arrive before the chest's full layout.
                 if self.inventory is not None and self.packets.protocol.number == 2225:
@@ -1103,7 +1105,7 @@ class Containers:
                 before = (self._slots or {}) if self._slot_observers else None
                 if self._window_slot_count != count:
                     if (self._window_slot_count is not None
-                            and (window.container_type == "CONTAINER" or window.container_type in _FURNACE_SLOTS)
+                            and (window.container_type == "CONTAINER" or window.container_type in _CURSOR_WORKSTATION_BLOCKS)
                             and self.inventory is not None and self.inventory._cursor_window is window):
                         self.inventory._set_cursor_window(None)
                     if self._window_slot_count == 54 and self._window_chest_halves is not None:

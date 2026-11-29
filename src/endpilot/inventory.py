@@ -2018,7 +2018,8 @@ class Inventory:
         b = self.packets.protocol.binding
         cereal = b.ItemStackRequestCereal
         loop = asyncio.get_running_loop()
-        furnace_slot = furnace and containers is not None
+        workstation_slot = containers is not None and (furnace or window.container_type == "BREWING_STAND")
+        furnace_input = furnace and containers is not None and index == 0
         furnace_return = furnace and containers is None
         peer_index = _OFFHAND_REQUEST_SLOT if offhand else index
         if crafting is not None:
@@ -2042,7 +2043,7 @@ class Inventory:
             peer_endpoint = (None, index)
             known_peer = self._known_main_transfer_slot
         else:
-            peer_domains = ((containers._container_slot_name(window, index),) if furnace_slot
+            peer_domains = ((containers._container_slot_name(window, index),) if workstation_slot
                             else ("LEVEL_ENTITY_CONTAINER",))
             peer_endpoint = containers._block_transfer_endpoint(index)
             known_peer = containers._known_container_cursor_slot
@@ -2134,7 +2135,7 @@ class Inventory:
                     self._cursor_item = None
                 else:
                     self._invalidate_cursor_peer(peer_endpoint, crafting)
-            if furnace_slot and index == 0 and endpoint == peer_endpoint:
+            if furnace_input and endpoint == peer_endpoint:
                 if not _valid_transfer_stack(item):
                     observed_input_after_move = None
                 elif item.stack_size == input_count_after_move:
@@ -2157,7 +2158,7 @@ class Inventory:
             if peer_delta + cursor_delta != 0 or not 0 < moved <= amount or (take and moved != amount):
                 return None
             source_item = peer_item if take else cursor_item
-            if crafting is not None or armor or offhand or furnace_slot or furnace_return:
+            if crafting is not None or armor or offhand or workstation_slot or furnace_return:
                 source_row, target_row = ((peer_receipt, cursor_receipt) if take else (cursor_receipt, peer_receipt))
                 target_item = cursor_item if take else peer_item
                 source_id = int(source_item.net_id_variant)
@@ -2206,8 +2207,8 @@ class Inventory:
             # Smelting can make that newer report look exactly like the pre-click stack.
             retain_input = (not overlapped and observed_input_after_move is not None
                             and observed_input_after_move == confirmed[1] and current[1] == originals[1])
-            if furnace_slot:
-                # Smelting can change the peer count independently. A receipt row can still disprove a re-report.
+            if workstation_slot:
+                # A workstation can update the peer independently. A receipt row can still disprove a re-report.
                 disproved = set()
                 for endpoint, old, receipt in zip(endpoints, originals, (cursor_receipt, peer_receipt), strict=True):
                     if not observations.get(endpoint):
@@ -2215,7 +2216,7 @@ class Inventory:
                     if receipt is None:
                         # An input update can be from smelting; it cannot validate a repeated
                         # pre-click description on the other end of a one-sided verdict.
-                        if index == 0:
+                        if furnace_input:
                             disproved.add(endpoint)
                         continue
                     net_id = receipt.item_stack_net_id
@@ -2241,9 +2242,9 @@ class Inventory:
                         and current[0] != originals[0] and observed_cursor is not None):
                     self._cursor_item = observed_cursor
                 return
-            if (crafting is None and not armor and not offhand and not furnace_slot) or cursor_endpoint not in observations:
+            if (crafting is None and not armor and not offhand and not workstation_slot) or cursor_endpoint not in observations:
                 self._cursor_item = cursor_after
-            if (crafting is None and not armor and not offhand and not furnace_slot) or peer_endpoint not in observations:
+            if (crafting is None and not armor and not offhand and not workstation_slot) or peer_endpoint not in observations:
                 write_peer(peer_after)
             if on_confirmed is not None:
                 on_confirmed(moved, _stack_snapshot(cursor_after))

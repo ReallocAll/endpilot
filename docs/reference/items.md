@@ -301,6 +301,13 @@ returns `None` if the result slot is already empty. Other result clicks are
 outside the supported gestures. The server determines any experience
 awarded for taking a result.
 
+Use `await bot.click_window_slot(1, area="container")` to left-click a bottle
+slot (1–3) in a current protocol 2225 brewing stand in survival. The take
+moves one observed bottle onto an empty cursor. The window needs the observed
+vanilla block, all five slots and a cursor description received since it
+opened. A confirmed empty bottle slot returns `None` without a request. A
+submitted take returns the matching server verdict, including a rejection.
+
 In your own protocol 2225 survival inventory, use
 `await bot.click_window_slot(28, area="crafting")` to click the personal
 2×2 crafting input grid. The native input slots are 28–31. At an open
