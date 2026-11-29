@@ -238,6 +238,13 @@ async def _drop_cursor_item(bot: Bot, *, whole_stack: bool, timeout: float):
     )
 
 
+def _is_survival_cursor_workstation(bot: Bot, window) -> bool:
+    inventory, containers = bot._inventory, bot._containers
+    return (inventory is not None and containers is not None and window is not None
+            and bot.protocol.number == 2225 and bot.game_mode == GameType.SURVIVAL
+            and inventory._cursor_window is window and containers._cursor_workstation_is_current(window))
+
+
 async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, timeout: float):
     if area not in ("inventory", "container", "crafting", "armor", "offhand"):
         raise ValueError("area must be 'inventory', 'container', 'crafting', 'armor' or 'offhand'")
@@ -267,18 +274,22 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
     if (inventory is None or window is None or inventory._cursor_window is not window
             or bot.protocol.number != 2225):
         raise RuntimeError("open a supported protocol 2225 inventory or container window before clicking")
-    furnace = window.container_type in _FURNACE_SLOTS
-    if furnace and (not chest_slot or slot >= len(_FURNACE_SLOTS[window.container_type])
-                    or bot.game_mode != GameType.SURVIVAL or not containers._cursor_workstation_is_current(window)):
-        raise RuntimeError("clicking a furnace requires slot 0, 1 or 2 of a current ordinary furnace, "
-                           "smoker or blast furnace in survival mode")
-    brewing = window.container_type == "BREWING_STAND"
+    furnace_window = window.container_type in _FURNACE_SLOTS
+    brewing_window = window.container_type == "BREWING_STAND"
+    workstation = furnace_window or brewing_window
+    furnace = chest_slot and furnace_window
+    brewing = chest_slot and brewing_window
+    if workstation:
+        eligible = area in ("inventory", "container") and _is_survival_cursor_workstation(bot, window)
+        if furnace_window and (not eligible or furnace and slot >= len(_FURNACE_SLOTS[window.container_type])):
+            raise RuntimeError("clicking requires a main inventory slot or slot 0, 1 or 2 of a current ordinary "
+                               "furnace, smoker or blast furnace in survival mode")
+        if brewing_window and (not eligible or brewing and slot >= len(_BREWING_SLOTS)):
+            raise RuntimeError("clicking requires a main inventory or workstation slot of a current ordinary "
+                               "brewing stand in survival mode")
     brewing_result = False
     brewing_material = None
     if brewing:
-        if (not chest_slot or slot >= len(_BREWING_SLOTS)
-                or bot.game_mode != GameType.SURVIVAL or not containers._cursor_workstation_is_current(window)):
-            raise RuntimeError("clicking a brewing stand requires a slot of a current ordinary brewing stand in survival mode")
         domain = _BREWING_SLOTS[slot]
         brewing_result = domain == _BREWING_RESULT
         brewing_material = _BREWING_CURSOR_MATERIALS.get(domain)
@@ -297,11 +308,9 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
     if armor_slot or offhand_slot:
         if not containers._is_personal_inventory_window(window) or bot.game_mode != GameType.SURVIVAL:
             raise RuntimeError(f"clicking {area} requires an open personal inventory in survival mode")
-    workstation = furnace or brewing
     mode_sensitive = crafting_slot or armor_slot or offhand_slot or workstation
     if mode_sensitive:
-        creative = bot._creative
-        mode_generation = creative._game_mode_generation
+        mode_generation = inventory._game_mode_generation()
     chest = window.container_type == "CONTAINER"
     if chest_slot and not (chest or workstation):
         raise RuntimeError("open an observed ordinary chest or furnace before clicking a container slot")
@@ -310,14 +319,14 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
         raise RuntimeError("clicking requires a current ordinary chest and its complete slot layout")
     if chest_slot and chest and slot >= width:
         raise ValueError(f"slot must be within 0..{width - 1} for this chest")
-    layout = containers._layout_token if chest else None
+    layout = containers._layout_token if chest or workstation else None
 
     def window_is_current():
         return (inventory._cursor_window is window
-                and (not mode_sensitive or creative._game_mode_generation is mode_generation)
-                and (not chest or (
-                    containers._layout_token is layout and containers._ordinary_chest_width(window) == width
-                )) and (not workstation or containers._cursor_workstation_is_current(window)))
+                and (not mode_sensitive or inventory._game_mode_generation() is mode_generation)
+                and (not (chest or workstation) or containers._layout_token is layout)
+                and (not chest or containers._ordinary_chest_width(window) == width)
+                and (not workstation or _is_survival_cursor_workstation(bot, window)))
 
     if crafting_slot:
         peer_endpoint = _CraftingGridEndpoint(id(window), slot, personal=not workbench)
@@ -411,6 +420,8 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
                 raise ValueError("clicking a furnace input cannot swap incompatible stacks")
             if furnace:
                 raise ValueError("clicking furnace fuel cannot swap incompatible stacks")
+            if workstation:
+                raise ValueError("clicking main inventory with an occupied workstation cursor requires compatible stacks")
             same_item = cursor.id == peer.id
             if same_item:
                 if crafting_slot or armor_slot or offhand_slot:
@@ -487,29 +498,28 @@ async def _transfer_cursor(
     workbench = window is not None and window.container_type == "WORKBENCH" and not to_chest_slot
     personal = not to_chest_slot and containers is not None and containers._is_personal_inventory_window(window)
     returning_to_main = mode == "return" and not to_chest_slot
-    furnace = (returning_to_main and window is not None and containers is not None
-               and window.container_type in _FURNACE_SLOTS and bot.game_mode == GameType.SURVIVAL
-               and containers._cursor_workstation_is_current(window))
-    brewing = (place_one and to_chest_slot and window is not None and containers is not None
-               and window.container_type == "BREWING_STAND" and bot.game_mode == GameType.SURVIVAL
-               and containers._cursor_workstation_is_current(window))
+    workstation = _is_survival_cursor_workstation(bot, window)
+    attached_inventory = workstation and not to_chest_slot
+    furnace_return = attached_inventory and returning_to_main and window.container_type in _FURNACE_SLOTS
+    brewing = (workstation and place_one and to_chest_slot and window.container_type == "BREWING_STAND")
     brewing_material = None
     if brewing:
         if slots.start < len(_BREWING_SLOTS):
             brewing_material = _BREWING_CURSOR_MATERIALS.get(_BREWING_SLOTS[slots.start])
         if brewing_material is None:
             raise RuntimeError("placing a brewing material requires the input or fuel slot")
-    workstation = furnace or brewing
+    workstation = attached_inventory or brewing
     block_window = ((chest or workbench or workstation) and window.position is not None
                     and window.entity_unique_id == -1 and bot.protocol.number == 2225)
     if inventory is None or not (personal or block_window):
         if returning_to_main:
             raise RuntimeError("open a protocol 2225 workbench, observed ordinary chest, personal inventory "
-                               "or current ordinary furnace, smoker or blast furnace in survival mode "
+                               "or current ordinary furnace, smoker, blast furnace or brewing stand in survival mode "
                                "to return the cursor to main inventory")
-        raise RuntimeError("open a protocol 2225 workbench, observed ordinary chest or personal inventory for cursor transfers")
+        raise RuntimeError("open a protocol 2225 workbench, observed ordinary chest, personal inventory "
+                           "or current ordinary brewing stand or furnace in survival mode for main inventory cursor transfers")
     chest_width = containers._ordinary_chest_width(window) if chest else None
-    layout = containers._layout_token if chest else None
+    layout = containers._layout_token if chest or workstation else None
     mode_generation = inventory._game_mode_generation() if workstation else None
     if to_chest_slot and chest_width is not None:
         if take and slots >= chest_width:
@@ -518,13 +528,11 @@ async def _transfer_cursor(
             _check_range(slots, chest_width, "destination_slot" if place_one else "destination_slots")
 
     def window_is_current():
-        return (inventory._cursor_window is window and (not chest or (
-            containers._layout_token is layout and containers._ordinary_chest_width(window) == chest_width
-            and chest_width is not None
-        )) and (not workstation or (
-            inventory._game_mode_generation() is mode_generation
-            and containers._cursor_workstation_is_current(window)
-        )))
+        return (inventory._cursor_window is window
+                and (not (chest or workstation) or containers._layout_token is layout)
+                and (not chest or chest_width is not None and containers._ordinary_chest_width(window) == chest_width)
+                and (not workstation or (inventory._game_mode_generation() is mode_generation
+                                         and _is_survival_cursor_workstation(bot, window))))
 
     steps = []
     read_peer = containers._known_container_cursor_slot if to_chest_slot else inventory._known_main_transfer_slot
@@ -559,7 +567,7 @@ async def _transfer_cursor(
 
     item_id = int(source_item.id)
     check_material = _brewing_material_guard(bot, cursor_item, brewing_material) if brewing_material is not None else None
-    limit = None if furnace else _registered_stack_limit(bot, item_id)
+    limit = None if attached_inventory else _registered_stack_limit(bot, item_id)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     remaining = requested
@@ -576,7 +584,7 @@ async def _transfer_cursor(
             else:
                 destinations = {index: item for index in slots
                                 if (item := read_peer(index)) is not None}
-                if furnace:
+                if attached_inventory:
                     limit = _registered_stack_limit(bot, item_id)
                 writable_destinations = {
                     index for index, item in destinations.items()
@@ -630,8 +638,8 @@ async def _transfer_cursor(
                     window, index, amount, take=take, peer_item=peer_item, cursor_item=cursor_item,
                     timeout=time_left, on_submitted=record_submission, on_confirmed=confirm,
                     window_is_current=window_is_current, containers=containers if to_chest_slot else None,
-                    strict=workstation, furnace=furnace,
-                    validate_at_write=validate_station_placement if brewing or (furnace and peer_item.id) else None,
+                    strict=workstation, furnace=furnace_return,
+                    validate_at_write=validate_station_placement if workstation and not take else None,
                 )
             except _InventoryMoveNotSubmitted as stopped:
                 steps.pop()
@@ -1045,9 +1053,10 @@ async def transfer_inventory_range(
 ) -> RangeTransferResult:
     """Move a registered item between two ranges of main inventory.
 
-    Open the player inventory or, in protocol 2225 survival, keep an observed
-    ordinary single chest open after receiving all 27 chest slots. Both
-    ranges use the same 36 main inventory slots in either window.
+    Open the player inventory or, in protocol 2225 survival, an observed
+    ordinary single chest, brewing stand, furnace, smoker or blast furnace.
+    Wait for the current window's complete layout. Both ranges use the 36
+    main inventory slots.
 
     Optional match is a pure synchronous predicate on immutable source stacks
     with the requested item ID. It can run again before planning each step.
@@ -1116,10 +1125,6 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
     def result(reason):
         return RangeTransferResult(count, tuple(steps), reason)
 
-    def mark_unconfirmed():
-        nonlocal overlapped
-        overlapped = True
-
     stop_watching = None
     submitted_reply = None
 
@@ -1136,6 +1141,7 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
                            and window.position is not None and bot.protocol.number == 2225
                            and bot.game_mode == GameType.SURVIVAL
                            and containers._ordinary_chest_width(window) == _SINGLE_CONTAINER_SIZE)
+        attached_inventory = not in_container and _is_survival_cursor_workstation(bot, window)
         animal = cart = None
         if in_container and containers is not None and window is not None:
             entity = containers._entity_container
@@ -1145,7 +1151,7 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
                 if entity.actor_type == "minecraft:chest_minecart" and bot.protocol.number == 2225:
                     cart = entity if entity.slot_count(window) == _SINGLE_CONTAINER_SIZE else None
         if (inventory is None or containers is None or window is None
-                or (window.container_type != kind and animal is None and not chest_inventory)):
+                or (window.container_type != kind and animal is None and not (chest_inventory or attached_inventory))):
             target = "a block storage window" if in_container else "the player inventory"
             raise RuntimeError(f"open {target} before transferring items")
         name = domain = None
@@ -1192,7 +1198,8 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
                 if not containers._paired_chest_window_is_current(window):
                     return result("window_changed")
         layout = containers._layout_token
-        mode_generation = inventory._game_mode_generation() if chest_inventory else None
+        mode_sensitive = chest_inventory or attached_inventory
+        mode_generation = inventory._game_mode_generation() if mode_sensitive else None
 
         target_replaced = False
 
@@ -1208,8 +1215,9 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
                     and (not paired or containers._paired_chest_window_is_current(window))
                     and (not in_container or storage_entity is not None or (not containers._storage_block_replaced
                                                                            and containers._current_window_block_name(window) == name))
-                    and (not chest_inventory or (inventory._game_mode_generation() is mode_generation
-                                                 and containers._ordinary_chest_width(window) == _SINGLE_CONTAINER_SIZE))
+                    and (not mode_sensitive or inventory._game_mode_generation() is mode_generation)
+                    and (not chest_inventory or containers._ordinary_chest_width(window) == _SINGLE_CONTAINER_SIZE)
+                    and (not attached_inventory or _is_survival_cursor_workstation(bot, window))
                     and (animal is None or (containers._animal_cargo_slot_count(window, animal) == slot_count
                                            and containers._equipment_layout_is_known(slot_count)))
                     and (cart is None or (containers._entity_container is cart and not containers._window_close_requested
@@ -1258,7 +1266,7 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
 
             source, destination = observed(source_slots), observed(destination_slots)
             plan = _plan_step(source, destination, item_id, remaining, limit, source_slots, destination_slots,
-                              match=match, window_is_current=window_is_current if in_container or chest_inventory else None,
+                              match=match, window_is_current=window_is_current if in_container or mode_sensitive else None,
                               writable_source={index for index in source if writable(index)},
                               writable_destination={index for index in destination if writable(index)})
             if isinstance(plan, str):
@@ -1270,36 +1278,22 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
 
             step = RangeTransferStep(origin, target, amount, None, None, None)
             steps.append(step)
-            overlapped = False
-            container_confirmed = None
+            confirmed = None
 
-            def confirm_container(moved):
-                nonlocal container_confirmed
-                container_confirmed = moved
+            def confirm_step(moved):
+                nonlocal confirmed
+                confirmed = moved
 
             def record_reply(reply):
                 observed = replace(step, request_id=int(reply.client_request_id.raw_id), verdict=reply.result.name,
-                                   confirmed=container_confirmed)
+                                   confirmed=confirmed)
                 steps[-1] = observed
                 if not window_is_current():
                     return "window_changed"
                 if observed.verdict != "SUCCESS":
                     steps[-1] = replace(observed, confirmed=0)
                     return "rejected"
-                if in_container:
-                    return "unconfirmed" if container_confirmed is None else None
-                if overlapped:
-                    return "unconfirmed"
-
-                source_after = _receipt_count(reply, _PLAYER_CONTAINERS, origin)
-                destination_after = _receipt_count(reply, _PLAYER_CONTAINERS, target)
-                if source_after is None or destination_after is None:
-                    return "unconfirmed"
-                moved = source[origin].stack_size - source_after
-                if not 0 < moved <= amount or moved != destination_after - destination[target].stack_size:
-                    return "unconfirmed"
-                steps[-1] = replace(observed, confirmed=moved)
-                return None
+                return "unconfirmed" if confirmed is None else None
 
             try:
                 expected = source[origin], destination[target]
@@ -1307,12 +1301,12 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
                     reply = await containers._move_within_container(
                         window, origin, target, amount, domain=domain, timeout=time_left, expected=expected,
                         window_is_current=window_is_current, on_submitted=retain_watch_until,
-                        on_confirmed=confirm_container, entity=storage_entity,
+                        on_confirmed=confirm_step, entity=storage_entity,
                     )
                 else:
                     reply = await inventory.move_item(
                         origin, target, amount, timeout=time_left, _window_is_current=window_is_current,
-                        _expected_slots=tuple(map(_stack_snapshot, expected)), _on_unconfirmed=mark_unconfirmed,
+                        _expected_slots=tuple(map(_stack_snapshot, expected)), _on_range_confirmed=confirm_step,
                     )
             except _InventoryMoveNotSubmitted as stopped:
                 steps.pop()

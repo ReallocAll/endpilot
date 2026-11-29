@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from endpilot import Bot, HeldItemStack, transfer_inventory_range
+from endpilot.blocks import _catalog
 import test_inventory_slot_events as slot_events
 from test_scheduled_input import ManualClock, Wire
 
@@ -12,6 +13,13 @@ from test_scheduled_input import ManualClock, Wire
 _PAPER = 389
 _NAMED = b"\x01fixture-paper-tag\x00"
 _NORTH_CHEST = 3162850062
+_STORAGE_WINDOWS = (
+    ("CONTAINER", "minecraft:chest", 27),
+    ("FURNACE", "minecraft:furnace", 3),
+    ("SMOKER", "minecraft:smoker", 3),
+    ("BLAST_FURNACE", "minecraft:blast_furnace", 3),
+    ("BREWING_STAND", "minecraft:brewing_stand", 5),
+)
 
 
 class InventoryRangeTests(unittest.IsolatedAsyncioTestCase):
@@ -31,7 +39,8 @@ class InventoryRangeTests(unittest.IsolatedAsyncioTestCase):
         self.wire.push(b.StartGamePacket(runtime_id=7, entity_id=17, block_network_ids_are_hashes=True))
         self.wire.push(b.ItemRegistryPacket(items=[b.ItemData(id=_PAPER, name="minecraft:paper")]))
         self.wire.push(b.PlayStatusPacket(status=b.PlayStatus.PLAYER_SPAWN))
-        with patch("endpilot.transport.nethernet.connect", return_value=self.wire):
+        with (patch("endpilot.transport.nethernet.connect", return_value=self.wire),
+              patch("endpilot.login.matches_vanilla_palette", return_value=True)):
             await self.bot.join_nethernet("http://127.0.0.1:19132")
 
     def paper(self, count=0, net_id=None, *, data=b""):
@@ -54,14 +63,20 @@ class InventoryRangeTests(unittest.IsolatedAsyncioTestCase):
     def chest_contents(self, width=27):
         return self.b.InventoryContentPacket(inventory_id=7, slots=[self.paper(2, 89), *[self.paper()] * (width - 1)])
 
-    async def open_chest(self, *, width=27, entity=-1, mode="SURVIVAL"):
+    async def open_attached(self, kind, name, width, *, entity=-1, mode="SURVIVAL"):
         b = self.b
-        opening = self.window("CONTAINER")
+        opening = self.window(kind)
         opening.entity_unique_id = entity
+        palette, by_hash = _catalog()
+        runtime_id = _NORTH_CHEST if name == "minecraft:chest" else next(
+            key for key, index in by_hash.items() if palette[index] is not None and palette[index].name == name)
         await self.deliver(b.SetPlayerGameTypePacket(player_game_type=b.GameType[mode]),
-                           b.UpdateBlockPacket(pos=opening.pos, runtime_id=_NORTH_CHEST, layer=0),
+                           b.UpdateBlockPacket(pos=opening.pos, runtime_id=runtime_id, layer=0),
                            opening, self.chest_contents(width),
                            b.InventoryContentPacket(inventory_id=124, slots=[self.paper()]))
+
+    async def open_chest(self, *, width=27, entity=-1, mode="SURVIVAL"):
+        await self.open_attached("CONTAINER", "minecraft:chest", width, entity=entity, mode=mode)
 
     @property
     def requests(self):
@@ -146,14 +161,20 @@ class InventoryRangeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.stop_reason, "unobserved")
         self.assertEqual(self.requests, [])
 
-    async def test_open_single_chest_range_merges_then_splits_in_main_inventory(self):
+    async def test_open_storage_or_workstation_range_merges_then_splits_in_main_inventory(self):
+        for layout in _STORAGE_WINDOWS:
+            with self.subTest(kind=layout[0]):
+                await self.check_main_range_order(layout)
+
+    async def check_main_range_order(self, layout):
         await self.seed(open_window=False, slot20=self.paper(10, 20), slot21=self.paper(2, 21),
                         slot22=self.paper(7, 22), slot23=self.paper(61, 23))
-        await self.open_chest()
+        await self.open_attached(*layout)
         window, box, cursor = self.bot.open_window, self.bot.container_slots, self.bot.last_cursor_observation
         self.assertEqual(cursor.count, 0)
         moving = self.start(count=5, source=range(20, 22), destination=range(23, 25))
-        for index, (target, amount, source_after, target_after, net_id) in enumerate(((23, 3, 7, 64, 23), (24, 2, 5, 2, 24))):
+        for index, (target, amount, source_after, target_after, net_id) in enumerate(
+                ((23, 3, 7, 64, 23), (24, 2, 5, 2, 24)), start=len(self.requests)):
             request = await self.request(index)
             action, = request.actions
             self.assertEqual((action.source.slot, action.destination.slot, action.amount), (20, target, amount))
@@ -167,8 +188,16 @@ class InventoryRangeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.last_cursor_observation, cursor)
         self.assertEqual(self.bot.inventory_slots[22].stack_size, 7)
 
-    async def test_open_chest_range_requires_the_observed_survival_single_block_layout(self):
+    async def test_main_range_requires_a_current_complete_survival_layout(self):
         await self.seed(open_window=False, slot9=self.paper(3, 20))
+        for name, width, options in (("minecraft:brewing_stand", 4, {}), ("minecraft:anvil", 5, {}),
+                                     ("minecraft:brewing_stand", 5, {"entity": 31}),
+                                     ("minecraft:brewing_stand", 5, {"mode": "CREATIVE"})):
+            with self.subTest(name=name, width=width, options=options):
+                await self.open_attached("BREWING_STAND", name, width, **options)
+                with self.assertRaisesRegex(RuntimeError, "open the player inventory"):
+                    await self.start()
+                self.assertEqual(self.requests, [])
         for layout in ({"width": 26}, {"width": 54}, {"entity": 31}, {"mode": "CREATIVE"}):
             with self.subTest(layout=layout):
                 await self.open_chest(**layout)
@@ -176,49 +205,52 @@ class InventoryRangeTests(unittest.IsolatedAsyncioTestCase):
                     await self.start()
                 self.assertEqual(self.requests, [])
 
-    async def test_open_chest_range_preserves_confirmed_prefix_when_second_write_loses_authority(self):
+    async def test_open_storage_or_workstation_range_preserves_confirmed_prefix_when_authority_expires(self):
+        for layout in (_STORAGE_WINDOWS[0], _STORAGE_WINDOWS[-1]):
+            for change in ("close", "reopen", "resize", "mode"):
+                with self.subTest(kind=layout[0], change=change):
+                    await self.check_main_range_authority(layout, change)
+
+    async def check_main_range_authority(self, layout, change):
         b = self.b
-        for change in ("close", "reopen", "resize", "mode"):
-            with self.subTest(change=change):
-                await self.seed(open_window=False, slot20=self.paper(10, 20), slot23=self.paper(61, 23))
-                await self.open_chest()
-                before = len(self.requests)
-                entered, release = asyncio.Event(), asyncio.Event()
-                send = self.bot.packets.send
+        kind, _, width = layout
+        await self.seed(open_window=False, slot20=self.paper(10, 20), slot23=self.paper(61, 23))
+        await self.open_attached(*layout)
+        before = len(self.requests)
+        entered, release = asyncio.Event(), asyncio.Event()
+        send = self.bot.packets.send
 
-                async def pause_second(packet, **kwargs):
-                    if isinstance(packet, b.ItemStackRequestPacket) and len(self.requests) == before + 1:
-                        entered.set()
-                        await release.wait()
-                    return await send(packet, **kwargs)
+        async def pause_second(packet, **kwargs):
+            if isinstance(packet, b.ItemStackRequestPacket) and len(self.requests) == before + 1:
+                entered.set()
+                await release.wait()
+            return await send(packet, **kwargs)
 
-                with patch.object(self.bot.packets, "send", pause_second):
-                    moving = self.start(count=5, source=range(20, 22), destination=range(23, 25))
-                    await self.correct(await self.request(before), (20, 7, 20), (23, 64, 23))
-                    await asyncio.wait_for(entered.wait(), 2)
-                    closing = None
-                    if change == "close":
-                        closing = asyncio.create_task(self.bot.close_container())
-                        self.addAsyncCleanup(self.cancel, closing)
-                        async with asyncio.timeout(2):
-                            while not isinstance(self.wire.sent[-1], b.ContainerClosePacket):
-                                await asyncio.sleep(0)
-                    elif change == "reopen":
-                        await self.open_chest()
-                    elif change == "resize":
-                        await self.deliver(self.chest_contents(26), self.chest_contents())
-                    else:
-                        await self.deliver(b.SetPlayerGameTypePacket(player_game_type=b.GameType.CREATIVE),
-                                           b.SetPlayerGameTypePacket(player_game_type=b.GameType.SURVIVAL))
-                    release.set()
-                    result = await moving
-                    if closing is not None:
-                        await self.deliver(b.ContainerClosePacket(container_id=7, container_type=b.ContainerType.CONTAINER))
-                        await closing
+        with patch.object(self.bot.packets, "send", pause_second):
+            moving = self.start(count=5, source=range(20, 22), destination=range(23, 25))
+            await self.correct(await self.request(before), (20, 7, 20), (23, 64, 23))
+            await asyncio.wait_for(entered.wait(), 2)
+            if change in ("close", "reopen"):
+                closing = asyncio.create_task(self.bot.close_container())
+                self.addAsyncCleanup(self.cancel, closing)
+                async with asyncio.timeout(2):
+                    while not isinstance(self.wire.sent[-1], b.ContainerClosePacket):
+                        await asyncio.sleep(0)
+                await self.deliver(b.ContainerClosePacket(container_id=7, container_type=b.ContainerType[kind]))
+                await closing
+                if change == "reopen":
+                    await self.open_attached(*layout)
+            elif change == "resize":
+                await self.deliver(self.chest_contents(width - 1), self.chest_contents(width))
+            else:
+                await self.deliver(b.SetPlayerGameTypePacket(player_game_type=b.GameType.CREATIVE),
+                                   b.SetPlayerGameTypePacket(player_game_type=b.GameType.SURVIVAL))
+            release.set()
+            result = await moving
 
-                self.assertEqual((result.confirmed_count, result.stop_reason, len(result.steps)), (3, "window_changed", 1))
-                self.assertEqual(len(self.requests), before + 1)
-                self.assertEqual(self.bot.inventory_slots[24].stack_size, 0)
+        self.assertEqual((result.confirmed_count, result.stop_reason, len(result.steps)), (3, "window_changed", 1))
+        self.assertEqual(len(self.requests), before + 1)
+        self.assertEqual(self.bot.inventory_slots[24].stack_size, 0)
 
     async def test_late_chest_range_receipt_keeps_new_window_and_main_observations(self):
         await self.seed(open_window=False, slot9=self.paper(4, 20))
@@ -241,6 +273,123 @@ class InventoryRangeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.inventory_slots[9].net_id_variant, 41)
         self.assertEqual(self.bot.inventory_slots[18].net_id_variant, 42)
         self.assertEqual(len(self.requests), 1)
+
+    async def test_same_batch_close_preserves_only_corrections_applied_while_the_window_was_current(self):
+        b = self.b
+        for layout in (None, _STORAGE_WINDOWS[0], _STORAGE_WINDOWS[-1]):
+            kind = "INVENTORY" if layout is None else layout[0]
+            for case in ("verdict_first", "close_first", "single_endpoint"):
+                with self.subTest(kind=kind, case=case):
+                    await self.seed(open_window=layout is None, slot9=self.paper(8, 20),
+                                    slot18=self.paper(61, 21))
+                    if layout is not None:
+                        await self.open_attached(*layout)
+                    before = len(self.requests)
+                    moving = self.start(count=5, destination=range(18, 20))
+                    request = await self.request(before)
+                    self.assertEqual(request.actions[0].amount, 3)
+                    corrections = [(18, 63, 21)]
+                    if case != "single_endpoint":
+                        corrections.append((9, 6, 20))
+                    verdict = b.ItemStackResponsePacket(responses=[self.verdict(request, *corrections)])
+                    close = b.ContainerClosePacket(container_id=7, container_type=b.ContainerType[kind])
+                    await self.deliver(*((close, verdict) if case == "close_first" else (verdict, close)))
+
+                    result = await moving
+                    step, = result.steps
+                    applied = case == "verdict_first"
+                    self.assertEqual((result.stop_reason, result.confirmed_count),
+                                     ("window_changed", 2 if applied else 0))
+                    self.assertEqual((step.request_id, step.verdict, step.requested, step.confirmed),
+                                     (request.client_request_id.raw_id, "SUCCESS", 3, 2 if applied else None))
+                    slots = self.bot.inventory_slots
+                    self.assertEqual((slots[9].stack_size, slots[18].stack_size), (6, 63) if applied else (8, 61))
+                    self.assertEqual(len(self.requests), before + 1)
+
+    async def test_main_range_does_not_confirm_a_replaced_stack(self):
+        for replace_in_content in (True, False):
+            with self.subTest(replace_in_content=replace_in_content):
+                await self.seed(slot9=self.paper(4, 20), slot18=self.paper(4, 21))
+                moving = self.start()
+                request = await self.request(len(self.requests))
+                if replace_in_content:
+                    await self.deliver(self.slot(9, self.paper(3, 40, data=_NAMED)))
+                await self.correct(request, (9, 3, 20 if replace_in_content else 40), (18, 5, 21))
+                result = await moving
+                self.assertEqual((result.stop_reason, result.confirmed_count), ("unconfirmed", 0))
+                self.assertEqual(self.bot.inventory_slots[9].net_id_variant, 40 if replace_in_content else 20)
+
+    async def test_main_range_rejects_an_id_owned_by_another_slot(self):
+        b = self.b
+        for layout in (None, _STORAGE_WINDOWS[0], _STORAGE_WINDOWS[-1]):
+            kind = "INVENTORY" if layout is None else layout[0]
+            for close_after_receipt in (False, True):
+                with self.subTest(kind=kind, close_after_receipt=close_after_receipt):
+                    await self.seed(open_window=layout is None, slot9=self.paper(4, 20), slot19=self.paper(7, 30))
+                    if layout is not None:
+                        await self.open_attached(*layout)
+                    before = len(self.requests)
+                    moving = self.start()
+                    request = await self.request(before)
+                    verdict = b.ItemStackResponsePacket(responses=[self.verdict(request, (9, 3, 20), (18, 1, 30))])
+                    if close_after_receipt:
+                        close = b.ContainerClosePacket(container_id=7, container_type=b.ContainerType[kind])
+                        await self.deliver(verdict, close)
+                    else:
+                        await self.deliver(verdict)
+
+                    result = await moving
+                    self.assertEqual(result.stop_reason, "window_changed" if close_after_receipt else "unconfirmed")
+                    self.assertEqual((result.confirmed_count, result.steps[0].confirmed), (0, None))
+                    slots = self.bot.inventory_slots
+                    self.assertEqual([(slots[index].stack_size, slots[index].net_id_variant) for index in (9, 18, 19)],
+                                     [(4, 20), (0, None), (7, 30)])
+                    self.assertEqual(len(self.requests), before + 1)
+
+    async def test_main_range_whole_move_can_keep_the_emptied_source_id(self):
+        for early_slot in (None, 9, 18):
+            with self.subTest(early_slot=early_slot):
+                await self.seed(slot9=self.paper(4, 20), slot19=self.paper(7, 30))
+                moving = self.start(count=4)
+                request = await self.request(len(self.requests))
+                if early_slot is not None:
+                    stack = self.paper() if early_slot == 9 else self.paper(4, 20)
+                    await self.deliver(self.slot(early_slot, stack))
+                await self.correct(request, (9, 0, 0), (18, 4, 20))
+                result = await moving
+                self.assertEqual((result.stop_reason, result.confirmed_count), ("complete", 4))
+                slots = self.bot.inventory_slots
+                self.assertEqual((slots[9].stack_size, slots[18].net_id_variant, slots[19].net_id_variant),
+                                 (0, 20, 30))
+
+    async def test_main_range_checks_ids_against_both_retained_and_corrected_endpoints(self):
+        updated_source = (9, 3, 30)
+        updated_destination = (18, 1, 20)
+        for observations, receipt_id, expected in (
+            ((updated_source,), 30, ((3, 30), (0, None))),
+            ((updated_source,), 40, ((3, 30), (1, 40))),
+            (((18, 2, 31),), 40, ((3, 20), (2, 31))),
+            ((updated_source, updated_destination), 40, ((3, 30), (1, 20))),
+            ((updated_destination, updated_source), 40, ((3, 30), (1, 20))),
+        ):
+            with self.subTest(observations=observations, receipt_id=receipt_id):
+                await self.seed(open_window=False, slot9=self.paper(4, 20))
+                await self.open_attached(*_STORAGE_WINDOWS[-1])
+                before = len(self.requests)
+                moving = self.start()
+                request = await self.request(before)
+                response = self.verdict(request, (9, 3, 20), (18, 1, receipt_id))
+                await self.deliver(*(self.slot(index, self.paper(count, net_id))
+                                     for index, count, net_id in observations),
+                                   self.b.ItemStackResponsePacket(responses=[response]))
+                result = await moving
+                self.assertEqual((result.stop_reason, result.confirmed_count), ("unconfirmed", 0))
+                slots = self.bot.inventory_slots
+                self.assertEqual(tuple((slots[index].stack_size, slots[index].net_id_variant) for index in (9, 18)),
+                                 expected)
+                ids = [stack.net_id_variant for stack in slots.values() if stack.id]
+                self.assertEqual(len(set(ids)), len(ids))
+                self.assertEqual(len(self.requests), before + 1)
 
     async def test_replacement_or_dimension_change_preserves_late_receipt_without_writeback(self):
         for change_dimension in (False, True):

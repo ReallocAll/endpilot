@@ -98,9 +98,11 @@ async def main(bot):
 This example uses the server's slot order in a double chest. Use
 `await bot.transfer_inventory_range(...)` with the same keyword arguments
 and two non-overlapping ranges within `range(36)` for main inventory.
-Open the player inventory screen, or in protocol 2225 survival keep an
-observed ordinary single chest open after receiving its 27 slots. Both
-ranges still address main inventory while the chest is open.
+Open the player inventory screen or, in protocol 2225 survival, keep an
+observed ordinary single chest, brewing stand, furnace, smoker or blast
+furnace open after receiving its complete slot layout. Both ranges address
+main inventory. Closing or replacing the window or changing game mode stops
+the remaining steps and preserves the count already confirmed.
 
 Use `await bot.transfer_range(direction="put", item=..., count=...,
 source_slots=range(...), destination_slots=range(...))` to move from main
@@ -191,6 +193,9 @@ of 5. Use `await bot.place_one_from_cursor(14)` to place one item from the
 cursor into that main inventory slot. It accepts an observed empty slot or a
 compatible stack with room. A full or incompatible slot reports
 `destination_full`, and an observed empty source reports `source_exhausted`.
+In protocol 2225 survival, these main inventory actions also work with a current
+ordinary brewing stand, furnace, smoker or blast furnace once the server has
+reported all of its slots and the cursor in that window.
 
 In an ordinary chest, call `await bot.take_container_to_cursor(12, half=True)`
 to take half from chest slot 12. Omitting `half` takes the entire stack. Call
@@ -215,12 +220,11 @@ and stop when authorized space runs out. Each call returns a
 cancellation carries `error.transfer_progress`. A step with a request ID and no
 verdict may still complete in the same window.
 
-In survival, `return_cursor_to_inventory` also works while an observed ordinary
-furnace is open on protocol 2225. Wait for all three furnace slots and a cursor
-description in the same window. For example, after taking iron ingots from the
-furnace result onto the cursor, return them to a main inventory range without
-closing the furnace. If the authorized slots fill up, the result reports
-`destination_full` and the remaining items stay on the cursor.
+The same survival workstations also accept `return_cursor_to_inventory`.
+For example, after taking iron ingots from the furnace result onto the cursor,
+return them to a main inventory range while the furnace is open. If the
+authorized slots fill up, the result reports `destination_full` and the
+remaining items stay on the cursor.
 
 After rejection or an incomplete receipt, wait for a fresh full cursor report
 in the current window before retrying. A main inventory or chest slot left
@@ -278,7 +282,11 @@ visible in the world.
 
 Use `await bot.click_window_slot(12)` to left-click a main inventory slot in
 an open protocol 2225 personal inventory, crafting table or ordinary chest.
-Use `button="right"` for a right-click. In an observed single or paired double
+Use `button="right"` for a right-click. In a current ordinary brewing stand,
+furnace, smoker or blast furnace in protocol 2225 survival, main inventory
+clicks take or place a stack with the left button and take half rounded up or
+place one with the right button. Placement needs an empty slot or a compatible
+stack. In an observed single or paired double
 chest, pass `area="container"` to click a chest slot. The chest layout and
 both participating slots need current server observations.
 

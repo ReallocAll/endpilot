@@ -701,12 +701,57 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
         self.open_furnace()
         self.assertEqual((await returning(range(11, 14))).stop_reason, "unobserved")
         self.cursor(IRON_INGOT, 4, 6)
-        for method, argument in ((self.bot.take_inventory_to_cursor, 12), (self.bot.take_container_to_cursor, 1),
-                                 (self.bot.place_one_from_cursor, 13), (self.bot.return_cursor_to_container, range(1, 2)),
-                                 (self.bot.swap_cursor_with_inventory, 12), (self.bot.click_window_slot, 12)):
+        for method, argument in ((self.bot.take_container_to_cursor, 1),
+                                 (self.bot.return_cursor_to_container, range(1, 2)),
+                                 (self.bot.swap_cursor_with_inventory, 12)):
             with self.subTest(action=method.__name__), self.assertRaises(RuntimeError):
                 await method(argument)
         self.assertEqual(self.outgoing(), [])
+
+    async def test_workstation_main_slot_clicks_and_cursor_methods_share_main_domains(self):
+        pending = self.hold_requests()
+        workstations = (("FURNACE", "minecraft:furnace"), *(case[:2] for case in SPECIALIZED_INPUTS),
+                        ("BREWING_STAND", "minecraft:brewing_stand"))
+        for kind, block in workstations:
+            with self.subTest(kind=kind):
+                if kind == "BREWING_STAND":
+                    self.open_brewing_stand()
+                else:
+                    self.open_furnace(window_type=kind, block=block)
+                self.bot._session.item_registry = ItemRegistrySnapshot({IRON_INGOT: "minecraft:iron_ingot"})
+                self.cursor()
+                self.player_slot(11, self.stack(IRON_INGOT, 9, 30))
+                self.player_slot(12, self.stack(IRON_INGOT, 63, 31))
+                self.player_slot(13, self.stack())
+                self.player_slot(14, self.stack())
+                self.player_slot(15, self.stack(COAL, 2, 32))
+                box = self.bot.container_slots
+                for operation, take, index, amount, main, cursor in (
+                    (self.bot.take_inventory_to_cursor(11, half=True), True, 11, 5, (4, 30), (5, 33)),
+                    (self.bot.click_window_slot(12, button="right"), False, 12, 1, (64, 31), (4, 33)),
+                    (self.bot.place_one_from_cursor(13), False, 13, 1, (1, 34), (3, 33)),
+                    (self.bot.click_window_slot(14), False, 14, 3, (3, 33), (0, None)),
+                    (self.bot.click_window_slot(11), True, 11, 4, (0, None), (4, 30)),
+                ):
+                    task = self.start(operation)
+                    request = await asyncio.wait_for(pending.get(), 1)
+                    action, = request.actions
+                    peer, hand = (action.source, action.destination) if take else (action.destination, action.source)
+                    self.assertEqual((int(peer.full_container_name.name), int(hand.full_container_name.name)), (12, 59))
+                    self.assertEqual((peer.slot, hand.slot, action.amount), (index, 0, amount))
+                    self.reply(request, [(ranges.PLAYER, index, *main), (CURSOR, 0, *cursor)])
+                    result = await task
+                    if hasattr(result, "confirmed_count"):
+                        self.assertEqual(result.confirmed_count, amount)
+                    self.assertEqual(self.bot.last_cursor_observation.count, cursor[0])
+                    self.assertEqual(self.bot.inventory_slots[index].stack_size, main[0])
+                    self.assertEqual(self.bot.container_slots, box)
+                before = len(self.outgoing())
+                for button in ("left", "right"):
+                    with self.assertRaisesRegex(ValueError, "compatible stacks"):
+                        await self.bot.click_window_slot(15, button=button)
+                self.assertEqual(len(self.outgoing()), before)
+                self.assertEqual(self.bot.last_cursor_observation.count, 4)
 
     async def test_furnace_return_merges_before_earlier_empty_and_rechecks_natural_block_updates(self):
         self.seed_furnace_return()
@@ -1067,9 +1112,10 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "observed cursor and slot"):
             await click(1, area="container")
         self.cursor()
-        for slot, area in ((5, "container"), (1, "inventory")):
-            with self.subTest(slot=slot, area=area), self.assertRaisesRegex(RuntimeError, "current ordinary brewing stand"):
-                await click(slot, area=area)
+        with self.assertRaisesRegex(RuntimeError, "current ordinary brewing stand"):
+            await click(5, area="container")
+        with self.assertRaisesRegex(RuntimeError, "observed cursor and slot"):
+            await click(1)
         for slot in (0, 4):
             with self.subTest(slot=slot), self.assertRaisesRegex(RuntimeError, "requires an occupied cursor"):
                 await click(slot, area="container")
@@ -1087,8 +1133,8 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
         self.cursor(ranges.PAPER, 1, 8)
         with self.assertRaisesRegex(RuntimeError, "left click with an empty cursor"):
             await click(1, area="container")
-        with self.assertRaises(RuntimeError):
-            await self.bot.return_cursor_to_inventory(range(8, 9))
+        returning = await self.bot.return_cursor_to_inventory(range(8, 9))
+        self.assertEqual((returning.stop_reason, returning.confirmed_count), ("unobserved", 0))
 
         self.observe_block("minecraft:stone")
         self.observe_block("minecraft:brewing_stand")

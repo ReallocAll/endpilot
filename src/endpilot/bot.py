@@ -2874,7 +2874,11 @@ class Bot:
     async def take_inventory_to_cursor(
         self, source_slot: int, *, half: bool = False, timeout: float = 15,
     ) -> RangeTransferResult:
-        """Take a whole observed main inventory stack or round up half onto the current cursor."""
+        """Take a whole observed main inventory stack or round up half onto the current cursor.
+
+        In protocol 2225 survival, this also works in a current ordinary brewing
+        stand, furnace, smoker or blast furnace with a complete slot layout.
+        """
         if type(half) is not bool:
             raise ValueError("half must be a boolean")
         return await _transfer_cursor(self, source_slot, mode="take_half" if half else "take", timeout=timeout)
@@ -2893,7 +2897,11 @@ class Bot:
         self, destination_slot: int, *, destination_area: Literal["inventory", "container"] = "inventory",
         timeout: float = 15,
     ) -> RangeTransferResult:
-        """Place one cursor item into a compatible or empty main inventory or ordinary chest slot."""
+        """Place one cursor item into a compatible or empty main inventory or ordinary chest slot.
+
+        In protocol 2225 survival, main inventory also works in a current ordinary
+        brewing stand, furnace, smoker or blast furnace with a complete slot layout.
+        """
         return await _transfer_cursor(self, destination_slot, mode="place_one", area=destination_area, timeout=timeout)
 
     async def return_cursor_to_inventory(
@@ -2901,8 +2909,9 @@ class Bot:
     ) -> RangeTransferResult:
         """Return the observed cursor stack to compatible or empty main inventory slots in the range.
 
-        In survival this also accepts a current protocol 2225 ordinary furnace
-        with all three slots and a cursor observation in that same window.
+        In protocol 2225 survival, this also works in a current ordinary brewing
+        stand, furnace, smoker or blast furnace with a complete slot layout and
+        a cursor observation in that window.
         Items that do not fit in the authorized slots stay on the cursor.
         """
         return await _transfer_cursor(self, destination_slots, mode="return", timeout=timeout)
@@ -2926,6 +2935,10 @@ class Bot:
         button: Literal["left", "right"] = "left", timeout: float = 15,
     ):
         """Click an observed inventory, container, crafting, armor or offhand slot.
+
+        In protocol 2225 survival, main inventory also works in a current ordinary
+        brewing stand, furnace, smoker or blast furnace with a complete slot layout.
+        In those windows, placement requires an empty slot or a compatible stack.
 
         Crafting uses native slots 28–31 in a survival inventory window or
         slots 32–40 at a workbench in survival. Armor uses slots 0–3 (head,

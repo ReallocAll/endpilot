@@ -2274,7 +2274,7 @@ class Inventory:
     async def move_item(
         self, source_slot: int, destination_slot: int, amount: int = 1, *, timeout: float = 15, _queued: bool = False,
         _on_confirmed=None, _expected_slots: tuple[HeldItemStack, HeldItemStack] | None = None,
-        _window_is_current: Callable[[], bool] | None = None, _on_unconfirmed: Callable[[], None] | None = None,
+        _window_is_current: Callable[[], bool] | None = None, _on_range_confirmed: Callable[[int], None] | None = None,
         _at_write: Callable[[], None] | None = None,
     ):
         """Place part or all of an observed stack in another player inventory slot.
@@ -2322,7 +2322,7 @@ class Inventory:
         if _expected_slots is not None:
             return await self._move_range_step(
                 request, source_slot, destination_slot, amount, timeout=timeout, expected=_expected_slots,
-                endpoints=endpoints, window_is_current=_window_is_current, on_unconfirmed=_on_unconfirmed,
+                endpoints=endpoints, window_is_current=_window_is_current, on_confirmed=_on_range_confirmed,
             )
 
         def apply(response):
@@ -2358,13 +2358,14 @@ class Inventory:
         return await self._request_item_stack(request, apply, timeout=timeout, queued=_queued, _at_write=_at_write)
 
     async def _move_range_step(self, request, source, destination, amount, *, timeout, expected, endpoints,
-                               window_is_current, on_unconfirmed):
+                               window_is_current, on_confirmed):
         """Protect the two range endpoints from unrelated observations and late verdicts."""
         b = self.packets.protocol.binding
         request_id = int(request.client_request_id.raw_id)
         originals = {}
         observed_changes = set()
         observed_counts = {}
+        uncertain = False
 
         def at_write():
             if not window_is_current():
@@ -2379,6 +2380,10 @@ class Inventory:
                 raise RuntimeError("inventory transfer slots changed before submission")
             originals.update((index, self._slots[index]) for index in slots)
 
+        def mark_uncertain():
+            nonlocal uncertain
+            uncertain = True
+
         def observe(endpoint, item):
             index = endpoint[1]
             before, current = _stack_snapshot(originals[index]), _stack_snapshot(item)
@@ -2388,45 +2393,57 @@ class Inventory:
             if current is None or not before.net_id or current.net_id != before.net_id:
                 return
             if replace(before, count=current.count) != current or observed_counts.setdefault(index, current.count) != current.count:
-                on_unconfirmed()
+                mark_uncertain()
 
         def apply(response):
             if not window_is_current() or response.result.name != "SUCCESS":
                 return
-            receipts = {source: [], destination: []}
-            for group in response.containers or ():
-                if group.full_container_name.name.name in _PLAYER_CONTAINERS:
-                    for slot in group.slots:
-                        if slot.slot in receipts:
-                            receipts[slot.slot].append(slot)
-            if any(len(items) != 1 for items in receipts.values()):
-                self._unconfirmed_transfer_slots.update(receipts)
-                on_unconfirmed()
+            source_receipt = _exchange_receipt(response, _PLAYER_CONTAINERS, source)
+            destination_receipt = _exchange_receipt(response, _PLAYER_CONTAINERS, destination)
+            if source_receipt is None or destination_receipt is None:
+                self._unconfirmed_transfer_slots.update((source, destination))
                 return
-            moved = expected[0].count - int(receipts[source][0].amount)
-            if not 0 < moved <= amount or moved != int(receipts[destination][0].amount) - expected[1].count:
-                self._unconfirmed_transfer_slots.update(receipts)
-                on_unconfirmed()
+            moved = expected[0].count - int(source_receipt.amount)
+            destination_id = int(destination_receipt.item_stack_net_id.raw_id) if destination_receipt.amount else None
+            if (not 0 < moved <= amount or moved != int(destination_receipt.amount) - expected[1].count
+                    or (source_receipt.amount and int(source_receipt.item_stack_net_id.raw_id) != expected[0].net_id)
+                    or (expected[1].count and destination_id != expected[1].net_id)
+                    or (source_receipt.amount and not expected[1].count and destination_id == expected[0].net_id)):
+                self._unconfirmed_transfer_slots.update((source, destination))
                 return
-            for index, (slot,) in receipts.items():
+            corrections = {}
+            for index, slot in ((source, source_receipt), (destination, destination_receipt)):
                 original = originals[index]
                 observed = observed_counts.get(index)
                 if observed is not None and (observed != int(slot.amount) or (
                     slot.item_stack_net_id is not None
                     and int(slot.item_stack_net_id.raw_id) != int(original.net_id_variant or 0)
                 )):
-                    on_unconfirmed()
+                    mark_uncertain()
                 current = self._observed_stack(index)
                 corrected = _response_item(b, original, originals[source], slot)
                 after = _stack_snapshot(corrected)
                 if index not in observed_changes and current == _stack_snapshot(original):
-                    self._set_slot(index, corrected)
-                elif current is not None and after.net_id and current.net_id == after.net_id and current != after:
-                    on_unconfirmed()
+                    corrections[index] = corrected
+                elif current != after:
+                    mark_uncertain()
+            # A correction may leave a newer description at either endpoint in place.
+            slots_after = self._slots | corrections
+            for index in (source, destination):
+                item = slots_after.get(index)
+                if (item is not None and item.id and item.net_id_variant
+                        and any(other != index and stack is not None and stack.id
+                                and stack.net_id_variant == item.net_id_variant for other, stack in slots_after.items())):
+                    self._unconfirmed_transfer_slots.update((source, destination))
+                    return
+            for index, corrected in corrections.items():
+                self._set_slot(index, corrected)
+            if not uncertain and on_confirmed is not None:
+                on_confirmed(moved)
 
         return await self._request_item_stack(
             request, apply, timeout=timeout, _endpoints=endpoints, _range_step=True,
-            _on_unconfirmed=on_unconfirmed, _on_slot_observed=observe, _at_write=at_write,
+            _on_unconfirmed=mark_uncertain, _on_slot_observed=observe, _at_write=at_write,
         )
 
     async def swap_items(
