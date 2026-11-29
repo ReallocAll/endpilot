@@ -3,7 +3,7 @@
 import argparse
 from ast import literal_eval
 from collections import Counter, defaultdict
-from itertools import product
+from itertools import chain, product
 import json
 from math import isclose, isfinite
 from pathlib import Path
@@ -63,6 +63,7 @@ _BASE_COMPONENTS = _STATE_COMPONENTS | {
 _DEFINITION_TOKEN = re.compile(r"'(?:\\.|[^'\\])*'|[{}\[\]:,]|-?\d+(?:\.\d+)?[bf]?|[A-Za-z_]\w*")
 _STATE_CONDITION = re.compile(r"query\.block_state\('([^']+)'\) == ('[^']+'|-?\d+)")
 _BOX_KEYS = tuple(f"{bound}{axis}" for bound in ("min", "max") for axis in "XYZ")
+_PANE_CONNECTIONS = tuple(f"minecraft:connection_{direction}" for direction in ("east", "north", "south", "west"))
 
 
 def _read_definition(text):
@@ -206,6 +207,24 @@ def _dry_declared_collisions(rows, block_types):
             continue
 
 
+def _dry_pane_collisions(rows):
+    # Stock BDS encodes the dry pane's current collision geometry in its four connection bits.
+    masks = set(product((("byte", 0), ("byte", 1)), repeat=len(_PANE_CONNECTIONS)))
+    for index, row in enumerate(rows):
+        if row["name"] != "minecraft:glass_pane":
+            continue
+        states = parse_properties(row["states"])
+        if states.keys() != set(_PANE_CONNECTIONS):
+            raise ValueError("unexpected glass pane connection properties")
+        mask = tuple(states[key] for key in _PANE_CONNECTIONS)
+        if mask not in masks or not row["collision_shapes"]:
+            raise ValueError("unexpected glass pane state or collision geometry")
+        masks.remove(mask)
+        yield index, _exported_collision_shape(row)
+    if masks:
+        raise ValueError("missing glass pane connection states")
+
+
 def collision_shape(row):
     # An empty or full box at the export's sample position alone cannot identify
     # a static shape. Only the named materials and state-encoded families qualify.
@@ -218,6 +237,10 @@ def collision_shape(row):
             raise ValueError(f"unexpected wool carpet state or collision geometry for {row['name']}")
     elif name not in _COLLISION_BLOCKS and not name.endswith(_COLLISION_FAMILIES):
         return None
+    return _exported_collision_shape(row)
+
+
+def _exported_collision_shape(row):
     shape = tuple(tuple(box) for box in row["collision_shapes"])
     if any(len(box) != 6 or not all(isfinite(value) for value in box)
            or not all(box[axis] < box[axis + 3] for axis in range(3)) for box in shape):
@@ -238,8 +261,9 @@ def generate_collision(rows, block_types):
     for row in rows:
         shape = collision_shape(row)
         shape_ids.append(shapes.setdefault(shape, len(shapes)))
+    dry_shapes = chain(_dry_declared_collisions(rows, block_types), _dry_pane_collisions(rows))
     dry_shape_ids = [[index, shapes.setdefault(shape, len(shapes))]
-                     for index, shape in _dry_declared_collisions(rows, block_types) if shape_ids[index] == 0]
+                     for index, shape in dry_shapes if shape_ids[index] == 0]
     shape_rows = ",\n".join("    " + json.dumps(shape) for shape in shapes)
     return (
         '{\n'

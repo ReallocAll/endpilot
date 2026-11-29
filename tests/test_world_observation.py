@@ -584,6 +584,59 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.bot.observed_block_collision_boxes(position))
         self.assertEqual(self.transport.sent, [])
 
+    async def test_glass_pane_collision_follows_dry_observed_connections(self):
+        position = (8, 221, 8)
+        isolated, east, northeast = (13146, 1582595964), (13148, 723880213), (13149, 242943528)
+        all_four = (13161, 4268983066)
+        water, air = (14122, 1211861802), (18894, 3690217760)
+        post = ((0.4375, 0, 0.4375, 0.5625, 1, 0.5625),)
+        east_arm = ((0.5, 0, 0.4375, 1, 1, 0.5625),)
+        corner = (*east_arm, (0.4375, 0, 0, 0.5625, 1, 0.5))
+        cross = ((0, 0, 0.4375, 1, 1, 0.5625), (0.4375, 0, 0, 0.5625, 1, 1))
+        for hashed in (False, True):
+            with self.subTest(hashed=hashed):
+                await self.connect(hashed_runtime_ids=hashed)
+                b = self.b
+                target = b.BlockPos(x=8, y=221, z=8)
+                neighbour = b.BlockPos(x=9, y=221, z=8)
+
+                def update(ids, layer=0, *, pos=target):
+                    return b.UpdateBlockPacket(pos=pos, runtime_id=ids[hashed], layer=layer)
+
+                def boxes(layer=0):
+                    return self.bot.observed_block_collision_boxes(position, layer=layer)
+
+                await self.deliver(update(isolated))
+                self.assertIsNone(boxes())
+                await self.deliver(update(air, layer=1), update(isolated, pos=neighbour))
+                self.assertEqual(boxes(), post)
+                await self.deliver(update(east))
+                self.assertEqual(boxes(), east_arm)
+                await self.deliver(update(northeast))
+                self.assertEqual(boxes(), corner)
+                await self.deliver(update(all_four))
+                self.assertEqual(boxes(), cross)
+                await self.deliver(update(water, layer=1))
+                self.assertIsNone(boxes())
+                await self.deliver(update(isolated, layer=1))
+                self.assertIsNone(boxes(1))
+                await self.deliver(update(air, pos=neighbour), update(isolated), update(air, layer=1))
+                self.assertEqual(boxes(), post)
+                self.assertEqual(boxes(1), ())
+                for other in ((12057, 513174327), (10800, 2934867107)):  # Iron bars and white stained glass pane
+                    await self.deliver(update(other))
+                    self.assertIsNone(boxes())
+                self.assertEqual(self.transport.sent, [])
+                await self.bot.close()
+
+        await self.connect(hashed_runtime_ids=True, custom_blocks=True)
+        target = self.b.BlockPos(x=8, y=221, z=8)
+        await self.deliver(self.air(13), self.b.UpdateBlockPacket(pos=target, runtime_id=isolated[True]))
+        self.assertEqual(self.bot.observed_block_state(position).name, "minecraft:glass_pane")
+        self.assertIs(self.bot.observed_block(position, layer=1).is_air, True)
+        self.assertIsNone(self.bot.observed_block_collision_boxes(position))
+        self.assertEqual(self.transport.sent, [])
+
     async def test_block_collision_boxes_follow_layer_coverage_unload_and_dimension(self):
         position = (-13, 64, -9)
         column = (-1, -1)

@@ -167,6 +167,11 @@ their collision declarations. A red shrub has empty geometry. Shelf mushroom
 boxes depend on growth and orientation. These states require a verified
 vanilla palette and known air in the extra layer of the primary block.
 
+Ordinary glass panes use the fixed palette boxes for all 16 connection
+patterns. Connecting or removing neighbors updates the pane's observed
+primary state. Collision follows that state when the vanilla palette is
+verified and the extra layer is known air.
+
 Each half of an ordinary bed covers the full cell horizontally from local Y
 `0` to `0.5625`. Each straw bed half has the
 same horizontal bounds and reaches local Y `0.25`. These static boxes
