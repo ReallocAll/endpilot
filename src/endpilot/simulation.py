@@ -14,6 +14,8 @@ _GROUND_ACCELERATION = 0.16277136 / _GROUND_FRICTION**3
 _REST_SPEED = 0.003
 _PLAYER_HALF_WIDTH = 0.30
 _JUMP_TAKEOFF_SPEED = 0.42
+_JUMP_GRAVITY = 0.08
+_JUMP_VERTICAL_DRAG = 0.98
 
 
 def _manual_acceleration(speed: float, grounded: bool, sprinting: bool) -> float:
@@ -33,8 +35,11 @@ def _horizontal_velocity(dx: float, dz: float, grounded: bool) -> tuple[float, f
     return (0.0 if abs(vx) < _REST_SPEED else vx, 0.0 if abs(vz) < _REST_SPEED else vz)
 
 
-def _jump_step(y: float, floor_y: float, rise: float) -> tuple[float, float]:
-    return max(floor_y, y + rise), (rise - 0.08) * 0.98
+def _jump_step(
+    y: float, floor_y: float, rise: float, *,
+    gravity: float = _JUMP_GRAVITY, vertical_drag: float = _JUMP_VERTICAL_DRAG,
+) -> tuple[float, float]:
+    return max(floor_y, y + rise), (rise - gravity) * vertical_drag
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,15 +121,25 @@ def _capture_flat_terrain(
 
 
 def simulate_player_step(
-    state: PlayerSimulationState, controls: PlayerSimulationControls,
+    state: PlayerSimulationState, controls: PlayerSimulationControls, *,
+    gravity: float = _JUMP_GRAVITY, vertical_drag: float = _JUMP_VERTICAL_DRAG,
 ) -> PlayerSimulationState | None:
     """Predict one input tick using only the immutable snapshot and controls.
 
+    After applying this tick's vertical displacement, subtract ``gravity`` in
+    blocks per tick squared and multiply by ``vertical_drag`` to obtain the
+    next tick's vertical speed. Both parameters must be finite. Gravity zero
+    adds no downward acceleration. A multiplier of one applies no damping.
+    The parameters apply to this step only.
+
     Return None if the swept footprint or body leaves confirmed flat, dry
-    terrain. Branches can reuse any earlier state, including after disconnect.
+    terrain or the result is not finite. Branches can reuse any earlier state,
+    including after disconnect.
     """
     if not isinstance(state, PlayerSimulationState) or not isinstance(controls, PlayerSimulationControls):
         raise TypeError("expected PlayerSimulationState and PlayerSimulationControls")
+    if not math.isfinite(gravity) or not math.isfinite(vertical_drag):
+        raise ValueError("gravity and vertical_drag must be finite")
     x, y, z = state.feet_position
     vx, rise, vz = state.velocity
     acceleration = _manual_acceleration(0.1, state.on_ground, False)
@@ -135,8 +150,10 @@ def simulate_player_step(
     floor_y = state._terrain.floor_y
     if state.on_ground and controls.jump:
         rise = _JUMP_TAKEOFF_SPEED
-    y_next, rise_next = _jump_step(y, floor_y, rise)
+    y_next, rise_next = _jump_step(y, floor_y, rise, gravity=gravity, vertical_drag=vertical_drag)
     on_ground = y_next == floor_y
+    if not math.isfinite(y_next) or (not on_ground and not math.isfinite(rise_next)):
+        return None
     end = (x + dx, y_next, z + dz)
     if not state._terrain.covers(state.feet_position, end):
         return None

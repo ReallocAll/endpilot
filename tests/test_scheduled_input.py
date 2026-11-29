@@ -197,6 +197,39 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(bot.capture_simulation_state())
             self.assertEqual(simulate_player_step(state, jump), launch)
 
+            moving_jump = PlayerSimulationControls(forward=.25, jump=True)
+            moving = PlayerSimulationControls(forward=.25)
+            first = simulate_player_step(state, moving_jump)
+            second = simulate_player_step(first, moving)
+            cases = (
+                ({"gravity": .04}, .3724),
+                ({"vertical_drag": .90}, .306),
+                ({"gravity": 0, "vertical_drag": 1}, .42),
+                ({"vertical_drag": 0}, 0),
+                ({"gravity": -.04, "vertical_drag": 1.05}, .483),
+            )
+            for options, rise in cases:
+                with self.subTest(options=options):
+                    branch = simulate_player_step(state, moving_jump, **options)
+                    next_step = simulate_player_step(branch, moving, **options)
+                    self.assertAlmostEqual(branch.feet_position[1] - state.feet_position[1], .42)
+                    self.assertAlmostEqual(branch.velocity[1], rise)
+                    self.assertAlmostEqual(next_step.feet_position[1] - branch.feet_position[1], rise)
+                    for actual, expected in ((branch, first), (next_step, second)):
+                        self.assertEqual(actual.feet_position[::2], expected.feet_position[::2])
+                        self.assertEqual(actual.velocity[::2], expected.velocity[::2])
+                    reset = simulate_player_step(branch, moving)
+                    self.assertEqual(reset.feet_position, next_step.feet_position)
+                    self.assertAlmostEqual(reset.velocity[1], (rise - .08) * .98)
+                    self.assertEqual(simulate_player_step(state, moving_jump), first)
+                    self.assertEqual(simulate_player_step(first, moving), second)
+
+            for options in ({"gravity": math.nan}, {"vertical_drag": math.inf}, {"gravity": -math.inf}):
+                with self.subTest(options=options), self.assertRaisesRegex(ValueError, "must be finite"):
+                    simulate_player_step(state, jump, **options)
+            self.assertIsNone(simulate_player_step(state, jump, gravity=1e308, vertical_drag=1e308))
+            self.assertEqual(wire.sent, [])
+
     async def test_flat_simulation_stops_at_partial_terrain_or_low_ceiling(self):
         clock, bot = ManualClock(), Bot("SimulateBoundaries")
         with clock.patch_scheduler():

@@ -486,6 +486,36 @@ neutral frames and teleport acknowledgements. The pause produces no prediction
 steps or predicted landings. An existing step wait keeps its deadline and
 counts qualifying steps again after prediction resumes.
 
+## Simulate a flat-ground step offline
+
+`bot.capture_simulation_state()` copies a confirmed stationary survival pose
+and nearby dry stone or grass-block terrain. It returns `None` when the pose or
+terrain is unconfirmed. Pass the snapshot to `simulate_player_step()` with
+`PlayerSimulationControls`. Each result can start another branch, including
+after disconnect. A step returns `None` if it leaves confirmed terrain.
+
+```python
+from endpilot import PlayerSimulationControls, simulate_player_step
+
+state = bot.capture_simulation_state()
+if state is not None:
+    jump = PlayerSimulationControls(jump=True)
+    ordinary = simulate_player_step(state, jump)
+    lighter_gravity = simulate_player_step(state, jump, gravity=0.04)
+```
+
+The default model uses gravity `0.08` blocks per tick squared and a
+dimensionless vertical drag multiplier of `0.98`. Each step applies the
+current vertical speed to the position first. The speed carried to the next
+tick is `(current_speed - gravity) * vertical_drag`. Both optional values must
+be finite. Gravity `0` adds no downward acceleration and `vertical_drag=1`
+applies no damping. Pass overrides to each step that needs them.
+
+The takeoff speed is the ordinary Bedrock value of `0.42` blocks per tick.
+The defaults reproduce the observed jump. Custom values model offline branches
+without affecting the snapshot or the joined player. The server determines
+the outcome of an online jump.
+
 ## Observe teleport acknowledgement submissions
 
 After joining, call `bot.subscribe_teleport_acknowledgements(callback)` to
