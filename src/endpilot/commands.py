@@ -35,10 +35,17 @@ _QUOTED_PLAYER = re.compile(r'"((?:[^"\\\r\n]|\\["\\])*)("|\\?\Z)')
 _COMMAND_WORD = re.compile(r"\S+")
 _TICKING_AREA_NAME = re.compile(r"[A-Za-z0-9_-]+")
 _SELECTION_SYMBOL = 0x00100008
-_TARGET_SYMBOLS = (_SELECTION_SYMBOL, 0x0010000A)
+_WILDCARD_SELECTION_SYMBOL = 0x0010000A
+_TARGET_SYMBOLS = (_SELECTION_SYMBOL, _WILDCARD_SELECTION_SYMBOL)
 _INTEGER_SYMBOL = 0x00100001
 _VAL_SYMBOL = 0x00100003
 _RVAL_SYMBOL = 0x00100004
+_SCOREBOARD_OPERATOR_SYMBOL = 0x00100006
+_SCORE_COMPARISON_SYMBOL = 0x00100007
+_SCORE_RANGE_SYMBOL = 0x00100017
+_SCOREBOARD_OPERATOR = re.compile(r"[+*/%\-]=|><|[=<>]")
+_SCORE_COMPARISON = re.compile(r"[<>]=?|=")
+_SCORE_RANGE_SEPARATOR = re.compile(r"[ \t]*\.\.")
 _STRING_SYMBOL = 0x00100038
 _INTEGER_ARGUMENT = re.compile(r"-?[0-9]+")
 _DECIMAL_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
@@ -88,7 +95,8 @@ class CommandCompletion:
 # accepts a plain literal name where the existing positional grammar supports one.
 type _EnumRef = tuple[str, ...] | int
 type _CompletionRef = _EnumRef | Literal[
-    "@s", "selection", "execute-target", "integer", "decimal", "position", "block-states", "tickingarea-name"
+    "@s", "selection", "execute-target", "integer", "decimal", "position", "block-states", "tickingarea-name",
+    "scoreboard-operator", "score-comparison", "score-range",
 ] | None
 type _CompletionPrefix = tuple[_CompletionRef, ...]
 type _WordPosition = tuple[int, int]
@@ -160,7 +168,24 @@ class _CommandAdvertisement:
                     return None
                 position, offset = consumed
                 continue
+            if ref == "score-range":
+                consumed = _consume_score_range(spans, position, offset, end)
+                if consumed is None:
+                    return None
+                position, offset = consumed
+                continue
             argument = (prefix if position == end else words[position])[offset:]
+            if ref in ("scoreboard-operator", "score-comparison"):
+                pattern = _SCOREBOARD_OPERATOR if ref == "scoreboard-operator" else _SCORE_COMPARISON
+                operator = pattern.match(argument)
+                if operator is None:
+                    return None
+                closing = spans[position].start() + offset + operator.end()
+                consumed = _word_position_after(spans, position, end, closing, allow_remainder=True)
+                if consumed is None:
+                    return None
+                position, offset = consumed
+                continue
             if index + 1 < len(parameters) and parameters[index + 1] == "block-states":
                 # An opening bracket can delimit the advertised block name without whitespace.
                 bracket = argument.find("[")
@@ -481,12 +506,45 @@ def _consume_position(words: list[str], prefix: str, position: int, offset: int)
     return None  # The final axis is still the active word.
 
 
+def _consume_score_range(spans: list[re.Match[str]], position: int, offset: int, end: int) -> _WordPosition | None:
+    if position >= len(spans):
+        return None
+    word = spans[position]
+    text = word.string
+    start = word.start() + offset
+    lower = _INTEGER_ARGUMENT.match(text, start)
+    if lower is not None and not _matches_integer_argument(lower[0]):
+        return None
+    lower_end = start if lower is None else lower.end()
+    separator = _SCORE_RANGE_SEPARATOR.match(text, lower_end)
+    if separator is None:
+        return _word_position_after(spans, position, end, lower_end) if lower is not None else None
+
+    upper_start = separator.end()
+    while upper_start < len(text) and text[upper_start] in " \t":
+        upper_start += 1
+    upper = _INTEGER_ARGUMENT.match(text, upper_start)
+    if upper is not None:
+        if not _matches_integer_argument(upper[0]):
+            return None
+        return _word_position_after(spans, position, end, upper.end())
+    if lower is None:
+        return None
+    # Only an open upper end lets the next chain word start immediately after the dots.
+    return _word_position_after(spans, position, end, separator.end(), allow_remainder=True)
+
+
+def _is_scoreboard_objective(packet, ref: _CompletionRef) -> bool:
+    return isinstance(ref, int) and packet.soft_enums[ref].name == "ScoreboardObjectives"
+
+
 def _completion_prefix(
-    params, hard_enums: tuple[tuple[str, ...], ...], soft_enum_count: int, *, command_name: str, protocol_number: int,
+    packet, params, hard_enums: tuple[tuple[str, ...], ...], *, command_name: str, protocol_number: int,
 ) -> _CompletionPrefix:
+    soft_enum_count = len(packet.soft_enums)
     result = []
     for index, param in enumerate(params):
-        if param.parse_symbol == 0x0010000A and not param.optional:
+        if param.parse_symbol == _WILDCARD_SELECTION_SYMBOL and not param.optional:
             result.append(None)
         elif param.parse_symbol == _SELECTION_SYMBOL and command_name != "tell":
             result.append("selection")
@@ -500,6 +558,16 @@ def _completion_prefix(
             and _parameter_ref(params[-1].parse_symbol, hard_enums, soft_enum_count) == ("true", "false")
         ):
             result.append("tickingarea-name")
+        elif (
+            protocol_number == 2225 and command_name == "scoreboard" and index == 4 and len(params) == 7
+            and param.parse_symbol == _SCOREBOARD_OPERATOR_SYMBOL and param.name == "operation"
+            and result[:3] == [("players",), ("operation",), None] and _is_scoreboard_objective(packet, result[3])
+            and params[5].name == "selector" and params[5].parse_symbol == _WILDCARD_SELECTION_SYMBOL
+            and params[6].name == "objective"
+            and _is_scoreboard_objective(packet, _parameter_ref(params[6].parse_symbol, hard_enums, soft_enum_count))
+            and not any(parameter.optional for parameter in params)
+        ):
+            result.append("scoreboard-operator")
         elif (ref := _parameter_ref(param.parse_symbol, hard_enums, soft_enum_count)) is not None:
             result.append(ref)
         else:
@@ -516,9 +584,42 @@ def _is_scoreboard_numeric_overload(packet, params, prefix: _CompletionPrefix) -
     return (
         isinstance(category, tuple) and packet.enums[params[0].parse_symbol & 0xFFFFF].name == "ScoreboardPlayersCategory"
         and isinstance(action, tuple) and packet.enums[params[1].parse_symbol & 0xFFFFF].name == "ScoreboardPlayersNumAction"
-        and target is None and isinstance(objective, int) and packet.soft_enums[objective].name == "ScoreboardObjectives"
+        and target is None and _is_scoreboard_objective(packet, objective)
         and count == "integer"
     )
+
+
+def _score_chain_parameters(packet, params, hard_enums, soft_enum_count: int, index: int) -> _CompletionPrefix | None:
+    if (
+        len(params) not in (6, 7) or any(param.optional for param in params[:-1])
+        or (params[-1].name, params[-1].parse_symbol, params[-1].optional) != ("chainedCommand", 0x08100000 + index, True)
+    ):
+        return None
+    score, target, objective, *operands, _ = params
+    objective_ref = _parameter_ref(objective.parse_symbol, hard_enums, soft_enum_count)
+    if (
+        _parameter_ref(score.parse_symbol, hard_enums, soft_enum_count) != ("score",)
+        or (target.name, target.parse_symbol) != ("target", _SELECTION_SYMBOL)
+        or objective.name != "objective" or not _is_scoreboard_objective(packet, objective_ref)
+    ):
+        return None
+    if len(operands) == 2:
+        mode, score_range = operands
+        if (
+            _parameter_ref(mode.parse_symbol, hard_enums, soft_enum_count) == ("matches",)
+            and (score_range.name, score_range.parse_symbol) == ("range", _SCORE_RANGE_SYMBOL)
+        ):
+            return (("score",), "@s", objective_ref, ("matches",), "score-range")
+    else:
+        comparison, source, source_objective = operands
+        source_ref = _parameter_ref(source_objective.parse_symbol, hard_enums, soft_enum_count)
+        if (
+            (comparison.name, comparison.parse_symbol) == ("operation", _SCORE_COMPARISON_SYMBOL)
+            and (source.name, source.parse_symbol) == ("source", _SELECTION_SYMBOL)
+            and source_objective.name == "objective" and _is_scoreboard_objective(packet, source_ref)
+        ):
+            return (("score",), "@s", objective_ref, "score-comparison", "@s", source_ref)
+    return None
 
 
 def _chained_groups(packet, record, hard_enums, soft_enum_count: int, protocol_number: int) -> _ChainedGroups:
@@ -557,6 +658,12 @@ def _chained_groups(packet, record, hard_enums, soft_enum_count: int, protocol_n
             ):
                 # Absolute rotation uses the same decimal words as Val.
                 overloads.append(_ChainedOverload((first_values, "decimal", "decimal"), index))
+                continue
+            if (
+                protocol_number == 2225 and native_execute and all(value in ("if", "unless") for value in first_values)
+                and (score_parameters := _score_chain_parameters(packet, rest, hard_enums, soft_enum_count, index))
+            ):
+                overloads.append(_ChainedOverload((first_values, *score_parameters), index))
                 continue
             parameters: list[_CompletionRef] = [first_values]
             continuation = None
@@ -632,7 +739,7 @@ def _command_advertisement(packet, protocol_number: int) -> _CommandAdvertisemen
                 continue
             params = overload.params
             prefix = _completion_prefix(
-                params, hard_enums, len(soft_enums), command_name=record.name, protocol_number=protocol_number,
+                packet, params, hard_enums, command_name=record.name, protocol_number=protocol_number,
             )
             if not prefix:
                 continue

@@ -1139,6 +1139,98 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         await self.deliver(advertise(pitch=integer))
         query("/execute rotated 0 0 r", "r", ())
 
+    async def test_scoreboard_continuation_uses_advertised_operator_and_range_slots(self):
+        packet = self.b.AvailableCommandsPacket
+        values = ("players", "operation", "if", "unless", "score", "matches", "rotated", "run")
+        players, operation, condition, score, matches, rotated, run = (0x00300000 + i for i in range(7))
+        wildcard_target, target, objective = 0x0010000A, 0x00100008, 0x04100000
+        operator, compare, score_range, chain = 0x00100006, 0x00100007, 0x00100017, 0x08100000
+
+        def param(name, symbol, *, optional=False):
+            return packet.ParamData(name=name, parse_symbol=symbol, optional=optional)
+
+        def advertise(*, wrong_slots=False):
+            operation_overload = packet.OverloadData(is_chaining=False, params=[
+                param("category", players), param("action", operation), param("targetName", wildcard_target),
+                param("targetObjective", objective), param("operation", compare if wrong_slots else operator),
+                param("selector", wildcard_target), param("objective", objective),
+            ])
+            condition_parameters = [
+                param("subcommand", condition), param("secondary subcommand", score),
+                param("target", target), param("objective", objective),
+            ]
+            chain_end = param("chainedCommand", chain, optional=True)
+            return packet(
+                enum_values=values, chained_subcommand_values=values,
+                enums=[
+                    packet.EnumData(name=name, values=indices)
+                    for name, indices in (
+                        ("ScoreboardPlayersCategory", (0,)), ("ScoreboardOperationAction", (1,)),
+                        ("Option_If_Unless", (2, 3)), ("Option_Condition_Score", (4,)),
+                        ("ScoreRangeMode", (5,)), ("Option_Rotated", (6,)), ("Option_Run", (7,)),
+                    )
+                ],
+                soft_enums=[packet.SoftEnumData(name="ScoreboardObjectives", values=("sq_a", "sq_b"))],
+                chained_subcommands=[packet.ChainedSubcommandData(name="ExecuteChainedOption_0", values=[
+                    packet.ChainedSubcommandRelationship(sub_command_first_value=value, sub_command_second_value=enum)
+                    for value, enum in ((2, 2), (3, 2), (6, 5), (7, 6))
+                ])],
+                commands=[
+                    packet.CommandData(name="scoreboard", alias_enum=-1, overloads=[operation_overload]),
+                    packet.CommandData(name="custom", alias_enum=-1, overloads=[operation_overload]),
+                    packet.CommandData(name="execute", alias_enum=-1, chained_subcommand_indexes=(0,), overloads=[
+                        packet.OverloadData(is_chaining=True, params=[
+                            *condition_parameters, param("operation", operator if wrong_slots else compare),
+                            param("source", target), param("objective", objective), chain_end,
+                        ]),
+                        packet.OverloadData(is_chaining=True, params=[
+                            *condition_parameters, param("matches", matches),
+                            param("range", 0x00100005 if wrong_slots else score_range), chain_end,
+                        ]),
+                        self.overload(rotated, chain, chaining=True),
+                        self.overload(run, 0x0010005A, chaining=True),
+                    ]),
+                    packet.CommandData(name="say", alias_enum=-1),
+                ],
+            )
+
+        await self.join(advertise())
+
+        def query(text, active, expected=()):
+            with self.subTest(text=text):
+                sent = tuple(self.wire.sent)
+                self.assertEqual(self.bot.complete_command(text), expected)
+                self.assertEqual(self.bot.complete_command_with_span(text),
+                                 CommandCompletion(len(text) - len(active), len(text), expected))
+                self.assertEqual(tuple(self.wire.sent), sent)
+
+        board = "/scoreboard players operation Probe sq_a"
+        compare_score = "/execute if score @s sq_a"
+        match_score = " \t/execute run execute unless score @s sq_a matches"
+        query(f"{board} ><Source sq_", "sq_", ("sq_a", "sq_b"))
+        query(f"{board} += Source sq_b", "sq_b", ("sq_b",))
+        for invalid in ("<=", "< >", "==", "+"):
+            query(f"{board} {invalid} Source sq_", "sq_")
+        query("/custom players operation Probe sq_a =Source sq_", "sq_")
+        query(f"{compare_score} =@s sq_", "sq_", ("sq_a", "sq_b"))
+        query(f"{compare_score} >= @s sq_b run sa", "sa", ("say",))
+        query(f"{compare_score} >< @s sq_b r", "r")
+        query(f"{compare_score} = Probe sq_", "sq_")
+        for spelling in ("7", "..7", "7..", "7 .. 7", "8..7", "-2147483648..2147483647"):
+            query(f"{match_score} {spelling} r", "r", ("rotated", "run"))
+        query(f"{match_score} 7..r", "r", ("rotated", "run"))
+        query(f"{match_score} 7 ..run sa", "sa", ("say",))
+        for invalid in ("..", "+7", "7..+7", "7...7", "..2147483648", "-2147483649..", "7e0", "7..7run"):
+            query(f"{match_score} {invalid} r", "r")
+        for unfinished in ("7", "7..", "7..7", "7..7r"):
+            query(f"{match_score} {unfinished}", unfinished)
+
+        await self.deliver(advertise(wrong_slots=True))
+        query(f"{board} =Source sq_", "sq_")
+        query(f"{compare_score} =@s sq_", "sq_")
+        query(f"{match_score} 7..r", "7..r")
+        query(f"{match_score.rsplit(' ', 1)[0]} m", "m", ("matches",))
+
     async def test_val_completion_uses_exact_single_precision_boundaries(self):
         packet = self.b.AvailableCommandsPacket
         val, relative_value, detail = 0x00100003, 0x00100004, 0x00300000

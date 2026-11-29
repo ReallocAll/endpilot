@@ -141,6 +141,22 @@ or boolean values. Spaces may surround the delimiters. The opening bracket
 can follow the block name directly, and the next token can start immediately
 after the closing bracket. The server validates the states and permissions.
 
+On protocol 2225, `/scoreboard players operation Probe target += Source s`
+can complete the source objective from the current scoreboard objectives.
+The same applies after `=Source` with no space between the operator and the
+source name. In the advertised `execute if/unless score` comparison overload,
+the two target positions accept `@s`, and completion can continue to the source
+objective or the next chain keyword. The comparison operators are
+`=`, `<`, `>`, `<=` and `>=`.
+
+In the advertised `score … matches` overload, a signed 32-bit integer or a
+range such as `7..9`, `..7` or `7..` can precede the next chain keyword.
+Each bound accepts an optional leading minus sign. Spaces can surround `..`. When the upper
+bound is absent, `/execute if score @s target matches 7..r` can return
+`rotated` and `run`, replacing only `r`. A final integer requires a
+separator before the next keyword. These completions also work inside
+`/execute run`. The server evaluates the scores and permissions.
+
 A complete, unquoted `@s` followed by a separator can fill an advertised target
 argument before the position being completed. For example, `/execute as @s r`
 can return `rotated` and `run`, and `/scoreboard players set @s sq_` uses the
