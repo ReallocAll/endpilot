@@ -4,6 +4,7 @@ import asyncio
 from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from decimal import Decimal
 from math import isfinite
 import re
 import secrets
@@ -32,7 +33,12 @@ _LITERAL_PLAYER_NAME = re.compile(r"[A-Za-z0-9_]+(?: +[A-Za-z0-9_]+)*")
 _COMMAND_WORD = re.compile(r"\S+")
 _TARGET_SYMBOLS = (0x00100008, 0x0010000A)
 _INTEGER_SYMBOL = 0x00100001
+_VAL_SYMBOL = 0x00100003
 _INTEGER_ARGUMENT = re.compile(r"-?[0-9]+")
+_DECIMAL_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
+# Binary32 rounding midpoints at zero (2**-150) and at overflow.
+_FLOAT32_ZERO_MIDPOINT = Decimal(f"{5 ** 150}e-150")
+_FLOAT32_OVERFLOW_MIDPOINT = Decimal((1 << 128) - (1 << 103))
 _BARE_ENTITY_SELECTORS = frozenset(("@s", "@p", "@r", "@a", "@e"))
 _SELECTOR_TYPE_FILTER = r"type *= *([a-z0-9_.-]+(?::[a-z0-9_./-]+)?)"
 _SELECTOR_TAG_FILTER = r"tag *= *[A-Za-z0-9_]+"
@@ -41,7 +47,6 @@ _ENTITY_SELECTOR_FILTERS = re.compile(
     rf"|{_SELECTOR_TAG_FILTER}(?: *, *{_SELECTOR_TYPE_FILTER})?) *\]"
 )
 _POSITION_SYMBOLS = (0x00100040, 0x00100041)
-_DECIMAL_COORDINATE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
 _COORDINATE_EXPONENT = re.compile(r"[eE][+-]?[0-9]")
 
 
@@ -69,10 +74,10 @@ class CommandCompletion:
     tokens: tuple[str, ...]
 
 
-# A parameter refers to an enum, target, or three-word position. None also
+# A parameter refers to an enum, target, number, or three-word position. None also
 # accepts a plain literal name where the existing positional grammar supports one.
 type _EnumRef = tuple[str, ...] | int
-type _CompletionRef = _EnumRef | Literal["@s", "entity-selector", "integer", "position"] | None
+type _CompletionRef = _EnumRef | Literal["@s", "entity-selector", "integer", "decimal", "position"] | None
 type _CompletionPrefix = tuple[_CompletionRef, ...]
 type _WordPosition = tuple[int, int]
 
@@ -109,6 +114,8 @@ class _CommandAdvertisement:
             return argument == "@s"
         if ref == "integer":
             return _matches_integer_argument(argument)
+        if ref == "decimal":
+            return _matches_decimal_argument(argument)
         return argument in self.enum_values(ref)
 
     def complete_parameters(
@@ -263,6 +270,8 @@ class _CommandAdvertisement:
 def _parameter_ref(symbol: int, hard_enums: tuple[tuple[str, ...], ...], soft_enum_count: int) -> _CompletionRef:
     if symbol == _INTEGER_SYMBOL:
         return "integer"
+    if symbol == _VAL_SYMBOL:
+        return "decimal"
     if symbol in _TARGET_SYMBOLS:
         return "@s"
     if symbol in _POSITION_SYMBOLS:
@@ -283,6 +292,13 @@ def _matches_integer_argument(argument: str) -> bool:
     digits = argument.removeprefix("-").lstrip("0")
     limit = "2147483648" if argument.startswith("-") else "2147483647"
     return len(digits) < len(limit) or (len(digits) == len(limit) and digits <= limit)
+
+
+def _matches_decimal_argument(argument: str) -> bool:
+    if argument.startswith(".") or _DECIMAL_NUMBER.fullmatch(argument) is None:
+        return False
+    magnitude = Decimal(argument).copy_abs()
+    return magnitude.is_zero() or _FLOAT32_ZERO_MIDPOINT < magnitude < _FLOAT32_OVERFLOW_MIDPOINT
 
 
 def _consume_entity_selector(
@@ -332,7 +348,7 @@ def _consume_position(words: list[str], prefix: str, position: int, offset: int)
             return None
         if marked:
             offset += 1
-        number = _DECIMAL_COORDINATE.match(word, offset)
+        number = _DECIMAL_NUMBER.match(word, offset)
         if number is not None:
             offset = number.end()
         elif not marked or (offset < len(word) and word[offset] in "+-.0123456789"):

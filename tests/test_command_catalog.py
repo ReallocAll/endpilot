@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import FrozenInstanceError
+from decimal import localcontext
 import unittest
 from unittest.mock import patch
 from uuid import UUID
@@ -705,6 +706,45 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/shell run probe g", "g", ())
         query("/shell run test:probe g", "g", ())
         query("/shell run shared g", "g", ("guard",))
+
+    async def test_val_completion_uses_exact_single_precision_boundaries(self):
+        packet = self.b.AvailableCommandsPacket
+        val, relative_value, detail = 0x00100003, 0x00100004, 0x00300000
+        await self.join(packet(
+            enum_values=("legend",),
+            enums=[packet.EnumData(name="Detail", values=(0,))],
+            commands=[
+                packet.CommandData(name="measure", alias_enum=-1, overloads=[self.overload(val, detail)]),
+                packet.CommandData(name="relative", alias_enum=-1, overloads=[self.overload(relative_value, detail)]),
+            ],
+        ))
+
+        def query(text, active, expected):
+            with self.subTest(text=text):
+                sent = list(self.wire.sent)
+                self.assertEqual(self.bot.complete_command(text), expected)
+                self.assertEqual(self.bot.complete_command_with_span(text),
+                                 CommandCompletion(len(text) - len(active), len(text), expected))
+                self.assertEqual(self.wire.sent, sent)
+
+        zero_midpoint_digits = 5 ** 150
+        overflow_midpoint = (1 << 128) - (1 << 103)
+        with localcontext(prec=1, Emin=-3, Emax=3):
+            for word in (
+                "0", "-000.0000", "3", "+.25", "-.25", "1.", "+0.25", "000.25",
+                str(overflow_midpoint - 1), str(-(overflow_midpoint - 1)),
+                f"0.{zero_midpoint_digits + 1:0150d}", f"-0.{zero_midpoint_digits + 1:0150d}",
+            ):
+                query(f"/measure {word} l", "l", ("legend",))
+            for word in (
+                ".25", ".", "-", "+.", "0..25", "1_0", "１", "2.5e-1", "1E2", "NaN", "-inf",
+                '"0.25"', "~0.25", str(overflow_midpoint), str(-overflow_midpoint),
+                f"0.{zero_midpoint_digits:0150d}", f"0.{zero_midpoint_digits - 1:0150d}",
+            ):
+                query(f"/measure {word} l", "l", ())
+            query("/measure +.25", "+.25", ())
+            query("/measure +.25 ", "", ("legend",))
+            query("/relative 0.25 l", "l", ())
 
     async def test_position_parameters_consume_three_complete_words_per_position(self):
         packet = self.b.AvailableCommandsPacket

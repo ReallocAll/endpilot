@@ -69,6 +69,13 @@ optional leading minus, followed by a separator. For example,
 the item name after the slot number. The same applies inside `/execute run`.
 Integer arguments themselves have no generated candidates.
 
+An advertised `Val` accepts a complete ASCII decimal word followed by a
+separator. An optional sign and a trailing decimal point are supported.
+A leading decimal point requires a sign. The value must be zero or round to
+a finite, nonzero single-precision value. For example,
+`/camera @s fade time 0.25 0.5 1.0 c` can return `color`. The same also
+works inside `/execute run`. The server checks permitted camera durations.
+
 When the catalog advertises the standard `/tell` target, the first argument
 also completes ordinary names from the current server player list. The same
 applies to `/w` and `/msg` when they are advertised as aliases of `/tell`.
