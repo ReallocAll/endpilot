@@ -2861,6 +2861,7 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancelled_sneak_input_cannot_open_chest_boat(self):
         b = self.b
         await self.deliver(self.boat(), self.position(), self.main_slot(), self.sneak_pose(False))
+        sent = self.wire.sent.copy()
         started = asyncio.Event()
         original_send = self.bot.packets.send
 
@@ -2874,9 +2875,21 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
             sneaking = self.start(self.bot.set_sneaking(True))
             await asyncio.wait_for(started.wait(), 1)
             await self.cancel(sneaking)
-            with self.assertRaises(TimeoutError):
-                await self.bot.open_entity_container(34, timeout=0.03)
+        self.assertFalse(self.bot.get_control_state("sneak"))
+        with self.assertRaisesRegex(RuntimeError, "^hold sneak to open a chest boat$"):
+            await self.bot.open_entity_container(34, timeout=0.03)
+        self.assertEqual(self.wire.sent, sent)
+
+        tick = await self.bot.set_sneaking(True)
+        self.assertTrue(self.bot.get_control_state("sneak"))
+        frame, = self.wire.sent[len(sent):]
+        self.assertIsInstance(frame, b.PlayerAuthInputPacket)
+        self.assertEqual(frame.client_tick, tick)
+        self.assertIn(b.PlayerAuthInputPacket.InputData.SNEAKING, frame.input_data)
+        with self.assertRaises(TimeoutError):
+            await self.bot.open_entity_container(34, timeout=0.03)
         self.assertEqual(self.clicks(), [])
+        self.assertIsNone(self.bot.open_window)
 
     async def test_chest_boat_rechecks_pose_hand_and_actor_at_the_click_write(self):
         b = self.b
