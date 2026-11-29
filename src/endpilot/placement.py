@@ -46,7 +46,10 @@ _SPAWN_EGGS = {
 }
 # Verified ordinary Survival spawns from a stone top in protocol 2225.
 _STONE_TOP_SPAWN_EGGS_2225 = {
+    "minecraft:allay_spawn_egg": "minecraft:allay",
     "minecraft:armadillo_spawn_egg": "minecraft:armadillo",
+    "minecraft:bat_spawn_egg": "minecraft:bat",
+    "minecraft:bee_spawn_egg": "minecraft:bee",
     "minecraft:bogged_spawn_egg": "minecraft:bogged",
     "minecraft:breeze_spawn_egg": "minecraft:breeze",
     "minecraft:cat_spawn_egg": "minecraft:cat",
@@ -68,6 +71,7 @@ _STONE_TOP_SPAWN_EGGS_2225 = {
     "minecraft:ocelot_spawn_egg": "minecraft:ocelot",
     "minecraft:panda_spawn_egg": "minecraft:panda",
     "minecraft:parched_spawn_egg": "minecraft:parched",
+    "minecraft:parrot_spawn_egg": "minecraft:parrot",
     "minecraft:piglin_brute_spawn_egg": "minecraft:piglin_brute",
     "minecraft:piglin_spawn_egg": "minecraft:piglin",
     "minecraft:pillager_spawn_egg": "minecraft:pillager",

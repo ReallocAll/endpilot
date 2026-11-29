@@ -1213,6 +1213,29 @@ class EntityPlacementTests(_EntityPlacementHarness):
         await self.deliver(self.spawn(-232, position=position, actor_type=actor_type))
         self.assert_entity_placement_completed(await pending, EntitySpawn(-232, 232, actor_type, position))
 
+    async def test_allay_egg_requires_air_in_the_first_cell_and_matches_the_spawn_center(self):
+        x, y, z = SUPPORT
+        upper = (x, y + 2, z)
+        await self.deliver(
+            self.registry_packet("minecraft:allay_spawn_egg"), self.boat_slot(1),
+            self.block(SUPPORT, STONE), self.block(TARGET, STONE), self.block(upper),
+            *(self.block(cell, layer=1) for cell in (SUPPORT, TARGET, upper)),
+        )
+        await self.assert_entity_placement_rejected()
+        await self.deliver(self.block(TARGET))
+
+        pending = await self.arm_entity(surface=STONE, click_height=1.)
+        center = (x + .5, y + 1., z + .5)
+        await self.deliver(
+            self.boat_slot(0),
+            self.spawn(-233, position=(center[0], center[1], center[2] - 1), actor_type="minecraft:allay"),
+            self.spawn(-234, position=center, actor_type="minecraft:bee"),
+        )
+        self.assertFalse(pending.done())
+        self.assertEqual(self.completions, [])
+        await self.deliver(self.spawn(-235, position=center, actor_type="minecraft:allay"))
+        self.assert_entity_placement_completed(await pending, EntitySpawn(-235, 235, "minecraft:allay", center))
+
     async def prepare_wandering_trader_egg(self):
         x, y, z = SUPPORT
         upper = (x, y + 2, z)

@@ -291,13 +291,17 @@ wider mobs beyond the two air cells checked directly above the stone. Use the
 `minecraft:` namespace and append `_spawn_egg` to the following names. These
 eggs spawn the same namespaced actor without the suffix.
 
-`armadillo`, `bogged`, `breeze`, `cat`, `cave_spider`, `chicken`,
+`allay`, `armadillo`, `bat`, `bee`, `bogged`, `breeze`, `cat`, `cave_spider`, `chicken`,
 `copper_golem`, `creeper`, `donkey`, `endermite`, `fox`, `goat`, `hoglin`,
-`horse`, `husk`, `llama`, `mooshroom`, `mule`, `ocelot`, `panda`, `parched`,
+`horse`, `husk`, `llama`, `mooshroom`, `mule`, `ocelot`, `panda`, `parched`, `parrot`,
 `piglin_brute`, `piglin`, `pillager`, `polar_bear`, `rabbit`, `sheep`,
 `silverfish`, `skeleton_horse`, `skeleton`, `sniffer`, `snow_golem`,
 `spider`, `stray`, `trader_llama`, `vindicator`, `witch`, `wolf`, `zoglin`,
 `zombie_horse`, `zombie_pigman`.
+
+For allays, bats, bees, and parrots, the placement result captures the
+initial spawn at the stone top's center. Use entity observations for their
+later positions.
 
 The stone-top catalog also includes `minecraft:evoker_spawn_egg`, which
 spawns `minecraft:evocation_illager`, and `minecraft:zombie_villager_spawn_egg`,
