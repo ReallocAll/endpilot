@@ -3180,6 +3180,41 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((plan.status, plan.nodes), ("found", (source, landing, goal)))
                 self.assertEqual(self.stream.sent, [])
 
+    async def test_singleton_composed_foot_goal_descends_then_turns(self):
+        self.prepare_descent()
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        source, landing, destination = (0, 100, 0), (1, 99, 0), (1, 99, 1)
+        for cell in ((0, 99, 0), (1, 98, 0)):
+            self.set_block(cell, 3727763636)  # grass block
+        self.set_block((1, 98, 1), self.STONE)
+        for y in range(99, 102):
+            self.set_block((2, y, 0), self.STONE)
+        self.correct_position(0.5, 101.62, 0.5, on_ground=True, tick=0)
+        goal = AllGoal((AnyGoal((FootGoal(destination),)),))
+        rules = NavigationRules(3, 2)
+        plan = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((plan.status, plan.nodes), ("found", (source, landing, destination)))
+        self.assertIs(plan.goal, goal)
+
+        grounded = False
+
+        def settle_landing():
+            nonlocal grounded
+            frame = self.stream.sent[-1]
+            if not grounded and frame.pos.x > 1.31 and frame.move.x == frame.move.y == 0:
+                grounded = True
+                self.correct_position(1.40, 100.62, 0.5, on_ground=True, tick=frame.client_tick)
+
+        self.stream.on_send = settle_landing
+        events = []
+        result = await self.bot.navigate(goal, rules=rules, on_event=events.append)
+        self.assertTrue(grounded)
+        self.assertEqual((result.status, result.stand_position), ("reached", destination))
+        self.assertTrue(any(event.kind == "transition_completed" for event in events))
+        self.assertTrue(all(event.goal is goal for event in events))
+        self.assert_released()
+
     async def test_descent_allows_observed_fern_only_in_the_runout(self):
         self.prepare_descent()
         landing, runout = (1, 99, 0), (2, 99, 0)

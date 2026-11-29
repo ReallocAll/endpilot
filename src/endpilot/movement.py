@@ -25,6 +25,13 @@ from .navigation import (
 from .player_state import PlayerState, movement_speed_attribute, swimming_metadata
 
 
+def _foot_descent_goal(goal: NavigationGoal) -> FootGoal | None:
+    # A singleton composition has the same destination as its child.
+    while isinstance(goal, (AllGoal, AnyGoal)) and len(goal.goals) == 1:
+        goal = goal.goals[0]
+    return goal if isinstance(goal, FootGoal) else None
+
+
 _HORIZONTAL_STEPS = ((0, 1), (1, 0), (0, -1), (-1, 0))
 _GROUND_FRICTION = 0.546
 _GROUND_ACCELERATION = 0.16277136 / _GROUND_FRICTION**3
@@ -2420,7 +2427,7 @@ class Movement:
         graph = _StandingGraph(blocks, start, rules, allow_vertical=not (self._sprint_key or self._sneaking),
                                allow_gap=calibrated, allow_stone_ledge_drop=calibrated, allow_ladder=calibrated,
                                allow_lower_slab_lane=calibrated,
-                               allow_short_descent=calibrated and isinstance(goal, FootGoal),
+                               allow_short_descent=calibrated and _foot_descent_goal(goal) is not None,
                                allow_door=calibrated and isinstance(goal, (FootGoal, BlockInteractionGoal)),
                                allow_water=calibrated and rules.allow_swimming and self._water_ready(),
                                grass_path_walking=grass_path_walking, carpet_walking=carpets)
@@ -2583,10 +2590,11 @@ class Movement:
                              near_anchor=None, near_clearance=None, follow_wake: asyncio.Event | None = None,
                              grass_path_walking=None):
         calibrated = not legacy and self._standard_ground_motion(blocks)
+        foot_descent_goal = _foot_descent_goal(goal)
         graph = _StandingGraph(blocks, start, rules, allow_vertical=not (self._sprint_key or self._sneaking),
                                allow_gap=calibrated, allow_stone_ledge_drop=calibrated, allow_ladder=calibrated,
                                allow_lower_slab_lane=calibrated,
-                               allow_short_descent=calibrated and isinstance(goal, FootGoal),
+                               allow_short_descent=calibrated and foot_descent_goal is not None,
                                allow_door=calibrated and isinstance(goal, (FootGoal, BlockInteractionGoal)),
                                allow_water=calibrated and rules.allow_swimming and self._water_ready(),
                                grass_path_walking=grass_path_walking,
@@ -2883,8 +2891,8 @@ class Movement:
             buffer = _runout(source, landing)
             short = blocks._descent_landing(buffer, runout=True) is not True
             x, _, z = self._input_position
-            direct_stop = not short and (isinstance(goal, FootGoal)
-                      and goal.position == landing and at_center(source, x, z)
+            direct_stop = not short and (foot_descent_goal is not None
+                      and foot_descent_goal.position == landing and at_center(source, x, z)
                       and self._observed_ground is not False
                       and self._standard_ground_motion(blocks)
                       and blocks._short_descent(source, landing, buffer) is True)
