@@ -73,6 +73,9 @@ or personal ender chest, or in an ordinary double chest with 54 slots.
 For a double chest, the SDK must observe both halves and their pairing
 before the window opens. For an ender chest, the SDK must observe the
 block before opening and receive the complete 27-slot contents.
+On protocol 2225, the two ranges can also be in the complete cargo layout
+of the same tracked chested llama. Use slots `1` through the last reported
+slot. Slot `0` is reserved for the carpet.
 Use `await bot.wait_for_container_slots()` after opening the window. The
 helper fills compatible stacks before using observed empty slots and can
 move items across multiple stacks. Check `confirmed_count` and
@@ -352,10 +355,10 @@ On protocol 2225, a chested llama with a complete observed layout also
 supports `take_from_container(cargo_slot, player_slot, amount)` and
 `put_into_container(player_slot, cargo_slot, amount)` at slots `1` through
 the last reported slot. Use an observed empty destination or one with the
-same item type. The server decides how many items it can move. Range
-transfers use those cargo slots and leave the carpet equipped. If the
-reported llama state or the window layout changes, open a fresh window
-before transferring.
+same item type. The server decides how many items it can move. Use
+`transfer_container_range()` to move items between two disjoint ranges of
+that llama's cargo in the same window. If the reported llama state or the
+window layout changes, open a fresh window before transferring.
 
 ## Unequip armor
 

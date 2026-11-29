@@ -240,6 +240,46 @@ def _same_slot(before, current):
     return before is current or (_same_stack(before, current) and before.stack_size == current.stack_size)
 
 
+def _confirmed_animal_move(source, destination, receipts, amount, observed_slots):
+    source_receipt, destination_receipt = receipts
+    if source_receipt is None or destination_receipt is None:
+        return None
+    moved = source.stack_size - source_receipt.amount
+    if not 1 <= moved <= amount or destination_receipt.amount - destination.stack_size != moved:
+        return None
+
+    source_id = int(source.net_id_variant)
+    destination_id = int(destination_receipt.item_stack_net_id.raw_id)
+    if source_receipt.amount and int(source_receipt.item_stack_net_id.raw_id) != source_id:
+        return None
+    if destination.id:
+        if destination_id != destination.net_id_variant:
+            return None
+    elif source_receipt.amount:
+        # A split must introduce a distinct ID for the newly occupied slot.
+        if destination_id == source_id or any(
+            item is not None and item.id and item.net_id_variant == destination_id
+            for slots, endpoints in observed_slots for index, item in slots.items() if index not in endpoints
+        ):
+            return None
+    elif destination_id != source_id:
+        return None
+
+    for receipt, item in ((source_receipt, source), (destination_receipt, destination if destination.id else source)):
+        if not receipt.amount:
+            continue
+        if receipt.durability_correction:
+            return None
+        name = receipt.custom_name.unredacted_string
+        if name:
+            try:
+                if _custom_name(read_item_user_data(item.user_data_buffer)) != name:
+                    return None
+            except ValueError:
+                return None
+    return moved
+
+
 def _validate_anvil_name(new_name: str | None) -> None:
     if new_name is not None and (not isinstance(new_name, str) or not new_name):
         raise ValueError("new_name must be a nonempty string or None")
@@ -2325,52 +2365,12 @@ class Containers:
             if current or self.inventory.slots.get(player_slot) is original_player:
                 self.inventory._unconfirmed_transfer_slots.add(player_slot)
 
-        def confirmed_animal_move(receipts):
-            if any(receipt is None for receipt in receipts):
-                return None
-            source_receipt, destination_receipt = receipts[::-1] if into_container else receipts
-            destination = original_chest if into_container else original_player
-            moved = source.stack_size - source_receipt.amount
-            if not 1 <= moved <= amount or destination_receipt.amount - destination.stack_size != moved:
-                return None
-
-            source_id = int(source.net_id_variant)
-            destination_id = int(destination_receipt.item_stack_net_id.raw_id)
-            if source_receipt.amount and int(source_receipt.item_stack_net_id.raw_id) != source_id:
-                return None
-            if destination.id:
-                if destination_id != destination.net_id_variant:
-                    return None
-            elif source_receipt.amount:
-                # A split must introduce a distinct ID for the newly occupied slot.
-                if destination_id == source_id or any(
-                    item is not None and item.id and item.net_id_variant == destination_id
-                    for slots, index in ((self._slots, chest_slot), (self.inventory.slots, player_slot))
-                    for slot, item in slots.items() if slot != index
-                ):
-                    return None
-            elif destination_id != source_id:
-                return None
-
-            for receipt, item in ((source_receipt, source), (destination_receipt, destination if destination.id else source)):
-                if not receipt.amount:
-                    continue
-                if receipt.durability_correction:
-                    return None
-                name = receipt.custom_name.unredacted_string
-                if name:
-                    try:
-                        if _custom_name(read_item_user_data(item.user_data_buffer)) != name:
-                            return None
-                    except ValueError:
-                        return None
-            return moved
-
         def apply_equipment(response):
             if response.result.name != "SUCCESS":
                 return
 
-            current_player = self.inventory.slots.get(player_slot)
+            player_slots = self.inventory.slots
+            current_player = player_slots.get(player_slot)
             if not window_is_current() or not equipment_layout_is_known():
                 # A submitted success can change the player slot even when the
                 # response omits that correction. Preserve any newer observation.
@@ -2382,7 +2382,11 @@ class Containers:
             if exact_animal:
                 receipts = (_exchange_receipt(response, (container_name,), chest_slot),
                             _exchange_receipt(response, (player_name,), player_slot))
-                moved = confirmed_animal_move(receipts)
+                moved = _confirmed_animal_move(
+                    source, original_chest if into_container else original_player,
+                    receipts[::-1] if into_container else receipts, amount,
+                    ((self._slots, (chest_slot,)), (player_slots, (player_slot,))),
+                )
                 confirmed = moved is not None and (
                     cargo or equipment_source_name(source) == original_equipment_item_name
                 )
@@ -2716,13 +2720,19 @@ class Containers:
                 )))
 
     async def _move_within_container(self, window, source, destination, amount, *, domain, timeout, expected,
-                                     window_is_current, on_submitted, on_confirmed):
+                                     window_is_current, on_submitted, on_confirmed, llama=None):
         indices = source, destination
         originals = dict(zip(indices, expected, strict=True))
-        anchor = self._block_transfer_endpoint(source, domain=domain)
-        endpoints = frozenset((anchor, self._block_transfer_endpoint(destination, domain=domain)))
-        if None in endpoints:
-            raise _InventoryMoveNotSubmitted("window_changed")
+        if llama is None:
+            anchor, target_endpoint = (self._block_transfer_endpoint(index, domain=domain) for index in indices)
+            endpoints = (anchor, target_endpoint)
+            if None in endpoints:
+                raise _InventoryMoveNotSubmitted("window_changed")
+        else:
+            endpoints = tuple((llama.instance, index) for index in indices)
+            if originals[source].net_id_variant == originals[destination].net_id_variant:
+                raise _InventoryMoveNotSubmitted("unobserved")
+        indexed_endpoints = dict(zip(endpoints, indices, strict=True))
         slot_count = self._window_slot_count
         halves = self._window_chest_halves if slot_count == 54 else None
         inventory = self.inventory
@@ -2754,19 +2764,33 @@ class Containers:
             if any(pending is not own for pending in inventory._requests_for_endpoints(endpoints)):
                 raise _InventoryMoveNotSubmitted("unconfirmed")
             # A replaced descriptor is a newer observation even when its values repeat.
-            if any(not self._can_plan_container_slot(index) or self._slots.get(index) is not originals[index]
-                   for index in indices):
+            if any(self._slots.get(index) is not originals[index] or (
+                not self._can_plan_container_slot(index) if llama is None
+                else self._transfer_slot_is_unconfirmed(index, None)
+            ) for index in indices):
                 raise _InventoryMoveNotSubmitted("unobserved")
             on_submitted(own.reply)
 
+        def mark_llama_slots_unconfirmed():
+            # A repeated pre-move descriptor does not resolve a possible write.
+            self._unconfirmed_transfer_slots.update(
+                index for index in indices if _same_slot(self._slots.get(index), originals[index])
+            )
+
         def mark_conflict():
             nonlocal conflicted
+            if llama is not None:
+                pending = inventory._pending_requests.get(request_id)
+                if pending is not None and not pending.submitted:
+                    return
+                if window_is_current():
+                    mark_llama_slots_unconfirmed()
             conflicted = True
 
         def observe(endpoint, item):
             if not window_is_current():
                 return
-            index = endpoint.slot
+            index = indexed_endpoints[endpoint]
             if index in observations and not _same_slot(observations[index], item):
                 mark_conflict()
             if not _same_slot(originals[index], item):
@@ -2775,31 +2799,47 @@ class Containers:
         def apply(response):
             if response.result.name != "SUCCESS":
                 return
-            receipts = {}
-            for group in response.containers or ():
-                container = group.full_container_name
-                if container.name == address.name and container.dynamic_id is None:
-                    for slot in group.slots:
-                        if 0 <= slot.slot < slot_count:
-                            receipts.setdefault(slot.slot, []).append(slot)
-            corrections = {index: entries[0] for index, entries in receipts.items()
-                           if len(entries) == 1 and entries[0].requested_slot == index}
-            own = inventory._pending_requests[request_id]
-            if not window_is_current():
-                for index in corrections.keys() - originals.keys():
-                    self._mark_late_container_overlap(anchor, index, halves=halves, except_request=own)
-                return
+            if llama is not None:
+                if not window_is_current():
+                    return
+                corrections = {index: _exchange_receipt(response, (domain,), index) for index in indices}
+            else:
+                receipts = {}
+                for group in response.containers or ():
+                    container = group.full_container_name
+                    if container.name == address.name and container.dynamic_id is None:
+                        for slot in group.slots:
+                            if 0 <= slot.slot < slot_count:
+                                receipts.setdefault(slot.slot, []).append(slot)
+                corrections = {index: entries[0] for index, entries in receipts.items()
+                               if len(entries) == 1 and entries[0].requested_slot == index}
+                own = inventory._pending_requests[request_id]
+                if not window_is_current():
+                    for index in corrections.keys() - originals.keys():
+                        self._mark_late_container_overlap(anchor, index, halves=halves, except_request=own)
+                    return
             current = {index: self._slots.get(index) for index in indices}
             before = {} if self._slot_observers else None
 
             def apply_endpoints():
-                source_reply, destination_reply = map(corrections.get, indices)
-                if conflicted or any(slot is None or (
-                    slot.amount and (slot.item_stack_net_id is None or not slot.item_stack_net_id.raw_id)
-                ) for slot in (source_reply, destination_reply)):
+                if conflicted:
                     return None
-                moved = originals[source].stack_size - source_reply.amount
-                if not 0 < moved <= amount or moved != destination_reply.amount - originals[destination].stack_size:
+                receipts = tuple(map(corrections.get, indices))
+                if llama is not None:
+                    moved = _confirmed_animal_move(
+                        originals[source], originals[destination], receipts, amount,
+                        ((self._slots, indices), (inventory.slots, ())),
+                    )
+                elif any(slot is None or (
+                    slot.amount and (slot.item_stack_net_id is None or not slot.item_stack_net_id.raw_id)
+                ) for slot in receipts):
+                    return None
+                else:
+                    source_reply, destination_reply = receipts
+                    moved = originals[source].stack_size - source_reply.amount
+                    if not 0 < moved <= amount or moved != destination_reply.amount - originals[destination].stack_size:
+                        return None
+                if moved is None:
                     return None
                 corrected = {index: _response_item(b, originals[index], originals[source], corrections[index])
                              for index in indices}
@@ -2814,26 +2854,30 @@ class Containers:
             moved = apply_endpoints()
             if moved is not None:
                 on_confirmed(moved)
+            elif llama is not None:
+                mark_llama_slots_unconfirmed()
             else:
-                for endpoint in endpoints:
-                    if current[endpoint.slot] is originals[endpoint.slot]:
-                        self._mark_transfer_slot_unconfirmed(endpoint.slot, endpoint, window_current=True)
+                for endpoint, index in indexed_endpoints.items():
+                    if current[index] is originals[index]:
+                        self._mark_transfer_slot_unconfirmed(index, endpoint, window_current=True)
 
             # Unrelated corrections can resolve a known stack, but do not
             # establish that another pending request moved it.
-            for index, slot in corrections.items():
-                if index in originals:
-                    continue
-                observed = self._slots.get(index)
-                updated = None
-                if not slot.amount or (observed is not None and observed.net_id_variant):
-                    updated = _correct_observed_item(b, observed, slot)
-                self._write_window_correction(index, updated, before, additional_to=own)
+            if llama is None:
+                for index, slot in corrections.items():
+                    if index in originals:
+                        continue
+                    observed = self._slots.get(index)
+                    updated = None
+                    if not slot.amount or (observed is not None and observed.net_id_variant):
+                        updated = _correct_observed_item(b, observed, slot)
+                    self._write_window_correction(index, updated, before, additional_to=own)
             self._notify_slot_changes(window, before)
 
         return await inventory._request_item_stack(
-            request, apply, timeout=timeout, _endpoints=endpoints, _range_step=True,
+            request, apply, timeout=timeout, _endpoints=frozenset(endpoints), _range_step=True,
             _on_unconfirmed=mark_conflict, _on_slot_observed=observe, _at_write=at_write,
+            _exclusive_exchange=llama is not None,
         )
 
     def close(self) -> None:

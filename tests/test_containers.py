@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 
 from bedrock_protocol import nbt
 
-from endpilot import Bot, transfer_item, transfer_range
+from endpilot import Bot, transfer_container_range, transfer_item, transfer_range
 from endpilot.block_data import _catalog
 from endpilot.blocks import BlockObservation
 from endpilot.containers import Containers, ContainerWindow
@@ -972,6 +972,225 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
         all_cargo = await transfer_item(self.bot, direction="take", item="minecraft:blue_carpet", count=1)
         self.assertEqual((all_cargo.confirmed_count, all_cargo.stop_reason, all_cargo.steps), (0, "source_exhausted", ()))
         self.assertEqual(self.wire.sent, sent)
+
+    def reorder_llama(self, source=range(1, 2), destination=range(3, 4), *, count=3, match=None):
+        return transfer_container_range(self.bot, item="minecraft:paper", count=count, source_slots=source,
+                                        destination_slots=destination, match=match, timeout=2)
+
+    async def test_llama_same_window_range_fills_stacks_then_splits_without_writing_other_slots(self):
+        cargo, main = "LEVEL_ENTITY_CONTAINER", "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
+        await self.prepare_llama(self.llama(chested=True))
+        await self.open_llama(self.storage_content(7, (1, 7, 31), (2, 8, 32), (4, 63, 34), (6, 2, 36)))
+        await self.deliver(self.main_slot(1, self.storage_item(3, 41)), self.main_slot(3, self.storage_item(2, 42)),
+                           self.b.InventorySlotPacket(inventory_id=2, slot=0, item=self.carpet(net=51)))
+        untouched = {index: self.bot.container_slots[index] for index in (0, 2, 5, 6)}
+        player = dict(self.bot.inventory_slots)
+        move, first = await self.submit_stack(self.reorder_llama(destination=range(3, 6), count=5))
+        next_request = self.start(self.submit_stack(None))
+        await self.reply_stack(first, (cargo, 1, 6, 31), (cargo, 4, 64, 34))
+        _, second = await next_request
+        next_request = self.start(self.submit_stack(None))
+        await self.reply_stack(second, (cargo, 1, 3, 31), (cargo, 3, 3, 43))
+        _, third = await next_request
+        await self.reply_stack(third, (cargo, 1, 2, 31), (cargo, 3, 4, 43),
+                               (cargo, 0, 0, 0), (cargo, 6, 0, 0), (main, 3, 0, 0))
+
+        result = await move
+        self.assertEqual([(step.source_slot, step.destination_slot, step.requested, step.confirmed)
+                          for step in result.steps], [(1, 4, 1, 1), (1, 3, 4, 3), (1, 3, 1, 1)])
+        self.assertEqual((result.confirmed_count, result.stop_reason), (5, "complete"))
+        for request in (first, second, third):
+            action, = request.actions
+            self.assertEqual(type(action).__name__, "PlaceActionData")
+            self.assertEqual([(int(end.full_container_name.name), end.full_container_name.dynamic_id)
+                              for end in (action.source, action.destination)], [(7, None), (7, None)])
+        self.assertEqual(self.bot.inventory_slots, player)
+        self.assertTrue(all(self.bot.container_slots[index] is item for index, item in untouched.items()))
+
+    async def test_llama_same_window_move_requires_complete_current_cargo_ranges(self):
+        await self.prepare_llama(self.llama(strength=1, chested=True))
+        await self.open_llama(None)
+        sent = list(self.wire.sent)
+        self.assertEqual((await self.reorder_llama()).stop_reason, "unobserved")
+        await self.deliver(self.storage_content(4, (1, 7, 31), (3, 4, 33)))
+        for source, destination in ((range(0, 2), range(3, 4)), (range(1, 2), range(0, 1)),
+                                    (range(1, 2), range(3, 5))):
+            with self.assertRaisesRegex(ValueError, "half-open range"):
+                await self.reorder_llama(source, destination)
+        self.assertEqual((await self.reorder_llama(match=lambda _: False)).stop_reason, "source_exhausted")
+        await self.deliver(self.storage_content(3), self.storage_content(4, (1, 7, 31), (3, 4, 33)))
+        self.assertEqual((await self.reorder_llama()).stop_reason, "unobserved")
+        self.assertEqual(self.wire.sent, sent)
+
+    async def test_llama_same_window_checks_chest_at_transport_write(self):
+        await self.prepare_llama(self.llama(strength=1, chested=True))
+        contents = self.storage_content(4, (1, 7, 31), (3, 4, 33))
+        await self.open_llama(contents)
+        sent = list(self.wire.sent)
+        send = self.bot.packets.send
+
+        async def change_chest(packet, **options):
+            if isinstance(packet, self.b.ItemStackRequestPacket):
+                await self.deliver(self.llama_metadata(chested=False), self.llama_metadata(chested=True), contents)
+            return await send(packet, **options)
+
+        with patch.object(self.bot.packets, "send", change_chest):
+            result = await self.reorder_llama()
+        self.assertEqual((result.stop_reason, result.confirmed_count, result.steps), ("window_changed", 0, ()))
+        self.assertEqual(self.wire.sent, sent)
+        self.assertEqual((await self.reorder_llama()).stop_reason, "unobserved")
+
+    async def test_llama_same_window_late_receipt_cannot_write_after_chest_actor_or_window_change(self):
+        cargo = "LEVEL_ENTITY_CONTAINER"
+        b = self.b
+        await self.prepare_llama(self.llama(strength=1, chested=True))
+        contents = self.storage_content(4, (1, 7, 31), (3, 4, 33))
+        replacement = self.storage_content(4, (1, 8, 51), (3, 5, 53))
+        for change in ("chest", "actor", "window"):
+            with self.subTest(change=change):
+                window = await self.open_llama(contents)
+                move, request = await self.submit_stack(self.reorder_llama())
+                if change == "chest":
+                    await self.deliver(self.llama_metadata(chested=False), self.llama_metadata(chested=True), replacement)
+                elif change == "actor":
+                    await self.deliver(b.RemoveActorPacket(entity_id=-208), self.llama(strength=1, chested=True), replacement)
+                else:
+                    await self.deliver(self.horse_closed())
+                    reopened = await self.open_llama(replacement)
+                    self.assertEqual(reopened, window)
+                    self.assertIsNot(reopened, window)
+                await self.reply_stack(request, (cargo, 1, 4, 31), (cargo, 3, 7, 33))
+                result = await move
+                self.assertEqual((result.stop_reason, result.confirmed_count), ("window_changed", 0))
+                self.assertEqual([(item.stack_size, item.net_id_variant) for item in
+                                  (self.bot.container_slots[1], self.bot.container_slots[3])], [(8, 51), (5, 53)])
+                await self.deliver(self.horse_closed())
+
+    async def test_llama_same_window_move_requires_valid_response_at_both_cargo_slots(self):
+        cargo, main = "LEVEL_ENTITY_CONTAINER", "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER"
+        await self.prepare_llama(self.llama(strength=1, chested=True))
+        contents = self.storage_content(4, (1, 7, 31), (3, 4, 33))
+        await self.open_llama(contents)
+        await self.deliver(self.main_slot(3, self.storage_item(1, 43)))
+        for corrections in (((cargo, 1, 4, 31), (main, 3, 7, 33)),
+                            ((cargo, 1, 4, 31), (cargo, 3, 7, 31)),
+                            ((cargo, 1, 4, 31), (cargo, 3, 7, 33), (cargo, 3, 7, 33))):
+            await self.deliver(contents)
+            move, request = await self.submit_stack(self.reorder_llama())
+            await self.deliver(contents)
+            await self.reply_stack(request, *corrections)
+            result = await move
+            self.assertEqual((result.stop_reason, result.confirmed_count), ("unconfirmed", 0))
+            self.assertEqual([self.bot.container_slots[index].stack_size for index in (1, 3)], [7, 4])
+            self.assertEqual(self.bot.inventory_slots[3].net_id_variant, 43)
+            sent = list(self.wire.sent)
+            self.assertEqual((await self.reorder_llama()).stop_reason, "unobserved")
+            self.assertEqual(self.wire.sent, sent)
+
+    async def test_llama_same_window_receipt_quarantines_repeated_old_merge_and_whole_move_slots(self):
+        cargo = "LEVEL_ENTITY_CONTAINER"
+        await self.prepare_llama(self.llama(strength=1, chested=True))
+        await self.deliver(self.main_slot(9))
+        for initial_count, moved, source_after, target_net, cancellation in (
+            (4, 3, 4, 33, False), (0, 7, 0, 31, False), (4, 3, 4, 33, True),
+        ):
+            with self.subTest(destination=initial_count, cancelled=cancellation):
+                filled = ((3, initial_count, 33),) if initial_count else ()
+                contents = self.storage_content(4, (1, 7, 31), (2, 1, 32), *filled)
+                await self.open_llama(contents)
+                initial = self.bot.container_slots
+                move, request = await self.submit_stack(self.reorder_llama(count=moved))
+                if cancellation:
+                    move.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await move
+                await self.deliver(contents)
+                self.assertIsNot(self.bot.container_slots[1], initial[1])
+                self.assertIsNot(self.bot.container_slots[3], initial[3])
+                await self.reply_stack(request, (cargo, 1, source_after, 31 if source_after else 0),
+                                       (cargo, 3, initial_count + moved, target_net))
+                if not cancellation:
+                    result = await move
+                    self.assertEqual((result.stop_reason, result.confirmed_count), ("unconfirmed", 0))
+                sent = list(self.wire.sent)
+                self.assertEqual((await asyncio.wait_for(self.reorder_llama(count=7), .2)).stop_reason, "unobserved")
+                self.assertEqual((await asyncio.wait_for(self.reorder_llama(source=range(2, 3)), .2)).stop_reason,
+                                 "unobserved")
+                with self.assertRaisesRegex(RuntimeError, "fresh server observation"):
+                    await self.bot.take_from_container(1, 9)
+                self.assertEqual(self.wire.sent, sent)
+
+                source = ((1, source_after, 31),) if source_after else ()
+                await self.deliver(self.storage_content(4, (2, 1, 32), (3, initial_count + moved, target_net), *source))
+                recovered, request = await self.submit_stack(self.reorder_llama(range(3, 4), range(1, 2), count=1))
+                await self.reply_stack(request, (cargo, 3, initial_count + moved - 1, target_net),
+                                       (cargo, 1, source_after + 1, 31 if source_after else 51))
+                self.assertEqual((await recovered).confirmed_count, 1)
+                self.assertEqual((self.bot.container_slots[2].stack_size, self.bot.container_slots[2].net_id_variant), (1, 32))
+                await self.deliver(self.horse_closed())
+
+    async def test_llama_same_window_uncertainty_does_not_poison_a_corroborated_endpoint(self):
+        cargo = "LEVEL_ENTITY_CONTAINER"
+        await self.prepare_llama(self.llama(strength=1, chested=True))
+        await self.open_llama(self.storage_content(4, (1, 7, 31), (3, 4, 33)))
+        move, request = await self.submit_stack(self.reorder_llama())
+        await self.deliver(self.storage_content(4, (1, 7, 31), (3, 7, 33)))
+        await self.reply_stack(request, (cargo, 1, 4, 31), (cargo, 3, 7, 33))
+        result = await move
+        self.assertEqual((result.stop_reason, result.confirmed_count), ("unconfirmed", 0))
+        sent = list(self.wire.sent)
+        self.assertEqual((await asyncio.wait_for(self.reorder_llama(), .2)).stop_reason, "unobserved")
+        self.assertEqual(self.wire.sent, sent)
+        trusted, request = await self.submit_stack(self.reorder_llama(range(3, 4), range(2, 3)))
+        await self.reply_stack(request, (cargo, 3, 4, 33), (cargo, 2, 3, 32))
+        self.assertEqual((await trusted).confirmed_count, 3)
+        self.assertEqual(self.bot.container_slots[1].stack_size, 7)
+
+    async def test_llama_same_window_uncertain_write_quarantines_repeated_old_slots(self):
+        await self.prepare_llama(self.llama(strength=1, chested=True))
+        contents = self.storage_content(4, (1, 7, 31), (3, 4, 33))
+        await self.open_llama(contents)
+        send = self.wire.send
+
+        async def fail_after_write(batch):
+            await send(batch)
+            if isinstance(self.wire.sent[-1], self.b.ItemStackRequestPacket):
+                await self.deliver(contents)
+                raise OSError("transport failed after the item request was written")
+
+        with patch.object(self.wire, "send", fail_after_write):
+            with self.assertRaisesRegex(OSError, "failed after"):
+                await self.reorder_llama()
+        sent = list(self.wire.sent)
+        self.assertEqual((await asyncio.wait_for(self.reorder_llama(), .2)).stop_reason, "unobserved")
+        self.assertEqual(self.wire.sent, sent)
+
+    async def test_cancelled_llama_reorder_reserves_its_cargo_slots_and_preserves_a_newer_observation(self):
+        cargo = "LEVEL_ENTITY_CONTAINER"
+        await self.prepare_llama(self.llama(strength=1, chested=True))
+        window = await self.open_llama(self.storage_content(4, (1, 7, 31), (3, 4, 33)))
+        await self.deliver(self.main_slot(1))
+        move, request = await self.submit_stack(self.reorder_llama())
+        move.cancel()
+        with self.assertRaises(asyncio.CancelledError) as stopped:
+            await move
+        progress = stopped.exception.transfer_progress
+        step, = progress.steps
+        self.assertEqual((progress.stop_reason, progress.confirmed_count, step.request_id),
+                         ("cancelled", 0, request.client_request_id.raw_id))
+        sent = list(self.wire.sent)
+        self.assertEqual((await self.reorder_llama()).stop_reason, "unconfirmed")
+        with self.assertRaisesRegex(RuntimeError, "pending item request"):
+            await self.bot.take_from_container(1, 1)
+        self.assertEqual(self.wire.sent, sent)
+
+        await self.deliver(self.storage_content(4, (1, 8, 51), (3, 5, 53)))
+        await self.reply_stack(request, (cargo, 1, 4, 31), (cargo, 3, 7, 33))
+        self.assertIs(self.bot.open_window, window)
+        self.assertEqual([self.bot.container_slots[index].net_id_variant for index in (1, 3)], [51, 53])
+        current, request = await self.submit_stack(self.reorder_llama())
+        await self.reply_stack(request, (cargo, 1, 5, 51), (cargo, 3, 8, 53))
+        self.assertEqual((await current).confirmed_count, 3)
 
     async def test_llama_pending_receipt_cannot_write_after_strength_chest_or_actor_changes(self):
         b = self.b
