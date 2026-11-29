@@ -56,6 +56,23 @@ explicit ID on an unverified palette has `None` for both even when the name
 and properties are available. These are static state values. Ambient light,
 sky light and propagation through the current world are separate.
 
+## Calculate block light at an observed position
+
+`bot.block_light((x, y, z))` calculates the settled block light from current
+terrain observations in the joined dimension. Use integer block coordinates.
+Both layers at the target must be observed air. The result is an integer from
+`0` to `14` when the available terrain determines it, or `None` when unknown.
+The query is synchronous and sends no packets.
+
+The calculation uses the verified protocol 2225 vanilla palette. It recognizes
+air, stone and glowstone with an empty extra layer. Stone blocks propagation,
+and glowstone emits light that loses one level per step through air. The
+strongest contribution wins. Other block states and missing layer observations
+are unknown. If a reachable unknown cell could contribute more light than the
+best known source, the result is `None`. A later query uses the terrain then
+in the cache. This calculates block light only. Sky light and live server
+lighting samples are separate.
+
 ## Read observed block collision boxes
 
 `bot.observed_block_collision_boxes((x, y, z), layer=0)` reads the cached

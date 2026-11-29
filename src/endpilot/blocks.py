@@ -1065,6 +1065,52 @@ class Blocks:
         properties = _vanilla_state_properties(state.name, runtime_id, hashed=self.hashed_runtime_ids)
         return state.name, properties
 
+    def _block_light_material(self, position: tuple[int, int, int]) -> str | None:
+        primary = self.observed_block(position)
+        if primary is None:
+            return None
+        extra = self.observed_block(position, layer=1)
+        if extra is None or extra.is_air is not True:
+            return None
+        if primary.is_air is True:
+            return "minecraft:air"
+        state = self._vanilla_state(primary.runtime_id)
+        return state.name if state is not None and state.name in ("minecraft:stone", "minecraft:glowstone") else None
+
+    def block_light(self, position: tuple[int, int, int]) -> int | None:
+        if (self._closed or self._protocol != 2225 or self._custom_blocks
+                or not isinstance(position, tuple) or len(position) != 3
+                or any(type(axis) is not int for axis in position)
+                or self._block_light_material(position) != "minecraft:air"):
+            return None
+
+        frontier = [position]
+        seen = {position}
+        for level in range(14, 0, -1):
+            next_frontier = []
+            unknown = False
+            for x, y, z in frontier:
+                for dx, dy, dz in FACE_OFFSETS.values():
+                    neighbor = (x + dx, y + dy, z + dz)
+                    if neighbor in seen:
+                        continue
+                    seen.add(neighbor)
+                    material = self._block_light_material(neighbor)
+                    if material == "minecraft:glowstone":
+                        # A nearer unknown would already have ended the search.
+                        # A source here attains this layer's upper bound.
+                        return level
+                    if material == "minecraft:air":
+                        next_frontier.append(neighbor)
+                    elif material is None:
+                        unknown = True
+            if unknown:
+                return None
+            if not next_frontier:
+                break
+            frontier = next_frontier
+        return 0
+
     def observed_block_collision_boxes(
         self, position: tuple[int, int, int], *, layer: int = 0,
     ) -> BlockCollisionBoxes | None:

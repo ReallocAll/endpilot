@@ -1556,6 +1556,13 @@ class Bot:
             return None
         return blocks.block_state_by_id(runtime_id)
 
+    def block_light(self, position: tuple[int, int, int]) -> int | None:
+        """Calculate settled block light at an observed air cell in the current dimension."""
+        blocks = self._blocks
+        if blocks is None or self._session_end_state is None or self.session_end is not None:
+            return None
+        return blocks.block_light(position)
+
     async def terrain_column(self, column: tuple[int, int]) -> TerrainColumnSnapshot | None:
         """Read current and stored block layers for a column in the active dimension.
 
