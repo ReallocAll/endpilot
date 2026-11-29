@@ -78,7 +78,8 @@ from .login import (
     _await_join_cleanup, _close_after_failed_join, _validate_join,
 )
 from .movement import (
-    BlockApproach, FlightResult, ForwardInput, Movement, MovementState, PositionObservation, PredictedLanding, _Control,
+    BlockApproach, FlightResult, ForwardInput, Movement, MovementState, PositionObservation, PredictedLanding,
+    PredictionStep, _Control,
 )
 from .navigation import NavigationEvent, NavigationGoal, NavigationPlan, NavigationResult, NavigationRules
 from .placement import (
@@ -151,6 +152,7 @@ class _PendingBotJoin(_PendingOnlineJoin):
 class Bot:
     def __init__(self, name: str = "EndPilot", protocol: int | None = DEFAULT_PROTOCOL, *,
                  input_source: Callable[[], ForwardInput] | None = None,
+                 movement_prediction_enabled: bool = True,
                  on_input_sent: Callable[[int, int], None] | None = None,
                  auto_respawn: bool = False, skin: Skin | None = None,
                  inventory_enabled: bool = True,
@@ -171,7 +173,8 @@ class Bot:
         clock keeps one monotonic schedule for the session and skips missed
         frames. After each successful scheduled send, the synchronous observer
         receives the client tick and monotonic nanoseconds. Explicit player
-        actions use the same lock.
+        actions use the same lock. Set movement_prediction_enabled=False to
+        start each session with stationary input and server position updates.
         Supply local Bedrock .lang bytes by locale to render translated chat.
         Configure scoreboard, boss_bars, titles, world_feedback, chat, fishing, and recipe_catalog with builtin_handlers.
         True selects the built-in handler, False or None disables it, and a callable
@@ -184,6 +187,10 @@ class Bot:
         """
         if skin is not None and not isinstance(skin, Skin):
             raise TypeError("skin must be a Skin")
+        if type(movement_prediction_enabled) is not bool:
+            raise TypeError("movement_prediction_enabled must be bool")
+        if not movement_prediction_enabled and input_source is not None:
+            raise ValueError("disabled movement prediction cannot use a scheduled input source")
         if type(inventory_enabled) is not bool:
             raise TypeError("inventory_enabled must be bool")
         if type(load_builtin_handlers) is not bool:
@@ -230,6 +237,7 @@ class Bot:
         self.protocol = Protocol(DEFAULT_PROTOCOL if protocol is None else protocol)
         self._auto_respawn = auto_respawn
         self._inventory_enabled = inventory_enabled
+        self._initial_movement_prediction_enabled = movement_prediction_enabled
         self._plugins: dict[int, Callable[["Bot"], object]] = {}
         self._default_resource_pack_handler: PackDecisionHandler | None = None
         self._spawn_observers: dict[object, Callable[[Literal["initial", "respawn"]], None]] = {}
@@ -845,9 +853,13 @@ class Bot:
         self._movement = Movement(
             session.packets, session.player_id,
             input_source=self._input_source, on_input_sent=self._on_input_sent, clock=session.clock,
+            prediction_enabled=self._initial_movement_prediction_enabled,
             movement_speed=session.movement_speed, entities=self._entities, _dimensions=session._dimensions,
             _gap_jump_allowed=lambda: player_state is not None and player_state._gap_jump_allowed(),
             _navigation_air_supply=lambda: None if player_state is None else player_state.air_supply,
+            _prediction_flying=lambda: player_state is not None and (
+                player_state._observed_flying is True or player_state._submitted_flying is True
+            ),
         )
         if self._inventory_enabled:
             self._inventory = Inventory(
@@ -959,6 +971,7 @@ class Bot:
             auto_respawn=self._auto_respawn, initial_packets=session.player_state_packets,
             replay_game_mode=replay_game_mode,
             glide_boost_tick=glide_boost_tick if session.spawned and session.packets.protocol.number == 2225 else None,
+            _on_observed_flight=self._movement._invalidate_prediction_pose,
         )
         for raw in session.movement_packets:
             self._movement._on_packet(raw, startup=True)
@@ -1519,6 +1532,21 @@ class Bot:
         if self._movement is None:
             raise RuntimeError("player has not joined")
         return self._movement.state
+
+    @property
+    def movement_prediction_enabled(self) -> bool:
+        """Read this session's setting, or the setting for the next join."""
+        movement = self._movement
+        return self._initial_movement_prediction_enabled if movement is None else movement.prediction_enabled
+
+    async def set_movement_prediction_enabled(self, enabled: bool) -> None:
+        """Change prediction for the joined, synchronized and standing player."""
+        if type(enabled) is not bool:
+            raise TypeError("enabled must be bool")
+        movement, player_state = self._movement, self._player_state
+        if movement is None or player_state is None:
+            raise RuntimeError("player has not joined")
+        await movement.set_prediction_enabled(enabled, player_state)
 
     def _usable_elytra(self) -> bool:
         if self._inventory is None or self._session is None:
@@ -5319,6 +5347,50 @@ class Bot:
                 or self.session_end is not None):
             raise RuntimeError("player has not joined")
         return movement._subscribe_predicted_landings(callback)
+
+    def _require_prediction_session(self) -> tuple[Movement, _SessionEndState]:
+        session, movement = self._session, self._movement
+        if (session is None or movement is None or self._session_end_state is not session._end_state
+                or self.session_end is not None):
+            raise RuntimeError("player has not joined")
+        return movement, session._end_state
+
+    def subscribe_prediction_steps(self, callback: Callable[[PredictionStep], None]) -> Callable[[], None]:
+        """Observe future fully committed ordinary prediction steps of this session."""
+        if not callable(callback) or any(iscoroutinefunction(target) or isasyncgenfunction(target)
+                                         for target in (callback, getattr(type(callback), "__call__", None))):
+            raise TypeError("callback must be synchronous")
+        movement, _ = self._require_prediction_session()
+        return movement._subscribe_prediction_steps(callback)
+
+    async def wait_for_prediction_steps(self, count: int = 1, *, timeout: float | None = 15) -> PredictionStep | None:
+        """Return the last of count future steps, or None immediately for a non-positive count."""
+        if type(count) is not int:
+            raise TypeError("count must be an integer")
+        if count <= 0:
+            return None
+        movement, state = self._require_prediction_session()
+        completed = asyncio.get_running_loop().create_future()
+
+        def observe(step: PredictionStep) -> None:
+            nonlocal count
+            count -= 1
+            if count == 0:
+                completed.set_result(step)
+
+        unsubscribe = movement._subscribe_prediction_steps(observe)
+        ended = asyncio.create_task(state.wait(None))
+        try:
+            async with asyncio.timeout(timeout):
+                await asyncio.wait((completed, ended), return_when=asyncio.FIRST_COMPLETED)
+            if completed.done():
+                return completed.result()
+            raise ConnectionError("prediction session ended")
+        finally:
+            unsubscribe()
+            completed.cancel()
+            ended.cancel()
+            await asyncio.gather(ended, return_exceptions=True)
 
     @property
     def packets(self):

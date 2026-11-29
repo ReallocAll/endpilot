@@ -414,6 +414,42 @@ class VehicleTests(unittest.IsolatedAsyncioTestCase):
             runtime_id=50, pos=b.Vec3(x=13, y=100, z=0),
         ))
 
+    async def test_prediction_toggle_requires_a_current_self_pose_after_leaving_a_boat(self):
+        clock = ManualClock()
+        self.enterContext(clock.patch_scheduler())
+        b = self.binding
+        await self.join(b.AddActorPacket(entity_id=-4001, runtime_id=50, actor_type="minecraft:boat",
+                                         pos=b.Vec3(x=0.5, y=100, z=0.5)))
+
+        async def standing(x):
+            await self.deliver(b.MovePlayerPacket(player_id=9, pos=b.Vec3(x=x, y=101.62, z=0.5), on_ground=True))
+
+        await standing(0.5)
+        for enabled, old_x, new_x, moment in ((False, 0.5, 15.5, 50), (True, 15.5, 30.5, 100)):
+            await self.deliver(
+                b.SetActorLinkPacket(link=self.link(-4001, -2001, "PASSENGER")),
+                b.MoveActorAbsolutePacket(move_data=b.MoveActorAbsoluteData(
+                    runtime_id=50, pos=b.Vec3(x=new_x, y=100, z=0.5),
+                )),
+                b.SetActorLinkPacket(link=self.link(-4001, -2001, "NONE")),
+            )
+            self.assertIsNone(self.bot.vehicle)
+            self.assertEqual(self.bot.position[0], old_x)
+            self.assertTrue(self.bot.movement_state.on_ground)
+            self.assertIsNone(self.bot._movement.observed_feet_position)
+            with self.assertRaisesRegex(RuntimeError, "synchronized stationary"):
+                await self.bot.set_movement_prediction_enabled(enabled)
+            self.assertIs(self.bot.movement_prediction_enabled, not enabled)
+
+            await standing(new_x)
+            self.assertEqual(self.bot._movement.observed_feet_position[0], new_x)
+            await self.bot.set_movement_prediction_enabled(enabled)
+            self.assertIs(self.bot.movement_prediction_enabled, enabled)
+            await clock.wake_at(moment)
+            frame = self.sent(b.PlayerAuthInputPacket)[-1]
+            self.assertEqual((frame.pos.x, frame.move.x, frame.move.y), (new_x, 0.0, 0.0))
+            self.assertEqual((frame.pos_delta.x, frame.pos_delta.y, frame.pos_delta.z), (0.0, 0.0, 0.0))
+
     async def test_nearest_player_waits_for_the_local_passengers_own_dismount_pose(self):
         b = self.binding
         await self.prepare_nearest_player_boat()

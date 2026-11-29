@@ -139,6 +139,74 @@ class MovementPoseTests(unittest.IsolatedAsyncioTestCase):
         await self.deliver(self.correction(on_ground=True), self.flags(low=0))
         self.assertFalse(self.bot.movement_state.gliding)
 
+    async def test_prediction_toggle_rejects_glide_starts_waiting_for_a_fall(self):
+        await self.deliver(self.armor(7), self.flags(low=0))
+        starts = [asyncio.create_task(self.bot.set_gliding(True)) for _ in range(2)]
+        try:
+            await asyncio.sleep(0)
+            self.assertTrue(all(not start.done() for start in starts))
+            with self.assertRaisesRegex(RuntimeError, "movement controls are active"):
+                await self.bot.set_movement_prediction_enabled(False)
+            self.assertTrue(self.bot.movement_prediction_enabled)
+
+            starts[0].cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await starts[0]
+            with self.assertRaisesRegex(RuntimeError, "movement controls are active"):
+                await self.bot.set_movement_prediction_enabled(False)
+        finally:
+            for start in starts:
+                if not start.done():
+                    start.cancel()
+            await asyncio.gather(*starts, return_exceptions=True)
+
+        await self.bot.set_movement_prediction_enabled(False)
+        await self.bot.set_movement_prediction_enabled(True)
+        await self.deliver(self.correction())
+        await self.clock.wake_at(50)
+        flags = self.b.PlayerAuthInputPacket.InputData
+        self.assertEqual(len(self.wire.sent), 1)
+        self.assertNotIn(flags.START_GLIDING, self.wire.sent[-1].input_data)
+
+    async def test_failed_glide_start_releases_prediction_toggle_ownership(self):
+        await self.deliver(self.armor(7), self.flags(low=0))
+        start = asyncio.create_task(self.bot.set_gliding(True))
+        await asyncio.sleep(0)
+        self.assertFalse(start.done())
+
+        async def refused():
+            raise OSError("glide send failed")
+
+        self.wire.before_send = refused
+        try:
+            await self.deliver(self.correction())
+            with self.assertRaisesRegex(OSError, "glide send failed"):
+                await asyncio.wait_for(start, 1)
+        finally:
+            self.wire.before_send = None
+        self.assertEqual(self.wire.sent, [])
+        await self.deliver(self.b.MovePlayerPacket(
+            player_id=1, pos=self.b.Vec3(x=.5, y=101.62, z=.5), on_ground=True, reset_position=2,
+        ))
+        await self.clock.wake_at(50)
+        await self.bot.set_movement_prediction_enabled(False)
+        self.assertFalse(self.bot.movement_prediction_enabled)
+        self.assertNotIn(self.b.PlayerAuthInputPacket.InputData.START_GLIDING, self.wire.sent[-1].input_data)
+
+    async def test_disconnect_ends_the_pending_glide_request(self):
+        await self.deliver(self.armor(7), self.flags(low=0))
+        start = asyncio.create_task(self.bot.set_gliding(True))
+        await asyncio.sleep(0)
+        self.assertFalse(start.done())
+        self.wire.incoming.put_nowait(ConnectionError("loopback dropped"))
+        with self.assertRaisesRegex(ConnectionError, "packet stream lost while waiting") as lost:
+            await asyncio.wait_for(start, 1)
+        self.assertEqual(str(lost.exception.__cause__), "loopback dropped")
+        with self.assertRaisesRegex(ConnectionError, "loopback dropped"):
+            await self.bot.close()
+        self.assertEqual(self.wire.sent, [])
+        self.assertTrue(self.wire.closed)
+
     async def test_glide_waits_for_fall_and_dimension_invalidates_pending_start(self):
         await self.deliver(self.flags(low=0, high=1 << 50), self.armor(7))
         pending = asyncio.create_task(self.bot.set_gliding(True))
@@ -390,6 +458,13 @@ class MovementPoseTests(unittest.IsolatedAsyncioTestCase):
         await self.deliver(self.correction())
         self.assertIsNotNone(await asyncio.wait_for(pending, 1))
         self.assertAlmostEqual(self.wire.sent[-1].pos.y, 102.8, places=4)
+
+        await self.deliver(self.flags(low=1 << 32), self.flags(low=0), self.b.MovePlayerPacket(
+            player_id=1, pos=self.b.Vec3(x=.5, y=101.62, z=.5), on_ground=True, reset_position=2,
+        ))
+        await self.clock.wake_at(50)
+        await self.bot.set_movement_prediction_enabled(False)
+        self.assertFalse(self.bot.movement_prediction_enabled)
 
     async def test_local_respawn_invalidates_old_motion_until_own_ready(self):
         state = self.b.PlayerRespawnState

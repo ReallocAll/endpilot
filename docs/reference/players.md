@@ -36,6 +36,29 @@ pose changes. Setting or clearing keys requires ordinary player input
 ownership and raises `RuntimeError` when a scheduled external input source
 owns movement.
 
+## Pause local movement prediction
+
+Create `Bot(movement_prediction_enabled=False)` for stationary input from the
+first frame of every join. The normal input clock still sends neutral frames,
+submits facing changes and acknowledges server teleports. Incoming reports
+continue to update the player's position.
+
+On a joined bot, read `bot.movement_prediction_enabled` or use
+`await bot.set_movement_prediction_enabled(False)` or `True` to change the
+current session. Before changing it, wait for a synchronized, server-grounded
+standing pose with no active movement, held control, jump or pending teleport.
+After dismounting, wait for a new server position for your player. A pending
+glide start also prevents a change while it waits for an observed fall.
+A rejected transition leaves the current setting intact. Each new join uses
+the constructor setting.
+
+While prediction is paused, walking, jumping, route execution, vehicle steering
+and starting movement controls raise `RuntimeError`. Position observations,
+looking, releasing ordinary controls and read-only route planning remain
+available. A scheduled external input source requires prediction.
+Prediction step waits count new steps again after resuming. Predicted landing
+events also pause.
+
 ## Ride a saddled horse
 
 On protocol 2225, `await bot.set_horse_input("forward")` and

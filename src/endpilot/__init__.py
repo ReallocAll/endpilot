@@ -51,7 +51,7 @@ from .item_registry import ItemRegistrySnapshot, vanilla_item_stack_limits
 from .item_use import ItemCooldownEvent
 from ._join_failure import JoinFailureDetails
 from .login import LoginRefused, SessionEnd, WorldStart, WorldStartDeclined
-from .movement import BlockApproach, ForwardInput, MovementState, PositionObservation, PredictedLanding
+from .movement import BlockApproach, ForwardInput, MovementState, PositionObservation, PredictedLanding, PredictionStep
 from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, BlockFaceMatch, BlockInteractionGoal, BlockInteractionMatch,
     BlockPlacementGoal, BlockPlacementMatch, EntityNearGoal, EntityVisibilityGoal, FootGoal, NavigationCosts,
@@ -198,6 +198,7 @@ __all__ = [
     "MovementState",
     "PositionObservation",
     "PredictedLanding",
+    "PredictionStep",
     "NavigationCosts",
     "NavigationEvent",
     "NavigationGoal",

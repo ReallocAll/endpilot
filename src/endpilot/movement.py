@@ -13,6 +13,7 @@ from time import perf_counter_ns
 from typing import Literal, TYPE_CHECKING
 
 from .client_clock import ClientClock, TICK_PERIOD_NS
+from .compression import PacketConnection
 from .entities import Entities, EntityLifecycleEvent, EntityState, VehicleLinkChange
 from .expression import animation
 from .stair_motion import is_stair_ascent, stair_height
@@ -193,6 +194,29 @@ class _LookSubmission:
                 _step_wire_angle(yaw, target_yaw, yaw_step, axis="yaw"))
 
 
+def _prediction_terrain_known(blocks: "Blocks", position: tuple[float, float, float]) -> bool:
+    if not all(map(math.isfinite, position)):
+        return False
+    x, y, z = position
+    # Use the ordinary input's standing volume and the block just below its feet.
+    feet = y - 1.62
+    return all(
+        blocks._stance_air(blocks.observed_block((i, j, k), layer=layer)) is not None
+        for i in range(math.floor(x - _PLAYER_HALF_WIDTH), math.ceil(x + _PLAYER_HALF_WIDTH))
+        for k in range(math.floor(z - _PLAYER_HALF_WIDTH), math.ceil(z + _PLAYER_HALF_WIDTH))
+        for j in range(math.floor(feet + 0.001) - 1, math.ceil(feet + 1.8))
+        for layer in (0, 1)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PredictionStep:
+    """One submitted and fully committed ordinary local movement prediction."""
+
+    input_tick: int
+    position: tuple[float, float, float]
+
+
 @dataclass(frozen=True, slots=True)
 class BlockApproach:
     """Outcome based on observed terrain and the latest predicted stance.
@@ -369,17 +393,22 @@ class _PredictedJump:
 class Movement:
     def __init__(self, packets, player_id, *, input_source: Callable[[], ForwardInput] | None = None,
                  on_input_sent: Callable[[int, int], None] | None = None, clock: ClientClock | None = None,
-                 movement_speed: float | None = None, entities: Entities | None = None, _dimensions=None,
+                 prediction_enabled: bool = True, movement_speed: float | None = None,
+                 entities: Entities | None = None, _dimensions=None,
                  _gap_jump_allowed: Callable[[], bool] | None = None,
-                 _navigation_air_supply: Callable[[], int | None] | None = None):
+                 _navigation_air_supply: Callable[[], int | None] | None = None,
+                 _prediction_flying: Callable[[], bool] | None = None):
         self.packets = packets
         self.player_id = int(player_id)
         self._clock = ClientClock() if clock is None else clock
         self._dimensions = _dimensions
         self._input_source = input_source
+        self._prediction_enabled = prediction_enabled
         self._on_input_sent = on_input_sent
         self._gap_jump_allowed = _gap_jump_allowed
         self._navigation_air_supply = _navigation_air_supply
+        self._prediction_flying = _prediction_flying
+        self._prediction_observers: dict[object, Callable[[PredictionStep], None]] = {}
         self.position: tuple[float, float, float] | None = None
         self._position_observation: PositionObservation | None = None
         self._position_sequence = 0
@@ -391,8 +420,10 @@ class Movement:
         self._fall_velocity: float | None = None
         self._actor_flag_words: dict[int, int] = {}
         self._pose_intents: dict[int, _PoseIntent] = {}
+        self._pending_glide_starts = 0
         self._pose_candidate: tuple[int, _PoseIntent] | None = None
         self._pose_generation = 0
+        self._prediction_pose_revision = 0
         self._correction_count = 0
         self._last_correction_tick = -1
         self._flight_start_tick: int | None = None
@@ -461,6 +492,7 @@ class Movement:
         self._ticker = asyncio.create_task(self._run_inputs(reader))
 
     def _reader_ended(self, reader) -> None:
+        self._prediction_observers.clear()
         self._qa_jump_presses.clear()
         self._clear_horse_input()
         self._clear_pose_observations()
@@ -596,6 +628,51 @@ class Movement:
         if self._awaiting_dismount_pose:
             raise RuntimeError("player position is not synchronized after dismount")
 
+    def _require_prediction(self) -> None:
+        if not self._prediction_enabled:
+            raise RuntimeError("movement prediction is disabled")
+
+    @property
+    def prediction_enabled(self) -> bool:
+        return self._prediction_enabled
+
+    def _require_prediction_toggle_stance(self, player_state: PlayerState) -> None:
+        self._check_pose_control()
+        self._require_input()
+        self._require_ground_input()
+        self._clock.get_tick()
+        if (self._active_done is not None or self._move_target is not None or self._held_controls
+                or self._pending_glide_starts or self._jump_was_pressed or self._qa_jump_presses
+                or self._sprint_key or self._sprinting or self._sneaking):
+            raise RuntimeError("movement prediction cannot change while movement controls are active")
+        flags = self.packets.protocol.binding.ActorFlags
+        if (self._incompatible_pose() or self._gliding_or_crawling() or self._actor_flag(flags.SNEAKING)
+                or self._swimming or (self._swim_submitted and self._swim_submitted[1])
+                or player_state.abilities.flying or player_state.flight_target(require_permission=False)[0]):
+            raise RuntimeError("movement prediction can only change in the standing pose")
+        if (self._observed_ground is not True or self._teleport_pending is not None
+                or self.observed_feet_position is None
+                or self._stationary_mining_pose() is None or any(self._velocity)):
+            raise RuntimeError("movement prediction requires a synchronized stationary player")
+
+    async def set_prediction_enabled(self, enabled: bool, player_state: PlayerState) -> None:
+        self._require_input()
+        if enabled == self._prediction_enabled:
+            return
+        self._require_prediction_toggle_stance(player_state)
+        async with self._action_lock:
+            self._require_input()
+            if enabled == self._prediction_enabled:
+                return
+            self._require_prediction_toggle_stance(player_state)
+            self._clear_manual_input()
+            self._finish_jump()
+            self._pending_landing = None
+            self._sprint_jump_extra = (0.0, 0.0)
+            self._sprint_release_pending = False
+            self._fall_velocity = None
+            self._prediction_enabled = enabled
+
     def _actor_flag(self, flag: int) -> bool | None:
         index = _ACTOR_FLAGS if flag < 64 else _ACTOR_FLAGS_EXTENDED
         word = self._actor_flag_words.get(index)
@@ -612,7 +689,7 @@ class Movement:
 
     def _standing_jump_pose(self) -> bool:
         flags = self.packets.protocol.binding.ActorFlags
-        return (self._teleport_pending is None and self.observed_feet_position is not None
+        return (self._prediction_enabled and self._teleport_pending is None and self.observed_feet_position is not None
                 and not self._sneaking and not self._gliding_or_crawling()
                 and all(self._actor_flag(flag) is False for flag in
                         (flags.RIDING, flags.SWIMMING, flags.SLEEPING, flags.GLIDING, flags.CRAWLING, flags.SNEAKING))
@@ -648,6 +725,35 @@ class Movement:
                 asyncio.get_running_loop().call_exception_handler({
                     "message": "predicted landing observer failed", "exception": error, "callback": callback,
                 })
+
+    def _subscribe_prediction_steps(self, callback: Callable[[PredictionStep], None]) -> Callable[[], None]:
+        return PacketConnection._subscribe_input_submission(self._prediction_observers, callback)
+
+    def _invalidate_prediction_pose(self) -> None:
+        # Remember a disqualifying pose even if it clears before send returns.
+        self._prediction_pose_revision += 1
+        self._discard_predicted_jump()
+
+    def _nonordinary_prediction_flags(self) -> bool:
+        flags = self.packets.protocol.binding.ActorFlags
+        return any(self._actor_flag(flag) for flag in (flags.RIDING, flags.GLIDING, flags.SLEEPING))
+
+    def _ordinary_prediction_pose(self):
+        if not self._prediction_enabled:
+            return None
+        ride_epoch = self._entities._own_unmounted_epoch if self._entities is not None else 0
+        if (not self._can_send_input or not self._ray_pose_current or ride_epoch is None
+                or ride_epoch != self._observed_feet_ride_epoch
+                or self._prediction_flying is not None and self._prediction_flying()):
+            return None
+        flags = self.packets.protocol.binding.ActorFlags
+        if self._nonordinary_prediction_flags():
+            return None
+        glide = self._pose_intents.get(flags.GLIDING)
+        if glide is not None and glide.enabled:
+            return None
+        return (ride_epoch, self._prediction_pose_revision, self._actor_flag(flags.SNEAKING),
+                self._actor_flag(flags.CRAWLING), self._swimming)
 
     def _observe_pose_intent(self, flag: int) -> None:
         value = self._actor_flag(flag)
@@ -820,6 +926,8 @@ class Movement:
                             swim_bit = 1 << int(b.ActorFlags.SWIMMING)
                             flags = (flags & ~swim_bit) | (swim_bit if self._swimming is True else 0)
                         self._actor_flag_words[index] = flags
+                        if self._predicted_jump_blocks is not None and self._nonordinary_prediction_flags():
+                            self._invalidate_prediction_pose()
                         flag = b.ActorFlags.GLIDING if index == _ACTOR_FLAGS else b.ActorFlags.CRAWLING
                         self._observe_pose_intent(flag)
                 if self._predicted_jump is not None and not self._standing_jump_pose():
@@ -1156,7 +1264,7 @@ class Movement:
                           ] | None = None,
                           walk_height: Callable[[float, float], float] | None = None,
                           manual_input: bool = False, control_update: _ManualControlUpdate | None = None,
-                          track_stationary_jump: bool = False):
+                          track_stationary_jump: bool = False, _flight_toggle: bool = False):
         """Submit one predicted frame; only a later server observation proves acceptance."""
         self._require_input()
         sneaking, sprint_key, release_sprint = self._sneaking, self._sprint_key, self._sprint_release_pending
@@ -1201,7 +1309,20 @@ class Movement:
         y_rad = math.radians(yaw)
         p_rad = math.radians(pitch)
         boat = self._active_boat()
-        if flight is not None:
+        if not self._prediction_enabled:
+            if (forward or backward or strafe or any(move_vector or ()) or jump_pressed
+                    or flight is not None or flight_switch is not None or glide_press or swim_change is True
+                    or supplied is not None or boat is not None or self._horse_input is not None):
+                self._require_prediction()
+            if origin is None:
+                raise RuntimeError("player position is not synchronized")
+            # The active input anchor can be newer than the last server report.
+            next_pos = origin
+            dx = dy = dz = 0.0
+            next_velocity = (dx, dy, dz)
+            direction, scale = 0, 1.0
+            sprinting, sprint_changed = False, self._sprinting
+        elif flight is not None:
             if origin is None or boat is not None:
                 raise RuntimeError("flight requires a synchronized unmounted player")
             x, y, z = origin
@@ -1442,6 +1563,13 @@ class Movement:
             launch_candidate.stop_watching = blocks._watch_stationary_jump_terrain(
                 origin, lambda: launch_candidate.swept_to, self._discard_predicted_jump,
             )
+        prediction_blocks = None
+        prediction_pose = None
+        if (blocks is not None and boat is None and flight is None and not _flight_toggle
+                and flight_switch is None and supplied is None and not glide_press and teleport_pending is None):
+            prediction_pose = self._ordinary_prediction_pose()
+            if prediction_pose is not None and _prediction_terrain_known(blocks, origin):
+                prediction_blocks = blocks
         # Reserve the tick so that a correction for this frame can be observed during send().
         self._tick += 1
         # An early correction can settle the candidate while the send is pending.
@@ -1513,6 +1641,11 @@ class Movement:
                 if blocks._stationary_jump_terrain(launch, predicted_jump.swept_to):
                     x, y, z = next_pos
                     self._publish_predicted_landing(PredictedLanding(predicted_jump.tick, tick, (x, y - 1.62, z)))
+        if (self._prediction_observers and prediction_blocks is not None and self._input_position is next_pos
+                and self._last_correction_tick == correction_tick and prediction_pose == self._ordinary_prediction_pose()
+                and _prediction_terrain_known(prediction_blocks, origin)
+                and (origin == next_pos or _prediction_terrain_known(prediction_blocks, next_pos))):
+            PacketConnection._notify(self._prediction_observers.values(), PredictionStep(tick, next_pos))
         return tick
 
     async def _release_input(self, move_vector=None):
@@ -1587,10 +1720,21 @@ class Movement:
             raise RuntimeError("the scheduled input source owns movement")
 
     async def set_gliding(self, gliding: bool, usable_elytra: Callable[[], bool]) -> int | None:
+        # A glide start can wait for a fall without holding the input lock.
+        starting = int(bool(gliding))
+        self._pending_glide_starts += starting
+        try:
+            return await self._set_gliding(gliding, usable_elytra)
+        finally:
+            self._pending_glide_starts -= starting
+
+    async def _set_gliding(self, gliding: bool, usable_elytra: Callable[[], bool]) -> int | None:
         b = self.packets.protocol.binding
         flag = b.ActorFlags.GLIDING
         generation = self._pose_generation
         self._check_pose_control()
+        if gliding:
+            self._require_prediction()
         if gliding and self._fall_velocity is None:
             async with self._action_lock:
                 self._check_pose_control()
@@ -1609,6 +1753,8 @@ class Movement:
                 return None
         async with self._action_lock:
             self._check_pose_control()
+            if gliding:
+                self._require_prediction()
             if (generation != self._pose_generation or not self._can_send_input
                     or not self._ray_pose_current or self._boat_input is not None
                     or not self._want_pose_change(flag, gliding)):
@@ -1624,6 +1770,8 @@ class Movement:
         generation = self._pose_generation
         async with self._action_lock:
             self._check_pose_control()
+            if crawling:
+                self._require_prediction()
             if (generation != self._pose_generation or not self._can_send_input
                     or not self._ray_pose_current or self._boat_input is not None
                     or not self._want_pose_change(flag, crawling) or self._incompatible_pose()):
@@ -1644,6 +1792,8 @@ class Movement:
         frames keep the same held state until another call changes it.
         """
         async with self._action_lock:
+            if sneaking:
+                self._require_prediction()
             if self._input_position is None:
                 await self.wait_for_position_sync()
             return await self._submit_control_state("sneak", sneaking)
@@ -1655,6 +1805,8 @@ class Movement:
         or sneaking starts. Return the submitted tick, not BDS acceptance.
         """
         async with self._action_lock:
+            if sprinting:
+                self._require_prediction()
             if self._input_position is None:
                 await self.wait_for_position_sync()
             return await self._submit_control_state("sprint", sprinting)
@@ -1672,6 +1824,8 @@ class Movement:
     ) -> int | None:
         epoch = self._swim_epoch
         async with self._action_lock:
+            if swimming:
+                self._require_prediction()
             if self._closing:
                 raise ConnectionError("movement is closed")
             if self._input_position is None and not self._respawn_pending:
@@ -1745,6 +1899,7 @@ class Movement:
 
     def _queue_qa_jump_presses(self, presses: list[bool]) -> None:
         self._require_input()
+        self._require_prediction()
         ticker = self._ticker
         if ticker is None:
             raise RuntimeError("movement has not started")
@@ -1807,6 +1962,8 @@ class Movement:
             self._require_ground_input()
             if self.get_control_state(control) == pressed:
                 return
+            if pressed:
+                self._require_prediction()
             if control in _DIRECTION_CONTROLS:
                 keys = self._held_controls
                 self._set_held_control(control, pressed)
@@ -1866,6 +2023,8 @@ class Movement:
             if self._input_source is not None:
                 raise RuntimeError("the scheduled input source owns movement")
             self._require_ground_input()
+            if strafe or forward:
+                self._require_prediction()
             self._move_target = None
             self._held_controls.difference_update(_DIRECTION_CONTROLS)
             self._manual_vector = (float(strafe), float(forward))
@@ -1880,6 +2039,7 @@ class Movement:
                 raise ConnectionError("movement is closed")
             if self._input_source is not None:
                 raise RuntimeError("the scheduled input source owns movement")
+            self._require_prediction()
             boat = self._observed_driver_boat()
             if boat is None:
                 raise RuntimeError("boat input requires an observed driver seat")
@@ -1916,6 +2076,7 @@ class Movement:
             if direction is None and strafe is None:
                 self._clear_horse_input()
                 return
+            self._require_prediction()
             directions = (1 if strafe == "left" else -1 if strafe == "right" else 0,
                           1 if direction == "forward" else -1 if direction == "backward" else 0)
             if self._horse_directions() is not None:
@@ -1943,6 +2104,7 @@ class Movement:
             if self._input_source is not None:
                 raise RuntimeError("the scheduled input source owns movement")
             self._require_ground_input()
+            self._require_prediction()
             if self._input_position is None:
                 await self.wait_for_position_sync()
             x, y, z = self._input_position
@@ -1968,6 +2130,7 @@ class Movement:
         """
         async with self._action_lock:
             self._require_ground_input()
+            self._require_prediction()
             if self._input_position is None:
                 await self.wait_for_position_sync()
             return await self._send_input(False, jump_pressed=True, manual_input=True, track_stationary_jump=True)
@@ -1977,6 +2140,7 @@ class Movement:
 
         The server decides whether the switch takes effect.
         """
+        self._require_prediction()
         authorization_revision = state.flight_authorization_revision
 
         def require_same_authorization():
@@ -1990,6 +2154,7 @@ class Movement:
         if require_permission:
             state.flight_target(require_permission=True)
         async with self._action_lock:
+            self._require_prediction()
             require_same_authorization()
             await self._switch_flight(flying, state, require_permission, before_send, require_same_authorization)
 
@@ -2007,7 +2172,7 @@ class Movement:
                 return
             tick = await self._send_input(False, jump_pressed=pressed, flight_switch=switch,
                                           move_vector=self._manual_directions(), before_send=before_send,
-                                          validate_step=validate_step)
+                                          validate_step=validate_step, _flight_toggle=True)
             # An input already in the transport can finish after authorization changes.
             check_authorization()
             if switch is None:
@@ -2078,6 +2243,7 @@ class Movement:
         if type(ticks) is not int or ticks <= 0:
             raise ValueError("flight ticks must be a positive integer")
         self._check_pose_control()
+        self._require_prediction()
         state.flight_target(require_permission=True)
         if not state._flight_in_creative:
             raise PermissionError("fly_to requires ordinary Creative mode")
@@ -2088,6 +2254,7 @@ class Movement:
             if generation != self._pose_generation or authorization != state.flight_authorization_revision:
                 return FlightResult("stopped", 0, self.state.feet_position)
             self._require_ground_input()
+            self._require_prediction()
             flags = self.packets.protocol.binding.ActorFlags
 
             def incompatible_pose():
@@ -2433,6 +2600,7 @@ class Movement:
             if self._closing:
                 raise ConnectionError("movement is closed")
             self._require_ground_input()
+            self._require_prediction()
             self._clear_manual_input()
             self._stop_requested = False
             done = self._active_done = asyncio.Event()
@@ -2495,6 +2663,7 @@ class Movement:
             if self._closing:
                 raise ConnectionError("movement is closed")
             self._require_ground_input()
+            self._require_prediction()
             self._clear_manual_input()
             self._stop_requested = False
             self._follow_target_id = runtime_id
@@ -2576,6 +2745,7 @@ class Movement:
                              resolve: Callable[[int], EntityState | None], *, ticks: int,
                              deadline: float | None, search_radius: int | None = None,
                              on_route: Callable[[], None] | None = None) -> None:
+        self._require_prediction()
         runtime_id = target.runtime_id
         loop = asyncio.get_running_loop()
         blocked = False
@@ -2715,6 +2885,7 @@ class Movement:
             if self._closing:
                 raise ConnectionError("movement is closed")
             self._require_ground_input()
+            self._require_prediction()
             if self._input_position is None:
                 await self.wait_for_position_sync()
             x, y, z = self._input_position
@@ -3047,6 +3218,7 @@ class Movement:
                              near_anchor: Callable[[], Point | None] | None = None,
                              near_clearance: Callable[[Point, Point], bool | None] | None = None,
                              settle_epoch: int | None = None):
+        self._require_prediction()
         loop = asyncio.get_running_loop()
         if near_anchor is not None:
             assert isinstance(goal, EntityNearGoal) and preferred_goal is None and not legacy and near_clearance is not None
@@ -3066,6 +3238,7 @@ class Movement:
             if follow:
                 self._require_follow_reader()
             self._require_ground_input()
+            self._require_prediction()
             if self._changing_dimension:
                 return NavigationResult("unknown", 0)
             if deadline is not None and loop.time() >= deadline:
@@ -5253,6 +5426,7 @@ class Movement:
         if self._closing:
             return
         self._closing = True
+        self._prediction_observers.clear()
         if self._dimensions is not None:
             self._dimensions.close()
         self._clock.stop()

@@ -76,6 +76,55 @@ async def main(bot):
         self.assertEqual(final["state"], "succeeded", final)
         self.assertEqual(final["result"], [-0.25, 0.75])
 
+    async def test_movement_prediction_switch_crosses_the_worker(self):
+        await test_scheduled_input.ScheduledInputTests().prepare_stationary_jump(self.bot, self.wire)
+        run = await self.start("""
+import asyncio
+
+async def main(bot):
+    await bot.wait_for_position_sync()
+    await bot.wait_ticks(3)
+    assert bot.movement_prediction_enabled
+    await bot.set_movement_prediction_enabled(False)
+    assert not bot.movement_prediction_enabled
+    submitted, steps = [], []
+    landings = asyncio.Queue()
+    stop_input = bot.subscribe_movement_inputs(submitted.append)
+    stop_steps = bot.subscribe_prediction_steps(steps.append)
+    stop_landings = bot.subscribe_predicted_landings(landings.put_nowait)
+    waiting = asyncio.create_task(bot.wait_for_prediction_steps(2, timeout=3))
+    try:
+        await bot.wait_ticks(4)
+        assert not waiting.done() and not steps and landings.empty()
+        assert submitted and all(frame.pos_delta == [0, 0, 0] for frame in submitted)
+        try:
+            await bot.jump()
+        except RuntimeError as error:
+            assert "prediction is disabled" in str(error)
+        else:
+            raise AssertionError("jump")
+        paused_tick = submitted[-1].client_tick
+        await bot.set_movement_prediction_enabled(True)
+        resumed = await waiting
+        assert resumed.input_tick == steps[1].input_tick and steps[0].input_tick > paused_tick
+        launch = await bot.jump()
+        landing = await asyncio.wait_for(landings.get(), 3)
+        assert landing.jump_tick == launch
+        return [paused_tick, resumed, landing]
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        stop_landings()
+        stop_steps()
+        stop_input()
+""")
+        result = await self.completed(run)
+        self.assertEqual(result["state"], "succeeded", result)
+        paused_tick, resumed, landing = result["result"]
+        self.assertGreater(resumed["input_tick"], paused_tick)
+        self.assertGreater(landing["jump_tick"], resumed["input_tick"])
+        self.assertEqual(landing["landing_tick"], landing["jump_tick"] + 11)
+
     async def test_scripts_can_hold_read_and_clear_manual_controls(self):
         run = await self.start("""
 async def main(bot):

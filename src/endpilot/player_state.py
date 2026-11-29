@@ -154,7 +154,8 @@ def swimming_metadata(packet, binding) -> bool | None:
 class PlayerState:
     def __init__(self, packets, runtime_id: int, *, unique_id: int | None = None,
                  auto_respawn: bool = False, initial_packets=(), replay_game_mode=None,
-                 glide_boost_tick: Callable[[], int | None] | None = None):
+                 glide_boost_tick: Callable[[], int | None] | None = None,
+                 _on_observed_flight: Callable[[], None] | None = None):
         self.packets = packets
         self.runtime_id = int(runtime_id)
         self.unique_id = unique_id
@@ -166,6 +167,7 @@ class PlayerState:
         self._flight_explicitly_permitted = False
         self._observed_flying: bool | None = None
         self._submitted_flying: bool | None = None
+        self._on_observed_flight = _on_observed_flight
         self.health: float | None = None
         self.absorption: float | None = None
         self._collision_size: tuple[float | None, float | None] = (None, None)
@@ -368,6 +370,8 @@ class PlayerState:
                 revoked = self._flight_explicitly_permitted and not explicitly_permitted
                 self._flight_explicitly_permitted = explicitly_permitted
                 self._observed_flying = self.abilities.flying
+                if self._observed_flying is True and self._on_observed_flight is not None:
+                    self._on_observed_flight()
                 if revoked:
                     self._invalidate_flight_attempts()
                 elif self._observed_flying is not None or not self._can_attempt_flight():

@@ -1449,6 +1449,230 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await bot.close()
 
+    async def test_prediction_disabled_from_first_frame_keeps_sync_and_constructor_setting(self):
+        with self.assertRaises(TypeError):
+            Bot(movement_prediction_enabled=0)
+        with self.assertRaisesRegex(ValueError, "scheduled input source"):
+            Bot(movement_prediction_enabled=False, input_source=lambda: ForwardInput(yaw=0))
+        bot = Bot("Stationary", movement_prediction_enabled=False)
+        self.assertFalse(bot.movement_prediction_enabled)
+        with self.assertRaisesRegex(RuntimeError, "not joined"):
+            await bot.set_movement_prediction_enabled(True)
+
+        b = bot.protocol.binding
+        flags = b.PlayerAuthInputPacket.InputData
+        clock = ManualClock()
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            try:
+                await bot.wait_for_position_sync()
+                with self.assertRaisesRegex(RuntimeError, "synchronized stationary"):
+                    await bot.set_movement_prediction_enabled(True)
+                await clock.wake_at(50)
+                self.assertEqual([frame.client_tick for frame in wire.sent], [1])
+                self.assertIn(flags.HANDLED_TELEPORT, wire.sent[-1].input_data)
+                self.assertFalse(bot.movement_prediction_enabled)
+
+                self.teleport(wire, (7.5, 101.62, 4.5))
+                await asyncio.sleep(0)
+                await clock.wake_at(100)
+                self.assertIn(flags.HANDLED_TELEPORT, wire.sent[-1].input_data)
+                self.assertAlmostEqual(bot.position_observation.position[0], 7.5)
+                await clock.wake_at(150)
+                first, ack, idle = wire.sent
+                self.assertEqual([frame.client_tick for frame in wire.sent], [1, 2, 3])
+                self.assertEqual((first.pos.x, ack.pos.x, idle.pos.x), (0.5, 7.5, 7.5))
+                self.assertNotIn(flags.HANDLED_TELEPORT, idle.input_data)
+                for frame in wire.sent:
+                    self.assertEqual((frame.move.x, frame.move.y), (0.0, 0.0))
+                    self.assertEqual((frame.pos_delta.x, frame.pos_delta.y, frame.pos_delta.z), (0.0, 0.0, 0.0))
+
+                with self.assertRaises(TypeError):
+                    await bot.set_movement_prediction_enabled(1)
+                await bot.set_movement_prediction_enabled(True)
+                jump = await bot.jump()
+                self.assertEqual(wire.sent[-1].client_tick, jump)
+                self.assertIn(flags.START_JUMPING, wire.sent[-1].input_data)
+                self.assertEqual(wire.sent[-1].pos.x, 7.5)
+            finally:
+                await bot.close()
+        self.assertFalse(bot.movement_prediction_enabled)
+
+        clock = ManualClock()
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(3.5, 101.62, 3.5))
+            try:
+                self.assertFalse(bot.movement_prediction_enabled)
+                await bot.wait_for_position_sync()
+                await clock.wake_at(50)
+                self.assertEqual(wire.sent[-1].client_tick, 1)
+                self.assertEqual(wire.sent[-1].pos.x, 3.5)
+                self.assertNotIn(flags.START_JUMPING, wire.sent[-1].input_data)
+            finally:
+                await bot.close()
+
+    async def test_prediction_toggle_keeps_current_anchor_and_rejects_moving_actions(self):
+        from endpilot import FootGoal
+
+        bot = Bot("CurrentAnchor")
+        clock = ManualClock()
+        flags = bot.protocol.binding.PlayerAuthInputPacket.InputData
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            try:
+                await bot.wait_for_position_sync()
+                await bot.set_move_vector(0, 0.75)
+                await clock.wake_at(50)
+                with self.assertRaisesRegex(RuntimeError, "stationary"):
+                    await bot.set_movement_prediction_enabled(False)
+                self.assertTrue(bot.movement_prediction_enabled)
+                for moment in (100, 150, 200, 250, 300, 350, 400):
+                    await clock.wake_at(moment)
+                await bot.stop_moving()
+                for moment in range(450, 1150, 50):
+                    await clock.wake_at(moment)
+                old_report = bot.position_observation
+                z = bot.movement_state.feet_position[2]
+                self.assertGreater(z - old_report.position[2], 0.5)
+                await bot.set_movement_prediction_enabled(False)
+                self.assertIsNone(bot.manual_move_vector)
+                self.assertIs(bot.position_observation, old_report)
+                sent = len(wire.sent)
+                for method, args in (
+                    (bot.set_move_vector, (0, 1)), (bot.set_control_state, ("forward", True)),
+                    (bot.set_control_state, ("jump", True)), (bot.set_sprinting, (True,)),
+                    (bot.set_sneaking, (True,)), (bot.walk_forward, (1,)), (bot.jump, ()),
+                    (bot.move_to, ((1.5, 100, 1.5),)), (bot.navigate_to, ((1.5, 100, 1.5),)),
+                    (bot.navigate, (FootGoal((1, 100, 1)),)), (bot.set_swimming, (True,)),
+                ):
+                    with self.subTest(method=method.__name__), self.assertRaisesRegex(RuntimeError, "prediction is disabled"):
+                        await method(*args)
+                self.assertEqual(len(wire.sent), sent)
+                await bot.set_move_vector(0, 0)
+                await bot.clear_control_states()
+                await clock.wake_at(1150)
+                self.assertEqual(wire.sent[-1].move.y, 0.0)
+                self.assertAlmostEqual(wire.sent[-1].pos.z, z, places=4)
+                self.assertIs(bot.position_observation, old_report)
+                self.assertNotIn(flags.UP, wire.sent[-1].input_data)
+
+                await bot.set_movement_prediction_enabled(True)
+                await bot.set_move_vector(0, 1)
+                await clock.wake_at(1200)
+                self.assertGreater(wire.sent[-1].pos.z, z)
+                self.assertIn(flags.UP, wire.sent[-1].input_data)
+            finally:
+                await bot.close()
+
+    async def test_prediction_toggle_serializes_changes_with_failed_input(self):
+        clock = ManualClock()
+        bot = Bot("PredictionRace")
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            try:
+                await bot.wait_for_position_sync()
+                await clock.wake_at(50)
+                pending, gate = asyncio.Event(), asyncio.Event()
+
+                async def fail():
+                    pending.set()
+                    await gate.wait()
+                    raise OSError("before transport write")
+
+                wire.before_send = fail
+                sneaking = asyncio.create_task(bot.set_sneaking(True))
+                await asyncio.wait_for(pending.wait(), 1)
+                cancelled = asyncio.create_task(bot.set_movement_prediction_enabled(False))
+                await asyncio.sleep(0)
+                self.assertTrue(bot.movement_prediction_enabled)
+                self.assertFalse(cancelled.done())
+                cancelled.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await cancelled
+                self.assertTrue(bot.movement_prediction_enabled)
+
+                queued = asyncio.create_task(bot.set_movement_prediction_enabled(False))
+                gate.set()
+                with self.assertRaisesRegex(OSError, "before transport write"):
+                    await sneaking
+                await queued
+                self.assertFalse(bot.movement_prediction_enabled)
+                self.assertFalse(bot.get_control_state("sneak"))
+                self.assertEqual(len(wire.sent), 1)
+                wire.before_send = None
+                await clock.wake_at(100)
+                self.assertEqual(wire.sent[-1].move.y, 0.0)
+
+                pending.clear()
+                gate.clear()
+
+                async def delay():
+                    pending.set()
+                    await gate.wait()
+
+                wire.before_send = delay
+                neutral = asyncio.create_task(bot.set_sneaking(False))
+                await asyncio.wait_for(pending.wait(), 1)
+                enabling = asyncio.create_task(bot.set_movement_prediction_enabled(True))
+                await asyncio.sleep(0)
+                self.assertFalse(enabling.done())
+                b = bot.protocol.binding
+                await self.observe(bot, wire, b.MovePlayerPacket(
+                    player_id=1, pos=b.Vec3(x=0.5, y=102.62, z=0.5), on_ground=False,
+                ))
+                gate.set()
+                await neutral
+                with self.assertRaisesRegex(RuntimeError, "synchronized stationary"):
+                    await enabling
+                self.assertFalse(bot.movement_prediction_enabled)
+            finally:
+                await bot.close()
+
+    async def test_prediction_switch_rejects_active_motion_flight_and_riding(self):
+        from test_flight import FlightTests
+
+        clock = ManualClock()
+        bot = Bot("ActivePrediction")
+        b = bot.protocol.binding
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            try:
+                await bot.wait_for_position_sync()
+                await clock.wake_at(50)
+                queued, resume = asyncio.Event(), asyncio.Event()
+
+                async def delay():
+                    queued.set()
+                    await resume.wait()
+
+                wire.before_send = delay
+                walking = asyncio.create_task(bot.walk_forward(1))
+                try:
+                    await asyncio.wait_for(queued.wait(), 1)
+                    with self.assertRaisesRegex(RuntimeError, "movement controls are active"):
+                        await asyncio.wait_for(bot.set_movement_prediction_enabled(False), .5)
+                finally:
+                    wire.before_send = None
+                    resume.set()
+                    await walking
+
+                may_fly = 1 << int(b.AbilitiesIndex.MAY_FLY)
+                flying = 1 << int(b.AbilitiesIndex.FLYING)
+                await self.observe(bot, wire, FlightTests.packet(b, 1, ("BASE", may_fly | flying, may_fly | flying)))
+                self.assertTrue(bot.abilities.flying)
+                with self.assertRaisesRegex(RuntimeError, "standing pose"):
+                    await bot.set_movement_prediction_enabled(False)
+                await self.observe(bot, wire, b.AddActorPacket(
+                    entity_id=-100, runtime_id=100, actor_type="minecraft:horse",
+                    links=[b.ActorLink(a=-100, b=1, type=b.ActorLinkType.RIDING)],
+                ))
+                self.assertIsNotNone(bot.vehicle)
+                with self.assertRaisesRegex(RuntimeError, "leaving the vehicle"):
+                    await bot.set_movement_prediction_enabled(False)
+                self.assertTrue(bot.movement_prediction_enabled)
+            finally:
+                await bot.close()
+
     async def test_manual_control_directions_cancel_and_restore_independently(self):
         clock = ManualClock()
         bot = Bot("ManualKeys")

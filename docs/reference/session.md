@@ -456,6 +456,33 @@ for a matching tick, allow a timeout. Use `movement_state.on_ground`
 separately for the latest server ground observation. Call the returned function
 to unsubscribe. Registrations end with the joined session.
 
+## Observe completed local prediction steps
+
+Call `bot.subscribe_prediction_steps(callback)` on a joined session. Its
+synchronous callback receives an immutable `PredictionStep(input_tick, position)`
+after an ordinary player input is submitted and the SDK writes back the full
+prediction. `position` is the local `(x, y, z)` in input coordinates before
+wire rounding. It describes the SDK prediction. Server acceptance and
+landing have their own observations.
+
+Stationary steps and explicit jumps qualify with known terrain. Clock ticks,
+unsynchronized or loading input, unknown terrain around the step, teleport
+acknowledgements, vehicle or flight input, and externally supplied displacement
+are skipped. A failed send, superseded writeback, or temporary loss of ordinary
+pose during the send also skips the step.
+
+`await bot.wait_for_prediction_steps(2, timeout=3)` waits for two qualifying
+steps after registration and returns the second. A non-positive integer
+returns `None` immediately. A pending wait raises `TimeoutError` at the
+deadline or `ConnectionError` if its session ends. Unsubscribe with the
+function returned by `subscribe_prediction_steps` and register again after
+reconnecting. Both APIs are available in MCP scripts.
+
+While local movement prediction is paused, the input clock still submits
+neutral frames and teleport acknowledgements. The pause produces no prediction
+steps or predicted landings. An existing step wait keeps its deadline and
+counts qualifying steps again after prediction resumes.
+
 ## Observe teleport acknowledgement submissions
 
 After joining, call `bot.subscribe_teleport_acknowledgements(callback)` to
