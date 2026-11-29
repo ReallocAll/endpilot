@@ -1148,6 +1148,111 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_released()
         self.stream.on_send = None
 
+    async def test_cruise_reuses_measured_full_height_floors(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        for x in range(9):
+            for y in (99, 100, 101):
+                self.set_block((x, y, 0), self.STONE if y == 99 else self.AIR)
+                self.set_block((x, y, 0), self.AIR, layer=1)
+        rules = NavigationRules(8, 0)
+        goal = FootGoal((7, 100, 0))
+        ordinary = None
+        for mode in ("stone", "mixed", "ice", "wet", "missing"):
+            with self.subTest(mode=mode):
+                # Cobblestone, stone bricks, oak planks, and upright deepslate.
+                for x, block in zip(range(2, 6), (1741778478, 1972208509, 1921718966, 994207970)):
+                    self.set_block((x, 99, 0), self.STONE if mode == "stone" else block)
+                if mode == "ice":
+                    self.set_block((3, 99, 0), 445316843)
+                self.set_block((3, 99, 0), 0x483B8B2A if mode == "wet" else self.AIR, layer=1)
+                if mode == "missing":
+                    del self.blocks._updates[(3, 99, 0, 1)]
+                self.set_position(.5, .5, on_ground=True, teleport=True)
+                self.stream.sent.clear()
+                result = await self.bot.navigate(goal, rules=rules)
+                sent = len(self.stream.sent)
+                if mode == "stone":
+                    self.assertEqual(result.status, "reached")
+                    ordinary = sent
+                elif mode == "mixed":
+                    self.assertEqual((result.status, sent), ("reached", ordinary))
+                elif mode == "ice":
+                    self.assertEqual(result.status, "reached")
+                    self.assertGreater(sent, ordinary)
+                else:
+                    # Water or missing evidence never get the dry continuous movement.
+                    self.assertTrue(result.status != "reached" or sent > ordinary)
+                self.assert_released()
+
+    async def test_wide_corner_only_releases_for_a_fresh_sprint_boost(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        path = {(x, 0) for x in range(5)} | {(4, z) for z in range(1, 4)}
+        outer = {(5, z) for z in range(3)}
+        for x in range(-1, 7):
+            for z in range(-1, 5):
+                for y in (99, 100, 101):
+                    solid = y == 99 or (x, z) not in path | outer
+                    self.set_block((x, y, z), self.STONE if solid else self.AIR)
+                    self.set_block((x, y, z), self.AIR, layer=1)
+        b = self.binding
+        sprint = b.AttributeModifier(
+            id="d208fc00-42aa-4aad-9276-d5446530de43", name="Sprinting speed boost", amount=.30,
+            operation=b.AttributeModifierOperation.OPERATION_MULTIPLY_TOTAL,
+            operand=b.AttributeOperands.OPERAND_CURRENT,
+        )
+
+        def update(speed, tick, modifiers):
+            attr = b.AttributeData(name="minecraft:movement", current_value=speed,
+                                   default_value=.1, modifiers=modifiers)
+            msg = b.UpdateAttributesPacket(runtime_id=1, tick=tick, attribute_data=[attr])
+            self.movement._on_packet(self.stream.protocol.encode(msg))
+
+        goal = FootGoal((4, 100, 3))
+        rules = NavigationRules(7, 0)
+        for mode in ("reset", "persistent", "unmarked", "stale", "blocked", "missing"):
+            with self.subTest(mode=mode):
+                self.set_block((4, 99, 0), self.STONE)
+                self.set_block((4, 99, 0), self.AIR, layer=1)
+                self.set_position(.5, .5, on_ground=True, teleport=True)
+                self.stream.sent.clear()
+                started = None
+                releases = []
+                update(.1, 0, [])
+
+                def report():
+                    nonlocal started
+                    frame = self.stream.sent[-1]
+                    tick = int(frame.client_tick)
+                    if started is None and frame.pos.z > .55 and frame.pos_delta.x > .02:
+                        started = len(self.stream.sent)
+                        update(.13, max(0, tick - (4 if mode == "stale" else 0)),
+                               [] if mode == "unmarked" else [sprint])
+                        if mode == "blocked":
+                            self.set_block((4, 99, 0), self.AIR)
+                        elif mode == "missing":
+                            self.blocks._updates.pop((4, 99, 0, 1))
+                    elif (started is not None and not releases
+                          and max(abs(frame.move.x), abs(frame.move.y)) == 0):
+                        releases.append(len(self.stream.sent))
+                        if mode == "reset":
+                            update(.10, tick, [])
+
+                self.stream.on_send = report
+                result = await self.bot.navigate(goal, ticks=160, rules=rules)
+                self.assertIsNotNone(started)
+                after = self.stream.sent[started:]
+                if mode == "reset":
+                    self.assertEqual(result.status, "reached")
+                    self.assertEqual(releases, [started + 1])
+                    self.assertTrue(any(max(abs(p.move.x), abs(p.move.y)) > .01 for p in after[1:]))
+                else:
+                    self.assertIn(result.status, ("unknown", "unreachable"))
+                    self.assertFalse(any(max(abs(p.move.x), abs(p.move.y)) > .01 for p in after))
+                self.assert_released()
+        self.stream.on_send = None
+
     async def test_dry_straight_walk_only_waits_for_a_fresh_vanilla_sprint_reset(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True

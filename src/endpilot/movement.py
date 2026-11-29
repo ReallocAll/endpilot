@@ -36,6 +36,11 @@ if TYPE_CHECKING:
     from .blocks import Blocks
 
 
+# Stock surfaces measured to share the ordinary full-height speed and coast.
+_DRY_CRUISE_FLOORS = frozenset({
+    "minecraft:grass_block", "minecraft:stone", "minecraft:cobblestone",
+    "minecraft:stone_bricks", "minecraft:oak_planks", "minecraft:deepslate",
+})
 _HORIZONTAL_STEPS = ((0, 1), (1, 0), (0, -1), (-1, 0))
 _DOOR_PANEL_INSET = 3 / 16 + _PLAYER_HALF_WIDTH
 _DROP_PICKUP_RADIUS = 1.2
@@ -3432,7 +3437,7 @@ class Movement:
             feet = blocks.observed_block(cell)
             cover = None if feet is None else blocks._vanilla_state(feet.runtime_id)
             # These full-height surfaces use the calibrated ordinary ground friction.
-            return (state is not None and state.name in ("minecraft:grass_block", "minecraft:stone")
+            return (state is not None and state.name in _DRY_CRUISE_FLOORS
                     and state.unit_cube and not state.unsafe_support
                     and blocks._stance_air(blocks.observed_block(floor, layer=1)) is True
                     and blocks._flat_stance(cell, allow_vegetation=(
@@ -5382,15 +5387,15 @@ class Movement:
                             # A server-side sprint burst can outlive local sprint state.
                             # Give it one geometry-checked release, never a boosted drive.
                             known_sprint = self._observed_sprint_speed_at
-                            if (corner is None and corner_corridor is None
-                                    and rolling and not door_entry and not door_exit and not sprint_neutral_sent
+                            if (corridor is not None
+                                    and not door_entry and not door_exit and not sprint_neutral_sent
                                     and known_sprint is not None and known_sprint[1] == self._pose_generation
                                     and 0 < self._tick - known_sprint[0] <= 2
                                     and math.isclose(self._movement_speed, .13, abs_tol=1e-6)):
                                 try:
                                     await send_input(False, move_vector=(0., 0.), **walk_args,
                                         validate_step=lambda a, b: check_cruise_step(
-                                            a, b, (anchor, route[0], aim), neutral_sprint=True))
+                                            a, b, corridor, neutral_sprint=True))
                                 except _StraightWalkUnsafe:
                                     return abandon("unknown", "edge_unavailable")
                                 sprint_neutral_sent = True
