@@ -1,4 +1,5 @@
 import asyncio
+from functools import partial
 import unittest
 from unittest.mock import patch
 
@@ -134,6 +135,12 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "observed"):
             await blocked
 
+    def workstation_swap_entries(self):
+        right_click = partial(self.bot.click_window_slot, button="right")
+        return (("brew", "left", self.bot.click_window_slot),
+                ("blast", "explicit", self.bot.swap_cursor_with_inventory),
+                ("brew", "right", right_click), ("blast", "right", right_click))
+
     async def test_attached_inventory_swaps_different_types_with_either_public_entry(self):
         pending = self.hold_requests()
         for kind in ("brew", "blast"):
@@ -144,18 +151,18 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
                 cursor = self.bot._inventory._cursor_item
                 peer = main[13]
                 offset = len(self.outgoing())
-                with self.assertRaisesRegex(ValueError, "requires compatible stacks"):
-                    await self.bot.click_window_slot(13, button="right")
                 self.player_slot(12, self.stack(ranges.PAPER, 1, 8, user_data=named("Other paper")))
-                with self.assertRaisesRegex(ValueError, "requires compatible stacks"):
-                    await self.bot.click_window_slot(12)
+                for button in ("left", "right"):
+                    with self.assertRaisesRegex(ValueError, "requires compatible stacks"):
+                        await self.bot.click_window_slot(12, button=button)
                 with self.assertRaisesRegex(ValueError, "different item types"):
                     await self.bot.swap_cursor_with_inventory(12)
                 self.assertEqual(len(self.outgoing()), offset)
 
                 for entry, before, after in (
                     (self.bot.click_window_slot, (cursor, peer), (peer, cursor)),
-                    (self.bot.swap_cursor_with_inventory, (peer, cursor), (cursor, peer)),
+                    (partial(self.bot.click_window_slot, button="right"), (peer, cursor), (cursor, peer)),
+                    (self.bot.swap_cursor_with_inventory, (cursor, peer), (peer, cursor)),
                 ):
                     swapping = self.start(entry(13))
                     request = await asyncio.wait_for(pending.get(), 1)
@@ -254,9 +261,9 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_attached_inventory_partial_swap_retires_only_the_disproved_repeat(self):
         pending = self.hold_requests()
-        for kind, entry in (("brew", self.bot.click_window_slot), ("blast", self.bot.swap_cursor_with_inventory)):
+        for kind, button, entry in self.workstation_swap_entries():
             for corrected in ("main", "cursor"):
-                with self.subTest(kind=kind, corrected=corrected):
+                with self.subTest(kind=kind, button=button, corrected=corrected):
                     self.seed_workstation_swap(kind)
                     offset = len(self.outgoing())
                     first = self.start(entry(13))
@@ -329,10 +336,10 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_late_workstation_swap_distinguishes_carried_and_reobserved_main_slot(self):
         pending = self.hold_requests()
-        for kind, entry in (("brew", self.bot.click_window_slot), ("blast", self.bot.swap_cursor_with_inventory)):
+        for kind, button, entry in self.workstation_swap_entries():
             for report in ("carried", "slot", "content"):
                 for corrected in ("main", "cursor", "both"):
-                    with self.subTest(kind=kind, report=report, corrected=corrected):
+                    with self.subTest(kind=kind, button=button, report=report, corrected=corrected):
                         self.seed_workstation_swap(kind)
                         old_window = self.bot.open_window
                         offset = len(self.outgoing())
@@ -1000,7 +1007,6 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
                 self.player_slot(12, self.stack(IRON_INGOT, 63, 31))
                 self.player_slot(13, self.stack())
                 self.player_slot(14, self.stack())
-                self.player_slot(15, self.stack(COAL, 2, 32))
                 box = self.bot.container_slots
                 for operation, take, index, amount, main, cursor in (
                     (self.bot.take_inventory_to_cursor(11, half=True), True, 11, 5, (4, 30), (5, 33)),
@@ -1008,6 +1014,8 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
                     (self.bot.place_one_from_cursor(13), False, 13, 1, (1, 34), (3, 33)),
                     (self.bot.click_window_slot(14), False, 14, 3, (3, 33), (0, None)),
                     (self.bot.click_window_slot(11), True, 11, 4, (0, None), (4, 30)),
+                    (self.bot.click_window_slot(11), False, 11, 4, (4, 30), (0, None)),
+                    (self.bot.click_window_slot(11, button="right"), True, 11, 2, (2, 30), (2, 35)),
                 ):
                     task = self.start(operation)
                     request = await asyncio.wait_for(pending.get(), 1)
@@ -1022,11 +1030,6 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(self.bot.last_cursor_observation.count, cursor[0])
                     self.assertEqual(self.bot.inventory_slots[index].stack_size, main[0])
                     self.assertEqual(self.bot.container_slots, box)
-                before = len(self.outgoing())
-                with self.assertRaisesRegex(ValueError, "compatible stacks"):
-                    await self.bot.click_window_slot(15, button="right")
-                self.assertEqual(len(self.outgoing()), before)
-                self.assertEqual(self.bot.last_cursor_observation.count, 4)
 
     async def test_furnace_return_merges_before_earlier_empty_and_rechecks_natural_block_updates(self):
         self.seed_furnace_return()

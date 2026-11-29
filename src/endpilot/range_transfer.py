@@ -421,7 +421,7 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
             if furnace:
                 raise ValueError("clicking furnace fuel cannot swap incompatible stacks")
             same_item = cursor.id == peer.id
-            if workstation and (right or same_item):
+            if workstation and same_item:
                 raise ValueError("clicking main inventory with an occupied workstation cursor requires compatible stacks")
             if same_item:
                 if crafting_slot or armor_slot or offhand_slot:
