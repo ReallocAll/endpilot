@@ -91,17 +91,20 @@ coordinates in a verified protocol 2225 Overworld with block Y from `-64`
 through `319`.
 MCP scripts can call `bot.sky_light([x, y, z])` with the same integer coordinates.
 
-The target needs known air in its extra layer. Dry air and default ordinary
-glass transmit sky light. A column of those states open through Y319 receives
-`15` at every directly exposed cell. Light loses one level at each subsequent
-step through one of the six block faces. Default dry stone, oak planks and
-cobblestone block propagation and return `0` at their own positions.
+The target needs known air in its extra layer. A column of dry air or default
+ordinary glass open through Y319 receives `15` at every directly exposed cell.
+Dry upper and lower oak slabs, default powder snow and oak leaves with
+`persistent_bit=1, update_bit=0` pass light with a one-level loss, even on a
+downward step from direct light. Each further step loses one level, including
+steps through air or glass. Default dry stone, oak planks, cobblestone and
+tinted glass block propagation and return `0` at their own positions.
 
 The result is `None` for an unsupported target or if missing observations or
-other materials leave more than one possible light level. The query uses
-current terrain observations. Time and weather affect the server's live
-lighting readings. This structural result stays the same when the terrain
-stays the same.
+other materials leave more than one possible light level. Light entering a
+slab, powder snow or the supported oak leaves at Y319 is also treated as
+unknown. The query uses current terrain observations. Time and weather affect
+the server's live lighting readings. This structural result stays the same
+when the terrain stays the same.
 
 ## Read observed block collision boxes
 

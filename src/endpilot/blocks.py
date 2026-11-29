@@ -67,12 +67,19 @@ _BLOCK_LIGHT_MATERIALS = {
     "minecraft:torch": (True, {"torch_facing_direction": {"top", "east", "west", "north", "south"}}),
     "minecraft:soul_torch": (True, {"torch_facing_direction": {"top"}}),
 }
-# Default dry states verified against structural sky light in protocol 2225.
+# Exact dry states verified against structural sky light in protocol 2225.
+_SkyLightMaterial = Literal["direct", "diffuse", "opaque"]
 _SKY_LIGHT_MATERIALS = {
-    "minecraft:glass": True,
-    "minecraft:stone": False,
-    "minecraft:oak_planks": False,
-    "minecraft:cobblestone": False,
+    "minecraft:glass": ("direct", ({},)),
+    "minecraft:stone": ("opaque", ({},)),
+    "minecraft:oak_planks": ("opaque", ({},)),
+    "minecraft:cobblestone": ("opaque", ({},)),
+    "minecraft:tinted_glass": ("opaque", ({},)),
+    "minecraft:oak_slab": ("diffuse", (
+        {"minecraft:vertical_half": "bottom"}, {"minecraft:vertical_half": "top"},
+    )),
+    "minecraft:powder_snow": ("diffuse", ({},)),
+    "minecraft:oak_leaves": ("diffuse", ({"persistent_bit": 1, "update_bit": 0},)),
 }
 _MAX_LIGHT = 15
 _CREATIVE_MINING_OBSERVATION_TIMEOUT = 15
@@ -1201,7 +1208,7 @@ class Blocks:
             frontier = next_frontier
         return best if best >= unknown_bound else None
 
-    def _sky_light_material(self, position: tuple[int, int, int]) -> bool | None:
+    def _sky_light_material(self, position: tuple[int, int, int]) -> _SkyLightMaterial | None:
         primary = self.observed_block(position)
         if primary is None:
             return None
@@ -1209,9 +1216,16 @@ class Blocks:
         if extra is None or extra.is_air is not True:
             return None
         if primary.is_air is True:
-            return True
+            return "direct"
         state = self._block_state_details(primary.runtime_id)
-        return _SKY_LIGHT_MATERIALS.get(state[0]) if state is not None and not state[1] else None
+        if state is None:
+            return None
+        name, properties = state
+        material = _SKY_LIGHT_MATERIALS.get(name)
+        if material is None:
+            return None
+        transmission, states = material
+        return transmission if properties in states else None
 
     def sky_light(self, position: tuple[int, int, int]) -> int | None:
         if (self._closed or self._protocol != 2225 or self._custom_blocks or self.dimension_id != 0
@@ -1223,21 +1237,30 @@ class Blocks:
             return None
         if not bounds.min_y <= position[1] < bounds.max_y_exclusive:
             return None
+        top_y = bounds.max_y_exclusive - 1
+
         @cache
-        def material(point: tuple[int, int, int]) -> bool | None:
-            return self._sky_light_material(point)
+        def material(point: tuple[int, int, int]) -> _SkyLightMaterial | None:
+            observed = self._sky_light_material(point)
+            # Light entering a filter at the top of the world has not been verified.
+            return None if point[1] == top_y and observed == "diffuse" else observed
 
         target = material(position)
-        if target is not True:
-            return 0 if target is False else None
+        if target is None:
+            return None
+        if target == "opaque":
+            return 0
 
         def distance_to_sky(allow_unknown: bool, limit: int) -> int | None:
             vertical: dict[tuple[int, int, int], bool] = {}
-            top_y = bounds.max_y_exclusive - 1
 
             def passes(point: tuple[int, int, int]) -> bool:
                 cell = material(point)
-                return cell is not False if allow_unknown else cell is True
+                return cell in ("direct", "diffuse") or (cell is None and allow_unknown)
+
+            def passes_direct(point: tuple[int, int, int]) -> bool:
+                cell = material(point)
+                return cell == "direct" or (cell is None and allow_unknown)
 
             def direct(point: tuple[int, int, int]) -> bool:
                 x, y, z = point
@@ -1246,7 +1269,7 @@ class Blocks:
                 top = (x, top_y, z)
                 reaches_top = vertical.get(top)
                 if reaches_top is None:
-                    vertical[top] = reaches_top = passes(top)
+                    vertical[top] = reaches_top = passes_direct(top)
                 if not reaches_top:
                     return False
                 ray = []
@@ -1255,7 +1278,7 @@ class Blocks:
                     reaches_sky = vertical.get(above)
                     if reaches_sky is not None:
                         break
-                    if not passes(above):
+                    if not passes_direct(above):
                         vertical[above] = reaches_sky = False
                         break
                     ray.append(above)

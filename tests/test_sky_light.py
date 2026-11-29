@@ -4,8 +4,16 @@ import unittest
 
 from endpilot import Bot
 from endpilot.protocol import write_batch
-from test_block_light import AIR, COBBLESTONE, GLASS, OAK_PLANKS, SOURCE_WATER, STONE, TINTED_GLASS
+from test_block_light import AIR, COBBLESTONE, GLASS, GLOWSTONE, OAK_PLANKS, SOURCE_WATER, STONE, TINTED_GLASS
 import test_world_observation as world
+
+
+OAK_SLAB_BOTTOM = (10165, 2747170404)
+OAK_SLAB_TOP = (10166, 1728771929)
+POWDER_SNOW = (351, 196630051)
+OAK_LEAVES_PERSISTENT = (3598, 2148803874)
+OAK_LEAVES_UPDATING = (3599, 3204110445)
+OAK_LEAVES_DECAYABLE = (3596, 2110714365)
 
 
 class SkyLightTests(unittest.IsolatedAsyncioTestCase):
@@ -44,7 +52,7 @@ class SkyLightTests(unittest.IsolatedAsyncioTestCase):
                 await self.deliver(self.update(obvious_stone, STONE, hashed=hashed))
                 self.assertEqual(self.query(obvious_stone), [0])
                 await self.deliver(self.update(obvious_stone, TINTED_GLASS, hashed=hashed))
-                self.assertEqual(self.query(obvious_stone), [None])
+                self.assertEqual(self.query(obvious_stone), [0])
                 await self.bot.close()
 
     async def test_dry_building_materials_in_a_window_between_columns(self):
@@ -61,7 +69,9 @@ class SkyLightTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.query(target, window), [None, None])
 
                 await self.deliver(self.air(19, column=(1, 0)))
-                for material, levels in ((GLASS, [14, 15]), (OAK_PLANKS, [0, 0]), (COBBLESTONE, [0, 0])):
+                for material, levels in (
+                    (GLASS, [14, 15]), (OAK_PLANKS, [0, 0]), (COBBLESTONE, [0, 0]), (TINTED_GLASS, [0, 0]),
+                ):
                     await self.deliver(self.update(window, material, hashed=hashed))
                     self.assertEqual(self.query(target, window), levels)
                     await self.deliver(self.update(window, SOURCE_WATER, hashed=hashed, layer=1))
@@ -69,6 +79,41 @@ class SkyLightTests(unittest.IsolatedAsyncioTestCase):
                     await self.deliver(self.update(window, AIR, hashed=hashed, layer=1))
                     self.assertEqual(self.query(target, window), levels)
                 await self.bot.close()
+
+    async def test_dry_filters_end_direct_light_and_each_later_step_loses_one(self):
+        source, first, second = (6, 319, 8), (6, 318, 8), (6, 317, 8)
+        side, down, inside = (7, 317, 8), (7, 316, 8), (7, 315, 8)
+        path = (source, first, second, side, down, inside)
+        shell = set(product(range(5, 9), range(314, 320), range(7, 10))) - set(path)
+        for hashed in (False, True):
+            with self.subTest(hashed=hashed):
+                await self.connect(hashed_runtime_ids=hashed)
+                await self.deliver(self.air(19), *(self.update(cell, STONE, hashed=hashed) for cell in sorted(shell)))
+                self.assertEqual(self.query(*path), [15, 15, 15, 14, 13, 12])
+                for upper, lower in ((OAK_SLAB_BOTTOM, OAK_SLAB_TOP), (POWDER_SNOW, OAK_LEAVES_PERSISTENT)):
+                    await self.deliver(self.update(first, upper, hashed=hashed), self.update(second, lower, hashed=hashed))
+                    self.assertEqual(self.query(*path), [15, 14, 13, 12, 11, 10])
+                    await self.deliver(self.update(second, SOURCE_WATER, hashed=hashed, layer=1))
+                    self.assertEqual(self.query(*path), [15, 14, None, None, None, None])
+                    await self.deliver(self.update(second, AIR, hashed=hashed, layer=1))
+                for unverified in (OAK_LEAVES_UPDATING, OAK_LEAVES_DECAYABLE):
+                    await self.deliver(self.update(second, unverified, hashed=hashed))
+                    self.assertEqual(self.query(*path), [15, 14, None, None, None, None])
+                await self.deliver(self.update(second, TINTED_GLASS, hashed=hashed))
+                self.assertEqual(self.query(*path), [15, 14, 0, 0, 0, 0])
+                await self.bot.close()
+
+    async def test_world_top_filter_entry_stays_unknown(self):
+        await self.connect(hashed_runtime_ids=True)
+        below, top = (6, 318, 8), (6, 319, 8)
+        walls = ((5, 318, 8), (7, 318, 8), (6, 317, 8), (6, 318, 7), (6, 318, 9))
+        await self.deliver(self.air(19), *(self.update(wall, STONE) for wall in walls))
+        for state, levels in (
+            (AIR, [15, 15]), (OAK_SLAB_BOTTOM, [None, None]), (POWDER_SNOW, [None, None]),
+            (OAK_LEAVES_PERSISTENT, [None, None]), (TINTED_GLASS, [0, 0]),
+        ):
+            await self.deliver(self.update(top, state))
+            self.assertEqual(self.query(top, below), levels)
 
     async def test_single_passage_attenuates_side_and_down_to_distance_fourteen(self):
         await self.connect(hashed_runtime_ids=True)
@@ -81,6 +126,8 @@ class SkyLightTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.query((0, 318, 8), (1, 318, 8), (1, 317, 8), (0, 317, 8)),
                          [15, 14, 13, 0])
         self.assertEqual(self.query((14, 318, 8), (15, 318, 8)), [1, 0])
+        await self.deliver(self.update((1, 318, 8), OAK_SLAB_TOP))
+        self.assertEqual(self.query((1, 318, 8), (1, 317, 8), (14, 318, 8), (15, 318, 8)), [14, 13, 1, 0])
         await self.deliver(self.update((0, 319, 8), STONE))
         self.assertEqual(self.query((0, 318, 8), (1, 317, 8), (14, 318, 8)), [0, 0, 0])
 
@@ -91,7 +138,7 @@ class SkyLightTests(unittest.IsolatedAsyncioTestCase):
         cells = {point, optional, opening, (6, 319, 8)}
         shell = set(product(range(5, 10), range(317, 320), range(7, 10))) - cells
         await self.deliver(self.air(19), *(self.update(cell, STONE) for cell in sorted(shell)),
-                           self.update(optional, TINTED_GLASS))
+                           self.update(optional, GLOWSTONE))
         self.assertEqual(self.query(point), [14])
         await self.deliver(self.update((6, 319, 8), STONE))
         self.assertEqual(self.query(point), [0])
