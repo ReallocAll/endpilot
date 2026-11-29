@@ -5,6 +5,7 @@ from .authentication import BedrockCredentialProvider, BedrockCredentials, Submi
 from .beds import BedObservation, PlayerRespawnPoint, SleepRejected
 from .biome_data import BiomeDefinition, VanillaBiome, vanilla_biomes
 from .block_catalog import VanillaBlock, VanillaBlockToolProperties, vanilla_blocks
+from .block_location import BlockLocation, locate_block
 from .block_raycast import BlockRaycastResult, MiningFaceResult
 from .blocks import (
     BlockChange, BlockEntityUpdate, BlockMatch, BlockObservation, BlockSearchResult, BlockState, BlockStateObservation,
@@ -98,6 +99,7 @@ __all__ = [
     "BlockFaceMatch",
     "BlockInteractionGoal",
     "BlockInteractionMatch",
+    "BlockLocation",
     "BlockMatch",
     "BlockObservation",
     "BlockPlacementGoal",
@@ -261,6 +263,7 @@ __all__ = [
     "WorldTime",
     "XZGoal",
     "YGoal",
+    "locate_block",
     "transfer_container_range",
     "transfer_inventory_range",
     "transfer_item",

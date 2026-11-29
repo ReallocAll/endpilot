@@ -1,5 +1,26 @@
 # World and terrain
 
+## Locate a world block
+
+`locate_block(position)` floors each coordinate of a three-item sequence of
+finite `int` or `float` world coordinates. It works offline and returns an
+immutable `BlockLocation`. Invalid input raises `ValueError`.
+
+```python
+from endpilot import locate_block
+
+loc = locate_block((-11.25, -12.01, -8.25))
+loc.position        # (-12, -13, -9), the integer world block (x, y, z)
+loc.column          # (-1, -1), the column (chunk_x, chunk_z)
+loc.section_y       # -1, the signed section number
+loc.section_origin  # (-16, -16, -16), the lowest world coordinates in the section
+loc.local           # (4, 3, 7), the section-local block (x, y, z), each from 0 to 15
+loc.storage_index   # 1139, the Bedrock section index (x << 8) | (z << 4) | y
+```
+
+Pass `loc.position` to block or biome queries. For a stored terrain column,
+load `loc.column` and pass `loc.position` to the snapshot's `block` method.
+
 ## Read an observed block
 
 `bot.observed_block((x, y, z), layer=0)` reads the primary-layer cache at

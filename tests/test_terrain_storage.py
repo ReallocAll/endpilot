@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from endpilot import Bot, ColumnCoverageInvalidated, TerrainSectionData, TerrainStorage, TerrainStorageError
+from endpilot import Bot, ColumnCoverageInvalidated, TerrainSectionData, TerrainStorage, TerrainStorageError, locate_block
 from endpilot.protocol import _write_uint, write_batch
 from test_scheduled_input import ManualClock, Wire
 
@@ -177,21 +177,30 @@ class TerrainStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(old.block(POSITION, layer=2).source, "current")
 
     async def test_packed_palette_preserves_cell_order_at_negative_coordinates(self):
-        position = (-12, -13, -9)
-        index = (4 << 8) | (7 << 4) | 3
+        # Set wire slot 1139 independently of the location used to query it.
+        index = 1139
         words = bytearray(512)
         struct.pack_into("<I", words, (index // 32) * 4, 1 << (index % 32))
         payload = (b"\x09\x02\xff\x03" + words + _signed_varint(2) + _signed_varint(STONE)
                    + _signed_varint(LADDER_NORTH) + b"\x01" + _signed_varint(WATER))
         await self.join(self.section(x=-1, y=-1, z=-1, payload=payload))
-        online = await self.bot.terrain_column((-1, -1))
+        location = locate_block((-11.25, -12.01, -8.25))
+        self.assertEqual(location.storage_index, index)
+        sent = len(self.wire.sent)
+        self.assertEqual(self.bot.observed_block(location.position).runtime_id, LADDER_NORTH)
+        self.assertEqual(self.bot.observed_block(location.position, layer=1).runtime_id, WATER)
+        online = await self.bot.terrain_column(location.column)
+        self.assertEqual(len(self.wire.sent), sent)
         await self.bot.close()
-        offline = await self.archived((-1, -1))
+        offline = await self.archived(location.column)
+        self.assertEqual(online.current_sections, (location.section_y,))
+        self.assertEqual(offline.stored_sections, (location.section_y,))
         for column in (online, offline):
-            self.assertEqual(column.block(position).name, "minecraft:ladder")
+            self.assertEqual(column.block(location.position).name, "minecraft:ladder")
+            self.assertEqual(column.block((-11, -13, -9)).name, "minecraft:stone")
             self.assertEqual(column.block((-12, -12, -9)).name, "minecraft:stone")
             self.assertEqual(column.block((-12, -13, -10)).name, "minecraft:stone")
-            self.assertEqual(column.block(position, layer=1).name, "minecraft:water")
+            self.assertEqual(column.block(location.position, layer=1).name, "minecraft:water")
 
     async def test_reconnect_keeps_old_id_context_with_sparsely_current_unknown(self):
         await self.join()
