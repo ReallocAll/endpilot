@@ -595,14 +595,18 @@ and tool combination yields no item. `None` means the rule, state, or
 tool is unknown or outside the bundled coverage. Unsupported protocols
 raise `ValueError`, as in `vanilla_blocks()`.
 
-The table covers verified single-item rules for 98 block types, including
-colored concrete and wool slabs and stairs, and shelf mushrooms. For
-example, a black concrete double slab yields `("minecraft:black_concrete_slab",)`
+The verified single-item rules include colored concrete and wool slabs
+and stairs, as well as shelf mushrooms. For example, a black concrete double slab yields `("minecraft:black_concrete_slab",)`
 with a copper pickaxe and `()` with bare hands. For wheat, `growth` values
 0 through 6 yield `("minecraft:wheat_seeds",)`. At `growth=7` the result is
 `("minecraft:wheat", "minecraft:wheat_seeds")`. Mature wheat can drop
-without seeds. Both rules cover bare hands and the same 48 supported
-unenchanted tools. Counts, probabilities, container contents, enchantments,
+without seeds. These rules cover bare hands and the same 48 supported
+unenchanted tools.
+
+Diamond ore and deepslate diamond ore each use an empty state mapping.
+A plain iron pickaxe yields `("minecraft:diamond",)`. Plain wooden, stone,
+copper, and golden pickaxes yield `()`. Other tool choices for these ores
+return `None`. Counts, probabilities, container contents, enchantments,
 and effects from other blocks are outside the scope of this query.
 
 ## Read a biome ID

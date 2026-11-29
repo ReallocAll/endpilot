@@ -83,6 +83,26 @@ class BlockDropKindsTests(unittest.TestCase):
             self.assertEqual(vanilla_block_drops(state.name, state.properties), ())
             self.assertEqual(vanilla_block_drops(state.name, state.properties, tool="minecraft:wooden_axe"), ())
 
+    def test_diamond_ores_resolve_only_verified_ordinary_picks(self):
+        low_picks = ("wooden", "stone", "copper", "golden")
+        unknown_tools = (None, "minecraft:diamond_pickaxe", "minecraft:netherite_pickaxe", "minecraft:iron_axe",
+                         "minecraft:stick", "iron_pickaxe", "custom:iron_pickaxe")
+        for name, runtime_id in (("minecraft:diamond_ore", 1419890941), ("minecraft:deepslate_diamond_ore", 811072115)):
+            state = BlockStateObservation((0, 0, 0), runtime_id, 0, name, {})
+            with self.subTest(block=name):
+                self.assertEqual(vanilla_block_drops(state.name, state.properties, tool="minecraft:iron_pickaxe"),
+                                 ("minecraft:diamond",))
+                for material in low_picks:
+                    with self.subTest(tool=material):
+                        self.assertEqual(vanilla_block_drops(state.name, state.properties,
+                                                            tool=f"minecraft:{material}_pickaxe"), ())
+                for tool in unknown_tools:
+                    with self.subTest(tool=tool):
+                        self.assertIsNone(vanilla_block_drops(state.name, state.properties, tool=tool))
+                for properties in (None, [], {"extra": 0}):
+                    with self.subTest(properties=properties):
+                        self.assertIsNone(vanilla_block_drops(name, properties, tool="minecraft:iron_pickaxe"))
+
     def test_shelf_mushroom_growth_uses_the_same_item_without_reporting_quantities(self):
         for growth in (0, 1):
             state = {"growth": growth, "minecraft:cardinal_direction": "north"}
