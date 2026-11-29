@@ -132,13 +132,13 @@ class _CommandAdvertisement:
                 position, offset = consumed
                 continue
             if ref in ("selection", "execute-target"):
-                next_word = _complete_target(
+                consumed = _complete_target(
                     spans, position, offset, end, player_names, matches,
                     entity_types=self.entity_selector_types if ref == "execute-target" else None,
                 )
-                if next_word is None:
+                if consumed is None:
                     return None
-                position, offset = next_word, 0
+                position, offset = consumed
                 continue
             if position == end:
                 active = prefix[offset:]
@@ -314,15 +314,11 @@ def _matches_decimal_argument(argument: str) -> bool:
 def _complete_target(
     spans: list[re.Match[str]], position: int, offset: int, end: int, names: Collection[str] | None,
     matches: dict[int, list[str]], *, entity_types: frozenset[str] | None,
-) -> int | None:
+) -> _WordPosition | None:
     text = spans[0].string
     start = spans[position].start() + offset if position < len(spans) else len(text)
     if text.startswith("@", start):
-        if position == end:
-            return None
-        if entity_types is not None:
-            return _consume_entity_selector(spans, position, offset, end, entity_types)
-        return position + 1 if spans[position].group()[offset:] == "@s" else None
+        return _consume_entity_selector(spans, position, offset, end, entity_types)
     if names is None:
         return None
     if text.startswith('"', start):
@@ -334,7 +330,7 @@ def _complete_target(
         elif quoted.end() < len(text) and text[quoted.end()].isspace():
             name = _PLAYER_NAME_ESCAPE.sub(r"\1", quoted[1])
             if name.isprintable() and name in names:
-                return _word_after(spans, position, end, quoted.end())
+                return _word_position_after(spans, position, end, quoted.end())
         return None
     if position == end:
         tokens = tuple(_player_tokens(text[start:], names, escapes=True))
@@ -342,29 +338,33 @@ def _complete_target(
             matches.setdefault(start, []).extend(tokens)
         return None
     name = spans[position].group()[offset:]
-    return position + 1 if name in names and _literal_player_token(name) == name else None
+    return (position + 1, 0) if name in names and _literal_player_token(name) == name else None
 
 
 def _consume_entity_selector(
-    spans: list[re.Match[str]], position: int, offset: int, end: int, entity_types: frozenset[str],
-) -> int | None:
+    spans: list[re.Match[str]], position: int, offset: int, end: int, entity_types: frozenset[str] | None,
+) -> _WordPosition | None:
+    ordinary_selection = entity_types is None
+    if position == end and not ordinary_selection:
+        return None
     first = spans[position]
     target = first.group()[offset:]
     selector = target[:2]
-    if selector not in _BARE_ENTITY_SELECTORS:
+    # Only the native execute branches have established support for @e and type filters.
+    if selector not in _BARE_ENTITY_SELECTORS or (selector == "@e" and entity_types is None):
         return None
     if len(target) == 2:
-        return position + 1
+        return (position + 1, 0) if position < end else None
     if target[2] != "[":
         return None
     filter_end = first.start() + offset + 3
-    limit = spans[end - 1].end()
+    limit = spans[-1].end() if ordinary_selection else spans[end - 1].end()
     seen_type = False
     while (field := _ENTITY_SELECTOR_FILTER.match(first.string, filter_end, limit)) is not None:
         entity_type, separator = field.groups()
         if entity_type is not None:
             # Bedrock rejects type filters on @p and @a, even for the player type.
-            if seen_type or selector in ("@p", "@a") or entity_type not in entity_types:
+            if entity_types is None or seen_type or selector in ("@p", "@a") or entity_type not in entity_types:
                 return None
             seen_type = True
         filter_end = field.end()
@@ -372,15 +372,20 @@ def _consume_entity_selector(
             break
     else:
         return None
-    # The closing bracket must end a consumed word, even if whitespace divides the filters.
-    return _word_after(spans, position, end, filter_end)
+    # An ordinary selection's closing bracket can delimit the next argument inside a word.
+    return _word_position_after(spans, position, end, filter_end, allow_remainder=ordinary_selection)
 
 
-def _word_after(spans: list[re.Match[str]], position: int, end: int, closing: int) -> int | None:
-    for index in range(position, end):
-        word_end = spans[index].end()
-        if word_end >= closing:
-            return index + 1 if word_end == closing else None
+def _word_position_after(
+    spans: list[re.Match[str]], position: int, end: int, closing: int, *, allow_remainder: bool = False,
+) -> _WordPosition | None:
+    limit = min(end + 1, len(spans)) if allow_remainder else end
+    for index in range(position, limit):
+        word = spans[index]
+        if closing == word.end():
+            return (index + 1, 0) if index < end else None
+        if closing < word.end():
+            return (index, closing - word.start()) if allow_remainder else None
     return None
 
 

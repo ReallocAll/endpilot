@@ -82,6 +82,11 @@ return `"Dm Peer"` and replace the input from the opening quote onward.
 After a complete online name and a separator, `/give "Dm Peer" minecraft:diamond_pick`
 can return `minecraft:diamond_pickaxe` and replace only the item prefix.
 The same matching applies to later parameters and inside `/execute run`.
+An advertised `Selection` also accepts `@p`, `@a`, `@r` and `@s`, including
+the bracketed `tag` filters described below. A bare selector needs a separator.
+After a closing bracket, the next argument can start immediately.
+Both `/effect @a[tag=cohort] sp` and `/effect @a[tag=cohort]sp` can
+return `speed` and replace only `sp`.
 Execution still depends on the server's permissions.
 
 When the catalog advertises the standard `/tell` target, the first argument

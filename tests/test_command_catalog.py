@@ -559,6 +559,7 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         def advertise(symbol, *, other=False):
             records = [packet.CommandData(name="select", alias_enum=2, overloads=[
                 self.overload(choose, symbol, item, optional_from=2),
+                self.overload(choose, symbol, item, 0x00100001, independent),
                 self.overload(choose, 0x00100001, independent),
             ])]
             if other:
@@ -590,9 +591,27 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/select for DmSolo it", "it", "item")
         query("/select for 1 i", "i", "independent")
         query("/select for DmSolo i", "i", "item")
-        query("/select for @s i", "i", "item")
-        query("/select for @a i", "i")
-        query("/select for * i", "i")
+        for target in ("@s", "@p", "@a", "@r", "@s[tag=Probe]", "@r[tag=!Probe]",
+                       "@p[tag=Probe,tag=Other]", "@a[ tag = !Probe , tag = Other ]"):
+            query(f"/select for {target} i", "i", "item")
+        query("/select for @a[tag=Probe]\ti", "i", "item")
+        query("/select for @p", "@p")
+        query("/select for @a[tag=Probe]", "@a[tag=Probe]")
+        query("/select for @a[ tag=Probe ]", "]")
+        query("/select for @a[tag=Probe] ", "", "item")
+        query("/select for @a[tag=Probe]i", "i", "item")
+        query("/select for @a[ tag=Probe , tag=!Other ]i", "i", "item")
+        query("/select for @r[tag=Probe]item 3 in", "in", "independent")
+        query("/select for @r[tag=Probe]it 3 in", "in")
+        query("/select for @r[tag=Probe]item invalid in", "in")
+        query("/select for @a[tag=Probe]unknown", "@a[tag=Probe]unknown")
+        query("/select for @pitem", "@pitem")
+        for target in (
+            "*", "@e", "@e[tag=Probe]", "@p[type=cow]", "@a[tag=Probe,type=cow]",
+            "@s[type=cow]", "@r[type=cow]", "@a[tag=Probe", "@p[]", "@p[tag=!]",
+            "@r[tag=Probe,]", "@r[tag=Probe,,tag=Other]", "@a[tag=Probe,\ttag=Other]", '"@r"',
+        ):
+            query(f"/select for {target} i", "i")
 
         await self.deliver(advertise(selection, other=True))
         query("/choose for Dm", "Dm")
@@ -603,6 +622,8 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/choose for Dm", "Dm")
         query(f"/choose for {spelling} it", "it")
         query("/choose for DmSolo it", "it", "item")
+        query("/choose for @a it", "it")
+        query("/choose for @r[tag=Probe] it", "it")
         await self.deliver(self.catalog())
         query("/select for DmSolo it", "it")
 
@@ -798,7 +819,13 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/route as @e[tag=Probe] r", "r", ())
         query("/route as @e[tag=!Probe] r", "r", ())
         query("/route as @s r", "r", ("run",))
-        query("/teleport @a f", "f", ())
+        query("/teleport @a f", "f", ("fixed",))
+        query("/execute as @e[type=cow] run teleport @r[tag=!Probe, tag=Other] f", "f", ("fixed",))
+        query("/execute as @e[type=cow] run teleport @r[tag=!Probe, tag=Other]f", "f", ("fixed",))
+        query("/execute run teleport @r[tag=!Probe, tag=Other]", "tag=Other]", ())
+        query("/execute as @a[tag=Probe]r", "@a[tag=Probe]r", ())
+        query("/execute as @a[tag=Probe]run say f", "f", ())
+        query("/execute run teleport @a[type=cow] f", "f", ())
         query("/teleport @e[type=cow] f", "f", ())
         query("/teleport @e[type=cow,tag=!Probe] f", "f", ())
         query("/teleport @s f", "f", ("fixed",))
