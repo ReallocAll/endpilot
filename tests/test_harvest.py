@@ -36,10 +36,15 @@ COBBLESTONE_ITEM = 1308
 EMPTY_USER_DATA = bytes(10)  # No NBT and two empty restriction lists.
 
 
-def enchantment_data(binding, level, *, enchantment=None):
+def enchantment_data(binding, level, *, enchantment=None, additional=()):
     enchantment = binding.Enchant.Type.EFFICIENCY if enchantment is None else enchantment
-    return (b"\xff\xff\x01\x0a\x00\x00\x09\x04\x00ench\x0a\x01\x00\x00\x00\x02\x02\x00id"
-            + struct.pack("<h", int(enchantment)) + b"\x02\x03\x00lvl" + struct.pack("<h", level) + b"\x00\x00")
+    entries = ((enchantment, level), *additional)
+    payload = b"".join(
+        b"\x02\x02\x00id" + struct.pack("<h", int(enchant_id))
+        + b"\x02\x03\x00lvl" + struct.pack("<h", enchant_level) + b"\x00"
+        for enchant_id, enchant_level in entries
+    )
+    return b"\xff\xff\x01\x0a\x00\x00\x09\x04\x00ench\x0a" + struct.pack("<i", len(entries)) + payload + b"\x00"
 
 
 class HarvestTests(unittest.IsolatedAsyncioTestCase):
@@ -585,6 +590,79 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await bot.equip_harvest_tool(POSITION), iron)
         packet, = self.stream.sent
         self.assertEqual((packet.selected_slot, packet.item.id), (1, 1206))
+
+    async def test_haste_retains_efficiency_and_unbreaking_pickaxe_on_netherrack(self):
+        bot = await self.connect(native_writes=True)
+        self.ordinary_pose()
+        self.block(NETHERRACK)
+        # Stock 1.26.66.1 item user data including Damage and the restriction lists.
+        iron_data = bytes.fromhex(
+            "ffff010a000003060044616d61676500000000090400656e63680a02000000020200696411000203006c766c030000"
+            "02020069640f000203006c766c020000000000000000000000"
+        )
+        gold_data = bytes.fromhex(
+            "ffff010a000003060044616d61676502000000090400656e63680a0100000002020069640f000203006c766c010000"
+            "0000000000000000"
+        )
+        self.inventory_slot(0, 1201, user_data=iron_data)
+        self.inventory_slot(1, 1200, user_data=gold_data)
+        iron = HarvestTool(0, "minecraft:iron_pickaxe", 6)
+        gold = HarvestTool(1, "minecraft:golden_pickaxe", 12)
+
+        for effect, expected in (("absent", gold), ("haste_ii", gold), ("haste", iron), ("removed", gold)):
+            with self.subTest(effect=effect):
+                if effect == "haste":
+                    self.effect()
+                elif effect == "haste_ii":
+                    self.effect(amplifier=1)
+                elif effect == "removed":
+                    self.effect(remove=True)
+                self.equipment(0, bot.inventory_slots[0])
+                self.stream.sent.clear()
+                self.assertIsNone(bot.estimate_mining_ticks(POSITION))
+                self.assertEqual(bot.best_harvest_tool(POSITION), expected)
+                self.assertEqual(self.stream.sent, [])
+                self.assertEqual(await bot.equip_harvest_tool(POSITION), expected)
+                if expected == iron:
+                    self.assertEqual(self.stream.sent, [])
+                else:
+                    packet, = self.stream.sent
+                    self.assertIsInstance(packet, self.binding.MobEquipmentPacket)
+                    self.assertEqual((packet.selected_slot, packet.item.id, packet.item.net_id_variant,
+                                      packet.item.user_data_buffer), (1, 1200, 101, gold_data))
+
+    async def test_haste_unbreaking_tie_requires_known_enchantments_and_first_tick_speed(self):
+        bot = await self.connect()
+        self.ordinary_pose()
+        self.block(NETHERRACK)
+        self.effect()
+        b = self.binding
+        enchant = b.Enchant.Type
+        self.inventory_slot(1, 1200, user_data=enchantment_data(b, 1))
+        iron = HarvestTool(0, "minecraft:iron_pickaxe", 6)
+        gold = HarvestTool(1, "minecraft:golden_pickaxe", 12)
+        for level, additional, expected in (
+            (2, ((enchant.UNBREAKING, 3),), iron),
+            (1, ((enchant.UNBREAKING, 3),), gold),
+            (2, ((enchant.UNBREAKING, 4),), gold),
+            (2, ((enchant.UNBREAKING, 3), (enchant.UNBREAKING, 1)), gold),
+            (2, ((enchant.EFFICIENCY, 2),), gold),
+            (2, ((enchant.MENDING, 1),), gold),
+            (2, ((enchant.UNBREAKING, 3), (enchant.MENDING, 1)), gold),
+        ):
+            with self.subTest(level=level, additional=additional):
+                self.inventory_slot(0, 1201, user_data=enchantment_data(b, level, additional=additional))
+                self.equipment(0, bot.inventory_slots[0])
+                self.assertEqual(bot.best_harvest_tool(POSITION), expected)
+
+        self.inventory_slot(0, 1201, user_data=enchantment_data(b, 2, additional=((enchant.UNBREAKING, 3),)))
+        self.equipment(0, bot.inventory_slots[0])
+        self.block(CRIMSON_NYLIUM)
+        self.assertEqual(bot.best_harvest_tool(POSITION), gold)
+        self.block(NETHERRACK)
+        self.inventory_slot(1, 1200, user_data=enchantment_data(b, 1, additional=((enchant.FORTUNE, 1),)))
+        self.assertEqual(bot.best_harvest_tool(POSITION), gold)
+        self.assertEqual(self.stream.sent, [])
 
     async def test_haste_uses_legacy_ranking_when_context_or_stack_is_uncertain(self):
         bot = await self.connect()

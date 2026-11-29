@@ -86,20 +86,31 @@ def _efficiency_applies(item_name: str, base_speed: float) -> bool:
     return base_speed > 1 and (item_name == "minecraft:shears" or item_name.endswith(("_pickaxe", "_axe", "_shovel", "_hoe")))
 
 
-def _ordinary_efficiency_bonus(user_data: bytes, efficiency_id: int) -> int | None:
+def _ordinary_efficiency_bonus(user_data: bytes, efficiency_id: int, *, unbreaking_id: int | None = None) -> int | None:
     if len(user_data) < 10:
         return None
     try:
         nbt_data = read_item_user_data(user_data, _strict_enchantments=True)
     except ValueError:
         return None
-    enchants = nbt_data.get("ench", [])
-    enchant = enchants[0] if len(enchants) == 1 else None
-    if (nbt_data.keys() - {"ench", "Damage"} or (enchants and (
-        enchant is None or enchant["id"] != efficiency_id or not 1 <= enchant["lvl"] <= 5
-    ))):
+    if nbt_data.keys() - {"ench", "Damage"}:
         return None
-    return _efficiency_bonus(user_data, efficiency_id)
+    enchants = nbt_data.get("ench", [])
+    if not enchants:
+        return 0
+    if len(enchants) == 1:
+        efficiency, = enchants
+    elif len(enchants) == 2 and unbreaking_id is not None:
+        efficiency, unbreaking = enchants
+        if efficiency["id"] == unbreaking_id:
+            efficiency, unbreaking = unbreaking, efficiency
+        if (unbreaking["id"] != unbreaking_id or not 1 <= unbreaking["lvl"] <= 3
+                or any(entry.keys() != {"id", "lvl"} for entry in enchants)):
+            return None
+    else:
+        return None
+    level = efficiency["lvl"]
+    return level**2 + 1 if efficiency["id"] == efficiency_id and 1 <= level <= 5 else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -393,7 +404,12 @@ class HarvestTools:
         known = vanilla_blocks().get(state.name)
         if known is None or not isfinite(known.hardness) or known.hardness <= 0:
             return None
-        efficiency_id = int(inventory.packets.protocol.binding.Enchant.Type.EFFICIENCY)
+        enchant_type = inventory.packets.protocol.binding.Enchant.Type
+        efficiency_id = int(enchant_type.EFFICIENCY)
+        # Stock netherrack tests measured the same progress with and without Unbreaking.
+        unbreaking_id = (int(enchant_type.UNBREAKING)
+                         if effect == "haste_i" and state.name == "minecraft:netherrack" and name.endswith("_pickaxe")
+                         else None)
         # Both eligible tools must cross the first-tick threshold in ordinary
         # dry survival. The Haste I factor is from the 2225 stock comparison.
         multiplier = _HASTE_I_SPEED_MULTIPLIER if effect == "haste_i" else 1.0
@@ -403,7 +419,7 @@ class HarvestTools:
                     or (rule.required is not None and item_name not in rule.required)
                     or props.speed_multiplier <= 1 or props.speed_multiplier != rule.speeds.get(item_name)):
                 return None
-            bonus = _ordinary_efficiency_bonus(bytes(item.user_data_buffer), efficiency_id)
+            bonus = _ordinary_efficiency_bonus(bytes(item.user_data_buffer), efficiency_id, unbreaking_id=unbreaking_id)
             if bonus is None:
                 return None
             speed = props.speed_multiplier + bonus
