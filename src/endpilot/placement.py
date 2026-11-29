@@ -726,10 +726,15 @@ async def observe_entity_placement[Result: EntityPlacementResult](
                 variant = hull_variant
             click_pos = spawn_offset = (0.5, 0.875, 0.5)
         case _ if item_name in _MINECARTS:
-            if (not _is_minecart_rail(clicked)
-                or (in_creative and (clicked.name != "minecraft:rail"
-                                     or clicked.properties["rail_direction"] != 0))):
+            if not _is_minecart_rail(clicked):
                 return result("precondition_failed")
+            if in_creative:
+                direction = clicked.properties["rail_direction"]
+                straight = clicked.name == "minecraft:rail" and direction in (0, 1)
+                powered_east_west = (clicked.name == "minecraft:golden_rail" and direction == 1
+                                     and clicked.properties["rail_data_bit"] == 1)
+                if not (straight or powered_east_west):
+                    return result("precondition_failed")
             actor_type = item_name
             click_pos = (0.5, 0.125, 0.5)
             spawn_offset = (0.5, 0.5, 0.5)

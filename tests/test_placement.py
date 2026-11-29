@@ -2376,13 +2376,39 @@ class CreativeEntityPlacementTests(_EntityPlacementHarness):
         self.assertEqual(self.completions, [])
         self.assert_creative_cleanup()
 
+    async def test_creative_minecart_family_uses_verified_level_rails(self):
+        items = ("minecraft:minecart", "minecraft:chest_minecart", "minecraft:hopper_minecart")
+        rails = (("rail", 0, None), ("rail", 1, None), ("golden_rail", 1, 1))
+        position = tuple(axis + 0.5 for axis in SUPPORT)
+        for entity_id, (item, (name, direction, power)) in enumerate(product(items, rails), -220):
+            with self.subTest(item=item, name=name, direction=direction):
+                self.wire.sent.clear()
+                self.creative_completions.clear()
+                rail = self.rail_runtime_id(name, direction, power)
+                await self.prepare(item)
+                await self.deliver(self.report(stack_size=1), self.block(SUPPORT, rail))
+                pending = await self.arm_click(self.place())
+                click, = self.wire.sent
+                tx = click.variant_transaction
+                self.assertEqual((tx.face, tx.target_block_id, tx.click_pos.y), (1, rail, 0.125))
+                await self.deliver(self.report(stack_size=1))
+                self.assertFalse(pending.done())
+                await self.deliver(self.spawn(entity_id, position=position, actor_type=item))
+                result = await pending
+                self.assert_partial(result, "creative_observations_complete", spawn=True, report=True)
+                self.assertEqual(result.spawn, EntitySpawn(entity_id, -entity_id, item, position))
+                self.assertEqual(self.creative_completions, [result])
+                self.assertEqual(self.completions, [])
+                self.assert_creative_cleanup()
+
     async def test_creative_cart_rejects_unverified_rails_and_keeps_partial_result_on_mode_change(self):
         item = "minecraft:chest_minecart"
         await self.prepare(item)
         await self.deliver(self.report(stack_size=1))
-        for name, direction, power in (("rail", 1, None), ("rail", 2, None), ("rail", 6, None), ("golden_rail", 0, 0),
-                                       ("activator_rail", 0, 0), ("detector_rail", 0, 0)):
-            with self.subTest(name=name, direction=direction):
+        for name, direction, power in (("rail", 2, None), ("rail", 6, None), ("golden_rail", 0, 0),
+                                       ("golden_rail", 0, 1), ("golden_rail", 1, 0), ("golden_rail", 2, 1),
+                                       ("activator_rail", 1, 1), ("detector_rail", 1, 0), ("detector_rail", 1, 1)):
+            with self.subTest(name=name, direction=direction, power=power):
                 await self.deliver(self.block(SUPPORT, self.rail_runtime_id(name, direction, power)))
                 self.assert_partial(await self.place(), "precondition_failed", submitted=False)
                 self.assertEqual(self.wire.sent, [])

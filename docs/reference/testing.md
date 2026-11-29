@@ -321,9 +321,11 @@ Armor stands use a dry `minecraft:stone` top face with observed clearance.
 On protocol 2225, Survival armor stands also use dry `minecraft:oak_planks`
 and `minecraft:dirt` tops. End crystals use obsidian or bedrock with
 observed clearance. All 22 watercraft listed below use
-source water. Plain, chest, and hopper minecarts use ordinary straight
-`minecraft:rail` with `rail_direction=0` in Creative. Survival supports the
-broader set of rail surfaces listed in the table.
+source water. In Creative, plain, chest, and hopper minecarts use ordinary
+straight `minecraft:rail` with `rail_direction` of `0` or `1`, or a powered
+east–west `minecraft:golden_rail` with `rail_direction=1` and
+`rail_data_bit=1`. Survival supports the broader set of rail surfaces
+listed in the table.
 
 | Held item | Observed block | Local click point | Matching `AddActorPacket` |
 | --- | --- | --- | --- |
