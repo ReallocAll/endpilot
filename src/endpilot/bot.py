@@ -4856,7 +4856,9 @@ class Bot:
 
     def _publish_session_end(self, result: SessionEnd) -> None:
         if self._session is not None:
-            self._session.packets._end_teleport_observation()
+            end_teleport_observation = getattr(self._session.packets, "_end_teleport_observation", None)
+            if callable(end_teleport_observation):
+                end_teleport_observation()
         if self._terrain_writer is not None:
             self._terrain_writer.stop(finished=result.kind == "local_close")
         self._placement_completion_observers.clear()
