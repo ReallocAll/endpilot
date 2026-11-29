@@ -33,8 +33,7 @@ _LITERAL_PLAYER_NAME = re.compile(r"[A-Za-z0-9_]+(?: +[A-Za-z0-9_]+)*")
 _PLAYER_NAME_ESCAPE = re.compile(r'\\(["\\])')
 _QUOTED_PLAYER = re.compile(r'"((?:[^"\\\r\n]|\\["\\])*)("|\\?\Z)')
 _COMMAND_WORD = re.compile(r"\S+")
-_TICKING_AREA_NAME = re.compile(r"[A-Za-z0-9_-]+")
-_PRELOAD_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+_TICKING_AREA_NAME = re.compile(r"[A-Za-z0-9_.-]+")
 _STRUCTURE_NAME = re.compile(r"(?:[a-z0-9_.-]+:)?[a-z0-9_.-]+")
 _FUNCTION_PATH = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
 _JIGSAW_POOL = re.compile(r"(?:[A-Za-z0-9_.-]+:)?" + _FUNCTION_PATH.pattern)
@@ -183,7 +182,7 @@ class _CommandAdvertisement:
             if ref == "resource-id":
                 return _RESOURCE_ID.fullmatch(argument) is not None
             if ref == "preload-name":
-                return _PRELOAD_NAME.fullmatch(argument) is not None
+                return _TICKING_AREA_NAME.fullmatch(argument) is not None
             if ref == "jigsaw-pool":
                 return _JIGSAW_POOL.fullmatch(argument) is not None
             if ref == "loot-table" and not quoted and "/" in argument:

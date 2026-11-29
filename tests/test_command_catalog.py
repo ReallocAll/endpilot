@@ -1216,8 +1216,13 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query(f"/{circle_command} named-iron t", "t", ("true",))
         query(f" \t/execute run {circle_command} section_2 f", "f", ("false",))
         query("/tickingarea add 0 220 0 15 220 15 lids ", "", ("true", "false"))
+        query(f"/{circle_command} gameid.probe-1 f", "f", ("false",))
+        query(f"/execute run {circle_command} gameid.probe-1 f", "f", ("false",))
+        query("/tickingarea add 0 220 0 15 220 15 gameid.probe-1 t", "t", ("true",))
+        query("/execute run tickingarea add 0 220 0 15 220 15 gameid.probe-1 ", "", ("true", "false"))
+        query(f"/{circle_command} gameid.probe-1", "gameid.probe-1", ())
         query(f"/{circle_command} named-iron", "named-iron", ())
-        for invalid in ('"named-iron"', "@s", "ticking.area", "区块", ""):
+        for invalid in ('"gameid.probe-1"', '"gameid.probe-1', "@s", "gameid:probe-1", "gameid/probe-1", "区块", ""):
             query(f"/{circle_command} {invalid} t", "t", ())
         query(f"/{circle_command.replace('tickingarea', 'custom')} named-iron t", "t", ())
         query("/tickingarea preload named-iron t", "t", ("true",))
