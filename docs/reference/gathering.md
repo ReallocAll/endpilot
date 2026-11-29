@@ -90,7 +90,11 @@ Pass `prefer_held_on_tie=True` to either `bot.best_harvest_tool(position)` or
 its effective score and harvest eligibility tie the best choice. For example,
 the equip call can keep held cobblestone while targeting an oak log even when
 a hotbar slot is empty. The score includes Efficiency and the eligibility rules
-for `require_harvest`. Equipping the confirmed stack sends no equipment packet.
+for `require_harvest`. With no observed effects and confirmed dry, grounded
+survival, this option also retains the held iron shovel on observed dirt when
+both qualifying iron shovels can break the block on the first tick. For example,
+Efficiency III stays in hand against Efficiency IV, and Efficiency II switches
+to Efficiency IV. Equipping the confirmed stack sends no equipment packet.
 
 Pass `requested_drop_id` to `bot.best_harvest_tool(position)` or
 `await bot.equip_harvest_tool(position)` to choose for an observed block and a

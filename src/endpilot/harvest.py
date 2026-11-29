@@ -350,11 +350,12 @@ class HarvestTools:
         best, full_fallback = self._rank_inventory(rule, slots, require_harvest=require_harvest,
                                                    prefer_held_on_tie=prefer_held_on_tie)
         if keep_current and not full_fallback and best is not None and best.item_name is not None:
-            if (held := self._first_tick_held_tool(target, rule, slots, best)) is not None:
+            held = self._first_tick_held_tool(target, rule, slots, best, prefer_held_on_tie=prefer_held_on_tie)
+            if held is not None:
                 return held, False
         return best, full_fallback
 
-    def _first_tick_held_tool(self, target, rule, slots, best) -> HarvestTool | None:
+    def _first_tick_held_tool(self, target, rule, slots, best, *, prefer_held_on_tie) -> HarvestTool | None:
         blocks, inventory = self._blocks, self._inventory
         slot = inventory.selected_slot
         if slot == best.slot or blocks._custom_blocks or self._ordinary_mining is None:
@@ -370,6 +371,10 @@ class HarvestTools:
         effect = self._ordinary_mining()
         if name == best.item_name == "minecraft:shears":
             if effect != "no_observed_effect" or state.name != "minecraft:oak_leaves":
+                return None
+        elif (prefer_held_on_tie and effect == "no_observed_effect"
+                and name == best.item_name == "minecraft:iron_shovel" and state.name == "minecraft:dirt"):
+            if self.estimate_mining_ticks(target.position) != 1:
                 return None
         else:
             family = name.rpartition("_")[2]

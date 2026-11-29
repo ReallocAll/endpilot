@@ -443,6 +443,65 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.best_harvest_tool(POSITION), diamond)
         self.assertEqual(self.stream.sent, [])
 
+    async def test_prefer_held_on_tie_keeps_an_ordinary_first_tick_dirt_shovel(self):
+        bot = await self.connect()
+        self.ordinary_pose()
+        self.block(DIRT)
+        held, faster = HarvestTool(0, "minecraft:iron_shovel", 6), HarvestTool(1, "minecraft:iron_shovel", 6)
+        best, equip = bot.best_harvest_tool, bot.equip_harvest_tool
+        self.inventory_slot(0, 1206, user_data=enchantment_data(self.binding, 3))
+        self.inventory_slot(1, 1206, user_data=enchantment_data(self.binding, 4))
+        await bot.select_hotbar(0)
+        self.stream.sent.clear()
+
+        self.assertEqual(bot.estimate_mining_ticks(POSITION), 1)
+        self.assertEqual(best(POSITION, prefer_held_on_tie=True), held)
+        self.assertEqual(await equip(POSITION, prefer_held_on_tie=True), held)
+        self.assertEqual(self.stream.sent, [])
+        self.assertEqual(best(POSITION, prefer_held_on_tie=False), faster)
+        self.assertEqual(await equip(POSITION, prefer_held_on_tie=False), faster)
+        self.assertEqual([packet.selected_slot for packet in self.stream.sent], [1])
+
+        self.inventory_slot(0, 1206, user_data=enchantment_data(self.binding, 2))
+        await bot.select_hotbar(0)
+        self.stream.sent.clear()
+        self.assertEqual(bot.estimate_mining_ticks(POSITION), 2)
+        self.assertEqual(best(POSITION, prefer_held_on_tie=True), faster)
+        self.assertEqual(await equip(POSITION, prefer_held_on_tie=True), faster)
+        packet, = self.stream.sent
+        self.assertIsInstance(packet, self.binding.MobEquipmentPacket)
+        self.assertEqual((packet.selected_slot, packet.item.net_id_variant), (1, 101))
+
+    async def test_dirt_shovel_first_tick_tie_requires_known_ordinary_inputs(self):
+        bot = await self.connect()
+        self.block(DIRT)
+        self.inventory_slot(0, 1206, user_data=enchantment_data(self.binding, 3))
+        self.inventory_slot(1, 1206, user_data=enchantment_data(self.binding, 4))
+        await bot.select_hotbar(0)
+        self.stream.sent.clear()
+        held, faster = HarvestTool(0, "minecraft:iron_shovel", 6), HarvestTool(1, "minecraft:iron_shovel", 6)
+
+        def choice():
+            return bot.best_harvest_tool(POSITION, prefer_held_on_tie=True)
+
+        self.ordinary_pose(size=False)
+        self.assertEqual(choice(), faster)
+        self.ordinary_pose()
+        self.assertEqual(choice(), held)
+        self.effect(effect_id=4)
+        self.assertEqual(choice(), faster)
+        self.effect(effect_id=4, remove=True)
+        self.world_block((0, 99, 0), WATER, layer=1)
+        self.assertEqual(choice(), faster)
+        self.world_block((0, 99, 0), HASHED_AIR_RUNTIME_ID, layer=1)
+        self.assertEqual(choice(), held)
+        self.inventory_slot(1, 1208, user_data=enchantment_data(self.binding, 4))
+        self.assertEqual(choice(), HarvestTool(1, "minecraft:diamond_shovel", 8))
+        self.inventory_slot(1, 1206, user_data=enchantment_data(self.binding, 4))
+        self.emit(self.binding.SetActorMotionPacket(runtime_id=1, motion=self.binding.Vec3(y=.4)))
+        self.assertEqual(choice(), faster)
+        self.assertEqual(self.stream.sent, [])
+
     async def test_haste_retains_the_confirmed_eligible_current_first_tick_tool(self):
         bot = await self.connect()
         self.ordinary_pose()

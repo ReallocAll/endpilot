@@ -3262,7 +3262,10 @@ class Bot:
         observed eligible held tool if it and the best tool both break on the
         first tick under the known vanilla rules.
         Pass prefer_held_on_tie=True to prefer a confirmed held stack when
-        its effective score and harvest eligibility tie the best choice.
+        its effective score and harvest eligibility tie the best choice. With
+        no observed effects, it also retains a qualifying iron shovel on dirt
+        when both iron shovels can break the observed block on the first tick
+        in confirmed dry, grounded survival.
         A requested_drop_id must be a current session item ID. It restricts
         selection to tools supported for that drop from the observed block and
         requires require_harvest=True and prefer_held_on_tie=False.
