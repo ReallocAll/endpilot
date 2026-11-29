@@ -100,7 +100,7 @@ _WOOD_DOOR_OUTLINE_NAMES = frozenset({
     "minecraft:pale_oak_door", "minecraft:poplar_door", "minecraft:spruce_door", "minecraft:warped_door",
     "minecraft:wooden_door",
 })
-_WOOD_DOOR_OUTLINE_THICKNESS = 0.1825
+_WOOD_DOOR_PANEL_THICKNESS = 0.1825
 # Inclusive lower and exclusive upper section indices for vanilla dimensions.
 _VANILLA_SECTION_RANGES = {0: (-4, 20), 1: (0, 8), 2: (0, 16)}
 # Bedrock r26_u6 palette indices and collision boxes checked against vanilla explosion exposure.
@@ -1376,6 +1376,11 @@ class Blocks:
         state = self._vanilla_state(observation.runtime_id)
         if state is None:
             return None
+        if state.name == "minecraft:acacia_door":
+            if layer != 0 or self._custom_blocks:
+                return None
+            box = self._paired_wood_door_box(position, state.name, observation.runtime_id, require_dry=True)
+            return None if box is None else (box,)
         if state.dry_collision_boxes is None:
             return state.collision_boxes
         if layer != 0 or self._custom_blocks:
@@ -1427,16 +1432,27 @@ class Blocks:
                                           empty_extra_layer=extra is not None and extra.is_air is True)
         if outline[1] or state.name not in _WOOD_DOOR_OUTLINE_NAMES:
             return outline
-        half = _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids)
+        box = self._paired_wood_door_box(position, state.name, block.runtime_id)
+        return outline if box is None else (box, False)
+
+    def _paired_wood_door_box(
+        self, position: tuple[int, int, int], name: str, runtime_id: int, *, require_dry: bool = False,
+    ) -> tuple[float, float, float, float, float, float] | None:
+        half = _vanilla_state_properties(name, runtime_id, hashed=self.hashed_runtime_ids)
         x, y, z = position
         other_position = (x, y - 1 if half["upper_block_bit"] else y + 1, z)
         other = self.observed_block_state(other_position)
-        if other is None or other.name != state.name:
-            return outline
+        if other is None or other.name != name:
+            return None
         lower, upper = (other.properties, half) if half["upper_block_bit"] else (half, other.properties)
         facing = lower["minecraft:cardinal_direction"]
         if lower["upper_block_bit"] or not upper["upper_block_bit"] or upper["minecraft:cardinal_direction"] != facing:
-            return outline
+            return None
+        if require_dry:
+            for cell in (position, other_position):
+                extra = self.observed_block(cell, layer=1)
+                if extra is None or extra.is_air is not True:
+                    return None
 
         east_west = facing in ("east", "west")
         if lower["open_bit"]:
@@ -1447,10 +1463,10 @@ class Blocks:
             low_side = facing in ("south", "west")
         box = list(_UNIT_BOX)
         if low_side:
-            box[axis + 3] = _WOOD_DOOR_OUTLINE_THICKNESS
+            box[axis + 3] = _WOOD_DOOR_PANEL_THICKNESS
         else:
-            box[axis] = 1 - _WOOD_DOOR_OUTLINE_THICKNESS
-        return tuple(box), False
+            box[axis] = 1 - _WOOD_DOOR_PANEL_THICKNESS
+        return tuple(box)
 
     def _raycast_public_view(
         self, pose: tuple[tuple[float, float, float] | None, tuple[float, float]] | None, max_distance: float,

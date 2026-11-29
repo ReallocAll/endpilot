@@ -637,6 +637,65 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.bot.observed_block_collision_boxes(position))
         self.assertEqual(self.transport.sent, [])
 
+    async def test_acacia_door_collision_requires_current_dry_paired_halves(self):
+        lower, upper = (8, 223, 8), (8, 224, 8)
+        closed, opened = (10620, 1832207010), (10624, 2660215111)
+        right_hinge, left_hinge = (10628, 2887513581), (10644, 2168506192)
+        opposite, stone = (10626, 749571807), (3317, 2150698529)
+        water, air = (14122, 1211861802), (18894, 3690217760)
+        closed_box = ((0.8175, 0, 0, 1, 1, 1),)
+        right_box = ((0, 0, 0.8175, 1, 1, 1),)
+        left_box = ((0, 0, 0, 1, 1, 0.1825),)
+        for hashed in (False, True):
+            with self.subTest(hashed=hashed):
+                await self.connect(hashed_runtime_ids=hashed)
+                b = self.b
+
+                def update(cell, ids, layer=0):
+                    x, y, z = cell
+                    return b.UpdateBlockPacket(pos=b.BlockPos(x=x, y=y, z=z), runtime_id=ids[hashed], layer=layer)
+
+                def boxes():
+                    return tuple(self.bot.observed_block_collision_boxes(cell) for cell in (lower, upper))
+
+                await self.deliver(self.published(0), self.air(13), update(lower, closed))
+                self.assertEqual(boxes(), (None, None))
+                await self.deliver(update(upper, right_hinge))
+                self.assertEqual(boxes(), (None, None))
+                await self.deliver(update(upper, air, layer=1))
+                self.assertEqual(boxes(), (closed_box, closed_box))
+                await self.deliver(update(lower, opened))
+                self.assertEqual(boxes(), (right_box, right_box))
+                await self.deliver(update(upper, left_hinge))
+                self.assertEqual(boxes(), (left_box, left_box))
+                for incomplete in (opposite, closed):
+                    await self.deliver(update(upper, incomplete))
+                    self.assertEqual(boxes(), (None, None))
+                await self.deliver(update(upper, stone))
+                self.assertIsNone(boxes()[0])
+                await self.deliver(update(upper, left_hinge), update(lower, water, layer=1))
+                self.assertEqual(boxes(), (None, None))
+                await self.deliver(update(lower, air, layer=1), update(upper, left_hinge, layer=1))
+                self.assertEqual(boxes(), (None, None))
+                self.assertIsNone(self.bot.observed_block_collision_boxes(upper, layer=1))
+                await self.deliver(update(upper, air, layer=1), update(lower, closed))
+                self.assertEqual(boxes(), (closed_box, closed_box))
+                await self.deliver(self.published(4096))
+                self.assertEqual(boxes(), (None, None))
+                await self.deliver(self.published(0), self.air(13), update(lower, closed))
+                self.assertEqual(boxes(), (None, None))
+                self.assertEqual(self.transport.sent, [])
+                await self.bot.close()
+
+        await self.connect(hashed_runtime_ids=True, custom_blocks=True)
+        await self.deliver(self.air(13, 14), *(self.b.UpdateBlockPacket(
+            pos=self.b.BlockPos(x=x, y=y, z=z), runtime_id=ids[True],
+        ) for (x, y, z), ids in ((lower, closed), (upper, right_hinge))))
+        self.assertEqual(self.bot.observed_block_state(lower).name, "minecraft:acacia_door")
+        self.assertIsNone(self.bot.observed_block_collision_boxes(lower))
+        self.assertIsNone(self.bot.observed_block_collision_boxes(upper))
+        self.assertEqual(self.transport.sent, [])
+
     async def test_block_collision_boxes_follow_layer_coverage_unload_and_dimension(self):
         position = (-13, 64, -9)
         column = (-1, -1)

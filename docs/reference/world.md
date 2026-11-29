@@ -172,6 +172,12 @@ patterns. Connecting or removing neighbors updates the pane's observed
 primary state. Collision follows that state when the vanilla palette is
 verified and the extra layer is known air.
 
+A paired acacia door has a single `0.1825`-thick collision panel in each
+half. The lower half supplies the facing and open state, and the upper half
+supplies the hinge. Both primary halves must match in type and facing, and
+both extra layers must be known air in a verified vanilla palette. Updates to
+either half affect the next query. Other door types yield `None`.
+
 Each half of an ordinary bed covers the full cell horizontally from local Y
 `0` to `0.5625`. Each straw bed half has the
 same horizontal bounds and reaches local Y `0.25`. These static boxes
@@ -179,7 +185,7 @@ describe the support surface during a landing.
 An oak fence with only its north connection bit set reaches local Z `0`.
 The isolated post starts at local Z `0.375`.
 Custom or unresolved IDs and states with runtime-dependent shapes, such as
-doors, pistons, shulker boxes and scaffolding, yield `None`. Use the raycast
+pistons, shulker boxes and scaffolding, yield `None`. Use the raycast
 methods for selection outlines. A stone button can be selected and has an
 empty collision tuple. [Pinned data and regeneration](block-data.md)
 
