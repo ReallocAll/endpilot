@@ -1148,6 +1148,39 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_released()
         self.stream.on_send = None
 
+    async def test_foot_goal_can_cruise_on_proven_full_support_without_a_ground_packet(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        for x in range(8):
+            for y in (99, 100, 101):
+                self.set_block((x, y, 0), self.STONE if y == 99 else self.AIR)
+                self.set_block((x, y, 0), self.AIR, layer=1)
+        rules = NavigationRules(8, 0)
+        goal = FootGoal((6, 100, 0))
+        calibrated = None
+        for mode in ("reported", "unreported", "airborne", "height_mismatch", "missing"):
+            with self.subTest(mode=mode):
+                self.set_block((0, 99, 0), self.AIR, layer=1)
+                if mode == "missing":
+                    del self.blocks._updates[(0, 99, 0, 1)]
+                self.set_position(.5, .5, y=101.63 if mode == "height_mismatch" else 101.62,
+                                  on_ground=mode == "reported", teleport=mode != "airborne")
+                self.stream.sent.clear()
+                result = await self.bot.navigate(goal, rules=rules)
+                sent = len(self.stream.sent)
+                if mode == "reported":
+                    self.assertEqual(result.status, "reached")
+                    calibrated = sent
+                elif mode == "unreported":
+                    self.assertEqual((result.status, sent), ("reached", calibrated))
+                    self.assertIsNone(self.movement._observed_ground)
+                else:
+                    self.assertTrue(result.status != "reached" or sent > calibrated)
+                    if mode == "missing" and result.status == "reached":
+                        entering_known = next(p for p in self.stream.sent if p.pos.x >= 1.5)
+                        self.assertLess(entering_known.pos_delta.x, .12)
+                self.assert_released()
+
     async def test_cruise_reuses_measured_full_height_floors(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True

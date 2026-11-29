@@ -3454,9 +3454,21 @@ class Movement:
         # Share checked intermediate movement; stopping and matching still belong to each goal.
         cruise_waypoints = follow_wake is not None or isinstance(destination_goal, (FootGoal, BlockInteractionGoal))
 
+        def cruise_has_footing(level):
+            if self._observed_ground is not None:
+                return self._observed_ground
+            # A centered teleport can leave grounding unreported on stock BDS.
+            # Ordinary flat cruise can prove its present support without
+            # changing the server-derived grounding state.
+            return (foot_goal is not None and self._teleport_pending is None
+                    and self._pending_landing is None and self._fall_velocity is None
+                    and self._at_standing_height(level, tolerance=.001)
+                    and all(map(dry_cruise_stance, walking_footprint(
+                        level, self._input_position[0], self._input_position[2]))))
+
         def cruise_target(anchor, route):
             if (not cruise_waypoints or not use_ground_velocity or not calibrated
-                    or self._observed_ground is not True or not self._standard_ground_motion(blocks)
+                    or not cruise_has_footing(anchor[1]) or not self._standard_ground_motion(blocks)
                     or len(route) < 2):
                 return None
             x, eye_y, z = self._input_position
@@ -3475,7 +3487,7 @@ class Movement:
 
         def wide_corner(anchor, route):
             if (not cruise_waypoints or not use_ground_velocity or not calibrated
-                    or self._observed_ground is not True or not self._standard_ground_motion(blocks)
+                    or not cruise_has_footing(anchor[1]) or not self._standard_ground_motion(blocks)
                     or len(route) < 2 or not self._at_standing_height(anchor[1], tolerance=.001)):
                 return None
             pivot, exit_cell = route[0], route[1]
@@ -3528,7 +3540,7 @@ class Movement:
             eligible = (self._standard_motion(blocks, owns_sprint=True)
                         and not (self._sprint_key or self._sprinting or self._swimming or self._incompatible_pose())
                         if neutral_sprint else self._standard_ground_motion(blocks))
-            if (proposal[1] != origin[1] or self._observed_ground is not True
+            if (proposal[1] != origin[1] or not cruise_has_footing(corridor[0][1])
                     or not eligible):
                 raise _StraightWalkUnsafe
             bounds = []
