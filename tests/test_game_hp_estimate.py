@@ -55,10 +55,10 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
             id=item_id, stack_size=1, net_id_variant=item_id, user_data_buffer=user_data,
         )
 
-    def terrain(self, dimension=0):
+    def terrain(self, dimension=0, *, sub_chunk_y=13):
         b = self.b
         return b.SubChunkPacket(
-            dimension_type=dimension, center_pos=b.SubChunkPos(x=0, y=13, z=0),
+            dimension_type=dimension, center_pos=b.SubChunkPos(x=0, y=sub_chunk_y, z=0),
             sub_chunk_data=[b.SubChunkPacket.SubChunkPacketData(
                 result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR,
             )],
@@ -624,6 +624,49 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
         await self.apply(b.UpdatePlayerGameTypePacket(target_player=202, player_game_type=b.GameType.SURVIVAL))
         self.assertEqual(estimate(), expected)
         await self.apply(b.RemoveActorPacket(entity_id=103))
+        self.assertIsNone(estimate())
+
+    async def test_tnt_remote_player_accepts_only_encoded_integral_support_heights(self):
+        b = self.b
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            await self.join(server_version="1.26.66", feet=False)
+        await self.apply(*self.remote_player())
+
+        def support(y, runtime_id):
+            return b.UpdateBlockPacket(pos=b.BlockPos(x=12, y=y, z=9), runtime_id=runtime_id, layer=0)
+
+        def move(y, *, grounded=True):
+            return b.MovePlayerPacket(
+                player_id=2, pos=b.Vec3(x=12.375, y=y, z=9.25), on_ground=grounded,
+            )
+
+        def estimate():
+            return self.estimate_tnt(3, target_runtime_id=2)
+
+        for feet_y in (1, -1, 220, 0):
+            with self.subTest(feet_y=feet_y):
+                center = (7.375, feet_y, 9.25)
+                chunks = range((feet_y - 2) // 16, (feet_y + 3) // 16 + 1)
+                await self.apply(*(self.terrain(sub_chunk_y=y) for y in chunks),
+                                 support(feet_y - 1, 0x80310E21),
+                                 self.tnt(center, runtime_id=3, unique_id=103), move(feet_y + 1.62001))
+                self.assertEqual(estimate(), TntDamageEstimate(center, 15.4375))
+
+        # Stock protocol 2225 reports this height for feet at Y=0.
+        wire_y = 1.6200100183486938
+        await self.apply(move(wire_y, grounded=False))
+        self.assertIsNone(estimate())
+        await self.apply(move(wire_y))
+        self.assertEqual(estimate(), TntDamageEstimate((7.375, 0, 9.25), 15.4375))
+
+        # Adjacent binary32 heights are distinguishable even when the same stone is observed.
+        for non_integral_wire in (1.6200098991394043, 1.6200101375579834):
+            with self.subTest(wire_y=non_integral_wire):
+                await self.apply(move(non_integral_wire))
+                self.assertIsNone(estimate())
+
+        await self.apply(support(0, 2747170404), move(0.5 + 1.62001))  # Bottom smooth stone slab.
+        self.assertEqual(self.bot.observed_block_collision_boxes((12, 0, 9)), ((0, 0, 0, 1, 0.5, 1),))
         self.assertIsNone(estimate())
 
     async def test_tnt_remote_player_requires_verified_vanilla_survival_context(self):

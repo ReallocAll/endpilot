@@ -66,12 +66,21 @@ def _remote_target(entities, state, binding, *, require_grounded_move=False):
     # AddPlayer announces feet directly but has no on-ground bit. For a MovePlayer
     # anchor, _cursor_feet already requires a grounded ordinary move.
     from_spawn = feet == state.position
-    if require_grounded_move and (
-        from_spawn or body.size != _STANDING_PLAYER_SIZE or body.scale != 1.0
-        or not _cursor_pose(body, binding, standing=True)
-    ):
-        return None
-    return (feet if from_spawn else _standing_feet(state.position)), body.size
+    if require_grounded_move:
+        if (from_spawn or body.size != _STANDING_PLAYER_SIZE or body.scale != 1.0
+                or not _cursor_pose(body, binding, standing=True)):
+            return None
+        x, wire_y, z = state.position
+        if not isfinite(wire_y):
+            return None
+        floor_y = round(wire_y - _STANDING_Y_OFFSET)
+        # Confirm the full-block plane against the encoded height before using it.
+        if _float32(floor_y + _STANDING_Y_OFFSET) != wire_y:
+            return None
+        feet = x, float(floor_y), z
+    elif not from_spawn:
+        feet = _standing_feet(state.position)
+    return feet, body.size
 
 
 def _armor_totals(inventory, registry, *, enchantment_type=None):
