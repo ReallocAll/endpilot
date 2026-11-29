@@ -50,12 +50,9 @@ _SPAWN_EGGS = {
     "minecraft:zombie_spawn_egg": "minecraft:zombie",
     "minecraft:villager_spawn_egg": "minecraft:villager_v2",
 }
-# Verified ordinary Survival spawns from a stone top in protocol 2225.
-_STONE_TOP_SPAWN_EGGS_2225 = {
-    "minecraft:allay_spawn_egg": "minecraft:allay",
+# Verified ordinary spawns on dry stone and grass block tops in protocol 2225.
+_STONE_OR_GRASS_TOP_SPAWN_EGGS_2225 = {
     "minecraft:armadillo_spawn_egg": "minecraft:armadillo",
-    "minecraft:bat_spawn_egg": "minecraft:bat",
-    "minecraft:bee_spawn_egg": "minecraft:bee",
     "minecraft:bogged_spawn_egg": "minecraft:bogged",
     "minecraft:breeze_spawn_egg": "minecraft:breeze",
     "minecraft:cat_spawn_egg": "minecraft:cat",
@@ -77,7 +74,6 @@ _STONE_TOP_SPAWN_EGGS_2225 = {
     "minecraft:ocelot_spawn_egg": "minecraft:ocelot",
     "minecraft:panda_spawn_egg": "minecraft:panda",
     "minecraft:parched_spawn_egg": "minecraft:parched",
-    "minecraft:parrot_spawn_egg": "minecraft:parrot",
     "minecraft:piglin_brute_spawn_egg": "minecraft:piglin_brute",
     "minecraft:piglin_spawn_egg": "minecraft:piglin",
     "minecraft:pillager_spawn_egg": "minecraft:pillager",
@@ -93,7 +89,6 @@ _STONE_TOP_SPAWN_EGGS_2225 = {
     "minecraft:stray_spawn_egg": "minecraft:stray",
     "minecraft:trader_llama_spawn_egg": "minecraft:trader_llama",
     "minecraft:vindicator_spawn_egg": "minecraft:vindicator",
-    "minecraft:wandering_trader_spawn_egg": "minecraft:wandering_trader",
     "minecraft:witch_spawn_egg": "minecraft:witch",
     "minecraft:wolf_spawn_egg": "minecraft:wolf",
     "minecraft:zoglin_spawn_egg": "minecraft:zoglin",
@@ -101,9 +96,13 @@ _STONE_TOP_SPAWN_EGGS_2225 = {
     "minecraft:zombie_pigman_spawn_egg": "minecraft:zombie_pigman",
     "minecraft:zombie_villager_spawn_egg": "minecraft:zombie_villager_v2",
 }
-_GRASS_TOP_SPAWN_EGGS_2225 = frozenset({
-    "minecraft:chicken_spawn_egg", "minecraft:sheep_spawn_egg", "minecraft:horse_spawn_egg",
-})
+_STONE_TOP_ONLY_SPAWN_EGGS_2225 = {
+    "minecraft:allay_spawn_egg": "minecraft:allay",
+    "minecraft:bat_spawn_egg": "minecraft:bat",
+    "minecraft:bee_spawn_egg": "minecraft:bee",
+    "minecraft:parrot_spawn_egg": "minecraft:parrot",
+    "minecraft:wandering_trader_spawn_egg": "minecraft:wandering_trader",
+}
 # Each entry gives the actor and the horizontal reach of its box in cells
 # from the stone top's center column. These actors span three vertical cells.
 _TALL_STONE_TOP_SPAWN_EGGS_2225 = {
@@ -649,11 +648,11 @@ async def observe_entity_placement[Result: EntityPlacementResult](
     if egg_actor is None and face == 1 and packets.protocol.number == 2225:
         if tall_egg := _TALL_STONE_TOP_SPAWN_EGGS_2225.get(item_name):
             egg_actor, tall_egg_radius = tall_egg
+        elif egg_actor := _STONE_OR_GRASS_TOP_SPAWN_EGGS_2225.get(item_name):
+            egg_surfaces += ("minecraft:grass_block",)
         else:
             fish_actor = _FISH_STONE_TOP_SPAWN_EGGS_2225.get(item_name)
-            egg_actor = fish_actor or _STONE_TOP_SPAWN_EGGS_2225.get(item_name)
-            if item_name in _GRASS_TOP_SPAWN_EGGS_2225:
-                egg_surfaces += ("minecraft:grass_block",)
+            egg_actor = fish_actor or _STONE_TOP_ONLY_SPAWN_EGGS_2225.get(item_name)
     if in_creative and egg_actor is None and item_name not in _CREATIVE_NON_EGG_ITEMS_2225:
         return result("precondition_failed")
     if legacy_oak_boat and item_name != "minecraft:oak_boat":

@@ -1191,9 +1191,10 @@ class EntityPlacementTests(_EntityPlacementHarness):
         x, y, z = SUPPORT
         upper = (x, y + 2, z)
         east, east_head = (x + 1, y, z), (x + 1, y + 1, z)
+        dirt = lookup_vanilla_block_state(vanilla_state_tag("minecraft:dirt", {}))[1]
         await self.deliver(
             self.registry_packet("minecraft:evoker_spawn_egg"), self.boat_slot(1),
-            self.block(SUPPORT, 3727763636), self.block(upper), self.block(east), self.block(east_head),
+            self.block(SUPPORT, dirt), self.block(upper), self.block(east), self.block(east_head),
             *(self.block(cell, layer=1) for cell in (SUPPORT, TARGET, upper, east, east_head)),
         )
         await self.assert_entity_placement_rejected()
@@ -2013,15 +2014,18 @@ class CreativeEntityPlacementTests(_EntityPlacementHarness):
 
     async def test_grass_top_eggs_require_the_center_spawn_and_mode_specific_inventory(self):
         grass = lookup_vanilla_block_state(vanilla_state_tag("minecraft:grass_block", {}))[1]
-        cases = product(("SURVIVAL", "CREATIVE"), ("chicken", "sheep", "horse"))
-        for index, (mode, mob) in enumerate(cases):
+        eggs = (("chicken", "chicken"), ("sheep", "sheep"), ("horse", "horse"),
+                ("rabbit", "rabbit"), ("evoker", "evocation_illager"), ("sniffer", "sniffer"),
+                ("zombie_villager", "zombie_villager_v2"))
+        cases = product(("SURVIVAL", "CREATIVE"), eggs)
+        for index, (mode, (mob, actor)) in enumerate(cases):
             with self.subTest(mode=mode, mob=mob):
                 self.wire.sent.clear()
                 self.completions.clear()
                 self.creative_completions.clear()
-                actor_type = f"minecraft:{mob}"
+                actor_type = f"minecraft:{actor}"
                 await self.deliver(self.mode(mode))
-                await self.prepare(actor_type + "_spawn_egg")
+                await self.prepare(f"minecraft:{mob}_spawn_egg")
                 await self.deliver(self.block(SUPPORT, grass))
                 pending = await self.arm_click(self.place())
                 click, = self.wire.sent
@@ -2071,7 +2075,9 @@ class CreativeEntityPlacementTests(_EntityPlacementHarness):
         east_cells = ((x + 1, y, z), (x + 1, y + 1, z))
         await self.deliver(*(self.block(cell, layer=layer) for cell in east_cells for layer in (0, 1)))
         for item, surface, face in (
-            ("rabbit", grass, 1), ("chicken", dirt, 1), ("sheep", planks, 1), ("horse", grass, 5),
+            ("allay", grass, 1), ("wandering_trader", grass, 1), ("camel", grass, 1), ("cod", grass, 1),
+            ("chicken", dirt, 1), ("sheep", planks, 1), ("horse", grass, 5),
+            ("rabbit", dirt, 1), ("evoker", planks, 1), ("sniffer", grass, 5),
         ):
             with self.subTest(item=item, surface=surface, face=face):
                 await self.prepare(f"minecraft:{item}_spawn_egg")
@@ -2091,6 +2097,10 @@ class CreativeEntityPlacementTests(_EntityPlacementHarness):
                 await self.deliver(self.block(cell, blocker, layer=layer))
                 self.assert_partial(await self.place(), "precondition_failed", submitted=False)
                 await self.deliver(self.block(cell, layer=layer))
+        unknown_clearance = (x + 3, y, z)
+        await self.prepare("minecraft:sniffer_spawn_egg")
+        await self.deliver(self.block(unknown_clearance, grass), self.block(unknown_clearance, layer=1))
+        self.assert_partial(await self.bot.place_entity(unknown_clearance), "precondition_failed", submitted=False)
         self.assertEqual(self.wire.sent, [])
         self.assertEqual(self.creative_completions, [])
         self.assert_creative_cleanup()

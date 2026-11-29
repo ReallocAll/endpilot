@@ -285,8 +285,8 @@ broader set of rail surfaces listed in the table.
 | `minecraft:pig_spawn_egg` | Spawn egg surfaces below | Face center | `minecraft:pig` |
 | `minecraft:zombie_spawn_egg` | Spawn egg surfaces below | Face center | `minecraft:zombie` |
 | `minecraft:villager_spawn_egg` | Spawn egg surfaces below | Face center | `minecraft:villager_v2` |
-| Chicken, sheep, and horse spawn eggs | Stone or grass block top with clearance | `(0.5, 1.0, 0.5)` | The corresponding vanilla actor |
-| Other ordinary catalog eggs below | Stone top with clearance | `(0.5, 1.0, 0.5)` | The corresponding vanilla actor below |
+| 43 ordinary catalog eggs below | Dry stone or grass block top with clearance | `(0.5, 1.0, 0.5)` | The corresponding vanilla actor below |
+| Allay, bat, bee, parrot, and wandering trader spawn eggs | Dry stone top with clearance | `(0.5, 1.0, 0.5)` | The corresponding vanilla actor |
 | Tall spawn eggs below | Stone top with clearance for the actor's full spawn bounds | `(0.5, 1.0, 0.5)` | The corresponding vanilla actor below |
 | Fish spawn eggs below | Stone top beneath the observed water column | `(0.5, 1.0, 0.5)` | `minecraft:cod`, `minecraft:salmon`, or `minecraft:tropicalfish` |
 
@@ -319,36 +319,36 @@ cow eggs on all four top surfaces and all four stone sides, pig eggs on an
 oak plank top and the east face of stone, zombie eggs on the east face of
 stone, and villager eggs on the south face of stone.
 
-The additional spawn eggs support face `1` on `minecraft:stone` in protocol
-2225. Chicken, sheep, and horse eggs also support a dry `minecraft:grass_block`
-top face. The click uses the face center and requires two observed air cells
-above the clicked block and observed air in the extra layer of all three cells.
-Vanilla checks used open space around the target. Allow room around wider mobs
-beyond the two air cells checked directly above the stone. Use the
-`minecraft:` namespace and append
-`_spawn_egg` to the following names. These eggs spawn the same namespaced
-actor without the suffix.
+In protocol 2225, the 43 ordinary catalog eggs below support face `1` on dry
+`minecraft:stone` or `minecraft:grass_block`. Allay, bat, bee, parrot, and
+wandering trader eggs support dry stone tops only. These clicks use the face
+center and require two observed air cells above the clicked block and observed
+air in the extra layer of all three cells. Vanilla checks used open space
+around the target. Allow room around wider mobs beyond the two checked cells.
 
-`allay`, `armadillo`, `bat`, `bee`, `bogged`, `breeze`, `cat`, `cave_spider`, `chicken`,
+Use the `minecraft:` namespace and append `_spawn_egg` to the following names.
+These eggs spawn the same namespaced actor without the suffix.
+
+`armadillo`, `bogged`, `breeze`, `cat`, `cave_spider`, `chicken`,
 `copper_golem`, `creeper`, `donkey`, `endermite`, `fox`, `goat`, `hoglin`,
-`horse`, `husk`, `llama`, `mooshroom`, `mule`, `ocelot`, `panda`, `parched`, `parrot`,
+`horse`, `husk`, `llama`, `mooshroom`, `mule`, `ocelot`, `panda`, `parched`,
 `piglin_brute`, `piglin`, `pillager`, `polar_bear`, `rabbit`, `sheep`,
 `silverfish`, `skeleton_horse`, `skeleton`, `sniffer`, `snow_golem`,
 `spider`, `stray`, `trader_llama`, `vindicator`, `witch`, `wolf`, `zoglin`,
 `zombie_horse`, `zombie_pigman`.
 
+The same surfaces support `minecraft:evoker_spawn_egg`, which spawns
+`minecraft:evocation_illager`, and `minecraft:zombie_villager_spawn_egg`,
+which spawns `minecraft:zombie_villager_v2`.
+
 For allays, bats, bees, and parrots, the placement result captures the
 initial spawn at the stone top's center. Use entity observations for their
 later positions.
 
-The stone-top catalog also includes `minecraft:evoker_spawn_egg`, which
-spawns `minecraft:evocation_illager`, and `minecraft:zombie_villager_spawn_egg`,
-which spawns `minecraft:zombie_villager_v2`.
-
 `minecraft:wandering_trader_spawn_egg` matches the `minecraft:wandering_trader`
-at the stone top's center. Completion requires the trader's spawn and one egg
-deducted from the submitted slot. Companion trader llamas remain visible
-through the usual entity observations.
+at the stone top's center. In Survival, completion requires the trader's spawn
+and one egg deducted from the submitted slot. Companion trader llamas remain
+visible through the usual entity observations.
 
 Tall spawn eggs match the corresponding vanilla actor at the stone top's
 center when the surrounding volume is clear on face `1` in protocol 2225.
