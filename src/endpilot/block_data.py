@@ -64,6 +64,7 @@ class VanillaBlockState:
     piston_face: int | None = None
     plain_masonry: bool = False
     collision_boxes: BlockCollisionBoxes | None = None
+    dry_collision_boxes: BlockCollisionBoxes | None = None
 
 
 @cache
@@ -77,6 +78,7 @@ def _catalog() -> tuple[tuple[VanillaBlockState | None, ...], dict[int, int]]:
     resource = files("endpilot").joinpath("data", "collision-2225.json")
     collision = json.loads(resource.read_text(encoding="utf-8"))
     collision_shapes = tuple(None if shape is None else tuple(map(tuple, shape)) for shape in collision["shapes"])
+    dry_collision_shapes = {index: collision_shapes[shape_id] for index, shape_id in collision["dry_shape_ids"]}
     rules = [
         None if rule is None else MiningRule(
             None if rule[0] is None else frozenset(rule[0]), rule[1]
@@ -97,6 +99,7 @@ def _catalog() -> tuple[tuple[VanillaBlockState | None, ...], dict[int, int]]:
             names[index], beds.get(index), boxes[shape_id], shape_id == unresolved_overhang_id,
             _LADDER_FACINGS.get(hash_id), _PISTON_FACINGS.get(hash_id),
             plain_masonry=index in plain_masonry, collision_boxes=collision_shapes[collision_id],
+            dry_collision_boxes=dry_collision_shapes.get(index),
         )
         for index, ((hash_id, rule_id), shape_id, collision_id) in enumerate(
             zip(data["palette"], outlines["shape_ids"], collision["shape_ids"], strict=True)

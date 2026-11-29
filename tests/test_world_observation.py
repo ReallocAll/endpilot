@@ -40,7 +40,8 @@ class Transport:
 
 
 class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
-    async def connect(self, *, auto=False, hashed_runtime_ids=False, protocol=2225, raw_observer=None):
+    async def connect(self, *, auto=False, hashed_runtime_ids=False, protocol=2225, raw_observer=None,
+                      custom_blocks=False):
         self.bot = Bot("Coverage", protocol=protocol)
         self.addAsyncCleanup(self.bot.close)
         self.b = self.bot.protocol.binding
@@ -54,6 +55,7 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
         session = JoinSession(packets, self.bot.identity, "http://127.0.0.1:19132")
         session.player_id, session.player_unique_id = 42, 7
         session.block_network_ids_are_hashes = hashed_runtime_ids
+        session.has_custom_blocks = custom_blocks
         with patch.object(JoinSession, "connect_nethernet", return_value=session) as join:
             await self.bot.join_nethernet("http://127.0.0.1:19132", load_announced_terrain=auto)
             self.assertFalse(join.await_args.kwargs["retain_initial_chunks"])
@@ -538,6 +540,49 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.transport.sent, [])
                 await self.bot.close()
                 self.assertIsNone(self.bot.observed_block_collision_boxes(position))
+
+    async def test_declared_collision_boxes_require_verified_dry_primary_state(self):
+        position = (-13, 64, -9)
+        shrub = (13340, 1319997426)
+        small_north = (14854, 1593583661)
+        large_south = (14856, 1620645878)
+        water, air = (14122, 1211861802), (18894, 3690217760)
+        for hashed in (False, True):
+            with self.subTest(hashed=hashed):
+                await self.connect(hashed_runtime_ids=hashed)
+                b = self.b
+                pos = b.BlockPos(x=-13, y=64, z=-9)
+
+                def update(ids, layer=0):
+                    return b.UpdateBlockPacket(pos=pos, runtime_id=ids[hashed], layer=layer)
+
+                await self.deliver(update(shrub))
+                self.assertIsNone(self.bot.observed_block_collision_boxes(position))
+                await self.deliver(update(air, layer=1))
+                self.assertEqual(self.bot.observed_block_collision_boxes(position), ())
+                await self.deliver(update(water, layer=1))
+                self.assertIsNone(self.bot.observed_block_collision_boxes(position))
+                await self.deliver(update(small_north))
+                self.assertIsNone(self.bot.observed_block_collision_boxes(position))
+                await self.deliver(update(air, layer=1))
+                small_box = ((0.1875, 0.25, 0.5625, 0.8125, 0.6875, 1),)
+                self.assertEqual(self.bot.observed_block_collision_boxes(position), small_box)
+                await self.deliver(update(large_south, layer=1))
+                self.assertIsNone(self.bot.observed_block_collision_boxes(position, layer=1))
+                self.assertIsNone(self.bot.observed_block_collision_boxes(position))
+                await self.deliver(update(large_south), update(air, layer=1))
+                self.assertEqual(self.bot.observed_block_collision_boxes(position),
+                                 ((0.0625, 0.25, 0, 0.9375, 0.6875, 0.625),))
+                self.assertEqual(self.transport.sent, [])
+                await self.bot.close()
+
+        await self.connect(hashed_runtime_ids=True, custom_blocks=True)
+        pos = self.b.BlockPos(x=-13, y=64, z=-9)
+        await self.deliver(self.air(4, column=(-1, -1)),
+                           self.b.UpdateBlockPacket(pos=pos, runtime_id=shrub[True]))
+        self.assertEqual(self.bot.observed_block_state(position).name, "minecraft:red_shrub")
+        self.assertIsNone(self.bot.observed_block_collision_boxes(position))
+        self.assertEqual(self.transport.sent, [])
 
     async def test_block_collision_boxes_follow_layer_coverage_unload_and_dimension(self):
         position = (-13, 64, -9)

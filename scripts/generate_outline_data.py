@@ -1,12 +1,16 @@
 """Generate the 2225 vanilla outline and collision tables from EndstoneMC/bedrock-data."""
 
 import argparse
+from ast import literal_eval
 from collections import Counter, defaultdict
+from itertools import product
 import json
-from math import isfinite
+from math import isclose, isfinite
 from pathlib import Path
+import re
 
 from bedrock_source import SOURCE_REVISION, load_json
+from generate_harvest_data import parse_properties
 
 
 DATA = Path(__file__).resolve().parents[1] / "src/endpilot/data"
@@ -46,6 +50,160 @@ _COLLISION_FAMILIES = ("_button", "_slab", "_fence", "_fence_gate", "_wall", "_s
 _COLLISION_BLOCKS = frozenset({
     "air", "anvil", "bed", "brewing_stand", "chipped_anvil", "damaged_anvil", "deprecated_anvil", "fence_gate", "straw_bed",
 })
+_COLLISION_COMPONENT = "minecraft:collision_box"
+_TRANSFORMATION = "minecraft:transformation"
+_STATE_COMPONENTS = {
+    _COLLISION_COMPONENT, _TRANSFORMATION, "minecraft:geometry", "minecraft:material_instances",
+    "minecraft:selection_box",
+}
+_BASE_COMPONENTS = _STATE_COMPONENTS | {
+    "minecraft:connection_rule", "minecraft:destructible_by_mining", "minecraft:destruction_particles",
+    "minecraft:liquid_detection", "minecraft:precipitation_interactions", "minecraft:replaceable",
+}
+_DEFINITION_TOKEN = re.compile(r"'(?:\\.|[^'\\])*'|[{}\[\]:,]|-?\d+(?:\.\d+)?[bf]?|[A-Za-z_]\w*")
+_STATE_CONDITION = re.compile(r"query\.block_state\('([^']+)'\) == ('[^']+'|-?\d+)")
+_BOX_KEYS = tuple(f"{bound}{axis}" for bound in ("min", "max") for axis in "XYZ")
+
+
+def _read_definition(text):
+    """Read the compound, arrays, strings and numbers in the pinned definitions."""
+    tokens = _DEFINITION_TOKEN.findall(text)
+    if "".join(tokens) != text:
+        raise ValueError("unsupported definition token")
+    tokens = iter(tokens)
+
+    def read(token):
+        if token == "{":
+            values = {}
+            key = next(tokens)
+            while key != "}":
+                key = literal_eval(key) if key.startswith("'") else key
+                if key in values or next(tokens) != ":":
+                    raise ValueError("invalid definition compound")
+                values[key] = read(next(tokens))
+                end = next(tokens)
+                if end == "}":
+                    break
+                if end != ",":
+                    raise ValueError("invalid compound separator")
+                key = next(tokens)
+            return values
+        if token == "[":
+            values = []
+            item = next(tokens)
+            while item != "]":
+                values.append(read(item))
+                end = next(tokens)
+                if end == "]":
+                    break
+                if end != ",":
+                    raise ValueError("invalid array separator")
+                item = next(tokens)
+            return values
+        if token.startswith("'"):
+            return literal_eval(token)
+        if token in ("0b", "1b"):
+            return token == "1b"
+        if token.endswith("f"):
+            return float(token[:-1])
+        return int(token.removesuffix("b"))
+
+    result = read(next(tokens))
+    if next(tokens, None) is not None:
+        raise ValueError("trailing definition tokens")
+    return result
+
+
+def _collision_declaration(text):
+    definition = _read_definition(text)
+    components = definition["components"]
+    if _COLLISION_COMPONENT not in components or not components.keys() <= _BASE_COMPONENTS:
+        raise ValueError("unsupported base collision components")
+    if components.get("minecraft:connection_rule", {}).get("accepts_connections_from") != "none":
+        raise ValueError("unsupported collision connection rule")
+    conditions = []
+    for permutation in definition.get("permutations", []):
+        properties = {}
+        for term in permutation["condition"].split(" && "):
+            match = _STATE_CONDITION.fullmatch(term)
+            if match is None:
+                raise ValueError("unsupported collision condition")
+            key, value = match.groups()
+            if key in properties:
+                raise ValueError("repeated collision condition property")
+            properties[key] = ("string" if value.startswith("'") else "int", literal_eval(value))
+        override = permutation["components"]
+        if not override.keys() <= _STATE_COMPONENTS:
+            raise ValueError("unsupported collision override")
+        conditions.append((properties, override))
+    return components, conditions
+
+
+def _declared_boxes(base, conditions, states):
+    if any(key not in states or states[key][0] != value[0]
+           for properties, _ in conditions for key, value in properties.items()):
+        raise ValueError("unknown collision condition property")
+    applicable = [override for properties, override in conditions
+                  if all(states.get(key) == value for key, value in properties.items())]
+    if len(applicable) > 1:
+        raise ValueError("overlapping collision conditions")
+    components = base | (applicable[0] if applicable else {})
+    declaration = components[_COLLISION_COMPONENT]
+    if declaration.keys() != {"enabled", "boxes"} or type(declaration["enabled"]) is not bool:
+        raise ValueError("unsupported collision box declaration")
+    boxes = declaration["boxes"]
+    if not isinstance(boxes, list) or declaration["enabled"] != bool(boxes):
+        raise ValueError("inconsistent collision box declaration")
+    turns = 0
+    if _TRANSFORMATION in components:
+        transform = components[_TRANSFORMATION]
+        turns = transform["RY"]
+        identity = dict.fromkeys(("RX", "RXP", "RYP", "RZ", "RZP", "SXP", "SYP", "SZP",
+                                 "TX", "TY", "TZ", "hasJsonVersionBeforeValidation"), 0)
+        identity.update(SX=1, SY=1, SZ=1, RY=turns)
+        if type(turns) is not int or not 0 <= turns <= 3 or transform != identity:
+            raise ValueError("unsupported collision transformation")
+    resolved = []
+    for box in boxes:
+        if set(box) != set(_BOX_KEYS) or any(type(box[key]) not in (int, float) for key in _BOX_KEYS):
+            raise ValueError("unsupported collision bounds")
+        low = [box[key] / 16 for key in _BOX_KEYS[:3]]
+        high = [box[key] / 16 for key in _BOX_KEYS[3:]]
+        if not all(0 <= lo < hi <= 1 for lo, hi in zip(low, high, strict=True)):
+            raise ValueError("collision bounds extend outside the verified unit cell")
+        corners = []
+        for x, y, z in product(*zip(low, high, strict=True)):
+            for _ in range(turns):
+                x, z = z, 1 - x
+            corners.append((x, y, z))
+        axes = tuple(zip(*corners))
+        resolved.append(tuple(map(min, axes)) + tuple(map(max, axes)))
+    return tuple(resolved)
+
+
+def _dry_declared_collisions(rows, block_types):
+    declarations = {}
+    for row in block_types:
+        text = row.get("definition", "")
+        if isinstance(text, str) and _COLLISION_COMPONENT in text:
+            try:
+                declarations[row["name"]] = _collision_declaration(text)
+            except (AttributeError, KeyError, SyntaxError, StopIteration, TypeError, ValueError):
+                continue
+    for index, row in enumerate(rows):
+        declaration = declarations.get(row["name"])
+        if declaration is None:
+            continue
+        try:
+            boxes = _declared_boxes(*declaration, parse_properties(row["states"]))
+            exported = tuple(map(tuple, row["collision_shapes"]))
+            if len(boxes) == len(exported) and all(
+                all(isclose(a, b, rel_tol=0, abs_tol=1e-7) for a, b in zip(box, source, strict=True))
+                for box, source in zip(boxes, exported, strict=True)
+            ):
+                yield index, exported
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
 
 
 def collision_shape(row):
@@ -74,21 +232,24 @@ def shape_id_rows(shape_ids):
     )
 
 
-def generate_collision(rows):
+def generate_collision(rows, block_types):
     shapes = {None: 0, (): 1}
     shape_ids = []
     for row in rows:
         shape = collision_shape(row)
         shape_ids.append(shapes.setdefault(shape, len(shapes)))
+    dry_shape_ids = [[index, shapes.setdefault(shape, len(shapes))]
+                     for index, shape in _dry_declared_collisions(rows, block_types) if shape_ids[index] == 0]
     shape_rows = ",\n".join("    " + json.dumps(shape) for shape in shapes)
     return (
         '{\n'
         f'  "source": "EndstoneMC/bedrock-data@{SOURCE_REVISION}",\n'
         '  "notice": "Generated from the MIT-licensed block_palette.json for EndPilot.",\n'
         f'  "shapes": [\n{shape_rows}\n  ],\n'
+        f'  "dry_shape_ids": {json.dumps(dry_shape_ids)},\n'
         f'  "shape_ids": [\n{shape_id_rows(shape_ids)}\n  ]\n'
         '}\n',
-        sum(shape_id != 0 for shape_id in shape_ids), len(shapes) - 1,
+        sum(shape_id != 0 for shape_id in shape_ids) + len(dry_shape_ids), len(shapes) - 1,
     )
 
 
@@ -165,8 +326,9 @@ def main():
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
     rows = load_json(args.bedrock_data_checkout, "block_palette.json")["blocks"]
+    block_types = load_json(args.bedrock_data_checkout, "block_types.json")["block_types"]
     outline, report = generate(rows)
-    collision, supported, shapes = generate_collision(rows)
+    collision, supported, shapes = generate_collision(rows, block_types)
     for filename, expected in (("outline-2225.json", outline), ("collision-2225.json", collision)):
         output = DATA / filename
         if args.check:

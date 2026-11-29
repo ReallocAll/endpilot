@@ -1374,7 +1374,14 @@ class Blocks:
         if observation.is_air is True:
             return ()
         state = self._vanilla_state(observation.runtime_id)
-        return None if state is None else state.collision_boxes
+        if state is None:
+            return None
+        if state.dry_collision_boxes is None:
+            return state.collision_boxes
+        if layer != 0 or self._custom_blocks:
+            return None
+        extra = self.observed_block(position, layer=1)
+        return state.dry_collision_boxes if extra is not None and extra.is_air is True else None
 
     def observed_biome(self, position: tuple[int, int, int]) -> int | None:
         """Return the current column's observed biome ID at an integer block position."""

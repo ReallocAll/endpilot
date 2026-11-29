@@ -162,6 +162,11 @@ beds and all 16 colors of wool carpet. Wool carpet has one box covering the
 full cell horizontally from local Y `0` to `0.0625`. Moss carpet and pale moss
 carpet yield `None`.
 
+Red shrubs and shelf mushrooms use the fixed palette boxes verified against
+their collision declarations. A red shrub has empty geometry. Shelf mushroom
+boxes depend on growth and orientation. These states require a verified
+vanilla palette and known air in the extra layer of the primary block.
+
 Each half of an ordinary bed covers the full cell horizontally from local Y
 `0` to `0.5625`. Each straw bed half has the
 same horizontal bounds and reaches local Y `0.25`. These static boxes
