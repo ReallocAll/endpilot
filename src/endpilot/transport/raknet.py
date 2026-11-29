@@ -151,7 +151,7 @@ class RakNetTransport:
                 await _close_peer(self._peer, 0.5)
 
 
-async def connect(host: str, port: int) -> RakNetTransport:
+async def connect(host: str, port: int, *, _connection_timeout_ms: int | None = None) -> RakNetTransport:
     try:
         peer = await _create_peer()
     except raknet.StartupError as error:
@@ -160,6 +160,12 @@ async def connect(host: str, port: int) -> RakNetTransport:
         raise
     try:
         connection = await peer.connect((host, port))
+        if _connection_timeout_ms is not None:
+            native = peer.raw
+            address = native.get_system_address_from_guid(raknet.raw.RakNetGUID(connection.guid))
+            if address == raknet.raw.UNASSIGNED_SYSTEM_ADDRESS:
+                raise ConnectionError("RakNet connected peer address is unavailable")
+            native.set_timeout_time(_connection_timeout_ms, address)
     except BaseException as error:
         if isinstance(error, raknet.ConnectError):
             _record_join_failure(error, "raknet", "transport_connect", "transport_error", "raknet_result",

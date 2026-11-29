@@ -8,7 +8,7 @@ import sys
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import raknet.asyncio
 from raknet import _peer
@@ -484,6 +484,138 @@ class RakNetTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await client.close()
             self.assert_peer_released(peer, port)
+
+    async def test_native_connection_timeout_is_set_before_the_first_bedrock_packet(self):
+        protocol = Protocol(2193)
+        binding = protocol.binding
+        lookup = raknet.raw.RakPeer.get_system_address_from_guid
+        set_timeout = raknet.raw.RakPeer.set_timeout_time
+        send = RakNetTransport.send
+
+        for configured, timeout_ms in ((2193, None), (2193, 2000), (None, 7000)):
+            with self.subTest(configured=configured, timeout_ms=timeout_ms):
+                bot = Bot(protocol=configured)
+                events = []
+                server_done = asyncio.Event()
+
+                def observe_lookup(native, guid):
+                    address = lookup(native, guid)
+                    events.append(("lookup", native, guid.g, address))
+                    return address
+
+                def observe_set(native, value, address):
+                    events.append(("set", native, value, address))
+                    return set_timeout(native, value, address)
+
+                async def observe_send(transport, data):
+                    if transport._peer is not None and not any(event[0] == "send" for event in events):
+                        (raw,) = read_batch(data)
+                        events.append(("send", protocol.decode(raw)))
+                    await send(transport, data)
+
+                async def serve(server):
+                    async with await server.accept() as connection:
+                        wire = RakNetTransport(connection)
+                        (raw,) = read_batch(await wire.recv())
+                        self.assertEqual(protocol.decode(raw).client_network_version, 2193)
+                        settings = binding.NetworkSettingsPacket(compression_algorithm=binding.PacketCompressionAlgorithm.NONE)
+                        await wire.send(write_batch([protocol.encode(settings)]))
+                        (raw,) = read_batch(await wire.recv())
+                        login = protocol.decode(raw)
+                        self.assertIsInstance(login, binding.LoginPacket)
+                        self.assertEqual(login.client_network_version, 2193)
+                        await wire.send(write_batch(protocol.encode(packet) for packet in (
+                            binding.StartGamePacket(runtime_id=13, entity_id=27),
+                            binding.PlayStatusPacket(status=binding.PlayStatus.PLAYER_SPAWN),
+                        )))
+                        await server_done.wait()
+
+                async with asyncio.timeout(12), await raknet.asyncio.create_server(
+                    ("127.0.0.1", 0), offline_ping_response=b"MCPE;Loopback;2193;1.26.52",
+                ) as server, asyncio.TaskGroup() as tasks:
+                    tasks.create_task(serve(server))
+                    try:
+                        with (
+                            patch.object(raknet.raw.RakPeer, "get_system_address_from_guid", observe_lookup),
+                            patch.object(raknet.raw.RakPeer, "set_timeout_time", observe_set),
+                            patch.object(raknet.raw.RakPeer, "get_timeout_time", side_effect=AssertionError("used getter")),
+                            patch.object(RakNetTransport, "send", observe_send),
+                        ):
+                            await bot.join_raknet("localhost", server.local_address[1],
+                                                  raknet_connection_timeout_ms=timeout_ms)
+                        transport = bot.packets.transport
+                        peer = transport._peer
+                        local_port = peer.local_address[1]
+                        self.assertEqual(bot.protocol.number, 2193)
+                        self.assertIsInstance(events[-1][1], binding.RequestNetworkSettingsPacket)
+                        if timeout_ms is None:
+                            self.assertEqual([event[0] for event in events], ["send"])
+                        else:
+                            self.assertEqual([event[0] for event in events], ["lookup", "set", "send"])
+                            _, native, guid, address = events[0]
+                            self.assertEqual(guid, transport._connection.guid)
+                            self.assertEqual(address.to_string(False), "127.0.0.1")
+                            self.assertEqual(address.get_port(), server.local_address[1])
+                            self.assertEqual(events[1], ("set", native, timeout_ms, address))
+                            self.assertIs(native, peer.raw)
+                    finally:
+                        server_done.set()
+                        await bot.close()
+                    self.assert_peer_released(peer, local_port)
+
+    async def test_native_connection_timeout_failures_close_the_dial_peer_without_login(self):
+        raw = raknet.raw
+        sentinel = raw.RakPeer().get_system_address_from_guid(raw.RakNetGUID(17))
+        self.assertEqual(sentinel, raw.UNASSIGNED_SYSTEM_ADDRESS)
+        self.assertIsNot(sentinel, raw.UNASSIGNED_SYSTEM_ADDRESS)
+        address = raw.SystemAddress("127.0.0.1", 21932)
+        for stage in ("unassigned", "lookup", "set"):
+            with self.subTest(stage=stage):
+                failure = OSError(errno.EINVAL, f"{stage} failed")
+                cleanup = OSError(errno.EBADF, "dial cleanup failed")
+                native = SimpleNamespace(
+                    get_system_address_from_guid=Mock(return_value=sentinel if stage == "unassigned" else address),
+                    set_timeout_time=Mock(),
+                )
+                if stage == "lookup":
+                    native.get_system_address_from_guid.side_effect = failure
+                if stage == "set":
+                    native.set_timeout_time.side_effect = failure
+                connection = SimpleNamespace(guid=79, send=AsyncMock())
+                peer = SimpleNamespace(connect=AsyncMock(return_value=connection), raw=native,
+                                       close=AsyncMock(side_effect=cleanup if stage == "set" else None))
+                bot = Bot(protocol=2193)
+                with patch("endpilot.transport.raknet._create_peer", return_value=peer):
+                    with self.assertRaises(ConnectionError if stage == "unassigned" else OSError) as caught:
+                        await bot.join_raknet("127.0.0.1", 19132, raknet_connection_timeout_ms=2000)
+                if stage == "unassigned":
+                    self.assertIn("address is unavailable", str(caught.exception))
+                else:
+                    self.assertIs(caught.exception, failure)
+                if stage == "set":
+                    native.set_timeout_time.assert_called_once_with(2000, address)
+                    self.assertIn(repr(cleanup), " ".join(failure.__notes__))
+                else:
+                    native.set_timeout_time.assert_not_called()
+                guid, = native.get_system_address_from_guid.call_args.args
+                self.assertIsInstance(guid, raw.RakNetGUID)
+                self.assertEqual(guid.g, connection.guid)
+                peer.close.assert_awaited_once_with(0)
+                connection.send.assert_not_awaited()
+                with self.assertRaisesRegex(RuntimeError, "player has not joined"):
+                    _ = bot.packets
+
+    async def test_native_timeout_option_leaves_the_join_deadline_in_seconds(self):
+        async def stall(_target):
+            await asyncio.Future()
+
+        peer = SimpleNamespace(connect=AsyncMock(side_effect=stall), raw=Mock(), close=AsyncMock())
+        with patch("endpilot.transport.raknet._create_peer", return_value=peer):
+            async with asyncio.timeout(2):
+                with self.assertRaises(TimeoutError):
+                    await Bot(protocol=2193).join_raknet("127.0.0.1", timeout=0.05, raknet_connection_timeout_ms=7000)
+        peer.raw.get_system_address_from_guid.assert_not_called()
+        peer.close.assert_awaited_once_with(0)
 
     async def test_repeated_join_cancellation_releases_unpublished_session(self):
         bot = Bot(protocol=None)

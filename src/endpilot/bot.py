@@ -313,6 +313,7 @@ class Bot:
 
     async def join_raknet(
         self, host: str, port: int = 19132, *, timeout: float = 30, timeline: PacketTimeline | None = None,
+        raknet_connection_timeout_ms: int | None = None,
         chunk_radius: int = 8, locale: str = DEFAULT_LOCALE, retain_initial_chunks: bool = False,
         load_announced_terrain: bool = False,
         terrain_storage: TerrainStorage | None = None,
@@ -323,12 +324,13 @@ class Bot:
         """Join a server with optional online credentials.
 
         The provider completes account authorization before the network timeout starts.
+        raknet_connection_timeout_ms sets the native loss-detection threshold.
         Pass terrain_storage to record the terrain this session receives.
         A synchronous on_world_start may decline the world before initialization.
         """
         await self._join_session(
             JoinSession.connect_raknet, host, port, timeout=timeout, credential_provider=credential_provider,
-            timeline=timeline,
+            timeline=timeline, raknet_connection_timeout_ms=raknet_connection_timeout_ms,
             chunk_radius=chunk_radius, locale=locale, retain_initial_chunks=retain_initial_chunks,
             load_announced_terrain=load_announced_terrain,
             terrain_storage=terrain_storage,
@@ -337,6 +339,7 @@ class Bot:
 
     async def join_address(
         self, address: str, *, timeout: float = 30, server_key_sha256: str | None = None,
+        raknet_connection_timeout_ms: int | None = None,
         timeline: PacketTimeline | None = None, chunk_radius: int = 8, locale: str = DEFAULT_LOCALE,
         retain_initial_chunks: bool = False, load_announced_terrain: bool = False,
         terrain_storage: TerrainStorage | None = None,
@@ -350,6 +353,7 @@ class Bot:
         timeout for each candidate. A NetherNet server key pin limits selection
         to NetherNet. Once a transport opens, the bot uses it to log in and
         spawn. Account authorization precedes the first connection timeout.
+        raknet_connection_timeout_ms applies when this join selects RakNet.
         Pass terrain_storage to record the terrain this session receives.
         A synchronous on_world_start may decline the world before initialization.
         """
@@ -362,6 +366,7 @@ class Bot:
         await self._join_session(
             JoinSession._connect_address, target, timeout=timeout, credential_provider=credential_provider,
             server_key_sha256=server_key_sha256, timeline=timeline, chunk_radius=chunk_radius, locale=locale,
+            raknet_connection_timeout_ms=raknet_connection_timeout_ms,
             retain_initial_chunks=retain_initial_chunks, load_announced_terrain=load_announced_terrain,
             terrain_storage=terrain_storage,
             on_resource_packs=on_resource_packs, on_world_start=on_world_start, _track_join=True,
@@ -447,12 +452,17 @@ class Bot:
         chunk_radius: int, locale: str, load_announced_terrain: bool = False,
         terrain_storage: TerrainStorage | None = None, _track_join: bool = False,
         on_world_start: Callable[[WorldStart], bool | None] | None = None,
+        raknet_connection_timeout_ms: int | None = None,
         _supplied_transport: MessageTransport | None = None, **kwargs,
     ) -> None:
         if self._clock is not None:
             raise RuntimeError("player is already connecting or connected")
         if terrain_storage is not None and not isinstance(terrain_storage, TerrainStorage):
             raise TypeError("terrain_storage must be a TerrainStorage")
+        if raknet_connection_timeout_ms is not None:
+            if type(raknet_connection_timeout_ms) is not int or not 1 <= raknet_connection_timeout_ms < 2**32:
+                raise ValueError("raknet_connection_timeout_ms must be an integer in 1..4294967295")
+            kwargs["raknet_connection_timeout_ms"] = raknet_connection_timeout_ms
         protocol = None if self._auto_protocol else self.protocol
         _validate_join(protocol, chunk_radius, locale, timeout, online=credential_provider is not None)
         self._session_end_state = None

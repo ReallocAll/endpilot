@@ -60,6 +60,19 @@ version string as sent in the active session's `StartGame`, or `None` if
 unavailable. RakNet startup and shutdown cleanup can extend the time
 before a cancelled or timed-out join returns.
 
+## Configure RakNet connection loss detection
+
+Pass `raknet_connection_timeout_ms` to `Bot.join_raknet` or
+`Bot.join_address` to set the native loss-detection threshold for the
+connected RakNet peer. The value is an integer from 1 to 4,294,967,295
+milliseconds. Omitting it or passing `None` uses the native default.
+
+The SDK applies the value before sending the first Bedrock handshake
+packet on a connection it dials. It applies to RakNet selected from a bare
+address. A NetherNet connection ignores the option. The `timeout` argument
+still controls joining in seconds. Use `wait_for_session_end()` to observe
+a lost connection. Detection timing depends on RakNet's reliable traffic.
+
 ## Query a RakNet server's status
 
 With the `raknet` extra installed, use `query_server_status(host, port, *, timeout=5)`

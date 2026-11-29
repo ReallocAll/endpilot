@@ -302,7 +302,7 @@ class JoinSession:
     @classmethod
     async def _connect_address(
         cls, target: _JoinAddress, identity, protocol: Protocol | None, timeout: float,
-        *, server_key_sha256: str | None = None, **options,
+        *, server_key_sha256: str | None = None, raknet_connection_timeout_ms: int | None = None, **options,
     ):
         from importlib.util import find_spec
 
@@ -324,6 +324,8 @@ class JoinSession:
                     return candidate
                 if scheme == "http" and server_key_sha256 is not None:
                     raise candidate.error
+        if raknet_connection_timeout_ms is not None:
+            options["raknet_connection_timeout_ms"] = raknet_connection_timeout_ms
         return await cls.connect_raknet(
             target.host, target.port, identity, protocol, timeout, _address=target.authority, **options,
         )
@@ -364,7 +366,8 @@ class JoinSession:
     @classmethod
     async def connect_raknet(
         cls, host: str, port: int, identity, protocol: Protocol | None, timeout: float = 30,
-        *, timeline: PacketTimeline | None = None, clock: ClientClock | None = None,
+        *, raknet_connection_timeout_ms: int | None = None, timeline: PacketTimeline | None = None,
+        clock: ClientClock | None = None,
         chunk_radius: int = 8, locale: str = DEFAULT_LOCALE, retain_initial_chunks: bool = False,
         on_resource_packs: PackDecisionHandler | None = None,
         on_world_start: _WorldStartAdmission | None = None,
@@ -375,7 +378,11 @@ class JoinSession:
         from .transport.raknet import advertised_protocol, connect
 
         _validate_chunk_radius(chunk_radius)
-        dial = partial(connect, host, port)
+        if raknet_connection_timeout_ms is None:
+            dial_peer = partial(connect, host, port)
+        else:
+            dial_peer = partial(connect, host, port, _connection_timeout_ms=raknet_connection_timeout_ms)
+        dial = dial_peer
         if protocol is None:
             from raknet import RakNetError
 
@@ -392,7 +399,7 @@ class JoinSession:
                     number = None
                 await _on_protocol(number)
                 _set_join_stage("transport_connect")
-                return await connect(host, port)
+                return await dial_peer()
 
             dial = discover_and_dial
         return await cls._connect_transport(

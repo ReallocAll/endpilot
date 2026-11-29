@@ -61,6 +61,80 @@ def _untrusted_tls(directory: Path) -> ssl.SSLContext:
 
 
 class JoinAddressTests(unittest.IsolatedAsyncioTestCase):
+    async def test_raknet_timeout_validation_precedes_credentials_and_all_probes(self):
+        bot = Bot(protocol=None)
+        with (
+            patch("endpilot.bot.acquire_online_identity") as authorize,
+            patch("endpilot.transport.raknet.advertised_protocol") as ping,
+            patch("endpilot.transport.raknet.connect") as raknet,
+            patch("endpilot.transport.nethernet.connect") as nethernet,
+        ):
+            for join, address in (
+                (bot.join_raknet, "127.0.0.1"),
+                (bot.join_address, "127.0.0.1:19132"),
+                (bot.join_address, "https://127.0.0.1:19132"),
+            ):
+                for value in (0, -1, True, False, 2**32, 1.0, 1+0j, "2000"):
+                    with self.subTest(join=join.__name__, address=address, value=value):
+                        with self.assertRaisesRegex(ValueError, "raknet_connection_timeout_ms"):
+                            await join(address, raknet_connection_timeout_ms=value, credential_provider=object())
+            authorize.assert_not_awaited()
+            ping.assert_not_awaited()
+            raknet.assert_not_awaited()
+            nethernet.assert_not_awaited()
+
+    async def test_raknet_timeout_reaches_explicit_raknet_and_bare_address_fallback(self):
+        for explicit, protocol, value in ((True, 2193, 1), (False, None, 2**32 - 1)):
+            with self.subTest(explicit=explicit, value=value):
+                bot = Bot(protocol=protocol)
+                wire = _spawn_transport(Protocol(2193), 42)
+                authority = "127.0.0.1:19132"
+                address = f"raknet://{authority}" if explicit else authority
+                with (
+                    patch("endpilot.transport.nethernet.connect",
+                          side_effect=_NetherNetUnavailable(ConnectionError("fixture did not offer NetherNet"))) as nethernet,
+                    patch("endpilot.transport.raknet.advertised_protocol", return_value=2193) as ping,
+                    patch("endpilot.transport.raknet.connect", return_value=wire) as raknet,
+                ):
+                    try:
+                        await bot.join_address(address, timeout=6, raknet_connection_timeout_ms=value)
+                        self.assertEqual((bot.player_id, bot.protocol.number), (42, 2193))
+                        raknet.assert_awaited_once_with("127.0.0.1", 19132, _connection_timeout_ms=value)
+                        if explicit:
+                            nethernet.assert_not_awaited()
+                            ping.assert_not_awaited()
+                        else:
+                            self.assertEqual([attempt.args[0] for attempt in nethernet.await_args_list], [
+                                f"https://{authority}", f"http://{authority}",
+                            ])
+                            ping.assert_awaited_once_with("127.0.0.1", 19132, timeout=3)
+                    finally:
+                        await bot.close()
+
+    async def test_raknet_timeout_is_ignored_on_nethernet_for_urls_and_bare_addresses(self):
+        for scheme in ("https://", "http://", ""):
+            with self.subTest(scheme=scheme):
+                bot = Bot(protocol=2193)
+                wire = _spawn_transport(bot.protocol, 42)
+                address = f"{scheme}127.0.0.1:19132"
+
+                async def connect_nethernet(url, *, private_key, server_key_sha256, _check_endpoint=False):
+                    self.assertEqual(url, f"{scheme or 'https://'}127.0.0.1:19132")
+                    self.assertEqual(_check_endpoint, not scheme)
+                    return wire
+
+                with (
+                    patch("endpilot.transport.nethernet.connect", side_effect=connect_nethernet) as nethernet,
+                    patch("endpilot.transport.raknet.connect") as raknet,
+                ):
+                    try:
+                        await bot.join_address(address, raknet_connection_timeout_ms=2000)
+                        self.assertEqual(bot.player_id, 42)
+                        nethernet.assert_awaited_once()
+                        raknet.assert_not_awaited()
+                    finally:
+                        await bot.close()
+
     def test_offline_default_and_explicit_player_names(self):
         self.assertEqual(Bot().identity.name, "EndPilot")
         self.assertEqual(Bot("Knight").identity.name, "Knight")
