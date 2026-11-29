@@ -587,6 +587,22 @@ def _is_scoreboard_objective(packet, ref: _CompletionRef) -> bool:
     return isinstance(ref, int) and packet.soft_enums[ref].name == "ScoreboardObjectives"
 
 
+def _camera_rotation_tail(packet, params, prefix, hard_enums) -> _CompletionPrefix | None:
+    preset = prefix[2]
+    if (
+        any(param.optional for param in params)
+        or prefix[:2] != ["selection", ("set",)] or prefix[3] != ("rot",)
+        or not isinstance(preset, int) or packet.soft_enums[preset].name != "CameraPresets"
+        or tuple(param.name for param in params[:6]) != ("players", "set", "preset", "rot", "xRot", "yRot")
+        or any(param.parse_symbol != _RVAL_SYMBOL for param in params[4:6])
+    ):
+        return None
+    tail = tuple(_parameter_ref(param.parse_symbol, hard_enums, len(packet.soft_enums)) for param in params[6:])
+    view = (("view_offset",), "decimal", "decimal")
+    entity = (("entity_offset",), "decimal", "decimal", "decimal")
+    return tail if tail in (view, entity, view + entity) else None
+
+
 def _completion_prefix(
     packet, params, hard_enums: tuple[tuple[str, ...], ...], *, command_name: str, protocol_number: int,
 ) -> _CompletionPrefix:
@@ -599,6 +615,11 @@ def _completion_prefix(
             result.append("selection")
         elif protocol_number == 2225 and param.parse_symbol == _BLOCK_STATES_SYMBOL:
             result.append("block-states")
+        elif (
+            protocol_number == 2225 and command_name == "camera" and index == 4 and param.parse_symbol == _RVAL_SYMBOL
+            and (tail := _camera_rotation_tail(packet, params, result, hard_enums)) is not None
+        ):
+            return (*result, "rotation", *tail)
         elif (
             protocol_number == 2225 and command_name == "tickingarea" and index == len(params) - 2
             and param.parse_symbol == _STRING_SYMBOL and param.name == "name" and param.optional

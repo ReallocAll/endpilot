@@ -1230,6 +1230,71 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/execute rotated 0 0 r", "r", ())
         query("/execute rotated ~ ~ r", "r", ())
 
+    async def test_camera_rotation_continues_to_advertised_offsets(self):
+        packet = self.b.AvailableCommandsPacket
+        values = ("set", "rot", "view_offset", "entity_offset", "other_offset", "run")
+        set_camera, rot, view, entity, other, run = (0x00300000 + index for index in range(len(values)))
+        selection, val, rval = 0x00100008, 0x00100003, 0x00100004
+        view_offset = (("view_offset", view), ("xViewOffset", val), ("yViewOffset", val))
+        entity_offset = (("entity_offset", entity), ("xEntityOffset", val), ("yEntityOffset", val), ("zEntityOffset", val))
+
+        def advertise(*tails, y_rot=rval, preset_enum="CameraPresets"):
+            prefix = (
+                ("players", selection), ("set", set_camera), ("preset", 0x04100000),
+                ("rot", rot), ("xRot", rval), ("yRot", y_rot),
+            )
+            overloads = [
+                packet.OverloadData(is_chaining=False, params=[
+                    packet.ParamData(name=name, parse_symbol=symbol) for name, symbol in (*prefix, *tail)
+                ])
+                for tail in tails
+            ]
+            return packet(
+                enum_values=values, chained_subcommand_values=("run",),
+                enums=[packet.EnumData(name=name, values=(index,)) for index, name in enumerate(values)],
+                soft_enums=[packet.SoftEnumData(name=preset_enum, values=("minecraft:free",))],
+                chained_subcommands=[packet.ChainedSubcommandData(name="ExecuteChainedOption_0", values=[
+                    packet.ChainedSubcommandRelationship(sub_command_first_value=0, sub_command_second_value=5),
+                ])],
+                commands=[
+                    *(packet.CommandData(name=name, alias_enum=-1, overloads=overloads) for name in ("camera", "custom")),
+                    packet.CommandData(name="execute", alias_enum=-1, chained_subcommand_indexes=(0,), overloads=[
+                        self.overload(run, 0x0010005A, chaining=True),
+                    ]),
+                ],
+            )
+
+        await self.join(advertise(view_offset, entity_offset, view_offset + entity_offset,
+                                  (("other_offset", other), *view_offset[1:])))
+
+        def query(text, active, tokens):
+            with self.subTest(text=text):
+                sent = tuple(self.wire.sent)
+                self.assertEqual(self.bot.complete_command(text), tokens)
+                self.assertEqual(self.bot.complete_command_with_span(text),
+                                 CommandCompletion(len(text) - len(active), len(text), tokens))
+                self.assertEqual(tuple(self.wire.sent), sent)
+
+        stem = "/camera @s set minecraft:free rot "
+        query(stem + "~ ~ ", "", ("view_offset", "entity_offset"))
+        query(stem + "15 -30 v", "v", ("view_offset",))
+        query(stem + "~ ~1v", "v", ("view_offset",))
+        query(" \t/execute run\t" + stem[1:] + "~.5~-.5 e", "e", ("entity_offset",))
+        query(stem + "~ ~ view_offset 0.25 -0.5 e", "e", ("entity_offset",))
+        query(stem + "~ ~ view_offset ~0.25 -0.5 e", "e", ())
+        query(stem + "~ ~ o", "o", ())
+        query(stem + "~ ~", "~", ())
+        query(stem + "~ v", "v", ())
+        query(stem + "~ 0v", "0v", ())
+        query(stem.replace("/camera ", "/custom ") + "~ ~ v", "v", ())
+
+        await self.deliver(advertise(view_offset))
+        query(stem + "~ ~ ", "", ("view_offset",))
+        await self.deliver(advertise(view_offset, y_rot=val))
+        query(stem + "~ ~ v", "v", ())
+        await self.deliver(advertise(view_offset, preset_enum="OtherPresets"))
+        query(stem + "~ ~ v", "v", ())
+
     async def test_scoreboard_continuation_uses_advertised_operator_and_range_slots(self):
         packet = self.b.AvailableCommandsPacket
         values = ("players", "operation", "if", "unless", "score", "matches", "rotated", "run")
