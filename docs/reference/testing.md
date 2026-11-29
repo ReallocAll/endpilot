@@ -279,7 +279,8 @@ broader set of rail surfaces listed in the table.
 | `minecraft:pig_spawn_egg` | Spawn egg surfaces below | Face center | `minecraft:pig` |
 | `minecraft:zombie_spawn_egg` | Spawn egg surfaces below | Face center | `minecraft:zombie` |
 | `minecraft:villager_spawn_egg` | Spawn egg surfaces below | Face center | `minecraft:villager_v2` |
-| Additional spawn eggs below | Stone top with clearance | `(0.5, 1.0, 0.5)` | The corresponding vanilla actor below |
+| Chicken, sheep, and horse spawn eggs | Stone or grass block top with clearance | `(0.5, 1.0, 0.5)` | The corresponding vanilla actor |
+| Other ordinary catalog eggs below | Stone top with clearance | `(0.5, 1.0, 0.5)` | The corresponding vanilla actor below |
 | Tall spawn eggs below | Stone top with clearance for the actor's full spawn bounds | `(0.5, 1.0, 0.5)` | The corresponding vanilla actor below |
 | Fish spawn eggs below | Stone top beneath the observed water column | `(0.5, 1.0, 0.5)` | `minecraft:cod`, `minecraft:salmon`, or `minecraft:tropicalfish` |
 
@@ -313,10 +314,14 @@ oak plank top and the east face of stone, zombie eggs on the east face of
 stone, and villager eggs on the south face of stone.
 
 The additional spawn eggs support face `1` on `minecraft:stone` in protocol
-2225. Vanilla checks used open space around the target. Allow room around
-wider mobs beyond the two air cells checked directly above the stone. Use the
-`minecraft:` namespace and append `_spawn_egg` to the following names. These
-eggs spawn the same namespaced actor without the suffix.
+2225. Chicken, sheep, and horse eggs also support a dry `minecraft:grass_block`
+top face. The click uses the face center and requires two observed air cells
+above the clicked block and observed air in the extra layer of all three cells.
+Vanilla checks used open space around the target. Allow room around wider mobs
+beyond the two air cells checked directly above the stone. Use the
+`minecraft:` namespace and append
+`_spawn_egg` to the following names. These eggs spawn the same namespaced
+actor without the suffix.
 
 `allay`, `armadillo`, `bat`, `bee`, `bogged`, `breeze`, `cat`, `cave_spider`, `chicken`,
 `copper_golem`, `creeper`, `donkey`, `endermite`, `fox`, `goat`, `hoglin`,

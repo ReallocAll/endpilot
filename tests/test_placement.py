@@ -2011,6 +2011,90 @@ class CreativeEntityPlacementTests(_EntityPlacementHarness):
                 self.assertEqual(len(self.wire.sent), 1)
                 self.assert_creative_cleanup()
 
+    async def test_grass_top_eggs_require_the_center_spawn_and_mode_specific_inventory(self):
+        grass = lookup_vanilla_block_state(vanilla_state_tag("minecraft:grass_block", {}))[1]
+        cases = product(("SURVIVAL", "CREATIVE"), ("chicken", "sheep", "horse"))
+        for index, (mode, mob) in enumerate(cases):
+            with self.subTest(mode=mode, mob=mob):
+                self.wire.sent.clear()
+                self.completions.clear()
+                self.creative_completions.clear()
+                actor_type = f"minecraft:{mob}"
+                await self.deliver(self.mode(mode))
+                await self.prepare(actor_type + "_spawn_egg")
+                await self.deliver(self.block(SUPPORT, grass))
+                pending = await self.arm_click(self.place())
+                click, = self.wire.sent
+                tx = click.variant_transaction
+                self.assertEqual((tx.face, tx.target_block_id, tx.slot), (1, grass, BOAT_SLOT))
+                self.assertEqual((tx.click_pos.x, tx.click_pos.y, tx.click_pos.z), (0.5, 1.0, 0.5))
+                entity = -500 - index * 2
+                spawn = self.born(entity, actor=actor_type)
+                if mode == "CREATIVE":
+                    if index % 2:
+                        await self.deliver(spawn, self.boat_slot(2), self.report(size=9))
+                        last_evidence = self.report()
+                    else:
+                        wrong_position = (self.CENTER[0], self.CENTER[1] + .125, self.CENTER[2])
+                        wrong_spawn = self.spawn(entity - 1, position=wrong_position, actor_type=actor_type)
+                        await self.deliver(wrong_spawn, self.report())
+                        last_evidence = spawn
+                    self.assertFalse(pending.done())
+                    self.assertEqual(self.creative_completions, [])
+                    await self.deliver(last_evidence)
+                else:
+                    await self.deliver(spawn, self.report())
+                    self.assertFalse(pending.done())
+                    self.assertEqual(self.creative_completions, [])
+                    await self.deliver(self.report(stack_size=1, net_id_variant=22))
+                result = await pending
+                self.assertEqual(result.spawn, EntitySpawn(entity, -entity, actor_type, self.CENTER))
+                self.assertEqual(len(self.creative_completions), 1)
+                self.assertIs(self.creative_completions[0], result)
+                if mode == "CREATIVE":
+                    self.assert_partial(result, "creative_observations_complete", spawn=True, report=True)
+                    self.assertEqual(result.unchanged_stack_report.count, 2)
+                    self.assertEqual(self.completions, [])
+                else:
+                    self.assertEqual(result.reason, "observations_complete")
+                    self.assertIsNone(result.unchanged_stack_report)
+                    self.assertEqual((result.inventory_change.before.count, result.inventory_change.after.count), (2, 1))
+                    self.assertEqual(len(self.completions), 1)
+                    self.assertIs(self.completions[0], result)
+                self.assert_creative_cleanup()
+
+    async def test_grass_top_eggs_reject_other_surfaces_items_and_blocked_cells(self):
+        grass = lookup_vanilla_block_state(vanilla_state_tag("minecraft:grass_block", {}))[1]
+        dirt = lookup_vanilla_block_state(vanilla_state_tag("minecraft:dirt", {}))[1]
+        planks = lookup_vanilla_block_state(vanilla_state_tag("minecraft:oak_planks", {}))[1]
+        x, y, z = SUPPORT
+        east_cells = ((x + 1, y, z), (x + 1, y + 1, z))
+        await self.deliver(*(self.block(cell, layer=layer) for cell in east_cells for layer in (0, 1)))
+        for item, surface, face in (
+            ("rabbit", grass, 1), ("chicken", dirt, 1), ("sheep", planks, 1), ("horse", grass, 5),
+        ):
+            with self.subTest(item=item, surface=surface, face=face):
+                await self.prepare(f"minecraft:{item}_spawn_egg")
+                await self.deliver(self.block(SUPPORT, surface))
+                self.assert_partial(await self.place(face=face), "precondition_failed", submitted=False)
+
+        await self.prepare("minecraft:horse_spawn_egg")
+        await self.deliver(self.block(SUPPORT, grass))
+        await self.deliver(self.mode("SURVIVAL"))
+        with patch.object(self.bot.protocol, "number", 2193):
+            self.assert_partial(await self.place(), "precondition_failed", submitted=False)
+        for cell, layer, blocker in (
+            (TARGET, 0, STONE), (self.HEAD, 0, STONE),
+            (SUPPORT, 1, WATER), (TARGET, 1, WATER), (self.HEAD, 1, WATER),
+        ):
+            with self.subTest(cell=cell, layer=layer):
+                await self.deliver(self.block(cell, blocker, layer=layer))
+                self.assert_partial(await self.place(), "precondition_failed", submitted=False)
+                await self.deliver(self.block(cell, layer=layer))
+        self.assertEqual(self.wire.sent, [])
+        self.assertEqual(self.creative_completions, [])
+        self.assert_creative_cleanup()
+
     async def test_creative_watercraft_match_integer_variant_type_and_initial_position(self):
         b = self.b
         chest_boat = "minecraft:chest_boat"

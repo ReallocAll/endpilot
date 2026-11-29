@@ -101,6 +101,9 @@ _STONE_TOP_SPAWN_EGGS_2225 = {
     "minecraft:zombie_pigman_spawn_egg": "minecraft:zombie_pigman",
     "minecraft:zombie_villager_spawn_egg": "minecraft:zombie_villager_v2",
 }
+_GRASS_TOP_SPAWN_EGGS_2225 = frozenset({
+    "minecraft:chicken_spawn_egg", "minecraft:sheep_spawn_egg", "minecraft:horse_spawn_egg",
+})
 # Each entry gives the actor and the horizontal reach of its box in cells
 # from the stone top's center column. These actors span three vertical cells.
 _TALL_STONE_TOP_SPAWN_EGGS_2225 = {
@@ -649,6 +652,8 @@ async def observe_entity_placement[Result: EntityPlacementResult](
         else:
             fish_actor = _FISH_STONE_TOP_SPAWN_EGGS_2225.get(item_name)
             egg_actor = fish_actor or _STONE_TOP_SPAWN_EGGS_2225.get(item_name)
+            if item_name in _GRASS_TOP_SPAWN_EGGS_2225:
+                egg_surfaces += ("minecraft:grass_block",)
     if in_creative and egg_actor is None and item_name not in _CREATIVE_NON_EGG_ITEMS_2225:
         return result("precondition_failed")
     if legacy_oak_boat and item_name != "minecraft:oak_boat":
