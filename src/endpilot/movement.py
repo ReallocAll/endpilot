@@ -396,6 +396,7 @@ class Movement:
                  prediction_enabled: bool = True, movement_speed: float | None = None,
                  entities: Entities | None = None, _dimensions=None,
                  _gap_jump_allowed: Callable[[], bool] | None = None,
+                 _jump_boost_level: Callable[[], int | None] | None = None,
                  _navigation_air_supply: Callable[[], int | None] | None = None,
                  _prediction_flying: Callable[[], bool] | None = None):
         self.packets = packets
@@ -406,6 +407,7 @@ class Movement:
         self._prediction_enabled = prediction_enabled
         self._on_input_sent = on_input_sent
         self._gap_jump_allowed = _gap_jump_allowed
+        self._jump_boost_level = _jump_boost_level
         self._navigation_air_supply = _navigation_air_supply
         self._prediction_flying = _prediction_flying
         self._prediction_observers: dict[object, Callable[[PredictionStep], None]] = {}
@@ -1403,6 +1405,14 @@ class Movement:
                 jump_tick = tick
                 active_surface = jump_surface
                 jump_velocity = _JUMP_TAKEOFF_SPEED
+                if ((manual_input or control_update is not None)
+                        and self._observed_ground is True and self._teleport_pending is None
+                        and self.observed_feet_position is not None and not self._swimming
+                        and not self._incompatible_pose() and not self._gliding_or_crawling()
+                        and self._jump_boost_level is not None):
+                    level = self._jump_boost_level()
+                    if level is not None:
+                        jump_velocity += 0.10 * level
                 if sprinting:
                     # Sprint-jump takeoff adds a forward impulse of 0.2.
                     jump_dx, jump_dz = -math.sin(y_rad) * 0.2, math.cos(y_rad) * 0.2

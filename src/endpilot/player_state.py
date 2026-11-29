@@ -18,8 +18,9 @@ VITAL_ATTRIBUTES = {
     "minecraft:player.level": "experience_level",
     "minecraft:player.experience": "experience_progress",
 }
+_JUMP_BOOST_EFFECT = 8
 # Bedrock movement effects: speed, slowness, jump boost, levitation, slow falling.
-_JUMP_MOVEMENT_EFFECTS = frozenset((1, 2, 8, 24, 27))
+_JUMP_MOVEMENT_EFFECTS = frozenset((1, 2, _JUMP_BOOST_EFFECT, 24, 27))
 _FLOAT32 = Struct("<f")
 _MAX_EXPERIENCE_LEVEL_2225 = 24791
 
@@ -233,6 +234,15 @@ class PlayerState:
         return (not self._closed and not self._disconnected and not self.is_dead
                 and self.abilities.flying is False and self.flight_target(require_permission=False)[0] is False
                 and _JUMP_MOVEMENT_EFFECTS.isdisjoint(self._effects))
+
+    def _jump_boost_level(self) -> int | None:
+        boost = self._effects.get(_JUMP_BOOST_EFFECT)
+        if (boost is None or not 0 <= boost.amplifier <= 2
+                or self._closed or self._disconnected or self.is_dead
+                or self.abilities.flying is not False or self.flight_target(require_permission=False)[0] is not False
+                or (_JUMP_MOVEMENT_EFFECTS - {_JUMP_BOOST_EFFECT}).intersection(self._effects)):
+            return None
+        return boost.amplifier + 1
 
     def _local_respawn(self, raw):
         packet = self.packets.protocol.decode(raw)

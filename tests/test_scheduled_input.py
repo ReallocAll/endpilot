@@ -1096,6 +1096,189 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await bot.close()
 
+    async def test_observed_jump_boost_applies_at_the_next_takeoff(self):
+        clock = ManualClock()
+        bot = Bot("JumpBoost")
+        self.addAsyncCleanup(bot.close)
+        b = bot.protocol.binding
+        jump_flag = b.PlayerAuthInputPacket.InputData.START_JUMPING
+
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            await self.prepare_stationary_jump(bot, wire)
+            await clock.wake_at(50)
+            landings = []
+            bot.subscribe_predicted_landings(landings.append)
+
+            async def effect(event, amplifier, runtime_id=1):
+                await self.observe(bot, wire, b.MobEffectPacket(
+                    runtime_id=runtime_id, event_id=b.MobEffectPacket.Event[event], effect_id=8,
+                    effect_amplifier=amplifier, effect_duration_ticks=100,
+                ))
+
+            async def step():
+                await clock.wake_at(clock.now_ns // 1_000_000 + 50)
+                return wire.sent[-1]
+
+            await effect("ADD", 0)
+            start = len(wire.sent)
+            self.assertEqual(await bot.jump(), wire.sent[-1].client_tick)
+            self.assertAlmostEqual(wire.sent[-1].pos_delta.y, 0.52, places=6)
+            await effect("UPDATE", 2)
+            self.assertAlmostEqual((await step()).pos_delta.y, (0.52 - 0.08) * 0.98, places=6)
+            for _ in range(14):
+                await step()
+            self.assertEqual(sum(jump_flag in frame.input_data for frame in wire.sent[start:]), 1)
+            self.assertAlmostEqual(bot.movement_state.feet_position[1], 100, places=4)
+            self.assertEqual(landings, [])
+
+            start = len(wire.sent)
+            await bot.set_control_state("jump", True)
+            self.assertAlmostEqual(wire.sent[-1].pos_delta.y, 0.72, places=6)
+            await effect("REMOVE", 2)
+            await bot.set_control_state("jump", False)
+            self.assertAlmostEqual(wire.sent[-1].pos_delta.y, (0.72 - 0.08) * 0.98, places=6)
+            for _ in range(18):
+                await step()
+            self.assertEqual(sum(jump_flag in frame.input_data for frame in wire.sent[start:]), 1)
+            self.assertAlmostEqual(bot.movement_state.feet_position[1], 100, places=4)
+            self.assertEqual(landings, [])
+
+            await effect("ADD", 1, runtime_id=2)
+            tick = await bot.jump()
+            self.assertAlmostEqual(wire.sent[-1].pos_delta.y, 0.42, places=6)
+            for _ in range(11):
+                await step()
+            event, = landings
+            self.assertEqual(event.jump_tick, tick)
+
+            await effect("ADD", 3)
+            await bot.jump()
+            self.assertAlmostEqual(wire.sent[-1].pos_delta.y, 0.42, places=6)
+
+    async def test_jump_boost_applies_while_sneaking_and_during_release(self):
+        clock, bot = ManualClock(), Bot("StandingJumpBoost")
+        self.addAsyncCleanup(bot.close)
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            await self.prepare_stationary_jump(bot, wire)
+            await clock.wake_at(50)
+            b = bot.protocol.binding
+            await self.observe(bot, wire, b.MobEffectPacket(
+                runtime_id=1, event_id=b.MobEffectPacket.Event.ADD, effect_id=8, effect_duration_ticks=100,
+            ))
+
+            async def report_sneaking(sneaking):
+                await self.observe(bot, wire, b.SetActorDataPacket(id=1, packed_items=b.SynchedActorData.CopyableDataList(
+                    data=[b.DataItemEntry(id=0, payload=b.DataItemInt64Payload(
+                        value=(1 << int(b.ActorFlags.SNEAKING)) if sneaking else 0,
+                    ))],
+                )))
+
+            async def settle():
+                for _ in range(14):
+                    await clock.wake_at(clock.now_ns // 1_000_000 + 50)
+
+            await bot.set_control_state("sneak", True)
+            await bot.jump()
+            self.assertAlmostEqual(wire.sent[-1].pos_delta.y, .52)
+            await settle()
+
+            await report_sneaking(True)
+            await bot.set_control_state("sneak", False)
+            await bot.set_control_state("jump", True)
+            self.assertAlmostEqual(wire.sent[-1].pos_delta.y, .52)
+            await bot.set_control_state("jump", False)
+            await settle()
+
+            await report_sneaking(False)
+            await bot.jump()
+            self.assertAlmostEqual(wire.sent[-1].pos_delta.y, .52)
+
+    async def test_jump_boost_after_prediction_pause_keeps_observation_boundaries(self):
+        clock, bot = ManualClock(), Bot("ResumedJumpBoost")
+        self.addAsyncCleanup(bot.close)
+        with clock.patch_scheduler():
+            wire = await self.join(bot)
+            b = bot.protocol.binding
+            await self.observe_simulation_player(bot, wire)
+            await self.observe_simulation_section(bot, wire)
+            await self.observe(bot, wire, b.SubChunkPacket(
+                center_pos=b.SubChunkPos(x=0, y=14, z=0),
+                sub_chunk_data=[b.SubChunkPacket.SubChunkPacketData(
+                    result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR,
+                )],
+            ))
+            await self.observe_simulation_block(bot, wire, (6, 219, 8))
+            eye = (6.5, 221.62001037597656, 8.5)
+            await self.observe(bot, wire, b.MovePlayerPacket(player_id=1, pos=b.Vec3(x=eye[0], y=eye[1], z=eye[2]),
+                                                             on_ground=True))
+            snapshot = bot.capture_simulation_state()
+            self.assertIsNotNone(snapshot)
+            offline = simulate_player_step(snapshot, PlayerSimulationControls(jump=True))
+            self.assertAlmostEqual(offline.feet_position[1], 220.42)
+
+            inputs, steps, landings, acknowledgements = [], [], [], []
+            bot.subscribe_movement_inputs(inputs.append)
+            bot.subscribe_prediction_steps(steps.append)
+            bot.subscribe_predicted_landings(landings.append)
+            bot.subscribe_teleport_acknowledgements(acknowledgements.append)
+
+            async def effect(event, amplifier, runtime_id=1):
+                await self.observe(bot, wire, b.MobEffectPacket(
+                    runtime_id=runtime_id, event_id=b.MobEffectPacket.Event[event], effect_id=8,
+                    effect_amplifier=amplifier, effect_duration_ticks=100,
+                ))
+
+            await effect("ADD", 0)
+            self.assertIsNone(bot.capture_simulation_state())
+            await bot.set_movement_prediction_enabled(False)
+            async with asyncio.TaskGroup() as group:
+                waiting = group.create_task(bot.wait_for_prediction_steps(2, timeout=2))
+                await asyncio.sleep(0)
+                await effect("UPDATE", 1)
+                await effect("ADD", 2, runtime_id=2)
+                self.assertEqual([effect.amplifier for effect in bot.status_effects], [1])
+                self.assertIsNone(bot.capture_simulation_state())
+                for action, args in ((bot.jump, ()), (bot.set_control_state, ("jump", True))):
+                    with self.assertRaisesRegex(RuntimeError, "prediction is disabled"):
+                        await action(*args)
+                self.assertEqual(inputs, [])
+                await clock.wake_at(50)
+                self.teleport(wire, eye)
+                await self.observe(bot, wire, b.SetTimePacket())
+                await clock.wake_at(100)
+                self.assertEqual([frame.pos_delta for frame in inputs], [(0, 0, 0), (0, 0, 0)])
+                self.assertEqual([event.client_tick for event in acknowledgements], [inputs[-1].client_tick])
+                self.assertEqual((steps, landings), ([], []))
+                self.assertFalse(waiting.done())
+
+                await bot.set_movement_prediction_enabled(True)
+                launch = await bot.jump()
+                self.assertAlmostEqual(inputs[-1].pos_delta[1], .62)
+                self.assertEqual([step.input_tick for step in steps], [launch])
+                self.assertFalse(waiting.done())
+                await clock.wake_at(150)
+                self.assertAlmostEqual(inputs[-1].pos_delta[1], .5292)
+                self.assertIs(await waiting, steps[-1])
+                self.assertEqual(steps[-1].input_tick, launch + 1)
+
+            for moment in range(200, 851, 50):
+                await clock.wake_at(moment)
+            jump_inputs = [frame for frame in inputs if frame.client_tick >= launch]
+            self.assertEqual([step.input_tick for step in steps], [frame.client_tick for frame in jump_inputs])
+            for step, frame in zip(steps, jump_inputs, strict=True):
+                for local, submitted in zip(step.position, frame.position, strict=True):
+                    self.assertAlmostEqual(local, submitted, delta=1e-5)
+            self.assertEqual(steps[-1].input_tick, launch + 15)
+            self.assertAlmostEqual(steps[-1].position[1], eye[1])
+            self.assertEqual(landings, [])
+            await clock.wake_at(900)
+            self.assertIsNone(bot.capture_simulation_state())
+            await effect("REMOVE", 1)
+            self.assertEqual(bot.capture_simulation_state(), snapshot)
+            self.assertEqual(simulate_player_step(snapshot, PlayerSimulationControls(jump=True)), offline)
+
     async def test_predicted_landing_waits_for_submission_and_keeps_the_first_jump_tick(self):
         clock = ManualClock()
         bot = Bot("PredictedLanding")

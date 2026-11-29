@@ -857,6 +857,7 @@ class Bot:
             prediction_enabled=self._initial_movement_prediction_enabled,
             movement_speed=session.movement_speed, entities=self._entities, _dimensions=session._dimensions,
             _gap_jump_allowed=lambda: player_state is not None and player_state._gap_jump_allowed(),
+            _jump_boost_level=lambda: None if player_state is None else player_state._jump_boost_level(),
             _navigation_air_supply=lambda: None if player_state is None else player_state.air_supply,
             _prediction_flying=lambda: player_state is not None and (
                 player_state._observed_flying is True or player_state._submitted_flying is True

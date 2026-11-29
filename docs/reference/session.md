@@ -444,6 +444,11 @@ reports. It can be unknown or reflect an earlier report. Call the returned
 function to end the registration early. Registrations end with the joined
 session.
 
+For ordinary grounded jumps, `jump()` and the jump control use the latest
+server-reported Jump Boost level I–III when predicting takeoff. The same boost
+applies while sneaking. A Jump Boost update or removal during a jump applies
+at the next takeoff.
+
 ## Observe predicted landings
 
 Call `bot.subscribe_predicted_landings(callback)` before `await bot.jump()`.
@@ -453,11 +458,12 @@ and the predicted `feet_position` as an `(x, y, z)` tuple. The MCP script
 worker exposes the same record with the position as a list.
 
 The event requires a synchronized grounded standing pose, observed full-block
-support, and body clearance throughout a stationary jump. Missing observations
-or an interrupted prediction may leave a jump without an event. If waiting
-for a matching tick, allow a timeout. Use `movement_state.on_ground`
-separately for the latest server ground observation. Call the returned function
-to unsubscribe. Registrations end with the joined session.
+support, and body clearance throughout a stationary jump. Active movement
+effects such as Jump Boost make a jump ineligible. Missing observations or
+an interrupted prediction may leave a jump without an event. If waiting for
+a matching tick, allow a timeout. Use `movement_state.on_ground` separately
+for the latest server ground observation. Call the returned function to
+unsubscribe. Registrations end with the joined session.
 
 ## Observe completed local prediction steps
 
