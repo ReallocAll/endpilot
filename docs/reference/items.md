@@ -143,6 +143,10 @@ stack network IDs.
   slot 12 with main inventory slot 12 in a single chest. In a verified double
   chest, `await bot.swap_container_items(31, 31, other_area="inventory")`
   swaps chest slot 31 with main inventory slot 31.
+- Use `other_area="inventory"` to exchange with an observed single trapped
+  chest after receiving all 27 slots, or a verified double trapped chest after
+  receiving all 54 slots. Both halves of a double trapped chest use the same
+  server slot ordering.
 - Open an observed chest minecart with `open_entity_container()` and wait
   for its 27 slots. `await bot.swap_container_items(0, 26)` swaps two slots
   in that same minecart window. `await bot.swap_container_items(26, 26,

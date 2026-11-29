@@ -765,6 +765,24 @@ class Containers:
     def _storage_window_is_current(self, window, name):
         return self._storage_window_layout_is_bound(window, name) and self._current_window_block_name(window) == name
 
+    def _trapped_chest_swap_width(self, window, *, observing=False):
+        if (not self._tracks_storage_block(window, _TRAPPED_CHEST) or self._storage_block_replaced
+                or self._window_chest_pair_changed):
+            return None
+        if not observing and (self._window_close_requested or self._current_window_block_name(window) != _TRAPPED_CHEST):
+            return None
+        width = self._window_slot_count
+        halves = self._observed_paired_chest_halves(window)
+        if width == 54 and halves is not None and (observing or self._paired_chest_window_is_current(window)):
+            return width
+        if width != 27 or halves is not None:
+            return None
+        if not observing and self._verified_chest_halves(
+            window.position, self._chest_facing(window.position, name=_TRAPPED_CHEST), name=_TRAPPED_CHEST,
+        ) is not None:
+            return None
+        return width
+
     def _fixed_storage_write_expired(self, window):
         name = self._window_open_block_name
         return (name in _FIXED_STORAGE_BLOCKS and self._tracks_storage_block(window, name)
@@ -828,8 +846,12 @@ class Containers:
         if shulker_name is not None and (not 0 <= index < 27 or not storage_is_known(window, shulker_name)):
             return None
         opening_pair = self._observed_paired_chest_halves(window)
-        if opening_pair is not None and not self._paired_chest_window_is_current(window):
-            return None
+        if opening_pair is not None:
+            if observing and self._window_open_block_name == _TRAPPED_CHEST:
+                if self._trapped_chest_swap_width(window, observing=True) != 54:
+                    return None
+            elif not self._paired_chest_window_is_current(window):
+                return None
         position = window.position
         local_slot = index
         half = position
@@ -973,7 +995,7 @@ class Containers:
             if _storage_window_domain(block_name) is not None and self.packets.protocol.number == 2225:
                 storage = self._storage_block_observation = _StorageBlockObservation()
 
-                if block_name in _FIXED_STORAGE_BLOCKS:
+                if block_name in _FIXED_STORAGE_BLOCKS or block_name == _TRAPPED_CHEST:
                     self._watch_fixed_storage_block(window.position, block_name, storage)
                 else:
                     def observe_target(current_name):
@@ -1774,10 +1796,15 @@ class Containers:
         entity = self._entity_container
         cart = entity if entity is not None and entity.actor_type == "minecraft:chest_minecart" else None
         opening_block = self._window_open_block_name
-        storage_name = opening_block if not other_is_container and opening_block in _FIXED_STORAGE_BLOCKS else None
-        storage_observation = self._storage_block_observation if storage_name is not None else None
+        storage_name = (opening_block if not other_is_container
+                        and (opening_block in _FIXED_STORAGE_BLOCKS or opening_block == _TRAPPED_CHEST) else None)
+        trapped = storage_name == _TRAPPED_CHEST
+        storage_observation = (_StorageBlockObservation() if trapped
+                               else self._storage_block_observation if storage_name is not None else None)
 
         def swap_width():
+            if trapped:
+                return self._trapped_chest_swap_width(window)
             if storage_name is not None:
                 if not self._window_close_requested and self._storage_window_is_current(window, storage_name):
                     return 27
@@ -1809,7 +1836,8 @@ class Containers:
                        "or a verified double chest with all 54 slots before swapping. "
                        "A swap can also use a bound chest minecart with all 27 slots")
             if not other_is_container:
-                message += " Inventory swaps can also use an observed barrel, shulker box or personal ender chest with all 27 slots"
+                message += (" Inventory swaps can also use an observed trapped chest or verified double trapped chest, "
+                            "or an observed barrel, shulker box or personal ender chest with all 27 slots")
             raise RuntimeError(message)
         layout = self._layout_token
 
@@ -1832,15 +1860,27 @@ class Containers:
         main_endpoint = None if other_is_container else endpoints[1]
         reserve_repeated = main_endpoint is not None and (cart is not None or storage_name is not None)
 
-        def storage_slot_still_matches():
+        def observed_storage_endpoint():
             current_window = self.window
             if storage_observation is None or current_window is None:
-                return False
-            if (storage_observation.replaced and storage_name != _ENDER_CHEST
-                    or not self._storage_window_layout_is_bound(current_window, storage_name)):
-                return False
-            current = self._block_transfer_endpoint(container_slot, observing=True)
-            return current is not None and endpoints[0].matches(current)
+                return None
+            if storage_observation.replaced and storage_name != _ENDER_CHEST:
+                return None
+            source = endpoints[0]
+            index = container_slot
+            if trapped:
+                if self._trapped_chest_swap_width(current_window, observing=True) is None:
+                    return None
+                halves = self._observed_paired_chest_halves(current_window)
+                index = source.local_slot
+                if halves is not None:
+                    if source.half not in halves:
+                        return None
+                    index += 27 * halves.index(source.half)
+            elif not self._storage_window_layout_is_bound(current_window, storage_name):
+                return None
+            current = self._block_transfer_endpoint(index, observing=True)
+            return current if current is not None and source.matches(current) else None
 
         def read_slot(endpoint, *, confirmed=False):
             if isinstance(endpoint, _BlockTransferEndpoint):
@@ -1898,7 +1938,7 @@ class Containers:
             if storage_observation is not None and storage_name != _ENDER_CHEST:
                 # The block still matters to this verdict after the authorizing window closes.
                 own.on_retired = self._watch_fixed_storage_block(
-                    window.position, storage_name, storage_observation, window_bound=False,
+                    endpoints[0].half, storage_name, storage_observation, window_bound=False,
                 )
             # Once submitted, each endpoint needs its own evidence before reuse.
             inventory._unconfirmed_swap_slots.update(endpoints)
@@ -1908,7 +1948,7 @@ class Containers:
             conflicted = True
 
         def observe(endpoint, item):
-            if endpoint != main_endpoint and not (window_is_current() or storage_slot_still_matches()):
+            if endpoint != main_endpoint and not (window_is_current() or observed_storage_endpoint() is not None):
                 return
             snapshot = _stack_snapshot(item)
             previous = observations.get(endpoint, expected[endpoint])
@@ -1938,9 +1978,11 @@ class Containers:
                 for opposite, transferred, receipt in zip(originals[::-1], snapshots[::-1], receipts, strict=True)
             )
             # A main slot remains owned by this inventory after the storage window changes.
-            check_storage = verified[0] and storage_slot_still_matches()
-            current = tuple(read_slot(endpoint) if window_current or endpoint == main_endpoint or check_storage else None
+            observed_storage = observed_storage_endpoint() if verified[0] else None
+            current = tuple(read_slot(endpoint) if window_current or endpoint == main_endpoint else None
                             for endpoint in endpoints)
+            if not window_current and observed_storage is not None:
+                current = read_slot(observed_storage), current[1]
             latest = tuple(map(_stack_snapshot, current))
             # An unchanged report can clear the pending mark before the receipt disproves it.
             # A witnessed exchange followed by another report establishes a different ordering.
