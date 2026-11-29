@@ -2,13 +2,13 @@ import asyncio
 import re
 import unittest
 import zlib
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
 from bedrock_protocol import TextPacketType
-from endpilot import Bot, ResourcePackIndex, TextEvent
+from endpilot import Bot, IncomingChat, ResourcePackIndex, TextEvent, TextTranslations
 from endpilot.chat import Chat, ChatMessage
 from endpilot.compression import PacketConnection
 from endpilot.login import JoinSession
@@ -68,7 +68,7 @@ class PublicChatPatternTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.bot.close)
         await self.join()
 
-    async def join(self, *, locale="en_US", resource_pack_index=None, player_unique_id=1):
+    async def join(self, *, locale="en_US", resource_pack_index=None, player_unique_id=1, spawned=False):
         self.incoming = asyncio.Queue()
         self.transport = SimpleNamespace(recv=self.incoming.get, send=AsyncMock(), close=AsyncMock())
         settings = self.protocol.binding.NetworkSettingsPacket(
@@ -79,8 +79,15 @@ class PublicChatPatternTests(unittest.IsolatedAsyncioTestCase):
         session = JoinSession(packets, self.bot.identity, "http://127.0.0.1:19132")
         session.player_id, session.player_unique_id = 1, player_unique_id
         session.resource_pack_index = resource_pack_index
+        session.spawned = spawned
         with patch.object(JoinSession, "connect_nethernet", return_value=session):
             await self.bot.join_nethernet(session.address, locale=locale)
+
+    async def configure_incoming(self, option, **kwargs):
+        await self.bot.close()
+        self.bot = Bot("PatternObserver", builtin_handlers={"chat": option}, **kwargs)
+        self.protocol = self.bot.protocol
+        self.addAsyncCleanup(self.bot.close)
 
     def player_chat(self, message, author="Player\u00a7r"):
         text = self.protocol.binding.packets[9]
@@ -122,6 +129,224 @@ class PublicChatPatternTests(unittest.IsolatedAsyncioTestCase):
                                             player_id=recorded.origin_data.player_id),
             output=recorded.output,
         ))
+
+    async def test_named_incoming_shares_lazy_projections_between_waits_subscriptions_and_patterns(self):
+        calls = []
+
+        class Incoming(IncomingChat):
+            def project_text(self, raw):
+                event = super().project_text(raw)
+                calls.append(event.message)
+                if event.message == "drop":
+                    return None
+                return replace(event, author="Projected§r", message=f"{event.message} #{len(calls)}")
+
+        await self.configure_incoming(Incoming)
+        await self.join()
+        await self.deliver(self.player_chat("idle"))
+        self.assertEqual(calls, [])
+
+        direct = await self.arm(self.bot.wait_for_text(message="direct #1", timeout=1))
+        chat = await self.arm(self.bot.wait_for_chat(author="Projected", timeout=1))
+        await self.deliver(self.player_chat("direct"))
+        self.assertEqual((await direct).message, (await chat).message)
+        self.assertEqual(calls, ["direct"])
+
+        texts, other_texts, messages, other_messages = [], [], [], []
+        self.bot.subscribe_text(texts.append)
+        self.bot.subscribe_text(other_texts.append, author="Projected")
+        self.bot.subscribe_chat(messages.append)
+        self.bot.subscribe_chat(other_messages.append, author="Projected")
+        pattern = self.bot.add_chat_pattern("repeat", (r"same #3", r"same #4"))
+        display = self.bot.add_display_pattern("repeat", (r"<Projected> same #3", r"<Projected> same #4"))
+        wants_raw = await self.arm(self.bot.wait_for_text(message="same #3", timeout=1))
+        wants_chat = await self.arm(self.bot.wait_for_chat(timeout=1))
+        wants_content = await self.arm(self.bot.wait_for_message("<Projected> same #3", timeout=1))
+        wants_pattern = await self.arm(self.bot.wait_for_chat_match(pattern, timeout=1))
+        wants_display = await self.arm(self.bot.wait_for_display_match(display, timeout=1))
+        wire = []
+        self.bot.packets.subscribe_raw(wire.append)
+        repeated = self.player_chat("same")
+        await self.deliver(self.player_chat("drop"), repeated, repeated)
+
+        self.assertEqual(calls, ["direct", "drop", "same", "same"])
+        self.assertEqual([event.message for event in texts], ["same #3", "same #4"])
+        self.assertEqual(await wants_content, "<Projected> same #3")
+        self.assertEqual(wire[1], wire[2])
+        self.assertEqual([self.protocol.decode(raw).body.message for raw in wire], ["drop", "same", "same"])
+        for first, second, match_event in zip(texts, other_texts, (await wants_display).events, strict=True):
+            self.assertIs(first, second)
+            self.assertIs(first, match_event)
+        for first, second, match_message in zip(messages, other_messages, (await wants_pattern).messages, strict=True):
+            self.assertIs(first, second)
+            self.assertIs(first, match_message)
+        self.assertIs(await wants_raw, texts[0])
+        self.assertIs(await wants_chat, messages[0])
+
+    async def test_disabling_named_chat_keeps_outbound_packets_and_structured_commands(self):
+        for option in (False, None):
+            with self.subTest(option=option):
+                await self.configure_incoming(option)
+                with self.assertRaisesRegex(RuntimeError, "^player has not joined$"):
+                    self.bot.subscribe_chat(self.fail)
+                await self.join()
+                with self.assertRaisesRegex(RuntimeError, "^incoming chat is disabled$"):
+                    self.bot.subscribe_chat(self.fail)
+                with self.assertRaisesRegex(RuntimeError, "^incoming chat is disabled$"):
+                    await self.bot.wait_for_text(timeout=0)
+                with self.assertRaisesRegex(RuntimeError, "^incoming chat is disabled$"):
+                    self.bot.add_display_pattern("ignored", "line")
+
+                wire, sent = [], []
+                self.bot.packets.subscribe_raw(wire.append)
+                await self.deliver(self.player_chat("unchanged"))
+                self.assertEqual(self.protocol.decode(wire[0]).body.message, "unchanged")
+
+                async def respond(batch):
+                    data = zlib.decompress(batch[1:], wbits=-15) if batch[0] == 0 else batch[1:]
+                    raw, = read_batch(data)
+                    packet = self.protocol.decode(raw)
+                    sent.append(packet)
+                    if getattr(packet, "command", None) == "/list":
+                        self.incoming.put_nowait(b"\xff" + write_batch((self.silent_output(packet.origin.uuid),)))
+
+                self.transport.send.side_effect = respond
+                await self.bot.send_chat("untouched")
+                await self.bot.send_whisper("Two Words", "private")
+                reply = await self.bot.execute_command_output("/list", timeout=1)
+                self.assertEqual((sent[0].body.author, sent[0].body.message), ("PatternObserver", "untouched"))
+                self.assertEqual((sent[1].command, sent[2].command), ('/tell "Two Words" private', "/list"))
+                self.assertEqual(self.protocol.encode(reply), wire[1])
+                self.assertEqual(len(reply.output.messages), 2)
+                await self.bot.close()
+                with self.assertRaisesRegex(RuntimeError, "^player has not joined$"):
+                    await self.bot.wait_for_chat(timeout=0)
+
+    async def test_named_disconnect_stops_subscriptions_but_keeps_direct_tail_waits(self):
+        handlers = []
+
+        class Incoming(IncomingChat):
+            def project_text(self, raw):
+                event = super().project_text(raw)
+                return replace(event, message=event.message.upper())
+
+        def factory(*args, **kwargs):
+            handler = Incoming(*args, **kwargs)
+            handlers.append(handler)
+            return handler
+
+        await self.configure_incoming(factory)
+        await self.join()
+        old = []
+        stop = self.bot.subscribe_chat(old.append)
+        pattern = self.bot.add_chat_pattern("tail", "TAIL")
+        display = self.bot.add_display_pattern("tail", "TAIL")
+        chat = await self.arm(self.bot.wait_for_chat(timeout=1))
+        text = await self.arm(self.bot.wait_for_text(message="TAIL", timeout=1))
+        chat_match = await self.arm(self.bot.wait_for_chat_match(pattern, timeout=1))
+        content = await self.arm(self.bot.wait_for_message(re.compile("TAIL"), timeout=1))
+        display_match = await self.arm(self.bot.wait_for_display_match(display, timeout=1))
+        b = self.protocol.binding
+        self.incoming.put_nowait(b"\xff" + write_batch(self.protocol.encode(packet) for packet in (
+            b.DisconnectPacket(), b.TextPacket(body=self.player_chat("tail")),
+        )))
+        self.assertEqual((await chat).message, "TAIL")
+        self.assertEqual((await text).message, "TAIL")
+        self.assertIs((await chat_match).messages[0], await chat)
+        for task in (content, display_match):
+            with self.assertRaises(ConnectionError):
+                await task
+        self.assertEqual(old, [])
+        await self.bot.close()
+        await self.join()
+        self.assertIsNot(handlers[1].packets, handlers[0].packets)
+        self.assertTrue(handlers[0]._subscriptions_closed)
+        stop()
+        new = []
+        self.bot.subscribe_chat(new.append)
+        await self.deliver(self.player_chat("fresh"))
+        self.assertEqual((old, [event.message for event in new]), ([], ["FRESH"]))
+
+    async def test_incoming_factory_failure_or_cancel_does_not_publish_spawn(self):
+        for failure in ("raised", "cancelled", "closed"):
+            with self.subTest(failure=failure):
+                failure_error = OSError("incoming assembly failed")
+                handlers, closed, closing, spawns = [], [], [], []
+
+                class Incoming(IncomingChat):
+                    def close(self):
+                        closed.append(self)
+                        super().close()
+
+                def factory(packets, *, resource_pack_index, translations):
+                    handler = Incoming(packets, resource_pack_index=resource_pack_index, translations=translations)
+                    handlers.append(handler)
+                    if len(handlers) == 1:
+                        if failure == "raised":
+                            raise failure_error
+                        if failure == "cancelled":
+                            asyncio.current_task().cancel("incoming factory cancelled")
+                        else:
+                            closing.append(asyncio.create_task(self.bot.close()))
+                    return handler
+
+                await self.configure_incoming(factory)
+                self.bot.subscribe_spawns(spawns.append)
+                loop = asyncio.get_running_loop()
+                previous = loop.get_task_factory()
+                if failure == "closed":
+                    loop.set_task_factory(asyncio.eager_task_factory)
+                try:
+                    if failure == "raised":
+                        with self.assertRaises(OSError) as caught:
+                            await self.join(spawned=True)
+                        self.assertIs(caught.exception, failure_error)
+                    elif failure == "cancelled":
+                        with self.assertRaisesRegex(asyncio.CancelledError, "incoming factory cancelled"):
+                            await asyncio.create_task(self.join(spawned=True))
+                    else:
+                        with self.assertRaisesRegex(ConnectionError, "^player closed while joining$"):
+                            await self.join(spawned=True)
+                finally:
+                    loop.set_task_factory(previous)
+                    await asyncio.gather(*closing)
+                self.assertEqual(closed, [] if failure == "raised" else handlers)
+                self.assertIsNone(handlers[0]._unsubscribe)
+                self.assertEqual(spawns, [])
+                self.transport.close.assert_awaited_once()
+                await self.join(spawned=True)
+                self.assertEqual(spawns, ["initial"])
+                self.assertIsNot(handlers[0].packets, handlers[1].packets)
+                await self.bot.close()
+                self.assertIs(closed[-1], handlers[1])
+
+    async def test_incoming_factory_receives_each_sessions_pack_and_translations(self):
+        calls = []
+
+        def factory(packets, *, resource_pack_index, translations):
+            calls.append((packets, resource_pack_index, translations))
+            return IncomingChat(packets, resource_pack_index=resource_pack_index, translations=translations)
+
+        await self.configure_incoming(factory, chat_languages={"fr_FR": b"death.attack.lava=Base %s\n"})
+        for value in (b"Pack %s", b"Nouveau %s"):
+            pack = ResourcePackIndex((), {"texts/fr_FR.lang": b"death.attack.lava=" + value + b"\n"})
+            await self.join(locale="fr_FR", resource_pack_index=pack)
+            packets, supplied_pack, translations = calls[-1]
+            self.assertIs(packets, self.bot.packets)
+            self.assertIs(supplied_pack, pack)
+            self.assertIsInstance(translations, TextTranslations)
+            events = []
+            self.bot.subscribe_chat(events.append)
+            text = self.protocol.binding.TextPacket
+            wire = self.protocol.encode(text(
+                localize=True, body=text.MessageAndParams(type=TextPacketType.TRANSLATE, message="death.attack.lava",
+                                                         params=["Player"]),
+            ))
+            self.incoming.put_nowait(b"\xff" + write_batch((wire,)))
+            await asyncio.sleep(0)
+            self.assertEqual([event.message for event in events], [value.decode().replace("%s", "Player")])
+            await self.bot.close()
+        self.assertIsNot(calls[0][2], calls[1][2])
 
     async def test_group_advances_in_wire_order_and_ordinary_chat_can_observe_same_packet(self):
         group = self.bot.add_chat_pattern("order", (r"^start (?P<number>\d+)", r"finish (red|blue)$"))

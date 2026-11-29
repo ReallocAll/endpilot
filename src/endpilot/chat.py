@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import count
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, Protocol
 from uuid import UUID, uuid4
 
 from bedrock_protocol import TextPacketType
@@ -412,6 +412,7 @@ class _IncomingText:
     event: TextEvent
     resource_pack_index: ResourcePackIndex | None
     _contents: dict[_DisplayTextSource, str | None] = field(default_factory=dict)
+    _player_message: ChatMessage | None = field(default=None, init=False)
 
     def content(self, source: _DisplayTextSource, *, include_text_objects: bool = True) -> str | None:
         if source is None and not include_text_objects:
@@ -426,11 +427,20 @@ class _IncomingText:
             self._contents[source] = content
         return self._contents[source]
 
+    def player_message(self) -> ChatMessage | None:
+        event = self.event
+        if event.kind != TextPacketType.CHAT:
+            return None
+        if self._player_message is None:
+            author = _author_without_reset(event.author) if event.author is not None else None
+            self._player_message = ChatMessage(author, event.message)
+        return self._player_message
+
     def chat_message(self, translations: TextTranslations | None) -> ChatMessage | None:
         event = self.event
-        author = _author_without_reset(event.author) if event.author is not None else None
         if event.kind == TextPacketType.CHAT:
-            return ChatMessage(author, event.message)
+            return self.player_message()
+        author = _author_without_reset(event.author) if event.author is not None else None
         if event.kind in (TextPacketType.RAW, TextPacketType.SYSTEM_MESSAGE,
                           TextPacketType.WHISPER, TextPacketType.ANNOUNCEMENT):
             kind = "whisper" if event.kind == TextPacketType.WHISPER else "server"
@@ -484,14 +494,14 @@ class _RegisteredPattern[T]:
     matches: list[re.Match[str]] = field(default_factory=list)
 
 
-class Chat:
+class IncomingChat:
+    """Session-local observation of incoming chat and display text."""
+
     def __init__(
-        self, packets, name: str, *, resource_pack_index: ResourcePackIndex | None = None,
-        translations: TextTranslations | None = None, _xuid: str = "",
+        self, packets: PacketConnection, *, resource_pack_index: ResourcePackIndex | None = None,
+        translations: TextTranslations | None = None,
     ):
         self.packets = packets
-        self.name = name
-        self._xuid = _xuid
         self._resource_pack_index = resource_pack_index
         self._translations = translations
         self._text = packets.protocol.binding.packets[9]
@@ -506,45 +516,15 @@ class Chat:
         self._match_observers: list[Callable[[ChatMatch], None]] = []
         self._display_match_observers: list[Callable[[DisplayMatch], None]] = []
         self._content_waits: set[asyncio.Future[str]] = set()
-        # A disconnect can precede the first subscription while the reader is still running.
-        self._unsubscribe = packets.subscribe_raw(self._on_packet)
-        self._unsubscribe_reader_end = packets.subscribe_reader_end(self._end_subscriptions)
+        self._last_text: tuple[RawPacket, _IncomingText | BaseException | None] | None = None
+        self._unsubscribe: Callable[[], None] | None = None
+        self._unsubscribe_reader_end: Callable[[], None] | None = None
 
-    async def send(self, message: str) -> None:
-        """Send a chat packet; this does not confirm BDS relayed it."""
-        text = self._text
-        packet = text(
-            localize=False,
-            body=text.AuthorAndMessage(type=TextPacketType.CHAT, author=self.name, message=message),
-            xuid=self._xuid,
-            platform_id="",
-            filtered_message=None,
-        )
-        await self.packets.send(packet)
-
-    async def send_whisper(
-        self, recipient: str, message: str, *, player_uuid: UUID, player_unique_id: int,
-    ) -> None:
-        if (
-            not recipient.strip(" \t") or any(char in recipient for char in _COMMAND_BREAKS)
-            or _RECIPIENT_SELECTOR.match(recipient.lstrip(" \t"))
-        ):
-            raise ValueError("whisper recipient must be a literal player name")
-        if not message.strip(" ") or any(char in message for char in _COMMAND_BREAKS):
-            raise ValueError("whisper text must be a nonempty line")
-        if _contains_message_selector(message):
-            raise ValueError("whisper text contains an unquoted Bedrock selector")
-
-        target = json.dumps(recipient, ensure_ascii=False)
-        binding = self.packets.protocol.binding
-        origin = binding.CommandOriginData(
-            type=binding.CommandOriginType.PLAYER, uuid=player_uuid,
-            request_id=uuid4().hex, player_id=player_unique_id,
-        )
-        await self.packets.send(binding.CommandRequestPacket(
-            command=f"/tell {target} {message}", origin=origin,
-            internal_source=False, version=binding.CurrentCmdVersion.LATEST,
-        ))
+    def _start(self) -> None:
+        if self._unsubscribe is None:
+            # A disconnect can precede the first subscription while the reader is still running.
+            self._unsubscribe = self.packets.subscribe_raw(self._on_packet)
+            self._unsubscribe_reader_end = self.packets.subscribe_reader_end(self._end_subscriptions)
 
     async def wait_for_message(self, *, author: str | None = None, timeout: float = 15) -> ChatMessage:
         """Wait for the next server-relayed player chat; ignore system text and other authors."""
@@ -552,7 +532,8 @@ class Chat:
 
         def matches(raw: RawPacket) -> bool:
             nonlocal received
-            message = self._read_message(raw)
+            incoming = self._read_text(raw)
+            message = incoming.player_message() if incoming is not None else None
             if message is None or (author is not None and message.author != author):
                 return False
             received = message
@@ -575,16 +556,17 @@ class Chat:
 
         def matches(raw: RawPacket) -> bool:
             nonlocal received
-            packet = self.packets.protocol.decode(raw)
-            body = packet.body
-            source = body.author if isinstance(body, self._text.AuthorAndMessage) else None
-            if not self._matches_text(body.type, source, kind, author):
+            incoming = self._read_text(raw)
+            if incoming is None:
                 return False
-            if isinstance(message, str) and body.message != message:
+            event = incoming.event
+            if not self._matches_text(event.kind, event.author, kind, author):
                 return False
-            if isinstance(message, re.Pattern) and message.search(body.message) is None:
+            if isinstance(message, str) and event.message != message:
                 return False
-            received = self._text_event(packet)
+            if isinstance(message, re.Pattern) and message.search(event.message) is None:
+                return False
+            received = event
             return True
 
         await self.packets.wait_for_packet(self._text.ID, match=matches, timeout=timeout)
@@ -791,20 +773,40 @@ class Chat:
         self._patterns.clear()
         self._completed.clear()
 
-    def _read_message(self, raw: RawPacket) -> ChatMessage | None:
-        return self._chat_message(self.packets.protocol.decode(raw).body)
-
-    def _chat_message(self, body) -> ChatMessage | None:
-        if isinstance(body, self._text.AuthorAndMessage) and body.type == TextPacketType.CHAT:
-            return ChatMessage(_author_without_reset(body.author), body.message)
-        return None
-
-    def _text_event(self, packet) -> TextEvent:
+    def project_text(self, raw: RawPacket) -> TextEvent | None:
+        """Project one incoming text packet for this session's observations."""
+        packet = self.packets.protocol.decode(raw)
         body = packet.body
         author = body.author if isinstance(body, self._text.AuthorAndMessage) else None
         params = tuple(body.params) if isinstance(body, self._text.MessageAndParams) else None
         return TextEvent(kind=body.type, message=body.message, localize=packet.localize, author=author, params=params,
                          xuid=packet.xuid, platform_id=packet.platform_id, filtered_message=packet.filtered_message)
+
+    def project_command_entry(self, entry: ChatMessage) -> ChatMessage | None:
+        """Project a command output row for the chat display stream."""
+        return entry
+
+    def _clear_last_text(self) -> None:
+        self._last_text = None
+
+    def _read_text(self, raw: RawPacket) -> _IncomingText | None:
+        cached = self._last_text
+        if cached is not None and cached[0] is raw:
+            incoming = cached[1]
+        else:
+            try:
+                event = self.project_text(raw)
+                if event is not None and not isinstance(event, TextEvent):
+                    raise TypeError("project_text must return a TextEvent or None")
+                incoming = None if event is None else _IncomingText(event, self._resource_pack_index)
+            except (Exception, asyncio.CancelledError) as error:
+                incoming = error
+            # Raw waiters follow the session's subscription in the same synchronous dispatch.
+            self._last_text = raw, incoming
+            asyncio.get_running_loop().call_soon(self._clear_last_text)
+        if isinstance(incoming, BaseException):
+            raise incoming
+        return incoming
 
     def _on_command_output(self, packet) -> None:
         if not self._message_observers:
@@ -829,8 +831,13 @@ class Chat:
                 message = None
             if message is not None and not item.successful:
                 message = "§c" + message
-            self._notify(self._message_observers, ChatMessage(None, message, "command", key, params,
-                                                              raw_message, successful=item.successful))
+            entry = self.project_command_entry(
+                ChatMessage(None, message, "command", key, params, raw_message, successful=item.successful),
+            )
+            if entry is not None:
+                if not isinstance(entry, ChatMessage):
+                    raise TypeError("project_command_entry must return a ChatMessage or None")
+                self._notify(self._message_observers, entry)
 
     @staticmethod
     def _matches_text(
@@ -850,23 +857,24 @@ class Chat:
                 })
 
     def _on_packet(self, raw: RawPacket) -> None:
-        protocol = self.packets.protocol
-        binding = protocol.binding
+        binding = self.packets.protocol.binding
         if raw.packet_id == binding.DisconnectPacket.ID:
             self._end_subscriptions()
             return
         if raw.packet_id != self._text.ID:
             return
+        # A repeated wire packet is a new dispatch, even when its body is identical.
+        self._last_text = None
         self._completed.clear()
         self._display_completed.clear()
         if not (self._patterns or self._display_patterns or self._text_observers or self._message_observers):
             return
-        packet = protocol.decode(raw)
-        message = self._chat_message(packet.body)
-        if message is not None and self._patterns:
+        incoming = self._read_text(raw)
+        if incoming is None:
+            return
+        if self._patterns and (message := incoming.player_message()) is not None:
             self._advance_patterns(self._patterns, self._completed, message, lambda _: message.message, ChatMatch)
         if self._display_patterns or self._text_observers or self._message_observers:
-            incoming = _IncomingText(self._text_event(packet), self._resource_pack_index)
             self._advance_patterns(
                 self._display_patterns, self._display_completed, incoming.event, incoming.content, DisplayMatch,
             )
@@ -902,3 +910,65 @@ class Chat:
                     pattern.matches.clear()
                 else:
                     del registrations[pattern_id]
+
+
+class IncomingChatFactory(Protocol):
+    """Build a fresh incoming chat handler for a Bot connection."""
+
+    def __call__(
+        self, packets: PacketConnection, /, *, resource_pack_index: ResourcePackIndex | None,
+        translations: TextTranslations | None,
+    ) -> IncomingChat: ...
+
+
+class _ChatSender:
+    def __init__(self, packets, name: str, *, _xuid: str = ""):
+        self.packets = packets
+        self.name = name
+        self._xuid = _xuid
+
+    async def send(self, message: str) -> None:
+        """Send a chat packet; this does not confirm BDS relayed it."""
+        text = self.packets.protocol.binding.packets[9]
+        packet = text(
+            localize=False,
+            body=text.AuthorAndMessage(type=TextPacketType.CHAT, author=self.name, message=message),
+            xuid=self._xuid,
+            platform_id="",
+            filtered_message=None,
+        )
+        await self.packets.send(packet)
+
+    async def send_whisper(
+        self, recipient: str, message: str, *, player_uuid: UUID, player_unique_id: int,
+    ) -> None:
+        if (
+            not recipient.strip(" \t") or any(char in recipient for char in _COMMAND_BREAKS)
+            or _RECIPIENT_SELECTOR.match(recipient.lstrip(" \t"))
+        ):
+            raise ValueError("whisper recipient must be a literal player name")
+        if not message.strip(" ") or any(char in message for char in _COMMAND_BREAKS):
+            raise ValueError("whisper text must be a nonempty line")
+        if _contains_message_selector(message):
+            raise ValueError("whisper text contains an unquoted Bedrock selector")
+
+        target = json.dumps(recipient, ensure_ascii=False)
+        binding = self.packets.protocol.binding
+        origin = binding.CommandOriginData(
+            type=binding.CommandOriginType.PLAYER, uuid=player_uuid,
+            request_id=uuid4().hex, player_id=player_unique_id,
+        )
+        await self.packets.send(binding.CommandRequestPacket(
+            command=f"/tell {target} {message}", origin=origin,
+            internal_source=False, version=binding.CurrentCmdVersion.LATEST,
+        ))
+
+
+class Chat(IncomingChat, _ChatSender):
+    def __init__(
+        self, packets, name: str, *, resource_pack_index: ResourcePackIndex | None = None,
+        translations: TextTranslations | None = None, _xuid: str = "",
+    ):
+        IncomingChat.__init__(self, packets, resource_pack_index=resource_pack_index, translations=translations)
+        _ChatSender.__init__(self, packets, name, _xuid=_xuid)
+        self._start()

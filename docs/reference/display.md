@@ -154,6 +154,57 @@ text, as with `operator@a.io`, and can normalize message spacing.
 The receiver's `WHISPER` confirms delivery on that connection. The sender can
 observe the server's text-object echo separately.
 
+## Configure incoming chat
+
+Set `chat` in `Bot(builtin_handlers=...)` to configure incoming player chat,
+display text, command display entries, and chat and display patterns. Omit
+the key or use `True` for the built-in handler. With `False` or `None`, the
+incoming observation methods raise `RuntimeError` after joining. Sending chat
+or whispers, waiting for structured command output, and observing raw packets
+are available independently of this setting.
+
+A synchronous factory borrows `packets` and receives the keyword arguments
+`resource_pack_index` and `translations` for the current session. Return a
+fresh `IncomingChat` from `endpilot` or an instance of a subclass. Pass those
+arguments to its constructor to retain the built-in translation behavior.
+The two context values can be `None`. The bot owns the selected handler
+and closes it when the session ends. The bot also owns reading and closing
+the connection. An extension can release resources it owns in `close()`
+and call `super().close()`.
+
+```python
+from dataclasses import replace
+
+from endpilot import Bot, IncomingChat, TextPacketType
+
+
+class ChatView(IncomingChat):
+    def project_text(self, raw):
+        event = super().project_text(raw)
+        if event.kind == TextPacketType.CHAT:
+            return replace(event, message=event.message.strip())
+        return event
+
+    def project_command_entry(self, entry):
+        if entry.translation_key == "commands.players.list.names":
+            return None
+        return entry
+
+
+bot = Bot(builtin_handlers={"chat": ChatView})
+```
+
+`project_text(raw)` returns a `TextEvent` or `None` to omit the packet from
+incoming chat and display observations. Active waits, subscriptions, and
+patterns share the projection for that dispatch. Repeated packets are each
+projected when observed. `wait_for_text(message=...)` matches the projected
+message, which defaults to the wire message.
+
+`project_command_entry(entry)` receives the translated display copy of each
+eligible command output row. Return a `ChatMessage` to display it or `None`
+to omit it. Structured results from `execute_command_output()` retain the
+original output and rows.
+
 ## Observe titles and action bar text
 
 `await bot.wait_for_title(timeout=15)` returns the first title event dispatched
@@ -245,7 +296,8 @@ disables one. Omit a key to use its default. For example,
 `Bot(builtin_handlers={"titles": False})` disables `wait_for_title()` and `subscribe_titles()`.
 Accessing a disabled display after joining raises `RuntimeError`. Raw packet
 subscriptions can still observe subsequent packets of that display. The same
-mapping also accepts `world_feedback`. [World feedback configuration](world.md#configure-world-feedback)
+mapping accepts world feedback and incoming chat.
+[World feedback configuration](world.md#configure-world-feedback) · [Incoming chat configuration](#configure-incoming-chat)
 
 The existing `display_handlers` keyword accepts the three display names, and
 `scoreboard_factory` accepts a scoreboard factory or `None`. Setting the same

@@ -32,7 +32,10 @@ from .blocks import (
 )
 from .books import BookEdit, BookSnapshot, Books
 from .boss_bars import BossBar, BossBarEvent, BossBarEventKind, BossBars, BossBarsFactory, BossBarsHandler
-from .chat import Chat, ChatMatch, ChatMessage, ChatPatterns, DisplayMatch, TextEvent, TextPacketType, TextTranslations
+from .chat import (
+    ChatMatch, ChatMessage, ChatPatterns, DisplayMatch, IncomingChat, IncomingChatFactory, TextEvent,
+    TextPacketType, TextTranslations, _ChatSender,
+)
 from .client_clock import ClientClock
 from .collection import (
     BlockCollection, BlockCollectionBatch, CollectionTargetQueue, CountedBlockCollection, MixedCollectionBatch, _BlockCollector,
@@ -148,7 +151,8 @@ class Bot:
                  display_handlers: Mapping[str, bool | None | ScoreboardFactory | BossBarsFactory | TitlesFactory]
                  | None = None,
                  builtin_handlers: Mapping[
-                     str, bool | None | ScoreboardFactory | BossBarsFactory | TitlesFactory | WorldFeedbackFactory,
+                     str, bool | None | ScoreboardFactory | BossBarsFactory | TitlesFactory | WorldFeedbackFactory
+                     | IncomingChatFactory,
                  ] | None = None):
         """Create a bot with an optional classic skin for each login.
 
@@ -160,7 +164,7 @@ class Bot:
         receives the client tick and monotonic nanoseconds. Explicit player
         actions use the same lock.
         Supply local Bedrock .lang bytes by locale to render translated chat.
-        Configure scoreboard, boss_bars, titles, and world_feedback with builtin_handlers.
+        Configure scoreboard, boss_bars, titles, world_feedback, and chat with builtin_handlers.
         True selects the built-in handler, False or None disables it, and a callable
         supplies a fresh handler for each connection. Missing keys keep their defaults.
         The world_feedback factory borrows the connection and the default feedback
@@ -186,7 +190,7 @@ class Bot:
             raise TypeError("builtin_handlers must be a mapping or None")
         if builtin_handlers is not None:
             for handler_name, option in builtin_handlers.items():
-                if handler_name not in ("scoreboard", "boss_bars", "titles", "world_feedback"):
+                if handler_name not in ("scoreboard", "boss_bars", "titles", "world_feedback", "chat"):
                     raise ValueError(f"unknown built-in handler {handler_name!r}")
                 if option is not None and type(option) is not bool and not callable(option):
                     raise TypeError(f"builtin_handlers[{handler_name!r}] must be True, False, None, or callable")
@@ -199,6 +203,7 @@ class Bot:
         boss_bars = options.get("boss_bars", True)
         titles = options.get("titles", True)
         feedback = options.get("world_feedback", True)
+        chat = options.get("chat", True)
         self._skin = skin
         self._chat_languages = dict(chat_languages or {})
         self._offline_identity = OfflineIdentity(name)
@@ -239,7 +244,11 @@ class Bot:
         self._forms: Forms | None = None
         self._harvest_tools: HarvestTools | None = None
         self._signs: Signs | None = None
-        self._chat: Chat | None = None
+        self._chat_factory: Literal[True] | IncomingChatFactory | None = (
+            True if chat is True else cast(IncomingChatFactory, chat) if callable(chat) else None
+        )
+        self._chat: IncomingChat | None = None
+        self._chat_sender: _ChatSender | None = None
         self._titles_factory = (_DEFAULT_DISPLAY_HANDLER if titles is True
                                 else cast(TitlesFactory, titles) if callable(titles) else None)
         self._titles: TitlesHandler | None = None
@@ -520,6 +529,7 @@ class Bot:
         custom_boss_bars = callable(self._boss_bars_factory)
         custom_titles = callable(self._titles_factory)
         custom_feedback = callable(self._feedback_factory)
+        custom_chat = callable(self._chat_factory)
         if self._boss_bars_factory is not _DEFAULT_DISPLAY_HANDLER:
             kwargs["_raw_boss_bars"] = True
 
@@ -573,7 +583,8 @@ class Bot:
                 session.packets._defer_receiving_until(start_complete)
                 self._start_session(session, locale=locale, load_announced_terrain=load_announced_terrain,
                                     terrain_storage=terrain_storage)
-                if (custom_scoreboard or custom_boss_bars or custom_titles or custom_feedback) and self._session is session:
+                if ((custom_scoreboard or custom_boss_bars or custom_titles or custom_feedback or custom_chat)
+                        and self._session is session):
                     # Let a cancellation or close queued by the factory run before publishing spawn.
                     await asyncio.sleep(0)
             except BaseException as error:
@@ -680,14 +691,16 @@ class Bot:
         if self._terrain is None:
             self._terrain = _TerrainObserver(self._blocks)
 
-    def _create_builtin_handler[Handler: (ScoreboardHandler, BossBarsHandler, TitlesHandler, WorldFeedbackHandler)](
+    def _create_builtin_handler[
+        Handler: (ScoreboardHandler, BossBarsHandler, TitlesHandler, WorldFeedbackHandler, IncomingChat)
+    ](
         self, session: JoinSession, create: Callable[[], Handler], name: str, *,
         borrowed_feedback: WorldFeedback | None = None,
     ) -> Handler:
         pending_join = self._online_join
         # A factory can close the Bot reentrantly and then return a detached handler.
         owned = (self._scoreboard, self._boss_bars, self._titles)
-        owned_feedback = (self._feedback, self._default_feedback)
+        other_owned = (self._feedback, self._default_feedback, self._chat)
         method_names = {
             "scoreboard": ("snapshot", "subscribe"),
             "boss_bars": ("snapshot", "wait_for_event"),
@@ -696,6 +709,7 @@ class Bot:
                 "wait_for_sound", "subscribe_sound", "wait_for_particle", "subscribe_particle",
                 "wait_for_block_event", "subscribe_block_events",
             ),
+            "chat": ("project_text", "project_command_entry"),
         }[name]
         if name == "world_feedback":
             required_methods = f"{', '.join(method_names)}, and close"
@@ -704,6 +718,9 @@ class Bot:
             required_methods = f"{first}, close, and {extra}"
         message = (f"{name}_factory must synchronously return a {name.replace('_', ' ')} handler "
                    f"with callable {required_methods}")
+        if name == "chat":
+            message = ("chat_factory must synchronously return an open IncomingChat for this connection "
+                       "with callable project_text, project_command_entry, and close")
 
         def synchronous(method):
             return callable(method) and not any(
@@ -715,15 +732,17 @@ class Bot:
         try:
             handler = create()
             if handler is not None:
-                if any(handler is component for component in owned_feedback):
+                if any(handler is component for component in other_owned):
                     raise TypeError("built-in factories must return independent handlers")
                 if any(handler is component for component in owned):
-                    label = "built-in" if name == "world_feedback" else "display"
+                    label = "built-in" if name in ("world_feedback", "chat") else "display"
                     raise TypeError(f"{label} factories must return independent handlers")
             try:
                 closer = getattr(handler, "close", None)
                 valid_close = synchronous(closer)
-                if valid_close and handler is not borrowed_feedback:
+                foreign_chat = (name == "chat" and isinstance(handler, IncomingChat)
+                                and handler.packets is not session.packets)
+                if valid_close and handler is not borrowed_feedback and not foreign_chat:
                     close = closer
                 methods = tuple(getattr(handler, method_name, None) for method_name in method_names)
             except Exception as lookup_error:
@@ -731,7 +750,11 @@ class Bot:
             if (handler is None or isawaitable(handler) or not valid_close
                     or not all(callable(method) for method in methods)
                     or name == "titles" and not synchronous(methods[0])
-                    or name == "world_feedback" and not all(synchronous(method) for method in methods[1::2])):
+                    or name == "world_feedback" and not all(synchronous(method) for method in methods[1::2])
+                    or name == "chat" and (
+                        not isinstance(handler, IncomingChat) or foreign_chat or handler._subscriptions_closed
+                        or not all(synchronous(method) for method in methods)
+                    )):
                 raise TypeError(message)
             if (self._session is not session or self._clock is not session.clock
                     or self._online_join is not pending_join):
@@ -834,14 +857,23 @@ class Bot:
             ordinary_mining=self._ordinary_mining_effect, ordinary_mining_effects=self._ordinary_mining_effects,
         )
         self._signs = Signs(session.packets, self._blocks, self._movement, self._inventory, session.player_id)
-        pack_index = session.resource_pack_index
-        base_language = self._chat_languages.get(locale)
-        translations = None
-        if base_language is not None or pack_index is not None and f"texts/{locale}.lang" in pack_index.resources:
-            translations = TextTranslations.from_lang(locale=locale, vanilla_lang=base_language or b"",
-                                                       resource_pack_index=pack_index)
-        self._chat = Chat(session.packets, identity.name, resource_pack_index=pack_index,
-                          translations=translations, _xuid=xuid)
+        self._chat_sender = _ChatSender(session.packets, identity.name, _xuid=xuid)
+        chat_factory = self._chat_factory
+        if chat_factory is not None:
+            pack_index = session.resource_pack_index
+            base_language = self._chat_languages.get(locale)
+            translations = None
+            if base_language is not None or pack_index is not None and f"texts/{locale}.lang" in pack_index.resources:
+                translations = TextTranslations.from_lang(locale=locale, vanilla_lang=base_language or b"",
+                                                           resource_pack_index=pack_index)
+            if chat_factory is True:
+                self._chat = IncomingChat(session.packets, resource_pack_index=pack_index, translations=translations)
+            else:
+                self._chat = self._create_builtin_handler(
+                    session, partial(chat_factory, session.packets, resource_pack_index=pack_index,
+                                     translations=translations), "chat",
+                )
+            self._chat._start()
         titles_factory = self._titles_factory
         if titles_factory is _DEFAULT_DISPLAY_HANDLER:
             self._titles = Titles(session.packets, session._end_state, _publish_error=publish_error)
@@ -851,7 +883,7 @@ class Bot:
             session.packets, session.identity.uuid, session.player_unique_id,
             initial_catalog_packets=session.command_catalog_packets,
             initial_commands_enabled=session.commands_enabled,
-            _on_chat_output=self._chat._on_command_output,
+            _on_chat_output=None if self._chat is None else self._chat._on_command_output,
         )
         session.command_catalog_packets.clear()
         self._commands.start()
@@ -3584,32 +3616,28 @@ class Bot:
 
     async def send_chat(self, message: str) -> None:
         """Submit a chat packet; server delivery is not implied."""
-        if self._chat is None:
+        if self._chat_sender is None:
             raise RuntimeError("player has not joined")
-        await self._chat.send(message)
+        await self._chat_sender.send(message)
 
     async def send_whisper(self, recipient: str, message: str) -> None:
         """Submit a private chat command addressed to one literal player name."""
-        if self._chat is None or self._session is None:
+        if self._chat_sender is None or self._session is None:
             raise RuntimeError("player has not joined")
-        await self._chat.send_whisper(
+        await self._chat_sender.send_whisper(
             recipient, message, player_uuid=self.identity.uuid,
             player_unique_id=self._session.player_unique_id,
         )
 
     async def wait_for_chat(self, *, author: str | None = None, timeout: float = 15) -> ChatMessage:
         """Wait for a new player chat relayed by the server."""
-        if self._chat is None:
-            raise RuntimeError("player has not joined")
-        return await self._chat.wait_for_message(author=author, timeout=timeout)
+        return await self._require_chat().wait_for_message(author=author, timeout=timeout)
 
     def subscribe_chat(
         self, callback: Callable[[ChatMessage], None], *, author: str | None = None,
     ) -> Callable[[], None]:
         """Observe chat entries in order and return an idempotent unsubscribe."""
-        if self._chat is None:
-            raise RuntimeError("player has not joined")
-        return self._chat.subscribe_message(callback, author=author)
+        return self._require_chat().subscribe_message(callback, author=author)
 
     async def wait_for_text(
         self, *, kind: TextPacketType | None = None, author: str | None = None,
@@ -3617,12 +3645,10 @@ class Bot:
     ) -> TextEvent:
         """Wait for the next matching server TextPacket dispatched after the wait starts.
 
-        Match the packet's original message field. Strings compare the entire
-        field and compiled regular expressions search within it.
+        Match the projected message field, which defaults to the original wire
+        message. Strings compare the entire field and compiled regexes search it.
         """
-        if self._chat is None:
-            raise RuntimeError("player has not joined")
-        return await self._chat.wait_for_text(kind=kind, author=author, message=message, timeout=timeout)
+        return await self._require_chat().wait_for_text(kind=kind, author=author, message=message, timeout=timeout)
 
     async def wait_for_message(
         self, *matchers: str | Pattern[str] | Sequence[str | Pattern[str]], timeout: float = 15,
@@ -3637,9 +3663,7 @@ class Bot:
         this connection's resource packs. Supply translations instead of locale
         to match supported text resolved by an explicit TextTranslations instance.
         """
-        if self._chat is None:
-            raise RuntimeError("player has not joined")
-        return await self._chat.wait_for_content(
+        return await self._require_chat().wait_for_content(
             *matchers, timeout=timeout, include_text_objects=include_text_objects, locale=locale, translations=translations,
         )
 
@@ -3648,9 +3672,7 @@ class Bot:
         author: str | None = None,
     ) -> Callable[[], None]:
         """Run a synchronous callback for matching text and return an idempotent unsubscribe."""
-        if self._chat is None:
-            raise RuntimeError("player has not joined")
-        return self._chat.subscribe_text(callback, kind=kind, author=author)
+        return self._require_chat().subscribe_text(callback, kind=kind, author=author)
 
     def add_chat_pattern(self, name: str, pattern: ChatPatterns, *, repeat: bool = True) -> int:
         """Register a regex or a nonempty, ordered sequence of regexes and return its ID.
@@ -3659,15 +3681,11 @@ class Bot:
         Each regex searches the message text. Intervening messages are skipped.
         After completion the pattern starts over, or is removed if repeat is false.
         """
-        if self._chat is None:
-            raise RuntimeError("player has not joined")
-        return self._chat.add_pattern(name, pattern, repeat=repeat)
+        return self._require_chat().add_pattern(name, pattern, repeat=repeat)
 
     def remove_chat_pattern(self, name_or_id: str | int) -> int:
         """Remove all patterns with the given name or one by ID and return the count."""
-        if self._chat is None:
-            raise RuntimeError("player has not joined")
-        return self._chat.remove_pattern(name_or_id)
+        return self._require_chat().remove_pattern(name_or_id)
 
     async def wait_for_chat_match(self, name_or_id: str | int, *, timeout: float = 15) -> ChatMatch:
         """Wait for the next completion by registered name or ID and return its captures.
@@ -3676,9 +3694,7 @@ class Bot:
         registration wins. An unknown selector at the start raises KeyError.
         Registrations and partial progress survive a wait's timeout or cancellation.
         """
-        if self._chat is None:
-            raise RuntimeError("player has not joined")
-        return await self._chat.wait_for_match(name_or_id, timeout=timeout)
+        return await self._require_chat().wait_for_match(name_or_id, timeout=timeout)
 
     def add_display_pattern(
         self, name: str, pattern: ChatPatterns, *, repeat: bool = True, locale: str | None = None,
@@ -3691,21 +3707,15 @@ class Bot:
         locale also includes rawtext resolved in full from this connection's packs.
         Supply translations instead of locale to use an explicit TextTranslations.
         """
-        if self._chat is None:
-            raise RuntimeError("player has not joined")
-        return self._chat.add_display_pattern(name, pattern, repeat=repeat, locale=locale, translations=translations)
+        return self._require_chat().add_display_pattern(name, pattern, repeat=repeat, locale=locale, translations=translations)
 
     def remove_display_pattern(self, name_or_id: str | int) -> int:
         """Remove display patterns by name or ID and return the number removed."""
-        if self._chat is None:
-            raise RuntimeError("player has not joined")
-        return self._chat.remove_display_pattern(name_or_id)
+        return self._require_chat().remove_display_pattern(name_or_id)
 
     async def wait_for_display_match(self, name_or_id: str | int, *, timeout: float = 15) -> DisplayMatch:
         """Wait for the next matching display pattern and return its events and captures."""
-        if self._chat is None:
-            raise RuntimeError("player has not joined")
-        return await self._chat.wait_for_display_match(name_or_id, timeout=timeout)
+        return await self._require_chat().wait_for_display_match(name_or_id, timeout=timeout)
 
     def subscribe_display_match(
         self, name_or_id: str | int, callback: Callable[[DisplayMatch], None],
@@ -3715,17 +3725,21 @@ class Bot:
         Select a registered pattern by ID or all registered patterns of a given
         name. The returned unsubscribe function can be called more than once.
         """
-        if self._chat is None:
-            raise RuntimeError("player has not joined")
-        return self._chat.subscribe_display_match(name_or_id, callback)
+        return self._require_chat().subscribe_display_match(name_or_id, callback)
 
     def subscribe_chat_match(
         self, name_or_id: str | int, callback: Callable[[ChatMatch], None],
     ) -> Callable[[], None]:
         """Run a synchronous callback for pattern completions and return an idempotent unsubscribe."""
-        if self._chat is None:
-            raise RuntimeError("player has not joined")
-        return self._chat.subscribe_match(name_or_id, callback)
+        return self._require_chat().subscribe_match(name_or_id, callback)
+
+    def _require_chat(self) -> IncomingChat:
+        if self._chat is not None:
+            return self._chat
+        session = self._session
+        if self._chat_factory is None and session is not None and self._session_end_state is session._end_state:
+            raise RuntimeError("incoming chat is disabled")
+        raise RuntimeError("player has not joined")
 
     async def wait_for_title(self, *, kind: TitleKind | None = None, timeout: float = 15) -> TitleEvent:
         """Wait for the next matching title packet dispatched after this wait starts.
@@ -4989,6 +5003,7 @@ class Bot:
         beds, self._beds = self._beds, None
         collector, self._block_collector = self._block_collector, None
         chat, self._chat = self._chat, None
+        self._chat_sender = None
         titles, self._titles = self._titles, None
         boss_bars, self._boss_bars = self._boss_bars, None
         forms, self._forms = self._forms, None
