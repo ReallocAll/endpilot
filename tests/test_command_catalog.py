@@ -591,8 +591,11 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/select for DmSolo it", "it", "item")
         query("/select for 1 i", "i", "independent")
         query("/select for DmSolo i", "i", "item")
-        for target in ("@s", "@p", "@a", "@r", "@s[tag=Probe]", "@r[tag=!Probe]",
-                       "@p[tag=Probe,tag=Other]", "@a[ tag = !Probe , tag = Other ]"):
+        for target in (
+            "@s", "@p", "@a", "@r", "@s[tag=Probe]", "@r[tag=!Probe]",
+            "@p[tag=Probe,tag=Other]", "@a[ tag = !Probe , tag = Other ]",
+            '@a[tag="Probe"]', "@s[tag=]", "@p[tag=!]", "@a[ tag =   ]",
+        ):
             query(f"/select for {target} i", "i", "item")
         query("/select for @a[tag=Probe]\ti", "i", "item")
         query("/select for @p", "@p")
@@ -601,6 +604,8 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/select for @a[tag=Probe] ", "", "item")
         query("/select for @a[tag=Probe]i", "i", "item")
         query("/select for @a[ tag=Probe , tag=!Other ]i", "i", "item")
+        query('/select for @a[tag="Probe",tag=!]i', "i", "item")
+        query("/select for @r[tag=]item 3 in", "in", "independent")
         query("/select for @r[tag=Probe]item 3 in", "in", "independent")
         query("/select for @r[tag=Probe]it 3 in", "in")
         query("/select for @r[tag=Probe]item invalid in", "in")
@@ -608,7 +613,8 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/select for @pitem", "@pitem")
         for target in (
             "*", "@e", "@e[tag=Probe]", "@p[type=cow]", "@a[tag=Probe,type=cow]",
-            "@s[type=cow]", "@r[type=cow]", "@a[tag=Probe", "@p[]", "@p[tag=!]",
+            "@s[type=cow]", "@r[type=cow]", "@a[tag=Probe", "@p[]", "@e[tag=]", "@a[type=cow,tag=!]",
+            '@a[tag="Probe]', '@p[tag="Probe Other"]', r'@s[tag="Probe\_Other"]', '@p[tag=!"Probe"]',
             "@r[tag=Probe,]", "@r[tag=Probe,,tag=Other]", "@a[tag=Probe,\ttag=Other]", '"@r"',
         ):
             query(f"/select for {target} i", "i")
@@ -788,8 +794,11 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
             "tag=Probe,tag=Other", "tag=!Probe,tag=!Other", "tag=Probe,tag=!Probe",
             "type=cow,tag=!Probe", "tag=!Probe,type=cow",
             "type=cow, tag=Probe, tag=!Other", "tag=!Other, type=cow, tag=Probe",
+            'tag="Probe"', "tag=", "tag=!", "type=cow,tag=!", 'tag=, tag="Probe", type=cow',
         ):
             query(f"/execute as @e[{filters}] run sa", "sa", ("say",))
+        query('/flow at @r[tag="Probe"] run execute if entity @e[tag=] r', "r", ("run",))
+        query("/execute unless entity @e[type=cow,tag=!] r", "r", ("run",))
         query("/flow at @p[ tag = !Probe , tag = Other ] run execute if entity @s[tag=Probe,tag=!Other] r",
               "r", ("run",))
         query("/execute unless entity @e[type=cow,tag=!Probe,tag=!Other] r", "r", ("run",))
@@ -803,8 +812,9 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
             "@e[type=missing]", "@e[type=minecraft:]", "@e[unknown=Probe]", "@e[type=cow tag=Probe]",
             "@e[type=cow,,tag=Probe]", "@e[tag=Probe,]", "@e[type=cow, tag=Probe", '@e[tag="Probe]',
             '"@e[tag=Probe]"', "@e[tag=Probe]run", "@p[type=cow]", "@a[type=cow, tag=Probe]",
-            "@e[tag=]", "@e[tag=!]", "@e[tag=!!Probe]", "@e[tag=! Probe]", "@e[tag=!Probe", "@e[tag=!Probe]run",
+            "@e[tag=!!Probe]", "@e[tag=! Probe]", "@e[tag=!Probe", "@e[tag=!Probe]run",
             '"@e[tag=!Probe]"', '@e[tag=!"Probe"]', "@e[tag=Probe,tag=!Probe]run",
+            '@e[tag=""]', '@e[tag="Probe Other"]', r'@e[tag="Probe\_Other"]', "@e[tag=,]", "@e[tag=!,]",
             "@e[]", "@e[,tag=Probe]", "@e[tag=Probe,tag=!Probe,]", "@e[tag=Probe,,tag=!Probe]",
             "@e[tag=Probe,\ttag=!Probe]", "@e[tag=Probe,tag=!Other Name]", "@e[tag=Probe,tag=!Öther]",
             "@e[type=cow,tag=Probe,type=cow]", "@e[tag=Probe,type=cow,type=minecraft:cow]",
@@ -814,6 +824,7 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/execute if score @e r", "r", ())
         query("/execute if score @e[tag=Probe] r", "r", ())
         query("/execute if score @e[tag=Probe,tag=!Other] r", "r", ())
+        query('/execute if score @s[tag="Probe"] r', "r", ())
         query("/execute if score @s r", "r", ("run",))
         query("/route as @a r", "r", ())
         query("/route as @e[tag=Probe] r", "r", ())
@@ -824,6 +835,7 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/execute as @e[type=cow] run teleport @r[tag=!Probe, tag=Other]f", "f", ("fixed",))
         query("/execute run teleport @r[tag=!Probe, tag=Other]", "tag=Other]", ())
         query("/execute as @a[tag=Probe]r", "@a[tag=Probe]r", ())
+        query('/execute as @e[tag="Probe"]r', '@e[tag="Probe"]r', ())
         query("/execute as @a[tag=Probe]run say f", "f", ())
         query("/execute run teleport @a[type=cow] f", "f", ())
         query("/teleport @e[type=cow] f", "f", ())

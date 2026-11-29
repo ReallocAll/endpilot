@@ -54,7 +54,9 @@ _FLOAT32_ZERO_MIDPOINT = Decimal(f"{5 ** 150}e-150")
 _FLOAT32_OVERFLOW_MIDPOINT = Decimal((1 << 128) - (1 << 103))
 _BARE_ENTITY_SELECTORS = frozenset(("@s", "@p", "@r", "@a", "@e"))
 _ENTITY_SELECTOR_FILTER = re.compile(
-    r" *(?:type *= *([a-z0-9_.-]+(?::[a-z0-9_./-]+)?)|tag *= *!?[A-Za-z0-9_]+) *([,\]])"
+    r" *(?:type *= *([a-z0-9_.-]+(?::[a-z0-9_./-]+)?)"
+    # For an empty tag, the spaces after "=" must not compete with those before the delimiter.
+    r'|tag *= *+(?:"[A-Za-z0-9_]+"|!?[A-Za-z0-9_]*)) *([,\]])'
 )
 _POSITION_SYMBOLS = (0x00100040, 0x00100041)
 _COORDINATE_EXPONENT = re.compile(r"[eE][+-]?[0-9]")

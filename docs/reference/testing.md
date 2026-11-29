@@ -167,11 +167,12 @@ advertised objective enum. The advertised native `/execute as`, `at`,
 target positions also accept a closed selector with comma-separated filters
 in any order. One `type` filter is supported on `@e`, `@r` and `@s`, and its
 value must appear in the advertised selector-type enum. A selector can have
-multiple `tag` filters. Each tag uses an unquoted name made of ASCII letters,
-digits and underscores, optionally preceded by `!` to exclude targets with
-that tag. Spaces inside the brackets may surround the filters and their
-separators. In `/execute as @e[type=cow, tag=herd, tag=!marked] run sa`, only
-`sa` is replaced.
+multiple `tag` filters. A positive name made of ASCII letters, digits and
+underscores can also be enclosed in double quotes. An unquoted name can use
+a leading `!` to exclude targets with that tag. `tag=` matches targets without
+tags, and `tag=!` matches targets with tags. Spaces inside the brackets may
+surround the filters and their separators. In
+`/execute as @e[tag="herd"] r`, only `r` is replaced.
 The server resolves targets and checks execution permissions.
 
 The same four `execute` targets complete literal names from the current
