@@ -78,7 +78,7 @@ _MEMBERS = {
             status_effects is_dead observed_entities observed_drops vehicle vehicle_links commands_enabled trade_offers
         """,
         "sync": """
-            get_tick get_pending_form plan_navigation observed_block observed_block_state block_light sky_light observed_biome
+            get_tick get_control_state get_pending_form plan_navigation observed_block observed_block_state block_light sky_light observed_biome
             find_blocks find_block find_block_vein raycast_block raycast_player_view raycast_block_towards
             can_see_block column_coverage observed_bed inventory_count mining_face best_harvest_tool
             observed_player_equipment entity_at_cursor nearest_player nearest_entity switch_follow_target
@@ -88,7 +88,7 @@ _MEMBERS = {
             wait_ticks wait_for_dimension_change wait_for_world_time_update wait_for_weather_update
             wait_for_world_rules_update wait_for_sound wait_for_particle wait_for_block_event
             request_chunk_radius wait_for_chunk_radius_update
-            set_gliding set_crawling set_move_vector move_to wait_for_position_sync set_rotation look_at look_at_and_wait
+            set_gliding set_crawling set_control_state clear_control_states set_move_vector move_to wait_for_position_sync set_rotation look_at look_at_and_wait
             walk_forward walk_backward strafe_left strafe_right walk_forward_left walk_forward_right
             walk_backward_left walk_backward_right set_sneaking set_sprinting set_flying fly_to set_swimming
             jump jump_forward jump_backward jump_left jump_right jump_forward_left jump_forward_right

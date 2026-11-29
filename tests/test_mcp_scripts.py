@@ -76,6 +76,26 @@ async def main(bot):
         self.assertEqual(final["state"], "succeeded", final)
         self.assertEqual(final["result"], [-0.25, 0.75])
 
+    async def test_scripts_can_hold_read_and_clear_manual_controls(self):
+        run = await self.start("""
+async def main(bot):
+    await bot.set_control_state("forward", True)
+    await bot.set_control_state("back", True)
+    assert bot.get_control_state("forward") and bot.get_control_state("back")
+    assert tuple(bot.manual_move_vector) == (0, 0)
+    await bot.set_control_state("back", False)
+    await bot.set_control_state("sprint", True)
+    await bot.clear_control_states()
+    return [bot.get_control_state(key) for key in ("forward", "back", "sprint")]
+""")
+        final = await self.completed(run)
+        self.assertEqual(final["state"], "succeeded", final)
+        self.assertEqual(final["result"], [False, False, False])
+        flags = self.bot.protocol.binding.PlayerAuthInputPacket.InputData
+        frames = [set(frame.input_data) for frame in self.wire.sent]
+        self.assertTrue(any({flags.UP, flags.START_SPRINTING, flags.SPRINT_DOWN} <= frame for frame in frames))
+        self.assertTrue(any(flags.STOP_SPRINTING in frame and flags.SPRINT_DOWN not in frame for frame in frames))
+
     async def test_horse_input_crosses_the_worker_and_requires_a_driver_seat(self):
         rejected = await self.completed(await self.start('async def main(bot): await bot.set_horse_input("forward")'))
         self.assertEqual(rejected["state"], "failed", rejected)

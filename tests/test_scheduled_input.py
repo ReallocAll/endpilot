@@ -788,6 +788,315 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await bot.close()
 
+    async def test_manual_control_directions_cancel_and_restore_independently(self):
+        clock = ManualClock()
+        bot = Bot("ManualKeys")
+        flags = bot.protocol.binding.PlayerAuthInputPacket.InputData
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            try:
+                for key in ("forward", "back", "left", "right"):
+                    await bot.set_control_state(key, True)
+                    self.assertTrue(bot.get_control_state(key))
+                self.assertEqual(bot.manual_move_vector, (0.0, 0.0))
+                self.assertEqual(wire.sent, [])
+                await clock.wake_at(50)
+                opposed = wire.sent[-1]
+                self.assertEqual((opposed.move.x, opposed.move.y), (0.0, 0.0))
+                self.assertTrue({flags.UP, flags.DOWN, flags.LEFT, flags.RIGHT}.isdisjoint(opposed.input_data))
+
+                await bot.set_control_state("back", False)
+                await bot.set_control_state("right", False)
+                self.assertTrue(bot.get_control_state("forward"))
+                self.assertTrue(bot.get_control_state("left"))
+                self.assertFalse(bot.get_control_state("back"))
+                self.assertFalse(bot.get_control_state("right"))
+                self.assertEqual(len(wire.sent), 1)
+                await clock.wake_at(100)
+                resumed = wire.sent[-1]
+                self.assertEqual((resumed.move.x, resumed.move.y), (1.0, 1.0))
+                self.assertEqual((resumed.raw_move_vector.x, resumed.raw_move_vector.y), (1.0, 1.0))
+                self.assertTrue({flags.UP, flags.LEFT} <= set(resumed.input_data))
+                self.assertTrue({flags.DOWN, flags.RIGHT}.isdisjoint(resumed.input_data))
+
+                await bot.set_move_vector(-0.25, 0.75)
+                self.assertFalse(bot.get_control_state("forward"))
+                self.assertFalse(bot.get_control_state("left"))
+                await bot.set_control_state("left", False)
+                await clock.wake_at(150)
+                self.assertEqual((wire.sent[-1].move.x, wire.sent[-1].move.y), (-0.25, 0.75))
+                await bot.set_control_state("right", True)
+                await clock.wake_at(200)
+                self.assertEqual((wire.sent[-1].move.x, wire.sent[-1].move.y), (-1.0, 0.0))
+                await bot.stop_moving()
+                self.assertFalse(bot.get_control_state("right"))
+                self.assertEqual(bot.manual_move_vector, (0.0, 0.0))
+                await clock.wake_at(250)
+                self.assertEqual((wire.sent[-1].move.x, wire.sent[-1].move.y), (0.0, 0.0))
+            finally:
+                await bot.close()
+
+    async def test_manual_control_clear_releases_stance_and_jump_edges(self):
+        clock = ManualClock()
+        bot = Bot("ManualStance")
+        flags = bot.protocol.binding.PlayerAuthInputPacket.InputData
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            try:
+                await bot.set_control_state("forward", True)
+                await bot.set_control_state("sprint", True)
+                self.assertTrue({flags.SPRINT_DOWN, flags.START_SPRINTING} <= set(wire.sent[-1].input_data))
+                await bot.clear_control_states()
+                stopped = set(wire.sent[-1].input_data)
+                self.assertIn(flags.STOP_SPRINTING, stopped)
+                self.assertTrue({flags.UP, flags.SPRINT_DOWN, flags.SPRINTING}.isdisjoint(stopped))
+
+                await bot.set_control_state("forward", True)
+                await bot.set_sprinting(True)
+                await bot.set_control_state("jump", True)
+                self.assertTrue({flags.JUMP_DOWN, flags.JUMP_PRESSED_RAW, flags.START_JUMPING}
+                                <= set(wire.sent[-1].input_data))
+                count = len(wire.sent)
+                await bot.set_control_state("jump", True)
+                self.assertEqual(len(wire.sent), count)
+                await bot.set_sneaking(True)
+                held = set(wire.sent[-1].input_data)
+                self.assertTrue({flags.JUMP_DOWN, flags.JUMP_CURRENT_RAW, flags.SNEAK_CURRENT_RAW,
+                                 flags.SNEAK_PRESSED_RAW, flags.SPRINT_DOWN} <= held)
+                self.assertTrue({flags.JUMP_PRESSED_RAW, flags.JUMP_RELEASED_RAW, flags.START_JUMPING}.isdisjoint(held))
+                await clock.wake_at(50)
+                self.assertIn(flags.JUMP_CURRENT_RAW, wire.sent[-1].input_data)
+                self.assertNotIn(flags.JUMP_PRESSED_RAW, wire.sent[-1].input_data)
+                for key in ("forward", "jump", "sneak", "sprint"):
+                    self.assertTrue(bot.get_control_state(key))
+
+                await bot.clear_control_states()
+                released = wire.sent[-1]
+                self.assertEqual((released.move.x, released.move.y), (0.0, 0.0))
+                edges = {flags.JUMP_RELEASED_RAW, flags.SNEAK_RELEASED_RAW, flags.STOP_SNEAKING}
+                self.assertTrue(edges <= set(released.input_data))
+                self.assertTrue({flags.JUMP_CURRENT_RAW, flags.SNEAK_CURRENT_RAW,
+                                 flags.SPRINT_DOWN}.isdisjoint(released.input_data))
+                for key in ("forward", "back", "left", "right", "jump", "sneak", "sprint"):
+                    self.assertFalse(bot.get_control_state(key))
+                self.assertEqual(bot.manual_move_vector, (0.0, 0.0))
+                await clock.wake_at(100)
+                self.assertTrue(edges.isdisjoint(wire.sent[-1].input_data))
+            finally:
+                await bot.close()
+
+    async def test_manual_control_cancelled_before_write_keeps_previous_keys(self):
+        for key in ("sprint", "sneak", "jump"):
+            with self.subTest(key=key):
+                clock = ManualClock()
+                bot = Bot("CancelledKey")
+                flags = bot.protocol.binding.PlayerAuthInputPacket.InputData
+                with clock.patch_scheduler():
+                    wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+                    try:
+                        await bot.set_control_state("forward", True)
+                        ready = asyncio.Event()
+                        gate = asyncio.Event()
+
+                        async def wait_before_write():
+                            ready.set()
+                            await gate.wait()
+
+                        wire.before_send = wait_before_write
+                        pressing = asyncio.create_task(bot.set_control_state(key, True))
+                        await asyncio.wait_for(ready.wait(), 1)
+                        newer = asyncio.create_task(bot.set_control_state("left", True))
+                        await asyncio.sleep(0)
+                        self.assertFalse(newer.done())
+                        while_pending = bot.get_control_state(key)
+                        pressing.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await pressing
+                        await newer
+                        self.assertEqual(wire.sent, [])
+                        self.assertFalse(while_pending)
+                        self.assertFalse(bot.get_control_state(key))
+                        self.assertTrue(bot.get_control_state("left"))
+
+                        wire.before_send = None
+                        await clock.wake_at(50)
+                        frame = set(wire.sent[-1].input_data)
+                        self.assertTrue({flags.UP, flags.LEFT} <= frame)
+                        self.assertTrue({flags.SPRINT_DOWN, flags.START_SPRINTING, flags.SNEAK_PRESSED_RAW,
+                                         flags.SNEAK_CURRENT_RAW, flags.JUMP_PRESSED_RAW,
+                                         flags.JUMP_CURRENT_RAW}.isdisjoint(frame))
+                    finally:
+                        await bot.close()
+
+    async def test_manual_control_failed_release_preserves_hold_until_retry(self):
+        for key in ("sprint", "sneak", "jump", "all"):
+            with self.subTest(key=key):
+                clock = ManualClock()
+                bot = Bot("FailedRelease")
+                flags = bot.protocol.binding.PlayerAuthInputPacket.InputData
+                with clock.patch_scheduler():
+                    wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+                    try:
+                        await bot.set_control_state("forward", True)
+                        if key in ("sprint", "all"):
+                            await bot.set_sprinting(True)
+                        if key in ("sneak", "all"):
+                            await bot.set_sneaking(True)
+                        if key in ("jump", "all"):
+                            await bot.set_control_state("jump", True)
+                        held = set(wire.sent[-1].input_data)
+                        level_flags = {flags.SPRINT_DOWN, flags.SNEAK_CURRENT_RAW, flags.JUMP_CURRENT_RAW}
+                        expected = [name for name in ("sprint", "sneak", "jump") if bot.get_control_state(name)]
+                        sent = len(wire.sent)
+
+                        async def fail():
+                            raise OSError("failed before write")
+
+                        async def release():
+                            if key == "all":
+                                await bot.clear_control_states()
+                            elif key == "sprint":
+                                await bot.set_sprinting(False)
+                            elif key == "sneak":
+                                await bot.set_sneaking(False)
+                            else:
+                                await bot.set_control_state(key, False)
+
+                        wire.before_send = fail
+                        with self.assertRaisesRegex(OSError, "failed before write"):
+                            await release()
+                        self.assertEqual(len(wire.sent), sent)
+                        self.assertEqual(bot.manual_move_vector, (0.0, 1.0))
+                        for name in expected:
+                            self.assertTrue(bot.get_control_state(name))
+
+                        wire.before_send = None
+                        await clock.wake_at(50)
+                        self.assertEqual(set(wire.sent[-1].input_data) & level_flags, held & level_flags)
+                        await release()
+                        released = set(wire.sent[-1].input_data)
+                        edges = {"sneak": flags.SNEAK_RELEASED_RAW, "jump": flags.JUMP_RELEASED_RAW}
+                        for name in expected:
+                            self.assertFalse(bot.get_control_state(name))
+                            if name in edges:
+                                self.assertIn(edges[name], released)
+                        self.assertTrue(released.isdisjoint(level_flags))
+                        if key == "all":
+                            self.assertEqual(bot.manual_move_vector, (0.0, 0.0))
+                            self.assertNotIn(flags.UP, released)
+                    finally:
+                        await bot.close()
+
+    async def test_manual_control_cancelled_after_write_keeps_submitted_edges(self):
+        clock = ManualClock()
+        bot = Bot("SubmittedKeys")
+        packet = bot.protocol.binding.PlayerAuthInputPacket
+        flags = packet.InputData
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            try:
+                await bot.set_control_state("forward", True)
+
+                async def cancel_on_submission(operation):
+                    task = asyncio.create_task(operation)
+                    sent_before = len(wire.sent)
+
+                    def cancel_after_write(packet_id):
+                        if packet_id == packet.ID:
+                            task.cancel()
+
+                    unsubscribe = bot.packets.subscribe_sent(cancel_after_write)
+                    try:
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    finally:
+                        unsubscribe()
+                    self.assertEqual(len(wire.sent), sent_before + 1)
+                    return set(wire.sent[-1].input_data)
+
+                pressed = await cancel_on_submission(bot.set_control_state("sprint", True))
+                self.assertTrue({flags.SPRINT_DOWN, flags.START_SPRINTING} <= pressed)
+                self.assertTrue(bot.get_control_state("sprint"))
+                self.assertTrue(bot.movement_state.sprinting)
+                await clock.wake_at(50)
+                self.assertNotIn(flags.START_SPRINTING, wire.sent[-1].input_data)
+
+                await bot.set_control_state("sneak", True)
+                await bot.set_control_state("jump", True)
+                edges = {flags.JUMP_RELEASED_RAW, flags.SNEAK_RELEASED_RAW, flags.STOP_SNEAKING}
+                released = await cancel_on_submission(bot.clear_control_states())
+                self.assertTrue(edges <= released)
+                self.assertEqual(bot.manual_move_vector, (0.0, 0.0))
+                for key in ("forward", "sprint", "sneak", "jump"):
+                    self.assertFalse(bot.get_control_state(key))
+                await clock.wake_at(100)
+                self.assertTrue(edges.isdisjoint(wire.sent[-1].input_data))
+            finally:
+                await bot.close()
+
+    async def test_manual_control_reads_and_writes_respect_external_source(self):
+        clock = ManualClock()
+        bot = Bot("ExternalKeys", input_source=lambda: ForwardInput(yaw=0, distance=0.09))
+        flags = bot.protocol.binding.PlayerAuthInputPacket.InputData
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            try:
+                for key in ("forward", "back", "left", "right", "jump", "sneak", "sprint"):
+                    self.assertFalse(bot.get_control_state(key))
+                    with self.assertRaisesRegex(RuntimeError, "scheduled input source owns movement"):
+                        await bot.set_control_state(key, True)
+                with self.assertRaisesRegex(RuntimeError, "scheduled input source owns movement"):
+                    await bot.clear_control_states()
+                self.assertEqual(wire.sent, [])
+                await clock.wake_at(50)
+                self.assertIn(flags.UP, wire.sent[-1].input_data)
+                self.assertFalse(bot.get_control_state("forward"))
+                self.assertIsNone(bot.manual_move_vector)
+            finally:
+                await bot.close()
+
+    async def test_manual_control_target_and_rejoin_state(self):
+        bot = Bot("RejoinKeys")
+        controls = ("forward", "back", "left", "right", "jump", "sneak", "sprint")
+        flags = bot.protocol.binding.PlayerAuthInputPacket.InputData
+        with self.assertRaisesRegex(RuntimeError, "player has not joined"):
+            bot.get_control_state("forward")
+        clock = ManualClock()
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            try:
+                with self.assertRaises(ValueError):
+                    bot.get_control_state("backward")
+                with self.assertRaises(TypeError):
+                    await bot.set_control_state("forward", 1)
+                await bot.set_control_state("forward", True)
+                await bot.move_to((0.5, 100, 4.5))
+                self.assertFalse(bot.get_control_state("forward"))
+                await bot.clear_control_states()
+                await clock.wake_at(50)
+                self.assertIn(flags.UP, wire.sent[-1].input_data)
+                self.assertFalse(bot.get_control_state("forward"))
+                await bot.set_control_state("back", True)
+                await bot.set_control_state("sprint", True)
+                await bot.set_control_state("sneak", True)
+                await bot.set_control_state("jump", True)
+            finally:
+                await bot.close()
+            self.assertTrue(wire.closed)
+        clock = ManualClock()
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            try:
+                self.assertIsNone(bot.manual_move_vector)
+                for key in controls:
+                    self.assertFalse(bot.get_control_state(key))
+                await clock.wake_at(50)
+                self.assertEqual((wire.sent[-1].move.x, wire.sent[-1].move.y), (0.0, 0.0))
+                self.assertTrue({flags.SPRINT_DOWN, flags.SNEAK_CURRENT_RAW,
+                                 flags.JUMP_CURRENT_RAW}.isdisjoint(wire.sent[-1].input_data))
+            finally:
+                await bot.close()
+
     async def test_fixed_walk_takes_over_without_restoring_held_directions(self):
         clock = ManualClock()
         bot = Bot("TakeoverPlayer")

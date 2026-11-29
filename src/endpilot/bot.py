@@ -77,7 +77,7 @@ from .login import (
     JoinSession, SessionEnd, WorldStart, WorldStartDeclined, _PendingOnlineJoin, _SessionEndState,
     _await_join_cleanup, _close_after_failed_join, _validate_join,
 )
-from .movement import BlockApproach, FlightResult, ForwardInput, Movement, MovementState, PositionObservation
+from .movement import BlockApproach, FlightResult, ForwardInput, Movement, MovementState, PositionObservation, _Control
 from .navigation import NavigationEvent, NavigationGoal, NavigationPlan, NavigationResult, NavigationRules
 from .placement import (
     BoatPlacementResult, EntityPlacementResult, PlacementResult, observe_entity_placement, observe_placement,
@@ -1563,6 +1563,24 @@ class Bot:
         if self._movement is None:
             raise RuntimeError("player has not joined")
         return self._movement.manual_move_vector
+
+    def get_control_state(self, control: _Control) -> bool:
+        """Read whether a manual key is held without sending input."""
+        if self._movement is None:
+            raise RuntimeError("player has not joined")
+        return self._movement.get_control_state(control)
+
+    async def set_control_state(self, control: _Control, pressed: bool) -> None:
+        """Hold or release forward, back, left, right, sprint, sneak, or jump."""
+        if self._movement is None:
+            raise RuntimeError("player has not joined")
+        await self._movement.set_control_state(control, pressed)
+
+    async def clear_control_states(self) -> None:
+        """Release all manual keys and neutralize the held movement vector."""
+        if self._movement is None:
+            raise RuntimeError("player has not joined")
+        await self._movement.clear_control_states()
 
     async def set_move_vector(self, strafe: float, forward: float) -> None:
         """Hold directional input until replaced or released. Positive means left or forward."""

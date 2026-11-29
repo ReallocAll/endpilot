@@ -15,6 +15,27 @@ python examples/walk.py raknet://127.0.0.1:19132
 `querytarget` to compare the player's position before and after the walk.
 [Walk example](../../examples/walk.py)
 
+## Hold and release movement keys
+
+Use `await bot.set_control_state(control, pressed)` to hold or release
+`"forward"`, `"back"`, `"left"`, `"right"`, `"sprint"`, `"sneak"`, or `"jump"`.
+`bot.get_control_state(control)` reads the held key without sending a packet.
+Both keys in an opposing pair can be held at once. Their movement cancels until
+one is released. Direction changes take effect on subsequent input frames.
+
+`bot.manual_move_vector` reports the net local `(strafe, forward)` direction.
+`set_move_vector` replaces the held directional keys with analog input. The
+next directional key change replaces that analog input. Target movement from
+`move_to` and navigation has no corresponding held directional keys.
+
+`await bot.clear_control_states()` releases sprint, sneak, jump, and all
+manual directions. `stop_moving()` releases directions and stops an active
+movement action, while leaving the held sprint and sneak keys alone. Key
+changes describe client input. Use server observations to verify movement or
+pose changes. Setting or clearing keys requires ordinary player input
+ownership and raises `RuntimeError` when a scheduled external input source
+owns movement.
+
 ## Ride a saddled horse
 
 On protocol 2225, `await bot.set_horse_input("forward")` and

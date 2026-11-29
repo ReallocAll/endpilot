@@ -75,6 +75,19 @@ _WATER_MIN_AIR = _WATER_MIN_TICKS + 30
 _ACTOR_FLAGS = 0
 _ACTOR_FLAGS_EXTENDED = 92
 
+_Control = Literal["forward", "back", "left", "right", "sprint", "sneak", "jump"]
+_DIRECTION_CONTROLS = frozenset({"forward", "back", "left", "right"})
+_CONTROLS = _DIRECTION_CONTROLS | {"sprint", "sneak", "jump"}
+
+@dataclass(slots=True)
+class _ManualControlUpdate:
+    held: set[_Control]
+    vector: tuple[float, float] | None
+    sneaking: bool
+    sprint_key: bool
+    release_sprint: bool
+
+
 _Landing = tuple[int, float, frozenset[tuple[int, int]]]
 _PlayerCorrection = tuple[int, bool, tuple[float, float, float], tuple[float, float, float]]
 
@@ -277,6 +290,7 @@ class Movement:
         self._flight_start_tick: int | None = None
         self._velocity = (0.0, 0.0, 0.0)
         self._manual_vector: tuple[float, float] | None = None
+        self._held_controls: set[_Control] = set()
         self._move_target: tuple[float, float, float] | None = None
         self._movement_speed = 0.1 if movement_speed is None else movement_speed
         self._observed_sprint_speed_at = None
@@ -506,7 +520,7 @@ class Movement:
         # Both intents observe packets until the action lock holder learns the send outcome.
         self._pose_candidate = (flag, candidate)
         try:
-            tick = await self._send_input(False, move_vector=self._manual_directions(), pose_action=action)
+            tick = await self._send_input(False, manual_input=True, pose_action=action)
         finally:
             self._pose_candidate = None
         if generation == self._pose_generation and not self._changing_dimension:
@@ -946,9 +960,23 @@ class Movement:
                           validate_step: Callable[
                               [tuple[float, float, float], tuple[float, float, float]], None
                           ] | None = None,
-                          walk_height: Callable[[float, float], float] | None = None):
+                          walk_height: Callable[[float, float], float] | None = None,
+                          manual_input: bool = False, control_update: _ManualControlUpdate | None = None):
         """Submit one predicted frame; only a later server observation proves acceptance."""
         self._require_input()
+        sneaking, sprint_key, release_sprint = self._sneaking, self._sprint_key, self._sprint_release_pending
+        held = self._held_controls
+        if control_update is not None:
+            sneaking = control_update.sneaking
+            sprint_key = control_update.sprint_key
+            release_sprint = control_update.release_sprint
+            held = control_update.held
+            sneak_changed = sneaking != self._sneaking
+        if manual_input or control_update is not None:
+            move_vector = self._manual_directions(control_update)
+            if "jump" in held:
+                jump_pressed = True
+                jump_edge = not self._jump_was_pressed
         b = self.packets.protocol.binding
         origin = self._input_position
         tick = self._tick
@@ -984,13 +1012,13 @@ class Movement:
                 raise RuntimeError("player position is not synchronized")
             x, y, z = origin
             direction = 1 if forward else -1 if backward else 0
-            scale = 0.3 if self._sneaking else 1.0
+            scale = 0.3 if sneaking else 1.0
             if move_vector is None:
-                sprinting = self._sprint_key and forward and not self._sneaking
+                sprinting = sprint_key and forward and not sneaking
             else:
                 strafe, direction = move_vector
-                sprinting = ((self._sprint_key or (self._sprinting and not self._sprint_release_pending))
-                             and direction >= 0.8 and not self._sneaking)
+                sprinting = ((sprint_key or (self._sprinting and not release_sprint))
+                             and direction >= 0.8 and not sneaking)
                 forward, backward = scale * direction > 0.01, scale * direction < -0.01
             sprint_changed = sprinting != self._sprinting
             step = (0.09 if supplied is None else supplied.distance) * scale * (1.3 if sprinting else 1.0)
@@ -1080,7 +1108,7 @@ class Movement:
             flags.append(b.PlayerAuthInputPacket.InputData.LEFT)
         elif scale * strafe < -side_threshold:
             flags.append(b.PlayerAuthInputPacket.InputData.RIGHT)
-        if self._sneaking:
+        if sneaking:
             flags.extend((
                 b.PlayerAuthInputPacket.InputData.SNEAKING,
                 b.PlayerAuthInputPacket.InputData.SNEAK_DOWN,
@@ -1089,7 +1117,7 @@ class Movement:
             ))
         if sprinting:
             flags.append(b.PlayerAuthInputPacket.InputData.SPRINTING)
-        if self._sprint_key and boat is None:
+        if sprint_key and boat is None:
             flags.append(b.PlayerAuthInputPacket.InputData.SPRINT_DOWN)
         if sprint_changed:
             flags.append(
@@ -1119,7 +1147,7 @@ class Movement:
             flags.extend((
                 (b.PlayerAuthInputPacket.InputData.START_SNEAKING,
                  b.PlayerAuthInputPacket.InputData.SNEAK_PRESSED_RAW)
-                if self._sneaking else
+                if sneaking else
                 (b.PlayerAuthInputPacket.InputData.STOP_SNEAKING,
                  b.PlayerAuthInputPacket.InputData.SNEAK_RELEASED_RAW)
             ))
@@ -1192,6 +1220,12 @@ class Movement:
             self._landing_candidate = None
         if generation != self._pose_generation or self._changing_dimension:
             return tick
+        if control_update is not None:
+            # The transport accepted this frame. Publish its held keys before yielding.
+            self._held_controls = held
+            self._manual_vector = control_update.vector
+            self._sneaking = sneaking
+            self._sprint_key = sprint_key
         if boat is None:
             if self._input_position is origin:
                 self._input_position = next_pos
@@ -1256,8 +1290,9 @@ class Movement:
                 try:
                     if self._input_source is None:
                         pressed = self._next_qa_jump_press()
-                        tick = await self._send_input(False, jump_pressed=pressed, jump_edge=not self._jump_was_pressed,
-                                                      move_vector=self._manual_directions())
+                        tick = await self._send_input(
+                            False, manual_input=True, jump_pressed=pressed, jump_edge=not self._jump_was_pressed,
+                        )
                     else:
                         frame = self._input_source()
                         self._set_facing(0.0, frame.yaw)
@@ -1350,10 +1385,7 @@ class Movement:
         async with self._action_lock:
             if self._input_position is None:
                 await self.wait_for_position_sync()
-            self._require_input()
-            changed = self._sneaking != sneaking
-            self._sneaking = sneaking
-            return await self._send_input(False, sneak_changed=changed, move_vector=self._manual_directions())
+            return await self._submit_control_state("sneak", sneaking)
 
     async def set_sprinting(self, sprinting: bool) -> int:
         """Hold or release sprint input for subsequent forward-moving frames.
@@ -1364,9 +1396,7 @@ class Movement:
         async with self._action_lock:
             if self._input_position is None:
                 await self.wait_for_position_sync()
-            self._require_input()
-            self._sprint_key = sprinting
-            return await self._send_input(False, move_vector=self._manual_directions())
+            return await self._submit_control_state("sprint", sprinting)
 
     def _clear_swimming(self) -> None:
         self._swim_epoch += 1
@@ -1404,30 +1434,36 @@ class Movement:
                         or water_contact(self._input_position) is not True):
                     return None
 
-            return await self._submit_swim(swimming, self._manual_directions())
+            return await self._submit_swim(swimming, manual_input=True)
 
-    async def _submit_swim(self, swimming, directions):
+    async def _submit_swim(self, swimming, directions=None, *, manual_input=False):
         epoch = self._swim_epoch
-        tick = await self._send_input(False, swim_change=swimming, move_vector=directions)
+        tick = await self._send_input(False, swim_change=swimming, move_vector=directions, manual_input=manual_input)
         if epoch == self._swim_epoch:
             self._swim_submitted = (tick, swimming)
         return tick
 
-    def _manual_directions(self) -> tuple[float, float] | None:
+    def _manual_directions(self, control_update: _ManualControlUpdate | None = None) -> tuple[float, float] | None:
+        vector = self._manual_vector if control_update is None else control_update.vector
         target = self._move_target
         if target is None:
-            return self._manual_vector
+            return vector
         x, y, z = self._input_position
         dx, dz = target[0] - x, target[2] - z
         if (self._observed_ground is False or abs(y - 1.62 - target[1]) > 0.05
                 or (math.hypot(dx, dz) < 0.01
                     and all(abs(value) < _REST_SPEED for value in self._velocity))):
             self._move_target = None
-            return self._manual_vector
-        return self._ground_target_directions(dx, dz, math.radians(self._rotation[1])) or self._manual_vector
+            return vector
+        sneaking = self._sneaking if control_update is None else control_update.sneaking
+        return self._ground_target_directions(dx, dz, math.radians(self._rotation[1]), sneaking=sneaking) or vector
 
-    def _ground_target_directions(self, dx: float, dz: float, yaw: float) -> tuple[float, float] | None:
-        scale = 0.3 if self._sneaking else 1.0
+    def _ground_target_directions(
+        self, dx: float, dz: float, yaw: float, *, sneaking: bool | None = None,
+    ) -> tuple[float, float] | None:
+        if sneaking is None:
+            sneaking = self._sneaking
+        scale = 0.3 if sneaking else 1.0
         acceleration = self._movement_speed * _GROUND_ACCELERATION * scale
         if acceleration <= 0:
             return None
@@ -1442,6 +1478,8 @@ class Movement:
     def _clear_manual_input(self) -> None:
         self._manual_vector = None
         self._move_target = None
+        self._held_controls.difference_update(_DIRECTION_CONTROLS)
+        self._held_controls.discard("jump")
         self._qa_jump_presses.clear()
 
     def _queue_qa_jump_presses(self, presses: list[bool]) -> None:
@@ -1487,6 +1525,76 @@ class Movement:
     def manual_move_vector(self) -> tuple[float, float] | None:
         return self._manual_vector
 
+    def get_control_state(self, control: _Control) -> bool:
+        if control not in _CONTROLS:
+            raise ValueError(f"unknown control: {control!r}")
+        return control in self._held_controls
+
+    def _set_held_control(self, control: _Control, pressed: bool) -> None:
+        if pressed:
+            self._held_controls.add(control)
+        else:
+            self._held_controls.discard(control)
+
+    async def set_control_state(self, control: _Control, pressed: bool) -> None:
+        if control not in _CONTROLS:
+            raise ValueError(f"unknown control: {control!r}")
+        if not isinstance(pressed, bool):
+            raise TypeError("pressed must be boolean")
+        async with self._action_lock:
+            self._check_pose_control()
+            self._require_ground_input()
+            if self.get_control_state(control) == pressed:
+                return
+            if control in _DIRECTION_CONTROLS:
+                keys = self._held_controls
+                self._set_held_control(control, pressed)
+                self._move_target = None
+                self._manual_vector = (
+                    float(("left" in keys) - ("right" in keys)),
+                    float(("forward" in keys) - ("back" in keys)),
+                )
+                return
+
+            if self._input_position is None:
+                await self.wait_for_position_sync()
+            self._require_ground_input()
+            await self._submit_control_state(control, pressed)
+
+    async def _submit_control_state(self, control: _Control, pressed: bool) -> int:
+        held = self._held_controls.copy()
+        if pressed:
+            held.add(control)
+        else:
+            held.discard(control)
+        return await self._send_input(False, control_update=_ManualControlUpdate(
+            held, self._manual_vector,
+            sneaking=pressed if control == "sneak" else self._sneaking,
+            sprint_key=pressed if control == "sprint" else self._sprint_key,
+            release_sprint=self._sprint_release_pending,
+        ))
+
+    async def clear_control_states(self) -> None:
+        async with self._action_lock:
+            self._check_pose_control()
+            self._require_ground_input()
+            if self._held_controls - _DIRECTION_CONTROLS and self._input_position is None:
+                await self.wait_for_position_sync()
+            held = self._held_controls
+            vector = (0.0, 0.0) if self._manual_vector is not None else None
+            if not held - _DIRECTION_CONTROLS:
+                self._manual_vector = vector
+                held.clear()
+                return
+
+            self._require_ground_input()
+            await self._send_input(False, control_update=_ManualControlUpdate(
+                set(), vector,
+                sneaking=self._sneaking and "sneak" not in held,
+                sprint_key=self._sprint_key and "sprint" not in held,
+                release_sprint=self._sprinting if "sprint" in held else self._sprint_release_pending,
+            ))
+
     async def set_move_vector(self, strafe: float, forward: float) -> None:
         """Hold a local direction on scheduled frames, with positive left and forward."""
         if not all(math.isfinite(value) and abs(value) <= 1 for value in (strafe, forward)):
@@ -1498,6 +1606,7 @@ class Movement:
                 raise RuntimeError("the scheduled input source owns movement")
             self._require_ground_input()
             self._move_target = None
+            self._held_controls.difference_update(_DIRECTION_CONTROLS)
             self._manual_vector = (float(strafe), float(forward))
 
     async def set_boat_input(self, *, forward: bool, turn: Literal["left", "right"] | None) -> None:
@@ -1586,6 +1695,7 @@ class Movement:
                 dx, dz = target[0] - x, target[2] - z
                 if dx or dz:
                     self._set_facing(self._rotation[0], math.degrees(math.atan2(-dx, dz)))
+            self._held_controls.difference_update(_DIRECTION_CONTROLS)
             self._manual_vector = (0.0, 0.0)
             self._move_target = target
 
@@ -1599,7 +1709,7 @@ class Movement:
             self._require_ground_input()
             if self._input_position is None:
                 await self.wait_for_position_sync()
-            return await self._send_input(False, jump_pressed=True, move_vector=self._manual_directions())
+            return await self._send_input(False, jump_pressed=True, manual_input=True)
 
     async def set_flying(self, flying: bool, state: PlayerState, *, require_permission: bool = True) -> None:
         """Submit the jump-key double tap or return if the current target matches.
@@ -1923,7 +2033,7 @@ class Movement:
                 await self.wait_for_position_sync()
             b = self.packets.protocol.binding
             await self.packets.send(animation(b, self.player_id, "SWING", source="ATTACK"))
-            return await self._send_input(False, missed_swing=True, move_vector=self._manual_directions())
+            return await self._send_input(False, missed_swing=True, manual_input=True)
 
     async def stop_moving(self) -> None:
         """Release held directions and wait for an active action's release frames."""
@@ -1942,6 +2052,7 @@ class Movement:
             async with self._action_lock:
                 if self._manual_vector is not None:
                     self._move_target = None
+                    self._held_controls.difference_update(_DIRECTION_CONTROLS)
                     self._manual_vector = (0.0, 0.0)
 
     async def walk_forward(self, ticks: int = 24) -> int:
@@ -4849,8 +4960,7 @@ class Movement:
         async with self._action_lock:
             if self._input_position is None:
                 await self.wait_for_position_sync()
-            return await self._send_input(False, item_use_transaction=transaction,
-                                          move_vector=self._manual_directions())
+            return await self._send_input(False, item_use_transaction=transaction, manual_input=True)
 
     async def send_block_actions(
         self, actions, *, before_send: Callable[[], None] | None = None,
@@ -4862,8 +4972,7 @@ class Movement:
                 await self.wait_for_position_sync()
             item_use = None if build_item_use is None else build_item_use()
             return await self._send_input(False, block_actions=actions, before_send=before_send,
-                                          item_use_transaction=item_use,
-                                          move_vector=self._manual_directions())
+                                          item_use_transaction=item_use, manual_input=True)
 
     async def aclose(self):
         """Stop active movement and drain the input ticker before the transport closes."""
@@ -4891,6 +5000,7 @@ class Movement:
         if self._navigation_wake is not None:
             self._navigation_wake.set()
         self._clear_manual_input()
+        self._held_controls.clear()
         self._finish_jump()
         self._pending_landing = None
         self._clear_boat_input()
