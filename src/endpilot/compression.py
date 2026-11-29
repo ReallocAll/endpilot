@@ -33,6 +33,16 @@ class TeleportAcknowledgement:
     position: tuple[float, float, float]
 
 
+@dataclass(frozen=True, slots=True)
+class SubmittedMovementInput:
+    """A decoded PlayerAuthInput frame successfully submitted to the transport."""
+
+    client_tick: int
+    position: tuple[float, float, float]
+    pos_delta: tuple[float, float, float]
+    input_flags: tuple[str, ...]
+
+
 _CallbackKind = Literal["credentials", "join", "send", "recv", "encryption", "close"]
 
 
@@ -142,6 +152,7 @@ class PacketConnection:
         self._subscribers = []
         self._sent_subscribers = []
         self._teleport_ack_subscribers: dict[object, Callable[[TeleportAcknowledgement], None]] = {}
+        self._movement_input_subscribers: dict[object, Callable[[SubmittedMovementInput], None]] = {}
         self._reader_end_subscribers = []
         self._waiters = deque()
         self._reader_task = None
@@ -178,13 +189,16 @@ class PacketConnection:
         await self._link.send(data)
         if self._timeline is not None and not isinstance(packet, RawPacket):
             self._timeline._record_sent(type(packet).__name__)
-        observers = tuple(self._teleport_ack_subscribers.values()) if self._teleport_ack_subscribers else ()
+        acknowledgements = tuple(self._teleport_ack_subscribers.values()) if self._teleport_ack_subscribers else ()
+        movement_inputs = tuple(self._movement_input_subscribers.values()) if self._movement_input_subscribers else ()
         self._notify(self._sent_subscribers, raw.packet_id)
-        if observers:
-            self._notify_teleport_acknowledgement(raw, observers)
+        if acknowledgements or movement_inputs:
+            self._notify_input_submission(raw, acknowledgements, movement_inputs)
 
-    def _notify_teleport_acknowledgement(
-        self, raw: RawPacket, observers: tuple[Callable[[TeleportAcknowledgement], None], ...],
+    def _notify_input_submission(
+        self, raw: RawPacket,
+        acknowledgements: tuple[Callable[[TeleportAcknowledgement], None], ...],
+        movement_inputs: tuple[Callable[[SubmittedMovementInput], None], ...],
     ) -> None:
         input_type = self.protocol.binding.PlayerAuthInputPacket
         if raw.packet_id != input_type.ID:
@@ -194,10 +208,20 @@ class PacketConnection:
         except DecodeError:
             # Raw sends can submit an undecodable body. The transport still accepted it.
             return
-        if input_type.InputData.HANDLED_TELEPORT in packet.input_data:
-            pos = packet.pos
-            event = TeleportAcknowledgement(int(packet.client_tick), (pos.x, pos.y, pos.z))
-            self._notify(observers, event)
+        flags = packet.input_data
+        handled_teleport = bool(acknowledgements) and input_type.InputData.HANDLED_TELEPORT in flags
+        if not (movement_inputs or handled_teleport):
+            return
+        tick = int(packet.client_tick)
+        pos = packet.pos
+        position = pos.x, pos.y, pos.z
+        if handled_teleport:
+            self._notify(acknowledgements, TeleportAcknowledgement(tick, position))
+        if movement_inputs:
+            delta = packet.pos_delta
+            event = SubmittedMovementInput(tick, position, (delta.x, delta.y, delta.z),
+                                           tuple(flag.name for flag in flags))
+            self._notify(movement_inputs, event)
 
     async def _read_wire(self, *, _end_on_close: bool = False) -> RawPacket | None:
         if self._replayed:
@@ -251,7 +275,15 @@ class PacketConnection:
         return self._subscribe(self._sent_subscribers, callback)
 
     def _subscribe_teleport_acknowledgements(self, callback: Callable[[TeleportAcknowledgement], None]) -> Callable[[], None]:
-        subscribers = self._teleport_ack_subscribers
+        return self._subscribe_input_submission(self._teleport_ack_subscribers, callback)
+
+    def _subscribe_movement_inputs(self, callback: Callable[[SubmittedMovementInput], None]) -> Callable[[], None]:
+        return self._subscribe_input_submission(self._movement_input_subscribers, callback)
+
+    @staticmethod
+    def _subscribe_input_submission[Event](
+        subscribers: dict[object, Callable[[Event], None]], callback: Callable[[Event], None],
+    ) -> Callable[[], None]:
         token = object()
         subscribers[token] = callback
 
@@ -260,8 +292,9 @@ class PacketConnection:
 
         return unsubscribe
 
-    def _end_teleport_observation(self) -> None:
+    def _end_input_observation(self) -> None:
         self._teleport_ack_subscribers.clear()
+        self._movement_input_subscribers.clear()
 
     @staticmethod
     def _subscribe(subscribers, callback):

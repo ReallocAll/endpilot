@@ -1030,6 +1030,36 @@ async def main(bot):
         self.assertGreaterEqual(status["result"][1], status["result"][0])
         self.assertEqual(notices, ["unsubscribed"])
 
+    async def test_submitted_movement_input_crosses_the_worker(self):
+        run = await self.start("""
+import asyncio
+
+async def main(bot):
+    received = asyncio.get_running_loop().create_future()
+    def capture(event):
+        if event.client_tick == 7137:
+            unsubscribe()
+            received.set_result(event)
+    unsubscribe = bot.subscribe_movement_inputs(capture)
+    print("observing input submissions")
+    return await received
+""")
+        await self.wait_for(run, lambda status: "observing input submissions" in self.text(status))
+        protocol = self.bot.packets.protocol
+        b = protocol.binding
+        flags = b.PlayerAuthInputPacket.InputData
+        frame = protocol.encode(b.PlayerAuthInputPacket(
+            client_tick=7137, pos=b.Vec3(x=0.5, y=102.125, z=1.5),
+            pos_delta=b.Vec3(x=0, y=-0.125, z=0.25), input_data=[flags.UP, flags.JUMP_RELEASED_RAW],
+        ))
+        await self.bot.packets.send(frame)
+        status = await self.completed(run)
+        self.assertEqual(status["state"], "succeeded", status)
+        self.assertEqual(status["result"], {
+            "client_tick": 7137, "position": [0.5, 102.125, 1.5], "pos_delta": [0.0, -0.125, 0.25],
+            "input_flags": ["UP", "JUMP_RELEASED_RAW"],
+        })
+
     async def test_chat_subscription_replays_ordered_history_for_each_resident_player(self):
         witness = Bot("ChatWitness", chat_languages={"en_US": b"death.attack.lava=%s fell into lava\n"})
         self.addAsyncCleanup(witness.close)

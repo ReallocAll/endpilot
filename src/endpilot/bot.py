@@ -43,7 +43,8 @@ from .collection import (
 from .collection_storage import CollectionStorage
 from .commands import CommandCatalog, CommandCompletion, Commands
 from .compression import (
-    PacketConnection, TeleportAcknowledgement, _SuppliedCallback, _SuppliedTransport, _current_supplied_callback,
+    PacketConnection, SubmittedMovementInput, TeleportAcknowledgement, _SuppliedCallback, _SuppliedTransport,
+    _current_supplied_callback,
 )
 from .containers import BrewingProgress, Containers, ContainerSlotChange, ContainerWindow, FurnaceProgress
 from .creative_inventory import CreativeCatalog, CreativeClearResult, CreativeEntry, CreativeInventory
@@ -5146,9 +5147,9 @@ class Bot:
 
     def _publish_session_end(self, result: SessionEnd) -> None:
         if self._session is not None:
-            end_teleport_observation = getattr(self._session.packets, "_end_teleport_observation", None)
-            if callable(end_teleport_observation):
-                end_teleport_observation()
+            end_input_observation = getattr(self._session.packets, "_end_input_observation", None)
+            if callable(end_input_observation):
+                end_input_observation()
         if self._terrain_writer is not None:
             self._terrain_writer.stop(finished=result.kind == "local_close")
         self._placement_completion_observers.clear()
@@ -5225,6 +5226,21 @@ class Bot:
         if session is None or self._session_end_state is not session._end_state or self.session_end is not None:
             raise RuntimeError("player has not joined")
         return session.packets._subscribe_teleport_acknowledgements(callback)
+
+    def subscribe_movement_inputs(
+        self, callback: Callable[[SubmittedMovementInput], None],
+    ) -> Callable[[], None]:
+        """Observe successfully submitted PlayerAuthInput frames on the joined connection.
+
+        The synchronous callback receives an immutable snapshot of the encoded
+        input's tick, position, delta and flag names. The returned function
+        unsubscribes, and subscriptions end with the session.
+        Raise RuntimeError without an active joined connection.
+        """
+        session = self._session
+        if session is None or self._session_end_state is not session._end_state or self.session_end is not None:
+            raise RuntimeError("player has not joined")
+        return session.packets._subscribe_movement_inputs(callback)
 
     @property
     def packets(self):

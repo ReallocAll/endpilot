@@ -116,7 +116,7 @@ _MEMBERS = {
             wait_for_entity_movement
         """,
         "subscribe": """
-            subscribe_ticks subscribe_chat subscribe_sound subscribe_particle subscribe_block_events
+            subscribe_ticks subscribe_movement_inputs subscribe_chat subscribe_sound subscribe_particle subscribe_block_events
             subscribe_column_coverage subscribe_block_changes subscribe_inventory_changes
             subscribe_container_slot_changes subscribe_furnace_progress subscribe_spawns
             subscribe_entity_lifecycle subscribe_entity_movement subscribe_vehicle_links
@@ -135,6 +135,7 @@ _RECORDS = {
     "chat": "ChatMessage",
     "collection": "BlockCollection BlockCollectionBatch CountedBlockCollection DropCollection MixedCollectionBatch",
     "collection_storage": "CollectionStorageResult",
+    "compression": "SubmittedMovementInput",
     "containers": "ContainerWindow ContainerSlotChange FurnaceProgress BrewingProgress",
     "dimension_transition": "DimensionTransition",
     "entities": "EntityState PaintingSnapshot EntityAttribute EntityAttributeModifier EntityMovementUpdate "

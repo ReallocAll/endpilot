@@ -405,6 +405,32 @@ Subscribe while a connection is active. The returned function ends this
 registration early. All registrations for the connection end when its
 clock stops, so subscribe again after reconnecting.
 
+## Observe submitted movement inputs
+
+Call `bot.subscribe_movement_inputs(callback)` after joining. The synchronous
+callback receives an immutable `SubmittedMovementInput` for each decodable
+`PlayerAuthInput` frame after its transport send succeeds. It contains the
+encoded `client_tick`, `position` and `pos_delta` as `(x, y, z)` tuples, and
+the set flags in `input_flags` as a tuple of protocol flag names, such as
+`START_JUMPING`. The MCP script worker exposes the same fields on its event
+record, with the vectors and flag names as lists.
+
+```python
+submitted = []
+unsubscribe = bot.subscribe_movement_inputs(submitted.append)
+try:
+    await bot.jump()
+finally:
+    unsubscribe()
+```
+
+The values report what the client submitted, including idle and teleport
+frames. They do not confirm server acceptance, foot position, or landing.
+Use `bot.movement_state.on_ground` for ground state from accepted server
+reports. It can be unknown or reflect an earlier report. Call the returned
+function to end the registration early. Registrations end with the joined
+session.
+
 ## Observe teleport acknowledgement submissions
 
 After joining, call `bot.subscribe_teleport_acknowledgements(callback)` to

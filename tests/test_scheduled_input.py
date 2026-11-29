@@ -511,11 +511,21 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
         with clock.patch_scheduler():
             wire = await self.join(bot, position=(0.5, 101.62, 0.5))
             try:
+                await bot.wait_for_position_sync()
+                self.assertIs(bot.movement_state.on_ground, True)
+                submissions = []
+                self.addCleanup(bot.subscribe_movement_inputs(submissions.append))
                 self.assertEqual(await bot.jump(), 1)
                 frame, = wire.sent
                 self.assertEqual(frame.client_tick, 1)
                 self.assertIn(flags.START_JUMPING, frame.input_data)
                 self.assertAlmostEqual(frame.pos_delta.y, 0.42)
+                submission, = submissions
+                self.assertEqual(submission.client_tick, frame.client_tick)
+                self.assertEqual(submission.position, (frame.pos.x, frame.pos.y, frame.pos.z))
+                self.assertEqual(submission.pos_delta, (frame.pos_delta.x, frame.pos_delta.y, frame.pos_delta.z))
+                self.assertIn("START_JUMPING", submission.input_flags)
+                self.assertIs(bot.movement_state.on_ground, True)
             finally:
                 await bot.close()
 

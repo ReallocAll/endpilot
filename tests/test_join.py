@@ -14,7 +14,9 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
-from endpilot import BedrockCredentials, JoinFailureDetails, ResourcePackDecision, TeleportAcknowledgement
+from endpilot import (
+    BedrockCredentials, JoinFailureDetails, ResourcePackDecision, SubmittedMovementInput, TeleportAcknowledgement,
+)
 from endpilot.authentication import OfflineIdentity, _OnlineIdentity
 from endpilot.blocks import Blocks
 from endpilot.bot import Bot
@@ -1136,7 +1138,7 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent, [b.RequestChunkRadiusPacket.ID])
         self.assertEqual(len(fake.sent), 2)
 
-    async def test_teleport_acknowledgement_uses_the_wire_frame_after_submission(self):
+    async def test_input_observers_share_the_wire_frame_after_submission(self):
         bot = Bot()
         self.addAsyncCleanup(bot.close)
         wire = _spawn_transport(bot.protocol, 42)
@@ -1147,34 +1149,51 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
         input_type = b.PlayerAuthInputPacket
         original = input_type(
             client_tick=71, pos=b.Vec3(x=8.2, y=221.62, z=9.3),
-            input_data=[input_type.InputData.HANDLED_TELEPORT],
+            pos_delta=b.Vec3(x=0.1, y=-0.075444065, z=0.3),
+            input_data=[input_type.InputData.HANDLED_TELEPORT, input_type.InputData.UP],
         )
         raw = protocol.encode(original)
         decoded = protocol.decode(raw)
         expected = TeleportAcknowledgement(71, (decoded.pos.x, decoded.pos.y, decoded.pos.z))
+        self.assertCountEqual([flag.name for flag in decoded.input_data], ["UP", "HANDLED_TELEPORT"])
+        movement = SubmittedMovementInput(
+            71, expected.position, (decoded.pos_delta.x, decoded.pos_delta.y, decoded.pos_delta.z),
+            tuple(flag.name for flag in decoded.input_data),
+        )
         with patch.object(protocol, "decode", wraps=protocol.decode) as decode:
             await packets.send(raw)
             decode.assert_not_called()
 
-        observed, sent = [], []
+        observed, inputs, sent = [], [], []
 
         def broken(_event):
             raise asyncio.CancelledError("teleport observer failed")
 
+        def broken_input(_event):
+            raise ValueError("movement observer failed")
+
         stop_broken = bot.subscribe_teleport_acknowledgements(broken)
         self.addCleanup(stop_broken)
         self.addCleanup(bot.subscribe_teleport_acknowledgements(observed.append))
+        stop_input = bot.subscribe_movement_inputs(inputs.append)
+        self.addCleanup(stop_input)
+        with patch.object(protocol, "decode", wraps=protocol.decode) as decode:
+            await packets.send(b.RequestChunkRadiusPacket(chunk_radius=16, max_chunk_radius=16))
+            decode.assert_not_called()
         self.addCleanup(packets.subscribe_sent(sent.append))
         await packets.send(input_type(client_tick=72))
         await packets.send(input_type(client_tick=73, rot=b.Vec2(x=25, y=40)))
         await packets.send(RawPacket(input_type.ID, b""))
         self.assertEqual(observed, [])
         self.assertEqual(sent, [input_type.ID] * 3)
+        self.assertEqual(inputs, [SubmittedMovementInput(tick, (0., 0., 0.), (0., 0., 0.), ()) for tick in (72, 73)])
+        inputs.clear()
 
         with patch.object(wire, "send", side_effect=OSError("transport refused")):
             with self.assertRaisesRegex(OSError, "transport refused"):
                 await packets.send(raw)
         self.assertEqual((observed, len(sent)), ([], 3))
+        self.assertEqual(inputs, [])
 
         entered, release = asyncio.Event(), asyncio.Event()
         submit = wire.send
@@ -1191,31 +1210,47 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await sending
             self.assertEqual((observed, len(sent)), ([], 3))
+            self.assertEqual(inputs, [])
 
             entered.clear()
-            with patch.object(asyncio.get_running_loop(), "call_exception_handler") as report:
+            with (
+                patch.object(asyncio.get_running_loop(), "call_exception_handler") as report,
+                patch.object(protocol, "decode", wraps=protocol.decode) as decode,
+            ):
+                stop_broken_input = bot.subscribe_movement_inputs(broken_input)
+                self.addCleanup(stop_broken_input)
                 async with asyncio.TaskGroup() as tasks:
                     tasks.create_task(packets.send(original))
                     await asyncio.wait_for(entered.wait(), 2)
                     self.assertEqual(observed, [])
+                    self.assertEqual(inputs, [])
                     original.client_tick = 99
                     original.pos = b.Vec3()
+                    original.pos_delta = b.Vec3()
+                    original.input_data = []
                     release.set()
-                self.assertIsInstance(report.call_args.args[0]["exception"], asyncio.CancelledError)
+                stop_broken_input()
+                self.assertEqual([type(call.args[0]["exception"]) for call in report.call_args_list],
+                                 [asyncio.CancelledError, ValueError])
+                decode.assert_called_once_with(raw)
         self.assertEqual(observed, [expected])
+        self.assertEqual(inputs, [movement])
         self.assertEqual(sent, [input_type.ID] * 4)
         submitted, = read_batch(wire.sent[-1])
         self.assertEqual(submitted, raw)
         self.assertTrue(all(type(coordinate) is float for coordinate in observed[0].position))
         with self.assertRaises(FrozenInstanceError):
             observed[0].client_tick = 0
+        with self.assertRaises(FrozenInstanceError):
+            inputs[0].position = ()
         stop_broken()
 
-        late = []
+        late, late_inputs = [], []
 
         def register_after_send(_packet_id):
             stop_registering()
             self.addCleanup(bot.subscribe_teleport_acknowledgements(late.append))
+            self.addCleanup(bot.subscribe_movement_inputs(late_inputs.append))
 
         stop_registering = packets.subscribe_sent(register_after_send)
 
@@ -1227,17 +1262,24 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await asyncio.create_task(packets.send(raw))
         self.assertEqual(observed, [expected, expected])
+        self.assertEqual(inputs, [movement, movement])
         self.assertEqual(late, [])
+        self.assertEqual(late_inputs, [])
+        stop_input()
         await packets.send(raw)
         self.assertEqual(late, [expected])
+        self.assertEqual(inputs, [movement, movement])
+        self.assertEqual(late_inputs, [movement])
 
-    async def test_teleport_acknowledgement_subscription_is_scoped_to_the_session(self):
+    async def test_input_subscriptions_are_scoped_to_the_session(self):
         bot = Bot()
         self.addAsyncCleanup(bot.close)
-        observed = []
-        callback = observed.append
-        with self.assertRaisesRegex(RuntimeError, "player has not joined"):
-            bot.subscribe_teleport_acknowledgements(callback)
+        observed, inputs = [], []
+        callbacks = ((bot.subscribe_teleport_acknowledgements, observed.append),
+                     (bot.subscribe_movement_inputs, inputs.append))
+        for subscribe, callback in callbacks:
+            with self.assertRaisesRegex(RuntimeError, "player has not joined"):
+                subscribe(callback)
         first = _spawn_transport(bot.protocol, 42)
         await bot.join_transport(first, server_address="first teleport observation fixture")
         old_packets = bot.packets
@@ -1245,18 +1287,25 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
         input_type = b.PlayerAuthInputPacket
         packet = input_type(client_tick=8, pos=b.Vec3(x=8.5, y=221.62, z=8.5),
                             input_data=[input_type.InputData.HANDLED_TELEPORT])
-        discard = bot.subscribe_teleport_acknowledgements(callback)
-        stop_first = bot.subscribe_teleport_acknowledgements(callback)
-        discard()
-        discard()
+        first_subscriptions = []
+        for subscribe, callback in callbacks:
+            discard = subscribe(callback)
+            first_subscriptions.append(subscribe(callback))
+            discard()
+            discard()
         await old_packets.send(packet)
         self.assertEqual([value.client_tick for value in observed], [8])
+        self.assertEqual([value.client_tick for value in inputs], [8])
         await first.received.put(write_batch([bot.protocol.encode(b.DisconnectPacket())]))
         self.assertEqual((await bot.wait_for_session_end(timeout=2)).kind, "server_disconnect")
-        with self.assertRaisesRegex(RuntimeError, "player has not joined"):
-            bot.subscribe_teleport_acknowledgements(callback)
-        await old_packets.send(packet)
+        for subscribe, callback in callbacks:
+            with self.assertRaisesRegex(RuntimeError, "player has not joined"):
+                subscribe(callback)
+        with patch.object(bot.protocol, "decode", wraps=bot.protocol.decode) as decode:
+            await old_packets.send(packet)
+            decode.assert_not_called()
         self.assertEqual([value.client_tick for value in observed], [8])
+        self.assertEqual([value.client_tick for value in inputs], [8])
         await bot.close()
         self.assertTrue(first.closed)
 
@@ -1264,15 +1313,20 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
         await bot.join_transport(second, server_address="second teleport observation fixture")
         await bot.packets.send(packet)
         self.assertEqual([value.client_tick for value in observed], [8])
-        stop_second = bot.subscribe_teleport_acknowledgements(callback)
-        stop_first()
+        self.assertEqual([value.client_tick for value in inputs], [8])
+        second_subscriptions = [subscribe(callback) for subscribe, callback in callbacks]
+        for stop in first_subscriptions:
+            stop()
         packet.client_tick = 75
         await bot.packets.send(packet)
         self.assertEqual([value.client_tick for value in observed], [8, 75])
+        self.assertEqual([value.client_tick for value in inputs], [8, 75])
         self.assertEqual(observed[0].position, observed[1].position)
-        stop_second()
+        for stop in second_subscriptions:
+            stop()
         await bot.packets.send(packet)
         self.assertEqual([value.client_tick for value in observed], [8, 75])
+        self.assertEqual([value.client_tick for value in inputs], [8, 75])
 
     async def test_failed_observer_does_not_stop_live_packets(self):
         protocol = Protocol(2193)
