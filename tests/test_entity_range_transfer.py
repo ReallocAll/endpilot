@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from bedrock_protocol import nbt
 
-from endpilot import Bot, RangeTransferResult, RangeTransferStep, transfer_item, transfer_range
+from endpilot import Bot, RangeTransferResult, RangeTransferStep, transfer_container_range, transfer_item, transfer_range
 from endpilot.protocol import write_batch
 
 from test_scheduled_input import ManualClock, Wire
@@ -145,6 +145,121 @@ class EntityRangeTransferTests(unittest.IsolatedAsyncioTestCase):
 
     def requests(self):
         return [packet for packet in self.wire.sent if isinstance(packet, self.b.ItemStackRequestPacket)]
+
+    def move_cart(self, count=6, *, source=range(20, 22), destination=range(2, 4)):
+        return transfer_container_range(self.bot, item="minecraft:paper", count=count,
+                                        source_slots=source, destination_slots=destination, timeout=2)
+
+    async def cart_move_verdict(self, request, *slots):
+        b = self.b
+        await self.deliver(b.ItemStackResponsePacket(responses=[b.ItemStackResponseInfo(
+            client_request_id=request.client_request_id, result=b.ItemStackNetResult.SUCCESS,
+            containers=[b.ItemStackResponseContainerInfo(
+                full_container_name=b.FullContainerName(name=b.ContainerEnumName[CART]),
+                slots=[b.ItemStackResponseSlotInfo(
+                    requested_slot=index, slot=index, amount=amount,
+                    item_stack_net_id=None if net is None else b.ItemStackNetId(raw_id=net),
+                ) for index, amount, net in slots],
+            )],
+        )]))
+
+    async def test_same_cart_range_fills_then_splits_and_keeps_the_prefix_on_an_incomplete_receipt(self):
+        await self.open_cart(31, -201, (3, 62, 41), (20, 2, 37), (21, 8, 38), (22, 9, 48))
+        await self.player_slots((9, 7, 51))
+        moving, merge = await self.request(self.move_cart())
+        self.assert_action(merge, 2, (CART, 20, 37), (CART, 3, 41), taking=False)
+        await self.cart_move_verdict(merge, (20, 0, None), (3, 64, 41))
+        async with asyncio.timeout(1):
+            while len(self.requests()) < 2:
+                await asyncio.sleep(0)
+        split, = self.requests()[1].requests
+        self.assert_action(split, 4, (CART, 21, 38), (CART, 2, 0), taking=False)
+        await self.cart_move_verdict(split, (21, 4, 38))
+        result = await moving
+        self.assertEqual((result.confirmed_count, result.stop_reason), (2, "unconfirmed"))
+        self.assertEqual([step.confirmed for step in result.steps], [2, None])
+        self.assertEqual([self.bot.container_slots[i].stack_size for i in (2, 3, 20, 21, 22)], [0, 64, 0, 8, 9])
+        self.assertEqual(self.bot.inventory_slots[9].stack_size, 7)
+        self.assertEqual(await self.move_cart(), RangeTransferResult(6, (), "unobserved"))
+        self.assertEqual(len(self.requests()), 2)
+        await self.deliver(self.cart_slot(21, 4, 38), self.cart_slot(2, 4, 61))
+        fresh, merge = await self.request(self.move_cart(1))
+        self.assert_action(merge, 1, (CART, 21, 38), (CART, 2, 61), taking=False)
+        await self.cart_move_verdict(merge, (21, 3, 38), (2, 5, 61))
+        self.assertEqual((await fresh).confirmed_count, 1)
+
+    async def test_same_cart_range_rechecks_instance_and_window_at_the_second_write(self):
+        b = self.b
+        for change in ("removed", "different", "reopen", "layout"):
+            with self.subTest(change=change):
+                await self.open_cart(31, -201, (3, 62, 41), (20, 2, 37), (21, 8, 38))
+                before = len(self.requests())
+                entered, release = asyncio.Event(), asyncio.Event()
+                send = self.bot.packets.send
+
+                async def hold_second(packet, **kwargs):
+                    if isinstance(packet, b.ItemStackRequestPacket) and len(self.requests()) == before + 1:
+                        entered.set()
+                        await release.wait()
+                    return await send(packet, **kwargs)
+
+                with patch.object(self.bot.packets, "send", hold_second):
+                    moving, merge = await self.request(self.move_cart())
+                    await self.cart_move_verdict(merge, (20, 0, None), (3, 64, 41))
+                    await asyncio.wait_for(entered.wait(), 1)
+                    if change == "removed":
+                        await self.deliver(b.RemoveActorPacket(entity_id=-201), self.actor(31, -201))
+                    elif change == "layout":
+                        await self.deliver(self.contents(count=26), self.contents((21, 8, 38)))
+                    else:
+                        await self.deliver(self.opened(-202 if change == "different" else -201), self.contents((21, 8, 38)))
+                    release.set()
+                    result = await moving
+                self.assertEqual((result.confirmed_count, result.stop_reason, len(result.steps)), (2, "window_changed", 1))
+                self.assertEqual(len(self.requests()), before + 1)
+                self.assertEqual(self.bot.container_slots[2].stack_size, 0)
+                await self.deliver(self.closed())
+
+    async def test_late_same_cart_range_receipt_preserves_reopen_and_needs_fresh_descriptions_for_old_stacks(self):
+        for reopen in ("same_old", "same_fresh", "other_instance"):
+            with self.subTest(reopen=reopen):
+                await self.open_cart(31, -201, (20, 8, 37), (3, 60, 41))
+                moving, original = await self.request(self.move_cart(3))
+                await self.deliver(self.closed())
+                old = reopen != "same_fresh"
+                fresh_counts = (8, 60) if old else (5, 63)
+                await self.open_cart(32 if reopen == "other_instance" else 31, -202 if reopen == "other_instance" else -201,
+                                     (20, fresh_counts[0], 37), (3, fresh_counts[1], 41))
+                window, observed = self.bot.open_window, self.bot.container_slots
+                await self.cart_move_verdict(original, (20, 5, 37), (3, 63, 41))
+                result = await moving
+                self.assertEqual((result.confirmed_count, result.stop_reason), (0, "window_changed"))
+                self.assertEqual([(step.verdict, step.confirmed) for step in result.steps], [("SUCCESS", None)])
+                self.assertIs(self.bot.open_window, window)
+                self.assertEqual(self.bot.container_slots, observed)
+                if reopen == "same_old":
+                    before = len(self.requests())
+                    self.assertEqual(await self.move_cart(1, source=range(20, 21), destination=range(3, 4)),
+                                     RangeTransferResult(1, (), "unobserved"))
+                    self.assertEqual(len(self.requests()), before)
+                    await self.deliver(self.cart_slot(20, 5, 37), self.cart_slot(3, 63, 41))
+                    fresh_counts = (5, 63)
+                later, request = await self.request(self.move_cart(1, source=range(20, 21), destination=range(3, 4)))
+                self.assert_action(request, 1, (CART, 20, 37), (CART, 3, 41), taking=False)
+                await self.cart_move_verdict(request, (20, fresh_counts[0] - 1, 37), (3, fresh_counts[1] + 1, 41))
+                self.assertEqual((await later).confirmed_count, 1)
+                await self.deliver(self.closed())
+
+    async def test_same_cart_range_requires_full_bound_chest_minecart(self):
+        await self.deliver(self.opened(-201), self.contents((20, 8, 37), count=26))
+        self.assertEqual(await self.move_cart(), RangeTransferResult(6, (), "unobserved"))
+        await self.deliver(self.contents((20, 8, 37)))
+        with self.assertRaisesRegex(ValueError, r"0\.\.27"):
+            await self.move_cart(source=range(27, 28))
+        await self.deliver(self.actor(33, -203, "minecraft:hopper_minecart"), self.opened(-203, "HOPPER"), self.contents(count=5))
+        with self.assertRaisesRegex(RuntimeError, "open a block storage window"):
+            await self.move_cart()
+        self.assertEqual(self.requests(), [])
 
     def animal_window(self):
         b = self.b

@@ -76,6 +76,8 @@ observe the block before opening and receive the complete 27-slot contents.
 On protocol 2225, the two ranges can also be in the complete cargo layout
 of the same tracked chested donkey, mule, or llama. Use slots `1` through
 the last reported slot. Slot `0` holds the saddle or carpet.
+For a visible chest minecart, open its bound entity window and wait for
+all 27 slots. Both ranges address its cargo in `range(27)`.
 Use `await bot.wait_for_container_slots()` after opening the window. The
 helper fills compatible stacks before using observed empty slots and can
 move items across multiple stacks. Check `confirmed_count` and

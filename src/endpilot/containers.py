@@ -262,7 +262,7 @@ def _same_slot(before, current):
     return before is current or (_same_stack(before, current) and before.stack_size == current.stack_size)
 
 
-def _confirmed_animal_move(source, destination, receipts, amount, observed_slots):
+def _confirmed_entity_move(source, destination, receipts, amount, observed_slots):
     source_receipt, destination_receipt = receipts
     if source_receipt is None or destination_receipt is None:
         return None
@@ -2659,7 +2659,7 @@ class Containers:
             if exact_animal:
                 receipts = (_exchange_receipt(response, (container_name,), chest_slot),
                             _exchange_receipt(response, (player_name,), player_slot))
-                moved = _confirmed_animal_move(
+                moved = _confirmed_entity_move(
                     source, original_chest if into_container else original_player,
                     receipts[::-1] if into_container else receipts, amount,
                     ((self._slots, (chest_slot,)), (player_slots, (player_slot,))),
@@ -2999,16 +2999,17 @@ class Containers:
                 )))
 
     async def _move_within_container(self, window, source, destination, amount, *, domain, timeout, expected,
-                                     window_is_current, on_submitted, on_confirmed, animal=None):
+                                     window_is_current, on_submitted, on_confirmed, entity=None):
         indices = source, destination
         originals = dict(zip(indices, expected, strict=True))
-        if animal is None:
+        cart = entity is not None and entity.actor_type == "minecraft:chest_minecart"
+        if entity is None:
             anchor, target_endpoint = (self._block_transfer_endpoint(index, domain=domain) for index in indices)
             endpoints = (anchor, target_endpoint)
             if None in endpoints:
                 raise _InventoryMoveNotSubmitted("window_changed")
         else:
-            endpoints = tuple((animal.instance, index) for index in indices)
+            endpoints = tuple((entity.instance, index) for index in indices)
             if originals[source].net_id_variant == originals[destination].net_id_variant:
                 raise _InventoryMoveNotSubmitted("unobserved")
         indexed_endpoints = dict(zip(endpoints, indices, strict=True))
@@ -3044,32 +3045,41 @@ class Containers:
                 raise _InventoryMoveNotSubmitted("unconfirmed")
             # A replaced descriptor is a newer observation even when its values repeat.
             if any(self._slots.get(index) is not originals[index] or (
-                not self._can_plan_container_slot(index) if animal is None
+                not self._can_plan_container_slot(index) if entity is None
                 else self._transfer_slot_is_unconfirmed(index, None)
             ) for index in indices):
                 raise _InventoryMoveNotSubmitted("unobserved")
+            if cart:
+                inventory._unconfirmed_swap_slots.update(endpoints)
             on_submitted(own.reply)
 
-        def mark_animal_slots_unconfirmed():
+        def mark_entity_slots_unconfirmed():
             # A repeated pre-move descriptor does not resolve a possible write.
-            self._unconfirmed_transfer_slots.update(
-                index for index in indices if _same_slot(self._slots.get(index), originals[index])
-            )
+            repeated = [index for index in indices if _same_slot(self._slots.get(index), originals[index])]
+            if cart:
+                inventory._unconfirmed_swap_slots.update((entity.instance, index) for index in repeated)
+            else:
+                self._unconfirmed_transfer_slots.update(repeated)
 
         def mark_conflict():
             nonlocal conflicted
-            if animal is not None:
+            if entity is not None:
                 pending = inventory._pending_requests.get(request_id)
                 if pending is not None and not pending.submitted:
                     return
                 if window_is_current():
-                    mark_animal_slots_unconfirmed()
+                    mark_entity_slots_unconfirmed()
             conflicted = True
 
         def observe(endpoint, item):
+            index = indexed_endpoints[endpoint]
+            if cart and _same_slot(originals[index], item):
+                current_cart = self._entity_container
+                if (current_cart is not None and current_cart.instance is entity.instance
+                        and self._observed_cart_swap_width(self.window, current_cart) == slot_count):
+                    inventory._unconfirmed_swap_slots.add(endpoint)
             if not window_is_current():
                 return
-            index = indexed_endpoints[endpoint]
             if index in observations and not _same_slot(observations[index], item):
                 mark_conflict()
             if not _same_slot(originals[index], item):
@@ -3078,10 +3088,12 @@ class Containers:
         def apply(response):
             if response.result.name != "SUCCESS":
                 return
-            if animal is not None:
+            if entity is not None:
                 if not window_is_current():
                     return
-                corrections = {index: _exchange_receipt(response, (domain,), index) for index in indices}
+                groups = response.containers or ()
+                corrections = ({index: _exchange_receipt(response, (domain,), index) for index in indices}
+                               if not cart or (len(groups) == 1 and len(groups[0].slots) == len(indices)) else {})
             else:
                 receipts = {}
                 for group in response.containers or ():
@@ -3104,8 +3116,8 @@ class Containers:
                 if conflicted:
                     return None
                 receipts = tuple(map(corrections.get, indices))
-                if animal is not None:
-                    moved = _confirmed_animal_move(
+                if entity is not None:
+                    moved = _confirmed_entity_move(
                         originals[source], originals[destination], receipts, amount,
                         ((self._slots, indices), (inventory.slots, ())),
                     )
@@ -3132,9 +3144,11 @@ class Containers:
 
             moved = apply_endpoints()
             if moved is not None:
+                if cart:
+                    inventory._unconfirmed_swap_slots.difference_update(endpoints)
                 on_confirmed(moved)
-            elif animal is not None:
-                mark_animal_slots_unconfirmed()
+            elif entity is not None:
+                mark_entity_slots_unconfirmed()
             else:
                 for endpoint, index in indexed_endpoints.items():
                     if current[index] is originals[index]:
@@ -3142,7 +3156,7 @@ class Containers:
 
             # Unrelated corrections can resolve a known stack, but do not
             # establish that another pending request moved it.
-            if animal is None:
+            if entity is None:
                 for index, slot in corrections.items():
                     if index in originals:
                         continue
@@ -3156,7 +3170,7 @@ class Containers:
         return await inventory._request_item_stack(
             request, apply, timeout=timeout, _endpoints=frozenset(endpoints), _range_step=True,
             _on_unconfirmed=mark_conflict, _on_slot_observed=observe, _at_write=at_write,
-            _exclusive_exchange=animal is not None, _on_failed_submission=mark_conflict if animal is not None else None,
+            _exclusive_exchange=entity is not None, _on_failed_submission=mark_conflict if entity is not None else None,
         )
 
     def close(self) -> None:
