@@ -889,6 +889,56 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
             query("/execute as @e[type=cow, tag=Probe, tag=!Other] r", "r", ())
             query("/execute as @e[tag=!Probe] r", "r", ())
 
+    async def test_block_states_continue_advertised_ordinary_overloads(self):
+        packet = self.b.AvailableCommandsPacket
+        position, block_states, unsupported = 0x00100040, 0x00100054, 0x0010004A
+        block, mode = 0x00300000, 0x00300001
+        state_free = self.overload(position, block, mode, optional_from=2)
+        await self.join(packet(
+            enum_values=("minecraft:rail", "replace", "destroy", "keep"),
+            enums=[
+                packet.EnumData(name="Block", values=(0,)),
+                packet.EnumData(name="Mode", values=(1, 2, 3)),
+            ],
+            commands=[
+                packet.CommandData(name="setblock", alias_enum=-1, overloads=[
+                    self.overload(position, block, block_states, mode, optional_from=3), state_free,
+                ]),
+                packet.CommandData(name="modify", alias_enum=-1, overloads=[
+                    self.overload(position, block, block_states, mode),
+                ]),
+                packet.CommandData(name="check", alias_enum=-1, overloads=[
+                    self.overload(position, block, block_states, optional_from=2),
+                ]),
+                packet.CommandData(name="other", alias_enum=-1, overloads=[
+                    self.overload(position, block, unsupported, mode),
+                ]),
+            ],
+        ))
+
+        def query(text, active, expected):
+            with self.subTest(text=text):
+                sent = tuple(self.wire.sent)
+                self.assertEqual(self.bot.complete_command(text), expected)
+                self.assertEqual(self.bot.complete_command_with_span(text),
+                                 CommandCompletion(len(text) - len(active), len(text), expected))
+                self.assertEqual(tuple(self.wire.sent), sent)
+
+        stem = "/setblock 13 220 6 minecraft:rail"
+        states = '["rail_direction"=1]'
+        query(stem + " d", "d", ("destroy",))
+        query(f"{stem} {states} d", "d", ("destroy",))
+        query(f"{stem}{states}d", "d", ("destroy",))
+        query(f"{stem} [ ] ", "", ("replace", "destroy", "keep"))
+        query(stem + r' ["test:property"="a\" ] , b\\"]k', "k", ("keep",))
+        query(f"{stem} {states}", states, ())
+        query(f"{stem} {states} invent", "invent", ())
+        query(f"{stem} {states[:-1]} d", "d", ())
+        query(stem.replace("setblock", "modify") + f" {states} d", "d", ("destroy",))
+        query(stem.replace("setblock", "modify") + " d", "d", ())
+        query(stem.replace("setblock", "check") + f" {states} d", "d", ())
+        query(stem.replace("setblock", "other") + f" {states} d", "d", ())
+
     async def test_block_states_continue_only_the_advertised_native_execute_branch(self):
         packet = self.b.AvailableCommandsPacket
         values = ("if", "unless", "block", "minecraft:golden_rail", "run")

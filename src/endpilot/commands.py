@@ -477,7 +477,7 @@ def _consume_position(words: list[str], prefix: str, position: int, offset: int)
 
 
 def _completion_prefix(
-    params, hard_enums: tuple[tuple[str, ...], ...], soft_enum_count: int, *, use_roster: bool,
+    params, hard_enums: tuple[tuple[str, ...], ...], soft_enum_count: int, *, use_roster: bool, protocol_number: int,
 ) -> _CompletionPrefix:
     result = []
     for param in params:
@@ -485,6 +485,8 @@ def _completion_prefix(
             result.append(None)
         elif param.parse_symbol == _SELECTION_SYMBOL and use_roster:
             result.append("selection")
+        elif protocol_number == 2225 and param.parse_symbol == _BLOCK_STATES_SYMBOL:
+            result.append("block-states")
         elif (ref := _parameter_ref(param.parse_symbol, hard_enums, soft_enum_count)) is not None:
             result.append(ref)
         else:
@@ -573,7 +575,7 @@ def _chained_groups(packet, record, hard_enums, soft_enum_count: int) -> _Chaine
     return groups
 
 
-def _command_advertisement(packet) -> _CommandAdvertisement:
+def _command_advertisement(packet, protocol_number: int) -> _CommandAdvertisement:
     values = packet.enum_values
     hard_enums = tuple(
         tuple(dict.fromkeys(values[index] for index in enum.values if 0 <= index < len(values)))
@@ -606,7 +608,9 @@ def _command_advertisement(packet) -> _CommandAdvertisement:
             if overload.is_chaining:
                 continue
             params = overload.params
-            prefix = _completion_prefix(params, hard_enums, len(soft_enums), use_roster=record.name != "tell")
+            prefix = _completion_prefix(
+                params, hard_enums, len(soft_enums), use_roster=record.name != "tell", protocol_number=protocol_number,
+            )
             if not prefix:
                 continue
             prefixes.append(prefix)
@@ -817,7 +821,7 @@ class Commands:
         protocol = self.packets.protocol
         binding = protocol.binding
         if raw.packet_id == binding.AvailableCommandsPacket.ID:
-            self._advertisement = _command_advertisement(protocol.decode(raw))
+            self._advertisement = _command_advertisement(protocol.decode(raw), protocol.number)
         elif raw.packet_id == binding.UpdateSoftEnumPacket.ID:
             if self._advertisement is not None:
                 self._advertisement.update_soft_enum(protocol.decode(raw), binding.SoftEnumUpdateType)
