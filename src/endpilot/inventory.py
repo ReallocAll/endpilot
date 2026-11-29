@@ -1821,7 +1821,7 @@ class Inventory:
             self._set_offhand_slot(offhand_after)
             self._unconfirmed_swap_slots.discard(endpoints[1])
 
-    async def swap_cursor_with_inventory(self, window, slot: int, *, timeout: float = 15):
+    async def swap_cursor_with_inventory(self, window, slot: int, *, timeout: float = 15, _workstation_is_current=None):
         if type(slot) is not int or not 0 <= slot < _MAIN_INVENTORY_SIZE:
             raise ValueError("slot must be a main inventory slot within 0..35")
         if not isfinite(timeout) or timeout < 0:
@@ -1829,9 +1829,11 @@ class Inventory:
         workbench = (window is not None and window.container_type == "WORKBENCH"
                      and window.position is not None and window.entity_unique_id == -1)
         personal = window is not None and window.container_type == "INVENTORY" and self._cursor_window is window
-        if self.packets.protocol.number != 2225 or not (workbench or personal):
-            raise RuntimeError("open an observed protocol 2225 workbench or personal inventory before swapping the cursor")
-        return await self._swap_cursor_with_slot(window, slot, timeout=timeout)
+        workstation = _workstation_is_current is not None and _workstation_is_current()
+        if self.packets.protocol.number != 2225 or not (workbench or personal or workstation):
+            raise RuntimeError("open an observed protocol 2225 workbench, personal inventory or supported survival "
+                               "workstation before swapping the cursor")
+        return await self._swap_cursor_with_slot(window, slot, timeout=timeout, window_check=_workstation_is_current)
 
     async def _swap_cursor_with_slot(self, window, slot: int, *, timeout: float, containers=None, crafting=None,
                                      armor=False, offhand=False, window_check=None, deadline=None, allow_same_item=False,
@@ -1867,6 +1869,7 @@ class Inventory:
             width = containers._ordinary_chest_width(window)
             peer_endpoint = containers._block_transfer_endpoint(slot)
             known_peer = containers._known_container_cursor_slot
+        main_peer = peer_domains == _PLAYER_CONTAINERS
 
         def window_is_current():
             return self._cursor_window is window and (window_check is None or window_check()) and (containers is None or (
@@ -1908,6 +1911,7 @@ class Inventory:
             strings_to_filter=[], strings_to_filter_origin=b.TextProcessingEventOrigin.UNKNOWN,
         )
         observations = {}
+        original_window_main_report = None
         conflicted = False
 
         def at_write():
@@ -1932,32 +1936,45 @@ class Inventory:
             conflicted = True
 
         def observe(endpoint, item):
+            nonlocal original_window_main_report
+            if main_peer and endpoint == peer_endpoint and self._cursor_window is window:
+                original_window_main_report = self._slots.get(slot)
             if cursor_scope_is_current() or (offhand and endpoint == peer_endpoint):
                 snapshot = _stack_snapshot(item)
                 if endpoint in observations and observations[endpoint] != snapshot:
                     mark_conflict()
                 observations[endpoint] = snapshot
 
-        def matching_receipts(response):
+        def confirms_snapshot(receipt, snapshot):
+            return (receipt is not None and receipt.amount == snapshot.count and receipt.item_stack_net_id is not None
+                    and int(receipt.item_stack_net_id.raw_id) == snapshot.net_id)
+
+        def matching_receipts(response, peer_receipt):
             if containers is not None or crafting is not None or armor or offhand:
                 groups = response.containers or ()
                 if len(groups) != 2 or any(len(group.slots) != 1 for group in groups):
                     return None
-            # A main-inventory alias can make the receipt ambiguous without confirming the requested domain.
-            receipts = (_exchange_receipt(response, (_CURSOR_CONTAINER,), 0),
-                        _exchange_receipt(response, peer_domains, peer_index, required_name=peer_domains[0]))
+            receipts = (_exchange_receipt(response, (_CURSOR_CONTAINER,), 0), peer_receipt)
             for opposite, snapshot, receipt in zip(originals[::-1], snapshots[::-1], receipts, strict=True):
-                if (_stack_snapshot(opposite) != snapshot or receipt is None
-                        or receipt.amount != snapshot.count or receipt.item_stack_net_id is None
-                        or int(receipt.item_stack_net_id.raw_id) != snapshot.net_id):
+                if _stack_snapshot(opposite) != snapshot or not confirms_snapshot(receipt, snapshot):
                     return None
             return receipts
 
         def apply_pair(response):
             current_window = cursor_scope_is_current()
-            if response.result.name != "SUCCESS" or (not current_window and not offhand):
+            if response.result.name != "SUCCESS" or (not current_window and not (offhand or main_peer)):
                 return
-            receipts = matching_receipts(response)
+            # A main-inventory alias can make the receipt ambiguous without confirming the requested domain.
+            peer_receipt = _exchange_receipt(response, peer_domains, peer_index, required_name=peer_domains[0])
+            # The physical main slot can retain a repeated report after the cursor window closes.
+            # A fresh full descriptor, including an identical re-report, replaces that report object.
+            if (original_window_main_report is not None and self._slots.get(slot) is original_window_main_report
+                    and _stack_snapshot(original_window_main_report) == snapshots[1]
+                    and confirms_snapshot(peer_receipt, snapshots[0])):
+                self._invalidate_cursor_peer(peer_endpoint, crafting)
+            if not current_window and not offhand:
+                return
+            receipts = matching_receipts(response, peer_receipt)
             if offhand and (receipts is None or not current_window):
                 offhand_after = None if receipts is None else _response_item(b, originals[0], originals[0], receipts[1])
                 self._settle_offhand_click_without_pair(
@@ -2017,8 +2034,7 @@ class Inventory:
                 containers._notify_slot_changes(window, before)
 
         def disproves_cursor(receipt):
-            return (receipt.amount == snapshots[1].count and receipt.item_stack_net_id is not None
-                    and int(receipt.item_stack_net_id.raw_id) == snapshots[1].net_id)
+            return confirms_snapshot(receipt, snapshots[1])
 
         def apply(response):
             self._settle_cursor_verdict(window, snapshots[0], response, apply_pair, disproves_cursor)

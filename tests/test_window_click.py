@@ -109,6 +109,281 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
         self.emit(self.b.ItemRegistryPacket(items=[self.b.ItemData(id=IRON_INGOT, name=name)]))
         self.assertEqual(self.bot.item_registry.name_for_id(IRON_INGOT), name)
 
+    def seed_workstation_swap(self, kind, *, observe_main=True):
+        if kind == "brew":
+            self.open_brewing_stand(self.stack(NETHER_WART, 2, 30))
+        else:
+            self.open_furnace(self.stack(IRON_INGOT, 5, 30), window_type="BLAST_FURNACE",
+                              block="minecraft:blast_furnace")
+        self.cursor(ranges.PAPER, 3, 6, user_data=named("Cursor paper"))
+        if observe_main:
+            self.player_slot(13, self.stack(ranges.STICK, 7, 9, user_data=named("Main sticks")))
+            self.player_slot(35, self.stack(ranges.DIAMOND, 4, 12))
+
+    async def assert_workstation_swap_needs_observation(self, entry, pending):
+        blocked = self.start(entry(13))
+        async with asyncio.timeout(1):
+            while not blocked.done() and pending.empty():
+                await asyncio.sleep(0)
+        if not pending.empty():
+            stale = pending.get_nowait()
+            action, = stale.actions
+            self.reply(stale, verdict="ERROR")
+            await blocked
+            self.fail(f"a disproved slot report allowed {self.address(action.source)} to {self.address(action.destination)}")
+        with self.assertRaisesRegex(RuntimeError, "observed"):
+            await blocked
+
+    async def test_attached_inventory_swaps_different_types_with_either_public_entry(self):
+        pending = self.hold_requests()
+        for kind in ("brew", "blast"):
+            with self.subTest(kind=kind):
+                self.seed_workstation_swap(kind)
+                window = self.bot.open_window
+                station, main = self.bot.container_slots, self.bot.inventory_slots
+                cursor = self.bot._inventory._cursor_item
+                peer = main[13]
+                offset = len(self.outgoing())
+                with self.assertRaisesRegex(ValueError, "requires compatible stacks"):
+                    await self.bot.click_window_slot(13, button="right")
+                self.player_slot(12, self.stack(ranges.PAPER, 1, 8, user_data=named("Other paper")))
+                with self.assertRaisesRegex(ValueError, "requires compatible stacks"):
+                    await self.bot.click_window_slot(12)
+                with self.assertRaisesRegex(ValueError, "different item types"):
+                    await self.bot.swap_cursor_with_inventory(12)
+                self.assertEqual(len(self.outgoing()), offset)
+
+                for entry, before, after in (
+                    (self.bot.click_window_slot, (cursor, peer), (peer, cursor)),
+                    (self.bot.swap_cursor_with_inventory, (peer, cursor), (cursor, peer)),
+                ):
+                    swapping = self.start(entry(13))
+                    request = await asyncio.wait_for(pending.get(), 1)
+                    action, = request.actions
+                    self.assertIsInstance(action, self.b.ItemStackRequestCereal.SwapActionData)
+                    self.assertEqual(self.address(action.source), (CURSOR, 0, before[0].net_id_variant))
+                    self.assertEqual(self.address(action.destination), (ranges.PLAYER, 13, before[1].net_id_variant))
+                    self.reply(request, [(CURSOR, 0, after[0].stack_size, after[0].net_id_variant),
+                                         (ranges.PLAYER, 13, after[1].stack_size, after[1].net_id_variant)])
+                    verdict = await swapping
+                    self.assertEqual((verdict.result.name, verdict.client_request_id.raw_id),
+                                     ("SUCCESS", request.client_request_id.raw_id))
+                    self.assertEqual(self.bot._inventory._cursor_item, after[0])
+                    self.assertEqual(self.bot.inventory_slots[13], after[1])
+                    self.assertIs(self.bot.inventory_slots[35], main[35])
+                    self.assertEqual(self.bot.container_slots, station)
+                    self.assertIs(self.bot.open_window, window)
+
+    async def test_attached_inventory_swap_requires_layout_and_rechecks_generations_at_write(self):
+        for kind, entry in (("brew", self.bot.click_window_slot), ("blast", self.bot.swap_cursor_with_inventory)):
+            with self.subTest(kind=kind):
+                self.seed_workstation_swap(kind)
+                width = len(self.bot.container_slots)
+                self.content(width=width - 1, name="ANVIL_INPUT_CONTAINER")
+                with self.assertRaisesRegex(RuntimeError, "before clicking|supported survival"):
+                    await entry(13)
+                self.assertEqual(self.outgoing(), [])
+
+                for invalidation in ("mode", "layout"):
+                    with self.subTest(invalidation=invalidation):
+                        self.seed_workstation_swap(kind)
+                        window = self.bot.open_window
+                        entered, release = asyncio.Event(), asyncio.Event()
+                        send = self.bot.packets.send
+
+                        async def pause(packet, **kwargs):
+                            if isinstance(packet, self.b.ItemStackRequestPacket):
+                                entered.set()
+                                await release.wait()
+                            return await send(packet, **kwargs)
+
+                        with patch.object(self.bot.packets, "send", pause):
+                            swapping = self.start(entry(13))
+                            await asyncio.wait_for(entered.wait(), 1)
+                            if invalidation == "mode":
+                                self.game_mode("CREATIVE")
+                                self.game_mode("SURVIVAL")
+                            else:
+                                self.content(width=width - 1, name="ANVIL_INPUT_CONTAINER")
+                                self.content(width=width, name="ANVIL_INPUT_CONTAINER")
+                            self.assertIs(self.bot.open_window, window)
+                            release.set()
+                            with self.assertRaisesRegex(RuntimeError, "window changed before submission"):
+                                await swapping
+                        self.assertEqual(self.outgoing(), [])
+
+    async def test_attached_inventory_swap_preserves_newer_observations_and_pending_endpoints(self):
+        pending = self.hold_requests()
+        for kind, entry in (("brew", self.bot.swap_cursor_with_inventory), ("blast", self.bot.click_window_slot)):
+            for receipt in ("single", "newer", "reopened"):
+                with self.subTest(kind=kind, receipt=receipt):
+                    self.seed_workstation_swap(kind)
+                    window = self.bot.open_window
+                    offset = len(self.outgoing())
+                    swapping = self.start(entry(13))
+                    request = await asyncio.wait_for(pending.get(), 1)
+                    with self.assertRaisesRegex(RuntimeError, "unsettled"):
+                        await self.bot.click_window_slot(13)
+                    with self.assertRaisesRegex(RuntimeError, "unsettled"):
+                        await self.bot.swap_cursor_with_inventory(13)
+                    offered = [(CURSOR, 0, 7, 9), (ranges.PLAYER, 13, 3, 6)]
+                    if receipt == "single":
+                        offered.pop()
+                    elif receipt == "reopened":
+                        self.emit(self.b.ContainerClosePacket(container_id=window.container_id,
+                                                             container_type=self.b.ContainerType[window.container_type],
+                                                             server_initiated_close=True))
+                        self.seed_workstation_swap(kind)
+                        self.assertIsNot(self.bot.open_window, window)
+                        self.assertEqual(self.bot.open_window.container_id, window.container_id)
+                    if receipt != "single":
+                        self.cursor(ranges.DIAMOND, 2, 31)
+                        self.player_slot(13, self.stack(ranges.SNOWBALL, 3, 6))
+                    current_cursor = self.bot._inventory._cursor_item
+                    current_peer = self.bot.inventory_slots[13]
+                    self.reply(request, offered)
+                    self.assertEqual((await swapping).result.name, "SUCCESS")
+                    self.assertIs(self.bot._inventory._cursor_item, current_cursor)
+                    self.assertIs(self.bot.inventory_slots[13], current_peer)
+                    if receipt == "single":
+                        self.assertIsNone(current_cursor)
+                        self.cursor(ranges.PAPER, 3, 6, user_data=named("Cursor paper"))
+                        with self.assertRaisesRegex(RuntimeError, "observed"):
+                            await entry(13)
+                    self.assertEqual(len(self.outgoing()), offset + 1)
+
+    async def test_attached_inventory_partial_swap_retires_only_the_disproved_repeat(self):
+        pending = self.hold_requests()
+        for kind, entry in (("brew", self.bot.click_window_slot), ("blast", self.bot.swap_cursor_with_inventory)):
+            for corrected in ("main", "cursor"):
+                with self.subTest(kind=kind, corrected=corrected):
+                    self.seed_workstation_swap(kind)
+                    offset = len(self.outgoing())
+                    first = self.start(entry(13))
+                    request = await asyncio.wait_for(pending.get(), 1)
+                    self.cursor(ranges.PAPER, 3, 6, user_data=named("Cursor paper"))
+                    self.player_slot(13, self.stack(ranges.STICK, 7, 9, user_data=named("Main sticks")))
+                    repeated_main = self.bot.inventory_slots[13]
+                    correction = (ranges.PLAYER, 13, 3, 6) if corrected == "main" else (CURSOR, 0, 7, 9)
+                    self.reply(request, [correction])
+                    verdict = await first
+                    self.assertEqual((verdict.result.name, verdict.client_request_id.raw_id),
+                                     ("SUCCESS", request.client_request_id.raw_id))
+                    self.assertIs(self.bot.inventory_slots[13], repeated_main)
+
+                    if corrected == "main":
+                        self.cursor(ranges.DIAMOND, 2, 31)
+                    else:
+                        self.assertIsNone(self.bot._inventory._cursor_item)
+                        self.player_slot(13, self.stack(ranges.DIAMOND, 2, 31))
+                    await self.assert_workstation_swap_needs_observation(entry, pending)
+                    self.assertEqual(len(self.outgoing()), offset + 1)
+
+                    if corrected == "main":
+                        self.player_slot(13, self.stack(ranges.PAPER, 3, 6, user_data=named("Cursor paper")))
+                        source, destination = 31, 6
+                    else:
+                        self.cursor(ranges.STICK, 7, 9, user_data=named("Main sticks"))
+                        source, destination = 9, 31
+                    retry = self.start(entry(13))
+                    outgoing = await asyncio.wait_for(pending.get(), 1)
+                    action, = outgoing.actions
+                    self.assertEqual(self.address(action.source), (CURSOR, 0, source))
+                    self.assertEqual(self.address(action.destination), (ranges.PLAYER, 13, destination))
+                    self.reply(outgoing, verdict="ERROR")
+                    self.assertEqual((await retry).result.name, "ERROR")
+
+    async def test_attached_inventory_partial_swap_preserves_a_new_report_or_window(self):
+        pending = self.hold_requests()
+        for kind, entry in (("brew", self.bot.click_window_slot), ("blast", self.bot.swap_cursor_with_inventory)):
+            for reopened in (False, True):
+                with self.subTest(kind=kind, reopened=reopened):
+                    self.seed_workstation_swap(kind)
+                    window = self.bot.open_window
+                    first = self.start(entry(13))
+                    request = await asyncio.wait_for(pending.get(), 1)
+                    if reopened:
+                        self.emit(self.b.ContainerClosePacket(container_id=window.container_id,
+                                                             container_type=self.b.ContainerType[window.container_type],
+                                                             server_initiated_close=True))
+                        self.seed_workstation_swap(kind)
+                        self.assertIsNot(self.bot.open_window, window)
+                        self.assertEqual(self.bot.open_window.container_id, window.container_id)
+                    else:
+                        self.player_slot(13, self.stack(ranges.STICK, 7, 9, user_data=named("Updated sticks")))
+                    latest = self.bot.inventory_slots[13]
+                    self.cursor(ranges.DIAMOND, 2, 31)
+                    cursor = self.bot._inventory._cursor_item
+                    self.reply(request, [(ranges.PLAYER, 13, 3, 6)])
+                    self.assertEqual((await first).result.name, "SUCCESS")
+                    self.assertIs(self.bot.inventory_slots[13], latest)
+                    self.assertIs(self.bot._inventory._cursor_item, cursor)
+                    retry = self.start(entry(13))
+                    outgoing = await asyncio.wait_for(pending.get(), 1)
+                    action, = outgoing.actions
+                    self.assertEqual(self.address(action.source), (CURSOR, 0, 31))
+                    self.assertEqual(self.address(action.destination), (ranges.PLAYER, 13, 9))
+                    self.reply(outgoing, [(CURSOR, 0, 7, 9), (ranges.PLAYER, 13, 2, 31)])
+                    self.assertEqual((await retry).result.name, "SUCCESS")
+                    self.assertEqual(self.bot._inventory._cursor_item, latest)
+
+    async def test_late_workstation_swap_distinguishes_carried_and_reobserved_main_slot(self):
+        pending = self.hold_requests()
+        for kind, entry in (("brew", self.bot.click_window_slot), ("blast", self.bot.swap_cursor_with_inventory)):
+            for report in ("carried", "slot", "content"):
+                for corrected in ("main", "cursor", "both"):
+                    with self.subTest(kind=kind, report=report, corrected=corrected):
+                        self.seed_workstation_swap(kind)
+                        old_window = self.bot.open_window
+                        offset = len(self.outgoing())
+                        first = self.start(entry(13))
+                        request = await asyncio.wait_for(pending.get(), 1)
+                        repeat = self.stack(ranges.STICK, 7, 9, user_data=named("Main sticks"))
+                        self.player_slot(13, repeat)
+                        old_report = self.bot.inventory_slots[13]
+                        self.emit(self.b.ContainerClosePacket(container_id=old_window.container_id,
+                                                             container_type=self.b.ContainerType[old_window.container_type],
+                                                             server_initiated_close=True))
+                        self.seed_workstation_swap(kind, observe_main=False)
+                        self.assertIsNot(self.bot.open_window, old_window)
+                        self.assertEqual(self.bot.open_window.container_id, old_window.container_id)
+                        self.assertIs(self.bot.inventory_slots[13], old_report)
+                        if report == "slot":
+                            self.player_slot(13, repeat)
+                        elif report == "content":
+                            main = [self.stack() for _ in range(36)]
+                            main[13] = repeat
+                            self.content(*main, width=36, inventory_id=0, name="ANVIL_INPUT_CONTAINER")
+                        latest = self.bot.inventory_slots[13]
+                        self.assertEqual(latest, old_report)
+                        if report != "carried":
+                            self.assertIsNot(latest, old_report)
+                        self.cursor(ranges.DIAMOND, 2, 31)
+                        cursor = self.bot._inventory._cursor_item
+                        corrections = []
+                        if corrected != "cursor":
+                            corrections.append((ranges.PLAYER, 13, 3, 6))
+                        if corrected != "main":
+                            corrections.append((CURSOR, 0, 7, 9))
+                        self.reply(request, corrections)
+                        verdict = await first
+                        self.assertEqual((verdict.result.name, verdict.client_request_id.raw_id),
+                                         ("SUCCESS", request.client_request_id.raw_id))
+                        self.assertIs(self.bot.inventory_slots[13], latest)
+                        self.assertIs(self.bot._inventory._cursor_item, cursor)
+
+                        if report == "carried" and corrected != "cursor":
+                            await self.assert_workstation_swap_needs_observation(entry, pending)
+                            self.assertEqual(len(self.outgoing()), offset + 1)
+                            self.player_slot(13, repeat)
+                        retry = self.start(entry(13))
+                        outgoing = await asyncio.wait_for(pending.get(), 1)
+                        action, = outgoing.actions
+                        self.assertEqual(self.address(action.source), (CURSOR, 0, 31))
+                        self.assertEqual(self.address(action.destination), (ranges.PLAYER, 13, 9))
+                        self.reply(outgoing, [(CURSOR, 0, 7, 9), (ranges.PLAYER, 13, 2, 31)])
+                        self.assertEqual((await retry).result.name, "SUCCESS")
+
     async def test_drop_cursor_one_then_whole_uses_the_confirmed_remainder(self):
         pending = self.hold_requests()
         self.game_mode("SURVIVAL")
@@ -702,10 +977,11 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await returning(range(11, 14))).stop_reason, "unobserved")
         self.cursor(IRON_INGOT, 4, 6)
         for method, argument in ((self.bot.take_container_to_cursor, 1),
-                                 (self.bot.return_cursor_to_container, range(1, 2)),
-                                 (self.bot.swap_cursor_with_inventory, 12)):
+                                 (self.bot.return_cursor_to_container, range(1, 2))):
             with self.subTest(action=method.__name__), self.assertRaises(RuntimeError):
                 await method(argument)
+        with self.assertRaisesRegex(ValueError, "different item types"):
+            await self.bot.swap_cursor_with_inventory(12)
         self.assertEqual(self.outgoing(), [])
 
     async def test_workstation_main_slot_clicks_and_cursor_methods_share_main_domains(self):
@@ -747,9 +1023,8 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(self.bot.inventory_slots[index].stack_size, main[0])
                     self.assertEqual(self.bot.container_slots, box)
                 before = len(self.outgoing())
-                for button in ("left", "right"):
-                    with self.assertRaisesRegex(ValueError, "compatible stacks"):
-                        await self.bot.click_window_slot(15, button=button)
+                with self.assertRaisesRegex(ValueError, "compatible stacks"):
+                    await self.bot.click_window_slot(15, button="right")
                 self.assertEqual(len(self.outgoing()), before)
                 self.assertEqual(self.bot.last_cursor_observation.count, 4)
 

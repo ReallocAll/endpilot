@@ -285,8 +285,9 @@ an open protocol 2225 personal inventory, crafting table or ordinary chest.
 Use `button="right"` for a right-click. In a current ordinary brewing stand,
 furnace, smoker or blast furnace in protocol 2225 survival, main inventory
 clicks take or place a stack with the left button and take half rounded up or
-place one with the right button. Placement needs an empty slot or a compatible
-stack. In an observed single or paired double
+place one with the right button. Left-click also swaps different occupied item
+types between the main slot and cursor. Placement needs an empty slot or a
+compatible stack. In an observed single or paired double
 chest, pass `area="container"` to click a chest slot. The chest layout and
 both participating slots need current server observations.
 
@@ -401,11 +402,12 @@ fresh observations are needed.
 
 ### Swap a cursor stack with main inventory
 
-With an observed protocol 2225 crafting table or personal inventory window open, call
-`await bot.swap_cursor_with_inventory(11)` in Python or an MCP script to
-swap the whole cursor stack with main inventory slot 11. Both slots must have
-confirmed, occupied stacks of different item types with distinct stack
-network IDs.
+With an observed protocol 2225 crafting table or personal inventory window open,
+call `await bot.swap_cursor_with_inventory(11)` in Python or an MCP script to
+swap the whole cursor stack with main inventory slot 11. In survival, this also
+works with a current ordinary brewing stand, furnace, smoker or blast furnace
+after all workstation slots have been observed. Both slots must have confirmed,
+occupied stacks of different item types with distinct stack network IDs.
 
 The call returns the matching BDS item-stack verdict. The SDK updates the
 two descriptions when both corrections confirm the exchanged quantities and

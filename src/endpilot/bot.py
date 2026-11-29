@@ -88,7 +88,9 @@ from .player_state import (
 )
 from .qa import PacketTimeline
 from .qa_terrain import _TerrainObserver
-from .range_transfer import RangeTransferResult, _click_window_slot, _drop_cursor_item, _transfer_cursor
+from .range_transfer import (
+    RangeTransferResult, _click_window_slot, _drop_cursor_item, _is_survival_cursor_workstation, _transfer_cursor,
+)
 from .recipes import Recipe, RecipeDeltaPlan, Recipes
 from .recoverable_error import RecoverableError
 from .resource_packs import PackDecisionHandler, ResourcePackIndex
@@ -2971,7 +2973,7 @@ class Bot:
 
         In protocol 2225 survival, main inventory also works in a current ordinary
         brewing stand, furnace, smoker or blast furnace with a complete slot layout.
-        In those windows, placement requires an empty slot or a compatible stack.
+        Left-click can swap occupied main-inventory and cursor stacks of different item types.
 
         Crafting uses native slots 28–31 in a survival inventory window or
         slots 32–40 at a workbench in survival. Armor uses slots 0–3 (head,
@@ -2984,14 +2986,28 @@ class Bot:
         return await _click_window_slot(self, slot, area=area, button=button, timeout=timeout)
 
     async def swap_cursor_with_inventory(self, slot: int, *, timeout: float = 15):
-        """Swap different occupied cursor and main-inventory stacks in a workbench or personal window.
+        """Swap different occupied cursor and main-inventory stacks in a supported window.
 
+        Use a workbench, a personal inventory or a current ordinary brewing stand,
+        furnace, smoker or blast furnace with a complete layout in survival.
         Return the matching BDS item-stack verdict. Both endpoint corrections
         must corroborate the exchange before it updates the slot descriptions.
         """
-        if self._inventory is None:
+        inventory, containers, window = self._inventory, self._containers, self.open_window
+        if inventory is None:
             raise RuntimeError("player has not joined")
-        return await self._inventory.swap_cursor_with_inventory(self.open_window, slot, timeout=timeout)
+        workstation_is_current = None
+        if _is_survival_cursor_workstation(self, window):
+            layout = containers._layout_token
+            mode_generation = inventory._game_mode_generation()
+
+            def workstation_is_current():
+                return (containers._layout_token is layout and inventory._game_mode_generation() is mode_generation
+                        and _is_survival_cursor_workstation(self, window))
+
+        return await inventory.swap_cursor_with_inventory(
+            window, slot, timeout=timeout, _workstation_is_current=workstation_is_current,
+        )
 
     async def swap_cursor_with_container(self, slot: int, *, timeout: float = 15):
         """Swap different occupied stacks on the cursor and in an observed ordinary chest slot.
