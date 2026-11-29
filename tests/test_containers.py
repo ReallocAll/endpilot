@@ -3143,10 +3143,10 @@ class EntityContainerTests(unittest.IsolatedAsyncioTestCase):
     async def test_barrel_address_stays_with_the_open_window_and_its_late_receipt(self):
         await self.deliver(self.block("minecraft:barrel"), self.opened(-1), self.contents())
         barrel = self.bot.open_window
-        await self.deliver(self.block("minecraft:chest"))
         taking, request = await self.submit_stack(self.bot.take_from_container(0, 3))
         self.assertEqual(int(request.actions[0].source.full_container_name.name), 58)
 
+        await self.deliver(self.block("minecraft:chest"))
         await self.deliver(self.closed(server=True), self.opened(-1), self.contents())
         self.assertIsNot(self.bot.open_window, barrel)
         self.assertEqual(self.bot.open_window.container_id, barrel.container_id)
