@@ -553,6 +553,121 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
         await self.apply(b.RemoveActorPacket(entity_id=103))
         self.assertIsNone(estimate())
 
+    def remote_player(self, *, entity_id=102):
+        b = self.b
+        player = UUID(int=entity_id)
+        body = b.SynchedActorData.CopyableDataList(data=[
+            *self.metadata(remote=True).data, b.DataItemEntry(id=38, payload=b.DataItemFloatPayload(value=1.0)),
+        ])
+        return (
+            b.PlayerListPacket(entries=[b.PlayerListPacket.AddEntry(
+                action=b.PlayerListPacketType.ADD, uuid=player, id=entity_id, name="Target",
+            )]),
+            b.AddPlayerPacket(runtime_id=2, uuid=player, name="Target", player_game_type=b.GameType.SURVIVAL,
+                              pos=b.Vec3(x=12.375, y=220, z=9.25), unpack=body,
+                              abilities_data=b.SerializedAbilitiesData(target_player=entity_id)),
+        )
+
+    async def test_tnt_remote_player_requires_current_grounded_player_and_terrain(self):
+        b = self.b
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            await self.join(server_version="1.26.66", feet=False)
+        center = (7.375, 220, 9.25)
+        source = self.tnt(center, runtime_id=3, unique_id=103)
+        listed, player = self.remote_player()
+        move = self.move()
+        move.player_id = 2
+
+        def estimate():
+            return self.estimate_tnt(3, target_runtime_id=2)
+
+        await self.apply(*self.mob_stage(), source, listed, move)
+        self.assertIsNone(estimate())
+        await self.apply(player)
+        self.assertIsNone(estimate())
+        self.assertEqual(self.estimate(center, 4, target_runtime_id=2, raw=True), 15.4375)
+        await self.apply(move)
+        expected = TntDamageEstimate(center, 15.4375)
+        self.assertEqual(estimate(), expected)
+
+        await self.apply(*self.equipment(), b.MobArmorEquipmentPacket(runtime_id=2, torso=self.stack(50)),
+                         self.attributes(actor=2, health=4, absorption=1))
+        self.assertEqual(estimate(), expected)
+        self.assertIsNone(self.estimate(center, 4, target_runtime_id=2))
+
+        move.on_ground = False
+        await self.apply(move)
+        self.assertIsNone(estimate())
+        move.on_ground = True
+        await self.apply(move)
+        self.assertEqual(estimate(), expected)
+        await self.apply(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(
+            runtime_id=2, new_position_x=12.375, is_on_ground=True, force_move=True,
+        )))
+        self.assertIsNone(estimate())
+        await self.apply(move)
+        self.assertEqual(estimate(), expected)
+
+        await self.apply(self.terrain())
+        self.assertEqual(self.estimate(center, 4, target_runtime_id=2, raw=True), expected.base_damage)
+        self.assertIsNone(estimate())
+        await self.apply(*self.mob_stage())
+        self.assertEqual(estimate(), expected)
+        await self.apply(b.RemoveActorPacket(entity_id=102), move)
+        self.assertIsNone(estimate())
+        listed, player = self.remote_player(entity_id=202)
+        await self.apply(player)
+        self.assertIsNone(estimate())
+        await self.apply(b.UpdatePlayerGameTypePacket(target_player=202, player_game_type=b.GameType.CREATIVE),
+                         listed, move)
+        self.assertIsNone(estimate())
+        await self.apply(b.UpdatePlayerGameTypePacket(target_player=202, player_game_type=b.GameType.SURVIVAL))
+        self.assertEqual(estimate(), expected)
+        await self.apply(b.RemoveActorPacket(entity_id=103))
+        self.assertIsNone(estimate())
+
+    async def test_tnt_remote_player_requires_verified_vanilla_survival_context(self):
+        b = self.b
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            await self.join(server_version="1.26.66", feet=False)
+        center = (7.375, 220, 9.25)
+        source = self.tnt(center, runtime_id=3, unique_id=103)
+        move = self.move()
+        move.player_id = 2
+        listed, player = self.remote_player()
+        player.player_game_type = b.GameType.DEFAULT
+
+        def estimate():
+            return self.estimate_tnt(3, target_runtime_id=2)
+
+        await self.apply(*self.mob_stage(), listed, player, move, source)
+        self.assertIsNotNone(estimate())
+        await self.apply(b.SetDefaultGameTypePacket(default_game_type=b.GameType.CREATIVE))
+        self.assertIsNone(estimate())
+        await self.apply(b.UpdatePlayerGameTypePacket(target_player=102, player_game_type=b.GameType.SURVIVAL))
+        self.assertIsNotNone(estimate())
+        await self.apply(b.UpdatePlayerGameTypePacket(target_player=102, player_game_type=b.GameType.DEFAULT))
+        self.assertIsNone(estimate())
+        await self.apply(b.SetDefaultGameTypePacket(default_game_type=b.GameType.SURVIVAL))
+        self.assertIsNotNone(estimate())
+        await self.apply(b.UpdatePlayerGameTypePacket(target_player=102, player_game_type=b.GameType.UNDEFINED))
+        self.assertIsNone(estimate())
+
+        await self.apply(b.UpdatePlayerGameTypePacket(target_player=102, player_game_type=b.GameType.CREATIVE))
+        self.assertIsNone(estimate())
+        self.assertEqual(self.estimate(center, 4, target_runtime_id=2, raw=True), 15.4375)
+        await self.apply(b.UpdatePlayerGameTypePacket(target_player=102, player_game_type=b.GameType.SURVIVAL),
+                         move, b.SetDifficultyPacket(difficulty=b.Difficulty.HARD))
+        self.assertIsNone(estimate())
+        await self.apply(b.SetDifficultyPacket(difficulty=b.Difficulty.NORMAL))
+        self.assertIsNotNone(estimate())
+
+        await self.apply(b.ChangeDimensionPacket(dimension_id=1))
+        self.assertIsNone(estimate())
+        await self.apply(b.PlayerActionPacket(runtime_id=1, action=b.PlayerActionType.CHANGE_DIMENSION_ACK),
+                         *self.mob_stage(1), *self.remote_player(), move, source)
+        self.assertIsNone(estimate())
+
     async def test_tnt_requires_current_standing_geometry_and_relevant_terrain(self):
         b = self.b
         await self.join()

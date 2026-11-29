@@ -6,7 +6,10 @@ from typing import TYPE_CHECKING
 
 from ._game_hp_armor import damage_after_armor, vanilla_armor_values
 from .block_raycast import _UNIT_BOX
-from .entities import _COW, _PIG, _SHEEP, _STANDING_CURSOR_SIZES, _idle_ground_cursor_velocity, _player_flag
+from .creative_inventory import _effective_game_mode
+from .entities import (
+    _COW, _PIG, _PLAYER, _SHEEP, _STANDING_CURSOR_SIZES, _cursor_pose, _idle_ground_cursor_velocity, _player_flag,
+)
 from .explosion_damage import _COLLISION_LIMITS, _estimate_game_base_damage, _float32
 from .item_user_data import read_item_user_data
 
@@ -17,6 +20,7 @@ if TYPE_CHECKING:
 # The standing position on the wire includes the player Y reference and its epsilon.
 _STANDING_Y_OFFSET = 1.62001
 _TNT_STRENGTH = 4.0
+_STANDING_PLAYER_SIZE = (_float32(0.6), _float32(1.8))
 _IRON_GOLEM = "minecraft:iron_golem"
 _RAW_MOB_RADIUS_RANGE = (0.25, 2.0)
 _IRON_GOLEM_RADIUS_RANGE = (0.75, 2.0)
@@ -48,8 +52,8 @@ def _local_target(movement, state, binding):
     return _standing_feet(movement.position), state._collision_size
 
 
-def _remote_target(entities, state, binding):
-    if state is None or state.actor_type != "minecraft:player" or entities._actor_instance(state.runtime_id) is None:
+def _remote_target(entities, state, binding, *, require_grounded_move=False):
+    if state is None or state.actor_type != _PLAYER or entities._actor_instance(state.runtime_id) is None:
         return None
     runtime_id = state.runtime_id
     feet, standing = entities._cursor_feet(state, binding)
@@ -59,8 +63,15 @@ def _remote_target(entities, state, binding):
     body = entities._cursor_bodies.get(runtime_id)
     if body is None or None in body.size or _player_flag(view.flags, binding.ActorFlags.SNEAKING):
         return None
-    # AddPlayer announces feet directly. MovePlayer includes the standing Y reference.
-    return (feet if feet == state.position else _standing_feet(state.position)), body.size
+    # AddPlayer announces feet directly but has no on-ground bit. For a MovePlayer
+    # anchor, _cursor_feet already requires a grounded ordinary move.
+    from_spawn = feet == state.position
+    if require_grounded_move and (
+        from_spawn or body.size != _STANDING_PLAYER_SIZE or body.scale != 1.0
+        or not _cursor_pose(body, binding, standing=True)
+    ):
+        return None
+    return (feet if from_spawn else _standing_feet(state.position)), body.size
 
 
 def _armor_totals(inventory, registry, *, enchantment_type=None):
@@ -135,6 +146,18 @@ def _base_damage(target, blocks, center, radius, *, distance_offset=0.0):
                                       distance_offset=distance_offset)
 
 
+def _verified_normal_overworld(bot, session):
+    return (session.reported_server_version == "1.26.66" and not session.has_custom_blocks
+            and bot._blocks.dimension_id == 0
+            and bot.world_difficulty == int(bot.protocol.binding.Difficulty.NORMAL))
+
+
+def _has_standing_support(blocks, feet):
+    x, y, z = feet
+    return (all(map(isfinite, feet)) and floor(y) == y
+            and blocks._explosion_collision_at((floor(x), int(y) - 1, floor(z))) == (_UNIT_BOX,))
+
+
 def _raw_mob_damage(bot, session, state, center, radius):
     min_radius, max_radius = _IRON_GOLEM_RADIUS_RANGE if state.actor_type == _IRON_GOLEM else _RAW_MOB_RADIUS_RANGE
     if not min_radius <= radius <= max_radius:
@@ -145,8 +168,7 @@ def _raw_mob_damage(bot, session, state, center, radius):
 def _standing_mob_base_damage(bot, session, state, center, radius):
     blocks, binding = bot._blocks, bot.protocol.binding
     actor_type = state.actor_type
-    if (session.reported_server_version != "1.26.66" or session.has_custom_blocks
-            or blocks.dimension_id != 0 or bot.world_difficulty != int(binding.Difficulty.NORMAL)):
+    if not _verified_normal_overworld(bot, session):
         return None
     entities = bot._entities
     if entities._is_local_actor(state):
@@ -174,10 +196,24 @@ def _standing_mob_base_damage(bot, session, state, center, radius):
                for item in state.attributes):
         return None
     # Grounded spawn packets can omit an on-ground bit. Require an observed standing plane.
-    x, y, z = feet
-    if floor(y) != y or blocks._explosion_collision_at((floor(x), int(y) - 1, floor(z))) != (_UNIT_BOX,):
+    if not _has_standing_support(blocks, feet):
         return None
     return _base_damage((feet, body.size), blocks, center, radius, distance_offset=body.size[0] / 2)
+
+
+def _remote_player_tnt_base_damage(bot, session, state, center):
+    entities, binding = bot._entities, bot.protocol.binding
+    if not _verified_normal_overworld(bot, session) or entities._is_local_actor(state):
+        return None
+    target = _remote_target(entities, state, binding, require_grounded_move=True)
+    if target is None:
+        return None
+    mode = entities._player_views[state.runtime_id].game_mode
+    default = None if bot._creative is None else bot._creative._default_mode
+    if (_effective_game_mode(mode, default) != binding.GameType.SURVIVAL
+            or not _has_standing_support(bot._blocks, target[0])):
+        return None
+    return _base_damage(target, bot._blocks, center, _TNT_STRENGTH)
 
 
 def _estimate_tnt_base_damage(
@@ -198,10 +234,14 @@ def _estimate_tnt_base_damage(
         damage = _base_damage(target, bot._blocks, center, _TNT_STRENGTH)
     else:
         target = entities.get(target_runtime_id)
-        if (target is None or target.actor_type != _PIG or not tnt.entity_id
-                or entities._actor_instance(tnt_runtime_id) is None):
+        if target is None or not tnt.entity_id or entities._actor_instance(tnt_runtime_id) is None:
             return None
-        damage = _standing_mob_base_damage(bot, session, target, center, _TNT_STRENGTH)
+        if target.actor_type == _PIG:
+            damage = _standing_mob_base_damage(bot, session, target, center, _TNT_STRENGTH)
+        elif target.actor_type == _PLAYER:
+            damage = _remote_player_tnt_base_damage(bot, session, target, center)
+        else:
+            return None
     return None if damage is None else TntDamageEstimate(center, damage)
 
 
@@ -255,7 +295,6 @@ def _estimate_sourceless_explosion_damage(
     if not local or bot.world_difficulty not in (0, 1, 2, 3):
         return None
     enchantment_type = None
-    if (session.reported_server_version == "1.26.66" and not session.has_custom_blocks
-            and bot._blocks.dimension_id == 0 and bot.world_difficulty == int(binding.Difficulty.NORMAL)):
+    if _verified_normal_overworld(bot, session):
         enchantment_type = binding.Enchant.Type
     return _mitigate_local_explosion_damage(bot, damage, enchantment_type=enchantment_type)

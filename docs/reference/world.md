@@ -338,16 +338,17 @@ The synchronous query sends no packets and returns an immutable
   and cached terrain.
 
 Omit `target_runtime_id` or pass your own runtime ID for the local standing
-player. An observed standing adult temperate pig can also be the target in
-the vanilla 1.26.66 Overworld on Normal difficulty. For a pig, the distance
-calculation subtracts half its observed width. The estimate requires a
-trusted feet position and observed solid support.
+player. In the vanilla 1.26.66 Overworld on Normal difficulty, a visible
+survival player with an observed ordinary grounded move, standing body and
+observed full-block support can also be the target. An observed standing adult
+temperate pig requires a trusted feet position and observed full-block support.
+For a pig, the distance calculation subtracts half its observed width.
 
 The estimate is independent of gear and remaining health. It uses the
 observed position without projecting entity motion or the future explosion
-center. Read `bot.health` for the actual health change. A missing or wrong
-actor, an unsupported pose, unknown required terrain, or an unavailable
-session returns `None`.
+center. Read `bot.health` on the affected player's own session for the actual
+health change. A missing or wrong actor, an unsupported pose, unknown required
+terrain, or an unavailable session returns `None`.
 
 Use `bot.estimate_tnt_damage(tnt_runtime_id)` to estimate the damage the local
 player would take if the TNT exploded at its last observed position. A

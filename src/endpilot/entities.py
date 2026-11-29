@@ -556,6 +556,7 @@ class _PlayerView:
     flags: _PlayerFlagWords
     ordinary_move: bool = True
     riding_block: bool = False
+    game_mode: GameType | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2270,10 +2271,17 @@ class Entities:
             packet = self.packets.protocol.decode(raw)
             entity_id = int(packet.target_player)
             mode = packet.player_game_type
-            if entity_id and entity_id != self._own_entity_id and mode in _EXPLICIT_GAME_MODES:
-                players = [player for player in self._players_by_uuid.values() if player.entity_id == entity_id]
-                if len(players) == 1 and players[0].uuid != self._own_uuid:
-                    self._record_player_game_mode(players[0], mode, startup=startup)
+            if entity_id and entity_id != self._own_entity_id:
+                runtime_id = self._runtime_by_id.get(entity_id)
+                if runtime_id is None:
+                    runtime_id = self._unlisted_player_runtime_by_id.get(entity_id)
+                view = self._player_views.get(runtime_id)
+                if view is not None:
+                    self._player_views[runtime_id] = replace(view, game_mode=mode)
+                if mode in _EXPLICIT_GAME_MODES:
+                    players = [player for player in self._players_by_uuid.values() if player.entity_id == entity_id]
+                    if len(players) == 1 and players[0].uuid != self._own_uuid:
+                        self._record_player_game_mode(players[0], mode, startup=startup)
         elif packet_id == b.PlayerSkinPacket.ID:
             packet = self.packets.protocol.decode(raw)
             listed = self._players_by_uuid.get(packet.uuid)
@@ -2339,6 +2347,7 @@ class Entities:
                     spawn_entity_id, rotation, words,
                     ordinary_move=feet is not None and mode != b.GameType.SPECTATOR,
                     riding_block=riding_block,
+                    game_mode=mode,
                 )
                 if _player_flag(words, b.ActorFlags.BLOCKED_USING_SHIELD):
                     self._shield_block_asserted.add(runtime_id)

@@ -2133,10 +2133,11 @@ class Bot:
 
         The synchronous query sends no packets. The estimate uses the last observed
         position of the primed TNT, cached terrain, and vanilla strength 4. The
-        default target is the local standing player. An observed standing adult
-        temperate pig is supported in the vanilla 1.26.66 Overworld on Normal
-        difficulty when its feet position, body and support are known. Unknown
-        required observations return None.
+        default target is the local standing player. In the vanilla 1.26.66
+        Overworld on Normal difficulty, a visible grounded standing survival
+        player or a standing adult temperate pig can also be the target. Both
+        require known feet, body and support. Unknown required observations
+        return None.
         """
         return _estimate_tnt_base_damage(self, tnt_runtime_id, target_runtime_id=target_runtime_id)
 
