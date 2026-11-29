@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from math import isfinite
@@ -30,6 +30,8 @@ _COMMAND_BLOCK_TYPES = {
 }
 _COMMAND_BLOCK_MODES = dict(_COMMAND_BLOCK_TYPES.values())
 _LITERAL_PLAYER_NAME = re.compile(r"[A-Za-z0-9_]+(?: +[A-Za-z0-9_]+)*")
+_PLAYER_NAME_ESCAPE = re.compile(r'\\(["\\])')
+_QUOTED_EXECUTE_PLAYER = re.compile(r'"((?:[^"\\\r\n]|\\["\\])*)("|\\?\Z)')
 _COMMAND_WORD = re.compile(r"\S+")
 _TARGET_SYMBOLS = (0x00100008, 0x0010000A)
 _INTEGER_SYMBOL = 0x00100001
@@ -74,7 +76,7 @@ class CommandCompletion:
 # A parameter refers to an enum, target, number, or three-word position. None also
 # accepts a plain literal name where the existing positional grammar supports one.
 type _EnumRef = tuple[str, ...] | int
-type _CompletionRef = _EnumRef | Literal["@s", "entity-selector", "integer", "decimal", "position"] | None
+type _CompletionRef = _EnumRef | Literal["@s", "execute-target", "integer", "decimal", "position"] | None
 type _CompletionPrefix = tuple[_CompletionRef, ...]
 type _WordPosition = tuple[int, int]
 
@@ -117,7 +119,7 @@ class _CommandAdvertisement:
 
     def complete_parameters(
         self, parameters: _CompletionPrefix, words: list[str], spans: list[re.Match[str]], start: _WordPosition, prefix: str,
-        prefix_start: int, matches: dict[int, list[str]],
+        prefix_start: int, matches: dict[int, list[str]], player_names: Collection[str] | None = None,
     ) -> _WordPosition | None:
         position, offset = start
         end = len(words)
@@ -128,18 +130,20 @@ class _CommandAdvertisement:
                     return None
                 position, offset = consumed
                 continue
+            if ref == "execute-target":
+                next_word = _complete_execute_target(
+                    spans, position, offset, end, self.entity_selector_types, player_names, matches,
+                )
+                if next_word is None:
+                    return None
+                position, offset = next_word, 0
+                continue
             if position == end:
                 active = prefix[offset:]
                 candidates = [value for value in self.enum_values(ref) if value.startswith(active)]
                 if candidates:
                     matches.setdefault(prefix_start + offset, []).extend(candidates)
                 return None
-            if ref == "entity-selector":
-                next_word = _consume_entity_selector(spans, position, offset, end, self.entity_selector_types)
-                if next_word is None:
-                    return None
-                position, offset = next_word, 0
-                continue
             if not self.matches_argument(ref, words[position][offset:]):
                 return None
             position += 1
@@ -148,16 +152,19 @@ class _CommandAdvertisement:
 
     def complete_chained(
         self, name: str, words: list[str], spans: list[re.Match[str]], first_argument: _WordPosition, prefix: str,
-        prefix_start: int, matches: dict[int, list[str]],
+        prefix_start: int, matches: dict[int, list[str]], player_names: Collection[str],
     ) -> set[_WordPosition]:
         end = len(words)
         embedded = set()
+        target_names = player_names if name in self.unique_command_names else None
         for groups in self.chained_overloads.get(name, ()):
             pending = [(first_argument, overload) for group in reversed(groups) for overload in reversed(groups[group])]
             reached = {(first_argument, group) for group in groups}
             while pending:
                 start, overload = pending.pop()
-                position = self.complete_parameters(overload.parameters, words, spans, start, prefix, prefix_start, matches)
+                position = self.complete_parameters(
+                    overload.parameters, words, spans, start, prefix, prefix_start, matches, target_names,
+                )
                 if position is None:
                     continue
                 continuation = overload.continuation
@@ -211,7 +218,7 @@ class _CommandAdvertisement:
 
     def complete_arguments(
         self, name: str, text: str, spans: list[re.Match[str]], words: list[str], command_at: _WordPosition,
-        prefix: str, player_names: Iterable[str],
+        prefix: str, player_names: Collection[str],
     ) -> tuple[CommandCompletion, set[_WordPosition]]:
         end = len(text)
         command_word, _ = command_at
@@ -242,7 +249,7 @@ class _CommandAdvertisement:
                 names = tuple(_player_tokens(prefix, player_names))
                 if names:
                     matches.setdefault(start, []).extend(names)
-        embedded = self.complete_chained(name, words, spans, (first, 0), prefix, start, matches)
+        embedded = self.complete_chained(name, words, spans, (first, 0), prefix, start, matches, player_names)
         start = next(iter(matches), start)
         return CommandCompletion(start, end, tuple(dict.fromkeys(matches.get(start, ())))), embedded
 
@@ -298,6 +305,36 @@ def _matches_decimal_argument(argument: str) -> bool:
     return magnitude.is_zero() or _FLOAT32_ZERO_MIDPOINT < magnitude < _FLOAT32_OVERFLOW_MIDPOINT
 
 
+def _complete_execute_target(
+    spans: list[re.Match[str]], position: int, offset: int, end: int, entity_types: frozenset[str],
+    names: Collection[str] | None, matches: dict[int, list[str]],
+) -> int | None:
+    text = spans[0].string
+    start = spans[position].start() + offset if position < len(spans) else len(text)
+    if text.startswith("@", start):
+        return _consume_entity_selector(spans, position, offset, end, entity_types) if position < end else None
+    if names is None:
+        return None
+    if text.startswith('"', start):
+        quoted = _QUOTED_EXECUTE_PLAYER.match(text, start)
+        if quoted is None:
+            return None
+        if quoted[2] != '"':
+            matches.setdefault(start, []).extend(_player_tokens(text[start:], names, execute=True))
+        elif quoted.end() < len(text) and text[quoted.end()].isspace():
+            name = _PLAYER_NAME_ESCAPE.sub(r"\1", quoted[1])
+            if name.isprintable() and name in names:
+                return _word_after(spans, position, end, quoted.end())
+        return None
+    if position == end:
+        tokens = tuple(_player_tokens(text[start:], names, execute=True))
+        if tokens:
+            matches.setdefault(start, []).extend(tokens)
+        return None
+    name = spans[position].group()[offset:]
+    return position + 1 if name in names and _literal_player_token(name) == name else None
+
+
 def _consume_entity_selector(
     spans: list[re.Match[str]], position: int, offset: int, end: int, entity_types: frozenset[str],
 ) -> int | None:
@@ -326,10 +363,14 @@ def _consume_entity_selector(
     else:
         return None
     # The closing bracket must end a consumed word, even if whitespace divides the filters.
+    return _word_after(spans, position, end, filter_end)
+
+
+def _word_after(spans: list[re.Match[str]], position: int, end: int, closing: int) -> int | None:
     for index in range(position, end):
         word_end = spans[index].end()
-        if word_end >= filter_end:
-            return index + 1 if word_end == filter_end else None
+        if word_end >= closing:
+            return index + 1 if word_end == closing else None
     return None
 
 
@@ -437,7 +478,7 @@ def _chained_groups(packet, record, hard_enums, soft_enum_count: int) -> _Chaine
                     and all(value in ("if", "unless") for value in first_values)
                 )
                 if target.parse_symbol == 0x00100008 and not target.optional and (origin_branch or entity_branch):
-                    parameters[-1] = "entity-selector"
+                    parameters[-1] = "execute-target"
             overloads.append(_ChainedOverload(tuple(parameters), continuation))
         if overloads:
             groups[index] = tuple(overloads)
@@ -498,10 +539,22 @@ def _command_advertisement(packet) -> _CommandAdvertisement:
     )
 
 
-def _player_tokens(prefix: str, names: Iterable[str]) -> Iterable[str]:
+def _quote_player_name(name: str) -> str:
+    escaped = name.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _literal_player_token(name: str) -> str:
+    return name if " " not in name and _LITERAL_PLAYER_NAME.fullmatch(name) else _quote_player_name(name)
+
+
+def _player_tokens(prefix: str, names: Iterable[str], *, execute: bool = False) -> Iterable[str]:
+    quoted = execute and prefix.startswith('"')
     for name in names:
-        if name.startswith(prefix) and _LITERAL_PLAYER_NAME.fullmatch(name):
-            yield f'"{name}"' if " " in name else name
+        if not name or not (name.isprintable() if execute else _LITERAL_PLAYER_NAME.fullmatch(name)):
+            continue
+        if (_quote_player_name(name) if quoted else name).startswith(prefix):
+            yield _literal_player_token(name)
 
 
 def _command_names(catalog: CommandCatalog, token: str) -> tuple[str, ...]:
@@ -647,7 +700,7 @@ class Commands:
             prefix = ""
         command_at = (0, 0)
         name = words[0].removeprefix("/")
-        names = tuple(player_names)
+        names = dict.fromkeys(player_names)
         matches = {}
         while True:
             completion, embedded = advertisement.complete_arguments(name, text, spans, words, command_at, prefix, names)

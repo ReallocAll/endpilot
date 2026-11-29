@@ -124,6 +124,15 @@ separators. In `/execute as @e[type=cow, tag=herd, tag=!marked] run sa`, only
 `sa` is replaced.
 The server resolves targets and checks execution permissions.
 
+The same four `execute` targets complete literal names from the current
+connection's player list. `/execute as Dm` or `/execute as "Dm P` can return
+`"Dm Peer"`. An open quote replaces the text from that quote onward. Quoted
+names can contain spaces and use `\"` and `\\` for literal quotes and
+backslashes. After a complete online name and a separator, completion
+continues with the advertised chain. For example, in
+`/execute run execute at "Dm Peer" run sa`, the embedded candidate replaces
+only `sa`.
+
 `bot.complete_command_with_span(text)` returns an immutable
 `endpilot.commands.CommandCompletion` with `start`, `end`, and `tokens`.
 Use `text[:result.start] + token + text[result.end:]` to apply a candidate.

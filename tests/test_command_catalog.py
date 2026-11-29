@@ -557,7 +557,8 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         enums = ((0,), (1, 4), (2,), (3,), (5,), (6,), (7,), (8,))
         at, condition, entity, as_, run, score, _, fixed = (0x00300000 + i for i in range(len(enums)))
 
-        def advertise(*, index=0, target=0x00100008, as_relation=True, native_continuation=True, selector_types=(9, 10)):
+        def advertise(*, index=0, target=0x00100008, as_relation=True, native_continuation=True,
+                      selector_types=(9, 10), alias_collision=False):
             members = [(0, 0), (1, 1), (4, 1), (5, 4)]
             if as_relation:
                 members.append((3, 3))
@@ -594,7 +595,8 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
                 commands=[
                     packet.CommandData(name="execute", alias_enum=6, chained_subcommand_indexes=(index,),
                                        overloads=overloads),
-                    packet.CommandData(name="route", alias_enum=-1, chained_subcommand_indexes=(index,),
+                    packet.CommandData(name="route", alias_enum=6 if alias_collision else -1,
+                                       chained_subcommand_indexes=(index,),
                                        overloads=overloads),
                     packet.CommandData(name="teleport", alias_enum=-1,
                                        overloads=[self.overload(0x00100008, fixed)]),
@@ -665,6 +667,51 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/teleport @e[type=cow] f", "f", ())
         query("/teleport @e[type=cow,tag=!Probe] f", "f", ())
         query("/teleport @s f", "f", ("fixed",))
+
+        players = self.b.PlayerListPacket
+        action = self.b.PlayerListPacketType
+        prefix = '"Dm P'
+        target_token = '"Dm Peer"'
+        special = 'Dm "星\\Peer'
+        special_token = r'"Dm \"星\\Peer"'
+        query(f"/execute as {prefix}", prefix, ())
+        await self.deliver(players(entries=[
+            players.AddEntry(action=action.ADD, uuid=UUID(int=index), name=name)
+            for index, name in enumerate(("DmSolo", "Dm Peer", special, "Dm\nInvalid"), start=1)
+        ]))
+        query("/execute as ", "", ("DmSolo", target_token, special_token))
+        query("/execute as Dm", "Dm", ("DmSolo", target_token, special_token))
+        for branch in ("as", "at", "if entity", "unless entity"):
+            query(f"/execute {branch} {prefix}", prefix, (target_token,))
+            query(f"/execute {branch} {target_token} r", "r", ("run",))
+            query(f"/execute run execute {branch} {target_token} run sa", "sa", ("say",))
+        special_prefix = r'"Dm \"星' + "\\"
+        query(f"/execute run flow at {special_prefix}", special_prefix, (special_token,))
+        query(f"/flow at {special_token} run say f", "f", ("fixed",))
+        query('/execute as "DmSolo" run sa', "sa", ("say",))
+        query("/execute as DmSolo run sa", "sa", ("say",))
+        query(f"/execute as {target_token}", 'Peer"', ())
+        for target_text in ('"Dm Peer"run', '"dm Peer" run', '"Dm Peer  " run', '"Unknown Peer" run',
+                            "DmSol run", "Dm Peer run", r'"Dm\ Peer" run', '"Dm\nInvalid" run'):
+            query(f"/execute as {target_text} sa", "sa", ())
+        query(f"/route as {prefix}", "P", ())
+        query(f"/execute if score {prefix}", "P", ())
+        query("/teleport Dm", "Dm", ())
+        query("/teleport DmSolo f", "f", ())
+
+        await self.deliver(advertise(alias_collision=True))
+        query(f"/flow as {prefix}", "P", ())
+        query(f"/flow as {target_token} r", "r", ())
+        query("/flow as @s r", "r", ("run",))
+        query(f"/execute as {target_token} r", "r", ("run",))
+        await self.deliver(players(entries=[
+            players.RemoveEntry(action=action.REMOVE, uuid=UUID(int=2)),
+            players.RemoveEntry(action=action.REMOVE, uuid=UUID(int=3)),
+        ]))
+        query(f"/execute as {prefix}", prefix, ())
+        query(f"/execute as {target_token} run sa", "sa", ())
+        query(f"/execute as {special_token} run sa", "sa", ())
+        query("/execute as Dm", "Dm", ("DmSolo",))
 
         await self.deliver(advertise(index=1, selector_types=(10,)))
         query("/execute as @a r", "r", ("run",))
