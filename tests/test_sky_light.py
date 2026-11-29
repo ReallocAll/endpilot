@@ -4,7 +4,7 @@ import unittest
 
 from endpilot import Bot
 from endpilot.protocol import write_batch
-from test_block_light import AIR, GLASS, SOURCE_WATER, STONE
+from test_block_light import AIR, COBBLESTONE, GLASS, OAK_PLANKS, SOURCE_WATER, STONE, TINTED_GLASS
 import test_world_observation as world
 
 
@@ -43,8 +43,31 @@ class SkyLightTests(unittest.IsolatedAsyncioTestCase):
                 obvious_stone = (6, 301, 8)
                 await self.deliver(self.update(obvious_stone, STONE, hashed=hashed))
                 self.assertEqual(self.query(obvious_stone), [0])
-                await self.deliver(self.update(obvious_stone, GLASS, hashed=hashed))
+                await self.deliver(self.update(obvious_stone, TINTED_GLASS, hashed=hashed))
                 self.assertEqual(self.query(obvious_stone), [None])
+                await self.bot.close()
+
+    async def test_dry_building_materials_in_a_window_between_columns(self):
+        target, window = (15, 318, 8), (16, 318, 8)
+        walls = ((14, 318, 8), (15, 317, 8), (15, 319, 8), (15, 318, 7), (15, 318, 9))
+        for hashed in (False, True):
+            with self.subTest(hashed=hashed):
+                await self.connect(hashed_runtime_ids=hashed)
+                await self.deliver(
+                    self.air(19), *(self.update(wall, STONE, hashed=hashed) for wall in walls),
+                    self.update(window, GLASS, hashed=hashed),
+                )
+                self.assertIsNone(self.bot.observed_block(window, layer=1))
+                self.assertEqual(self.query(target, window), [None, None])
+
+                await self.deliver(self.air(19, column=(1, 0)))
+                for material, levels in ((GLASS, [14, 15]), (OAK_PLANKS, [0, 0]), (COBBLESTONE, [0, 0])):
+                    await self.deliver(self.update(window, material, hashed=hashed))
+                    self.assertEqual(self.query(target, window), levels)
+                    await self.deliver(self.update(window, SOURCE_WATER, hashed=hashed, layer=1))
+                    self.assertEqual(self.query(target, window), [None, None])
+                    await self.deliver(self.update(window, AIR, hashed=hashed, layer=1))
+                    self.assertEqual(self.query(target, window), levels)
                 await self.bot.close()
 
     async def test_single_passage_attenuates_side_and_down_to_distance_fourteen(self):
@@ -68,7 +91,7 @@ class SkyLightTests(unittest.IsolatedAsyncioTestCase):
         cells = {point, optional, opening, (6, 319, 8)}
         shell = set(product(range(5, 10), range(317, 320), range(7, 10))) - cells
         await self.deliver(self.air(19), *(self.update(cell, STONE) for cell in sorted(shell)),
-                           self.update(optional, GLASS))
+                           self.update(optional, TINTED_GLASS))
         self.assertEqual(self.query(point), [14])
         await self.deliver(self.update((6, 319, 8), STONE))
         self.assertEqual(self.query(point), [0])

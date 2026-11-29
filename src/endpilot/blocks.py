@@ -67,6 +67,13 @@ _BLOCK_LIGHT_MATERIALS = {
     "minecraft:torch": (True, {"torch_facing_direction": {"top", "east", "west", "north", "south"}}),
     "minecraft:soul_torch": (True, {"torch_facing_direction": {"top"}}),
 }
+# Default dry states verified against structural sky light in protocol 2225.
+_SKY_LIGHT_MATERIALS = {
+    "minecraft:glass": True,
+    "minecraft:stone": False,
+    "minecraft:oak_planks": False,
+    "minecraft:cobblestone": False,
+}
 _MAX_LIGHT = 15
 _CREATIVE_MINING_OBSERVATION_TIMEOUT = 15
 # Ordinary wood doors verified against protocol 2225 vanilla ray hits.
@@ -1203,9 +1210,8 @@ class Blocks:
             return None
         if primary.is_air is True:
             return True
-        if self._block_state_details(primary.runtime_id) == ("minecraft:stone", {}):
-            return False
-        return None
+        state = self._block_state_details(primary.runtime_id)
+        return _SKY_LIGHT_MATERIALS.get(state[0]) if state is not None and not state[1] else None
 
     def sky_light(self, position: tuple[int, int, int]) -> int | None:
         if (self._closed or self._protocol != 2225 or self._custom_blocks or self.dimension_id != 0
