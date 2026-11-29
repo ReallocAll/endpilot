@@ -43,6 +43,7 @@ _SILK_TOUCH_ORE_DROPS = {
     "minecraft:deepslate_iron_ore": "minecraft:raw_iron",
 }
 _HASTE_I_SPEED_MULTIPLIER = 1.44
+_CRACK_PROGRESS_SCALE = 65535
 
 
 @dataclass(frozen=True, slots=True)
@@ -316,7 +317,7 @@ class HarvestTools:
             ):
                 self._mining_effect_deadlines.clear()
 
-    def _dry_mining_effect_multiplier(self) -> float | None:
+    def _mining_effect_multiplier(self) -> float | None:
         effects = None if self._ordinary_mining_effects is None else self._ordinary_mining_effects()
         if not effects:
             return None
@@ -354,7 +355,7 @@ class HarvestTools:
                 or self._ordinary_mining is None):
             return None
         effect = self._ordinary_mining()
-        multiplier = self._dry_mining_effect_multiplier() if effect is None else None
+        multiplier = self._mining_effect_multiplier() if effect is None else None
         if effect is None and multiplier is None:
             return None
         target = blocks.observed_block(position)
@@ -395,23 +396,30 @@ class HarvestTools:
             speed, qualifies = 1, state.mining_rule.required is None
             unenchanted_tool = False
 
-        if blocks.movement is None or not blocks.movement._can_send_input:
+        if (blocks.movement is None or not blocks.movement._can_send_input
+                or (multiplier is not None and (not qualifies or not unenchanted_tool))):
             return None
-        if not self._ordinary_mining_stance():
-            if (effect != "no_observed_effect" or not qualifies or not unenchanted_tool
-                    or not self._ordinary_mining_stance(submerged=True)):
+        submerged = not self._ordinary_mining_stance()
+        if submerged:
+            if not qualifies or not unenchanted_tool or not self._ordinary_mining_stance(submerged=True):
                 return None
             divisor = self._submerged_mining_speed_divisor()
             if divisor is None:
                 return None
+            if effect == "haste_i":
+                multiplier = self._mining_effect_multiplier()
+                if multiplier is None:
+                    return None
             speed /= divisor
-        if effect == "haste_i":
-            speed *= _HASTE_I_SPEED_MULTIPLIER
-        elif multiplier is not None:
-            if not qualifies or not unenchanted_tool:
-                return None
+        elif effect == "haste_i":
+            multiplier = _HASTE_I_SPEED_MULTIPLIER
+        if multiplier is not None:
             speed *= multiplier
-        return max(1, ceil(known.hardness * (30 if qualifies else 100) / speed))
+        ticks = known.hardness * (30 if qualifies else 100) / speed
+        if submerged and multiplier is not None and ticks > _CRACK_PROGRESS_SCALE:
+            # This regime reports zero encoded progress, so completion has not been established.
+            return None
+        return max(1, ceil(ticks))
 
     def _submerged_mining_speed_divisor(self) -> int | None:
         inventory = self._inventory

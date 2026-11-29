@@ -493,6 +493,8 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
 
         self.inventory_slot(0, IRON_HELMET, user_data=AQUA_HELMET_DATA, container_id=armor)
         self.assertEqual(estimate(POSITION), 15)
+        self.effect(1)
+        self.assertEqual(estimate(POSITION), 8)
         changed = b.SerializedNetworkItemStackDescriptor(id=IRON_HELMET, stack_size=1, net_id_variant=200,
                                                          user_data_buffer=EMPTY_USER_DATA)
         bot._inventory._set_armor_slot(0, changed)  # A reconstructed verdict supplies no fresh NBT observation.
@@ -504,7 +506,7 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
                 self.inventory_slot(0, item, user_data=data, container_id=armor)
                 self.assertIsNone(estimate(POSITION))
         self.inventory_slot(0, IRON_HELMET, user_data=EMPTY_USER_DATA, container_id=armor)
-        self.assertEqual(estimate(POSITION), 75)
+        self.assertEqual(estimate(POSITION), 38)
 
         for cell, layer, runtime_id, restored in (
             ((0, 101, 0), 0, HASHED_AIR_RUNTIME_ID, WATER),
@@ -516,16 +518,26 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
                 self.world_block(cell, runtime_id, layer=layer)
                 self.assertIsNone(estimate(POSITION))
                 self.world_block(cell, restored, layer=layer)
+        self.effect(remove=True)
 
-        for effect, amplifier in ((3, 0), (3, 1), (4, 0)):
+        for effect, amplifier, expected in ((3, 0, 53), (3, 1, 38), (4, 0, 358),
+                                            (3, 3, None), (4, 3, None), (5, 0, None)):
             self.effect(amplifier, effect_id=effect)
-            self.assertIsNone(estimate(POSITION))
+            self.assertEqual(estimate(POSITION), expected)
             self.effect(effect_id=effect, remove=True)
         self.effect(2)
         self.effect(2, effect_id=4)
-        self.assertIsNone(estimate(POSITION))
+        self.assertEqual(estimate(POSITION), 2930)
         self.effect(remove=True)
         self.effect(effect_id=4, remove=True)
+        with patch("endpilot.harvest.monotonic", return_value=50) as now:
+            self.effect(duration=20)
+            self.assertEqual(estimate(POSITION), 53)
+            now.return_value = 51
+            self.assertIsNone(estimate(POSITION))
+            self.assertEqual(bot.status_effects[0].id, 3)
+            self.effect(remove=True)
+            self.assertEqual(estimate(POSITION), 75)
         self.emit(b.MovePlayerPacket(player_id=1, pos=b.Vec3(x=.5, y=101.62, z=.5), on_ground=False))
         self.assertIsNone(estimate(POSITION))
         self.emit(b.MovePlayerPacket(player_id=1, pos=b.Vec3(x=.5, y=101.62, z=.5), on_ground=True))
@@ -536,6 +548,7 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(estimate(POSITION))  # Same network stack ID, newer durability.
         self.equipment(0, bot.inventory_slots[0])
         self.assertEqual(estimate(POSITION), 75)
+        self.effect()
         for tool, data in ((0, b""), (1200, EMPTY_USER_DATA), (1201, enchantment_data(b, 1))):
             with self.subTest(tool=tool, data=data):
                 self.inventory_slot(0, tool, user_data=data)
@@ -559,6 +572,8 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         armor = b.ContainerID.ARMOR
         self.inventory_slot(0, IRON_HELMET, user_data=AQUA_HELMET_DATA, net_id=200, container_id=armor)
         self.assertEqual(bot.estimate_mining_ticks(POSITION), 3)
+        self.effect(1)
+        self.assertEqual(bot.estimate_mining_ticks(POSITION), 2)
         self.assertEqual(self.stream.sent, [])
 
         swap = asyncio.create_task(bot.equip_armor(2, 0))
@@ -575,12 +590,32 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
             )]))
             self.assertEqual((await swap).result, b.ItemStackNetResult.ERROR)
             self.inventory_slot(0, IRON_HELMET, user_data=AQUA_HELMET_DATA, net_id=200, container_id=armor)
-            self.assertEqual(bot.estimate_mining_ticks(POSITION), 3)
+            self.assertEqual(bot.estimate_mining_ticks(POSITION), 2)
             self.assertEqual(self.stream.sent, [request])
         finally:
             if not swap.done():
                 swap.cancel()
                 await asyncio.gather(swap, return_exceptions=True)
+
+    async def test_submerged_mining_effect_estimate_requires_nonzero_encoded_progress(self):
+        bot = await self.connect()
+        self.ordinary_pose()
+        self.source_pool()
+        self.block(0xAD9AF48C)  # Verified vanilla netherite block.
+        self.inventory_slot(0, 1205, user_data=EMPTY_USER_DATA)
+        self.equipment(0, bot.inventory_slots[0])
+        armor = self.binding.ContainerID.ARMOR
+        self.inventory_slot(0, IRON_HELMET, user_data=EMPTY_USER_DATA, container_id=armor)
+        estimate = bot.estimate_mining_ticks
+        self.assertEqual(estimate(POSITION), 938)
+
+        self.effect(1, effect_id=4)
+        self.assertEqual(estimate(POSITION), 21259)
+        self.effect(2, effect_id=4)
+        self.assertIsNone(estimate(POSITION))
+        self.inventory_slot(0, IRON_HELMET, user_data=AQUA_HELMET_DATA, container_id=armor)
+        self.assertEqual(estimate(POSITION), 20247)
+        self.assertEqual(self.stream.sent, [])
 
     async def test_nominal_mining_ticks_wait_for_fresh_stationary_correction_after_own_motion(self):
         bot = await self.connect()

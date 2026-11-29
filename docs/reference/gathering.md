@@ -79,14 +79,17 @@ observations.
 
 In fully submerged conditions, the query requires a verified vanilla hashed
 palette, an observed still pool of source water around the feet and head, an
-unenchanted tool that qualifies for drops, and no observed status effects.
+unenchanted tool that qualifies for drops, and a confirmed iron helmet.
 The pool must include adjacent cells and the layer above the head, with known
-support beneath the feet. The query reads a confirmed iron helmet from the
-head slot. A plain iron helmet divides the effective speed by five before
-rounding. An iron helmet with only Aqua Affinity I uses the dry speed. For
-example, an iron shovel on ordinary dirt takes three nominal ticks in dry
-conditions or with Aqua Affinity I, and thirteen ticks in source water with
-a plain iron helmet.
+support beneath the feet. A plain iron helmet divides speed by five. An iron
+helmet with only Aqua Affinity I uses the dry speed. Haste and Mining Fatigue
+I–III, alone or together, apply the same speed factors as on land. Each active
+effect, including Haste I alone, needs a current local add or update report.
+The query combines all factors before rounding and returns `None` when the
+submerged effect result would encode zero progress per tick. For example, an
+iron shovel on ordinary dirt with Haste II takes two nominal ticks in dry
+conditions or with Aqua Affinity I, and seven ticks in source water with a
+plain iron helmet.
 
 `await bot.mine_block(position, face=None)` selects an observed reachable
 face and aims without moving. It raises `MiningFaceUnavailable` before
