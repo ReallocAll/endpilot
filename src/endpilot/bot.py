@@ -2897,16 +2897,19 @@ class Bot:
     ) -> EntityPlacementResult:
         """Place a supported held item with one click on observed terrain.
 
-        On protocol 2225, Creative placement uses face ``1``. Cow eggs and
-        armor stands need stone with observed clearance. End crystals need
-        obsidian or bedrock with the same clearance. Creative also supports
-        all 22 boats and rafts on source water, and plain, chest, and hopper
-        minecarts on ordinary straight ``minecraft:rail`` with ``rail_direction=0``.
+        On protocol 2225, Creative and Survival use the same item, face,
+        surface, and clearance rules for the supported spawn eggs below.
+        Other Creative placements use face ``1``. Armor stands need stone
+        with observed clearance. End crystals need obsidian or bedrock with
+        the same clearance. Creative supports all 22 boats and rafts on
+        source water, and plain, chest, and hopper minecarts on ordinary
+        straight ``minecraft:rail`` with ``rail_direction=0``.
         Completion observes a matching initial spawn and a full 36-slot main
         inventory packet repeating the submitted stack.
 
         In Survival, plain, chest, and hopper minecarts use ordinary, powered,
         activator, or inactive detector rails.
+
         Cow, pig, zombie, and villager eggs use stone, grass block, dirt, or
         oak plank tops, or horizontal stone faces with observed clearance.
         Ordinary protocol 2225 land eggs on stone tops check two air cells

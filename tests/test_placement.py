@@ -1846,9 +1846,9 @@ class CreativeEntityPlacementTests(_EntityPlacementHarness):
 
     async def test_creative_rejects_other_goods_surfaces_protocols_and_legacy_boat(self):
         self.assert_partial(await self.place(face=5), "precondition_failed", submitted=False)
-        await self.deliver(self.block(SUPPORT, lookup_vanilla_block_state(vanilla_state_tag("minecraft:dirt", {}))[1]))
+        await self.deliver(self.block(SUPPORT, WATER))
         self.assert_partial(await self.place(), "precondition_failed", submitted=False)
-        await self.prepare("minecraft:pig_spawn_egg")
+        await self.prepare("minecraft:warden_spawn_egg")
         self.assert_partial(await self.place(), "precondition_failed", submitted=False)
         await self.prepare("minecraft:oak_boat")
         await self.deliver(self.block(SUPPORT, WATER))
@@ -1858,6 +1858,62 @@ class CreativeEntityPlacementTests(_EntityPlacementHarness):
             self.assert_partial(await self.place(), "precondition_failed", submitted=False)
         self.assertEqual(self.wire.sent, [])
         self.assert_creative_cleanup()
+
+    async def test_creative_villager_egg_keeps_side_geometry_and_actor_alias(self):
+        await self.prepare("minecraft:villager_spawn_egg")
+        x, y, z = SUPPORT
+        feet, head = (x, y, z + 1), (x, y + 1, z + 1)
+        await self.deliver(self.block(feet), self.block(head, STONE),
+                           self.block(feet, layer=1), self.block(head, layer=1))
+        self.assert_partial(await self.place(face=3), "precondition_failed", submitted=False)
+        self.assertEqual(self.wire.sent, [])
+        await self.deliver(self.block(head))
+        pending = await self.arm_click(self.place(face=3))
+        click, = self.wire.sent
+        tx = click.variant_transaction
+        self.assertEqual((tx.face, tx.click_pos.x, tx.click_pos.y, tx.click_pos.z), (3, 0.5, 0.5, 1.0))
+        center = (x + 0.5, y, z + 1.5)
+        await self.deliver(self.report(), self.spawn(-200, position=center, actor_type="minecraft:villager"),
+                           self.born(-201, actor="minecraft:villager_v2"))
+        self.assertFalse(pending.done())
+        await self.deliver(self.spawn(-202, position=center, actor_type="minecraft:villager_v2"))
+        result = await pending
+        self.assert_partial(result, "creative_observations_complete", spawn=True, report=True)
+        self.assertEqual(result.spawn, EntitySpawn(-202, 202, "minecraft:villager_v2", center))
+        self.assertIs(self.creative_completions[0], result)
+        self.assertEqual(len(self.creative_completions), 1)
+        self.assertEqual(self.completions, [])
+        self.assert_creative_cleanup()
+
+    async def test_creative_catalog_spawn_eggs_keep_their_surface_and_clearance(self):
+        dirt = lookup_vanilla_block_state(vanilla_state_tag("minecraft:dirt", {}))[1]
+        third = (SUPPORT[0], SUPPORT[1] + 3, SUPPORT[2])
+        cases = (
+            ("minecraft:evoker_spawn_egg", "minecraft:evocation_illager",
+             (self.block(SUPPORT, dirt),), (self.block(SUPPORT, STONE),)),
+            ("minecraft:wither_skeleton_spawn_egg", "minecraft:wither_skeleton",
+             (self.block(third, STONE),), (self.block(third), self.block(third, layer=1))),
+            ("minecraft:cod_spawn_egg", "minecraft:cod", (), (self.block(TARGET, WATER_DEPTH_ONE),)),
+        )
+        for ix, (item, actor, blocked, cleared) in enumerate(cases):
+            with self.subTest(item=item):
+                self.wire.sent.clear()
+                await self.prepare(item)
+                await self.deliver(*blocked)
+                self.assert_partial(await self.place(), "precondition_failed", submitted=False)
+                await self.deliver(*cleared)
+                self.assert_partial(await self.place(face=3), "precondition_failed", submitted=False)
+                self.assertEqual(self.wire.sent, [])
+                pending = await self.arm_click(self.place())
+                await self.deliver(self.born(-210 - ix, actor=actor), self.report())
+                result = await pending
+                self.assert_partial(result, "creative_observations_complete", spawn=True, report=True)
+                self.assertEqual(result.spawn, EntitySpawn(-210 - ix, 210 + ix, actor, self.CENTER))
+                self.assertIs(self.creative_completions[ix], result)
+                self.assertEqual(len(self.creative_completions), ix + 1)
+                self.assertEqual(self.completions, [])
+                self.assertEqual(len(self.wire.sent), 1)
+                self.assert_creative_cleanup()
 
     async def test_creative_watercraft_match_integer_variant_type_and_initial_position(self):
         b = self.b

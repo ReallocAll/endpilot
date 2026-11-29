@@ -39,8 +39,8 @@ _WATERCRAFT = {
     for prefix, actor_type in (("", "minecraft:boat"), ("chest_", "minecraft:chest_boat"))
 }
 _MINECARTS = frozenset({"minecraft:minecart", "minecraft:chest_minecart", "minecraft:hopper_minecart"})
-_CREATIVE_ENTITY_ITEMS_2225 = frozenset({
-    "minecraft:cow_spawn_egg", "minecraft:armor_stand", "minecraft:end_crystal", *_WATERCRAFT, *_MINECARTS,
+_CREATIVE_NON_EGG_ITEMS_2225 = frozenset({
+    "minecraft:armor_stand", "minecraft:end_crystal", *_WATERCRAFT, *_MINECARTS,
 })
 _SPAWN_EGGS = {
     "minecraft:cow_spawn_egg": "minecraft:cow",
@@ -633,13 +633,11 @@ async def observe_entity_placement[Result: EntityPlacementResult](
 
     item_name = registry_name(before.item_id)
     legacy_oak_boat = result_type is BoatPlacementResult
-    if in_creative and (packets.protocol.number != 2225 or legacy_oak_boat or face != 1
-                        or item_name not in _CREATIVE_ENTITY_ITEMS_2225
-                        or not creative_stack_is_current()):
+    if in_creative and (packets.protocol.number != 2225 or legacy_oak_boat or not creative_stack_is_current()):
         return result("precondition_failed")
     mode_generation = creative._game_mode_generation if in_creative else None
     egg_actor = _SPAWN_EGGS.get(item_name)
-    egg_surfaces = _EGG_TOP_SURFACES if not in_creative and egg_actor is not None and face == 1 else ("minecraft:stone",)
+    egg_surfaces = _EGG_TOP_SURFACES if egg_actor is not None and face == 1 else ("minecraft:stone",)
     tall_egg_radius = None
     fish_actor = None
     if egg_actor is None and face == 1 and packets.protocol.number == 2225:
@@ -648,6 +646,8 @@ async def observe_entity_placement[Result: EntityPlacementResult](
         else:
             fish_actor = _FISH_STONE_TOP_SPAWN_EGGS_2225.get(item_name)
             egg_actor = fish_actor or _STONE_TOP_SPAWN_EGGS_2225.get(item_name)
+    if in_creative and egg_actor is None and item_name not in _CREATIVE_NON_EGG_ITEMS_2225:
+        return result("precondition_failed")
     if legacy_oak_boat and item_name != "minecraft:oak_boat":
         return result("precondition_failed")
     if face == 0 or (face != 1 and egg_actor is None):
