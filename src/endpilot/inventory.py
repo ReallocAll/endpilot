@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import count
 from math import isfinite
@@ -922,9 +923,6 @@ class Inventory:
             exact_offhand_take=_exact_offhand_take, exclusive_exchange=_exclusive_exchange,
             creative_armor=_creative_armor, on_failed_submission=_on_failed_submission,
         )
-        self._pending_requests[request_id] = pending
-        if queued:
-            self._qa_requests[request_id] = reply
 
         def submit():
             if armor_endpoints and any(other is not pending and other.submitted
@@ -969,15 +967,23 @@ class Inventory:
                     if not reply.done():
                         self._fail_stack_request(pending, error)
 
-        task = asyncio.create_task(send())
-        self._request_sends.add(task)
-        task.add_done_callback(self._request_sends.discard)
-        if queued:
-            return request_id
+        task = None
         try:
-            async with asyncio.timeout(timeout):
+            # asyncio may reject a delay when entering the timeout. Publish
+            # the request and start its send only after that succeeds.
+            async with (nullcontext() if queued else asyncio.timeout(timeout)):
+                self._pending_requests[request_id] = pending
+                if queued:
+                    self._qa_requests[request_id] = reply
+                task = asyncio.create_task(send())
+                self._request_sends.add(task)
+                task.add_done_callback(self._request_sends.discard)
+                if queued:
+                    return request_id
                 return await asyncio.shield(reply)
         except (TimeoutError, asyncio.CancelledError) as error:
+            if task is None:
+                raise
             if (_wait_for or _at_write is not None) and not pending.submitted and self._pending_requests.pop(request_id, None) is pending:
                 task.cancel()
                 reply.cancel()

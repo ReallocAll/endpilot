@@ -1,4 +1,5 @@
 import asyncio
+from fractions import Fraction
 import unittest
 from unittest.mock import patch
 
@@ -450,6 +451,68 @@ class CreativeArmorReplaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(successful.net_id_variant, 156)
         await self.deliver(self.success(request))
         self.assertIs(self.bot.armor_slots[0], successful)
+
+    async def test_invalid_armor_timeout_does_not_start_or_register_a_request(self):
+        for timeout in ("15", 1 + 0j):
+            with self.subTest(timeout=timeout):
+                entry = await self.ready()
+                inventory = self.bot._inventory
+                observed = self.bot.armor_slots[0]
+                try:
+                    with self.assertRaises(TypeError):
+                        await self.bot.equip_creative_armor(entry, 0, replace=True, timeout=timeout)
+                    await self.deliver()
+                    self.assertEqual((self.transport.sent.qsize(), len(inventory._pending_requests)), (0, 0))
+                    self.assertFalse(inventory._request_sends)
+                    self.assertIs(self.bot.armor_slots[0], observed)
+                finally:
+                    await self.bot.close()
+
+    async def test_armor_timeout_accepts_asyncio_delay_values_and_returns_the_verdict(self):
+        entry = await self.ready()
+        for timeout in (None, 1, 1.0, True, Fraction(3, 2)):
+            with self.subTest(timeout=timeout):
+                await self.deliver(self.armor(80))
+                equipping = self.start(self.bot.equip_creative_armor(entry, 0, replace=True, timeout=timeout))
+                request = await self.request()
+                self.assert_destroy(request, 80)
+                await self.deliver(self.success(request))
+                verdict = await equipping
+                self.assertEqual((verdict.result.name, verdict.client_request_id), ("SUCCESS", request.client_request_id))
+                self.assertEqual(self.bot.armor_slots[0].net_id_variant, 156)
+
+    async def test_sent_armor_request_can_settle_after_its_deadline(self):
+        entry = await self.ready()
+        inventory = self.bot._inventory
+        for timeout in (False, 0, -1, 0.2):
+            with self.subTest(timeout=timeout):
+                await self.deliver(self.armor(80))
+                equipping = self.start(self.bot.equip_creative_armor(entry, 0, replace=True, timeout=timeout))
+                request = await self.request()
+                self.assert_destroy(request, 80)
+                with self.assertRaises(TimeoutError):
+                    await equipping
+                request_id = request.client_request_id.raw_id
+                self.assertTrue(inventory._pending_requests[request_id].submitted)
+                self.assertNotIn(0, self.bot.armor_slots)
+                await self.deliver(self.success(request))
+                self.assertEqual(self.bot.armor_slots[0].net_id_variant, 156)
+                self.assertNotIn(request_id, inventory._pending_requests)
+                self.assertTrue(self.transport.sent.empty())
+
+    async def test_queued_inventory_request_ignores_its_unused_timeout(self):
+        await self.ready()
+        inventory = self.bot._inventory
+        for timeout in ("15", 1 + 0j):
+            with self.subTest(timeout=timeout):
+                await self.deliver(self.item_slot("INVENTORY", 1, 47))
+                request_id = await inventory.drop_item(1, timeout=timeout, _queued=True)
+                self.assertIsNone(inventory._qa_response(request_id))
+                request = await self.request()
+                self.assertEqual(request.client_request_id.raw_id, request_id)
+                await self.deliver(self.receipt(request, ("HOTBAR_CONTAINER", 1, 1, 0, None, None)))
+                self.assertEqual(inventory._qa_response(request_id).result.name, "SUCCESS")
+                self.assertFalse(self.bot.inventory_slots[1].id)
 
     async def test_cancelled_sent_request_cannot_authorize_another_window(self):
         entry = await self.ready()
