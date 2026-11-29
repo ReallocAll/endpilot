@@ -1275,6 +1275,64 @@ class EntityPlacementTests(_EntityPlacementHarness):
         await self.deliver(self.spawn(-82, position=position, actor_type=actor_type))
         self.assert_entity_placement_completed(await pending, EntitySpawn(-82, 82, actor_type, position))
 
+    async def test_survival_end_crystal_waits_for_send_success_after_both_early_observations(self):
+        x, y, z = SUPPORT
+        upper = (x, y + 2, z)
+        position = (x + 0.5, y + 1.0, z + 0.5)
+        actor_type = "minecraft:ender_crystal"
+        await self.deliver(self.registry_packet("minecraft:end_crystal"), self.block(SUPPORT, 2781850042),
+                           self.block(upper), *(self.block(cell, layer=1) for cell in (SUPPORT, TARGET, upper)))
+
+        for entity_id, inventory_first in ((-85, True), (-86, False)):
+            with self.subTest(inventory_first=inventory_first):
+                self.completions.clear()
+                self.wire.sent.clear()
+                await self.deliver(self.boat_slot(1))
+                spawn = self.spawn(entity_id, position=position, actor_type=actor_type)
+                debit = self.boat_slot(0)
+
+                async def during_send():
+                    for observation in ((debit, spawn) if inventory_first else (spawn, debit)):
+                        await self.deliver(observation)
+                        self.assertEqual(self.completions, [])
+
+                with patch.object(self.wire, "before_send", during_send):
+                    result = await self.bot.place_entity(SUPPORT, timeout=0.6)
+                self.assert_entity_placement_completed(result, EntitySpawn(entity_id, -entity_id, actor_type, position))
+
+    async def test_survival_placement_does_not_match_a_debit_from_replenished_stack(self):
+        x, y, z = SUPPORT
+        upper = (x, y + 2, z)
+        position = (x + 0.5, y + 1.0, z + 0.5)
+        actor_type = "minecraft:ender_crystal"
+        await self.deliver(self.registry_packet("minecraft:end_crystal"), self.block(SUPPORT, 2781850042),
+                           self.block(upper), *(self.block(cell, layer=1) for cell in (SUPPORT, TARGET, upper)))
+
+        for entity_id, debit_during_write in ((-87, True), (-88, False)):
+            with self.subTest(debit_during_write=debit_during_write):
+                self.completions.clear()
+                self.wire.sent.clear()
+                await self.deliver(self.boat_slot(2, net_id=21))
+                debit = self.boat_slot(1, net_id=72)
+
+                async def during_send():
+                    await self.deliver(self.boat_slot(1, item_id=378, net_id=71), self.boat_slot(2, net_id=72))
+                    if debit_during_write:
+                        await self.deliver(debit)
+                    await self.deliver(self.spawn(entity_id, position=position, actor_type=actor_type))
+                    self.assertEqual(self.completions, [])
+
+                with patch.object(self.wire, "before_send", during_send):
+                    pending = await self.arm_click(self.bot.place_entity(SUPPORT, timeout=0.4))
+                    if not debit_during_write:
+                        await self.deliver(debit)
+                    result = await pending
+                self.assertEqual((result.submitted, result.reason), (True, "timed_out"))
+                self.assertEqual(result.spawn, EntitySpawn(entity_id, -entity_id, actor_type, position))
+                self.assertIsNone(result.inventory_change)
+                self.assertEqual((len(self.wire.sent), self.completions), (1, []))
+                self.assert_observers_restored()
+
     async def test_spawn_eggs_require_an_explicit_mapping_and_the_exact_villager_actor(self):
         x, y, z = SUPPORT
         upper = (x, y + 2, z)
@@ -1367,11 +1425,10 @@ class EntityPlacementTests(_EntityPlacementHarness):
         self.assertFalse(pending.done())
         await self.deliver(self.spawn(-333, position=center, actor_type=actor))
         result = await pending
-        self.assertEqual((result.submitted, result.reason), (True, "observations_complete"))
+        self.assertEqual((result.submitted, result.reason), (True, "timed_out"))
         self.assertEqual(result.spawn, EntitySpawn(-333, 333, actor, center))
-        debit = result.inventory_change
-        self.assertEqual((debit.before.item_id, debit.before.count, debit.after.item_id, debit.after.count),
-                         (BOAT_ITEM, 2, BOAT_ITEM, 1))
+        self.assertIsNone(result.inventory_change)
+        self.assertEqual(self.completions, [])
         self.assert_observers_restored()
 
     async def test_catalog_egg_requires_a_clear_stone_top_and_the_announced_actor(self):

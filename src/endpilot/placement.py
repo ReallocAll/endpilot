@@ -701,9 +701,8 @@ async def observe_entity_placement[Result: EntityPlacementResult](
     unchanged_stack_report = None
 
     def result(reason: _PlacementReason) -> Result:
-        expose_evidence = not covered_sniffer or submitted is True
         return result_type(dimension, position, slot, submitted, reason,
-                           spawn if expose_evidence else None, inventory_change if expose_evidence else None,
+                           spawn if submitted is True else None, inventory_change if submitted is True else None,
                            unchanged_stack_report=unchanged_stack_report)
 
     def registry_name(item_id: int) -> str | None:
@@ -726,6 +725,7 @@ async def observe_entity_placement[Result: EntityPlacementResult](
 
     item_name = registry_name(before.item_id)
     legacy_oak_boat = result_type is BoatPlacementResult
+    observe_during_write = not in_creative and not legacy_oak_boat
     if in_creative and (packets.protocol.number != 2225 or legacy_oak_boat or not selected_stack_is_current()):
         return result("precondition_failed")
     mode_generation = creative._game_mode_generation if in_creative else None
@@ -887,15 +887,21 @@ async def observe_entity_placement[Result: EntityPlacementResult](
                 and payloads[0].value == variant)
 
     def on_inventory(change: InventorySlotChange) -> None:
-        nonlocal inventory_change
+        nonlocal inventory_baseline, inventory_change
         if (not write_started() or finished.done() or inventory_change is not None
-            or inventory_baseline is None or change.before is None):
+            or inventory_baseline is None):
             return
-        if (change.before.count == inventory_baseline.count
-            and _item_identity(change.before) == _item_identity(inventory_baseline)
-            and _one_item_decrease(change.before, change.after)):
-            inventory_change = PlacementInventoryChange(change.before, change.after)
+        previous = change.before
+        matches_baseline = previous == inventory_baseline
+        if not observe_during_write and previous is not None:
+            matches_baseline = (previous.count == inventory_baseline.count
+                                and _item_identity(previous) == _item_identity(inventory_baseline))
+        if matches_baseline and _one_item_decrease(previous, change.after):
+            inventory_change = PlacementInventoryChange(previous, change.after)
             finish_if_observed()
+        elif observe_during_write:
+            # Replacement or replenishment breaks continuity with the submitted stack.
+            inventory_baseline = None
 
     def on_packet(raw: RawPacket) -> None:
         nonlocal spawn, unchanged_stack_report
@@ -927,7 +933,7 @@ async def observe_entity_placement[Result: EntityPlacementResult](
                     finish_if_observed()
 
     def write_started() -> bool:
-        return submitted is True or (covered_sniffer and submitted is None)
+        return submitted is True or (observe_during_write and submitted is None)
 
     def before_send() -> None:
         nonlocal submitted, world_spawn, inventory_baseline
@@ -951,6 +957,8 @@ async def observe_entity_placement[Result: EntityPlacementResult](
             if displaced is None:
                 raise _PreconditionChanged
             world_spawn = displaced
+        if observe_during_write:
+            # The transport can yield to the packet reader before its send returns.
             inventory_baseline = before
         submitted = None
 
@@ -982,13 +990,12 @@ async def observe_entity_placement[Result: EntityPlacementResult](
             if packets._reader_end_result()[0]:
                 return "disconnected"
             raise
-        if not in_creative and not covered_sniffer:
+        if legacy_oak_boat:
             observed = inventory._observed_stack(slot)
             if observed is not None and observed.count > 0 and _item_identity(observed) == _item_identity(before):
                 inventory_baseline = observed
         submitted = True
-        if covered_sniffer:
-            finish_if_observed()
+        finish_if_observed()
         return None
 
     if in_creative:
