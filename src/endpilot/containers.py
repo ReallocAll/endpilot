@@ -81,6 +81,7 @@ class _WindowChangedBeforeClose(RuntimeError):
 
 
 _CHEST_BOAT = "minecraft:chest_boat"
+_HOPPER_MINECART = "minecraft:hopper_minecart"
 _HORSE = "minecraft:horse"
 _PACK_ANIMALS = ("minecraft:donkey", "minecraft:mule")
 _EQUIPMENT_ANIMALS = (_HORSE, *_PACK_ANIMALS, _LLAMA)
@@ -108,7 +109,7 @@ _HORSE_SLOT_ITEMS = {
 }
 _ENTITY_CONTAINER_LAYOUTS = {
     "minecraft:chest_minecart": ("CONTAINER", 27),
-    "minecraft:hopper_minecart": ("HOPPER", 5),
+    _HOPPER_MINECART: ("HOPPER", 5),
     _CHEST_BOAT: ("CONTAINER", 27),
 }
 
@@ -514,6 +515,16 @@ class Containers:
     def _equipment_layout_is_known(self, size: int) -> bool:
         return (self._window_slot_count == size and self._slots is not None
                 and len(self._slots) == size and all(self._slots.get(index) is not None for index in range(size)))
+
+    def _observed_cart_swap_width(self, window, cart):
+        size = cart.slot_count(window)
+        if size is None or not cart.is_visible() or not self._equipment_layout_is_known(size):
+            return None
+        if cart.actor_type == _HOPPER_MINECART:
+            ids = self.packets.protocol.binding.ContainerID
+            if not int(ids.FIRST) <= window.container_id <= int(ids.LAST):
+                return None
+        return size
 
     def _current_llama_equipment_layout(self, entity: _EntityContainer) -> _LlamaInventory | None:
         layout = self._llama_equipment_layout
@@ -931,6 +942,10 @@ class Containers:
                 count = entity.slot_count(self.window)
                 if count is None or self._window_slot_count != count or not 0 <= index < count:
                     return
+            if entity.actor_type == _HOPPER_MINECART and self.packets.protocol.number == 2225:
+                count = self._observed_cart_swap_width(self.window, entity)
+                if count is None or not 0 <= index < count:
+                    return
             if self.inventory is not None and entity.is_visible():
                 self.inventory._observe_transfer_slot((entity.instance, index), item)
             return
@@ -1009,7 +1024,7 @@ class Containers:
                 if entity is not None and (
                     entity.actor_type == _CHEST_BOAT or entity.slot_count(window) is not None
                     or (window.container_type == "CONTAINER"
-                        and entity.actor_type not in ("minecraft:hopper_minecart", *_EQUIPMENT_ANIMALS))
+                        and entity.actor_type not in (_HOPPER_MINECART, *_EQUIPMENT_ANIMALS))
                 ):
                     self._entity_container = entity
         elif raw.packet_id == b.UpdateTradePacket.ID:
@@ -1794,7 +1809,9 @@ class Containers:
         other_is_container = other_area == "container"
         window = self.window
         entity = self._entity_container
-        cart = entity if entity is not None and entity.actor_type == "minecraft:chest_minecart" else None
+        actor_type = entity.actor_type if entity is not None else None
+        hopper = not other_is_container and actor_type == _HOPPER_MINECART
+        cart = entity if hopper or actor_type == "minecraft:chest_minecart" else None
         opening_block = self._window_open_block_name
         storage_name = (opening_block if not other_is_container
                         and (opening_block in _FIXED_STORAGE_BLOCKS or opening_block == _TRAPPED_CHEST) else None)
@@ -1811,17 +1828,17 @@ class Containers:
                 return None
             if cart is None:
                 return self._ordinary_chest_width(window) if window is not None else None
-            size = cart.slot_count(window)
-            if (size is not None and self.window is window and self._entity_container is cart
-                    and not self._window_close_requested and cart.is_visible() and self._equipment_layout_is_known(size)):
-                return size
+            if self.window is window and self._entity_container is cart and not self._window_close_requested:
+                return self._observed_cart_swap_width(window, cart)
             return None
 
         width = swap_width()
         chest_size = width if width is not None else 54
         other_size = chest_size if other_is_container else _MAIN_INVENTORY_SIZE
-        chest = ("storage" if storage_name is not None else "chest minecart" if cart is not None
-                 else "single chest" if chest_size == 27 else "chest")
+        if cart is not None:
+            chest = cart.actor_type.removeprefix("minecraft:").replace("_", " ")
+        else:
+            chest = "storage" if storage_name is not None else "single chest" if chest_size == 27 else "chest"
         if type(container_slot) is not int or not 0 <= container_slot < chest_size:
             raise ValueError(f"container_slot must be a {chest} slot within 0..{chest_size - 1}")
         if type(other_slot) is not int or not 0 <= other_slot < other_size:
@@ -1837,7 +1854,8 @@ class Containers:
                        "A swap can also use a bound chest minecart with all 27 slots")
             if not other_is_container:
                 message += (" Inventory swaps can also use an observed trapped chest or verified double trapped chest, "
-                            "or an observed barrel, shulker box or personal ender chest with all 27 slots")
+                            "an observed barrel, shulker box or personal ender chest with all 27 slots, "
+                            "or a bound hopper minecart with all 5 slots")
             raise RuntimeError(message)
         layout = self._layout_token
 
@@ -1862,6 +1880,12 @@ class Containers:
 
         def observed_storage_endpoint():
             current_window = self.window
+            if hopper:
+                current_cart = self._entity_container
+                if (current_cart is not None and current_cart.instance is cart.instance
+                        and self._observed_cart_swap_width(current_window, current_cart) == width):
+                    return endpoints[0]
+                return None
             if storage_observation is None or current_window is None:
                 return None
             if storage_observation.replaced and storage_name != _ENDER_CHEST:
@@ -1994,7 +2018,7 @@ class Containers:
             )
             if not window_current or conflicted or not all(verified):
                 return
-            if storage_name is not None:
+            if storage_name is not None or hopper:
                 groups = response.containers or ()
                 if len(groups) != 2 or any(len(group.slots) != 1 for group in groups):
                     return

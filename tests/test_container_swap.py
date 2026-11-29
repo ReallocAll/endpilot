@@ -16,6 +16,7 @@ PAPER = range_tests.PAPER
 STICK = range_tests.STICK
 DIAMOND = range_tests.DIAMOND
 CHEST_MINECART = "minecraft:chest_minecart"
+HOPPER_MINECART = "minecraft:hopper_minecart"
 BARREL, SHULKER = range_tests.BARREL, range_tests.SHULKER
 BARREL_BLOCK, ENDER_BLOCK = "minecraft:barrel", "minecraft:ender_chest"
 RED_SHULKER = "minecraft:red_shulker_box"
@@ -737,10 +738,10 @@ class ContainerSwapTests(unittest.IsolatedAsyncioTestCase):
         self.emit(self.b.AddActorPacket(entity_id=entity_id, runtime_id=runtime_id, actor_type=kind,
                                         pos=self.b.Vec3(x=1.5, y=100, z=0.5)))
 
-    def open_cart_slots(self, entity_id=-201, *, width=27, window_type="CONTAINER", ids=(37, 63)):
+    def open_cart_slots(self, entity_id=-201, *, width=27, window_type="CONTAINER", ids=(37, 63), last_slot=26):
         slots = [self.stack() for _ in range(width or 0)]
         for index, stack in ((0, self.stack(PAPER, 7, ids[0])), (2, self.stack(DIAMOND, 9, 81)),
-                             (26, self.stack(STICK, 11, ids[1]))):
+                             (last_slot, self.stack(STICK, 11, ids[1]))):
             if index < len(slots):
                 slots[index] = stack
         self.open_window(window_type, *slots, width=width, entity_unique_id=entity_id)
@@ -791,7 +792,6 @@ class ContainerSwapTests(unittest.IsolatedAsyncioTestCase):
             await self.bot.swap_cursor_with_container(0)
 
         for uid, runtime, kind, type_, width in (
-            (-203, 33, "minecraft:hopper_minecart", "HOPPER", 5),
             (-204, 34, "minecraft:chest_boat", "CONTAINER", 27),
             (-205, 35, "minecraft:minecart", "CONTAINER", 27),
         ):
@@ -802,6 +802,127 @@ class ContainerSwapTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaisesRegex(RuntimeError, "bound chest minecart"):
                         await swap(0, 2, other_area=area)
         self.assertEqual(self.outgoing(), [])
+
+    async def test_hopper_minecart_inventory_swap_uses_only_a_bound_complete_five_slot_window(self):
+        self.observe_storage_actor(-203, 33, HOPPER_MINECART)
+        self.player_slot(4, self.stack(DIAMOND, 9, 27))
+        swap = self.bot.swap_container_items
+        for uid, kind, width in ((-204, "HOPPER", 5), (-203, "CONTAINER", 5),
+                                 (-203, "HOPPER", None), (-203, "HOPPER", 4), (-203, "HOPPER", 6)):
+            with self.subTest(uid=uid, kind=kind, width=width):
+                self.open_cart_slots(uid, window_type=kind, width=width, last_slot=4)
+                with self.assertRaisesRegex(RuntimeError, "bound hopper minecart"):
+                    await swap(4, 4, other_area="inventory")
+        b = self.b
+        self.emit(b.ContainerOpenPacket(container_id=0, type=b.ContainerType.HOPPER, entity_unique_id=-203))
+        self.content(self.stack(STICK, 11, 63), width=5, inventory_id=b.ContainerID.INVENTORY, name=PLAYER)
+        self.player_slot(4, self.stack(DIAMOND, 9, 27))
+        with self.assertRaisesRegex(RuntimeError, "bound hopper minecart"):
+            await swap(0, 4, other_area="inventory")
+        self.open_cart_slots(-203, window_type="HOPPER", width=5, last_slot=4)
+        with self.assertRaisesRegex(ValueError, "0..4"):
+            await swap(5, 4, other_area="inventory")
+        with self.assertRaisesRegex(ValueError, "0..35"):
+            await swap(4, 36, other_area="inventory")
+        with self.assertRaisesRegex(RuntimeError, "before swapping"):
+            await swap(4, 0)
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_hopper_minecart_swap_rechecks_layout_and_entity_instance_at_write(self):
+        self.observe_storage_actor(-203, 33, HOPPER_MINECART)
+        self.player_slot(4, self.stack(DIAMOND, 9, 27))
+        send = self.stream.send
+        for change in ("width", "reopen", "removed", "recreated"):
+            with self.subTest(change=change):
+                self.open_cart_slots(-203, window_type="HOPPER", width=5, last_slot=4)
+
+                async def change_before_write(packet, **kwargs):
+                    if change == "width":
+                        self.content(width=6, name=CHEST)
+                        self.content(*(self.stack(STICK, 11, 63) for _ in range(5)), width=5)
+                    elif change == "reopen":
+                        self.emit(self.b.ContainerClosePacket(container_id=2, container_type=self.b.ContainerType.HOPPER))
+                        self.open_cart_slots(-203, window_type="HOPPER", width=5, last_slot=4)
+                    else:
+                        self.emit(self.b.RemoveActorPacket(entity_id=-203))
+                        if change == "recreated":
+                            self.observe_storage_actor(-203, 33, HOPPER_MINECART)
+                    await send(packet, **kwargs)
+
+                with patch.object(self.stream, "send", change_before_write):
+                    with self.assertRaisesRegex(RuntimeError, "window changed before submission"):
+                        await self.bot.swap_container_items(4, 4, other_area="inventory", timeout=.3)
+                if change == "removed":
+                    self.observe_storage_actor(-203, 33, HOPPER_MINECART)
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_hopper_minecart_cart_slot_freshness_follows_the_instance_across_reopen(self):
+        self.observe_storage_actor(-203, 33, HOPPER_MINECART)
+        pending = self.hold_requests()
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced):
+                self.open_cart_slots(-203, window_type="HOPPER", width=5, last_slot=4)
+                self.player_slot(4, self.stack(DIAMOND, 9, 27))
+                self.player_slot(5, self.stack(PAPER, 3, 54))
+                self.player_slot(6, self.stack())
+                swap = self.start(self.bot.swap_container_items(4, 4, other_area="inventory"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                self.assert_action(request, (CHEST, 4, 63), (PLAYER, 4, 27))
+                closing = await self.submit_storage_close()
+                self.emit(self.b.ContainerClosePacket(container_id=2, container_type=self.b.ContainerType.HOPPER))
+                await closing
+                if replaced:
+                    self.emit(self.b.RemoveActorPacket(entity_id=-203))
+                    self.observe_storage_actor(-203, 33, HOPPER_MINECART)
+                self.open_cart_slots(-203, window_type="HOPPER", width=5, last_slot=4)
+                reopened = self.bot.container_slots[4]
+                self.player_slot(4, self.stack(DIAMOND, 9, 27))
+                if not replaced:
+                    with self.assertRaisesRegex(RuntimeError, "unsettled"):
+                        await self.bot.swap_container_items(4, 5, other_area="inventory")
+                corrections = [(CHEST, 4, 9, 27)]
+                if replaced:
+                    corrections.append((PLAYER, 4, 11, 63))
+                self.reply(request, corrections)
+                self.assertEqual((await swap).result.name, "SUCCESS")
+                self.assertIs(self.bot.container_slots[4], reopened)
+                self.assertEqual(self.bot.inventory_slots[4].net_id_variant, 27)
+                sent = len(self.outgoing())
+                with self.assertRaisesRegex(RuntimeError, "fresh server observation"):
+                    await self.bot.move_inventory_item(4, 6)
+                if not replaced:
+                    with self.assertRaisesRegex(RuntimeError, "observed occupied"):
+                        await self.bot.swap_container_items(4, 5, other_area="inventory")
+                    self.set_slot(2, 4, self.stack(STICK, 11, 66))
+                self.assertEqual(len(self.outgoing()), sent)
+                cart_id = 63 if replaced else 66
+                retry = self.start(self.bot.swap_container_items(4, 5, other_area="inventory"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                self.assert_action(request, (CHEST, 4, cart_id), (PLAYER, 5, 54))
+                self.reply(request, [(CHEST, 4, 3, 54), (PLAYER, 5, 11, cart_id)])
+                self.assertEqual((await retry).result.name, "SUCCESS")
+
+    async def test_hopper_minecart_swap_requires_exact_corrections_for_both_endpoints(self):
+        self.observe_storage_actor(-203, 33, HOPPER_MINECART)
+        pending = self.hold_requests()
+        cart, main = (CHEST, 4, 9, 27), (PLAYER, 4, 11, 63)
+        for corrections in ([cart], [main], [cart, main, (PLAYER, 12, 6, 55)]):
+            with self.subTest(corrections=corrections):
+                self.open_cart_slots(-203, window_type="HOPPER", width=5, last_slot=4)
+                self.player_slot(4, self.stack(DIAMOND, 9, 27))
+                self.player_slot(5, self.stack())
+                before_cart, before_main = self.bot.container_slots[4], self.bot.inventory_slots[4]
+                swapping = self.start(self.bot.swap_container_items(4, 4, other_area="inventory"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                self.reply(request, corrections)
+                self.assertEqual((await swapping).result.name, "SUCCESS")
+                self.assertIs(self.bot.container_slots[4], before_cart)
+                self.assertIs(self.bot.inventory_slots[4], before_main)
+                with self.assertRaisesRegex(RuntimeError, "fresh server observation"):
+                    await self.bot.move_inventory_item(4, 5)
+                with self.assertRaisesRegex(RuntimeError, "fresh server observation"):
+                    await self.bot.take_from_container(4, 5)
+                self.assertTrue(pending.empty())
 
     async def test_mixed_minecart_swap_reads_and_updates_same_number_slots_independently(self):
         self.observe_storage_actor(-201, 31)

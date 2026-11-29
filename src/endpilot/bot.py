@@ -2829,8 +2829,9 @@ class Bot:
         Use a single chest or a verified double chest with the other slot in
         the same chest or in main inventory. A bound chest minecart needs all
         27 observed slots. Its other slot can be in the same minecart or in
-        main inventory. An observed barrel, vanilla shulker box or personal
-        ender chest with all 27 slots can exchange with main inventory.
+        main inventory. A bound hopper minecart with all 5 slots can exchange
+        with main inventory. An observed barrel, vanilla shulker box or
+        personal ender chest with all 27 slots can also exchange with main inventory.
         Return the matching BDS verdict. Matched corrections to both endpoints
         update the observed slots when they corroborate the exchange.
         """
