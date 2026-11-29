@@ -182,6 +182,7 @@ class _PendingStackRequest:
     exclusive_exchange: bool = False
     creative_armor: bool = False
     on_failed_submission: Callable[[], None] | None = None
+    on_retired: Callable[[], None] | None = None
 
     def retain_uncertain_submission(self) -> bool:
         # Only the write hook establishes a possible submission for these endpoints.
@@ -533,7 +534,7 @@ class Inventory:
                 settle_failed = (answered and pending.on_failed_submission is not None and not reply.cancelled()
                                  and reply.exception() is not None)
                 if answered and not settle_failed:
-                    self._pending_requests.pop(request_id)
+                    self._retire_stack_request(request_id)
                     if pending.exclusive_exchange and response.result.name == "SUCCESS":
                         pending.on_unconfirmed()
                     continue
@@ -564,7 +565,7 @@ class Inventory:
                     self._notify_inventory_changes(before)
                     self._notify_equipment_changes(*equipment)
                 finally:
-                    self._pending_requests.pop(request_id, None)
+                    self._retire_stack_request(request_id)
         elif raw.packet_id == b.DisconnectPacket.ID:
             self._end_requests()
         elif raw.packet_id == b.InventoryContentPacket.ID:
@@ -884,6 +885,12 @@ class Inventory:
                 pending.on_unconfirmed()
         self._fail_request(pending.reply, error)
 
+    def _retire_stack_request(self, request_id: int) -> _PendingStackRequest | None:
+        pending = self._pending_requests.pop(request_id, None)
+        if pending is not None and pending.on_retired is not None:
+            pending.on_retired()
+        return pending
+
     def _fail_pending_requests(self, error_type, message, cause, *, retain_submitted_ownership=False):
         for request_id, pending in tuple(self._pending_requests.items()):
             if not pending.reply.done():
@@ -891,7 +898,7 @@ class Inventory:
                 error.__cause__ = cause
                 self._fail_stack_request(pending, error)
             if not (retain_submitted_ownership and pending.retain_uncertain_submission()):
-                self._pending_requests.pop(request_id)
+                self._retire_stack_request(request_id)
 
     def _end_requests(self, cause=None):
         self._request_stream_ended = True
@@ -1062,7 +1069,7 @@ class Inventory:
             except Exception as error:
                 if self._pending_requests.get(request_id) is pending:
                     if not pending.retain_uncertain_submission():
-                        self._pending_requests.pop(request_id)
+                        self._retire_stack_request(request_id)
                     if not reply.done():
                         self._fail_stack_request(pending, error)
 
@@ -1083,7 +1090,7 @@ class Inventory:
         except (TimeoutError, asyncio.CancelledError) as error:
             if task is None:
                 raise
-            if (_wait_for or _at_write is not None) and not pending.submitted and self._pending_requests.pop(request_id, None) is pending:
+            if (_wait_for or _at_write is not None) and not pending.submitted and self._retire_stack_request(request_id) is pending:
                 task.cancel()
                 reply.cancel()
             if _range_step:

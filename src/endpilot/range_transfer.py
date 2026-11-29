@@ -701,7 +701,7 @@ async def _transfer_range(
         ender = containers._tracks_ender_chest(window)
         shulker = containers._tracked_shulker_name(window)
         guarded_block = _ENDER_CHEST if ender else shulker
-        if guarded_block is not None and (containers._storage_block_replaced or containers._window_close_requested):
+        if containers._fixed_storage_write_expired(window):
             return result("window_changed")
         slot_count = containers._observed_window_slot_count(window)
         if whole_window and slot_count is None:
@@ -805,7 +805,7 @@ async def _transfer_range(
                 before_write(request_id)
 
         while remaining:
-            if not window_is_current():
+            if containers._fixed_storage_write_expired(window) or not window_is_current():
                 return result("window_changed")
             block = bot.container_slots
             if block is None:
@@ -1045,9 +1045,7 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
         elif in_container:
             if window.position is None or window.entity_unique_id != -1:
                 raise RuntimeError("open a block storage window before transferring items")
-            if containers._window_chest_pair_changed or (
-                containers._tracks_ender_chest(window) and containers._storage_block_replaced
-            ):
+            if containers._fixed_storage_write_expired(window) or containers._window_chest_pair_changed:
                 return result("window_changed")
             name = containers._observed_window_block_name(window)
             current_name = containers._current_window_block_name(window)
@@ -1104,7 +1102,7 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
         deadline = loop.time() + timeout
         remaining = count
         while remaining:
-            if not window_is_current():
+            if (in_container and containers._fixed_storage_write_expired(window)) or not window_is_current():
                 return result("window_changed")
             if animal is not None:
                 slots = containers.slots

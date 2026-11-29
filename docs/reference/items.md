@@ -147,6 +147,10 @@ stack network IDs.
   for its 27 slots. `await bot.swap_container_items(0, 26)` swaps two slots
   in that same minecart window. `await bot.swap_container_items(26, 26,
   other_area="inventory")` swaps minecart slot 26 with main inventory slot 26.
+- In an observed barrel, vanilla shulker box or personal ender chest, wait
+  for all 27 slots. `await bot.swap_container_items(13, 13,
+  other_area="inventory")` exchanges the storage slot with main inventory.
+  The ender chest slot belongs to the current player.
 
 The call sends one whole-stack exchange and returns the matching BDS verdict.
 The SDK publishes exchanged slot descriptions when both corrections corroborate

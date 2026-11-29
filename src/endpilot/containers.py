@@ -213,13 +213,21 @@ _SHULKER_BOXES = frozenset(
 
 
 _ENDER_CHEST = "minecraft:ender_chest"
+_BARREL = "minecraft:barrel"
 _SHULKER_CONTAINER = "SHULKER_BOX_CONTAINER"
+_FIXED_STORAGE_BLOCKS = _SHULKER_BOXES | {_BARREL, _ENDER_CHEST}
+
+
+@dataclass(slots=True)
+class _StorageBlockObservation:
+    replaced: bool = False
+    layout_changed: bool = False
 
 
 def _storage_window_domain(block_name: str | None) -> str | None:
     if block_name in _PAIRED_CHEST_BLOCKS or block_name == _ENDER_CHEST:
         return "LEVEL_ENTITY_CONTAINER"
-    if block_name == "minecraft:barrel":
+    if block_name == _BARREL:
         return "BARREL_CONTAINER"
     if block_name in _SHULKER_BOXES:
         return _SHULKER_CONTAINER
@@ -303,7 +311,7 @@ class Containers:
         self._layout_token = object()
         self._window_block_name: str | None = None
         self._window_open_block_name: str | None = None
-        self._storage_block_replaced: bool | None = None
+        self._storage_block_observation: _StorageBlockObservation | None = None
         self._window_chest_halves: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None
         self._window_chest_pair_changed = False
         self._window_slot_count: int | None = None
@@ -372,7 +380,7 @@ class Containers:
         self._layout_token = object()
         self._window_block_name = None
         self._window_open_block_name = None
-        self._storage_block_replaced = None
+        self._storage_block_observation = None
         self._window_chest_halves = None
         self._window_chest_pair_changed = False
         self._window_slot_count = None
@@ -406,6 +414,12 @@ class Containers:
             return None
         return self._block_name(self._blocks.observed_block(window.position))
 
+    @property
+    def _storage_block_replaced(self) -> bool | None:
+        observation = self._storage_block_observation
+        # Existing window guards treat either invalidation as expired.
+        return None if observation is None else observation.replaced or observation.layout_changed
+
     def _ordinary_chest_replaced(self) -> bool:
         return self._window_open_block_name == "minecraft:chest" and self._storage_block_replaced is True
 
@@ -423,32 +437,49 @@ class Containers:
 
     def _watch_block_observation(
         self, position: tuple[int, int, int], observe: Callable[[BlockObservation | None], None],
+        *, window_bound: bool = True,
     ) -> Callable[[], None]:
         blocks = self._blocks
+        dimension = blocks.dimension_id
         b = self.packets.protocol.binding
         snapshots = (b.SubChunkPacket.ID, b.LevelChunkPacket.ID)
 
         stop_updates = blocks.subscribe_block_changes(
             lambda change: observe(change.after),
-            position=position, layer=0, dimension_id=blocks.dimension_id,
+            position=position, layer=0, dimension_id=dimension,
         )
 
         def observe_snapshot(raw):
-            if raw.packet_id in snapshots:
+            if raw.packet_id in snapshots and blocks.dimension_id == dimension:
                 # The terrain reader applies full sections before this observer.
                 observe(blocks.observed_block(position))
 
         stop_snapshots = self.packets.subscribe_raw(observe_snapshot)
 
         def stop():
-            if stop not in self._transfer_block_watches:
-                return
-            self._transfer_block_watches.remove(stop)
+            if window_bound:
+                if stop not in self._transfer_block_watches:
+                    return
+                self._transfer_block_watches.remove(stop)
             stop_updates()
             stop_snapshots()
 
-        self._transfer_block_watches.add(stop)
+        if window_bound:
+            self._transfer_block_watches.add(stop)
         return stop
+
+    def _watch_fixed_storage_block(self, position, name, storage, *, window_bound=True):
+        opening_id = self._blocks.observed_block(position).runtime_id
+
+        def observe_storage(block):
+            if block is None:
+                return
+            # A barrel can change its open state while retaining its inventory.
+            changed = self._block_name(block) != _BARREL if name == _BARREL else block.runtime_id != opening_id
+            if block.is_air is True or (block.runtime_id is not None and changed):
+                storage.replaced = True
+
+        return self._watch_block_observation(position, observe_storage, window_bound=window_bound)
 
     def _observed_window_block_state(self, window: ContainerWindow) -> BlockStateObservation | None:
         """Read the current primary block state for this active window."""
@@ -723,9 +754,17 @@ class Containers:
         return (self.window is window and self._window_open_block_name == name
                 and self._storage_block_replaced is not None)
 
-    def _storage_window_is_current(self, window, name):
+    def _storage_window_layout_is_bound(self, window, name):
         return (self._tracks_storage_block(window, name) and not self._storage_block_replaced
-                and self._window_slot_count == 27 and self._current_window_block_name(window) == name)
+                and self._window_slot_count == 27)
+
+    def _storage_window_is_current(self, window, name):
+        return self._storage_window_layout_is_bound(window, name) and self._current_window_block_name(window) == name
+
+    def _fixed_storage_write_expired(self, window):
+        name = self._window_open_block_name
+        return (name in _FIXED_STORAGE_BLOCKS and self._tracks_storage_block(window, name)
+                and (self._window_close_requested or self._storage_block_replaced))
 
     def _watch_paired_chest(self, halves):
         blocks = self._blocks
@@ -765,20 +804,24 @@ class Containers:
 
         self._transfer_block_watches.add(stop)
 
-    def _block_transfer_endpoint(self, index: int, *, domain: str | None = None) -> _BlockTransferEndpoint | None:
+    def _block_transfer_endpoint(
+        self, index: int, *, domain: str | None = None, observing: bool = False,
+    ) -> _BlockTransferEndpoint | None:
         window = self.window
         # An entity window's position does not identify a physical block slot.
         if window is None or window.position is None or window.entity_unique_id not in (-1, 0):
             return None
+        # Slot packets can still identify an already bound layout while terrain is out of view.
+        storage_is_known = self._storage_window_layout_is_bound if observing else self._storage_window_is_current
         if self._tracks_ender_chest(window):
-            if not 0 <= index < 27 or not self._ender_window_is_current(window):
+            if not 0 <= index < 27 or not storage_is_known(window, _ENDER_CHEST):
                 return None
             return _BlockTransferEndpoint(
                 self._dimension, self._layout_token, index, index, None, frozenset(),
                 ender_session=self._ender_session, ender_known=True,
             )
         shulker_name = self._tracked_shulker_name(window)
-        if shulker_name is not None and not self._storage_window_is_current(window, shulker_name):
+        if shulker_name is not None and (not 0 <= index < 27 or not storage_is_known(window, shulker_name)):
             return None
         opening_pair = self._observed_paired_chest_halves(window)
         if opening_pair is not None and not self._paired_chest_window_is_current(window):
@@ -865,7 +908,7 @@ class Containers:
             if self.inventory is not None and entity.is_visible():
                 self.inventory._observe_transfer_slot((entity.instance, index), item)
             return
-        endpoint = self._block_transfer_endpoint(index)
+        endpoint = self._block_transfer_endpoint(index, observing=True)
         if endpoint is not None:
             if self._unconfirmed_block_slots and not endpoint.window_only:
                 unresolved = set()
@@ -901,13 +944,13 @@ class Containers:
                     and int(b.ContainerID.FIRST) <= window.container_id <= int(b.ContainerID.LAST)
                     and (furnace_name := self._current_window_block_name(window)) in _ORDINARY_FURNACE_BLOCKS):
                 self._window_open_block_name = furnace_name
-                self._storage_block_replaced = False
+                furnace = self._storage_block_observation = _StorageBlockObservation()
                 # The native cursor description can precede the furnace contents.
                 self.inventory._set_cursor_window(window)
 
                 def observe_furnace(name):
                     if name is not None and name not in _ORDINARY_FURNACE_BLOCKS:
-                        self._storage_block_replaced = True
+                        furnace.replaced = True
                         if self.inventory._cursor_window is window:
                             self.inventory._set_cursor_window(None)
 
@@ -923,22 +966,14 @@ class Containers:
                     self._window_chest_halves = halves
                     self._watch_paired_chest(halves)
             if _storage_window_domain(block_name) is not None and self.packets.protocol.number == 2225:
-                self._storage_block_replaced = False
+                storage = self._storage_block_observation = _StorageBlockObservation()
 
-                if block_name == _ENDER_CHEST or block_name in _SHULKER_BOXES:
-                    opening_id = self._blocks.observed_block(window.position).runtime_id
-
-                    def observe_storage(block):
-                        if block is not None and (block.is_air is True or (
-                            block.runtime_id is not None and block.runtime_id != opening_id
-                        )):
-                            self._storage_block_replaced = True
-
-                    self._watch_block_observation(window.position, observe_storage)
+                if block_name in _FIXED_STORAGE_BLOCKS:
+                    self._watch_fixed_storage_block(window.position, block_name, storage)
                 else:
                     def observe_target(current_name):
                         if current_name is not None and current_name != block_name:
-                            self._storage_block_replaced = True
+                            storage.replaced = True
 
                     self._watch_transfer_block(window.position, observe_target)
             if self._entities is not None:
@@ -1030,11 +1065,9 @@ class Containers:
                         self.inventory._set_cursor_window(None)
                     if self._window_slot_count == 54 and self._window_chest_halves is not None:
                         self._window_chest_pair_changed = True
-                    if (self._window_slot_count == 27
-                            and (self._window_open_block_name == _ENDER_CHEST
-                                 or self._window_open_block_name in _SHULKER_BOXES)
-                            and self._storage_block_replaced is not None):
-                        self._storage_block_replaced = True
+                    if (self._window_slot_count == 27 and self._window_open_block_name in _FIXED_STORAGE_BLOCKS
+                            and self._storage_block_observation is not None):
+                        self._storage_block_observation.layout_changed = True
                     self._layout_token = object()
                     self._window_slot_count = count
                 self._slots = dict(enumerate(packet.slots))
@@ -1734,8 +1767,15 @@ class Containers:
         window = self.window
         entity = self._entity_container
         cart = entity if entity is not None and entity.actor_type == "minecraft:chest_minecart" else None
+        opening_block = self._window_open_block_name
+        storage_name = opening_block if not other_is_container and opening_block in _FIXED_STORAGE_BLOCKS else None
+        storage_observation = self._storage_block_observation if storage_name is not None else None
 
         def swap_width():
+            if storage_name is not None:
+                if not self._window_close_requested and self._storage_window_is_current(window, storage_name):
+                    return 27
+                return None
             if cart is None:
                 return self._ordinary_chest_width(window) if window is not None else None
             size = cart.slot_count(window)
@@ -1747,7 +1787,8 @@ class Containers:
         width = swap_width()
         chest_size = width if width is not None else 54
         other_size = chest_size if other_is_container else _MAIN_INVENTORY_SIZE
-        chest = "chest minecart" if cart is not None else "single chest" if chest_size == 27 else "chest"
+        chest = ("storage" if storage_name is not None else "chest minecart" if cart is not None
+                 else "single chest" if chest_size == 27 else "chest")
         if type(container_slot) is not int or not 0 <= container_slot < chest_size:
             raise ValueError(f"container_slot must be a {chest} slot within 0..{chest_size - 1}")
         if type(other_slot) is not int or not 0 <= other_slot < other_size:
@@ -1758,27 +1799,42 @@ class Containers:
             raise ValueError("timeout must be finite and nonnegative")
 
         if self.packets.protocol.number != 2225 or width is None:
-            raise RuntimeError("open an observed ordinary single chest with all 27 slots "
-                               "or a verified double chest with all 54 slots before swapping. "
-                               "A swap can also use a bound chest minecart with all 27 slots")
+            message = ("open an observed ordinary single chest with all 27 slots "
+                       "or a verified double chest with all 54 slots before swapping. "
+                       "A swap can also use a bound chest minecart with all 27 slots")
+            if not other_is_container:
+                message += " Inventory swaps can also use an observed barrel, shulker box or personal ender chest with all 27 slots"
+            raise RuntimeError(message)
         layout = self._layout_token
 
         def window_is_current():
             return self._layout_token is layout and swap_width() == width
 
         inventory = self.inventory
-        chest_domain = "LEVEL_ENTITY_CONTAINER"
-        domains = chest_domain, chest_domain if other_is_container else _PLAYER_CONTAINERS[0]
+        storage_domain = _storage_window_domain(storage_name) or "LEVEL_ENTITY_CONTAINER"
+        domains = storage_domain, storage_domain if other_is_container else _PLAYER_CONTAINERS[0]
         indices = container_slot, other_slot
+
         def container_endpoint(index):
             return ((cart.instance, index) if cart is not None
-                    else self._block_transfer_endpoint(index, domain=chest_domain))
+                    else self._block_transfer_endpoint(index, domain=storage_domain))
 
         endpoints = (container_endpoint(container_slot), container_endpoint(other_slot)
                      if other_is_container else (None, other_slot))
         if None in endpoints:
             raise RuntimeError("could not identify the container swap slots")
         main_endpoint = None if other_is_container else endpoints[1]
+        reserve_repeated = main_endpoint is not None and (cart is not None or storage_name is not None)
+
+        def storage_slot_still_matches():
+            current_window = self.window
+            if storage_observation is None or current_window is None:
+                return False
+            if (storage_observation.replaced and storage_name != _ENDER_CHEST
+                    or not self._storage_window_layout_is_bound(current_window, storage_name)):
+                return False
+            current = self._block_transfer_endpoint(container_slot, observing=True)
+            return current is not None and endpoints[0].matches(current)
 
         def read_slot(endpoint, *, confirmed=False):
             if isinstance(endpoint, _BlockTransferEndpoint):
@@ -1833,6 +1889,11 @@ class Containers:
                 current = read_slot(endpoint, confirmed=True)
                 if current is not original or _stack_snapshot(current) != snapshot:
                     raise _InventoryMoveNotSubmitted("container swap slots changed before submission")
+            if storage_observation is not None and storage_name != _ENDER_CHEST:
+                # The block still matters to this verdict after the authorizing window closes.
+                own.on_retired = self._watch_fixed_storage_block(
+                    window.position, storage_name, storage_observation, window_bound=False,
+                )
             # Once submitted, each endpoint needs its own evidence before reuse.
             inventory._unconfirmed_swap_slots.update(endpoints)
 
@@ -1841,7 +1902,7 @@ class Containers:
             conflicted = True
 
         def observe(endpoint, item):
-            if endpoint != main_endpoint and not window_is_current():
+            if endpoint != main_endpoint and not (window_is_current() or storage_slot_still_matches()):
                 return
             snapshot = _stack_snapshot(item)
             previous = observations.get(endpoint, expected[endpoint])
@@ -1850,8 +1911,7 @@ class Containers:
             observations[endpoint] = snapshot
             if snapshot == exchanged[endpoint]:
                 observed_exchange.add(endpoint)
-            elif (cart is not None and not other_is_container and snapshot == expected[endpoint]
-                  and endpoint not in observed_exchange):
+            elif reserve_repeated and snapshot == expected[endpoint] and endpoint not in observed_exchange:
                 # A pre-swap repeat cannot settle a mixed exchange, even if its window then closes.
                 inventory._unconfirmed_swap_slots.add(endpoint)
 
@@ -1860,7 +1920,8 @@ class Containers:
             if response.result.name != "SUCCESS" or (not window_current and main_endpoint is None):
                 return
             receipts = tuple(
-                _exchange_receipt(response, _PLAYER_CONTAINERS if cart is not None and domain == _PLAYER_CONTAINERS[0]
+                _exchange_receipt(response, _PLAYER_CONTAINERS if (cart is not None or storage_name is not None)
+                                  and domain == _PLAYER_CONTAINERS[0]
                                   else (domain,), index, required_name=domain)
                 for domain, index in zip(domains, indices, strict=True)
             )
@@ -1871,7 +1932,8 @@ class Containers:
                 for opposite, transferred, receipt in zip(originals[::-1], snapshots[::-1], receipts, strict=True)
             )
             # A main slot remains owned by this inventory after the storage window changes.
-            current = tuple(read_slot(endpoint) if window_current or endpoint == main_endpoint else None
+            check_storage = verified[0] and storage_slot_still_matches()
+            current = tuple(read_slot(endpoint) if window_current or endpoint == main_endpoint or check_storage else None
                             for endpoint in endpoints)
             latest = tuple(map(_stack_snapshot, current))
             # An unchanged report can clear the pending mark before the receipt disproves it.
@@ -1884,6 +1946,10 @@ class Containers:
             )
             if not window_current or conflicted or not all(verified):
                 return
+            if storage_name is not None:
+                groups = response.containers or ()
+                if len(groups) != 2 or any(len(group.slots) != 1 for group in groups):
+                    return
             updates = []
             for endpoint, item, original, snapshot, opposite, receipt in zip(
                 endpoints, current, originals, latest, originals[::-1], receipts, strict=True,
@@ -2081,6 +2147,20 @@ class Containers:
         animal = kind.removeprefix("minecraft:") if equipment else None
         if window is None or self._slots is None:
             raise RuntimeError("container window or its server-reported slots are unavailable")
+        storage_name = self._window_open_block_name
+        fixed_storage = storage_name in _FIXED_STORAGE_BLOCKS and self._tracks_storage_block(window, storage_name)
+
+        def check_storage_write():
+            closing = self._window_close_requested
+            if (not closing and storage_name != _BARREL) or not self._fixed_storage_write_expired(window):
+                return
+            if _expected_slots is not None:
+                raise _InventoryMoveNotSubmitted("window_changed")
+            if closing:
+                raise RuntimeError("the storage window is closing")
+            raise RuntimeError("container transfer endpoint changed before submission")
+
+        check_storage_write()
         layout = self._layout_token
         observed_slot_count = self._observed_window_slot_count(window)
         opening_pair = self._observed_paired_chest_halves(window)
@@ -2699,6 +2779,7 @@ class Containers:
 
         def before_write():
             nonlocal original_chest, original_player
+            check_storage_write()
             if _range_window_current is None:
                 try:
                     if entity_container is not None:
@@ -2746,6 +2827,7 @@ class Containers:
 
         def before_send():
             nonlocal original_chest, original_player
+            check_storage_write()
             if _range_window_current is not None:
                 check_range_window()
             else:
@@ -2773,7 +2855,7 @@ class Containers:
         if exact_block and not _queued and self._window_open_block_name != "minecraft:chest":
             stop_watching = self._watch_transfer_block(window.position, observe_target)
         check_at_write = (exact_block and not _queued or _range_window_current is not None
-                          or strict_slot_count is not None or opening_pair is not None
+                          or strict_slot_count is not None or opening_pair is not None or fixed_storage
                           or (block_endpoint is not None and block_endpoint.ender_session is not None))
         try:
             return await self.inventory._request_item_stack(
@@ -2844,7 +2926,7 @@ class Containers:
         conflicted = False
 
         def at_write():
-            if not window_is_current():
+            if self._fixed_storage_write_expired(window) or not window_is_current():
                 raise _InventoryMoveNotSubmitted("window_changed")
             own = inventory._pending_requests[request_id]
             if any(pending is not own for pending in inventory._requests_for_endpoints(endpoints)):

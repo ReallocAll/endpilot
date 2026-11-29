@@ -16,6 +16,10 @@ PAPER = range_tests.PAPER
 STICK = range_tests.STICK
 DIAMOND = range_tests.DIAMOND
 CHEST_MINECART = "minecraft:chest_minecart"
+BARREL, SHULKER = range_tests.BARREL, range_tests.SHULKER
+BARREL_BLOCK, ENDER_BLOCK = "minecraft:barrel", "minecraft:ender_chest"
+RED_SHULKER = "minecraft:red_shulker_box"
+STORAGE_SWAPS = ((BARREL_BLOCK, BARREL), (RED_SHULKER, SHULKER), (ENDER_BLOCK, CHEST))
 
 
 class ContainerSwapTests(unittest.IsolatedAsyncioTestCase):
@@ -41,6 +45,687 @@ class ContainerSwapTests(unittest.IsolatedAsyncioTestCase):
     def occupied_chest(self, *, width=27):
         self.open_chest(self.stack(PAPER, 5, 31), self.stack(STICK, 7, 39),
                         self.stack(DIAMOND, 2, 44), width=width)
+
+    def open_storage_swap(self, block, *, position=range_tests.POSITION, width=27, entity=-1):
+        self.observe_block(block, position)
+        slots = [self.stack(DIAMOND, slot + 1, 100 + slot) for slot in range(width or 0)]
+        if len(slots) > 13:
+            slots[13] = self.stack(PAPER, 5, 31)
+        self.open_chest(*slots, position=position, width=width, entity_unique_id=entity)
+
+    def take_storage_swap_slot(self, name="minecraft:paper"):
+        return transfer_range(self.bot, direction="take", item=name, count=1,
+                              source_slots=range(13, 14), destination_slots=range(14, 15), timeout=.3)
+
+    async def submit_storage_close(self):
+        before = len(self.stream.sent)
+        closing = self.start(self.bot.close_container(timeout=3))
+        async with asyncio.timeout(1):
+            while not any(isinstance(packet, self.b.ContainerClosePacket) for packet in self.stream.sent[before:]):
+                await asyncio.sleep(0)
+        return closing
+
+    async def test_storage_swap_disproves_repeated_slot_while_close_is_pending(self):
+        pending = self.hold_requests()
+        for (block, domain), report in product(STORAGE_SWAPS, ("old", "new")):
+            with self.subTest(block=block, report=report):
+                self.open_storage_swap(block)
+                self.player_slot(13, self.stack(STICK, 7, 52))
+                self.player_slot(14, self.stack())
+                swapping = self.start(self.bot.swap_container_items(13, 13, other_area="inventory"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                if report == "old":
+                    swapping.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await swapping
+                window = self.bot.open_window
+                closing = await self.submit_storage_close()
+                self.assertIs(self.bot.open_window, window)
+                self.set_slot(2, 13, self.stack(PAPER, 5, 31) if report == "old" else self.stack(DIAMOND, 1, 76))
+                self.player_slot(13, self.stack(STICK, 7, 52))
+                received = self.bot.container_slots[13]
+                endpoint = self.bot._containers._block_transfer_endpoint(13)
+                self.reply(request, [(domain, 13, 7, 52), (PLAYER, 13, 5, 31)])
+                if report == "new":
+                    self.assertEqual((await swapping).result.name, "SUCCESS")
+                self.assertIs(self.bot.container_slots[13], received)
+                wire_count = len(self.outgoing())
+                try:
+                    for operation in (self.bot.take_from_container, self.bot.put_into_container):
+                        with self.assertRaisesRegex(RuntimeError, "closing|fresh server observation"):
+                            await operation(13, 14, timeout=.15)
+                    self.assertEqual((await self.take_storage_swap_slot()).stop_reason, "window_changed")
+                    within = await transfer_container_range(
+                        self.bot, item="minecraft:paper", count=1,
+                        source_slots=range(13, 14), destination_slots=range(14, 15), timeout=.15,
+                    )
+                    self.assertEqual((within.stop_reason, within.steps), ("window_changed", ()))
+                finally:
+                    leaked = None
+                    if len(self.outgoing()) > wire_count:
+                        leaked = pending.get_nowait()
+                        self.reply(leaked, verdict="ERROR")
+                    self.emit(self.b.ContainerClosePacket(container_id=window.container_id,
+                                                          container_type=self.b.ContainerType.CONTAINER))
+                    await closing
+                    if leaked is not None:
+                        self.fail(f"request reached a closing window: {range_tests.RangeTransferTests.action(leaked)}")
+                self.assertEqual(self.bot._inventory._swap_slots_need_observation((endpoint,)), report == "old")
+                self.open_storage_swap(block)
+                self.set_slot(2, 13, self.stack(STICK, 7, 52))
+                self.player_slot(13, self.stack(PAPER, 5, 31))
+                taking = self.start(self.take_storage_swap_slot("minecraft:stick"))
+                fresh = await asyncio.wait_for(pending.get(), 1)
+                self.assertEqual(fresh.actions[0].source.net_id_variant, 52)
+                self.reply(fresh, [(domain, 13, 6, 52), (PLAYER, 14, 1, 95)])
+                self.assertEqual((await taking).confirmed_count, 1)
+
+    async def test_new_barrel_transfers_recheck_close_at_the_transport_write(self):
+        for route in ("take", "put", "cross_range", "within_range"):
+            with self.subTest(route=route):
+                self.open_storage_swap(BARREL_BLOCK)
+                self.set_slot(2, 14, self.stack())
+                self.player_slot(13, self.stack(PAPER, 2, 53))
+                self.player_slot(14, self.stack())
+                send = self.stream.send
+                entered, release = asyncio.Event(), asyncio.Event()
+
+                async def defer(packet, **kwargs):
+                    if isinstance(packet, self.b.ItemStackRequestPacket):
+                        entered.set()
+                        await release.wait()
+                    await send(packet, **kwargs)
+
+                if route == "take":
+                    operation = self.bot.take_from_container(13, 14, timeout=.3)
+                elif route == "put":
+                    operation = self.bot.put_into_container(13, 14, timeout=.3)
+                elif route == "cross_range":
+                    operation = self.take_storage_swap_slot()
+                else:
+                    operation = transfer_container_range(self.bot, item="minecraft:paper", count=1,
+                        source_slots=range(13, 14), destination_slots=range(14, 15), timeout=.3)
+                wire_count = len(self.outgoing())
+                with patch.object(self.stream, "send", defer):
+                    moving = self.start(operation)
+                    await asyncio.wait_for(entered.wait(), 1)
+                    closing = await self.submit_storage_close()
+                    release.set()
+                    try:
+                        if route in ("take", "put"):
+                            with self.assertRaisesRegex(RuntimeError, "closing"):
+                                await moving
+                        else:
+                            result = await moving
+                            self.assertEqual((result.stop_reason, result.steps), ("window_changed", ()))
+                    finally:
+                        self.emit(self.b.ContainerClosePacket(container_id=2,
+                                                              container_type=self.b.ContainerType.CONTAINER))
+                        await closing
+                        sent = self.outgoing()[wire_count:]
+                        if sent:
+                            self.reply(sent[0], verdict="ERROR")
+                            self.fail(f"late {route} write: {range_tests.RangeTransferTests.action(sent[0])}")
+
+    async def test_single_storage_receipt_retires_a_repeat_after_temporary_loss_of_terrain(self):
+        pending = self.hold_requests()
+        for scope in ("same", "still_hidden", "reopened", "new_stack", "replaced"):
+            with self.subTest(scope=scope):
+                self.open_storage_swap(BARREL_BLOCK)
+                self.player_slot(13, self.stack(STICK, 7, 52))
+                self.player_slot(14, self.stack())
+                swapping = self.start(self.bot.swap_container_items(13, 13, other_area="inventory"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                if scope in ("reopened", "replaced"):
+                    if scope == "replaced":
+                        self.observe_block("minecraft:air")
+                    self.open_storage_swap(BARREL_BLOCK)
+                    self.set_slot(2, 13, self.stack(PAPER, 6, 78))
+                with patch.object(self.bot._blocks, "observed_block", return_value=None):
+                    observed = self.stack(PAPER, 8, 88) if scope == "new_stack" else self.stack(PAPER, 5, 31)
+                    self.set_slot(2, 13, observed)
+                    if scope == "still_hidden":
+                        self.reply(request, [(BARREL, 13, 7, 52)])
+                if scope != "still_hidden":
+                    self.reply(request, [(BARREL, 13, 7, 52)])
+                self.assertEqual((await swapping).result.name, "SUCCESS")
+                fresh = scope in ("new_stack", "replaced")
+                observed_id = 88 if scope == "new_stack" else 31
+                self.assertEqual(self.bot.container_slots[13].net_id_variant, observed_id)
+                self.assertEqual(self.bot.inventory_slots[13].net_id_variant, 52)
+                if not fresh:
+                    before = len(self.outgoing())
+                    try:
+                        self.assertEqual((await self.take_storage_swap_slot()).steps, ())
+                    finally:
+                        if len(self.outgoing()) > before:
+                            leaked = pending.get_nowait()
+                            self.reply(leaked, verdict="ERROR")
+                            self.fail(f"old stack sent after single storage correction: "
+                                      f"{range_tests.RangeTransferTests.action(leaked)}")
+                    self.set_slot(2, 13, self.stack(PAPER, 8, 88))
+                    observed_id = 88
+                taking = self.start(self.take_storage_swap_slot())
+                take = await asyncio.wait_for(pending.get(), 1)
+                self.assertEqual(take.actions[0].source.net_id_variant, observed_id)
+                remaining = 4 if scope == "replaced" else 7
+                self.reply(take, [(BARREL, 13, remaining, observed_id), (PLAYER, 14, 1, 96)])
+                self.assertEqual((await taking).confirmed_count, 1)
+
+    async def test_replaced_barrel_needs_a_new_window_for_a_take(self):
+        self.open_storage_swap(BARREL_BLOCK)
+        self.player_slot(14, self.stack())
+        self.observe_block("minecraft:air")
+        self.observe_block(BARREL_BLOCK)
+        self.set_slot(2, 13, self.stack(PAPER, 5, 31))
+        with self.assertRaisesRegex(RuntimeError, "endpoint changed"):
+            await self.bot.take_from_container(13, 14, timeout=.15)
+        result = await self.take_storage_swap_slot()
+        self.assertEqual((result.stop_reason, result.steps), ("window_changed", ()))
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_bound_storage_preserves_fresh_slot_reports_during_temporary_loss_of_terrain(self):
+        pending = self.hold_requests()
+        b = self.b
+        x, y, z = range_tests.POSITION
+        visible = b.NetworkChunkPublisherUpdatePacket(position=b.BlockPos(x=x, y=y, z=z), radius=32)
+        hidden = b.NetworkChunkPublisherUpdatePacket(position=b.BlockPos(x=x + 128, y=y, z=z), radius=32)
+
+        for (block, domain), reopened, terrain, observed, dual in product(
+            STORAGE_SWAPS, (False, True), ("visible", "hidden", "restored"),
+            ("old", "new_stack", "restored_stack"), (False, True),
+        ):
+            with self.subTest(block=block, reopened=reopened, terrain=terrain, observed=observed, dual=dual):
+                self.emit(visible)
+                self.open_storage_swap(block)
+                self.player_slot(13, self.stack(STICK, 7, 52))
+                self.player_slot(14, self.stack())
+                swapping = self.start(self.bot.swap_container_items(13, 13, other_area="inventory"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                if reopened:
+                    closing = await self.submit_storage_close()
+                    self.emit(b.ContainerClosePacket(container_id=2, container_type=b.ContainerType.CONTAINER))
+                    await closing
+                    self.open_storage_swap(block)
+                if terrain != "visible":
+                    self.emit(hidden)
+                    self.assertIsNone(self.bot.observed_block(range_tests.POSITION))
+                if observed == "new_stack":
+                    slots = dict(self.bot.container_slots)
+                    slots[13] = self.stack(PAPER, 8, 88)
+                    self.content(*(slots[i] for i in range(27)), width=27)
+                else:
+                    if observed == "restored_stack":
+                        self.set_slot(2, 13, self.stack(STICK, 7, 52))
+                    self.set_slot(2, 13, self.stack(PAPER, 5, 31))
+                if terrain != "visible":
+                    with self.assertRaisesRegex(RuntimeError, "before swapping"):
+                        await self.bot.swap_container_items(13, 13, other_area="inventory")
+                    self.assertTrue(pending.empty())
+                seen = self.bot.container_slots[13]
+                if terrain == "restored":
+                    self.emit(visible)
+                    self.observe_block(block)
+                receipts = [(domain, 13, 7, 52)]
+                if dual:
+                    receipts.append((PLAYER, 13, 5, 31))
+                self.reply(request, receipts)
+                self.assertEqual((await swapping).result.name, "SUCCESS")
+                self.assertIs(self.bot.container_slots[13], seen)
+                if not dual or reopened or terrain == "hidden":
+                    self.assertEqual(self.bot.inventory_slots[13].net_id_variant, 52)
+                if terrain == "hidden":
+                    self.emit(visible)
+                    self.observe_block(block)
+
+                if observed == "old":
+                    before = len(self.outgoing())
+                    try:
+                        blocked = await self.take_storage_swap_slot()
+                    finally:
+                        if len(self.outgoing()) != before:
+                            stale = pending.get_nowait()
+                            self.reply(stale, verdict="ERROR")
+                            self.fail(f"disproved stack sent: {range_tests.RangeTransferTests.action(stale)}")
+                    self.assertEqual((blocked.stop_reason, blocked.steps), ("unobserved", ()))
+                    self.set_slot(2, 13, self.stack(PAPER, 8, 88))
+
+                taking = self.start(self.take_storage_swap_slot())
+                writing = self.start(pending.get())
+                await asyncio.wait((taking, writing), timeout=1, return_when=asyncio.FIRST_COMPLETED)
+                if not writing.done():
+                    writing.cancel()
+                    await asyncio.gather(writing, return_exceptions=True)
+                if taking.done():
+                    self.fail(f"fresh storage description could not send: {taking.result().stop_reason}")
+                self.assertFalse(writing.cancelled())
+                take = writing.result()
+                amount, net_id = (5, 31) if observed == "restored_stack" else (8, 88)
+                self.assertEqual(take.actions[0].source.net_id_variant, net_id)
+                self.reply(take, [(domain, 13, amount - 1, net_id), (PLAYER, 14, 1, 98)])
+                self.assertEqual((await taking).confirmed_count, 1)
+
+    async def test_lost_storage_layout_does_not_disown_a_late_swap_on_reopen(self):
+        pending = self.hold_requests()
+        for block, domain, width, scope in (
+            (BARREL_BLOCK, BARREL, 0, "old_stack"),
+            (BARREL_BLOCK, BARREL, 26, "old_stack"),
+            (RED_SHULKER, SHULKER, 0, "old_stack"),
+            (RED_SHULKER, SHULKER, 26, "old_stack"),
+            (BARREL_BLOCK, BARREL, 0, "new_stack"),
+            (RED_SHULKER, SHULKER, 26, "new_stack"),
+            (BARREL_BLOCK, BARREL, 0, "replaced"),
+        ):
+            with self.subTest(block=block, width=width, scope=scope):
+                self.open_storage_swap(block)
+                self.player_slot(13, self.stack(STICK, 7, 52))
+                self.player_slot(14, self.stack())
+                self.player_slot(15, self.stack(PAPER, 2, 66))
+                swapping = self.start(self.bot.swap_container_items(13, 13, other_area="inventory"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                original = self.bot.container_slots
+                closing = await self.submit_storage_close()
+                self.content(width=width)
+                if scope == "replaced":
+                    self.observe_block("minecraft:air")
+                self.content(*(original[i] for i in range(27)), width=27)
+                with self.assertRaisesRegex(RuntimeError, "before swapping"):
+                    await self.bot.swap_container_items(13, 13, other_area="inventory")
+                self.emit(self.b.ContainerClosePacket(container_id=2, container_type=self.b.ContainerType.CONTAINER))
+                await closing
+                self.open_storage_swap(block)
+                if scope == "new_stack":
+                    self.set_slot(2, 13, self.stack(PAPER, 8, 88))
+                old_view = self.bot.container_slots[13]
+                self.reply(request, [(domain, 13, 7, 52), (PLAYER, 13, 5, 31)])
+                self.assertEqual((await swapping).result.name, "SUCCESS")
+                self.assertIs(self.bot.container_slots[13], old_view)
+
+                if scope == "old_stack":
+                    before = len(self.outgoing())
+                    try:
+                        self.assertEqual((await self.take_storage_swap_slot()).steps, ())
+                    finally:
+                        if len(self.outgoing()) != before:
+                            leaked = pending.get_nowait()
+                            self.reply(leaked, verdict="ERROR")
+                            self.fail(f"old stack sent after reopening with a new layout: "
+                                      f"{range_tests.RangeTransferTests.action(leaked)}")
+                    for operation, slots in ((self.bot.take_from_container, (13, 14)),
+                                             (self.bot.put_into_container, (15, 13))):
+                        with self.assertRaisesRegex(RuntimeError, "fresh server observation"):
+                            await operation(*slots)
+                    self.assertEqual(len(self.outgoing()), before)
+                    self.set_slot(2, 13, self.stack(PAPER, 8, 88))
+
+                taking = self.start(self.take_storage_swap_slot())
+                take = await asyncio.wait_for(pending.get(), 1)
+                amount, net_id = (5, 31) if scope == "replaced" else (8, 88)
+                self.assertEqual(take.actions[0].source.net_id_variant, net_id)
+                self.reply(take, [(domain, 13, amount - 1, net_id), (PLAYER, 14, 1, 99)])
+                self.assertEqual((await taking).confirmed_count, 1)
+
+    async def test_storage_swap_tracks_replacement_between_windows_after_the_caller_stops_waiting(self):
+        pending = self.hold_requests()
+        observers = self.bot._blocks._block_observers
+        for block, domain, width, report, wait in (
+            (BARREL_BLOCK, BARREL, 0, "replacement", "cancel"),
+            (RED_SHULKER, SHULKER, 26, "replacement", "timeout"),
+            (BARREL_BLOCK, BARREL, 26, "old", "timeout"),
+            (RED_SHULKER, SHULKER, 0, "new", "cancel"),
+        ):
+            with self.subTest(block=block, width=width, report=report, wait=wait):
+                self.emit(self.b.ContainerClosePacket(container_id=2, container_type=self.b.ContainerType.CONTAINER))
+                base_observers = set(observers)
+                self.open_storage_swap(block)
+                self.player_slot(13, self.stack(STICK, 7, 52))
+                self.player_slot(14, self.stack())
+                swapping = self.start(self.bot.swap_container_items(13, 13, other_area="inventory", timeout=.15))
+                request = await asyncio.wait_for(pending.get(), 1)
+                if wait == "cancel":
+                    swapping.cancel()
+                error = asyncio.CancelledError if wait == "cancel" else TimeoutError
+                with self.assertRaises(error):
+                    await swapping
+
+                closing = await self.submit_storage_close()
+                self.content(width=width)
+                self.emit(self.b.ContainerClosePacket(container_id=2, container_type=self.b.ContainerType.CONTAINER))
+                await closing
+                self.assertIsNone(self.bot.open_window)
+                if report == "replacement":
+                    self.observe_block("minecraft:air")
+                surviving = set(observers) - base_observers
+                self.open_storage_swap(block)
+                if report == "new":
+                    self.set_slot(2, 13, self.stack(PAPER, 8, 88))
+                observed = self.bot.container_slots[13]
+                self.reply(request, [(domain, 13, 7, 52), (PLAYER, 13, 5, 31)])
+                self.assertIs(self.bot.container_slots[13], observed)
+                self.assertEqual(len(surviving), 1)
+                self.assertTrue(surviving.isdisjoint(observers))
+
+                if report == "old":
+                    before = len(self.outgoing())
+                    with self.assertRaisesRegex(RuntimeError, "fresh server observation"):
+                        await self.bot.take_from_container(13, 14)
+                    self.assertEqual(len(self.outgoing()), before)
+                    self.set_slot(2, 13, self.stack(PAPER, 8, 88))
+
+                taking = self.start(self.take_storage_swap_slot())
+                take = await self.range_request(pending, taking)
+                amount, net_id = (5, 31) if report == "replacement" else (8, 88)
+                self.assertEqual(take.actions[0].source.net_id_variant, net_id)
+                self.reply(take, [(domain, 13, amount - 1, net_id), (PLAYER, 14, 1, 99)])
+                self.assertEqual((await taking).confirmed_count, 1)
+
+    async def test_submitted_storage_swap_observation_is_released_with_its_request(self):
+        pending = self.hold_requests()
+        observers = self.bot._blocks._block_observers
+        subscribers = self.stream.observers
+        for block, domain, outcome in (
+            (BARREL_BLOCK, BARREL, "success"),
+            (RED_SHULKER, SHULKER, "refused"),
+            (BARREL_BLOCK, BARREL, "before_write"),
+            (ENDER_BLOCK, CHEST, "success"),
+            (RED_SHULKER, SHULKER, "end_session"),
+        ):
+            with self.subTest(block=block, outcome=outcome):
+                self.open_storage_swap(block)
+                self.player_slot(13, self.stack(STICK, 7, 52))
+                block_observers, raw_observers = set(observers), set(subscribers)
+                operation = self.bot.swap_container_items(13, 13, other_area="inventory")
+                if outcome == "before_write":
+                    failure = OSError("failed before sending the swap")
+                    with patch.object(self.stream, "send", side_effect=failure):
+                        with self.assertRaises(OSError) as raised:
+                            await operation
+                    self.assertIs(raised.exception, failure)
+                    self.assertEqual(set(observers), block_observers)
+                    self.assertEqual(set(subscribers), raw_observers)
+                    self.assertTrue(pending.empty())
+                    continue
+
+                swapping = self.start(operation)
+                request = await asyncio.wait_for(pending.get(), 1)
+                request_observers = set(observers) - block_observers
+                request_subscribers = set(subscribers) - raw_observers
+                physical_watch = int(block != ENDER_BLOCK)
+                self.assertEqual(len(request_observers), physical_watch)
+                self.assertEqual(len(request_subscribers), physical_watch)
+                if outcome == "end_session":
+                    await self.bot.close()
+                    with self.assertRaises(ConnectionError):
+                        await swapping
+                elif outcome == "refused":
+                    self.reply(request, verdict="ERROR")
+                    self.assertEqual((await swapping).result.name, "ERROR")
+                else:
+                    self.reply(request, [(domain, 13, 7, 52), (PLAYER, 13, 5, 31)])
+                    self.assertEqual((await swapping).result.name, "SUCCESS")
+                self.assertTrue(request_observers.isdisjoint(observers))
+                self.assertTrue(request_subscribers.isdisjoint(subscribers))
+
+    async def test_storage_inventory_swaps_use_the_fixed_domains_for_all_vanilla_shulker_colors(self):
+        pending = self.hold_requests()
+        colors = ("black", "blue", "brown", "cyan", "gray", "green", "light_blue", "light_gray",
+                  "lime", "magenta", "orange", "pink", "purple", "undyed", "white", "yellow")
+        extra_colors = tuple((f"minecraft:{color}_shulker_box", SHULKER) for color in colors)
+        for block, domain in (*STORAGE_SWAPS, *extra_colors):
+            with self.subTest(block=block):
+                self.open_storage_swap(block)
+                self.content(*(self.stack(PAPER, 64, 300 + slot) for slot in range(36)), width=36,
+                             inventory_id=self.b.ContainerID.INVENTORY, name=PLAYER)
+                self.player_slot(13, self.stack(STICK, 7, 52))
+                box = {slot: self.descriptor(item) for slot, item in self.bot.container_slots.items()}
+                pack = {slot: self.descriptor(item) for slot, item in self.bot.inventory_slots.items()}
+                swapping = self.start(self.bot.swap_container_items(13, 13, other_area="inventory"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                self.assert_action(request, (domain, 13, 31), (PLAYER, 13, 52))
+                self.set_slot(2, 13, self.stack(STICK, 7, 52))  # Stock storage report before the verdict.
+                self.reply(request, [(domain, 13, 7, 52), (PLAYER, 13, 5, 31)])
+                self.assertEqual((await swapping).result.name, "SUCCESS")
+                self.assertEqual({slot: self.descriptor(item) for slot, item in self.bot.container_slots.items()},
+                                 box | {13: pack[13]})
+                self.assertEqual({slot: self.descriptor(item) for slot, item in self.bot.inventory_slots.items()},
+                                 pack | {13: box[13]})
+                self.assertIsNone(self.bot.last_cursor_observation)
+        self.assertEqual(len(self.outgoing()), len(STORAGE_SWAPS + extra_colors))
+
+    async def test_storage_inventory_swap_requires_confirmed_27_slot_block_and_distinct_occupied_items(self):
+        swap = self.bot.swap_container_items
+        self.player_slot(13, self.stack(STICK, 7, 52))
+        for block, width, entity in (
+            (RED_SHULKER, None, -1), (BARREL_BLOCK, 26, -1), (ENDER_BLOCK, 28, -1),
+            (RED_SHULKER, 27, -40), ("minecraft:trapped_chest", 27, -1), ("minecraft:dropper", 27, -1),
+        ):
+            with self.subTest(block=block, width=width, entity=entity):
+                self.open_storage_swap(block, width=width, entity=entity)
+                with self.assertRaisesRegex(RuntimeError, "before swapping"):
+                    await swap(13, 13, other_area="inventory")
+        self.open_storage_swap("minecraft:stone")
+        self.observe_block(RED_SHULKER)
+        with self.assertRaisesRegex(RuntimeError, "before swapping"):
+            await swap(13, 13, other_area="inventory")
+        for block, _ in STORAGE_SWAPS:
+            self.open_storage_swap(block)
+            with self.assertRaisesRegex(RuntimeError, "before swapping"):
+                await swap(13, 14)
+            for source, target in ((27, 13), (13, 36), (True, 13)):
+                with self.assertRaises(ValueError):
+                    await swap(source, target, other_area="inventory")
+            for invalid in (self.stack(), self.stack(STICK, 7), self.stack(STICK, 7, 31)):
+                self.player_slot(13, invalid)
+                with self.assertRaisesRegex(RuntimeError, "stack network IDs"):
+                    await swap(13, 13, other_area="inventory")
+            self.player_slot(13, self.stack(PAPER, 7, 52, user_data=b"different metadata"))
+            with self.assertRaisesRegex(ValueError, "different item types"):
+                await swap(13, 13, other_area="inventory")
+            self.player_slot(13, self.stack(STICK, 7, 52))
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_storage_inventory_swap_rechecks_layout_and_replacement_before_writing(self):
+        for block, changed in (
+            (RED_SHULKER, "minecraft:blue_shulker_box"),
+            (BARREL_BLOCK, "unknown"),
+            (ENDER_BLOCK, "minecraft:air"),
+            (BARREL_BLOCK, "width"),
+            (RED_SHULKER, "reopen"),
+            (ENDER_BLOCK, "close"),
+        ):
+            with self.subTest(block=block, changed=changed):
+                self.open_storage_swap(block)
+                self.player_slot(13, self.stack(STICK, 7, 52))
+                send = self.stream.send
+                entered, release = asyncio.Event(), asyncio.Event()
+
+                async def defer(packet, **kwargs):
+                    if isinstance(packet, self.b.ItemStackRequestPacket):
+                        entered.set()
+                        await release.wait()
+                    await send(packet, **kwargs)
+
+                with patch.object(self.stream, "send", defer):
+                    swapping = self.start(self.bot.swap_container_items(13, 13, other_area="inventory"))
+                    await asyncio.wait_for(entered.wait(), 1)
+                    if changed == "reopen":
+                        self.open_storage_swap(block)
+                    elif changed == "close":
+                        closing = self.start(self.bot.close_container(timeout=2))
+                        async with asyncio.timeout(1):
+                            while not any(isinstance(packet, self.b.ContainerClosePacket) for packet in self.stream.sent):
+                                await asyncio.sleep(0)
+                    elif changed == "width":
+                        self.content(width=26)
+                        self.content(width=27)
+                    else:
+                        if changed == "unknown":
+                            self.observe_block(block, runtime_id=123456789)
+                        else:
+                            self.observe_block(changed)
+                        self.observe_block(block)
+                    release.set()
+                    with self.assertRaisesRegex(RuntimeError, "window changed before submission"):
+                        await swapping
+                if changed != "reopen":
+                    with self.assertRaisesRegex(RuntimeError, "before swapping"):
+                        await self.bot.swap_container_items(13, 13, other_area="inventory")
+                if changed == "close":
+                    self.emit(self.b.ContainerClosePacket(container_id=2, container_type=self.b.ContainerType.CONTAINER))
+                    await closing
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_barrel_inventory_swap_accepts_the_observed_open_state(self):
+        self.open_storage_swap(BARREL_BLOCK)
+        self.observe_block(BARREL_BLOCK, runtime_id=3437772462)  # Same facing, open_bit set.
+        self.player_slot(13, self.stack(STICK, 7, 52))
+        pending = self.hold_requests()
+        swapping = self.start(self.bot.swap_container_items(13, 13, other_area="inventory"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.assert_action(request, (BARREL, 13, 31), (PLAYER, 13, 52))
+        self.reply(request, [(BARREL, 13, 7, 52), (PLAYER, 13, 5, 31)])
+        self.assertEqual((await swapping).result.name, "SUCCESS")
+
+    async def test_storage_inventory_swap_needs_unique_exact_dual_corrections(self):
+        pending = self.hold_requests()
+        for block, domain in STORAGE_SWAPS:
+            for bad in ("missing", "alias", "dynamic", "repeat", "requested", "amount", "net_id"):
+                with self.subTest(block=block, bad=bad):
+                    self.open_storage_swap(block)
+                    self.player_slot(13, self.stack(STICK, 7, 52))
+                    self.player_slot(14, self.stack())
+                    swapping = self.start(self.bot.swap_container_items(13, 13, other_area="inventory"))
+                    request = await asyncio.wait_for(pending.get(), 1)
+                    other = (PLAYER, 13, 5, 31)
+                    correction = (domain, 13, 7, 52)
+                    rows = {
+                        "missing": [other], "alias": [correction, ("INVENTORY_CONTAINER", 13, 5, 31)],
+                        "repeat": [correction, other, other],
+                        "amount": [(domain, 13, 6, 52), other], "net_id": [(domain, 13, 7, 53), other],
+                    }.get(bad, [correction, other])
+
+                    def adjust(groups):
+                        if bad == "dynamic":
+                            groups[0].full_container_name = self.b.FullContainerName(
+                                name=self.b.ContainerEnumName[domain], dynamic_id=99,
+                            )
+                        if bad == "requested":
+                            slot, = groups[0].slots
+                            slot.requested_slot = 14
+                            groups[0].slots = [slot]
+
+                    self.reply(request, rows, adjust=adjust)
+                    self.assertEqual((await swapping).result.name, "SUCCESS")
+                    self.assertEqual(self.bot.container_slots[13].net_id_variant, 31)
+                    self.assertEqual(self.bot.inventory_slots[13].net_id_variant, 52)
+                    self.assertEqual((await self.take_storage_swap_slot()).steps, ())
+                    with self.assertRaisesRegex(RuntimeError, "fresh server observation"):
+                        await self.bot.move_inventory_item(13, 14)
+                    self.assertTrue(pending.empty())
+
+    async def test_late_storage_inventory_swap_retires_old_reopen_stacks_and_preserves_later_changes(self):
+        pending = self.hold_requests()
+        for (block, domain), ending in product(STORAGE_SWAPS, ("late_success", "late_rejection", "restored")):
+            with self.subTest(block=block, ending=ending):
+                if block == ENDER_BLOCK:
+                    self.emit(self.b.ChangeDimensionPacket(dimension_id=0))
+                self.open_storage_swap(block)
+                self.player_slot(13, self.stack(STICK, 7, 52))
+                self.player_slot(14, self.stack())
+                swapping = self.start(self.bot.swap_container_items(13, 13, other_area="inventory"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                swapping.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await swapping
+                old = self.bot.open_window
+                other_position = range_tests.POSITION
+                if block == ENDER_BLOCK:
+                    self.emit(self.b.ChangeDimensionPacket(dimension_id=1))
+                    other_position = range_tests.EAST
+                self.open_storage_swap(block, position=other_position)
+                self.assertEqual(self.bot.open_window.container_id, old.container_id)
+                self.assertIsNot(self.bot.open_window, old)
+                if ending == "restored":
+                    self.set_slot(2, 13, self.stack(STICK, 7, 52))
+                    self.player_slot(13, self.stack(PAPER, 5, 31))
+                    self.set_slot(2, 13, self.stack(PAPER, 5, 31))
+                self.player_slot(13, self.stack(STICK, 7, 52))
+                self.assertEqual((await self.take_storage_swap_slot()).steps, ())
+                self.reply(request, [(domain, 13, 7, 52), (PLAYER, 13, 5, 31)],
+                           verdict="ERROR" if ending == "late_rejection" else "SUCCESS")
+                self.assertEqual(self.bot.container_slots[13].net_id_variant, 31)
+                self.assertEqual(self.bot.inventory_slots[13].net_id_variant, 52)
+                if ending != "restored":
+                    self.assertEqual((await self.take_storage_swap_slot()).steps, ())
+                    with self.assertRaisesRegex(RuntimeError, "fresh server observation"):
+                        await self.bot.move_inventory_item(13, 14)
+                    self.assertTrue(pending.empty())
+                    self.set_slot(2, 13, self.stack(STICK, 7, 52))
+                taking = self.start(self.take_storage_swap_slot(
+                    "minecraft:paper" if ending == "restored" else "minecraft:stick",
+                ))
+                fresh = await asyncio.wait_for(pending.get(), 1)
+                action, = fresh.actions
+                held = (5, 31) if ending == "restored" else (7, 52)
+                self.assertEqual((action.source.slot, action.source.net_id_variant, action.destination.slot),
+                                 (13, held[1], 14))
+                self.reply(fresh, [(domain, 13, held[0] - 1, held[1]), (PLAYER, 14, 1, 90)])
+                self.assertEqual((await taking).confirmed_count, 1)
+                self.player_slot(13, self.stack(PAPER, 5, 31))
+                self.player_slot(14, self.stack())
+                moving = self.start(self.bot.move_inventory_item(13, 14))
+                fresh = await asyncio.wait_for(pending.get(), 1)
+                self.assertEqual(fresh.actions[0].source.net_id_variant, 31)
+                self.reply(fresh, [(PLAYER, 13, 4, 31), (PLAYER, 14, 1, 91)])
+                self.assertEqual((await moving).result.name, "SUCCESS")
+
+    async def test_late_storage_inventory_swap_leaves_a_different_window_independent(self):
+        pending = self.hold_requests()
+        for old_block, old_domain, new_block, new_domain, target in (
+            (BARREL_BLOCK, BARREL, BARREL_BLOCK, BARREL, range_tests.EAST),
+            (RED_SHULKER, SHULKER, "minecraft:blue_shulker_box", SHULKER, range_tests.POSITION),
+            (ENDER_BLOCK, CHEST, BARREL_BLOCK, BARREL, range_tests.POSITION),
+        ):
+            with self.subTest(old=old_block, new=new_block):
+                self.open_storage_swap(old_block)
+                self.player_slot(13, self.stack(STICK, 7, 52))
+                self.player_slot(14, self.stack())
+                swapping = self.start(self.bot.swap_container_items(13, 13, other_area="inventory"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                self.open_storage_swap(new_block, position=target)
+                self.player_slot(13, self.stack(DIAMOND, 1, 62))
+                self.reply(request, [(old_domain, 13, 7, 52), (PLAYER, 13, 5, 31)])
+                self.assertEqual((await swapping).result.name, "SUCCESS")
+                self.assertEqual(self.bot.container_slots[13].net_id_variant, 31)
+                self.assertEqual(self.bot.inventory_slots[13].net_id_variant, 62)
+                taking = self.start(self.take_storage_swap_slot())
+                next_request = await asyncio.wait_for(pending.get(), 1)
+                source = next_request.actions[0].source
+                self.assertEqual((source.full_container_name.name.name, source.slot, source.net_id_variant),
+                                 (new_domain, 13, 31))
+                self.reply(next_request, [(new_domain, 13, 4, 31), (PLAYER, 14, 1, 97)])
+                self.assertEqual((await taking).confirmed_count, 1)
+
+    async def test_ender_inventory_swap_does_not_share_pending_slots_between_players(self):
+        other = ContainerSwapTests()
+        await other.asyncSetUp()
+        self.addAsyncCleanup(other.bot.close)
+        for player in (self, other):
+            player.open_storage_swap(ENDER_BLOCK)
+            player.player_slot(13, player.stack(STICK, 7, 52))
+        own_pending, other_pending = self.hold_requests(), other.hold_requests()
+        own = self.start(self.bot.swap_container_items(13, 13, other_area="inventory"))
+        own_request = await asyncio.wait_for(own_pending.get(), 1)
+        separate = self.start(other.bot.swap_container_items(13, 13, other_area="inventory"))
+        other_request = await asyncio.wait_for(other_pending.get(), 1)
+        rows = [(CHEST, 13, 7, 52), (PLAYER, 13, 5, 31)]
+        self.reply(own_request, rows)
+        self.assertEqual((await own).result.name, "SUCCESS")
+        self.assertFalse(separate.done())
+        self.assertEqual(other.bot.container_slots[13].net_id_variant, 31)
+        other.reply(other_request, rows, verdict="ERROR")
+        self.assertEqual((await separate).result.name, "ERROR")
+        self.assertEqual(other.bot.inventory_slots[13].net_id_variant, 52)
 
     def observe_storage_actor(self, entity_id, runtime_id, kind=CHEST_MINECART):
         self.emit(self.b.AddActorPacket(entity_id=entity_id, runtime_id=runtime_id, actor_type=kind,
@@ -765,8 +1450,12 @@ class ContainerSwapTests(unittest.IsolatedAsyncioTestCase):
                 self.occupied_chest(width=width)
                 with self.assertRaisesRegex(RuntimeError, "ordinary single chest"):
                     await self.bot.swap_container_items(0, 1)
-                with self.assertRaisesRegex(RuntimeError, "verified double chest"):
-                    await self.bot.swap_container_items(31, 31, other_area="inventory")
+                if block == BARREL_BLOCK:
+                    with self.assertRaisesRegex(ValueError, "0..26"):
+                        await self.bot.swap_container_items(31, 31, other_area="inventory")
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "verified double chest"):
+                        await self.bot.swap_container_items(31, 31, other_area="inventory")
         self.observe_chest_pair()
         self.open_chest(width=54, entity_unique_id=35)
         with self.assertRaisesRegex(RuntimeError, "verified double chest"):
