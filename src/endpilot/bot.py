@@ -2742,14 +2742,16 @@ class Bot:
         return await _transfer_cursor(self, destination_slots, mode="return", area="container", timeout=timeout)
 
     async def click_window_slot(
-        self, slot: int, *, area: Literal["inventory", "container", "crafting", "armor"] = "inventory",
+        self, slot: int, *, area: Literal["inventory", "container", "crafting", "armor", "offhand"] = "inventory",
         button: Literal["left", "right"] = "left", timeout: float = 15,
     ):
-        """Click an observed main inventory, ordinary chest, crafting input or armor slot.
+        """Click an observed inventory, container, crafting, armor or offhand slot.
 
         Crafting uses native slots 28–31 in a survival inventory window or
         slots 32–40 at a workbench in survival. Armor uses slots 0–3 (head,
-        chest, legs, feet) in a survival inventory window.
+        chest, legs, feet) in a survival inventory window. Offhand uses slot 0
+        in your own survival inventory window. The server decides which items
+        can be placed in the offhand.
         Return the matching BDS item-stack verdict, or None for two empty slots
         or an observed compatible full stack. Each click submits at most one request.
         """

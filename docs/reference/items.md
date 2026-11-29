@@ -306,13 +306,21 @@ Clicking an occupied slot with a different armor item for the same body slot
 swaps the two items. A piece for another body slot fails before sending a
 request. Refresh the personal inventory to get current descriptions.
 
+Use `await bot.click_window_slot(0, area="offhand")` in your own open
+protocol 2225 survival inventory. Slot `0` selects the offhand. The click
+uses the observed offhand and the current window's cursor, so it can move
+items when the main inventory is full. Both buttons follow the stack
+behavior below. The server decides which items fit and can return
+`CANNOT_PLACE_ITEM`. Offhand clicks share the offhand slot with
+`equip_offhand` and `unequip_offhand`.
+
 An empty cursor picks up the entire stack with a left-click, or half rounded
 up with a right-click. An occupied cursor left-click fills a compatible slot
 up to its stack limit, or places the entire stack in an empty slot. A
 right-click places one item. In the main inventory or an ordinary chest,
 either button swaps entire stacks with different item types or different
 custom names on otherwise identical name-only descriptions. In a crafting
-grid or armor slot, exchange requires different item IDs. Compatible stacks
+grid, armor slot or the offhand, exchange requires different item IDs. Compatible stacks
 have matching item IDs, auxiliary values, block runtime IDs and serialized
 item data.
 

@@ -88,12 +88,14 @@ _MAIN_INVENTORY_SIZE = 36
 _PLAYER_CONTAINERS = ("COMBINED_HOTBAR_AND_INVENTORY_CONTAINER", "INVENTORY_CONTAINER", "HOTBAR_CONTAINER")
 _CURSOR_CONTAINER = "CURSOR_CONTAINER"
 _ARMOR_CONTAINER = "ARMOR_CONTAINER"
+_OFFHAND_CONTAINER = "OFFHAND_CONTAINER"
+_OFFHAND_REQUEST_SLOT = 1  # Inventory observations index the offhand at 0.
 _ARMOR_SLOT_NAMES = ("head", "chest", "legs", "feet")
 _EQUIPMENT_SLOT_NAMES = (*_ARMOR_SLOT_NAMES, "offhand")
 _OFFHAND_EQUIPMENT_INDEX = len(_ARMOR_SLOT_NAMES)
 _ARMOR_SUFFIXES = ("_helmet", "_chestplate", "_leggings", "_boots")
 _DAMAGE_ARMOR_SLOTS = tuple((_ARMOR_CONTAINER, slot) for slot in range(len(_ARMOR_SLOT_NAMES)))
-_DAMAGE_OFFHAND_SLOT = ("OFFHAND_CONTAINER", 0)
+_DAMAGE_OFFHAND_SLOT = (_OFFHAND_CONTAINER, 0)
 
 
 def _normal_armor_fits_slot(name: str | None, slot: int) -> bool:
@@ -959,7 +961,7 @@ class Inventory:
                     endpoints.add((None, int(part.slot)))
                 elif container.name.name == "ARMOR_CONTAINER":
                     endpoints.add(("ARMOR_CONTAINER", int(part.slot)))
-                elif container.name.name == "OFFHAND_CONTAINER":
+                elif container.name.name == _OFFHAND_CONTAINER:
                     endpoints.add(_DAMAGE_OFFHAND_SLOT)
         return frozenset(endpoints)
 
@@ -1590,8 +1592,7 @@ class Inventory:
             )
 
         player = slot_info("COMBINED_HOTBAR_AND_INVENTORY_CONTAINER", index, player_item)
-        # Inventory packets describe the offhand at index 0. Stack requests use slot 1.
-        offhand = slot_info("OFFHAND_CONTAINER", 1, offhand_item)
+        offhand = slot_info(_OFFHAND_CONTAINER, _OFFHAND_REQUEST_SLOT, offhand_item)
         source, destination = (player, offhand) if into_offhand else (offhand, player)
         source_item, destination_item = (player_item, offhand_item) if into_offhand else (offhand_item, player_item)
         if not source_item.id:
@@ -1616,11 +1617,9 @@ class Inventory:
 
         checked_take = automatic or exact_take
         player_endpoint = (None, index)
-        if checked_take:
-            expected = {
-                player_endpoint: _stack_snapshot(player_item),
-                _DAMAGE_OFFHAND_SLOT: _stack_snapshot(offhand_item),
-            }
+        player_before = _stack_snapshot(player_item)
+        offhand_before = _stack_snapshot(offhand_item)
+        expected = {player_endpoint: player_before, _DAMAGE_OFFHAND_SLOT: offhand_before}
         changed = set()
 
         def before_send():
@@ -1657,6 +1656,20 @@ class Inventory:
                 return endpoint not in changed and _stack_snapshot(current) == expected[endpoint]
             return current is original
 
+        def matches_main_move(receipt):
+            if receipt is None:
+                return False
+            count = int(receipt.amount)
+            net_id = 0 if receipt.item_stack_net_id is None else int(receipt.item_stack_net_id.raw_id)
+            if not exact_take:
+                return ((count, net_id) == (offhand_before.count, offhand_before.net_id or 0)
+                        and (count, net_id) != (player_before.count, player_before.net_id or 0))
+            if count != player_before.count + take_amount:
+                return False
+            if player_before.count:
+                return net_id == player_before.net_id
+            return (net_id == offhand_before.net_id) == (take_amount == offhand_before.count)
+
         def apply(response):
             # The matching verdict still belongs to the player's slots after the screen closes.
             success = response.result.name == "SUCCESS"
@@ -1670,22 +1683,34 @@ class Inventory:
                     return None
                 return _response_item(b, replacement, replacement, slot)
 
+            offhand_receipt = _exchange_receipt(response, (_OFFHAND_CONTAINER,), _OFFHAND_REQUEST_SLOT)
+            if offhand_receipt is not None and slot_unchanged(_DAMAGE_OFFHAND_SLOT, self._offhand_slot, offhand_item):
+                self._set_offhand_slot(corrected(offhand_item, offhand_after, offhand_receipt))
             for container in response.containers or ():
                 name = container.full_container_name.name.name
                 for slot in container.slots:
                     # Preserve typed observations received before the matching verdict.
-                    if (name == "OFFHAND_CONTAINER" and slot.slot == 1
-                            and slot_unchanged(_DAMAGE_OFFHAND_SLOT, self._offhand_slot, offhand_item)):
-                        self._set_offhand_slot(corrected(offhand_item, offhand_after, slot))
-                    elif (name in (
-                        "HOTBAR_CONTAINER", "INVENTORY_CONTAINER", "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER",
-                    ) and slot.slot == index and slot_unchanged(player_endpoint, self._slots.get(index), player_item)):
+                    if (name in _PLAYER_CONTAINERS and slot.slot == index
+                            and slot_unchanged(player_endpoint, self._slots.get(index), player_item)):
                         self._set_slot(index, corrected(player_item, player_after, slot))
+
+            if (success and _DAMAGE_OFFHAND_SLOT not in changed and _valid_transfer_stack(offhand_item)
+                    and _stack_snapshot(self._offhand_slot) == offhand_before):
+                if offhand_receipt is None:
+                    disproved = matches_main_move(_exchange_receipt(response, _PLAYER_CONTAINERS, index))
+                else:
+                    net_id = offhand_receipt.item_stack_net_id
+                    disproved = (int(offhand_receipt.amount), 0 if net_id is None else int(net_id.raw_id)) != (
+                        offhand_before.count, offhand_before.net_id or 0,
+                    )
+                if disproved:
+                    # The repeated pre-request report is still readable but cannot authorize another write.
+                    self._unconfirmed_swap_slots.add(_DAMAGE_OFFHAND_SLOT)
 
         return await self._request_item_stack(
             request, apply, timeout=timeout,
             before_send=None if checked_take else before_send, _at_write=before_send if checked_take else None,
-            _on_slot_observed=observe if automatic else None,
+            _on_slot_observed=observe,
             _automatic_unequip=automatic, _exact_offhand_take=exact_take,
         )
 
@@ -1703,6 +1728,12 @@ class Inventory:
                 and self._window_armor_slots.get(index) == (_stack_snapshot(item), self._game_mode_generation())
                 and not self._swap_slots_need_observation((_DAMAGE_ARMOR_SLOTS[index],))):
             return item
+        return None
+
+    def _known_offhand_transfer_slot(self):
+        if (_valid_transfer_stack(self._offhand_slot)
+                and not self._swap_slots_need_observation((_DAMAGE_OFFHAND_SLOT,))):
+            return self._offhand_slot
         return None
 
     def _write_cursor_armor_correction(self, index, item):
@@ -1726,6 +1757,20 @@ class Inventory:
         if peer_stale:
             self._invalidate_cursor_peer(endpoints[1], crafting)
 
+    def _settle_offhand_click_without_pair(self, endpoints, before, offhand_after, reported, *,
+                                         cursor_current, conflicted):
+        # The offhand outlives its cursor window. Only a complete matching receipt
+        # can reconstruct it, and a newer typed report keeps its own authority.
+        current = tuple(map(_stack_snapshot, (
+            self._cursor_item if cursor_current else None, self._offhand_slot,
+        )))
+        self._retire_disproved_cursor_observations(
+            endpoints, before, current, (None, _stack_snapshot(offhand_after)), reported, crafting=None,
+        )
+        if offhand_after is not None and not conflicted and endpoints[1] not in reported and current[1] == before[1]:
+            self._set_offhand_slot(offhand_after)
+            self._unconfirmed_swap_slots.discard(endpoints[1])
+
     async def swap_cursor_with_inventory(self, window, slot: int, *, timeout: float = 15):
         if type(slot) is not int or not 0 <= slot < _MAIN_INVENTORY_SIZE:
             raise ValueError("slot must be a main inventory slot within 0..35")
@@ -1739,9 +1784,10 @@ class Inventory:
         return await self._swap_cursor_with_slot(window, slot, timeout=timeout)
 
     async def _swap_cursor_with_slot(self, window, slot: int, *, timeout: float, containers=None, crafting=None,
-                                     armor=False, window_check=None, deadline=None, allow_same_item=False,
+                                     armor=False, offhand=False, window_check=None, deadline=None, allow_same_item=False,
                                      validate_at_write: Callable[[], None] | None = None):
         cursor_endpoint = (id(window), 0)
+        peer_index = _OFFHAND_REQUEST_SLOT if offhand else slot
         loop = asyncio.get_running_loop()
         if deadline is None and containers is not None:
             deadline = loop.time() + timeout
@@ -1755,6 +1801,12 @@ class Inventory:
             peer_domains = (_ARMOR_CONTAINER,)
             peer_endpoint = _DAMAGE_ARMOR_SLOTS[slot]
             known_peer = self._known_armor_transfer_slot
+        elif offhand:
+            peer_domains = (_OFFHAND_CONTAINER,)
+            peer_endpoint = _DAMAGE_OFFHAND_SLOT
+
+            def known_peer(index):
+                return self._known_offhand_transfer_slot()
         elif containers is None:
             peer_domains = _PLAYER_CONTAINERS
             peer_endpoint = (None, slot)
@@ -1772,6 +1824,10 @@ class Inventory:
                 and containers._ordinary_chest_width(window) == width
                 and peer_endpoint is not None and containers._block_transfer_endpoint(slot) == peer_endpoint
             ))
+
+        def cursor_scope_is_current():
+            # Survival authorizes the write. Afterwards the cursor belongs to the window generation.
+            return self._cursor_window is window if offhand else window_is_current()
 
         if not window_is_current():
             raise RuntimeError("cursor swap window is no longer current")
@@ -1793,7 +1849,7 @@ class Inventory:
         source, destination = (
             cereal.SlotInfoData(full_container_name=b.FullContainerName(name=b.ContainerEnumName[domain]),
                                 slot=index, net_id_variant=item.net_id)
-            for domain, index, item in zip((_CURSOR_CONTAINER, peer_domains[0]), (0, slot), snapshots, strict=True)
+            for domain, index, item in zip((_CURSOR_CONTAINER, peer_domains[0]), (0, peer_index), snapshots, strict=True)
         )
         request_id = self._allocate_request_id()
         request = b.ItemStackRequestPacketData.RequestData(
@@ -1826,30 +1882,46 @@ class Inventory:
             conflicted = True
 
         def observe(endpoint, item):
-            if window_is_current():
+            if cursor_scope_is_current() or (offhand and endpoint == peer_endpoint):
                 snapshot = _stack_snapshot(item)
                 if endpoint in observations and observations[endpoint] != snapshot:
                     mark_conflict()
                 observations[endpoint] = snapshot
 
-        def apply(response):
-            if not window_is_current() or response.result.name != "SUCCESS":
-                return
-            if containers is not None or crafting is not None or armor:
+        def matching_receipts(response):
+            if containers is not None or crafting is not None or armor or offhand:
                 groups = response.containers or ()
                 if len(groups) != 2 or any(len(group.slots) != 1 for group in groups):
-                    return
+                    return None
             # A main-inventory alias can make the receipt ambiguous without confirming the requested domain.
             receipts = (_exchange_receipt(response, (_CURSOR_CONTAINER,), 0),
-                        _exchange_receipt(response, peer_domains, slot, required_name=peer_domains[0]))
-            transferred = snapshots[::-1]
-            for opposite, snapshot, receipt in zip(originals[::-1], transferred, receipts, strict=True):
+                        _exchange_receipt(response, peer_domains, peer_index, required_name=peer_domains[0]))
+            for opposite, snapshot, receipt in zip(originals[::-1], snapshots[::-1], receipts, strict=True):
                 if (_stack_snapshot(opposite) != snapshot or receipt is None
                         or receipt.amount != snapshot.count or receipt.item_stack_net_id is None
                         or int(receipt.item_stack_net_id.raw_id) != snapshot.net_id):
-                    return
+                    return None
+            return receipts
+
+        def apply(response):
+            current_window = cursor_scope_is_current()
+            if response.result.name != "SUCCESS" or (not current_window and not offhand):
+                return
+            receipts = matching_receipts(response)
+            if offhand and (receipts is None or not current_window):
+                offhand_after = None if receipts is None else _response_item(b, originals[0], originals[0], receipts[1])
+                self._settle_offhand_click_without_pair(
+                    endpoints, snapshots, offhand_after, observations, cursor_current=current_window, conflicted=conflicted,
+                )
+                return
+            if receipts is None:
+                return
+            transferred = snapshots[::-1]
             if armor:
                 peer_current = self._armor_slots.get(slot)
+                peer_unobserved = originals[1]
+            elif offhand:
+                peer_current = self._offhand_slot
                 peer_unobserved = originals[1]
             elif crafting is None:
                 peer_slots = self._slots if containers is None else containers._slots
@@ -1881,6 +1953,8 @@ class Inventory:
                     crafting._set_grid_slot(slot, updates[peer_endpoint])
                 elif armor:
                     self._write_cursor_armor_correction(slot, updates[peer_endpoint])
+                elif offhand:
+                    self._set_offhand_slot(updates[peer_endpoint])
                 elif containers is None:
                     self._set_slot(slot, updates[peer_endpoint])
                 else:
@@ -1901,13 +1975,14 @@ class Inventory:
 
     async def _move_cursor_step(self, window, index, amount, *, take, peer_item, cursor_item, timeout,
                                 window_is_current, on_submitted=None, on_confirmed=None, containers=None,
-                                crafting=None, armor=False, deadline=None, strict=False,
+                                crafting=None, armor=False, offhand=False, deadline=None, strict=False,
                                 validate_at_write: Callable[[], None] | None = None):
         b = self.packets.protocol.binding
         cereal = b.ItemStackRequestCereal
         loop = asyncio.get_running_loop()
         furnace_slot = containers is not None and window.container_type == "FURNACE" and 0 <= index < 3
         furnace_return = strict and containers is None and not take and window.container_type == "FURNACE"
+        peer_index = _OFFHAND_REQUEST_SLOT if offhand else index
         if crafting is not None:
             peer_domains = ("CRAFTING_INPUT_CONTAINER",)
             peer_endpoint = _CraftingGridEndpoint(id(window), index, personal=window.container_type == "INVENTORY")
@@ -1918,6 +1993,12 @@ class Inventory:
             peer_domains = (_ARMOR_CONTAINER,)
             peer_endpoint = _DAMAGE_ARMOR_SLOTS[index]
             known_peer = self._known_armor_transfer_slot
+        elif offhand:
+            peer_domains = (_OFFHAND_CONTAINER,)
+            peer_endpoint = _DAMAGE_OFFHAND_SLOT
+
+            def known_peer(slot):
+                return self._known_offhand_transfer_slot()
         elif containers is None:
             peer_domains = _PLAYER_CONTAINERS
             peer_endpoint = (None, index)
@@ -1948,6 +2029,8 @@ class Inventory:
                 return crafting._grid_slot(window, index)
             if armor:
                 return self._armor_slots.get(index)
+            if offhand:
+                return self._offhand_slot
             return self._slots.get(index) if containers is None else containers._slots.get(index)
 
         def write_peer(updated):
@@ -1956,6 +2039,8 @@ class Inventory:
                 crafting._set_grid_slot(index, updated)
             elif armor:
                 self._write_cursor_armor_correction(index, updated)
+            elif offhand:
+                self._set_offhand_slot(updated)
             elif containers is None:
                 self._set_slot(index, updated)
             else:
@@ -1969,7 +2054,7 @@ class Inventory:
                 slot=slot, net_id_variant=int(item.net_id_variant or 0),
             )
 
-        peer = slot_info(peer_domains[0], index, peer_item)
+        peer = slot_info(peer_domains[0], peer_index, peer_item)
         cursor = slot_info(_CURSOR_CONTAINER, 0, cursor_item)
         action_type = cereal.TakeActionData if take else cereal.PlaceActionData
         source, destination = (peer, cursor) if take else (cursor, peer)
@@ -2034,7 +2119,7 @@ class Inventory:
             if peer_delta + cursor_delta != 0 or not 0 < moved <= amount or (take and moved != amount):
                 return None
             source_item = peer_item if take else cursor_item
-            if crafting is not None or armor or furnace_slot or furnace_return:
+            if crafting is not None or armor or offhand or furnace_slot or furnace_return:
                 source_row, target_row = ((peer_receipt, cursor_receipt) if take else (cursor_receipt, peer_receipt))
                 target_item = cursor_item if take else peer_item
                 source_id = int(source_item.net_id_variant)
@@ -2052,16 +2137,18 @@ class Inventory:
                     _response_item(b, cursor_item, source_item, cursor_receipt))
 
         def apply(response):
-            if not is_current():
+            current_window = self._cursor_window is window if offhand else is_current()
+            if not current_window and not offhand:
                 return
             observed_cursor = self._cursor_item
             if not preserve_observations and not overlapped:
                 self._cursor_item = None
-            peer_receipt = _exchange_receipt(response, peer_domains, index, required_name=required_peer_domain)
+            peer_receipt = _exchange_receipt(response, peer_domains, peer_index, required_name=required_peer_domain)
             if response.result.name != "SUCCESS":
                 # A rejection alone does not verify the cached peer slot.
                 # A full description received while pending has already cleared the mark.
-                if (crafting is None and not armor and not overlapped and peer_endpoint in self._unconfirmed_swap_slots
+                if (crafting is None and not armor and not offhand and not overlapped
+                        and peer_endpoint in self._unconfirmed_swap_slots
                         and peer_receipt is not None and not observations.get(peer_endpoint)):
                     corrected = _correct_observed_item(b, observed_peer(), peer_receipt)
                     if corrected is not None:
@@ -2070,6 +2157,11 @@ class Inventory:
             cursor_receipt = _exchange_receipt(response, (_CURSOR_CONTAINER,), 0)
             move = resolve_move(peer_receipt, cursor_receipt, response.containers or ())
             moved, peer_after, cursor_after = move if move is not None else (None, None, None)
+            if offhand and (move is None or not current_window):
+                self._settle_offhand_click_without_pair(
+                    endpoints, originals, peer_after, observations, cursor_current=current_window, conflicted=overlapped,
+                )
+                return
             current = (_stack_snapshot(observed_cursor), _stack_snapshot(observed_peer()))
             confirmed = (_stack_snapshot(cursor_after), _stack_snapshot(peer_after))
             # A complete verdict can identify an input state observed before a later report.
@@ -2111,9 +2203,9 @@ class Inventory:
                         and current[0] != originals[0] and observed_cursor is not None):
                     self._cursor_item = observed_cursor
                 return
-            if (crafting is None and not armor and not furnace_slot) or cursor_endpoint not in observations:
+            if (crafting is None and not armor and not offhand and not furnace_slot) or cursor_endpoint not in observations:
                 self._cursor_item = cursor_after
-            if (crafting is None and not armor and not furnace_slot) or peer_endpoint not in observations:
+            if (crafting is None and not armor and not offhand and not furnace_slot) or peer_endpoint not in observations:
                 write_peer(peer_after)
             if on_confirmed is not None:
                 on_confirmed(moved, _stack_snapshot(cursor_after))

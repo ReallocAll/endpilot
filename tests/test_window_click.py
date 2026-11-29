@@ -12,11 +12,13 @@ import test_range_transfer as ranges
 CURSOR = "CURSOR_CONTAINER"
 GRID = "CRAFTING_INPUT_CONTAINER"
 ARMOR = "ARMOR_CONTAINER"
+OFFHAND = "OFFHAND_CONTAINER"
 FURNACE_INPUT = "FURNACE_INGREDIENT_CONTAINER"
 FUEL = "FURNACE_FUEL_CONTAINER"
 FURNACE_RESULT = "FURNACE_RESULT_CONTAINER"
 COAL, IRON_INGOT = 304, 307
 IRON_HELMET, GOLD_HELMET, IRON_CHEST, GOLD_CHEST = 346, 354, 347, 355
+ARROW, SHIELD, TOTEM, DIRT = 303, 358, 578, 3
 
 
 def named(name, *, suffix=bytes(10)):
@@ -55,6 +57,15 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
 
     def armor(self, slot, *values, **kwargs):
         self.set_slot(self.b.ContainerID.ARMOR, slot, self.stack(*values, **kwargs))
+
+    def offhand(self, *values, **kwargs):
+        self.set_slot(self.b.ContainerID.OFFHAND, 0, self.stack(*values, **kwargs))
+
+    def open_offhand_click(self):
+        self.game_mode("SURVIVAL")
+        self.open_window("INVENTORY", width=None)
+        self.bot._session.item_registry = ItemRegistrySnapshot({ARROW: "minecraft:arrow"})
+        self.cursor()
 
     def armor_registry(self, *, chest="minecraft:iron_chestplate"):
         self.emit(self.b.ItemRegistryPacket(items=[self.b.ItemData(id=key, name=name) for key, name in (
@@ -1073,7 +1084,7 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_click_validates_arguments_and_supported_layouts_before_writing(self):
         click = self.bot.click_window_slot
-        for slot, options in ((True, {}), (-1, {}), (36, {}), (54, {"area": "container"}), (0, {"area": "offhand"}),
+        for slot, options in ((True, {}), (-1, {}), (36, {}), (54, {"area": "container"}), (0, {"area": "unknown"}),
                               (0, {"button": "middle"}), (0, {"timeout": float("nan")})):
             with self.assertRaises(ValueError):
                 await click(slot, **options)
@@ -1783,12 +1794,15 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
         self.game_mode("SURVIVAL")
         pending = self.hold_requests()
         areas = (("crafting", GRID, 28, "INVENTORY"), ("inventory", ranges.PLAYER, 28, "INVENTORY"),
-                 ("container", ranges.CHEST, 0, "CONTAINER"), ("inventory", ranges.PLAYER, 28, "WORKBENCH"))
+                 ("container", ranges.CHEST, 0, "CONTAINER"), ("inventory", ranges.PLAYER, 28, "WORKBENCH"),
+                 ("offhand", OFFHAND, 0, "INVENTORY"))
         for area, domain, slot, window in areas:
             for swap in (False, True):
                 for failure in ("send", "decode"):
                     with self.subTest(window=window, area=area, swap=swap, failure=failure):
-                        if window == "CONTAINER":
+                        if area == "offhand":
+                            self.open_offhand_click()
+                        elif window == "CONTAINER":
                             self.open_chest()
                         else:
                             self.open_window(window, width=None)
@@ -1798,11 +1812,16 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
                                 self.grid(slot, *values)
                             elif area == "container":
                                 self.set_slot(2, slot, self.stack(*values))
+                            elif area == "offhand":
+                                self.offhand(*values)
                             else:
                                 self.player_slot(slot, self.stack(*values))
 
-                        original = (ranges.STICK, 2, 42) if swap else ()
-                        self.cursor(ranges.PAPER, 3, 31)
+                        item = ARROW if area == "offhand" else ranges.PAPER
+                        peer = (SHIELD, 1, 42) if area == "offhand" else (ranges.STICK, 2, 42)
+                        wire_slot = 1 if area == "offhand" else slot
+                        original = peer if swap else ()
+                        self.cursor(item, 3, 31)
                         observe_peer(*original)
                         if window == "WORKBENCH":
                             call = (self.bot.swap_cursor_with_inventory(slot) if swap
@@ -1810,16 +1829,17 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
                         else:
                             call = self.bot.click_window_slot(slot, area=area, button="right")
                         request = await self.fail_submitted_cursor_call(call, pending, failure)
-                        self.cursor(ranges.PAPER, 3, 31)
+                        self.cursor(item, 3, 31)
                         observe_peer(*original)
-                        rows = [(CURSOR, 0, 2, 42), (domain, slot, 3, 31)] if swap else (
-                            [(CURSOR, 0, 2, 31), (domain, slot, 1, 43)]
+                        cursor_count = peer[1] if swap else 2
+                        rows = [(CURSOR, 0, cursor_count, 42), (domain, wire_slot, 3, 31)] if swap else (
+                            [(CURSOR, 0, cursor_count, 31), (domain, wire_slot, 1, 43)]
                         )
                         before = len(self.outgoing())
                         self.reply(request, rows)
-                        self.assertEqual(self.bot.last_cursor_observation.count, 2)
+                        self.assertEqual(self.bot.last_cursor_observation.count, cursor_count)
                         cursor = self.bot._inventory._cursor_item
-                        self.cursor(ranges.PAPER, 2, 51)
+                        self.cursor(item, 2, 51)
                         try:
                             with self.assertRaisesRegex(RuntimeError, "observed"):
                                 await self.bot.click_window_slot(slot, area=area, timeout=0.04)
@@ -1830,7 +1850,7 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
                                 self.reply(stale, verdict="FAILED_TO_VALIDATE_DST_SLOT")
                                 self.fail(f"second {type(action).__name__} used stale peer {self.address(action.destination)}")
                         self.assertIsNone(cursor)
-                        observe_peer(ranges.PAPER, 64, 61)
+                        observe_peer(item, 64, 61)
                         self.assertIsNone(await self.bot.click_window_slot(slot, area=area))
                         self.assertEqual(len(self.outgoing()), before)
 
@@ -1897,6 +1917,336 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIs(self.bot._inventory._cursor_item, current)
                     blocked = await self.bot.place_one_from_cursor(slot, destination_area=area)
                     self.assertEqual((blocked.stop_reason, len(self.outgoing())), ("unobserved", before))
+
+    async def test_offhand_click_requires_a_current_survival_slot_and_distinct_stacks(self):
+        self.open_offhand_click()
+        self.player_slot(0, self.stack(ARROW, 5, 39))
+        self.armor(0, IRON_HELMET, 1, 41)
+        click = self.bot.click_window_slot
+        for slot in (-1, 1, True):
+            with self.subTest(slot=slot), self.assertRaisesRegex(ValueError, "0..0"):
+                await click(slot, area="offhand")
+        # An offhand update uses inventory index 0, even though requests use slot 1.
+        self.set_slot(self.b.ContainerID.OFFHAND, 1, self.stack(ARROW, 5, 55))
+        with self.assertRaisesRegex(RuntimeError, "observed cursor and slot"):
+            await click(0, area="offhand")
+        self.offhand()
+        self.assertIsNone(await click(0, area="offhand"))
+        self.offhand(ARROW, 64, 40)
+        self.cursor(ARROW, 3, 40)
+        with self.assertRaisesRegex(RuntimeError, "distinct stack network IDs"):
+            await click(0, area="offhand")
+        self.cursor(ARROW, 3, 42)
+        self.assertIsNone(await click(0, area="offhand", button="right"))
+        self.open_window("INVENTORY", width=None, entity_unique_id=9999)
+        self.cursor()
+        with self.assertRaisesRegex(RuntimeError, "open a supported"):
+            await click(0, area="offhand")
+        self.open_window("WORKBENCH", width=None)
+        self.cursor()
+        with self.assertRaisesRegex(RuntimeError, "personal inventory"):
+            await click(0, area="offhand")
+        self.open_window("INVENTORY", width=None)
+        self.cursor()
+        self.game_mode("CREATIVE")
+        with self.assertRaisesRegex(RuntimeError, "survival mode"):
+            await click(0, area="offhand")
+        self.assertEqual(self.outgoing(), [])
+
+    async def test_offhand_click_uses_wire_slot_one_and_preserves_reports_and_other_domains(self):
+        self.open_offhand_click()
+        self.offhand(ARROW, 5, 39)
+        self.player_slot(0, self.stack(ARROW, 7, 29))
+        self.armor(0, IRON_HELMET, 1, 41)
+        changes = []
+        self.addCleanup(self.bot.subscribe_equipment_slot_changes(changes.append, slot="offhand"))
+        pending = self.hold_requests()
+        clicking = self.start(self.bot.click_window_slot(0, area="offhand", button="right"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        action, = request.actions
+        self.assertEqual((type(action).__name__, action.amount), ("TakeActionData", 3))
+        self.assertEqual((self.address(action.source), self.address(action.destination)), ((OFFHAND, 1, 39), (CURSOR, 0, 0)))
+        self.offhand(ARROW, 2, 39)
+        observed = self.bot.offhand_item
+        self.reply(request, [(OFFHAND, 1, 2, 39), (CURSOR, 0, 3, 40)])
+        self.assertEqual((await clicking).result.name, "SUCCESS")
+        self.assertIs(self.bot.offhand_item, observed)
+        self.assertEqual(self.bot._inventory._cursor_item.net_id_variant, 40)
+        self.assertEqual(self.bot.inventory_slots[0].net_id_variant, 29)
+        self.assertEqual(self.bot.armor_slots[0].net_id_variant, 41)
+        self.assertEqual(len(changes), 1)
+        self.assertEqual((changes[0].before.count, changes[0].after.count), (5, 2))
+
+    async def test_offhand_click_rechecks_window_mode_and_merge_capacity_at_write(self):
+        for change in ("window", "mode", "capacity", "stack"):
+            with self.subTest(change=change):
+                self.open_offhand_click()
+                self.cursor(ARROW, 5, 39)
+                self.offhand(SHIELD if change == "stack" else ARROW, 1, 41)
+                send = self.stream.send
+                entered, release = asyncio.Event(), asyncio.Event()
+
+                async def defer(packet, **kwargs):
+                    entered.set()
+                    await release.wait()
+                    await send(packet, **kwargs)
+
+                with patch.object(self.stream, "send", defer):
+                    clicking = self.start(self.bot.click_window_slot(0, area="offhand"))
+                    await asyncio.wait_for(entered.wait(), 1)
+                    if change == "window":
+                        self.open_window("INVENTORY", width=None)
+                        self.cursor(ARROW, 5, 39)
+                    elif change == "mode":
+                        self.game_mode("CREATIVE")
+                        self.game_mode("SURVIVAL")
+                    elif change == "capacity":
+                        self.bot._session.item_registry = ItemRegistrySnapshot({ARROW: "fixture:unknown"})
+                    else:
+                        self.offhand(SHIELD, 1, 42)
+                    release.set()
+                    with self.assertRaisesRegex(RuntimeError, "window|capacity|slots changed"):
+                        await clicking
+                self.assertEqual(self.outgoing(), [])
+                self.assertEqual(self.bot._inventory._cursor_item.net_id_variant, 39)
+
+    async def test_offhand_click_rejection_requires_authoritative_refresh(self):
+        self.open_offhand_click()
+        self.offhand()
+        self.cursor(DIRT, 1, 42)
+        pending = self.hold_requests()
+        clicking = self.start(self.bot.click_window_slot(0, area="offhand"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        action, = request.actions
+        self.assertEqual(self.address(action.destination), (OFFHAND, 1, 0))
+        self.reply(request, verdict="CANNOT_PLACE_ITEM")
+        self.assertEqual((await clicking).result.name, "CANNOT_PLACE_ITEM")
+        self.assertEqual(self.bot.offhand_item.id, 0)
+        self.cursor(DIRT, 1, 42)
+        with self.assertRaisesRegex(RuntimeError, "observed cursor and slot"):
+            await self.bot.click_window_slot(0, area="offhand")
+        self.offhand()
+        self.cursor(SHIELD, 1, 43)
+        placing = self.start(self.bot.click_window_slot(0, area="offhand"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.reply(request, [(OFFHAND, 1, 1, 43), (CURSOR, 0, 0, None)])
+        self.assertEqual((await placing).result.name, "SUCCESS")
+        self.assertEqual(self.bot.offhand_item.net_id_variant, 43)
+        self.assertEqual(self.bot._inventory._cursor_item.id, 0)
+        self.assertEqual(len(self.outgoing()), 2)
+
+    async def test_offhand_click_does_not_settle_from_partial_or_wrong_domain_receipts(self):
+        self.open_offhand_click()
+        pending = self.hold_requests()
+        for mode, peer_row in (("move", None), ("move", (OFFHAND, 0, 1, 42)), ("swap", (ARMOR, 1, 1, 42))):
+            with self.subTest(mode=mode, peer_row=peer_row):
+                initial_offhand = (SHIELD, 1, 41) if mode == "swap" else ()
+                self.cursor(TOTEM, 1, 42)
+                self.offhand(*initial_offhand)
+                clicking = self.start(self.bot.click_window_slot(0, area="offhand"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                self.cursor(TOTEM, 1, 42)
+                self.offhand(*initial_offhand)
+                rows = [(CURSOR, 0, 1, 41)] if mode == "swap" else [(CURSOR, 0, 0, None)]
+                if peer_row is not None:
+                    rows.append(peer_row)
+                self.reply(request, rows)
+                self.assertEqual((await clicking).result.name, "SUCCESS")
+                self.assertIsNone(self.bot._inventory._cursor_item)
+                self.cursor()
+                with self.assertRaisesRegex(RuntimeError, "observed cursor and slot"):
+                    await self.bot.click_window_slot(0, area="offhand")
+        self.assertEqual(len(self.outgoing()), 3)
+
+    async def test_abandoned_offhand_click_settles_the_persistent_slot_without_touching_reopened_cursor(self):
+        pending = self.hold_requests()
+        for report in ("absent", "old", "new"):
+            with self.subTest(report=report):
+                self.open_offhand_click()
+                self.cursor(TOTEM, 1, 42)
+                self.offhand(SHIELD, 1, 41)
+                clicking = self.start(self.bot.click_window_slot(0, area="offhand"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                clicking.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await clicking
+                self.open_window("INVENTORY", width=None)
+                self.cursor(DIRT, 1, 57)
+                if report == "old":
+                    self.offhand(SHIELD, 1, 41)
+                elif report == "new":
+                    self.offhand(ARROW, 5, 55)
+                new_cursor = self.bot._inventory._cursor_item
+                with self.assertRaisesRegex(RuntimeError, "unsettled"):
+                    await self.bot.click_window_slot(0, area="offhand")
+                self.reply(request, [(CURSOR, 0, 1, 41), (OFFHAND, 1, 1, 42)])
+                self.assertIs(self.bot._inventory._cursor_item, new_cursor)
+                if report == "old":
+                    with self.assertRaisesRegex(RuntimeError, "observed cursor and slot"):
+                        await self.bot.click_window_slot(0, area="offhand")
+                    self.offhand(TOTEM, 1, 42)
+                self.assertEqual(self.bot.offhand_item.net_id_variant, 55 if report == "new" else 42)
+        self.assertEqual(len(self.outgoing()), 3)
+
+    async def test_offhand_click_shares_the_pending_slot_with_both_equipment_directions(self):
+        self.open_offhand_click()
+        self.offhand(ARROW, 5, 39)
+        self.player_slot(0, self.stack(SHIELD, 1, 41))
+        self.player_slot(1, self.stack())
+        pending = self.hold_requests()
+        equip = self.start(self.bot.equip_offhand(0))
+        request = await asyncio.wait_for(pending.get(), 1)
+        with self.assertRaisesRegex(RuntimeError, "unsettled"):
+            await self.bot.click_window_slot(0, area="offhand")
+        self.reply(request, [(OFFHAND, 1, 1, 41), (ranges.PLAYER, 0, 5, 39)])
+        self.assertEqual((await equip).result.name, "SUCCESS")
+
+        self.cursor(TOTEM, 1, 42)
+        swapping = self.start(self.bot.click_window_slot(0, area="offhand"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.offhand(TOTEM, 1, 42)  # An authoritative report does not finish the pending request.
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+            await self.bot.equip_offhand(0, timeout=1)
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+            await self.bot.unequip_offhand(1, timeout=1)
+        self.reply(request, [(OFFHAND, 1, 1, 42), (CURSOR, 0, 1, 41)])
+        self.assertEqual((await swapping).result.name, "SUCCESS")
+        self.assertEqual(self.bot.inventory_slots[0].net_id_variant, 39)
+        self.assertEqual(len(self.outgoing()), 2)
+
+    async def expect_click_to_require_observation(self, pending, slot, area):
+        before = len(self.outgoing())
+        try:
+            with self.assertRaisesRegex(RuntimeError, "observed cursor and slot"):
+                await self.bot.click_window_slot(slot, area=area, timeout=0.2)
+        finally:
+            if len(self.outgoing()) > before:
+                leaked = await asyncio.wait_for(pending.get(), 1)
+                action, = leaked.actions
+                self.reply(leaked, verdict="CANNOT_PLACE_ITEM")
+                self.fail(f"stale stack sent: {self.address(action.source)} -> {self.address(action.destination)}")
+
+    async def test_equipment_verdict_revokes_a_repeated_offhand_when_either_end_confirms(self):
+        pending = self.hold_requests()
+        for equip, evidence, cancelled, freshness in (
+            (False, "both", False, "repeated"),
+            (True, "both", False, "repeated"),
+            (False, "main", True, "repeated"),
+            (True, "main", True, "repeated"),
+            (False, "offhand", False, "repeated"),
+            (False, "both", True, "changed"),
+            (True, "main", True, "changed"),
+            (False, "both", False, "restored"),
+            (False, "unrelated", False, "repeated"),
+            (True, "unrelated", False, "repeated"),
+        ):
+            with self.subTest(equip=equip, evidence=evidence, cancelled=cancelled, freshness=freshness):
+                self.open_offhand_click()
+                old = () if equip else (SHIELD, 1, 41)
+                self.offhand(*old)
+                self.player_slot(9, self.stack(SHIELD, 1, 41) if equip else self.stack())
+                self.player_slot(10, self.stack(TOTEM, 1, 61))
+                if equip:
+                    self.cursor(TOTEM, 1, 42)
+                operation = self.bot.equip_offhand(9) if equip else self.bot.unequip_offhand(9)
+                equipping = self.start(operation)
+                request = await asyncio.wait_for(pending.get(), 1)
+                if cancelled:
+                    equipping.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await equipping
+                if freshness == "restored":
+                    self.offhand(ARROW, 5, 55)
+                current_stack = (ARROW, 5, 55) if freshness == "changed" else old
+                self.offhand(*current_stack)
+                observed = self.bot.offhand_item
+                with self.assertRaisesRegex(RuntimeError, "unsettled"):
+                    await self.bot.click_window_slot(0, area="offhand")
+                main = (ranges.PLAYER, 9, 0, None) if equip else (ranges.PLAYER, 9, 1, 41)
+                peer = (OFFHAND, 1, 1, 41) if equip else (OFFHAND, 1, 0, None)
+                rows = {"both": [main, peer], "main": [main], "offhand": [peer],
+                        "unrelated": [(ranges.PLAYER, 9, 1, 57)]}[evidence]
+                self.reply(request, rows)
+                if not cancelled:
+                    self.assertEqual((await equipping).result.name, "SUCCESS")
+                if evidence in ("both", "main"):
+                    self.assertEqual(self.bot.inventory_slots[9].net_id_variant, main[3])
+                self.assertIs(self.bot.offhand_item, observed)
+                before = len(self.outgoing())
+                stale = evidence != "unrelated" and freshness == "repeated"
+                if stale:
+                    await self.expect_click_to_require_observation(pending, 0, "offhand")
+                    with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                        await self.bot.equip_offhand(10, timeout=0.2)
+                    self.assertEqual(len(self.outgoing()), before)
+                    self.offhand(ARROW, 5, 55)
+                clicking = self.start(self.bot.click_window_slot(0, area="offhand"))
+                retry = await asyncio.wait_for(pending.get(), 1)
+                action, = retry.actions
+                peer_id = 55 if stale or freshness == "changed" else (0 if equip else 41)
+                self.assertEqual(self.address(action.destination if equip else action.source), (OFFHAND, 1, peer_id))
+                self.reply(retry, verdict="CANNOT_PLACE_ITEM")
+                self.assertEqual((await clicking).result.name, "CANNOT_PLACE_ITEM")
+
+    async def test_partial_offhand_take_needs_the_exact_main_receipt_to_retire_an_old_stack(self):
+        pending = self.hold_requests()
+        for target_id, proved in ((51, True), (41, False)):
+            with self.subTest(target_id=target_id):
+                self.open_offhand_click()
+                self.offhand(ARROW, 5, 41)
+                self.player_slot(9, self.stack())
+                unequipping = self.start(self.bot.unequip_offhand(9, amount=2))
+                request = await asyncio.wait_for(pending.get(), 1)
+                self.offhand(ARROW, 5, 41)
+                self.reply(request, [(ranges.PLAYER, 9, 2, target_id)])
+                self.assertEqual((await unequipping).result.name, "SUCCESS")
+                if proved:
+                    await self.expect_click_to_require_observation(pending, 0, "offhand")
+                    self.offhand(ARROW, 3, 41)
+                clicking = self.start(self.bot.click_window_slot(0, area="offhand"))
+                retry = await asyncio.wait_for(pending.get(), 1)
+                action, = retry.actions
+                self.assertEqual((action.amount, self.address(action.source)), (3 if proved else 5, (OFFHAND, 1, 41)))
+                self.reply(retry, verdict="CANNOT_PLACE_ITEM")
+                self.assertEqual((await clicking).result.name, "CANNOT_PLACE_ITEM")
+
+    async def test_submitted_offhand_click_uses_cursor_window_after_mode_change(self):
+        pending = self.hold_requests()
+        for swap in (False, True):
+            for reopen in (False, True):
+                with self.subTest(swap=swap, reopen=reopen):
+                    self.open_offhand_click()
+                    self.offhand(*((SHIELD, 1, 41) if swap else ()))
+                    self.cursor(TOTEM, 1, 42)
+                    self.player_slot(9, self.stack())
+                    clicking = self.start(self.bot.click_window_slot(0, area="offhand"))
+                    request = await asyncio.wait_for(pending.get(), 1)
+                    self.cursor(TOTEM, 1, 42)
+                    self.game_mode("CREATIVE")
+                    self.game_mode("SURVIVAL")
+                    if reopen:
+                        self.open_window("INVENTORY", width=None)
+                        self.cursor(DIRT, 1, 57)
+                    current = self.bot._inventory._cursor_item
+                    self.offhand(TOTEM, 1, 42)
+                    cursor_reply = (CURSOR, 0, 1, 41) if swap else (CURSOR, 0, 0, None)
+                    self.reply(request, [(OFFHAND, 1, 1, 42), cursor_reply])
+                    self.assertEqual((await clicking).result.name, "SUCCESS")
+                    if not reopen:
+                        await self.expect_click_to_require_observation(pending, 9, "inventory")
+                        self.cursor(*((SHIELD, 1, 41) if swap else ()))
+                        if not swap:
+                            self.assertIsNone(await self.bot.click_window_slot(9))
+                            continue
+                    else:
+                        self.assertIs(self.bot._inventory._cursor_item, current)
+                    placing = self.start(self.bot.click_window_slot(9))
+                    retry = await asyncio.wait_for(pending.get(), 1)
+                    action, = retry.actions
+                    net_id = 57 if reopen else 41
+                    self.assertEqual(self.address(action.source), (CURSOR, 0, net_id))
+                    self.reply(retry, [(CURSOR, 0, 0, None), (ranges.PLAYER, 9, 1, net_id)])
+                    self.assertEqual((await placing).result.name, "SUCCESS")
 
     async def test_armor_click_requires_a_current_survival_slot_and_matching_equipment(self):
         self.addCleanup(self.stream.subscribe_raw(self.bot._session._on_item_registry))
