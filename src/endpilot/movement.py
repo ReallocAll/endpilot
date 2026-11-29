@@ -3398,14 +3398,56 @@ class Movement:
         active_plan = None
         pending_error = None
 
+        flat_columns = set()
+        changed_columns = set()
+
+        def notice_block_change(change):
+            x, y, z = change.after.position
+            column = (x, z)
+            if route is not None and accepted_level - 1 <= y <= accepted_level + 1 and column in flat_columns:
+                changed_columns.add(column)
+
+        @asynccontextmanager
+        async def watch_flat_route():
+            unsubscribe = None
+            if foot_goal is not None and not legacy:
+                unsubscribe = blocks.subscribe_block_changes(notice_block_change, dimension_id=dimension)
+            try:
+                yield
+            finally:
+                if unsubscribe is not None:
+                    unsubscribe()
+
+        def update_flat_watch(nodes):
+            changed_columns.clear()
+            flat_columns.clear()
+            # Other transitions can depend on more than their node columns;
+            # they retain their existing per-action checks.
+            if all(a[1] == b[1] and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
+                   for a, b in zip(nodes, nodes[1:])):
+                flat_columns.update((x, z) for x, _, z in nodes)
+
+        def blocked_flat_suffix():
+            if not changed_columns:
+                return False
+            source = anchor
+            for destination in route:
+                if ((source[0], source[2]) in changed_columns
+                        or (destination[0], destination[2]) in changed_columns):
+                    if graph.edge(source, destination) is False:
+                        return True
+                source = destination
+            changed_columns.clear()
+            return False
+
         def outcome(status, cell=None, matches=()):
             return NavigationResult(status, submitted, expanded, cell, matches)
 
-        def invalidate(reason):
+        def invalidate(reason, *, preserve_cruise=False):
             nonlocal route, active_plan, corner_corridor, last_cruise_corridor, recenter_corridor
             # A new target can replace the path while the current footprint still
             # straddles a cell from the previous, already checked cruise.
-            if follow_wake is not None and reason == "goal_unmatched" and route is not None:
+            if route is not None and (preserve_cruise or (follow_wake is not None and reason == "goal_unmatched")):
                 recenter_corridor = last_cruise_corridor
             elif not (reason == "position_changed" and recenter_corridor is not None
                       and self._teleport_pending is None
@@ -5101,7 +5143,7 @@ class Movement:
         # A held sneak release must still be sent after the action deadline.
         async with release_on_exit(sneak_changed=True):
             try:
-                async with timeout, release_on_exit():
+                async with timeout, release_on_exit(), watch_flat_route():
                     while True:
                         resuming = parked
                         if parked:
@@ -5198,6 +5240,8 @@ class Movement:
                                 invalidate("position_changed")
                             elif walk_leg(anchor, next_cell) is not True:
                                 invalidate("edge_unavailable")
+                            elif blocked_flat_suffix():
+                                invalidate("edge_unavailable", preserve_cruise=True)
                             elif graph.check_goal(current_goal, route[-1])[0] is not True:
                                 invalidate("goal_unmatched")
                         if route is None:
@@ -5239,6 +5283,8 @@ class Movement:
                             walk_origin = (self.position if self._observed_ground is True
                                            and start_eye == self.position else None)
                             route = deque(plan.nodes)
+                            if foot_goal is not None and not legacy:
+                                update_flat_watch(plan.nodes)
                             notify_plan = on_plan is not None and adopted
                             if notify_plan:
                                 try:

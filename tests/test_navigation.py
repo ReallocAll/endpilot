@@ -6177,6 +6177,46 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assert_avoided((1, 0))
         self.assert_released()
 
+    async def test_navigate_replans_early_after_a_known_block_on_its_flat_suffix(self):
+        self.prepare_terrain()
+        goal = FootGoal((6, 100, 0))
+        obstacle = (4, 100, 0)
+        self.set_block(obstacle, self.AIR)
+        plans = []
+
+        def update():
+            if len(self.stream.sent) == 1:
+                self.set_block(obstacle, self.STONE)
+
+        self.stream.on_send = update
+        result = await self.bot.navigate(goal, on_plan=lambda plan: plans.append((len(self.stream.sent), plan)))
+
+        self.assertEqual(result.status, "reached")
+        self.assertEqual([n for n, _ in plans], [0, 1])
+        self.assertIn(obstacle, plans[0][1].nodes)
+        self.assertNotIn(obstacle, plans[1][1].nodes)
+        self.assert_avoided((4, 0))
+        self.assertFalse(self.blocks._block_observers)
+
+    async def test_flat_suffix_recheck_ignores_off_route_and_still_walkable_changes(self):
+        self.prepare_terrain()
+        goal = FootGoal((6, 100, 0))
+        self.set_block((4, 100, 0), self.AIR)
+        plans = []
+
+        def update():
+            if len(self.stream.sent) == 1:
+                self.set_block((4, 100, 1), self.STONE)
+                self.set_block((5, 100, 0), self.DANDELION)
+
+        self.stream.on_send = update
+        result = await self.bot.navigate(goal, on_plan=plans.append)
+
+        self.assertEqual(result.status, "reached")
+        self.assertEqual(len(plans), 1)
+        self.assertIn((5, 100, 0), plans[0].nodes)
+        self.assertFalse(self.blocks._block_observers)
+
     async def test_navigate_observes_the_single_node_route_when_already_at_the_goal(self):
         self.prepare_terrain()
         goal = FootGoal((0, 100, 0))
