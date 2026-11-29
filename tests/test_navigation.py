@@ -897,6 +897,33 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assertAlmostEqual(self.stream.sent[-1].pos.y, 101.62, places=4)
                 self.assert_released()
 
+    async def test_frame_budget_rechecks_flat_foot_goal_after_neutral_release(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        ids = self.prepare_vegetation_corridor(hashed=True)
+        goal = FootGoal((2, 100, 0))
+        rules = NavigationRules(2, 0)
+        for cap, obstruction, expected in (
+            (15, None, "reached"),
+            (12, None, "budget"),
+            (15, "stone", "budget"),
+            (15, "unknown", "budget"),
+        ):
+            with self.subTest(cap=cap, obstruction=obstruction):
+                self.set_block(goal.position, ids["air"], layer=1)
+                self.set_position(.5, .5, on_ground=True, teleport=True)
+                self.stream.sent.clear()
+
+                def update_after_first_release():
+                    if obstruction is not None and len(self.stream.sent) == cap + 1:
+                        self.set_block(goal.position, ids[obstruction], layer=1)
+
+                self.stream.on_send = update_after_first_release
+                result = await self.bot.navigate(goal, ticks=cap, rules=rules)
+                self.assertEqual((result.status, len(self.stream.sent)), (expected, cap + 2))
+                self.assert_released()
+                self.stream.on_send = None
+
     async def test_dry_straight_walk_passes_through_fern_but_stops_before_a_new_obstacle(self):
         await self.assert_dry_cruise_past_ground_cover(0xBBAB0B0A)
 

@@ -2631,6 +2631,7 @@ class Movement:
         sprint_neutral_sent = False
         used_ascents = set()
         aimed_cell = None
+        budget_arrival = False
         parked = False
         route = None
         original_goal = goal
@@ -4331,6 +4332,10 @@ class Movement:
                                                               clearance=near_clearance)
                         target = current_goal.block_exists if legacy else True
                         status = stance_failure(graph.walk_stance(current), target)
+                        if budget_arrival and (status is not None or self._observed_ground is not True
+                                               or not dry_cruise_stance(current)
+                                               or not self._standard_ground_motion(blocks)):
+                            return outcome("budget")
                         if status is not None:
                             if legacy or status == "unreachable":
                                 return abandon(status, "stance_unavailable")
@@ -4360,6 +4365,9 @@ class Movement:
                             # The latest sent frame was corrected to an in-range stance on this leg.
                             await release_at_arrival(current)
                             continue
+
+                        if budget_arrival:
+                            return outcome("budget")
 
                         if route is not None:
                             next_cell = route[0]
@@ -4500,6 +4508,14 @@ class Movement:
                             route = aimed_cell = None
                             continue
                         if remaining <= 0:
+                            if (isinstance(original_goal, FootGoal) and len(route) == 1 and current == route[0]
+                                    and release_input and use_ground_velocity and at_center(current, x, z)
+                                    and self._observed_ground is True and self._teleport_pending is None
+                                    and dry_cruise_stance(current) and self._standard_ground_motion(blocks)):
+                                # Reuse normal arrival checks after the existing two neutral cleanup frames.
+                                await release_at_arrival(current)
+                                budget_arrival = True
+                                continue
                             return outcome("budget")
                         aim = route[0] if extra is None else extra
                         cell_x, _, cell_z = aim
