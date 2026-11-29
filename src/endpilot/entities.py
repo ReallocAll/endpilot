@@ -515,7 +515,7 @@ _STANDING_CURSOR_SIZES = {
 _CURSOR_BODY_TYPES = frozenset(_STANDING_CURSOR_SIZES)
 _STRICT_CURSOR_FEET_TYPES = _CURSOR_BODY_TYPES - {_COW}
 _GROUND_CURSOR_TYPES = _STRICT_CURSOR_FEET_TYPES - {_SHEEP}
-_BLOCK_RIDER_CURSOR_TYPES = _GROUND_CURSOR_TYPES | {_COW}
+_BLOCK_RIDER_CURSOR_TYPES = _GROUND_CURSOR_TYPES | {_COW, _SHEEP}
 _ACTOR_SPAWN_FEET_TYPES = _CURSOR_BODY_TYPES | {_VILLAGER}
 _ANIMAL_VIEW_HEAD_HEIGHTS = {_SHEEP: 1.105, _COW: 1.105, _PIG: 0.765, _MOOSHROOM: 1.105}
 _UNBOUNDED_BOX: Box = ((-math.inf,) * 3, (math.inf,) * 3)
@@ -1699,6 +1699,9 @@ class Entities:
             return instance, self._non_player_feet(state)
         return instance, None
 
+    def _is_local_actor(self, state: EntityState) -> bool:
+        return state.runtime_id == self._own_runtime_id or state.entity_id == self._own_entity_id
+
     def entity_at_cursor(self, pose, blocks, max_distance: float) -> EntityCursorResult:
         self._sync_reader_end()
         if self._closed or getattr(self.packets.protocol, "number", None) != 2225:
@@ -1707,7 +1710,7 @@ class Entities:
         if pose is not None:
             binding = self.packets.protocol.binding
             for state in self._by_runtime.values():
-                if state.runtime_id == self._own_runtime_id or state.entity_id == self._own_entity_id:
+                if self._is_local_actor(state):
                     continue
                 body = self._cursor_bodies.get(state.runtime_id)
                 width, height = (None, None) if body is None else body.size

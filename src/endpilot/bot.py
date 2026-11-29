@@ -1998,6 +1998,8 @@ class Bot:
 
         Omit the target for the local player. Raw mode uses distance and cached
         terrain exposure and also supports observed standing remote players.
+        It supports confirmed standing adult sheep for script radii 0.25–2
+        in the vanilla 1.26.66 Overworld on Normal difficulty.
         The default applies observed local armor under supported conditions.
         Unknown state yields None. The synchronous query sends no packets.
         """

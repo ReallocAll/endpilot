@@ -258,12 +258,25 @@ holding a shield. The estimate is independent of the remaining health. Read
 `raw=True` uses distance and terrain exposure. Pass another observed standing
 player's integer runtime ID as `target_runtime_id`, or omit it to select the
 local player. Within range, remote players require raw mode. Either mode
-returns `0.0` for a confirmed target beyond twice the radius, even if its
+returns `0.0` for a confirmed player beyond twice the radius, even if its
 equipment or the terrain is unknown. At exactly twice the radius the raw
 result is `1.0`. Unknown required observations, unresolved collision,
 unsupported poses, and ended or changing sessions return `None`.
 Pass a bool for `raw` and an int or `None` for `target_runtime_id`.
 Other types raise `TypeError`.
+
+Pass a visible adult sheep's runtime ID from `bot.observed_entities` with
+`raw=True` to estimate unmitigated damage for radii 0.25 through 2 on vanilla
+1.26.66, in the Overworld on Normal difficulty. The estimate subtracts
+half the sheep's observed width from the three-dimensional distance to its
+feet, with a minimum distance of zero. The adjusted distance determines
+the damage and range. The sheep's collision box determines exposure.
+
+The sheep needs a trusted standing feet position, ordinary adult size and
+scale, observed positive health, and no observed effects. The query
+requires known full-block footing and sufficient cached collision data.
+It returns `None` when these conditions are unknown or unsupported.
+Use the entity's observed health to confirm the actual change.
 
 ## Estimate damage near observed primed TNT
 

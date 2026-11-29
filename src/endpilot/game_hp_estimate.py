@@ -1,11 +1,12 @@
-"""Read-only estimate for an observed Bedrock player and terrain."""
+"""Read-only estimate for observed Bedrock actors and terrain."""
 
 from dataclasses import dataclass
-from math import isfinite
+from math import floor, isfinite
 from typing import TYPE_CHECKING
 
 from ._game_hp_armor import damage_after_armor, vanilla_armor_values
-from .entities import _player_flag
+from .block_raycast import _UNIT_BOX
+from .entities import _SHEEP, _STANDING_CURSOR_SIZES, _idle_ground_cursor_velocity, _player_flag
 from .explosion_damage import _COLLISION_LIMITS, _estimate_game_base_damage, _float32
 from .item_user_data import read_item_user_data
 
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
 # The standing position on the wire includes the player Y reference and its epsilon.
 _STANDING_Y_OFFSET = 1.62001
 _TNT_STRENGTH = 4.0
+_SHEEP_RADIUS_RANGE = (0.25, 2.0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,10 +45,10 @@ def _local_target(movement, state, binding):
     return _standing_feet(movement.position), state._collision_size
 
 
-def _remote_target(entities, runtime_id, binding):
-    state = entities.get(runtime_id)
-    if state is None or state.actor_type != "minecraft:player" or entities._actor_instance(runtime_id) is None:
+def _remote_target(entities, state, binding):
+    if state is None or state.actor_type != "minecraft:player" or entities._actor_instance(state.runtime_id) is None:
         return None
+    runtime_id = state.runtime_id
     feet, standing = entities._cursor_feet(state, binding)
     if not standing or runtime_id in entities._unidentified_equipment_since:
         return None
@@ -98,7 +100,7 @@ def _explosion_session(bot):
     return session
 
 
-def _base_damage(target, blocks, center, radius):
+def _base_damage(target, blocks, center, radius, *, distance_offset=0.0):
     if target is None:
         return None
     feet, (width, height) = target
@@ -109,7 +111,35 @@ def _base_damage(target, blocks, center, radius):
         boxes = blocks._explosion_collision_at(position)
         return ((), _COLLISION_LIMITS) if boxes is None else (boxes, None)
 
-    return _estimate_game_base_damage(feet, aabb_center, half, center, radius, collision_at)
+    return _estimate_game_base_damage(feet, aabb_center, half, center, radius, collision_at,
+                                      distance_offset=distance_offset)
+
+
+def _raw_sheep_damage(bot, session, state, center, radius):
+    blocks, binding = bot._blocks, bot.protocol.binding
+    min_radius, max_radius = _SHEEP_RADIUS_RANGE
+    if (not min_radius <= radius <= max_radius
+            or session.reported_server_version != "1.26.66" or session.has_custom_blocks
+            or blocks.dimension_id != 0 or bot.world_difficulty != int(binding.Difficulty.NORMAL)):
+        return None
+    entities = bot._entities
+    if entities._is_local_actor(state):
+        return None
+    body = entities._cursor_bodies.get(state.runtime_id)
+    feet, standing = entities._cursor_feet(state, binding)
+    if (not standing or feet is None or body is None or body.size != _STANDING_CURSOR_SIZES[_SHEEP]
+            or body.scale != 1.0 or body.on_ground is False or not _idle_ground_cursor_velocity(state.reported_velocity)
+            or any(_player_flag(body.flags, flag) for flag in (binding.ActorFlags.EATING, binding.ActorFlags.ONFIRE))
+            or state.visible_effects_value != 0 or state.status_effects):
+        return None
+    if not any(item.name == "minecraft:health" and 0 < item.current_value <= item.max_value == 8
+               for item in state.attributes):
+        return None
+    # Grounded spawn packets can omit an on-ground bit. Require an observed standing plane.
+    x, y, z = feet
+    if floor(y) != y or blocks._explosion_collision_at((floor(x), int(y) - 1, floor(z))) != (_UNIT_BOX,):
+        return None
+    return _base_damage((feet, body.size), blocks, center, radius, distance_offset=body.size[0] / 2)
 
 
 def _estimate_tnt_base_damage(bot: "Bot", tnt_runtime_id: int) -> TntDamageEstimate | None:
@@ -158,8 +188,13 @@ def _estimate_sourceless_explosion_damage(
         return None
     state, binding = bot._player_state, bot.protocol.binding
     local = target_runtime_id is None or target_runtime_id == session.player_id
-    target = (_local_target(bot._movement, state, binding) if local
-              else _remote_target(bot._entities, target_runtime_id, binding))
+    if local:
+        target = _local_target(bot._movement, state, binding)
+    else:
+        actor = bot._entities.get(target_runtime_id)
+        if raw and actor is not None and actor.actor_type == _SHEEP:
+            return _raw_sheep_damage(bot, session, actor, center, radius)
+        target = _remote_target(bot._entities, actor, binding)
     damage = _base_damage(target, bot._blocks, center, radius)
     if raw or damage is None or damage == 0:
         return damage

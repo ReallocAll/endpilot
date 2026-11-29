@@ -74,7 +74,7 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
             packet if isinstance(packet, RawPacket) else self.bot.protocol.encode(packet) for packet in packets
         )
 
-    async def join(self, *initial, difficulty=2, size=True, feet=True):
+    async def join(self, *initial, difficulty=2, size=True, feet=True, server_version="", dimension=0):
         b = self.b
         self.transport = FakeTransport()
         self.transport.received.put_nowait(self.batch(
@@ -82,8 +82,9 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
         ))
         self.transport.received.put_nowait(self.batch(
             b.StartGamePacket(runtime_id=1, entity_id=1, entity_game_type=b.GameType.SURVIVAL,
-                              block_network_ids_are_hashes=True,
-                              settings=b.LevelSettings(game_difficulty=b.Difficulty(difficulty))),
+                              block_network_ids_are_hashes=True, server_version=server_version,
+                              settings=b.LevelSettings(game_difficulty=b.Difficulty(difficulty),
+                                                       spawn_settings=b.SpawnSettings(dimension=dimension))),
             b.SetActorDataPacket(id=1, packed_items=self.metadata(size=size)),
             *initial,
             b.PlayStatusPacket(status=b.PlayStatus.PLAYER_SPAWN),
@@ -200,6 +201,130 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
             self.bot.estimate_sourceless_explosion_damage(_CENTER, _RADIUS, target_runtime_id=True)
         with self.assertRaisesRegex(TypeError, "raw"):
             self.bot.estimate_sourceless_explosion_damage(_CENTER, _RADIUS, raw="false")
+
+    def sheep(self, *, entity_id=102, flags=0, scale=1.0, width=0.9, health=8.0):
+        b = self.b
+        metadata = (
+            (0, b.DataItemInt64Payload, flags),
+            (92, b.DataItemInt64Payload, 0),
+            (38, b.DataItemFloatPayload, scale),
+            (53, b.DataItemFloatPayload, width),
+            (54, b.DataItemFloatPayload, 1.3),
+            (b.ActorDataIDs.VISIBLE_MOB_EFFECTS, b.DataItemInt64Payload, 0),
+        )
+        return b.AddActorPacket(
+            entity_id=entity_id, runtime_id=2, actor_type="minecraft:sheep",
+            pos=b.Vec3(x=11.5, y=220, z=8.5),
+            attributes=[b.SyncedAttribute(name="minecraft:health", current_value=health, max_value=8)],
+            data=b.SynchedActorData.CopyableDataList(data=[
+                b.DataItemEntry(id=field, payload=payload(value=value))
+                for field, payload, value in metadata
+            ]),
+        )
+
+    def sheep_stage(self, dimension=0):
+        b = self.b
+        return (self.terrain(dimension), *(b.UpdateBlockPacket(
+            pos=b.BlockPos(x=x, y=219, z=z), runtime_id=0x80310E21, layer=0,
+        ) for x in range(6, 14) for z in range(6, 11)))
+
+    async def test_adult_sheep_raw_range_uses_half_the_observed_width(self):
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            await self.join(server_version="1.26.66", feet=False)
+        await self.apply(self.sheep())
+        near, inside, outside = (11.1875, 220.25, 8.5), (8.0625, 220, 8.5), (8.03125, 220, 8.5)
+
+        def raw(center, radius):
+            return self.estimate(center, radius, target_runtime_id=2, raw=True)
+
+        self.assertIsNone(raw(near, 0.25))
+        await self.apply(*self.sheep_stage())
+        self.assertEqual(raw(near, 0.25), 4.5)
+        self.assertAlmostEqual(raw(inside, 1.5), 1.043931961, delta=0.00002)
+        self.assertEqual(raw(outside, 1.5), 0.0)
+        self.assertIsNone(raw(near, 0.125))
+        self.assertIsNone(raw(inside, 2.25))
+        self.assertIsNone(self.estimate(inside, 1.5, target_runtime_id=2))
+        self.assertIsNone(self.estimate(outside, 1.5, target_runtime_id=2))
+
+    async def test_adult_sheep_requires_current_standing_instance(self):
+        b = self.b
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            await self.join(server_version="1.26.66", feet=False)
+        await self.apply(*self.sheep_stage(), self.sheep())
+
+        def raw():
+            return self.estimate((8.5, 220.375, 8.5), 2, target_runtime_id=2, raw=True)
+
+        self.assertAlmostEqual(raw(), 7.774209022, delta=0.00002)
+        await self.apply(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(
+            runtime_id=2, new_position_x=11.5, is_on_ground=True, force_move=True,
+        )))
+        self.assertIsNone(raw())
+        for entity_id, variant in enumerate((
+            {"flags": 1 << int(b.ActorFlags.BABY)}, {"scale": 0.5}, {"width": 1.0}, {"health": 0.0},
+        ), start=103):
+            with self.subTest(variant=variant):
+                await self.apply(b.RemoveActorPacket(entity_id=entity_id - 1), self.sheep(entity_id=entity_id, **variant))
+                self.assertIsNone(raw())
+        await self.apply(b.RemoveActorPacket(entity_id=106), self.sheep(entity_id=107))
+        self.assertGreater(raw(), 0)
+        await self.apply(b.MobEffectPacket(
+            runtime_id=2, event_id=b.MobEffectPacket.Event.ADD, effect_id=11, effect_duration_ticks=60,
+        ))
+        self.assertIsNone(raw())
+        await self.apply(b.RemoveActorPacket(entity_id=107))
+        self.assertIsNone(raw())
+
+    async def test_adult_sheep_block_dismount_needs_fresh_feet(self):
+        b = self.b
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            await self.join(server_version="1.26.66", feet=False)
+        await self.apply(*self.sheep_stage(), self.sheep())
+
+        def raw():
+            return self.estimate((8.5, 220.375, 8.5), 2, target_runtime_id=2, raw=True)
+
+        def move(*, forced):
+            return b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(
+                runtime_id=2, new_position_x=11.5, new_position_y=220, new_position_z=8.5,
+                is_on_ground=True, force_move=forced,
+            ))
+
+        self.assertAlmostEqual(raw(), 7.774209022, delta=0.00002)
+        riding = b.PassengerOfBlockArguments(block_pos=b.BlockPos(x=11, y=219, z=8))
+        await self.apply(b.SetPassengerOfBlockPacket(passenger=102, passenger_of_block_data=riding))
+        self.assertIsNone(raw())
+        await self.apply(move(forced=True))
+        self.assertIsNone(raw())
+        await self.apply(b.SetPassengerOfBlockPacket(passenger=102), move(forced=False))
+        self.assertIsNone(raw())
+        await self.apply(move(forced=True))
+        self.assertAlmostEqual(raw(), 7.774209022, delta=0.00002)
+
+    async def test_adult_sheep_cannot_reuse_the_local_players_unique_id(self):
+        with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+            await self.join(server_version="1.26.66", feet=False)
+        await self.apply(*self.sheep_stage(), self.sheep(entity_id=1))
+
+        def raw():
+            return self.estimate((8.5, 220.375, 8.5), 2, target_runtime_id=2, raw=True)
+
+        self.assertIsNone(raw())
+        await self.apply(self.sheep())
+        self.assertAlmostEqual(raw(), 7.774209022, delta=0.00002)
+
+    async def test_adult_sheep_requires_verified_vanilla_overworld_context(self):
+        for version, palette, dimension, difficulty in (
+            ("1.26.65", True, 0, 2), ("1.26.66", False, 0, 2),
+            ("1.26.66", True, 2, 2), ("1.26.66", True, 0, 3),
+        ):
+            with self.subTest(version=version, palette=palette, dimension=dimension, difficulty=difficulty):
+                with patch("endpilot.login.matches_vanilla_palette", return_value=palette):
+                    await self.join(server_version=version, dimension=dimension, difficulty=difficulty, feet=False)
+                await self.apply(*self.sheep_stage(dimension), self.sheep())
+                self.assertIsNone(self.estimate((8.5, 220.375, 8.5), 2, target_runtime_id=2, raw=True))
+                await self.bot.close()
 
     async def test_tnt_snapshots_follow_raw_actor_positions_and_removal(self):
         self.assertIsNone(self.bot.estimate_tnt_base_damage(2))

@@ -148,9 +148,9 @@ def _exposure(center, axes, collision_at: Callable[[Position], _CollisionObserva
 
 def _estimate_game_base_damage(
     feet: Point, aabb_center: Point, aabb_half_extents: Point, center: Point, radius: float,
-    collision_at: Callable[[Position], _CollisionObservation],
+    collision_at: Callable[[Position], _CollisionObservation], *, distance_offset: float = 0.0,
 ) -> float | None:
-    """Estimate damage before difficulty and equipment for a confirmed standing player.
+    """Estimate damage before difficulty and equipment for confirmed standing geometry.
 
     All coordinates use the same dimension. The caller supplies the game feet
     and AABB half-extents, along with a read-only terrain query for the explosion
@@ -158,6 +158,7 @@ def _estimate_game_base_damage(
     envelope for unresolved collision (including unseen cells and uncertain
     clip eligibility). Both use (min_x, min_y, min_z, max_x, max_y, max_z) in
     the supported local range [-1, 2]. Observed air is ((), None).
+    A measured target-specific distance offset applies to the curve and range.
 
     Return None for unsupported inputs, work beyond the estimator's limits,
     or terrain uncertainty that affects a ray without a definite blocker.
@@ -180,6 +181,8 @@ def _estimate_game_base_damage(
     distance = _game_distance(feet, center)
     if not isfinite(distance):
         return None
+    if distance_offset:
+        distance = _float32(max(0.0, distance - distance_offset))
     if distance > reach:
         return 0.0
     if distance == reach:
