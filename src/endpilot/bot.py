@@ -1521,6 +1521,18 @@ class Bot:
             raise RuntimeError("player has not joined")
         return await self._movement.look_at(target)
 
+    async def look_at_and_wait(self, target: tuple[float, float, float], *,
+                               timeout: float | None = 15) -> int | None:
+        """Aim at a world-space point and wait for a movement input carrying that aim.
+
+        Return its submitted client tick, not server receipt. Return None if the aim
+        is replaced first, for example by navigation or teleport. A timeout raises
+        TimeoutError and stops waiting, without undoing the local aim.
+        """
+        if self._movement is None:
+            raise RuntimeError("player has not joined")
+        return await self._movement.look_at_and_wait(target, timeout=timeout)
+
     async def walk_forward(self, ticks: int = 24) -> int:
         if self._movement is None:
             raise RuntimeError("player has not joined")

@@ -243,8 +243,15 @@ Planning can still find a future standing position.
 Every plan or execution gets a separate limit of `NavigationRules.max_expansions`
 ray cells, shared by its visibility checks. Exhausting that limit returns
 `budget`. The `expanded` count still reports standing nodes.
-After `reached`, use `look_at()` with the latest aim point if needed and
-observe the server's response to the action you choose.
+After `reached`, use the latest aim point. `await bot.look_at(point)` sets the
+local facing immediately. If your next interaction depends on first submitting
+that facing, use `tick = await bot.look_at_and_wait(point)`. A client tick
+means the transport accepted a movement input carrying the target pitch and
+yaw. It is not a server acknowledgement; check the interaction's own result.
+If navigation, another turn, or a teleport replaces the aim before submission,
+the call returns `None`: reacquire the target instead of interacting.
+The operation uses the ordinary input stream and does not inject a movement
+frame. Timeout (15 seconds by default) raises `TimeoutError`.
 
 The [chest approach example](../../examples/approach_chest.py) uses the
 `approach_block()` shortcut and opens the chest from the selected face. For

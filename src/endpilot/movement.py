@@ -268,6 +268,7 @@ class Movement:
         self._movement_speed = 0.1 if movement_speed is None else movement_speed
         self._observed_sprint_speed_at = None
         self._rotation = (0.0, 0.0)  # pitch, yaw in degrees
+        self._look_submission: asyncio.Future[int | None] | None = None
         self._ray_pose_current = False
         self._observed_feet_ride_epoch: int | None = None
         self._tick = 1
@@ -483,7 +484,7 @@ class Movement:
             if int(packet.reset_position) == 2:
                 pitch, yaw = float(packet.rot.x), float(packet.rot.y)
                 if math.isfinite(pitch) and math.isfinite(yaw):
-                    self._rotation = (pitch, yaw)
+                    self._set_facing(pitch, yaw)
                 self._teleport_pending = self._tick
                 self._swim_epoch += 1
                 self._swim_submitted = None
@@ -589,6 +590,7 @@ class Movement:
                 b.PlayerRespawnState.SEARCHING_FOR_SPAWN, b.PlayerRespawnState.READY_TO_SPAWN,
             ):
                 return
+            self._finish_look()
             self._respawn_pending = packet.state == b.PlayerRespawnState.SEARCHING_FOR_SPAWN
             self._flight_start_tick = None
             self._clear_swimming()
@@ -614,6 +616,7 @@ class Movement:
                 return
         elif raw.packet_id == b.ChangeDimensionPacket.ID:
             packet = self.packets.protocol.decode(raw)
+            self._finish_look()
             self._dimension_epoch += 1
             self._flight_start_tick = None
             self._clear_swimming()
@@ -792,17 +795,51 @@ class Movement:
         """Local pitch and yaw in degrees used to form subsequent input."""
         return self._rotation
 
+    def _finish_look(self, tick: int | None = None) -> None:
+        waiter, self._look_submission = self._look_submission, None
+        if waiter is not None and not waiter.done():
+            waiter.set_result(tick)
+
+    def _set_facing(self, pitch: float, yaw: float) -> None:
+        self._finish_look()
+        self._rotation = (pitch, yaw)
+
     def set_rotation(self, pitch: float, yaw: float) -> None:
         pitch, yaw = float(pitch), float(yaw)
         if not math.isfinite(pitch) or not math.isfinite(yaw):
             raise ValueError("pitch and yaw must be finite")
-        self._rotation = (pitch, yaw)
+        self._set_facing(pitch, yaw)
 
     async def look_at(self, target: tuple[float, float, float]) -> tuple[float, float]:
         """Set the facing direction for subsequent input; return (pitch, yaw)."""
         if self._input_position is None:
             await self.wait_for_position_sync()
         return self._aim_at(target)
+
+    async def look_at_and_wait(self, target: tuple[float, float, float], *,
+                               timeout: float | None = 15) -> int | None:
+        """Return the submitted input tick, or None if another action superseded the aim."""
+        ticker = self._ticker
+        if ticker is None:
+            raise RuntimeError("movement has not started")
+        async with asyncio.timeout(timeout):
+            self._require_input()
+            if self._input_position is None:
+                await self.wait_for_position_sync(timeout=None)
+            self._require_input()
+            self._aim_at(target)
+            waiter = self._look_submission = asyncio.get_running_loop().create_future()
+            try:
+                await asyncio.wait((waiter, ticker), return_when=asyncio.FIRST_COMPLETED)
+                if waiter.done():
+                    return waiter.result()
+                if not ticker.cancelled():
+                    ticker.result()
+                raise ConnectionError("movement input stopped")
+            finally:
+                if self._look_submission is waiter:
+                    self._look_submission = None
+                waiter.cancel()
 
     def _aim_at(self, target: tuple[float, float, float]) -> tuple[float, float]:
         x, y, z = self._input_position
@@ -845,6 +882,7 @@ class Movement:
         sprint_jump_extra = self._sprint_jump_extra
         glide_press = pose_action == "START_GLIDING"
         pitch, yaw = self._rotation
+        look = self._look_submission
         y_rad = math.radians(yaw)
         p_rad = math.radians(pitch)
         boat = self._active_boat()
@@ -1061,6 +1099,8 @@ class Movement:
         self._landing_candidate = (tick, *landing_target) if landing_target is not None else None
         try:
             await self.packets.send(packet)
+            if look is not None and look is self._look_submission:
+                self._finish_look(tick)
             landing = self._landing_candidate
         finally:
             self._landing_candidate = None
@@ -1134,7 +1174,7 @@ class Movement:
                                                       move_vector=self._manual_directions())
                     else:
                         frame = self._input_source()
-                        self._rotation = (0.0, frame.yaw)
+                        self._set_facing(0.0, frame.yaw)
                         tick = await self._send_input(frame.distance > 0, supplied=frame)
                     if self._on_input_sent is not None:
                         self._on_input_sent(tick, perf_counter_ns())
@@ -1425,7 +1465,7 @@ class Movement:
             if target != self._move_target:
                 dx, dz = target[0] - x, target[2] - z
                 if dx or dz:
-                    self._rotation = (self._rotation[0], math.degrees(math.atan2(-dx, dz)))
+                    self._set_facing(self._rotation[0], math.degrees(math.atan2(-dx, dz)))
             self._manual_vector = (0.0, 0.0)
             self._move_target = target
 
@@ -3067,7 +3107,7 @@ class Movement:
                 forward = not crossed and brake == 0
                 if forward:
                     if short:
-                        self._rotation = (self._rotation[0], math.degrees(yaw))
+                        self._set_facing(self._rotation[0], math.degrees(yaw))
                     else:
                         await self.look_at((landing[0] + 0.5, y, landing[2] + 0.5))
                 first_step = forward and step_tick is None
@@ -3266,7 +3306,7 @@ class Movement:
                             remaining -= 1
                             await asyncio.sleep(0.05)
                             continue
-                        self._rotation = (self._rotation[0], yaw)
+                        self._set_facing(self._rotation[0], yaw)
                         # Accept corrections during the write, and consume them only after it succeeds.
                         step_tick = self._tick
                         step_tick = await send_input(True, landing_target=(ly, low_columns))
@@ -3302,7 +3342,7 @@ class Movement:
                                and progress(self._input_position) < 0.5 + _PLAYER_HALF_WIDTH
                                and y >= upper_eye - 0.05)
                     if forward:
-                        self._rotation = (self._rotation[0], yaw)
+                        self._set_facing(self._rotation[0], yaw)
                     await send_input(forward)
                     remaining -= 1
                     if forward:
@@ -3453,7 +3493,7 @@ class Movement:
                     forward = (brake_tick is None and forward_frames < forward_limit
                                and progress(predicted) < _LADDER_RELEASE_PROGRESS)
                     if forward:
-                        self._rotation = (0.0, heading)
+                        self._set_facing(0.0, heading)
                     elif brake_tick is None:
                         brake_tick = self._tick
                     await send_input(forward, landing_target=(ly, deck) if forward_frames == 0 else None)
@@ -3621,7 +3661,7 @@ class Movement:
                     if sneak_changed:
                         self._sneaking = phase == "hold"
                         owns_sneak = True
-                    self._rotation = (0.0, heading)
+                    self._set_facing(0.0, heading)
                     moving = max(map(abs, directions)) > 0.01
                     release_input |= moving
                     await send_input(
@@ -3794,7 +3834,7 @@ class Movement:
                         if (frames >= 6 and math.isclose(self._movement_speed, 0.1, rel_tol=0, abs_tol=1e-6)
                                 and max(abs(self._velocity[0]), abs(self._velocity[2])) < _REST_SPEED):
                             self._pending_landing = None
-                            self._rotation = (0.0, heading)
+                            self._set_facing(0.0, heading)
                             release_input = False
                             return None
 
@@ -3803,7 +3843,7 @@ class Movement:
                     if frames >= _WATER_PHASE_TICKS[phase]:
                         return abandon("unknown", "edge_unavailable")
                     forward = (0.45 if phase == "enter" else 1.0 if phase in ("start", "wall", "rise", "lip") else 0.0)
-                    self._rotation = (-60.0 if phase in ("rise", "lip", "brake", "settle") else 0.0, heading)
+                    self._set_facing(-60.0 if phase in ("rise", "lip", "brake", "settle") else 0.0, heading)
                     if phase == "start" and swim_tick is None:
                         self._water_swim_tick = self._tick
                         swim_tick = last_sent = await self._submit_swim(True, (0.0, forward))
@@ -3835,7 +3875,7 @@ class Movement:
             if (not reached_cell(source, x, z) or not self._at_standing_height(source[1], tolerance=.005)
                     or self._observed_ground is not True or self._teleport_pending is not None):
                 return abandon("unknown", "position_changed")
-            self._rotation = (0., math.degrees(math.atan2(-dx, dz)))
+            self._set_facing(0., math.degrees(math.atan2(-dx, dz)))
             first_tick = self._tick
             braking = False
             limited_thrust = False
@@ -3899,7 +3939,7 @@ class Movement:
             axis = 0 if source[0] != landing[0] else 2
             along, lateral = (tx, tz) if axis == 0 else (tz, tx)
             yaw = math.atan2(source[0] - landing[0], landing[2] - source[2])
-            self._rotation = (0., math.degrees(yaw))
+            self._set_facing(0., math.degrees(yaw))
             bank_tick = None
             moved = False
             move_ground = None
@@ -4165,7 +4205,7 @@ class Movement:
                         coast = (vx * dx + vz * dz) * _GROUND_FRICTION / (1 - _GROUND_FRICTION)
                         distance = span - progress(position) - coast
                         forward = 0.0 if abs(distance) <= 0.025 else max(-0.22, min(0.55, distance * 1.8))
-                        self._rotation = (0.0, heading)
+                        self._set_facing(0.0, heading)
                         await send_input(False, move_vector=(0.0, forward), validate_step=register_step,
                                          landing_target=landing_target if not proposals else None)
                         remaining -= 1
@@ -4226,7 +4266,7 @@ class Movement:
                     if (self._foot_cell(self._input_position) != source or not self._at_standing_height(sy)
                             or self._observed_ground is False):
                         return abandon("unreachable", "position_changed")
-                    self._rotation = (self._rotation[0], heading)
+                    self._set_facing(self._rotation[0], heading)
                     still = (math.hypot(from_center_x, from_center_z) <= 0.05
                              and max(abs(self._velocity[0]), abs(self._velocity[2])) < _REST_SPEED)
                     if not still or self._teleport_pending is not None or self._jump_was_pressed:
@@ -4289,7 +4329,7 @@ class Movement:
                     return outcome("budget")
                 forward = forward_frames < _GAP_FORWARD_FRAMES
                 if forward:
-                    self._rotation = (self._rotation[0], heading)
+                    self._set_facing(self._rotation[0], heading)
                 await send_input(forward)
                 remaining -= 1
                 if forward:
@@ -4563,7 +4603,7 @@ class Movement:
                                     # First steer away from the panel while still outside the doorway.
                                     dx, dz = (-offset, 0) if axis == 0 else (0, -offset)
                             yaw = math.atan2(-dx, dz)
-                            self._rotation = (self._rotation[0], math.degrees(yaw))
+                            self._set_facing(self._rotation[0], math.degrees(yaw))
                             directions = self._ground_target_directions(dx, dz, yaw)
                             if directions is None:
                                 return abandon("unreachable", "edge_unavailable")

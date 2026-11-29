@@ -111,6 +111,104 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await bot.close()
 
+    async def test_look_waits_for_the_transport_to_submit_the_target_frame(self):
+        clock, bot = ManualClock(), Bot("SubmitLook")
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            gate = asyncio.Event()
+            try:
+                eye = await bot.wait_for_position_sync()
+                point = (eye[0] + 2, eye[1] - 2, eye[2])
+                await bot.set_move_vector(0, 1)
+                wire.before_send = gate.wait
+                look = asyncio.create_task(bot.look_at_and_wait(point))
+                await asyncio.sleep(0)
+                self.assertEqual(bot.rotation, (45, -90))
+                await clock.wake_at(50)
+                self.assertEqual(wire.sent, [])
+                self.assertFalse(look.done())
+                gate.set()
+                tick = await asyncio.wait_for(look, 1)
+                frame, = wire.sent
+                self.assertEqual(tick, frame.client_tick)
+                self.assertEqual((frame.rot.x, frame.rot.y, frame.y_head_rot), (45, -90, -90))
+                self.assertEqual((frame.interact_rotation.x, frame.interact_rotation.y), (45, -90))
+                self.assertEqual(frame.raw_move_vector.y, 1)
+            finally:
+                gate.set()
+                await bot.close()
+
+    async def test_steering_and_local_teleport_supersede_a_pending_look(self):
+        clock, bot = ManualClock(), Bot("SupersedeLook")
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            try:
+                eye = await bot.wait_for_position_sync()
+                point = (eye[0], eye[1], eye[2] + 5)
+                look = asyncio.create_task(bot.look_at_and_wait(point))
+                await asyncio.sleep(0)
+                await bot.move_to((3.5, 100, 0.5))
+                self.assertIsNone(await asyncio.wait_for(look, 1))
+                self.assertEqual(wire.sent, [])
+
+                look = asyncio.create_task(bot.look_at_and_wait(point))
+                await asyncio.sleep(0)
+                b = bot.protocol.binding
+                packet = b.MovePlayerPacket(player_id=2, pos=b.Vec3(x=1, y=101.62, z=1),
+                                            rot=b.Vec2(x=0, y=0), reset_position=2)
+                await self.observe(bot, wire, packet)
+                self.assertFalse(look.done())
+                packet.player_id = 1
+                await self.observe(bot, wire, packet)
+                self.assertIsNone(await asyncio.wait_for(look, 1))
+                self.assertEqual(wire.sent, [])
+            finally:
+                await bot.close()
+
+    async def test_old_in_flight_frame_does_not_complete_replacement_look(self):
+        clock, bot = ManualClock(), Bot("ReplaceLook")
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            gate = asyncio.Event()
+            try:
+                eye = await bot.wait_for_position_sync()
+                point = (eye[0] + 1, eye[1], eye[2])
+                first = asyncio.create_task(bot.look_at_and_wait(point))
+                await asyncio.sleep(0)
+                wire.before_send = gate.wait
+                await clock.wake_at(50)
+                second = asyncio.create_task(bot.look_at_and_wait(point))
+                self.assertIsNone(await asyncio.wait_for(first, 1))
+                gate.set()
+                await asyncio.sleep(0)
+                self.assertEqual(len(wire.sent), 1)
+                self.assertFalse(second.done())
+                await clock.wake_at(100)
+                self.assertEqual(await asyncio.wait_for(second, 1), wire.sent[-1].client_tick)
+            finally:
+                gate.set()
+                await bot.close()
+
+    async def test_look_wait_raises_on_timeout_and_send_failure(self):
+        clock, bot = ManualClock(), Bot("UnsentLook")
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(0.5, 101.62, 0.5))
+            eye = await bot.wait_for_position_sync()
+            point = (eye[0], eye[1], eye[2] + 2)
+            with self.assertRaises(TimeoutError):
+                await bot.look_at_and_wait(point, timeout=0)
+            async def fail():
+                raise OSError("input not submitted")
+            wire.before_send = fail
+            look = asyncio.create_task(bot.look_at_and_wait(point))
+            await asyncio.sleep(0)
+            await clock.wake_at(50)
+            with self.assertRaisesRegex(OSError, "input not submitted"):
+                await asyncio.wait_for(look, 1)
+            self.assertEqual(wire.sent, [])
+            with self.assertRaises(OSError):
+                await bot.close()
+
     async def test_teleport_rotation_reaches_next_input_only_for_the_local_player(self):
         clock = ManualClock()
         bot = Bot("TeleportAngles")
