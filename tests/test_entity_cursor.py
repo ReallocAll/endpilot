@@ -482,6 +482,72 @@ class EntityCursorPacketTests(unittest.IsolatedAsyncioTestCase):
         self.delta(rot_y_head=4)
         self.assertEqual(self.query(max_distance=8).entity.entity_id, 108)
 
+    async def test_grounded_adult_villager_only_obscures_a_farther_cursor_hit(self):
+        await self.view()
+        self.spawn_actor()
+        cow = self.query(max_distance=8)
+        self.assertEqual((cow.status, cow.entity.entity_id), ("hit", 108))
+        adult = dict(actor_type="minecraft:villager_v2", width=.6, height=1.9, scale=1., velocity=(0., -1e-5, 0.))
+        for label, x, z, winner in (("side", 6.5, 9.5, 108), ("behind", 8.5, 8.5, 108), ("front", 6.5, 8.5, 109)):
+            with self.subTest(label=label):
+                self.spawn_actor(9, 109, x=x, z=z, **adult)
+                self.assertEqual(self.query(max_distance=8), EntityCursorResult("unknown", 0))
+                self.delta(9, rot_y_head=1)
+                hit = self.query(max_distance=8)
+                self.assertEqual((hit.status, hit.entity.entity_id), ("hit", winner))
+                self.assertAlmostEqual(hit.distance, 1.6 if winner == 109 else cow.distance)
+
+    async def test_villager_cursor_needs_known_adult_body_and_spawn_identity(self):
+        await self.view()
+        adult = dict(actor_type="minecraft:villager_v2", width=.6, height=1.9, scale=1., velocity=(0., -1e-5, 0.))
+        for label, change in (
+            ("unknown age or pose", {"high": None}),
+            ("baby", {"low": 1 << int(self.b.ActorFlags.BABY)}),
+            ("crouched", {"low": 1 << int(self.b.ActorFlags.SNEAKING)}),
+            ("unmeasured height", {"height": 1.8}),
+            ("unknown scale", {"scale": None}),
+            ("moving spawn", {"velocity": (.1, 0., 0.)}),
+            ("missing entity identity", {"entity_id": 0}),
+            ("other actor name", {"actor_type": "minecraft:villager"}),
+        ):
+            with self.subTest(label=label):
+                self.spawn_actor(**(adult | change))
+                self.delta(rot_y_head=1)
+                self.assertEqual(self.query(max_distance=8), EntityCursorResult("unknown", 0))
+
+    async def test_villager_cursor_does_not_recover_an_untrusted_anchor_from_later_deltas(self):
+        await self.view()
+        b = self.b
+        invalidations = (
+            ("airborne", lambda: self.delta(on_ground=False, rot_y_head=2)),
+            ("absolute", lambda: self.deliver(b.MoveActorAbsolutePacket(move_data=b.MoveActorAbsoluteData(
+                runtime_id=8, pos=self.vec(7.5, 221, 8.5))))),
+            ("position delta", lambda: self.delta(x=7.6)),
+            ("forced delta", lambda: self.delta(force_move=True, rot_y_head=2)),
+            ("non-idle velocity", lambda: self.deliver(b.SetActorMotionPacket(runtime_id=8, motion=self.vec(.1, 0, 0)))),
+            ("changed pose", lambda: self.deliver(b.SetActorDataPacket(
+                id=8, packed_items=self.metadata(low=1 << int(b.ActorFlags.SITTING))))),
+            ("changed size", lambda: self.deliver(b.SetActorDataPacket(id=8, packed_items=self.metadata(scale=.75)))),
+            ("block ride", lambda: self.deliver(b.SetPassengerOfBlockPacket(passenger=108,
+                passenger_of_block_data=b.PassengerOfBlockArguments(block_pos=b.BlockPos(x=7, y=220, z=8))))),
+            ("entity ride", lambda: self.deliver(b.SetActorLinkPacket(
+                link=b.ActorLink(a=110, b=108, type=b.ActorLinkType.PASSENGER)))),
+        )
+        for label, invalidate in invalidations:
+            with self.subTest(label=label):
+                self.spawn_actor(actor_type="minecraft:villager_v2", width=.6, height=1.9, scale=1.)
+                self.delta(rot_y_head=1)
+                self.assertEqual(self.query(max_distance=8).status, "hit")
+                invalidate()
+                self.assertEqual(self.query(max_distance=8), EntityCursorResult("unknown", 0))
+                self.deliver(b.SetActorDataPacket(id=8, packed_items=self.metadata(scale=1.)))
+                self.deliver(b.SetPassengerOfBlockPacket(passenger=108))
+                self.deliver(b.SetActorLinkPacket(link=b.ActorLink(a=110, b=108, type=b.ActorLinkType.NONE)))
+                self.delta(x=7.75, y=221, z=8.5)
+                self.delta(rot_y_head=3)
+                self.assertEqual(self.entities._navigation_target(108)[1], (7.75, 221., 8.5))
+                self.assertEqual(self.query(max_distance=8), EntityCursorResult("unknown", 0))
+
     async def test_ground_actor_anchor_survives_walk_and_landing_but_requires_verified_relocation(self):
         await self.view()
         b = self.b

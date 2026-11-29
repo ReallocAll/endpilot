@@ -513,6 +513,7 @@ _STANDING_CURSOR_SIZES = {
     name: unpack("<ff", pack("<ff", *vanilla_entity_dimensions()[name]))
     for name in (_COW, _SHEEP, _PIG, _MOOSHROOM, _CHICKEN, "minecraft:iron_golem", *_HOSTILE_CURSOR_TYPES)
 }
+_VILLAGER_CURSOR_SIZE = unpack("<ff", pack("<ff", *vanilla_entity_dimensions()[_VILLAGER]))
 _CURSOR_BODY_TYPES = frozenset(_STANDING_CURSOR_SIZES)
 _STRICT_CURSOR_FEET_TYPES = _CURSOR_BODY_TYPES - {_COW}
 _GROUND_CURSOR_TYPES = _STRICT_CURSOR_FEET_TYPES - {_SHEEP}
@@ -720,6 +721,10 @@ def _cursor_pose(body: _CursorBody, binding, *, standing: bool, allow_baby: bool
         return True
     return not body.riding_block and not any(_player_flag(words, flag)
                                              for flag in (flags.SNEAKING, flags.SITTING, flags.LAYING_DOWN))
+
+
+def _is_standing_villager_body(body: _CursorBody, binding) -> bool:
+    return body.size == _VILLAGER_CURSOR_SIZE and body.scale == 1.0 and _cursor_pose(body, binding, standing=True)
 
 
 def _actor_angle(value: int) -> float:
@@ -1797,6 +1802,12 @@ class Entities:
             upright = (view is not None and view.ordinary_move and None not in view.flags
                        and not _unsupported_view_pose(view.flags, binding))
             return (observed[0], bool(stable_identity)) if upright else (None, False)
+        if state.actor_type == _VILLAGER:
+            body = self._cursor_bodies.get(runtime_id)
+            if stable_identity and body is not None and body.on_ground is True:
+                feet = self._non_player_feet(state)
+                return feet, feet is not None
+            return None, False
         if state.actor_type in _CURSOR_BODY_TYPES:
             body = self._cursor_bodies.get(runtime_id)
             feet = self._non_player_feet(state)
@@ -1998,7 +2009,7 @@ class Entities:
                     instance.cow_view_feet_known = False
                     instance.pig_spawn_feet_known = False
                 state = self._by_runtime.get(runtime_id)
-                if state is not None and state.actor_type == "minecraft:item":
+                if state is not None and state.actor_type in ("minecraft:item", _VILLAGER):
                     self._cursor_bodies.pop(runtime_id, None)
             else:
                 self._unresolved_ride_epoch += 1
@@ -2392,8 +2403,9 @@ class Entities:
             if body is not None:
                 body = _cursor_body(metadata, b, body)
                 actor_type = self._by_runtime[runtime_id].actor_type
-                if actor_type == "minecraft:item" and _player_flag(body.flags, b.ActorFlags.RIDING):
-                    # Metadata can report a ride without a link; its end does not supply a new anchor.
+                if ((actor_type == "minecraft:item" and _player_flag(body.flags, b.ActorFlags.RIDING))
+                        or (actor_type == _VILLAGER and not _is_standing_villager_body(body, b))):
+                    # Returning to a supported pose does not establish a new feet reference.
                     self._cursor_bodies.pop(runtime_id)
                 else:
                     self._cursor_bodies[runtime_id] = body
@@ -2583,6 +2595,12 @@ class Entities:
                 if actor.actor_type == _PIG:
                     instance.pig_spawn_feet_known = (not riding_block and _cursor_pose(body, b, standing=True, allow_baby=True)
                                                      and _idle_ground_cursor_velocity(state.reported_velocity))
+            elif (actor.actor_type == _VILLAGER and self.packets.protocol.number == 2225
+                  and self._actor_instances[runtime_id].feet_known and _idle_ground_cursor_velocity(state.reported_velocity)):
+                # Only a fresh, ordinary spawn can establish a villager cursor anchor.
+                body = _cursor_body(metadata, b)
+                if _is_standing_villager_body(body, b):
+                    self._cursor_bodies[runtime_id] = body
             for link in actor.links:
                 self._observe_link(link)
         elif packet_id == b.SetActorLinkPacket.ID:
@@ -2599,6 +2617,8 @@ class Entities:
                 self._player_views[runtime_id] = replace(view, riding_block=riding_block)
                 if riding_block:
                     self._player_feet_by_runtime.pop(runtime_id, None)
+            elif riding_block and (state := self._by_runtime.get(runtime_id)) is not None and state.actor_type == _VILLAGER:
+                self._cursor_bodies.pop(runtime_id, None)
             elif ((body := self._cursor_bodies.get(runtime_id)) is not None
                   and self._by_runtime[runtime_id].actor_type in _BLOCK_RIDER_CURSOR_TYPES):
                 self._cursor_bodies[runtime_id] = replace(body, riding_block=riding_block)
@@ -2748,6 +2768,8 @@ class Entities:
                         self._actor_instances[runtime_id].feet_known = False
                     elif state.actor_type == _PIG:
                         self._actor_instances[runtime_id].pig_spawn_feet_known = False
+                    elif state.actor_type == _VILLAGER:
+                        self._cursor_bodies.pop(runtime_id)
                 self._by_runtime[runtime_id] = replace(
                     state,
                     reported_velocity=velocity if updates_report else state.reported_velocity,
@@ -2831,8 +2853,16 @@ class Entities:
             self._player_feet_by_runtime.pop(runtime_id, None)
             on_ground = (bool(getattr(move, "header", 0) & 1) if packet_id == b.MoveActorAbsolutePacket.ID
                          else bool(getattr(move, "is_on_ground", False)))
-            if (state.actor_type in _CURSOR_BODY_TYPES and (body := self._cursor_bodies.get(runtime_id)) is not None
-                    and (pending_horizontal_force or body.on_ground != on_ground)):
+            body = self._cursor_bodies.get(runtime_id)
+            if body is not None and state.actor_type == _VILLAGER:
+                # Rotation-only grounded feedback confirms the original feet position.
+                if (packet_id == b.MoveActorAbsolutePacket.ID or not on_ground or any(value is not None for value in axes)
+                        or move.force_move or move.force_completion or move.force_move_local_entity):
+                    self._cursor_bodies.pop(runtime_id)
+                elif body.on_ground is not True:
+                    self._cursor_bodies[runtime_id] = replace(body, on_ground=True)
+            elif (body is not None and state.actor_type in _CURSOR_BODY_TYPES
+                  and (pending_horizontal_force or body.on_ground != on_ground)):
                 self._cursor_bodies[runtime_id] = replace(body, on_ground=None if pending_horizontal_force else on_ground)
             self._observe_movement(state, angles, on_ground)
 
