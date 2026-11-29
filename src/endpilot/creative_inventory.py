@@ -25,6 +25,11 @@ _OFFHAND, _OFFHAND_REQUEST_SLOT = _DAMAGE_OFFHAND_SLOT[0], 1
 # Plain protocol 2225 descriptors from the creative catalog. Shields include eight extra zero bytes.
 _OFFHAND_CATALOG_USER_DATA = {"minecraft:shield": bytes(18), "minecraft:arrow": bytes(10)}
 _IRON_ARMOR_ITEMS = ("minecraft:iron_helmet", "minecraft:iron_chestplate", "minecraft:iron_leggings", "minecraft:iron_boots")
+_CARVED_PUMPKIN = "minecraft:carved_pumpkin"
+_CREATIVE_HEADWEAR = frozenset({
+    _CARVED_PUMPKIN, "minecraft:piglin_head", "minecraft:skeleton_skull", "minecraft:creeper_head",
+    "minecraft:wither_skeleton_skull", "minecraft:zombie_head", "minecraft:dragon_head", "minecraft:player_head",
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -477,6 +482,21 @@ class CreativeInventory:
         return await self._request(request_id, window, slot, observed, observed, [action], None,
                                    timeout=timeout, queued=queued, progress=progress)
 
+    @staticmethod
+    def _is_standard_headwear(item: CreativeItemDescriptor) -> bool:
+        # Stock headwear uses a block descriptor with no custom item data.
+        return (item.name in _CREATIVE_HEADWEAR and item.count == 1 and not item.aux_value and bool(item.block_runtime_id)
+                and item.user_data_buffer == bytes(10))
+
+    def _observed_replaceable_headwear(self):
+        observed = self._observed_armor_for_clear(0)
+        if observed is None:
+            return None
+        item = self._item(observed)
+        if _normal_armor_fits_slot(item.name, 0) or self._is_standard_headwear(item):
+            return observed
+        return None
+
     async def equip_armor(self, entry, slot, *, replace=False, timeout):
         window = self._window()
         if type(slot) is not int or not 0 <= slot < len(_ARMOR_SLOT_NAMES):
@@ -487,11 +507,13 @@ class CreativeInventory:
         modern = self._packets.protocol.number == 2225
         name = item.name
         empty = self._armor_empty(slot)
+        headwear = modern and slot == 0 and self._is_standard_headwear(item)
         if modern:
             supported = (self._item_names.get(item.item_id) == name
                          and (_normal_armor_fits_slot(name, slot)
                               or (slot == 1 and name == "minecraft:elytra")
-                              or (slot == 0 and empty and name == "minecraft:carved_pumpkin")))
+                              or (slot == 0 and empty and name == _CARVED_PUMPKIN)
+                              or headwear))
         else:
             supported = name == _IRON_ARMOR_ITEMS[slot]
         if not supported:
@@ -500,7 +522,10 @@ class CreativeInventory:
         inventory = self._inventory
         expected = None
         if replacing:
-            expected = _stack_snapshot(inventory.armor_slots.get(slot))
+            original = self._observed_replaceable_headwear() if headwear else inventory.armor_slots.get(slot)
+            expected = _stack_snapshot(original)
+            if headwear and expected is None:
+                raise ValueError("headwear replacement requires a fully observed single helmet or standard headwear stack")
             if expected is None or not expected.item_id or expected.count != 1 or (expected.net_id or 0) <= 0:
                 raise ValueError("armor replacement requires an observed single stack with a valid network ID")
         elif not empty:
@@ -532,8 +557,8 @@ class CreativeInventory:
             self._entry(entry)
             if modern and self._containers._window_close_requested:
                 raise RuntimeError("the creative action's inventory window is closing")
-            current = inventory.armor_slots.get(slot)
             if replacing:
+                current = self._observed_replaceable_headwear() if headwear else inventory.armor_slots.get(slot)
                 if _stack_snapshot(current) != expected:
                     raise RuntimeError("the creative armor slot changed before submission")
                 # A submitted destroy can consume the old stack even if the verdict is unavailable.
@@ -542,7 +567,7 @@ class CreativeInventory:
             elif not self._armor_empty(slot):
                 raise RuntimeError("the creative armor slot changed before submission")
             else:
-                empty_at_write = current
+                empty_at_write = inventory.armor_slots.get(slot)
 
         def uncertain():
             nonlocal changed

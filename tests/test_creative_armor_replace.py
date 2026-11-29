@@ -185,6 +185,124 @@ class CreativeArmorReplaceTests(unittest.IsolatedAsyncioTestCase):
                 await self.bot.equip_creative_armor(entry, 0)
         self.assertTrue(self.transport.sent.empty())
 
+    def headwear_catalog(self, item_id, *, data=bytes(10)):
+        b = self.b
+        fixture = self.catalog(item_id, data=data)
+        item = b.SerializedNetworkItemInstanceDescriptor(
+            id=item_id, stack_size=1, aux_value=0, block_runtime_id=1460883779, user_data_buffer=data,
+        )
+        return b.CreativeContentPacket(groups=fixture.groups, entries=[b.CreativeItemEntryPayload(
+            creative_item_net_id=73, group_index=0, item_descriptor=item,
+        )])
+
+    async def test_seven_standard_mob_heads_fit_only_the_empty_head_slot(self):
+        heads = (
+            (-970, "minecraft:piglin_head"), (144, "minecraft:skeleton_skull"), (-968, "minecraft:creeper_head"),
+            (-965, "minecraft:wither_skeleton_skull"), (-966, "minecraft:zombie_head"),
+            (-969, "minecraft:dragon_head"), (-967, "minecraft:player_head"),
+        )
+        b = self.b
+        await self.join(self.mode.CREATIVE, b.ItemRegistryPacket(items=[b.ItemData(id=id_, name=name) for id_, name in heads]))
+        await self.deliver(self.open())
+        for item_id, name in heads:
+            with self.subTest(name=name):
+                await self.deliver(self.headwear_catalog(item_id),
+                                   *(self.item_slot("ARMOR", slot, None) for slot in range(4)))
+                entry, = self.bot.creative_catalog.entries
+                self.assertEqual(entry.item.name, name)
+                for slot in (1, 2, 3):
+                    with self.assertRaisesRegex(ValueError, "not supported"):
+                        await self.bot.equip_creative_armor(entry, slot, replace=True)
+                self.assertTrue(self.transport.sent.empty())
+                pending = self.start(self.bot.equip_creative_armor(entry, 0))
+                request = await self.request()
+                craft, place = request.actions
+                self.assertIsInstance(craft, b.ItemStackRequestCereal.CraftCreativeActionData)
+                self.assertIsInstance(place, b.ItemStackRequestCereal.PlaceActionData)
+                self.assertEqual((craft.creative_item_net_id, place.destination.slot), (entry.net_id, 0))
+                await self.deliver(self.success(request))
+                self.assertEqual((await pending).result.name, "SUCCESS")
+                self.assertEqual(self.bot.armor_slots[0].id, item_id)
+                with self.assertRaisesRegex(ValueError, "fully observed single helmet or standard headwear"):
+                    await self.bot.equip_creative_armor(entry, 0, replace=True)
+                self.assertTrue(self.transport.sent.empty())
+
+    async def test_headwear_rejects_legacy_custom_and_stale_catalog_entries(self):
+        item_id = -967
+        await self.join(self.mode.CREATIVE)
+        await self.deliver(self.open(), self.item_slot("ARMOR", 0, None))
+        for name, descriptor_data in (
+            ("minecraft:skull", bytes(10)),
+            ("custom:player_head", bytes(10)),
+            ("minecraft:zombie_villager_head", bytes(10)),
+            ("minecraft:player_head", _CATALOG_NBT),
+        ):
+            with self.subTest(name=name, data=descriptor_data):
+                await self.deliver(self.registry(item_id, name), self.headwear_catalog(item_id, data=descriptor_data))
+                entry, = self.bot.creative_catalog.entries
+                self.assertEqual((entry.item.name, entry.item.user_data_buffer), (name, descriptor_data))
+                with self.assertRaisesRegex(ValueError, "not supported"):
+                    await self.bot.equip_creative_armor(entry, 0)
+        await self.deliver(self.headwear_catalog(item_id))
+        stale, = self.bot.creative_catalog.entries
+        await self.deliver(self.headwear_catalog(item_id))
+        with self.assertRaisesRegex(ValueError, "current creative catalog"):
+            await self.bot.equip_creative_armor(stale, 0)
+        self.assertTrue(self.transport.sent.empty())
+
+    def headwear_slot(self, item_id, net_id, *, data=bytes(10)):
+        b = self.b
+        item = b.SerializedNetworkItemStackDescriptor(
+            id=item_id, stack_size=1, aux_value=0, block_runtime_id=1460883779,
+            net_id_variant=net_id, user_data_buffer=data,
+        )
+        return b.InventorySlotPacket(inventory_id=b.ContainerID.ARMOR, slot=0, item=item)
+
+    async def replacement_headwear(self, item_id):
+        b = self.b
+        names = {
+            -155: "minecraft:carved_pumpkin", -970: "minecraft:piglin_head", 144: "minecraft:skeleton_skull",
+            7: "minecraft:iron_helmet", 718: "minecraft:skull",
+        }
+        registry = b.ItemRegistryPacket(items=[b.ItemData(id=id_, name=name) for id_, name in names.items()])
+        await self.join(self.mode.CREATIVE, self.headwear_catalog(item_id), registry)
+        await self.deliver(self.open())
+        entry, = self.bot.creative_catalog.entries
+        return entry
+
+    async def test_replace_standard_headwear_requires_a_known_single_helmet_or_head(self):
+        skull = await self.replacement_headwear(144)
+        for prior in (self.armor(81), self.headwear_slot(718, 80), self.headwear_slot(-970, None),
+                      self.headwear_slot(-970, 80, data=_OLD_NBT)):
+            await self.deliver(prior)
+            with self.assertRaisesRegex(ValueError, "fully observed single helmet or standard headwear"):
+                await self.bot.equip_creative_armor(skull, 0, replace=True)
+        await self.deliver(self.armor(80, item_id=7))
+        with self.assertRaisesRegex(ValueError, "observed empty"):
+            await self.bot.equip_creative_armor(skull, 0)
+        self.assertTrue(self.transport.sent.empty())
+
+        pending = self.start(self.bot.equip_creative_armor(skull, 0, replace=True))
+        request = await self.request()
+        self.assert_destroy(request, 80, catalog_id=skull.net_id)
+        await self.deliver(self.headwear_slot(144, 82), self.success(request, net_id=82))
+        self.assertEqual((await pending).result.name, "SUCCESS")
+        self.assertEqual((self.bot.armor_slots[0].id, self.bot.armor_slots[0].net_id_variant), (144, 82))
+        self.assertTrue(self.transport.sent.empty())
+
+    async def test_headwear_replacement_checks_the_old_stack_at_write(self):
+        pumpkin = await self.replacement_headwear(-155)
+        await self.deliver(self.headwear_slot(-970, 80))
+        reached, release = self.pause_request()
+        pending = self.start(self.bot.equip_creative_armor(pumpkin, 0, replace=True))
+        await asyncio.wait_for(reached.wait(), 1)
+        await self.deliver(self.headwear_slot(144, 81))
+        release.set()
+        with self.assertRaisesRegex(RuntimeError, "changed before submission"):
+            await pending
+        self.assertEqual(self.bot.armor_slots[0].net_id_variant, 81)
+        self.assertTrue(self.transport.sent.empty())
+
     async def test_occupied_requires_explicit_opt_in_and_a_known_single_stack(self):
         entry = await self.ready()
         for options in ({}, {"replace": False}, {"replace": 1}):

@@ -655,14 +655,18 @@ empty input. Both actions require the current personal inventory window.
 directly in its observed empty armor slot, including with a full main
 inventory. Use 0 for head, 1 for chest, 2 for legs, or 3 for feet. On
 protocol 2225 the method accepts the supported vanilla player armor for the
-selected slot, including elytra in the chest slot. You can also pass the
-current catalog entry named `minecraft:carved_pumpkin` to equip a carved
-pumpkin in a confirmed empty head slot.
+selected slot, including elytra in the chest slot. For a confirmed empty
+head slot, the current catalog also supports the standard carved pumpkin,
+piglin head, skeleton skull, creeper head, wither skeleton skull, zombie
+head, dragon head, and player head.
 
 On protocol 2225, `await bot.equip_creative_armor(helmet, 0, replace=True)`
 authorizes destruction of the single observed item in the target armor slot.
 The new item comes from the catalog, including when it has the same name as
-the old item. An observed empty slot takes the new item directly.
+the old item. An observed empty slot takes the new item directly. A standard
+headwear entry with `replace=True` can replace one fully observed vanilla
+helmet or standard headwear stack in the head slot. The old stack must have
+a confirmed network ID.
 
 The method rechecks the inventory window, creative mode, catalog entry and
 target stack before sending. It returns the matching server verdict. Check
