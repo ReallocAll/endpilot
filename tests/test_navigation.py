@@ -5557,6 +5557,94 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([event.kind for event in events if event.kind in ("started", "finished")],
                          ["started", "finished"])
 
+    async def test_follow_cruises_on_known_dry_legs_and_still_parks(self):
+        self.prepare_terrain()
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        for x in range(7):
+            for y in (99, 100, 101):
+                self.set_block((x, y, 0), self.STONE if y == 99 else self.AIR)
+                self.set_block((x, y, 0), self.AIR, layer=1)
+        self.set_position(.5, .5, on_ground=True)
+        unique_id, runtime_id = self.spawn_navigation_actor(x=4.5)
+        goal = EntityNearGoal(unique_id, 0.25)
+        arrivals = self.record_follow_arrivals((4.5, .5), (6.5, .5))
+        rules = NavigationRules(6, 0)
+        sleep = asyncio.sleep
+
+        async def yield_frame(delay):
+            await sleep(0 if delay == .05 else delay)
+
+        with patch("endpilot.movement.asyncio.sleep", yield_frame):
+            async with asyncio.TaskGroup() as tasks:
+                action = tasks.create_task(self.bot.navigate(goal, rules=rules, follow=True, timeout=10))
+                first = await asyncio.wait_for(arrivals.get(), 2)
+                first_crossing = next(frame for frame in self.stream.sent[:first] if frame.pos.x >= 1.5)
+                self.assertGreater(first_crossing.pos_delta.x, .12)
+                self.assertFalse(action.done())
+                self.move_villager(runtime_id, x=6.5)
+                second = await asyncio.wait_for(arrivals.get(), 2)
+                self.assertGreater(second, first)
+                await self.bot.stop_moving()
+                self.assertEqual((await action).status, "stopped")
+                self.assertFalse(any(frame.move.x or frame.move.y for frame in self.stream.sent[second:]))
+                sent_on_stop = len(self.stream.sent)
+                self.move_villager(runtime_id, x=4.5)
+                await asyncio.sleep(0)
+                self.assertEqual(len(self.stream.sent), sent_on_stop)
+
+    async def test_navigation_follow_reverses_between_centers(self):
+        await self.assert_navigation_follow_reversal(unknown=False)
+
+    async def test_navigation_follow_rechecks_previous_cruise_cells_during_reversal(self):
+        await self.assert_navigation_follow_reversal(unknown=True)
+
+    async def assert_navigation_follow_reversal(self, *, unknown):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        for x in range(4, 16):
+            for y in (99, 100, 101):
+                self.set_block((x, y, 0), self.STONE if y == 99 else self.AIR)
+                self.set_block((x, y, 0), self.AIR, layer=1)
+        self.set_position(9.5, .5, on_ground=True, teleport=True)
+        unique_id, runtime_id = self.spawn_navigation_actor(x=13.5)
+        goal = EntityNearGoal(unique_id, 1.1)
+        flipped = None
+        arrived = asyncio.Event()
+        queue = self.record_follow_arrivals((7.5, .5))
+        observe_arrival = self.stream.on_send
+
+        def observe():
+            nonlocal flipped
+            frame = self.stream.sent[-1]
+            if flipped is None and frame.pos.x >= (11.45 if unknown else 11.2) and frame.pos_delta.x > .09:
+                flipped = len(self.stream.sent)
+                if unknown:
+                    self.blocks._updates.pop((12, 100, 0, 1))
+                self.move_villager(runtime_id, x=6.5)
+            observe_arrival()
+            if not queue.empty():
+                arrived.set()
+
+        self.stream.on_send = observe
+        action = asyncio.create_task(self.bot.navigate(
+            goal, follow=True, rules=NavigationRules(8, 0), timeout=3))
+        done = asyncio.create_task(arrived.wait())
+        try:
+            await asyncio.wait((action, done), return_when=asyncio.FIRST_COMPLETED)
+            self.assertIsNotNone(flipped)
+            if unknown:
+                self.assertTrue(action.done())
+                self.assertEqual(action.result().status, "unknown")
+                self.assertFalse(any(max(abs(p.move.x), abs(p.move.y)) > .01 for p in self.stream.sent[flipped:]))
+            else:
+                self.assertTrue(arrived.is_set(), repr(action.result()) if action.done() else "not parked")
+        finally:
+            await self.bot.stop_moving()
+            done.cancel()
+            await asyncio.gather(done, action, return_exceptions=True)
+        self.assert_released()
+
     async def test_navigation_follow_releases_when_a_correction_puts_it_in_range_on_the_old_route(self):
         self.prepare_terrain()
         self.set_position(0.5, 0.5, on_ground=True)

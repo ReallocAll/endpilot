@@ -3371,7 +3371,7 @@ class Movement:
         release_sneak = False
         use_ground_velocity = not legacy and self._observed_ground is not False
         rolling = False
-        corner_corridor = None
+        corner_corridor = last_cruise_corridor = recenter_corridor = None
         skipped_corner = None
         sprint_neutral_sent = False
         used_ascents = set()
@@ -3387,8 +3387,16 @@ class Movement:
             return NavigationResult(status, submitted, expanded, cell, matches)
 
         def invalidate(reason):
-            nonlocal route, active_plan, corner_corridor
-            route = corner_corridor = None
+            nonlocal route, active_plan, corner_corridor, last_cruise_corridor, recenter_corridor
+            # A new target can replace the path while the current footprint still
+            # straddles a cell from the previous, already checked cruise.
+            if follow_wake is not None and reason == "goal_unmatched" and route is not None:
+                recenter_corridor = last_cruise_corridor
+            elif not (reason == "position_changed" and recenter_corridor is not None
+                      and self._teleport_pending is None
+                      and self._foot_cell(self._input_position) in recenter_corridor):
+                recenter_corridor = None
+            route = corner_corridor = last_cruise_corridor = None
             if emit_event is not None and active_plan is not None:
                 plan, active_plan = active_plan, None
                 emit_event(NavigationEvent("invalidated", original_goal, plan=plan, reason=reason))
@@ -5242,7 +5250,7 @@ class Movement:
                         if route[0][1] == current_y and (stopped_here or through_center or ladder_top):
                             if stopped_here:
                                 rolling = False
-                            corner_corridor = corner = None
+                            corner_corridor = corner = recenter_corridor = None
                             anchor = route.popleft()
                             if not route:
                                 matches, faces = graph.check_goal(current_goal, anchor, eye=(x, y, z),
@@ -5348,7 +5356,7 @@ class Movement:
                             if door_exit and anchor != route[0]:
                                 directions = tuple(max(-.65, min(.65, v)) for v in directions)
                             rolling |= extra is not None
-                            validate = None
+                            validate = corridor = None
                             if door_entry or door_exit:
                                 validate = lambda a, b: check_door_step(a, b, anchor, route[0])
                             elif corner is not None or corner_corridor is not None:
@@ -5357,7 +5365,10 @@ class Movement:
                                     corridor += (extra,)
                                 validate = lambda a, b: check_cruise_step(a, b, corridor)
                             elif rolling:
-                                validate = lambda a, b: check_cruise_step(a, b, (anchor, route[0], aim))
+                                corridor = (anchor, route[0], aim)
+                                if anchor == route[0] and recenter_corridor is not None:
+                                    corridor += recenter_corridor
+                                validate = lambda a, b: check_cruise_step(a, b, corridor)
                             # A server-side sprint burst can outlive local sprint state.
                             # Give it one geometry-checked release, never a boosted drive.
                             known_sprint = self._observed_sprint_speed_at
@@ -5387,6 +5398,7 @@ class Movement:
                                     skipped_corner = (anchor, route[0])
                                     continue
                                 return abandon("unknown", "edge_unavailable")
+                            last_cruise_corridor = corridor
                             if turning:
                                 corner_corridor = corner
                                 anchor = route.popleft()
