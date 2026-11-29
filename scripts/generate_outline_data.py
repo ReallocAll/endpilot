@@ -36,12 +36,16 @@ _SOLID_BLOCKS = frozenset("""
     quartz_block quartz_bricks raw_copper_block raw_gold_block raw_iron_block red_nether_brick red_sand red_sandstone
     redstone_block reinforced_deepslate sand sandstone smooth_stone snow stone stone_bricks stripped_crimson_stem
     stripped_warped_stem tuff warped_stem
+    barrel blast_furnace crafting_table furnace lit_blast_furnace lit_furnace lit_smoker smithing_table smoker
 """.split())
 _SOLID_FAMILIES = (
     "_planks", "_log", "_wood", "_hyphae", "_wool", "_concrete", "_concrete_powder",
     "_terracotta", "_stained_glass", "_ore",
 )
 _COLLISION_FAMILIES = ("_button", "_slab", "_fence", "_fence_gate", "_wall", "_stairs")
+_COLLISION_BLOCKS = frozenset({
+    "air", "anvil", "bed", "brewing_stand", "chipped_anvil", "damaged_anvil", "deprecated_anvil", "fence_gate", "straw_bed",
+})
 
 
 def collision_shape(row):
@@ -54,7 +58,7 @@ def collision_shape(row):
     elif name in _WOOL_CARPETS:
         if row["states"] != "{}" or row["collision_shapes"] != _WOOL_CARPET_COLLISION:
             raise ValueError(f"unexpected wool carpet state or collision geometry for {row['name']}")
-    elif name not in ("air", "fence_gate", "bed", "straw_bed") and not name.endswith(_COLLISION_FAMILIES):
+    elif name not in _COLLISION_BLOCKS and not name.endswith(_COLLISION_FAMILIES):
         return None
     shape = tuple(tuple(box) for box in row["collision_shapes"])
     if any(len(box) != 6 or not all(isfinite(value) for value in box)

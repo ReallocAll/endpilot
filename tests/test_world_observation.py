@@ -428,6 +428,7 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_block_collision_boxes_preserve_local_geometry_and_order_in_both_id_modes(self):
         # Runtime IDs and ordered collision arrays from the pinned 2225 block palette.
+        cube = ((0, 0, 0, 1, 1, 1),)
         bottom = ((0, 0, 0, 1, 0.5, 1),)
         top = ((0, 0.5, 0, 1, 1, 1),)
         post = ((0.375, 0, 0.375, 0.625, 1.5, 0.625),)
@@ -437,9 +438,12 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
         bed = ((0, 0, 0, 1, 0.5625, 1),)
         straw_bed = ((0, 0, 0, 1, 0.25, 1),)
         carpet = ((0, 0, 0, 1, 0.0625, 1),)
+        north_anvil = ((0.125, 0, 0, 0.875, 1, 1),)
+        east_anvil = ((0, 0, 0.125, 1, 1, 0.875),)
+        brewing_stand = ((0.4375, 0, 0.4375, 0.5625, 0.875, 0.5625), (0, 0, 0, 1, 0.125, 1))
         cases = (
             (18894, 0xDBF44120, ()),  # Air
-            (3317, 2150698529, ((0, 0, 0, 1, 1, 1),)),  # Stone
+            (3317, 2150698529, cube),  # Stone
             (2793, 577382071, ()),  # Stone button, released
             (2799, 4129211666, ()),  # Stone button, pressed
             (21903, 98367658, bottom),
@@ -473,6 +477,28 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
             (22176, 0x0F5870AE, carpet),  # Pink
             (22271, 0x63A826EA, carpet),  # Purple
             (23889, 0x501E8042, carpet),  # Light gray
+            (15558, 1752181952, cube),  # Crafting table
+            (7255, 3439420253, cube),  # Smithing table
+            (22613, 1875646683, cube),  # Furnace
+            (20802, 1899400230, cube),  # Lit furnace
+            (3311, 2950269998, cube),  # Smoker
+            (22172, 4033512929, cube),  # Lit smoker
+            (21939, 184718330, cube),  # Blast furnace
+            (20061, 1464259042, cube),  # Lit blast furnace
+            (10779, 1071581843, cube),  # Closed barrel
+            (10785, 16275272, cube),  # Open barrel, same facing
+            (18843, 1509232843, north_anvil),
+            (18844, 484875168, east_anvil),
+            (11836, 242656704, east_anvil),  # Chipped anvil
+            (23088, 2712994899, north_anvil),  # Damaged anvil
+            (13339, 3502816351, east_anvil),  # Deprecated palette anvil
+            (21907, 1742101107, brewing_stand),  # Empty
+            (21911, 686794536, brewing_stand),  # One bottle
+            (21914, 2590463528, brewing_stand),  # Full, same ordered boxes
+            (19456, 3354404216, None),  # Lectern
+            (21768, 1277015822, None),  # Cauldron
+            (21944, 1686062691, None),  # Stonecutter
+            (22843, 1003295416, None),  # Grindstone
             (1936, 0x43B76168, None),  # Moss carpet
             (17500, 0xBF63BBB0, None),  # Pale moss carpet
             (17501, 0xFE4A6EFB, None),  # Pale moss carpet, upper
