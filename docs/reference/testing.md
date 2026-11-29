@@ -346,6 +346,19 @@ center and require two observed air cells above the clicked block and observed
 air in the extra layer of all three cells. Vanilla checks used open space
 around the target. Allow room around wider mobs beyond the two checked cells.
 
+Protocol 2225 also supports a Survival sniffer egg on a dry grass top with
+air in the first cell and a single full stone in the second. The player
+needs a stationary standing pose and an accepted grounded movement correction
+at the position used by the click. The SDK checks
+the displaced sniffer's entire body for dry air and its footprint for
+level, dry grass support. The first spawn packet must place the sniffer two
+blocks from the grass top's center toward the standing player's minimum X/Z
+corner within 0.00002 blocks per axis. Completion also requires one egg
+deducted from the submitted hotbar slot. On a clear top, the spawn still
+matches the center. The spawn packet does not identify the clicking player,
+so a matching spawn and debit in a shared area cannot identify which player
+spawned the entity when similar spawns overlap.
+
 Use the `minecraft:` namespace and append `_spawn_egg` to the following names.
 These eggs spawn the same namespaced actor without the suffix.
 

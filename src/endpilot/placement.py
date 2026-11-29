@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from itertools import product
-from math import isclose, isfinite
+from math import ceil, floor, hypot, isclose, isfinite
 from typing import Literal
 
 from .block_raycast import _float32
@@ -15,6 +15,7 @@ from .entities import Entities, EntitySpawn
 from .entity_registry import vanilla_entity_dimensions
 from .inventory import HeldItemStack, InventorySlotChange, _MAIN_INVENTORY_SIZE, _stack_snapshot
 from .item_registry import ItemRegistrySnapshot
+from .movement import Movement
 from .protocol import RawPacket
 
 
@@ -121,6 +122,7 @@ _FISH_STONE_TOP_SPAWN_EGGS_2225 = {
     "minecraft:tropical_fish_spawn_egg": "minecraft:tropicalfish",
 }
 _EGG_TOP_SURFACES = ("minecraft:stone", "minecraft:grass_block", "minecraft:dirt", "minecraft:oak_planks")
+_SNIFFER_OFFSET_TOLERANCE = 0.00002
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,6 +230,50 @@ def _is_minecart_rail(state: BlockStateObservation) -> bool:
     if type(power) is not int:
         return False
     return power == 0 or (power == 1 and state.name != "minecraft:detector_rail")
+
+
+def _covered_sniffer_spawn(
+    blocks: Blocks, position: tuple[int, int, int], origin: tuple[float, float, float] | None, movement: Movement,
+) -> tuple[float, float, float] | None:
+    state = movement.state
+    grounding = movement._server_grounding
+    # A position-only report can replace the origin without updating the ground flag.
+    if (origin is None or movement.input_position != origin
+        or grounding is None or grounding[1:3] != (True, origin) or state.feet_position is None
+        or state.feet_position != movement.observed_feet_position or movement._entity_cursor_pose() is None
+        or state.moving or state.sneaking or state.sprint_key_down or state.sprinting
+        or movement._input_source is not None or movement._pose_intents
+        or movement._teleport_pending is not None or movement._flight_start_tick is not None
+        or movement._stationary_mining_pose() is None):
+        return None
+
+    x, y, z = position
+    center_x, center_z = x + .5, z + .5
+    # The stock spawn moves two blocks toward the standing player's minimum X/Z corner.
+    dx, dz = _float32(origin[0]) - .3 - center_x, _float32(origin[2]) - .3 - center_z
+    length = hypot(dx, dz)
+    if not length:
+        return None
+    spawn_x, spawn_y, spawn_z = map(_float32, (center_x + 2 * dx / length, y + 1, center_z + 2 * dz / length))
+    width, height = vanilla_entity_dimensions()["minecraft:sniffer"]
+    # The entire box must stand over dry grass with dry air above.
+    radius = _float32(width / 2) + _SNIFFER_OFFSET_TOLERANCE
+    top = ceil(spawn_y + _float32(height) + _SNIFFER_OFFSET_TOLERANCE)
+    for bx, bz in product(range(floor(spawn_x - radius), ceil(spawn_x + radius)),
+                          range(floor(spawn_z - radius), ceil(spawn_z + radius))):
+        support = blocks.observed_block_state((bx, y, bz))
+        if support is None or support.name != "minecraft:grass_block":
+            return None
+        for by in range(y, top):
+            cell = (bx, by, bz)
+            if by > y:
+                block = blocks.observed_block(cell)
+                if block is None or block.is_air is not True:
+                    return None
+            extra = blocks.observed_block(cell, layer=1)
+            if extra is None or extra.is_air is not True:
+                return None
+    return spawn_x, spawn_y, spawn_z
 
 
 async def _wait_for_placement[Result](
@@ -609,13 +655,16 @@ async def observe_entity_placement[Result: EntityPlacementResult](
     slot, before = held.slot, held.observed_item
     selection_revision = inventory.selection_revision
     submitted = False
+    covered_sniffer = False
     spawn = None
     inventory_change = None
     inventory_baseline = None
     unchanged_stack_report = None
 
     def result(reason: _PlacementReason) -> Result:
-        return result_type(dimension, position, slot, submitted, reason, spawn, inventory_change,
+        expose_evidence = not covered_sniffer or submitted is True
+        return result_type(dimension, position, slot, submitted, reason,
+                           spawn if expose_evidence else None, inventory_change if expose_evidence else None,
                            unchanged_stack_report=unchanged_stack_report)
 
     def registry_name(item_id: int) -> str | None:
@@ -723,7 +772,16 @@ async def observe_entity_placement[Result: EntityPlacementResult](
                 return result("precondition_failed")
             spawn_offset = (0.5 + dx, dy, 0.5 + dz)
             blockers = [block for block in clearance if block.is_air is not True]
-            if blockers:
+            covered_sniffer = (not in_creative and packets.protocol.number == 2225 and face == 1
+                               and actor_type == "minecraft:sniffer" and clicked.name == "minecraft:grass_block"
+                               and len(blockers) == 1 and blockers[0].position == head and blockers[0].layer == 0)
+            if covered_sniffer:
+                stone = blocks.observed_block_state(head)
+                if stone is None or stone.name != "minecraft:stone" or not selected_stack_is_current():
+                    return result("precondition_failed")
+                spawn_tolerance = _SNIFFER_OFFSET_TOLERANCE
+                needs_trusted_stack = True
+            elif blockers:
                 if tall_egg_radius != 1 or actor_type not in _WIDE_EGGS_WITH_STONE_OFFSET_2225 or len(blockers) != 1:
                     return result("precondition_failed")
                 blocker, = blockers
@@ -749,6 +807,7 @@ async def observe_entity_placement[Result: EntityPlacementResult](
 
     # AddActor carries native float32 coordinates, including when a half block rounds away.
     world_spawn = tuple(_float32(axis + offset) for axis, offset in zip(position, spawn_offset, strict=True))
+    origin = None
     seen_ids = {actor.entity_id for actor in entities.snapshot()}
     finished = asyncio.get_running_loop().create_future()
 
@@ -760,7 +819,7 @@ async def observe_entity_placement[Result: EntityPlacementResult](
         finish("precondition_failed" if submitted is False else "game_mode_changed")
 
     def finish_if_observed() -> None:
-        if spawn is None:
+        if submitted is not True or spawn is None:
             return
         if unchanged_stack_report is not None:
             finish("creative_observations_complete")
@@ -776,7 +835,7 @@ async def observe_entity_placement[Result: EntityPlacementResult](
 
     def on_inventory(change: InventorySlotChange) -> None:
         nonlocal inventory_change
-        if (submitted is not True or finished.done() or inventory_change is not None
+        if (not write_started() or finished.done() or inventory_change is not None
             or inventory_baseline is None or change.before is None):
             return
         if (change.before.count == inventory_baseline.count
@@ -806,7 +865,7 @@ async def observe_entity_placement[Result: EntityPlacementResult](
                 return
             # A retransmission of an earlier actor cannot establish a new spawn after send.
             seen_ids.add(entity_id)
-            if submitted is True and actor.actor_type == actor_type:
+            if write_started() and actor.actor_type == actor_type:
                 location = (float(actor.pos.x), float(actor.pos.y), float(actor.pos.z))
                 matches_position = all(isclose(actual, expected, rel_tol=0, abs_tol=spawn_tolerance)
                                        for actual, expected in zip(location, world_spawn))
@@ -814,8 +873,11 @@ async def observe_entity_placement[Result: EntityPlacementResult](
                     spawn = EntitySpawn(entity_id, int(actor.runtime_id), actor.actor_type, location)
                     finish_if_observed()
 
+    def write_started() -> bool:
+        return submitted is True or (covered_sniffer and submitted is None)
+
     def before_send() -> None:
-        nonlocal submitted
+        nonlocal submitted, world_spawn, inventory_baseline
         if movement._changing_dimension or blocks.dimension_id != dimension:
             finish("dimension_changed")
         if blocks._closed:
@@ -829,7 +891,20 @@ async def observe_entity_placement[Result: EntityPlacementResult](
             or registry_name(before.item_id) != item_name or blocks.observed_block_state(position) != clicked
             or any(blocks.observed_block(block.position, layer=block.layer) != block for block in clearance)):
             raise _PreconditionChanged
+        if covered_sniffer:
+            displaced = _covered_sniffer_spawn(blocks, position, origin, movement)
+            if displaced is None:
+                raise _PreconditionChanged
+            world_spawn = displaced
+            inventory_baseline = before
         submitted = None
+
+    async def click() -> None:
+        nonlocal origin
+        origin = movement.input_position
+        if origin is None:
+            raise _PreconditionChanged
+        await containers.click_block(position, blocks, face=face, click_pos=click_pos, _before_send=before_send)
 
     async def submit() -> _PlacementReason | None:
         nonlocal submitted, inventory_baseline
@@ -837,10 +912,13 @@ async def observe_entity_placement[Result: EntityPlacementResult](
             await movement.wait_for_position_sync(timeout=None)
         except ConnectionError:
             return "disconnected"
-        if movement.input_position is None:
-            return "precondition_failed"
         try:
-            await containers.click_block(position, blocks, face=face, click_pos=click_pos, _before_send=before_send)
+            if covered_sniffer:
+                # Do not interleave this origin snapshot and write with a player input action.
+                async with movement._action_lock:
+                    await click()
+            else:
+                await click()
         except _PreconditionChanged:
             return "precondition_failed"
         except Exception:
@@ -849,11 +927,13 @@ async def observe_entity_placement[Result: EntityPlacementResult](
             if packets._reader_end_result()[0]:
                 return "disconnected"
             raise
-        if not in_creative:
+        if not in_creative and not covered_sniffer:
             observed = inventory._observed_stack(slot)
             if observed is not None and observed.count > 0 and _item_identity(observed) == _item_identity(before):
                 inventory_baseline = observed
         submitted = True
+        if covered_sniffer:
+            finish_if_observed()
         return None
 
     if in_creative:

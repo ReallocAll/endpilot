@@ -14,6 +14,7 @@ from endpilot import (
 )
 from endpilot.block_data import lookup_vanilla_block_state
 from endpilot.blocks import BlockStateObservation, Blocks, HASHED_AIR_RUNTIME_ID
+from endpilot.movement import Movement
 from endpilot.compression import PacketConnection
 from endpilot.containers import Containers
 from endpilot.creative_inventory import CreativeInventory
@@ -1607,6 +1608,189 @@ class EntityPlacementTests(_EntityPlacementHarness):
         self.assertFalse(pending.done())
         await self.deliver(self.spawn_with_variant(-102, b.DataItemIntPayload(value=7), actor_type=chest_boat))
         self.assert_entity_placement_completed(await pending, EntitySpawn(-102, 102, chest_boat, BOAT_POSITION))
+
+
+class SnifferOffsetPlacementTests(_EntityPlacementHarness):
+    ACTOR = "minecraft:sniffer"
+    CENTER = (4.5, 91., 7.5)
+    WEST = (3.8935928344726562, 91., 5.594148635864258)
+    EAST = (4.77022647857666, 91., 5.518340110778809)
+    ROOF = (4, 92, 7)
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        movement = Movement(self.packets, 7, entities=self.bot._entities)
+        self.movement = self.containers.movement = self.blocks.movement = movement
+        self.addCleanup(self.packets.subscribe_raw(movement._on_packet))
+        self.subscribers = tuple(map(tuple, (
+            self.inventory._slot_observers, self.packets._subscribers, self.packets._reader_end_subscribers,
+        )))
+        self.grass = lookup_vanilla_block_state(vanilla_state_tag("minecraft:grass_block", {}))[1]
+        cells = product(range(2, 7), range(90, 93), range(4, 8), (0, 1))
+        await self.deliver(self.registry_packet(self.ACTOR + "_spawn_egg"), self.boat_slot(2),
+                           *(self.block((x, y, z), self.grass if y == 90 and layer == 0 else HASHED_AIR_RUNTIME_ID,
+                                        layer=layer) for x, y, z, layer in cells),
+                           self.block(self.ROOF, STONE))
+
+    def grounded(self, x=3.75, *, grounded=True):
+        b = self.b
+        tick = self.movement._tick
+        self.movement._tick += 1
+        return b.CorrectPlayerMovePredictionPacket(prediction_type=b.RewindType.PLAYER, on_ground=grounded,
+                                                   pos=b.Vec3(x=x, y=92.62, z=4.5), tick=tick)
+
+    def flags(self, *flags):
+        b = self.b
+        return b.SetActorDataPacket(id=7, packed_items=b.SynchedActorData.CopyableDataList(data=[
+            b.DataItemEntry(id=0, payload=b.DataItemInt64Payload(value=sum(1 << int(flag) for flag in flags))),
+            b.DataItemEntry(id=92, payload=b.DataItemInt64Payload(value=0)),
+        ]))
+
+    def place(self, timeout=.6):
+        return self.bot.place_entity(SUPPORT, timeout=timeout)
+
+    async def assert_rejected(self):
+        result = await self.place()
+        self.assertEqual((result.submitted, result.reason), (False, "precondition_failed"))
+        self.assertEqual((self.wire.sent, self.completions), ([], []))
+        self.assert_observers_restored()
+
+    async def test_noncenter_stances_match_the_first_actor_and_the_selected_debit(self):
+        for i, (x, expected) in enumerate(((3.75, self.WEST), (5.25, self.EAST))):
+            with self.subTest(x=x):
+                self.wire.sent.clear()
+                self.completions.clear()
+                await self.deliver(self.grounded(x), self.flags(), self.boat_slot(2))
+                pending = await self.arm_click(self.place())
+                packet, = self.wire.sent
+                tx = packet.variant_transaction
+                self.assertEqual((tx.from_pos.x, tx.from_pos.z, tx.face, tx.slot), (x, 4.5, 1, BOAT_SLOT))
+                self.assertEqual((tx.click_pos.x, tx.click_pos.y, tx.click_pos.z), (.5, 1, .5))
+                correct = self.spawn(-450 - i, position=expected, actor_type=self.ACTOR)
+                debit = self.boat_slot(1)
+                first, second = (correct, debit) if i else (debit, correct)
+                await self.deliver(first)
+                self.assertFalse(pending.done())
+                self.assertEqual(self.completions, [])
+                await self.deliver(second)
+                result = await pending
+                self.assertEqual((result.submitted, result.reason), (True, "observations_complete"))
+                self.assertEqual(result.spawn, EntitySpawn(-450 - i, 450 + i, self.ACTOR, expected))
+                self.assertEqual((result.inventory_change.before.count, result.inventory_change.after.count), (2, 1))
+                self.assertEqual(len(self.completions), 1)
+                self.assertIs(self.completions[0], result)
+                self.assert_observers_restored()
+
+    async def test_center_still_works_with_clear_air_and_without_an_observed_pose(self):
+        await self.deliver(self.block(self.ROOF))
+        self.movement.wait_for_position_sync = AsyncMock()
+        self.movement._input_position = (3.75, 92.62, 4.5)
+        self.assertIsNone(self.movement._entity_cursor_pose())
+        pending = await self.arm_click(self.place())
+        await self.deliver(self.spawn(-454, position=self.CENTER, actor_type=self.ACTOR), self.boat_slot(1))
+        result = await pending
+        self.assertEqual((result.reason, result.spawn.position), ("observations_complete", self.CENTER))
+
+    async def test_offset_requires_dry_grass_and_complete_body_clearance(self):
+        await self.deliver(self.grounded(), self.flags())
+        for cell, layer, blocked, restored in (
+            (TARGET, 0, STONE, HASHED_AIR_RUNTIME_ID),
+            (self.ROOF, 0, self.grass, STONE),
+            (SUPPORT, 0, STONE, self.grass),
+            ((3, 90, 5), 0, STONE, self.grass),
+            ((3, 91, 5), 0, STONE, HASHED_AIR_RUNTIME_ID),
+            ((2, 92, 5), 0, STONE, HASHED_AIR_RUNTIME_ID),
+            ((3, 92, 5), 1, WATER, HASHED_AIR_RUNTIME_ID),
+        ):
+            with self.subTest(cell=cell, layer=layer):
+                await self.deliver(self.block(cell, blocked, layer=layer))
+                await self.assert_rejected()
+                await self.deliver(self.block(cell, restored, layer=layer))
+
+    async def test_offset_requires_trusted_standing_pose_and_a_valid_origin_at_the_write(self):
+        await self.deliver(self.grounded())
+        await self.assert_rejected()  # Missing actor flags.
+        await self.deliver(self.flags(self.b.ActorFlags.SNEAKING))
+        await self.assert_rejected()
+        await self.deliver(self.flags(), self.grounded(grounded=False))
+        await self.assert_rejected()
+        await self.deliver(self.grounded())
+        self.movement._manual_vector = (0., 1.)
+        await self.assert_rejected()
+        self.movement._manual_vector = None
+        send = self.packets.send
+
+        async def change_origin(packet, **kwargs):
+            await self.deliver(self.grounded(5.25))
+            await send(packet, **kwargs)
+
+        with patch.object(self.packets, "send", change_origin):
+            await self.assert_rejected()
+
+    async def test_position_only_reports_cannot_move_the_grounding_witness(self):
+        b = self.b
+        await self.deliver(self.flags(), b.MovePlayerPacket(player_id=7, on_ground=True,
+                                                           pos=b.Vec3(x=3.75, y=92.62, z=4.5)))
+        await self.assert_rejected()  # Movement does not store this position with the ground flag.
+        for x, y in ((3.75, 100.62), (5.25, 92.62)):
+            await self.deliver(self.grounded(), self.flags(),
+                               b.ServerPlayerPostMovePositionPacket(pos=b.Vec3(x=x, y=y, z=4.5)))
+            self.assertTrue(self.movement.state.on_ground)
+            await self.assert_rejected()
+        await self.deliver(self.grounded(),
+                           b.ServerPlayerPostMovePositionPacket(pos=b.Vec3(x=3.75, y=92.62, z=4.5)))
+        pending = await self.arm_click(self.place())
+        await self.deliver(self.spawn(-455, position=self.WEST, actor_type=self.ACTOR), self.boat_slot(1))
+        result = await pending
+        self.assertEqual((result.reason, result.spawn.position), ("observations_complete", self.WEST))
+
+    async def test_existing_wrong_or_moved_actor_and_a_debit_do_not_complete(self):
+        await self.deliver(self.grounded(), self.flags(), self.spawn(-456, position=self.CENTER, actor_type=self.ACTOR))
+        pending = await self.arm_click(self.place(timeout=.15))
+        await self.deliver(
+            self.spawn(-456, position=self.WEST, actor_type=self.ACTOR),
+            self.spawn(-457, position=self.WEST, actor_type="minecraft:cow"),
+            self.spawn(-458, position=(self.WEST[0] + .00005, *self.WEST[1:]), actor_type=self.ACTOR),
+            self.b.MoveActorDeltaPacket(move_data=self.b.MoveActorDeltaData(runtime_id=458, new_position_x=self.WEST[0])),
+            self.spawn(-458, position=self.WEST, actor_type=self.ACTOR),
+            self.spawn(-459, position=self.CENTER, actor_type=self.ACTOR), self.boat_slot(1),
+        )
+        result = await pending
+        self.assertEqual((result.submitted, result.reason, result.spawn), (True, "timed_out", None))
+        self.assertEqual((result.inventory_change.before.count, result.inventory_change.after.count), (2, 1))
+        self.assertEqual(self.completions, [])
+        self.assert_observers_restored()
+
+    async def test_offset_evidence_observed_during_write_completes_only_after_the_send_returns(self):
+        await self.deliver(self.grounded(), self.flags())
+        send = self.wire.send
+
+        async def respond_while_sending(data):
+            await send(data)
+            await self.deliver(self.spawn(-460, position=self.WEST, actor_type=self.ACTOR), self.boat_slot(1))
+            self.assertEqual(self.completions, [])
+
+        with patch.object(self.wire, "send", respond_while_sending):
+            result = await self.place()
+        self.assertEqual((result.submitted, result.reason), (True, "observations_complete"))
+        self.assertEqual(len(self.completions), 1)
+        self.assertIs(self.completions[0], result)
+        self.assert_observers_restored()
+
+    async def test_failed_write_does_not_expose_early_spawn_and_debit(self):
+        await self.deliver(self.grounded(), self.flags())
+
+        async def receive_before_error(_data):
+            await self.deliver(self.spawn(-461, position=self.WEST, actor_type=self.ACTOR), self.boat_slot(1))
+            raise OSError("transport did not write")
+
+        with patch.object(self.wire, "send", receive_before_error):
+            result = await self.place()
+        self.assertEqual((result.submitted, result.reason), (None, "send_failed"))
+        self.assertIsNone(result.spawn)
+        self.assertIsNone(result.inventory_change)
+        self.assertEqual((self.wire.sent, self.completions), ([], []))
+        self.assert_observers_restored()
 
 
 class CreativeEntityPlacementTests(_EntityPlacementHarness):
