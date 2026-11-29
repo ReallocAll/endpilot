@@ -1370,10 +1370,11 @@ class Bot:
                                               times=times, timeout=timeout)
 
     async def craft_recipe_grid_to_cursor(self, recipe_id: str | int, *, timeout: float = 15):
-        """Craft one single-result recipe from observed inputs into the empty cursor.
+        """Craft one single-result recipe from observed inputs to the cursor.
 
-        The personal inventory or workbench must be open in Survival. Return
-        the matching BDS item-stack verdict.
+        Open the personal inventory or a workbench in Survival. The cursor must
+        be confirmed empty or hold a compatible stack with room for the whole
+        result. Return the matching BDS item-stack verdict.
         """
         if self._recipes is None:
             raise RuntimeError("player has not joined")

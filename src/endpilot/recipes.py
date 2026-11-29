@@ -11,6 +11,7 @@ from math import gcd
 from operator import index
 from typing import TYPE_CHECKING, Literal
 
+from ._stack_limits_2225 import STACK_LIMITS
 from .compression import PacketConnection
 from .inventory import (
     HeldItemStack, _CURSOR_CONTAINER, _MAIN_INVENTORY_SIZE, _PLAYER_CONTAINERS, _CraftingGridEndpoint,
@@ -1580,8 +1581,28 @@ class Recipes:
         if not output.item_id or not output.name or not 1 <= output.count <= 255:
             raise ValueError("the crafting result requires a known item and valid count")
         cursor = inventory._cursor_item
-        if not _observed_empty(cursor):
-            raise ValueError("the cursor must be confirmed empty")
+        if not _valid_transfer_stack(cursor):
+            raise ValueError("the cursor stack must be confirmed")
+        cursor_before = _stack_snapshot(cursor)
+        cursor_count = cursor_before.count + output.count
+        capacity = None
+
+        def current_capacity():
+            name = self.item_names.get(cursor_before.item_id)
+            return STACK_LIMITS.get(name) if name == output.name else None
+
+        if cursor_before.item_id:
+            # Match the result's full item description independently of count and network ID.
+            if cursor_before != replace(
+                cursor_before, item_id=output.item_id, aux_value=output.aux_value,
+                block_runtime_id=output.block_runtime_id & 0xFFFFFFFF, user_data_buffer=output.user_data_buffer,
+            ):
+                raise ValueError("the cursor stack is incompatible with the crafting result")
+            capacity = current_capacity()
+            if capacity is None:
+                raise ValueError("crafting into an occupied cursor requires a known stack capacity")
+            if cursor_count > capacity:
+                raise ValueError("the cursor cannot hold the entire crafting result")
         grid = {slot: self._known_grid_slot(window, slot) for slot in layout}
         if not all(_valid_transfer_stack(item) for item in grid.values()):
             raise ValueError("all crafting grid slots must be confirmed")
@@ -1591,6 +1612,11 @@ class Recipes:
         consumes = self._cursor_craft_consumes(recipe, inputs, layout, width)
         if consumes is None:
             raise ValueError("observed crafting ingredients do not match the recipe")
+        stack_ids = [int(item.net_id_variant) for item in inputs.values()]
+        if cursor_before.item_id:
+            stack_ids.append(cursor_before.net_id)
+        if len(set(stack_ids)) != len(stack_ids):
+            raise ValueError("crafting slots must have distinct stack network IDs")
 
         b = self.packets.protocol.binding
         cereal = b.ItemStackRequestCereal
@@ -1615,7 +1641,7 @@ class Recipes:
         cursor_endpoint = (id(window), 0)
         grid_endpoints = {slot: _CraftingGridEndpoint(id(window), slot, personal=personal) for slot in layout}
         endpoints = frozenset((cursor_endpoint, *grid_endpoints.values()))
-        originals = {cursor_endpoint: _stack_snapshot(cursor)}
+        originals = {cursor_endpoint: cursor_before}
         originals.update((grid_endpoints[slot], _stack_snapshot(item)) for slot, item in inputs.items())
         expected_grid = {slot: self._grid_state(slot) for slot in layout}
         newer = set()
@@ -1634,8 +1660,10 @@ class Recipes:
                 raise RuntimeError("crafting inputs are no longer confirmed")
             if self.get(recipe_id) != recipe or self._cursor_craft_consumes(recipe, inputs, layout, width) != consumes:
                 raise RuntimeError("the crafting recipe or item registry changed before submission")
-            if not _observed_empty(inventory._cursor_item):
-                raise RuntimeError("the cursor is no longer confirmed empty")
+            if _stack_snapshot(inventory._cursor_item) != cursor_before:
+                raise RuntimeError("the observed cursor stack changed before submission")
+            if cursor_before.item_id and current_capacity() != capacity:
+                raise RuntimeError("the cursor stack capacity changed before submission")
             owner = inventory._pending_requests[request_id]
             if inventory._has_submitted_request(endpoints, except_request=owner):
                 raise RuntimeError("the crafting grid or cursor has a pending item-stack request")
@@ -1672,8 +1700,9 @@ class Recipes:
                         self._set_grid_slot(slot, updated)
 
             row = _single_cursor_receipt(reply)
-            if cursor_endpoint not in newer and row is not None and row.amount == output.count:
-                inventory._cursor_item = _response_item(b, cursor, output_descriptors[0], row)
+            if cursor_endpoint not in newer and row is not None and row.amount == cursor_count:
+                inventory._cursor_item = (_correct_observed_item(b, cursor, row) if cursor_before.item_id else
+                                          _response_item(b, cursor, output_descriptors[0], row))
 
         return await inventory._request_item_stack(
             request, apply, timeout=timeout, _endpoints=endpoints, _at_write=at_write, _exclusive_exchange=True,
