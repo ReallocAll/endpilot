@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from inspect import isasyncgenfunction, isawaitable, iscoroutine, iscoroutinefunction
 from math import inf, isclose
@@ -39,7 +39,7 @@ from .collection import (
 )
 from .collection_storage import CollectionStorage
 from .commands import CommandCatalog, CommandCompletion, Commands
-from .compression import PacketConnection
+from .compression import PacketConnection, _SuppliedCallback, _SuppliedTransport, _current_supplied_callback
 from .containers import BrewingProgress, Containers, ContainerSlotChange, ContainerWindow, FurnaceProgress
 from .creative_inventory import CreativeCatalog, CreativeClearResult, CreativeEntry, CreativeInventory
 from .dimension_transition import DimensionTransition
@@ -68,7 +68,7 @@ from .item_use import ItemConsumption, ItemCooldownEvent, ItemUse
 from .item_user_data import read_item_user_data
 from .login import (
     JoinSession, SessionEnd, WorldStart, WorldStartDeclined, _PendingOnlineJoin, _SessionEndState,
-    _close_after_failed_join, _validate_join,
+    _await_join_cleanup, _close_after_failed_join, _validate_join,
 )
 from .movement import BlockApproach, FlightResult, ForwardInput, Movement, MovementState
 from .navigation import NavigationEvent, NavigationGoal, NavigationPlan, NavigationResult, NavigationRules
@@ -92,6 +92,7 @@ from .skin import PlayerSkinSnapshot, Skin
 from .terrain_storage import TerrainColumnSnapshot, TerrainStorage, _TerrainWriter, _validate_column
 from .titles import TitleEvent, TitleKind, Titles
 from .trading import TradeManyResult, TradeOffers, Trading
+from .transport import MessageTransport
 from .protocol import DEFAULT_PROTOCOL, Protocol, RawPacket
 from .world_environment import Weather, WorldEnvironment, WorldRule, WorldSpawn, WorldTime
 from .world_feedback import BlockEvent, ParticleEvent, SoundEvent, SoundKind, WorldFeedback
@@ -189,6 +190,7 @@ class Bot:
         self._on_input_sent = on_input_sent
         self._clock: ClientClock | None = None
         self._online_join: _PendingBotJoin | None = None
+        self._supplied_close: _SuppliedTransport | None = None
         self._session: JoinSession | None = None
         self._error_observers: dict[object, Callable[[RecoverableError], None]] = {}
         self._session_end_state: _SessionEndState | None = None
@@ -365,6 +367,36 @@ class Bot:
             on_resource_packs=on_resource_packs, on_world_start=on_world_start, _track_join=True,
         )
 
+    async def join_transport(
+        self, transport: MessageTransport, *, server_address: str, timeout: float = 30,
+        timeline: PacketTimeline | None = None, chunk_radius: int = 8, locale: str = DEFAULT_LOCALE,
+        load_screen: bool = True, retain_initial_chunks: bool = False, load_announced_terrain: bool = False,
+        terrain_storage: TerrainStorage | None = None, on_resource_packs: PackDecisionHandler | None = None,
+        credential_provider: BedrockCredentialProvider | None = None,
+        on_world_start: Callable[[WorldStart], bool | None] | None = None,
+    ) -> None:
+        """Join on one already-connected message transport and own it through teardown.
+
+        Transfer ownership when this coroutine starts on an idle Bot and its
+        synchronous validation succeeds. Keep the transport at the point before
+        the first Bedrock message. The logical address is used verbatim in login.
+        Credential acquisition precedes the game handshake deadline.
+        """
+        if not isinstance(server_address, str):
+            raise TypeError("server_address must be a string")
+        if not server_address:
+            raise ValueError("server_address must not be empty")
+        if not all(callable(getattr(transport, method, None)) for method in ("send", "recv", "close")):
+            raise TypeError("transport must provide send, recv, and close")
+        await self._join_session(
+            JoinSession._connect_supplied_transport, server_address, timeout=timeout,
+            credential_provider=credential_provider, timeline=timeline, chunk_radius=chunk_radius, locale=locale,
+            load_screen=load_screen, retain_initial_chunks=retain_initial_chunks,
+            load_announced_terrain=load_announced_terrain, terrain_storage=terrain_storage,
+            on_resource_packs=on_resource_packs, on_world_start=on_world_start, _track_join=True,
+            _supplied_transport=transport,
+        )
+
     @property
     def reported_server_version(self) -> str | None:
         """Return the server version string from StartGame in the active joined session.
@@ -414,7 +446,8 @@ class Bot:
         self, connect, *endpoint, timeout: float, credential_provider: BedrockCredentialProvider | None,
         chunk_radius: int, locale: str, load_announced_terrain: bool = False,
         terrain_storage: TerrainStorage | None = None, _track_join: bool = False,
-        on_world_start: Callable[[WorldStart], bool | None] | None = None, **kwargs,
+        on_world_start: Callable[[WorldStart], bool | None] | None = None,
+        _supplied_transport: MessageTransport | None = None, **kwargs,
     ) -> None:
         if self._clock is not None:
             raise RuntimeError("player is already connecting or connected")
@@ -425,6 +458,11 @@ class Bot:
         self._session_end_state = None
         clock = ClientClock()
         self._clock = clock
+        supplied = self._supplied_close = (
+            None if _supplied_transport is None else _SuppliedTransport(self, _supplied_transport)
+        )
+        if supplied is not None:
+            kwargs["_supplied"] = supplied
         start_complete = asyncio.Event()
         custom_scoreboard = self._scoreboard_factory is not None and self._scoreboard_factory is not _default_scoreboard
         custom_boss_bars = callable(self._boss_bars_factory)
@@ -455,7 +493,11 @@ class Bot:
         async def connect_and_start() -> JoinSession:
             identity = self._offline_identity
             if credential_provider is not None:
-                identity = await acquire_online_identity(credential_provider)
+                if supplied is None:
+                    identity = await acquire_online_identity(credential_provider)
+                else:
+                    with supplied.callback("credentials"):
+                        identity = await acquire_online_identity(credential_provider)
                 if self._clock is not clock:
                     raise ConnectionError("player closed while joining")
             if self._skin is not None:
@@ -482,7 +524,10 @@ class Bot:
                     await asyncio.sleep(0)
             except BaseException as error:
                 if self._session is session:
-                    await _close_after_failed_join(self, error, "session cleanup after failed join")
+                    if supplied is None:
+                        await _close_after_failed_join(self, error, "session cleanup after failed join")
+                    else:
+                        self._begin_supplied_close(supplied, None)
                 elif self._clock is clock:
                     await _close_after_failed_join(session, error, "session cleanup after failed join")
                 raise
@@ -503,16 +548,33 @@ class Bot:
             if self._session is session:
                 start_complete.set()
 
+        retired = False
         try:
             if credential_provider is None and not (_track_join or self._auto_protocol):
                 finish_join(await connect_and_start())
                 return
             pending = self._online_join = _PendingBotJoin()
             kwargs["_online_join"] = pending
-            task = pending.task = asyncio.create_task(connect_and_start())
+
+            async def retire_join(error: BaseException, activity: str) -> None:
+                if supplied is not None:
+                    if self._supplied_close is supplied and supplied.completion is None:
+                        self._begin_supplied_close(supplied, None)
+                    if supplied.completion is not None:
+                        try:
+                            await _await_join_cleanup(supplied.completion)
+                        except BaseException as cleanup_error:
+                            _note_join_cleanup_failure(error, cleanup_error, activity)
+                elif self._clock is clock:
+                    await _close_after_failed_join(self, error, activity)
+                elif pending.close_complete is not None:
+                    await pending.close_complete.wait()
 
             async def cancel_join(error: asyncio.CancelledError) -> None:
-                if not task.done():
+                if supplied is not None:
+                    # The active transport may need to close before its I/O can return.
+                    await retire_join(error, "session cleanup after cancelled join")
+                elif not task.done():
                     close_complete = pending.close_complete
                     if not task.cancelling() and (close_complete is None or close_complete.is_set()):
                         clock.stop()
@@ -523,34 +585,38 @@ class Bot:
                 except BaseException as stopped:
                     for note in getattr(stopped, "__notes__", ()):
                         error.add_note(note)
-                if self._clock is clock:
-                    await _close_after_failed_join(self, error, "session cleanup after cancelled join")
-                elif pending.close_complete is not None:
-                    await pending.close_complete.wait()
+                if supplied is None:
+                    await retire_join(error, "session cleanup after cancelled join")
 
             try:
-                # Waiting independently lets close and caller cancellation share one cancellation.
-                await asyncio.wait((task,))
-            except asyncio.CancelledError as error:
-                cleanup = asyncio.create_task(cancel_join(error))
-                # Repeated caller cancellations must leave the cleanup task running.
-                while not cleanup.done():
-                    try:
-                        await asyncio.wait((cleanup,))
-                    except asyncio.CancelledError:
-                        continue
-                cleanup.result()
-                raise
+                start = connect_and_start()
+                try:
+                    task = pending.task = asyncio.create_task(start)
+                except BaseException:
+                    start.close()
+                    raise
+                try:
+                    # Waiting independently lets close and caller cancellation share one cancellation.
+                    await asyncio.wait((task,))
+                except asyncio.CancelledError as error:
+                    await _await_join_cleanup(cancel_join(error))
+                    retired = True
+                    raise
+                session = task.result()
             finally:
-                if self._online_join is pending:
+                if supplied is None and self._online_join is pending:
                     self._online_join = None
-            session = task.result()
             if self._clock is not clock:
                 raise ConnectionError("player closed while joining")
+            if self._online_join is pending:
+                self._online_join = None
             finish_join(session)
-        except BaseException:
+        except BaseException as error:
+            if supplied is not None and not retired:
+                await _await_join_cleanup(retire_join(error, "connected transport cleanup after failed join"))
             if self._clock is clock:
                 self._clock = None
+                self._supplied_close = None
             clock.stop()
             raise
 
@@ -4629,24 +4695,55 @@ class Bot:
 
     async def close(self, *, reason: str | None = None) -> None:
         """Close the connection, using reason as the message if local close ends the session."""
-        pending = self._online_join
-        if pending is None:
-            await self._close_session(reason)
+        supplied = self._supplied_close
+        callback = _current_supplied_callback(self)
+        if callback is not None:
+            if supplied is None or callback.transport() is not supplied:
+                return
+            if not callback.finished.is_set():
+                if supplied.completion is None:
+                    self._begin_supplied_close(supplied, reason, callback)
+                    if callback.kind == "credentials":
+                        await _await_join_cleanup(supplied.start_close(), propagate_cancellation=True)
+                return
+        if supplied is not None:
+            self._begin_supplied_close(supplied, reason)
+            assert supplied.completion is not None
+            await _await_join_cleanup(supplied.completion, propagate_cancellation=True)
             return
-        complete = pending.close_complete = asyncio.Event()
+        pending = self._online_join
+        complete = None
+        if pending is not None:
+            complete = pending.close_complete = asyncio.Event()
         try:
-            await self._close_session(reason)
+            await self._detach_session(reason)
         finally:
-            complete.set()
+            if complete is not None:
+                complete.set()
 
-    async def _close_session(self, reason: str | None) -> None:
-        session = self._session
-        state = self._session_end_state
-        if state is not None and state.result is None and session is not None:
-            session._on_local_close(reason)
-        terrain_writer, self._terrain_writer = self._terrain_writer, None
-        if terrain_writer is not None:
-            terrain_writer.stop(finished=False)
+    def _begin_supplied_close(self, supplied: _SuppliedTransport, reason: str | None,
+                              initiator: _SuppliedCallback | None = None) -> None:
+        if supplied.completion is not None:
+            return
+        shared = supplied.completion = asyncio.get_running_loop().create_future()
+
+        async def finish_close() -> None:
+            try:
+                await drain
+            except BaseException as error:
+                shared.set_exception(error)
+                shared.exception()
+            else:
+                shared.set_result(None)
+            finally:
+                if self._supplied_close is supplied:
+                    self._supplied_close = None
+
+        drain = self._detach_session(reason, supplied=supplied, initiator=initiator)
+        supplied.drain_task = asyncio.create_task(finish_close())
+
+    def _detach_session(self, reason: str | None, *, supplied: _SuppliedTransport | None = None,
+                        initiator: _SuppliedCallback | None = None):
         component_errors: list[BaseException] = []
 
         @contextmanager
@@ -4661,11 +4758,22 @@ class Bot:
                 with cleanup_step(component_errors):
                     component.close()
 
+        session = self._session
+        state = self._session_end_state
+        if state is not None and state.result is None and session is not None:
+            with cleanup_step(component_errors) if supplied is not None else nullcontext():
+                session._on_local_close(reason)
+        terrain_writer, self._terrain_writer = self._terrain_writer, None
+        if terrain_writer is not None:
+            with cleanup_step(component_errors) if supplied is not None else nullcontext():
+                terrain_writer.stop(finished=False)
         terrain, self._terrain = self._terrain, None
         if terrain is not None:
             with cleanup_step(component_errors):
                 terrain.stop()
-        clock, self._clock = self._clock, None
+        clock = self._clock
+        if supplied is None:
+            self._clock = None
         if clock is not None:
             with cleanup_step(component_errors):
                 clock.stop()
@@ -4673,9 +4781,10 @@ class Bot:
         joining = None if pending is None else pending.task
         if joining is asyncio.current_task():
             joining = None
-        if joining is not None and not joining.cancelling():
+        if supplied is None and joining is not None and not joining.cancelling():
             joining.cancel()
         session, self._session = self._session, None
+        defer_reader_cancel = initiator is not None and initiator.kind == "recv"
         movement, self._movement = self._movement, None
         inventory, self._inventory = self._inventory, None
         self._books = None
@@ -4716,47 +4825,70 @@ class Bot:
         if movement is not None:
             with cleanup_step(movement_errors):
                 movement.close()
-        drain_errors: list[BaseException] = []
-        if pending is not None:
-            if joining is not None:
-                with cleanup_step(drain_errors):
-                    await asyncio.wait((joining,))
-                if pending.transport_close_error is not None:
-                    drain_errors.append(pending.transport_close_error)
-            else:
-                # A provider or pack callback can close directly from the joining task.
-                transport = pending.take_transport()
-                if transport is not None:
+
+        physical = None
+        if supplied is not None:
+            # Old components are detached. Start closing the link before draining any of them.
+            self._clock = None
+            physical = supplied.start_close()
+            if initiator is None and joining is not None and not joining.cancelling():
+                joining.cancel()
+            if session is not None and not defer_reader_cancel:
+                session.packets._cancel_reader()
+
+        async def drain() -> None:
+            drain_errors: list[BaseException] = []
+            session_errors: list[BaseException] = []
+            if supplied is not None:
+                assert physical is not None
+                # Physical close is already scheduled and can unblock a send holding an action lock.
+                if session is not None and defer_reader_cancel:
+                    await initiator.finished.wait()
+                    session.packets._cancel_reader()
+                with cleanup_step(drain_errors if session is None else session_errors):
+                    await physical
+                await supplied.wait_for_io()
+            if pending is not None:
+                if joining is not None:
                     with cleanup_step(drain_errors):
-                        await transport.close()
-        if player_state is not None:
-            with cleanup_step(drain_errors):
-                await player_state.aclose()
-        if movement is not None:
-            with cleanup_step(movement_errors):
-                await movement.aclose()
-            drain_errors.extend(movement_errors)
-        if terrain is not None:
-            with cleanup_step(drain_errors):
-                await terrain.close()
-        session_errors: list[BaseException] = []
-        if session is not None:
-            with cleanup_step(session_errors):
-                await session.close()
-        inventory_errors: list[BaseException] = []
-        if inventory is not None:
-            with cleanup_step(inventory_errors):
-                inventory.close()
-            with cleanup_step(inventory_errors):
-                await inventory._wait_for_request_sends()
-        if terrain_writer is not None:
-            with cleanup_step(drain_errors):
-                await terrain_writer.aclose()
-        # Keep the error precedence of the previous nested finally blocks.
-        errors = component_errors + inventory_errors + session_errors + drain_errors
-        if errors:
-            failure, *secondary = errors
-            for error in secondary:
-                if error is not failure:
-                    failure.add_note(f"another session cleanup step failed: {error!r}")
-            raise failure
+                        await asyncio.wait((joining,))
+                    if pending.transport_close_error is not None:
+                        drain_errors.append(pending.transport_close_error)
+                # The task may have closed reentrantly or ended before starting the handshake.
+                if supplied is None:
+                    transport = pending.take_transport()
+                    if transport is not None:
+                        with cleanup_step(drain_errors):
+                            await transport.close()
+            if player_state is not None:
+                with cleanup_step(drain_errors):
+                    await player_state.aclose()
+            if movement is not None:
+                with cleanup_step(movement_errors):
+                    await movement.aclose()
+                drain_errors.extend(movement_errors)
+            if terrain is not None:
+                with cleanup_step(drain_errors):
+                    await terrain.close()
+            if session is not None:
+                with cleanup_step(session_errors):
+                    await session.close()
+            inventory_errors: list[BaseException] = []
+            if inventory is not None:
+                with cleanup_step(inventory_errors):
+                    inventory.close()
+                with cleanup_step(inventory_errors):
+                    await inventory._wait_for_request_sends()
+            if terrain_writer is not None:
+                with cleanup_step(drain_errors):
+                    await terrain_writer.aclose()
+            # Keep the error precedence of the previous nested finally blocks.
+            errors = component_errors + inventory_errors + session_errors + drain_errors
+            if errors:
+                failure, *secondary = errors
+                for error in secondary:
+                    if error is not failure:
+                        failure.add_note(f"another session cleanup step failed: {error!r}")
+                raise failure
+
+        return drain()

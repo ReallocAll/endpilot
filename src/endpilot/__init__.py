@@ -73,6 +73,7 @@ from .terrain_storage import (
 )
 from .titles import TitleEvent, TitleKind
 from .trading import TradeManyRequest, TradeManyResult
+from .transport import MessageTransport
 from .world_environment import Weather, WorldClock, WorldRule, WorldSpawn, WorldTime
 from .world_feedback import (
     BlockEvent, BlockExplosionParticles, ParticleEvent, SoundEvent, SoundKind, VibrationPath, vanilla_note_instruments,
@@ -183,6 +184,7 @@ __all__ = [
     "LoginRefused",
     "LoadedResourcePack",
     "MiningFaceResult",
+    "MessageTransport",
     "MiningAborted",
     "MiningEvent",
     "MiningFaceUnavailable",

@@ -2,6 +2,38 @@
 
 See the [login tutorial](../tutorials/login.md) for transport setup and Xbox sign-in.
 
+## Join over an existing message transport
+
+`await bot.join_transport(link, server_address="bedrock.example:19132")`
+begins Bedrock login on an already-connected `endpilot.MessageTransport`.
+Provide asynchronous `send(data)`, `recv()`, and `close()` methods.
+Each send or receive carries one complete ordered Bedrock message. The
+transport starts before the first game handshake message and has no other
+reader. The SDK uses `server_address` verbatim in the login data.
+
+The caller owns the link until the coroutine runs on an idle Bot and its
+initial validation succeeds. The Bot then owns the link, including during
+credential acquisition and if joining fails or is cancelled. After adopting
+it, the Bot owns reads and closes the link at teardown.
+
+Outside a callback, `await bot.close()` closes the link and waits for session
+cleanup. The SDK starts the link's physical close before waiting for pending
+I/O and actions, so the transport can use its close method to release blocked
+sends and receives. A close request from a transport callback applies to the
+connection that called it and returns without waiting for that callback to
+finish. This also applies when the callback awaits the request in a child task.
+When a credential provider initiates close, that call waits for the link to
+close so the provider can return before session cleanup finishes. A callback
+from an earlier connection leaves a replacement alone.
+
+Joining uses the normal world, pack, timeline, and spawn options. With
+`protocol=None`, this entry point uses protocol 2225 and publishes that
+session's protocol at successful spawn. A supplied RakNet wrapper must
+forward the underlying transport's synchronous `enable_encryption(key)`.
+Use `join_nethernet` for online NetherNet signaling that needs login
+credentials. The `credential_provider` runs before the game handshake
+deadline at this entry point as well.
+
 ## Select a protocol for one server
 
 `Bot()` uses protocol 2225. Pass an integer to select a fixed protocol, or pass

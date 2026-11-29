@@ -1,12 +1,15 @@
 import asyncio
+import base64
+import hashlib
 from importlib.util import find_spec
 import json
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID, uuid4
 
 from bedrock_protocol import EncodeError, TextPacketType, nbt
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from endpilot import Bot
 from endpilot.blocks import Blocks
@@ -16,7 +19,9 @@ from endpilot.protocol import Protocol, RawPacket, read_batch
 from endpilot.qa import PacketTimeline
 from endpilot.qa_terrain import _TerrainObserver
 from test_join import _online_identity
+from test_online_join import ec_token
 from test_scheduled_input import ManualClock, Wire
+from test_skin import _jwt_claims
 
 
 class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
@@ -154,6 +159,708 @@ class SessionProtocolTests(unittest.IsolatedAsyncioTestCase):
         port = server.addresses[0][1]
         with self.assertRaisesRegex(ValueError, "has no valid protocol"):
             await advertised_protocol(f"http://127.0.0.1:{port}")
+
+
+class SuppliedTransportTests(unittest.IsolatedAsyncioTestCase):
+    address = "logical relay/Realm B?keep=CASE"
+
+    def setUp(self):
+        self.bot = Bot("RelayPlayer")
+        self.addAsyncCleanup(self.bot.close)
+
+    @staticmethod
+    def wire(number=2225, *, settings=True, spawn=True):
+        wire = Wire(Protocol(number))
+        wire.close = AsyncMock(wraps=wire.close)
+        b = wire.protocol.binding
+        if settings:
+            wire.push(b.NetworkSettingsPacket(compression_algorithm=b.PacketCompressionAlgorithm.NONE))
+        if spawn:
+            wire.push(b.StartGamePacket(runtime_id=13, entity_id=27))
+            wire.push(b.PlayStatusPacket(status=b.PlayStatus.PLAYER_SPAWN))
+        return wire
+
+    @staticmethod
+    def login_claims(packet):
+        request = packet.connection_request
+        size = int.from_bytes(request[:4], "little")
+        return json.loads(request[4:4 + size]), _jwt_claims(request[8 + size:])
+
+    async def test_supplied_transport_uses_the_existing_login_and_never_dials(self):
+        for configured, number in ((2193, 2193), (None, 2225)):
+            with self.subTest(configured=configured):
+                bot = Bot("RelayPlayer", protocol=configured)
+                self.addAsyncCleanup(bot.close)
+                previous = bot.protocol
+                wire = self.wire(number)
+                b = wire.protocol.binding
+                spawns, worlds = [], []
+                bot.subscribe_spawns(lambda kind: spawns.append((kind, bot.protocol, bot.packets.protocol)))
+                timeline = PacketTimeline()
+                with (
+                    patch("endpilot.transport.raknet.connect", side_effect=AssertionError("called RakNet dial")) as raknet,
+                    patch("endpilot.transport.nethernet.connect", side_effect=AssertionError("called NetherNet dial")) as nethernet,
+                    patch("endpilot.transport.raknet.advertised_protocol", side_effect=AssertionError("called RakNet discovery")) as ping,
+                ):
+                    await bot.join_transport(wire, server_address=self.address, chunk_radius=3, timeline=timeline,
+                                             on_world_start=worlds.append)
+                raknet.assert_not_awaited()
+                nethernet.assert_not_awaited()
+                ping.assert_not_awaited()
+                request, login = wire.sent[:2]
+                self.assertIsInstance(request, b.RequestNetworkSettingsPacket)
+                self.assertIsInstance(login, b.LoginPacket)
+                self.assertEqual((request.client_network_version, login.client_network_version), (number, number))
+                auth, client = self.login_claims(login)
+                self.assertEqual(auth["AuthenticationType"], 2)
+                self.assertEqual(_jwt_claims(auth["Token"].encode())["xname"], "RelayPlayer")
+                self.assertEqual((client["ServerAddress"], client["ThirdPartyName"]), (self.address, "RelayPlayer"))
+                if configured is None:
+                    self.assertIsNot(bot.protocol, previous)
+                else:
+                    self.assertIs(bot.protocol, previous)
+                self.assertEqual(spawns, [("initial", bot.protocol, bot.protocol)])
+                self.assertIs(bot.packets.transport, wire)
+                self.assertEqual(len(worlds), 1)
+                self.assertEqual(next(p.chunk_radius for p in wire.sent if isinstance(p, b.RequestChunkRadiusPacket)), 3)
+                self.assertEqual(timeline.sent_count("LoginPacket"), 1)
+                await bot.swing()
+                self.assertIsInstance(wire.sent[-1], b.AnimatePacket)
+                await bot.close()
+                wire.close.assert_awaited_once()
+
+    async def test_busy_invalid_and_unstarted_joins_keep_caller_ownership(self):
+        active = self.wire()
+        unused = self.wire()
+        unstarted = self.bot.join_transport(unused, server_address=self.address)
+        unstarted.close()
+        await self.bot.join_transport(active, server_address=self.address)
+        with self.assertRaisesRegex(RuntimeError, "already connecting or connected"):
+            await self.bot.join_transport(unused, server_address=self.address)
+        self.assertIs(self.bot.packets.transport, active)
+        await self.bot.close()
+        active.close.assert_awaited_once()
+        for options, error in (({"server_address": ""}, ValueError), ({"server_address": 12}, TypeError),
+                               ({"chunk_radius": 0}, ValueError), ({"locale": "bad"}, ValueError),
+                               ({"timeout": "bad"}, TypeError)):
+            with self.subTest(options=options), self.assertRaises(error):
+                await self.bot.join_transport(unused, **{"server_address": self.address, **options})
+        self.assertEqual(unused.sent, [])
+        unused.close.assert_not_awaited()
+        await unused.close()
+
+    async def test_repeated_join_cancellation_drains_one_close_during_credentials(self):
+        wire = self.wire()
+        entered, closing, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def acquire(_provider):
+            entered.set()
+            await asyncio.Future()
+
+        async def close():
+            closing.set()
+            await finish.wait()
+
+        wire.close.side_effect = close
+        with patch("endpilot.bot.acquire_online_identity", side_effect=acquire):
+            running = asyncio.create_task(self.bot.join_transport(wire, server_address=self.address,
+                                                                  credential_provider=object()))
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                running.cancel("first cancellation")
+                await asyncio.wait_for(closing.wait(), 1)
+                running.cancel("second cancellation")
+                await asyncio.sleep(0)
+                self.assertFalse(running.done())
+                self.assertEqual(wire.sent, [])
+                wire.close.assert_awaited_once()
+                finish.set()
+                with self.assertRaisesRegex(asyncio.CancelledError, "first cancellation"):
+                    await asyncio.wait_for(running, 1)
+            finally:
+                finish.set()
+                await asyncio.gather(running, return_exceptions=True)
+        replacement = self.wire()
+        await self.bot.join_transport(replacement, server_address=self.address)
+        self.assertIs(self.bot.packets.transport, replacement)
+        wire.close.assert_awaited_once()
+
+    async def test_close_before_child_runs_or_while_provider_waits_closes_once(self):
+        for before_provider in (True, False):
+            with self.subTest(before_provider=before_provider):
+                wire = self.wire()
+                entered = asyncio.Event()
+
+                async def acquire(_provider):
+                    entered.set()
+                    await asyncio.Future()
+
+                with patch("endpilot.bot.acquire_online_identity", side_effect=acquire) as authorize:
+                    running = asyncio.create_task(self.bot.join_transport(wire, server_address=self.address,
+                                                                         credential_provider=object()))
+                    if not before_provider:
+                        await asyncio.wait_for(entered.wait(), 1)
+                    await asyncio.create_task(self.bot.close())
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(running, 1)
+                    self.assertEqual(authorize.await_count, 0 if before_provider else 1)
+                self.assertEqual(wire.sent, [])
+                wire.close.assert_awaited_once()
+                self.assertTrue(wire.closed)
+
+    async def test_concurrent_close_during_credentials_drains_once_despite_caller_cancel(self):
+        wire, replacement = self.wire(), self.wire()
+        authorized, entered, release, released = (asyncio.Event() for _ in range(4))
+
+        async def acquire(_provider):
+            authorized.set()
+            await asyncio.Future()
+
+        async def close_link():
+            entered.set()
+            await release.wait()
+            released.set()
+
+        wire.close.side_effect = close_link
+        closing = []
+        with patch("endpilot.bot.acquire_online_identity", side_effect=acquire):
+            joining = asyncio.create_task(self.bot.join_transport(wire, server_address=self.address,
+                                                                  credential_provider=object()))
+            try:
+                await asyncio.wait_for(authorized.wait(), 1)
+                first = asyncio.create_task(self.bot.close())
+                closing.append(first)
+                await asyncio.wait_for(entered.wait(), 1)
+                second = asyncio.create_task(self.bot.close())
+                closing.append(second)
+                await asyncio.sleep(0)
+                second_waited = not second.done()
+                first.cancel("first close caller cancelled")
+                await asyncio.sleep(0)
+                first_waited = not first.done()
+                first.cancel("repeated close caller cancellation")
+                third = asyncio.create_task(self.bot.close())
+                closing.append(third)
+                await asyncio.sleep(0)
+                third_waited = not third.done()
+                await self.bot.join_transport(replacement, server_address=self.address)
+                self.assertFalse(released.is_set())
+                self.assertEqual(wire.sent, [])
+                self.assertIs(self.bot.packets.transport, replacement)
+                release.set()
+                await asyncio.wait_for(asyncio.gather(second, third), 1)
+                with self.assertRaisesRegex(asyncio.CancelledError, "first close caller cancelled"):
+                    await asyncio.wait_for(first, 1)
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(joining, 1)
+                self.assertTrue(released.is_set())
+                self.assertTrue(second_waited and first_waited and third_waited)
+                wire.close.assert_awaited_once()
+                replacement.close.assert_not_awaited()
+                self.assertIs(self.bot.packets.transport, replacement)
+            finally:
+                release.set()
+                await asyncio.gather(joining, *closing, return_exceptions=True)
+
+    async def test_concurrent_closes_share_the_published_transport_failure(self):
+        wire = self.wire()
+        entered, release = asyncio.Event(), asyncio.Event()
+        failure = OSError("supplied link close failed")
+
+        async def close_link():
+            entered.set()
+            await release.wait()
+            raise failure
+
+        wire.close.side_effect = close_link
+        await self.bot.join_transport(wire, server_address=self.address)
+        first = asyncio.create_task(self.bot.close())
+        second = None
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            second = asyncio.create_task(self.bot.close())
+            await asyncio.sleep(0)
+            self.assertFalse(second.done())
+            release.set()
+            results = await asyncio.wait_for(asyncio.gather(first, second, return_exceptions=True), 1)
+            self.assertEqual(results, [failure, failure])
+            wire.close.assert_awaited_once()
+        finally:
+            release.set()
+            if second is not None:
+                await asyncio.gather(second, return_exceptions=True)
+            await asyncio.gather(first, return_exceptions=True)
+
+    async def test_provider_can_close_its_supplied_transport_without_waiting_on_itself(self):
+        wire = self.wire()
+
+        async def authorize(_provider):
+            await self.bot.close()
+            self.assertTrue(wire.closed)
+            return _online_identity()
+
+        with patch("endpilot.bot.acquire_online_identity", side_effect=authorize):
+            with self.assertRaisesRegex(ConnectionError, "player closed while joining"):
+                await asyncio.wait_for(self.bot.join_transport(wire, server_address=self.address,
+                                                                credential_provider=object()), 1)
+        wire.close.assert_awaited_once()
+        self.assertEqual(wire.sent, [])
+
+    async def assert_close_tasks_finish(self, *tasks):
+        _, pending = await asyncio.wait(tasks, timeout=2)
+        if pending:
+            # Unblock the old circular waiter so this regression fails without hanging the runner.
+            supplied = self.bot._supplied_close
+            if supplied is not None and supplied.completion is not None and not supplied.completion.done():
+                supplied.completion.set_result(None)
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self.fail("reentrant close did not finish naturally")
+
+    async def test_cancelled_provider_finally_can_reenter_supplied_close(self):
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                wire, replacement = self.wire(), self.wire()
+                entered, in_finally, release_finally = (asyncio.Event() for _ in range(3))
+
+                async def provider(_public_key):
+                    entered.set()
+                    try:
+                        await asyncio.Future()
+                    finally:
+                        in_finally.set()
+                        await release_finally.wait()
+                        await self.bot.close()
+
+                joining = asyncio.create_task(self.bot.join_transport(
+                    wire, server_address=self.address, credential_provider=provider,
+                ))
+                closing = []
+                try:
+                    await asyncio.wait_for(entered.wait(), 1)
+                    external = asyncio.create_task(self.bot.close())
+                    closing.append(external)
+                    await asyncio.wait_for(in_finally.wait(), 1)
+                    waiter = asyncio.create_task(self.bot.close())
+                    closing.append(waiter)
+                    await asyncio.sleep(0)
+                    self.assertFalse(waiter.done())
+                    if replace:
+                        await self.bot.join_transport(replacement, server_address=self.address)
+                    release_finally.set()
+                    await self.assert_close_tasks_finish(joining, external, waiter)
+                    await external
+                    await waiter
+                    with self.assertRaises(asyncio.CancelledError):
+                        await joining
+                finally:
+                    release_finally.set()
+                    if not closing:
+                        joining.cancel()
+                    await asyncio.gather(joining, *closing, return_exceptions=True)
+                self.assertEqual(wire.sent, [])
+                wire.close.assert_awaited_once()
+                self.assertTrue(wire.closed)
+                if replace:
+                    self.assertIs(self.bot.packets.transport, replacement)
+                    replacement.close.assert_not_awaited()
+                    await self.bot.close()
+
+    async def test_supplied_transport_close_can_reenter_bot_close(self):
+        wire = self.wire()
+
+        async def close_link():
+            await self.bot.close()
+            await Wire.close(wire)
+
+        wire.close.side_effect = close_link
+        await self.bot.join_transport(wire, server_address=self.address)
+        closing = asyncio.create_task(self.bot.close())
+        await self.assert_close_tasks_finish(closing)
+        await closing
+        self.assertTrue(wire.closed)
+        wire.close.assert_awaited_once()
+
+    async def test_supplied_reader_can_reenter_close_while_cancelling(self):
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                wire = self.wire()
+                entered, unwinding, allow_return, returned, physical_closed = (asyncio.Event() for _ in range(5))
+
+                async def receive():
+                    entered.set()
+                    try:
+                        return await Wire.recv(wire)
+                    finally:
+                        unwinding.set()
+                        await allow_return.wait()
+                        await asyncio.shield(self.bot.close())
+                        returned.set()
+
+                async def close_link():
+                    await Wire.close(wire)
+                    physical_closed.set()
+
+                await self.bot.join_transport(wire, server_address=self.address)
+                wire.recv = receive
+                wire.close.side_effect = close_link
+                await asyncio.wait_for(entered.wait(), 1)
+                closing = asyncio.create_task(self.bot.close())
+                try:
+                    await asyncio.wait_for(unwinding.wait(), 1)
+                    await asyncio.wait_for(physical_closed.wait(), 1)
+                    self.assertFalse(closing.done())
+                    if replace:
+                        replacement = self.wire()
+                        await self.bot.join_transport(replacement, server_address=self.address)
+                    allow_return.set()
+                    await closing
+                    self.assertTrue(returned.is_set() and wire.closed)
+                    wire.close.assert_awaited_once()
+                    if replace:
+                        self.assertIs(self.bot.packets.transport, replacement)
+                        await self.bot.swing()
+                        replacement.close.assert_not_awaited()
+                        await self.bot.close()
+                finally:
+                    allow_return.set()
+                    await asyncio.gather(closing, return_exceptions=True)
+
+    async def test_supplied_reader_finishes_after_requesting_close(self):
+        for shielded in (False, True):
+            for outcome in ("frame", "empty_batch", "receive_error", "close_error"):
+                with self.subTest(shielded=shielded, outcome=outcome):
+                    wire = self.wire()
+                    b = wire.protocol.binding
+                    read_error = ConnectionResetError("receive failed")
+                    close_error = OSError("physical close failed")
+                    requested, allow_close = asyncio.Event(), asyncio.Event()
+
+                    async def receive():
+                        data = await Wire.recv(wire)
+                        if shielded:
+                            await asyncio.shield(self.bot.close())
+                        else:
+                            await self.bot.close()
+                        requested.set()
+                        if outcome == "receive_error":
+                            raise read_error
+                        return data
+
+                    async def close_link():
+                        await allow_close.wait()
+                        await Wire.close(wire)
+                        if outcome == "close_error":
+                            raise close_error
+
+                    await self.bot.join_transport(wire, server_address=self.address)
+                    seen = []
+                    packets = self.bot.packets
+                    packets.subscribe_raw(lambda raw: seen.append(packets.protocol.decode(raw).time)
+                                          if raw.packet_id == b.SetTimePacket.ID else None)
+                    wire.recv = AsyncMock(side_effect=receive)
+                    wire.close.side_effect = close_link
+                    if outcome == "empty_batch":
+                        wire.incoming.put_nowait(b"")
+                    else:
+                        wire.push(b.SetTimePacket(time=31))
+                    try:
+                        await asyncio.wait_for(requested.wait(), 1)
+                        closing = asyncio.create_task(self.bot.close())
+                        await asyncio.sleep(0)
+                        self.assertFalse(closing.done())
+                    finally:
+                        allow_close.set()
+
+                    failure = {"receive_error": read_error, "close_error": close_error}.get(outcome)
+                    if failure is None:
+                        await closing
+                    else:
+                        with self.assertRaises(type(failure)) as raised:
+                            await closing
+                        self.assertIs(raised.exception, failure)
+                    self.assertEqual(seen, [31] if outcome in ("frame", "close_error") else [])
+                    self.assertEqual(self.bot.session_end.kind, "local_close")
+                    wire.recv.assert_awaited_once()
+                    wire.close.assert_awaited_once()
+                    self.assertTrue(wire.closed)
+
+    async def test_supplied_close_unblocks_a_send_holding_the_movement_lock(self):
+        for reenter in (False, True):
+            with self.subTest(reenter=reenter):
+                wire = self.wire()
+                b = wire.protocol.binding
+                wire.push(b.MovePlayerPacket(
+                    player_id=13, pos=b.Vec3(x=0.5, y=101.62, z=0.5), rot=b.Vec2(x=0, y=0),
+                    reset_position=2, y_head_rot=0, on_ground=True, riding_id=0, tick=0, teleport_data=None,
+                ))
+                await self.bot.join_transport(wire, server_address=self.address)
+                await asyncio.wait_for(self.bot.wait_for_position_sync(), 1)
+                packets = self.bot.packets
+                entered, callback_returned, closing_link, allow_close, physical_closed, allow_send = (
+                    asyncio.Event() for _ in range(6)
+                )
+
+                async def before_send():
+                    entered.set()
+                    if reenter:
+                        await asyncio.shield(self.bot.close())
+                        callback_returned.set()
+                    await physical_closed.wait()
+                    await allow_send.wait()
+                    raise ConnectionError("link closed before sending")
+
+                async def close_link():
+                    closing_link.set()
+                    await allow_close.wait()
+                    await Wire.close(wire)
+                    physical_closed.set()
+
+                wire.before_send = before_send
+                wire.close.side_effect = close_link
+                sent = len(wire.sent)
+                swinging = asyncio.create_task(self.bot.missed_swing())
+                external = None
+                try:
+                    await asyncio.wait_for(entered.wait(), 1)
+                    if reenter:
+                        await asyncio.wait_for(callback_returned.wait(), 1)
+                    external = asyncio.create_task(self.bot.close())
+                    await asyncio.wait_for(closing_link.wait(), 1)
+                    self.assertFalse(external.done() or swinging.done())
+                    with self.assertRaisesRegex(ConnectionError, "packet stream closed"):
+                        await packets.send(b.AnimatePacket())
+                    allow_close.set()
+                    await asyncio.wait_for(physical_closed.wait(), 1)
+                    self.assertFalse(external.done() or swinging.done())
+                    allow_send.set()
+                    with self.assertRaisesRegex(ConnectionError, "link closed before sending"):
+                        await swinging
+                    await external
+                    self.assertTrue(wire.closed)
+                    self.assertEqual(len(wire.sent), sent)
+                    wire.close.assert_awaited_once()
+                finally:
+                    allow_close.set()
+                    physical_closed.set()
+                    allow_send.set()
+                    await asyncio.gather(swinging, return_exceptions=True)
+                    if external is not None:
+                        await asyncio.gather(external, return_exceptions=True)
+
+    async def test_inherited_callback_scope_expires_but_keeps_its_generation(self):
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                wire = self.wire()
+                start_close, physical_entered, allow_close = (asyncio.Event() for _ in range(3))
+
+                async def close_later():
+                    await start_close.wait()
+                    await self.bot.close()
+
+                async def close_link():
+                    physical_entered.set()
+                    await allow_close.wait()
+                    await Wire.close(wire)
+
+                async def before_send():
+                    nonlocal child
+                    child = asyncio.create_task(close_later())
+
+                child = None
+                await self.bot.join_transport(wire, server_address=self.address)
+                wire.before_send = before_send
+                wire.close.side_effect = close_link
+                await self.bot.swing()
+                self.assertIsNotNone(child)
+                external = asyncio.create_task(self.bot.close())
+                try:
+                    await asyncio.wait_for(physical_entered.wait(), 1)
+                    if replace:
+                        replacement = self.wire()
+                        await self.bot.join_transport(replacement, server_address=self.address)
+                    start_close.set()
+                    await asyncio.sleep(0)
+                    if replace:
+                        await asyncio.wait_for(child, 1)
+                        self.assertIs(self.bot.packets.transport, replacement)
+                        replacement.close.assert_not_awaited()
+                    else:
+                        self.assertFalse(child.done())
+                    allow_close.set()
+                    await external
+                    await child
+                    self.assertTrue(wire.closed)
+                    wire.close.assert_awaited_once()
+                    if replace:
+                        await self.bot.close()
+                finally:
+                    start_close.set()
+                    allow_close.set()
+                    await asyncio.gather(external, child, return_exceptions=True)
+
+    async def test_provider_failure_preserves_the_error_and_cleans_up_before_any_send(self):
+        wire = self.wire()
+        wire.close.side_effect = OSError("local cleanup failed")
+        failure = ValueError("provider failed before the handshake")
+        with patch("endpilot.bot.acquire_online_identity", side_effect=failure):
+            with self.assertRaises(ValueError) as error:
+                await self.bot.join_transport(wire, server_address=self.address, credential_provider=object())
+        self.assertIs(error.exception, failure)
+        self.assertIn("local cleanup failed", " ".join(failure.__notes__))
+        self.assertEqual(wire.sent, [])
+        wire.close.assert_awaited_once()
+        self.assertIsNone(self.bot.session_end)
+        await self.bot.join_transport(self.wire(), server_address=self.address)
+
+    async def test_timeout_or_rejection_during_handshake_closes_the_supplied_link(self):
+        for refused in (False, True):
+            with self.subTest(refused=refused):
+                wire = self.wire(settings=refused, spawn=False)
+                b = wire.protocol.binding
+                if refused:
+                    wire.push(b.DisconnectPacket(reason=b.DisconnectFailReason.KICKED))
+                with self.assertRaises(LoginRefused if refused else TimeoutError):
+                    await self.bot.join_transport(wire, server_address=self.address, timeout=0.2)
+                self.assertIsInstance(wire.sent[0], b.RequestNetworkSettingsPacket)
+                self.assertEqual(len(wire.sent), 2 if refused else 1)
+                wire.close.assert_awaited_once()
+                self.assertTrue(wire.closed)
+                self.assertIsNone(self.bot.session_end)
+                with self.assertRaisesRegex(RuntimeError, "player has not joined"):
+                    _ = self.bot.packets
+
+    async def test_close_during_failed_supplied_handshake_drains_the_link(self):
+        wire = self.wire(settings=False, spawn=False)
+        failure = OSError("receive failed after the first send")
+        wire.incoming.put_nowait(failure)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def close():
+            entered.set()
+            await release.wait()
+            await self.bot.close()
+            await Wire.close(wire)
+
+        wire.close.side_effect = close
+        joining = asyncio.create_task(self.bot.join_transport(wire, server_address=self.address))
+        closing = None
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            self.assertEqual(len(wire.sent), 1)
+            closing = asyncio.create_task(self.bot.close())
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            self.assertFalse(closing.done())
+            self.assertFalse(joining.done())
+            release.set()
+            await self.assert_close_tasks_finish(closing, joining)
+            await closing
+            with self.assertRaises(OSError) as error:
+                await joining
+            self.assertIs(error.exception, failure)
+            self.assertTrue(wire.closed)
+            wire.close.assert_awaited_once()
+        finally:
+            release.set()
+            if closing is not None:
+                await asyncio.gather(closing, return_exceptions=True)
+            await asyncio.gather(joining, return_exceptions=True)
+
+    async def test_failed_supplied_join_keeps_the_last_automatic_protocol_and_retries_with_default(self):
+        bot = Bot(protocol=None)
+        self.addAsyncCleanup(bot.close)
+        old = self.wire(2193)
+        with (
+            patch("endpilot.transport.raknet.advertised_protocol", return_value=2193),
+            patch("endpilot.transport.raknet.connect", return_value=old),
+        ):
+            await bot.join_raknet("127.0.0.1")
+        prior = bot.protocol
+        self.assertEqual(prior.number, 2193)
+        await bot.close()
+        refused = self.wire(spawn=False)
+        b = refused.protocol.binding
+        refused.push(b.DisconnectPacket(reason=b.DisconnectFailReason.KICKED))
+        with self.assertRaises(LoginRefused):
+            await bot.join_transport(refused, server_address=self.address)
+        self.assertIs(bot.protocol, prior)
+        self.assertEqual([packet.client_network_version for packet in refused.sent], [2225, 2225])
+        refused.close.assert_awaited_once()
+
+        retry = self.wire()
+        await bot.join_transport(retry, server_address=self.address)
+        self.assertEqual(bot.protocol.number, 2225)
+        self.assertIs(bot.protocol, bot.packets.protocol)
+
+    async def test_supplied_transport_can_rejoin_while_the_old_provider_drains(self):
+        first, replacement = self.wire(), self.wire()
+        entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def acquire(_provider):
+            entered.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                await release.wait()
+                return _online_identity()
+
+        with patch("endpilot.bot.acquire_online_identity", side_effect=acquire):
+            joining = asyncio.create_task(self.bot.join_transport(first, server_address=self.address,
+                                                                  credential_provider=object()))
+            closing = None
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                with self.assertRaisesRegex(RuntimeError, "already connecting or connected"):
+                    await self.bot.join_transport(replacement, server_address=self.address)
+                replacement.close.assert_not_awaited()
+                closing = asyncio.create_task(self.bot.close())
+                await asyncio.wait_for(cancelled.wait(), 1)
+                await self.bot.join_transport(replacement, server_address=self.address)
+                self.assertFalse(closing.done())
+                release.set()
+                await asyncio.wait_for(closing, 1)
+                with self.assertRaisesRegex(ConnectionError, "player closed while joining"):
+                    await asyncio.wait_for(joining, 1)
+            finally:
+                release.set()
+                if closing is not None:
+                    await asyncio.gather(closing, return_exceptions=True)
+                joining.cancel()
+                await asyncio.gather(joining, return_exceptions=True)
+        self.assertEqual(first.sent, [])
+        first.close.assert_awaited_once()
+        replacement.close.assert_not_awaited()
+        self.assertIs(self.bot.packets.transport, replacement)
+
+    async def test_online_credentials_precede_the_network_timeout_and_forward_encryption(self):
+        identity = _online_identity()
+        wire = self.wire(spawn=False)
+        b = wire.protocol.binding
+        salt = b"supplied game relay"
+        key = ec.generate_private_key(ec.SECP384R1())
+        expected_key = hashlib.sha256(salt + key.exchange(ec.ECDH(), identity.key.public_key())).digest()
+        token = ec_token(key, {"salt": base64.b64encode(salt).decode()})
+        wire.enable_encryption = Mock()
+        wire.push(b.ServerToClientHandshakePacket(token=token))
+        wire.push(b.StartGamePacket(runtime_id=13, entity_id=27))
+        wire.push(b.PlayStatusPacket(status=b.PlayStatus.PLAYER_SPAWN))
+        provider = object()
+
+        async def authorize(_provider):
+            await asyncio.sleep(0.35)
+            self.assertEqual(wire.sent, [])
+            return identity
+
+        with patch("endpilot.bot.acquire_online_identity", side_effect=authorize) as acquire:
+            await self.bot.join_transport(wire, server_address=self.address, credential_provider=provider, timeout=0.2)
+        acquire.assert_awaited_once_with(provider)
+        self.assertIs(self.bot.identity, identity)
+        auth, client = self.login_claims(wire.sent[1])
+        self.assertEqual((auth["AuthenticationType"], client["ThirdPartyName"], client["ServerAddress"]),
+                         (0, identity.name, self.address))
+        self.assertIsInstance(wire.sent[2], b.ClientToServerHandshakePacket)
+        wire.enable_encryption.assert_called_once_with(expected_key)
 
 
 class SessionExpressionTests(unittest.IsolatedAsyncioTestCase):

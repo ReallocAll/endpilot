@@ -2,6 +2,11 @@
 
 import asyncio
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Literal, TYPE_CHECKING
+from weakref import ref
 import zlib
 
 from cramjam import DecompressionError, snappy
@@ -9,17 +14,113 @@ from cramjam import DecompressionError, snappy
 from .client_clock import ClientClock
 from .protocol import RawPacket, read_batch, write_batch
 from .qa import PacketTimeline
+from .transport import MessageTransport
+
+if TYPE_CHECKING:
+    from .bot import Bot
 
 
 MAX_DECOMPRESSED_BATCH_SIZE = 64 * 1024 * 1024
+
+
+_CallbackKind = Literal["credentials", "join", "send", "recv", "encryption", "close"]
+
+
+class _SuppliedCallback:
+    def __init__(self, transport: "_SuppliedTransport", kind: _CallbackKind):
+        self.bot = transport.bot
+        self.transport = ref(transport)
+        self.kind = kind
+        self.finished = asyncio.Event()
+        self.parent = _supplied_callback.get()
+
+
+_supplied_callback: ContextVar[_SuppliedCallback | None] = ContextVar("supplied_transport_callback", default=None)
+
+
+def _current_supplied_callback(bot: "Bot") -> _SuppliedCallback | None:
+    activity = _supplied_callback.get()
+    while activity is not None and activity.bot() is not bot:
+        activity = activity.parent
+    return activity
+
+
+class _SuppliedTransport:
+    """Own one adopted link and the I/O already admitted on that link."""
+
+    def __init__(self, bot: "Bot", transport: MessageTransport):
+        self.bot = ref(bot)
+        self.transport = transport
+        self.completion: asyncio.Future[None] | None = None
+        self.drain_task: asyncio.Task[None] | None = None
+        self._physical_close: asyncio.Task[None] | None = None
+        self._in_flight = 0
+        self._idle = asyncio.Event()
+        self._idle.set()
+
+    @contextmanager
+    def callback(self, kind: _CallbackKind) -> Iterator[None]:
+        activity = _SuppliedCallback(self, kind)
+        token = _supplied_callback.set(activity)
+        try:
+            yield
+        finally:
+            activity.finished.set()
+            _supplied_callback.reset(token)
+
+    @property
+    def closing(self) -> bool:
+        return self.completion is not None or self._physical_close is not None
+
+    def check_open(self) -> None:
+        if self.closing:
+            raise ConnectionError("packet stream closed")
+
+    @contextmanager
+    def _io(self, kind: _CallbackKind) -> Iterator[None]:
+        self.check_open()
+        self._in_flight += 1
+        self._idle.clear()
+        try:
+            with self.callback(kind):
+                yield
+        finally:
+            self._in_flight -= 1
+            if not self._in_flight:
+                self._idle.set()
+
+    async def send(self, data: bytes) -> None:
+        with self._io("send"):
+            await self.transport.send(data)
+
+    async def recv(self) -> bytes:
+        with self._io("recv"):
+            return await self.transport.recv()
+
+    def enable_encryption(self, key: bytes) -> None:
+        with self._io("encryption"):
+            getattr(self.transport, "enable_encryption")(key)
+
+    def start_close(self) -> asyncio.Task[None]:
+        if self._physical_close is None:
+            self._physical_close = asyncio.create_task(self._close_link())
+        return self._physical_close
+
+    async def _close_link(self) -> None:
+        with self.callback("close"):
+            await self.transport.close()
+
+    async def wait_for_io(self) -> None:
+        await self._idle.wait()
 
 
 class PacketConnection:
     """Typed/raw packets over an already-negotiated message transport."""
 
     def __init__(self, transport, protocol, settings, *, timeline: PacketTimeline | None = None,
-                 clock: ClientClock | None = None):
+                 clock: ClientClock | None = None, _supplied: _SuppliedTransport | None = None):
         self.transport = transport
+        self._supplied = _supplied
         self.protocol = protocol
         self.algorithm = int(settings.compression_algorithm)
         self.threshold = int(settings.compression_threshold)
@@ -37,7 +138,13 @@ class PacketConnection:
         if self.algorithm not in (0, 1, 65535):
             raise NotImplementedError(f"compression algorithm {self.algorithm} is not supported")
 
+    @property
+    def _link(self):
+        return self.transport if self._supplied is None else self._supplied
+
     async def send(self, packet, *, _before_send=None) -> None:
+        if self._supplied is not None:
+            self._supplied.check_open()
         reader = self._reader_task
         if reader is not None and reader.done():
             if reader.cancelled():
@@ -57,16 +164,19 @@ class PacketConnection:
                 data = b"\xff" + data
         if _before_send is not None:
             _before_send()
-        await self.transport.send(data)
+        await self._link.send(data)
         if self._timeline is not None and not isinstance(packet, RawPacket):
             self._timeline._record_sent(type(packet).__name__)
         self._notify(self._sent_subscribers, raw.packet_id)
 
-    async def _read_wire(self) -> RawPacket:
+    async def _read_wire(self, *, _end_on_close: bool = False) -> RawPacket | None:
         if self._replayed:
             return self._replayed.popleft()
         while not self._pending:
-            data = await self.transport.recv()
+            # The last receive can request local close and still return a valid batch.
+            if _end_on_close and self._supplied is not None and self._supplied.closing:
+                return None
+            data = await self._link.recv()
             if self._timeline is not None and self._clock is not None:
                 # Login can suspend between packets from this same wire batch.
                 self._pending_tick = self._clock.tick
@@ -226,7 +336,9 @@ class PacketConnection:
                 await self._read_start.wait()
                 self._read_start = None
             while True:
-                raw = await self._read_wire()
+                raw = await self._read_wire(_end_on_close=True)
+                if raw is None:
+                    return
                 if before_dispatch is not None:
                     await before_dispatch(raw)
                 self._notify(self._subscribers, raw)
@@ -246,7 +358,9 @@ class PacketConnection:
     async def recv_raw(self) -> RawPacket:
         reader = self._reader_task
         if reader is None:
-            return await self._read_wire()
+            raw = await self._read_wire()
+            assert raw is not None
+            return raw
         if reader.done():
             if reader.cancelled():
                 raise ConnectionError("connection closed")
@@ -268,14 +382,31 @@ class PacketConnection:
     async def recv(self):
         return self.protocol.decode(await self.recv_raw())
 
-    async def close(self) -> None:
+    def _cancel_reader(self) -> None:
+        reader = self._reader_task
+        if reader is not None and not reader.cancelling():
+            reader.cancel()
+
+    async def _close_reader(self) -> None:
         try:
             if self._reader_task is not None:
-                self._reader_task.cancel()
+                if self._supplied is None:
+                    self._reader_task.cancel()
+                else:
+                    self._cancel_reader()
                 try:
                     await self._reader_task
                 except asyncio.CancelledError:
                     pass
         finally:
             self._fail_raw_reads(ConnectionError("connection closed"))
-            await self.transport.close()
+
+    async def close(self) -> None:
+        physical = None if self._supplied is None else self._supplied.start_close()
+        try:
+            await self._close_reader()
+        finally:
+            if physical is None:
+                await self.transport.close()
+            else:
+                await asyncio.shield(physical)

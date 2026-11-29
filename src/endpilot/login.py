@@ -4,10 +4,10 @@ import asyncio
 import base64
 import hashlib
 import json
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Coroutine, Mapping
 from dataclasses import dataclass
 from functools import partial
-from typing import Callable, Literal
+from typing import Any, Callable, Literal
 from uuid import UUID
 
 from bedrock_protocol import DecodeError, GameType
@@ -28,7 +28,7 @@ from .biome_data import BiomeDefinition, _read_biome_definitions
 from .block_data import matches_vanilla_palette
 from .blocks import _prepare_block_palette
 from .client_clock import ClientClock
-from .compression import PacketConnection
+from .compression import PacketConnection, _SuppliedTransport
 from .creative_inventory import _effective_game_mode, creative_packet_ids
 from .dimension_transition import _DimensionTransitions
 from .entity_registry import EntityRegistrySnapshot, _read_entity_registry
@@ -117,6 +117,25 @@ class _PendingOnlineJoin:
     def take_transport(self):
         transport, self.transport = self.transport, None
         return transport
+
+
+async def _await_join_cleanup[T](cleanup: Coroutine[Any, Any, T] | asyncio.Future[T], *,
+                                 propagate_cancellation: bool = False) -> T:
+    task = cleanup if isinstance(cleanup, asyncio.Future) else asyncio.create_task(cleanup)
+    cancelled = None
+    while not task.done():
+        try:
+            await asyncio.wait((task,))
+        except asyncio.CancelledError as error:
+            if propagate_cancellation and cancelled is None:
+                cancelled = error
+    if cancelled is not None:
+        try:
+            task.result()
+        except BaseException as error:
+            _note_join_cleanup_failure(cancelled, error, "session cleanup after close cancellation")
+        raise cancelled
+    return task.result()
 
 
 async def _close_after_failed_join(resource, error: BaseException, activity: str) -> BaseException | None:
@@ -384,10 +403,20 @@ class JoinSession:
         )
 
     @classmethod
+    async def _connect_supplied_transport(
+        cls, address, identity, protocol, timeout, *, timeline=None, clock=None,
+        _online_join: _PendingOnlineJoin, _supplied: _SuppliedTransport, **join_options,
+    ):
+        return await cls._connect_transport(
+            None, identity, address, protocol, timeout, timeline, clock,
+            _online_join=_online_join, _candidate_transport=None, _supplied=_supplied, **join_options,
+        )
+
+    @classmethod
     async def _connect_transport(
         cls, dial, identity, address, protocol, timeout, timeline, clock,
         *, _online_join: _PendingOnlineJoin | None, _candidate_transport: str | None, _retry_before_link: bool = False,
-        _transport_closed: type[Exception] | None = None, **join_options,
+        _transport_closed: type[Exception] | None = None, _supplied: _SuppliedTransport | None = None, **join_options,
     ):
         transport = None
         deadline = asyncio.timeout(timeout)
@@ -411,13 +440,18 @@ class JoinSession:
         progress_token = _join_progress.set(progress)
         try:
             async with deadline:
-                transport = await (dial(_on_protocol=select_protocol) if protocol is None else dial())
+                if _supplied is not None:
+                    if protocol is None:
+                        await select_protocol(None)
+                    transport = _supplied.transport
+                else:
+                    transport = await (dial(_on_protocol=select_protocol) if protocol is None else dial())
+                    if _online_join is not None:
+                        _online_join.transport = transport
                 progress.transport = transport
-                if _online_join is not None:
-                    _online_join.transport = transport
                 session = await cls._join_connected(
                     transport, identity, address, protocol, timeline, clock,
-                    _online_join=_online_join, **join_options,
+                    _online_join=_online_join, _supplied=_supplied, **join_options,
                 )
             if _online_join is not None:
                 _online_join.take_transport()
@@ -441,7 +475,7 @@ class JoinSession:
                         return _NetherNetUnavailable(error)
             if _online_join is not None:
                 transport = _online_join.take_transport()
-            if transport is not None:
+            if transport is not None and _supplied is None:
                 cleanup_error = await _close_after_failed_join(transport, error, "transport cleanup after failed join")
                 if _online_join is not None:
                     _online_join.transport_close_error = cleanup_error
@@ -455,7 +489,7 @@ class JoinSession:
     @classmethod
     async def _join_connected(
         cls, transport, identity, address, protocol, timeline, clock,
-        *, _online_join: _PendingOnlineJoin | None = None, **join_options,
+        *, _online_join: _PendingOnlineJoin | None = None, _supplied: _SuppliedTransport | None = None, **join_options,
     ):
         if clock is None:
             clock = ClientClock()
@@ -463,13 +497,18 @@ class JoinSession:
         try:
             if _online_join is not None:
                 clock.get_tick()
-            settings = await request_network_settings(transport, protocol, timeline=timeline, clock=clock)
+            link = transport if _supplied is None else _supplied
+            settings = await request_network_settings(link, protocol, timeline=timeline, clock=clock)
             _set_join_stage("login")
             if _online_join is not None:
                 clock.get_tick()
-            packets = PacketConnection(transport, protocol, settings, timeline=timeline, clock=clock)
+            packets = PacketConnection(transport, protocol, settings, timeline=timeline, clock=clock, _supplied=_supplied)
             session = cls(packets, identity, address, clock=clock)
-            await session.join(**join_options)
+            if _supplied is None:
+                await session.join(**join_options)
+            else:
+                with _supplied.callback("join"):
+                    await session.join(**join_options)
             if _online_join is not None:
                 clock.get_tick()
             session._item_registry_subscriptions = (
@@ -542,7 +581,8 @@ class JoinSession:
                     key = hashlib.sha256(
                         salt + self.identity.key.exchange(ec.ECDH(), server_key)
                     ).digest()
-                    self.packets.transport.enable_encryption(key)
+                    link = self.packets._link if isinstance(self.packets, PacketConnection) else self.packets.transport
+                    link.enable_encryption(key)
                 await self.packets.send(binding.ClientToServerHandshakePacket())
             elif raw.packet_id == binding.DisconnectPacket.ID:
                 packet = self.packets.protocol.decode(raw)
@@ -929,4 +969,7 @@ class JoinSession:
         try:
             await self.clock.close()
         finally:
-            await self.packets.close()
+            if getattr(self.packets, "_supplied", None) is None:
+                await self.packets.close()
+            else:
+                await self.packets._close_reader()
