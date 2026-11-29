@@ -2317,6 +2317,40 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(not (frame.move.x or frame.move.y)
                             for frame in self.stream.sent if frame.client_tick > half_tick))
 
+    async def test_two_lower_slabs_center_after_a_fresh_grounded_bank_overlap(self):
+        goal = FootGoal((8, 220, 7))
+        rules = NavigationRules(search_radius=3, vertical_radius=2)
+        sleep = asyncio.sleep
+
+        async def yield_frame(_delay):
+            await sleep(0)
+
+        for mode in ("overlap", "missing", "early", "airborne"):
+            with self.subTest(mode=mode):
+                self.prepare_lower_slab_lane(span=3)
+                self.stream.sent.clear()
+
+                def report():
+                    if len(self.stream.sent) != 22 or mode == "missing":
+                        return
+                    # The old native report furnished only a grounded high
+                    # correction just before the center entered the bank.
+                    frame = self.stream.sent[-1]
+                    x = 7.80 if mode == "early" else 7.98262882232666
+                    self.correct_position(x, 221.62, 7.5, on_ground=mode != "airborne",
+                                          tick=frame.client_tick)
+
+                self.stream.on_send = report
+                with patch("endpilot.movement.asyncio.sleep", yield_frame):
+                    result = await self.bot.navigate(goal, rules=rules)
+                self.stream.on_send = None
+                if mode == "overlap":
+                    self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                    self.assertAlmostEqual(self.movement._input_position[0], 8.5, delta=.12)
+                else:
+                    self.assertNotEqual(result.status, "reached")
+                    self.assertIsNone(result.stand_position)
+
     async def test_lower_slab_lane_accepts_far_bank_overlap_and_waits_for_centered_correction(self):
         for correction in ("matched", "missing_exit"):
             with self.subTest(correction=correction):

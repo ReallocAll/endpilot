@@ -4022,6 +4022,7 @@ class Movement:
             landing_target = (sy, frozenset({(lx, lz)}))
             proposals = {}
             low_tick = exit_tick = None
+            short_bank_overlap = False
             departed = False
             neutral_frames = settled_frames = 0
             settled_at = None
@@ -4039,6 +4040,10 @@ class Movement:
             def on_exit(position):
                 return progress(position) >= exit_column and abs(position[1] - bank_eye) <= 0.05
 
+            def on_short_bank_overlap(position):
+                return (span == 3 and progress(position) >= exit_column - _PLAYER_HALF_WIDTH / 2
+                        and abs(position[1] - bank_eye) <= 0.05)
+
             def has_straight_runout():
                 first = (lx + dx, sy, lz + dz)
                 second = (first[0] + dx, sy, first[2] + dz)
@@ -4047,7 +4052,7 @@ class Movement:
                         and all(map(dry_cruise_stance, (landing, first, second))))
 
             def observe(tick, on_ground, position, _vertical_delta):
-                nonlocal low_tick, exit_tick, departed
+                nonlocal low_tick, exit_tick, short_bank_overlap, departed
                 if departed or not proposals:
                     return
                 proposal = self._input_position if tick is None else proposals.get(tick)
@@ -4061,7 +4066,9 @@ class Movement:
                 over_slabs = first_slab_footing <= along <= exit_overlap
                 at_bank_height = abs(position[1] - bank_eye) <= 0.05
                 if exit_tick is not None:
-                    departed = on_ground is False or not on_exit(position)
+                    departed = on_ground is False or not (
+                        on_exit(position) or (short_bank_overlap and on_short_bank_overlap(position))
+                    )
                 elif low_tick is not None and on_ground and over_slabs and at_bank_height:
                     # A grounded position report can contradict the low footing without a client tick.
                     departed = True
@@ -4072,6 +4079,12 @@ class Movement:
                         low_tick = tick
                     else:
                         departed = True
+                elif low_tick is None and on_short_bank_overlap(position):
+                    # A short crossing can reach the verified far bank before
+                    # stock BDS sends any low-slab correction. Its typed shore
+                    # report authorizes centering, not arrival by itself.
+                    short_bank_overlap = True
+                    exit_tick = tick
                 elif at_bank_height and low_tick is not None and low_tick < tick and along > exit_overlap:
                     # The footprint can step up before its center reaches the exit column.
                     if along >= exit_column:
