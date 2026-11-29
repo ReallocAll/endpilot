@@ -623,6 +623,10 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/execute as @s[type=cow] r", "r", ("run",))
         query("/execute as @p[tag=Probe] r", "r", ("run",))
         query("/execute as @a[tag=Probe] r", "r", ("run",))
+        query("/execute as @e[tag=!Probe] r", "r", ("run",))
+        query("/flow at @p[ tag = !Probe_1 ] run execute if entity @s[tag=!Probe] r", "r", ("run",))
+        query("/execute unless entity @a[tag=!Probe] r", "r", ("run",))
+        query("/execute as @e[tag=!Probe]", "@e[tag=!Probe]", ())
         query("/execute as @e[type=cow, tag=Probe]", "tag=Probe]", ())
         query("/execute as @e[type=cow, tag=Probe] ", "", ("as", "at", "if", "unless", "run"))
         for selector in ("@", "@px", "@p[", "@p[r=1]", '"@p"'):
@@ -631,6 +635,9 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
             "@e[type=missing]", "@e[type=minecraft:]", "@e[unknown=Probe]", "@e[type=cow tag=Probe]",
             "@e[type=cow,,tag=Probe]", "@e[tag=Probe,]", "@e[type=cow, tag=Probe", '@e[tag="Probe]',
             '"@e[tag=Probe]"', "@e[tag=Probe]run", "@p[type=cow]", "@a[type=cow, tag=Probe]",
+            "@e[tag=]", "@e[tag=!]", "@e[tag=!!Probe]", "@e[tag=! Probe]", "@e[tag=!Probe", "@e[tag=!Probe]run",
+            '"@e[tag=!Probe]"', '@e[tag=!"Probe"]', "@e[tag=!Probe,tag=Other]",
+            "@e[type=cow,tag=!Probe]", "@e[tag=!Probe,type=cow]",
         ):
             query(f"/execute as {selector} r", "r", ())
         query("/execute if score @e r", "r", ())
@@ -638,6 +645,7 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         query("/execute if score @s r", "r", ("run",))
         query("/route as @a r", "r", ())
         query("/route as @e[tag=Probe] r", "r", ())
+        query("/route as @e[tag=!Probe] r", "r", ())
         query("/route as @s r", "r", ("run",))
         query("/teleport @a f", "f", ())
         query("/teleport @e[type=cow] f", "f", ())
@@ -653,6 +661,7 @@ class CommandCatalogTests(unittest.IsolatedAsyncioTestCase):
             await self.deliver(replacement)
             query("/execute as @a r", "r", ())
             query("/execute as @e[type=cow, tag=Probe] r", "r", ())
+            query("/execute as @e[tag=!Probe] r", "r", ())
 
     async def test_embedded_arguments_require_a_unique_advertised_command_and_start(self):
         packet = self.b.AvailableCommandsPacket

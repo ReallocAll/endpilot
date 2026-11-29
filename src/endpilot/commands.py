@@ -41,10 +41,10 @@ _FLOAT32_ZERO_MIDPOINT = Decimal(f"{5 ** 150}e-150")
 _FLOAT32_OVERFLOW_MIDPOINT = Decimal((1 << 128) - (1 << 103))
 _BARE_ENTITY_SELECTORS = frozenset(("@s", "@p", "@r", "@a", "@e"))
 _SELECTOR_TYPE_FILTER = r"type *= *([a-z0-9_.-]+(?::[a-z0-9_./-]+)?)"
-_SELECTOR_TAG_FILTER = r"tag *= *[A-Za-z0-9_]+"
+_SELECTOR_TAG_NAME = r"[A-Za-z0-9_]+"
 _ENTITY_SELECTOR_FILTERS = re.compile(
-    rf"\[ *(?:{_SELECTOR_TYPE_FILTER}(?: *, *{_SELECTOR_TAG_FILTER})?"
-    rf"|{_SELECTOR_TAG_FILTER}(?: *, *{_SELECTOR_TYPE_FILTER})?) *\]"
+    rf"\[ *(?:{_SELECTOR_TYPE_FILTER}(?: *, *tag *= *{_SELECTOR_TAG_NAME})?"
+    rf"|tag *= *(?:{_SELECTOR_TAG_NAME}(?: *, *{_SELECTOR_TYPE_FILTER})?|!{_SELECTOR_TAG_NAME})) *\]"
 )
 _POSITION_SYMBOLS = (0x00100040, 0x00100041)
 _COORDINATE_EXPONENT = re.compile(r"[eE][+-]?[0-9]")

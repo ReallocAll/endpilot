@@ -117,8 +117,10 @@ advertised objective enum. The advertised native `/execute as`, `at`,
 target positions also accept a closed selector with one `type` filter, one
 `tag` filter, or both in either order. A `type` is supported on `@e`, `@r`
 and `@s` and must appear in the advertised selector-type enum. A `tag` can
-be an unquoted name made of ASCII letters, digits and underscores. Spaces
-inside the brackets may surround the filters and their separators. In
+be an unquoted name made of ASCII letters, digits and underscores. A selector
+with only a `tag` filter can use one `!` immediately before the name to
+exclude targets with that tag. Spaces inside the brackets may surround the
+filters and their separators. In
 `/execute as @e[type=minecraft:cow, tag=herd] run sa`, only `sa` is replaced.
 The server resolves targets and checks execution permissions.
 
