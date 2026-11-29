@@ -190,6 +190,7 @@ _FURNACE_SLOTS = {
     "SMOKER": ("SMOKER_INGREDIENT_CONTAINER", "FURNACE_FUEL_CONTAINER", "FURNACE_RESULT_CONTAINER"),
     "BLAST_FURNACE": ("BLAST_FURNACE_INGREDIENT_CONTAINER", "FURNACE_FUEL_CONTAINER", "FURNACE_RESULT_CONTAINER"),
 }
+_ORDINARY_FURNACE_BLOCKS = frozenset({"minecraft:furnace", "minecraft:lit_furnace"})
 _FURNACE_FIELDS = {0: "cook_ticks", 1: "burn_remaining_ticks", 2: "burn_total_ticks"}
 _BREWING_SLOTS = (
     "BREWING_STAND_INPUT_CONTAINER",
@@ -516,10 +517,11 @@ class Containers:
             return width
         return None
 
-    def _furnace_fuel_window_is_current(self, window: ContainerWindow) -> bool:
+    def _ordinary_furnace_window_is_current(self, window: ContainerWindow) -> bool:
+        name = self._window_open_block_name
         return (self.window is window and window.container_type == "FURNACE" and not self._window_close_requested
-                and self._window_open_block_name == "minecraft:furnace" and self._storage_block_replaced is False
-                and self._current_window_block_name(window) == "minecraft:furnace"
+                and name in _ORDINARY_FURNACE_BLOCKS and self._storage_block_replaced is False
+                and self._current_window_block_name(window) in _ORDINARY_FURNACE_BLOCKS
                 and self._equipment_layout_is_known(len(_FURNACE_SLOTS["FURNACE"])))
 
     def _fail_progress_waiters(
@@ -888,14 +890,14 @@ class Containers:
                     and window.entity_unique_id == -1 and self.inventory is not None and self._blocks is not None
                     and not self._blocks._custom_blocks
                     and int(b.ContainerID.FIRST) <= window.container_id <= int(b.ContainerID.LAST)
-                    and self._current_window_block_name(window) == "minecraft:furnace"):
-                self._window_open_block_name = "minecraft:furnace"
+                    and (furnace_name := self._current_window_block_name(window)) in _ORDINARY_FURNACE_BLOCKS):
+                self._window_open_block_name = furnace_name
                 self._storage_block_replaced = False
                 # The native cursor description can precede the furnace contents.
                 self.inventory._set_cursor_window(window)
 
                 def observe_furnace(name):
-                    if name is not None and name != "minecraft:furnace":
+                    if name is not None and name not in _ORDINARY_FURNACE_BLOCKS:
                         self._storage_block_replaced = True
                         if self.inventory._cursor_window is window:
                             self.inventory._set_cursor_window(None)

@@ -193,9 +193,12 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
             or bot.protocol.number != 2225):
         raise RuntimeError("open a supported protocol 2225 inventory or container window before clicking")
     furnace = window.container_type == "FURNACE"
-    if furnace and (not chest_slot or slot != 1 or bot.game_mode != GameType.SURVIVAL
-                    or not containers._furnace_fuel_window_is_current(window)):
-        raise RuntimeError("clicking furnace fuel requires slot 1 of a current ordinary furnace in survival mode")
+    if furnace and (not chest_slot or slot not in (1, 2) or bot.game_mode != GameType.SURVIVAL
+                    or not containers._ordinary_furnace_window_is_current(window)):
+        raise RuntimeError("clicking a furnace requires slot 1 or 2 of a current ordinary furnace in survival mode")
+    furnace_result = furnace and slot == 2
+    if furnace_result and button != "left":
+        raise ValueError("clicking a furnace result requires a left click with an empty cursor")
     crafting = bot._recipes if crafting_slot else None
     if crafting_slot:
         if not (containers._is_personal_inventory_window(window) or containers._is_workbench_window(window)):
@@ -224,7 +227,7 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
                 and (not mode_sensitive or creative._game_mode_generation is mode_generation)
                 and (not chest or (
                     containers._layout_token is layout and containers._ordinary_chest_width(window) == width
-                )) and (not furnace or containers._furnace_fuel_window_is_current(window)))
+                )) and (not furnace or containers._ordinary_furnace_window_is_current(window)))
 
     if crafting_slot:
         peer_endpoint = _CraftingGridEndpoint(id(window), slot, personal=not workbench)
@@ -250,6 +253,8 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
 
     right = button == "right"
     take = not cursor.id
+    if furnace_result and not take:
+        raise ValueError("clicking a furnace result requires a left click with an empty cursor")
     peer_container = containers if chest_slot else None
     validate_at_write = None
     if armor_slot:

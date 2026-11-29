@@ -13,6 +13,7 @@ CURSOR = "CURSOR_CONTAINER"
 GRID = "CRAFTING_INPUT_CONTAINER"
 ARMOR = "ARMOR_CONTAINER"
 FUEL = "FURNACE_FUEL_CONTAINER"
+FURNACE_RESULT = "FURNACE_RESULT_CONTAINER"
 COAL = 304
 IRON_HELMET, GOLD_HELMET, IRON_CHEST, GOLD_CHEST = 346, 354, 347, 355
 
@@ -64,8 +65,8 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
     def address(part):
         return part.full_container_name.name.name, part.slot, int(part.net_id_variant or 0)
 
-    def open_furnace(self, *slots, window_type="FURNACE", width=3):
-        self.observe_block("minecraft:furnace")
+    def open_furnace(self, *slots, window_type="FURNACE", width=3, block="minecraft:furnace"):
+        self.observe_block(block)
         self.game_mode("SURVIVAL")
         self.open_window(window_type, *slots, width=width)
 
@@ -94,6 +95,140 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.bot.inventory_slots, main)
         self.assertEqual(len(self.outgoing()), 2)
 
+    async def test_click_lit_furnace_fuel_preserves_unrelated_smelting_reports(self):
+        self.open_furnace(self.stack(516, 5, 3), self.stack(COAL, 5, 4), self.stack(307, 1, 5),
+                          block="minecraft:lit_furnace")
+        self.cursor()
+        pending = self.hold_requests()
+        taking = self.start(self.bot.click_window_slot(1, area="container", button="right"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        action, = request.actions
+        self.assertEqual((action.amount, self.address(action.source), self.address(action.destination)),
+                         (3, (FUEL, 1, 4), (CURSOR, 0, 0)))
+        self.set_slot(2, 2, self.stack(307, 2, 5))
+        self.set_slot(2, 0, self.stack(516, 4, 3))
+        self.set_slot(2, 1, self.stack(COAL, 2, 4))
+        observed = self.bot.container_slots
+        self.reply(request, [(FUEL, 1, 2, 4), (CURSOR, 0, 3, 6)])
+        self.assertEqual((await taking).result.name, "SUCCESS")
+        for slot in range(3):
+            self.assertIs(self.bot.container_slots[slot], observed[slot])
+        self.assertEqual((self.bot._inventory._cursor_item.stack_size, self.bot._inventory._cursor_item.net_id_variant),
+                         (3, 6))
+        self.assertEqual(len(self.outgoing()), 1)
+
+    async def test_click_furnace_keeps_the_same_window_through_ignition_and_extinction(self):
+        self.open_furnace(self.stack(), self.stack(COAL, 5, 4))
+        self.cursor()
+        window = self.bot.open_window
+        pending = self.hold_requests()
+        click = self.bot.click_window_slot
+        taking = self.start(click(1, area="container", button="right"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        x, y, z = window.position
+        self.observe_block("minecraft:lit_furnace", (x + 1, y, z))
+        self.observe_block("minecraft:stone", (x + 1, y, z))
+        self.observe_block("minecraft:lit_furnace")
+        self.set_slot(2, 1, self.stack(COAL, 2, 4))
+        self.reply(request, [(FUEL, 1, 2, 4), (CURSOR, 0, 3, 6)])
+        self.assertEqual((await taking).result.name, "SUCCESS")
+        self.assertEqual(self.bot._inventory._cursor_item.stack_size, 3)
+        self.observe_block("minecraft:furnace")
+        self.assertIs(self.bot.open_window, window)
+        self.bot._session.item_registry = ItemRegistrySnapshot({COAL: "minecraft:coal"})
+        restoring = self.start(click(1, area="container"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        action, = request.actions
+        self.assertEqual((action.amount, self.address(action.source), self.address(action.destination)),
+                         (3, (CURSOR, 0, 6), (FUEL, 1, 4)))
+        self.set_slot(2, 1, self.stack(COAL, 5, 4))
+        self.reply(request, [(FUEL, 1, 5, 4), (CURSOR, 0, 0, None)])
+        self.assertEqual((await restoring).result.name, "SUCCESS")
+
+        self.observe_block("minecraft:stone")
+        self.observe_block("minecraft:lit_furnace")
+        self.cursor()
+        with self.assertRaises(RuntimeError):
+            await click(1, area="container", button="right")
+        self.assertEqual(len(self.outgoing()), 2)
+
+    async def test_click_furnace_result_takes_the_whole_stack_with_an_empty_cursor(self):
+        click = self.bot.click_window_slot
+        self.open_furnace(self.stack(516, 5, 3), self.stack(COAL, 5, 4), self.stack(307, 2, 5),
+                          block="minecraft:lit_furnace")
+        with self.assertRaisesRegex(RuntimeError, "observed cursor"):
+            await click(2, area="container")
+        self.cursor()
+        with self.assertRaisesRegex(ValueError, "left click with an empty cursor"):
+            await click(2, area="container", button="right")
+        for item in (307, ranges.PAPER):
+            self.cursor(item, 1, 7)
+            with self.assertRaisesRegex(ValueError, "left click with an empty cursor"):
+                await click(2, area="container")
+        self.assertEqual(self.outgoing(), [])
+
+        self.cursor()
+        pending = self.hold_requests()
+        taking = self.start(click(2, area="container"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        action, = request.actions
+        self.assertIsInstance(action, self.b.ItemStackRequestCereal.TakeActionData)
+        self.assertEqual((action.amount, self.address(action.source), self.address(action.destination)),
+                         (2, (FURNACE_RESULT, 2, 5), (CURSOR, 0, 0)))
+        self.set_slot(2, 2, self.stack())
+        result = self.bot.container_slots[2]
+        self.reply(request, [(FURNACE_RESULT, 2, 0, None), (CURSOR, 0, 2, 5)])
+        self.assertEqual((await taking).result.name, "SUCCESS")
+        self.assertIs(self.bot.container_slots[2], result)
+        self.assertEqual(self.bot._inventory._cursor_item.stack_size, 2)
+        self.cursor()
+        self.assertIsNone(await click(2, area="container"))
+        self.assertEqual(len(self.outgoing()), 1)
+
+    async def test_furnace_result_receipt_retires_stale_empty_cursor_when_smelting_adds_output(self):
+        click = self.bot.click_window_slot
+        pending = self.hold_requests()
+        for timing in ("complete", "late", "partial"):
+            with self.subTest(timing=timing):
+                self.open_furnace(self.stack(), self.stack(COAL, 5, 4), self.stack(307, 2, 5),
+                                  block="minecraft:lit_furnace")
+                self.cursor()
+                taking = self.start(click(2, area="container"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                action, = request.actions
+                self.assertEqual((action.amount, self.address(action.source), self.address(action.destination)),
+                                 (2, (FURNACE_RESULT, 2, 5), (CURSOR, 0, 0)))
+                if timing == "late":
+                    taking.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await taking
+
+                self.cursor()
+                self.set_slot(2, 2, self.stack(307, 1, 6))
+                produced = self.bot.container_slots[2]
+                rows = [(CURSOR, 0, 2, 5)]
+                if timing != "partial":
+                    rows.insert(0, (FURNACE_RESULT, 2, 1, 6))
+                self.reply(request, rows)
+                if timing != "late":
+                    self.assertEqual((await taking).result.name, "SUCCESS")
+                self.assertEqual((self.bot.last_cursor_observation.count, self.bot.last_cursor_observation.stack_net_id),
+                                 (2, 5))
+                self.assertIs(self.bot._containers._known_container_cursor_slot(2), produced)
+                sent = len(self.outgoing())
+                with self.assertRaisesRegex(RuntimeError, "observed cursor and slot"):
+                    await click(2, area="container", timeout=.04)
+                self.assertEqual(len(self.outgoing()), sent)
+
+                self.cursor()
+                retry = self.start(click(2, area="container"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                action, = request.actions
+                self.assertEqual((action.amount, self.address(action.source), self.address(action.destination)),
+                                 (1, (FURNACE_RESULT, 2, 6), (CURSOR, 0, 0)))
+                self.reply(request, [(FURNACE_RESULT, 2, 0, None), (CURSOR, 0, 1, 6)])
+                self.assertEqual((await retry).result.name, "SUCCESS")
+
     async def test_click_furnace_requires_complete_current_binding_and_cursor(self):
         click = self.bot.click_window_slot
         self.open_furnace(self.stack(), self.stack(COAL, 5, 3), width=2)
@@ -104,7 +239,7 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "observed cursor"):
             await click(1, area="container")
         self.cursor()
-        for slot, area in ((0, "container"), (2, "container"), (1, "inventory")):
+        for slot, area in ((0, "container"), (1, "inventory")):
             with self.subTest(slot=slot, area=area), self.assertRaises(RuntimeError):
                 await click(slot, area=area)
         with self.assertRaises(ValueError):
@@ -123,6 +258,11 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
             self.cursor()
             with self.assertRaises(RuntimeError):
                 await click(1, area="container")
+        self.open_furnace(self.stack(), self.stack(COAL, 5, 3), self.stack(307, 2, 5), block="minecraft:lit_smoker")
+        self.cursor()
+        for slot in (1, 2):
+            with self.assertRaises(RuntimeError):
+                await click(slot, area="container")
         self.open_furnace()
         self.cursor()
         self.assertIsNone(await click(1, area="container"))

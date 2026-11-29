@@ -235,15 +235,23 @@ chest, pass `area="container"` to click a chest slot. The chest layout and
 both participating slots need current server observations.
 
 In survival, use `await bot.click_window_slot(1, area="container")` for the
-fuel slot of an observed ordinary unlit furnace. The protocol 2225 window
-needs all three furnace slots and a cursor description received since it
-opened. With an empty cursor, left-click takes the full stack and right-click
-takes half rounded up. With an occupied cursor, left-click places up to the
-available capacity and right-click places one. With two occupied stacks,
+fuel slot of an observed ordinary furnace. The protocol 2225 window needs
+all three furnace slots and a cursor description received since it opened.
+The same window remains eligible when the observed furnace lights or goes
+out at its bound position. With an empty cursor, left-click takes the full
+stack and right-click takes half rounded up. With an occupied cursor,
+left-click places up to the available capacity and right-click places one.
+With two occupied stacks,
 the item and its metadata must match. An empty fuel slot with an empty
 cursor or a compatible full stack is a no-op. The server decides whether an
 item can be used as fuel. The matching verdict, including a rejection, is
 returned to the caller.
+
+Use `await bot.click_window_slot(2, area="container")` to left-click the result
+slot with an observed empty cursor. This takes the whole result stack or
+returns `None` if the result slot is already empty. Other result clicks and
+input-slot clicks are outside the supported gestures. The server determines
+any experience awarded for taking a result.
 
 In your own protocol 2225 survival inventory, use
 `await bot.click_window_slot(28, area="crafting")` to click the personal

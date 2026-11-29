@@ -1906,7 +1906,7 @@ class Inventory:
         b = self.packets.protocol.binding
         cereal = b.ItemStackRequestCereal
         loop = asyncio.get_running_loop()
-        furnace_fuel = containers is not None and window.container_type == "FURNACE" and index == 1
+        furnace_slot = containers is not None and window.container_type == "FURNACE" and index in (1, 2)
         if crafting is not None:
             peer_domains = ("CRAFTING_INPUT_CONTAINER",)
             peer_endpoint = _CraftingGridEndpoint(id(window), index, personal=window.container_type == "INVENTORY")
@@ -1922,7 +1922,7 @@ class Inventory:
             peer_endpoint = (None, index)
             known_peer = self._known_main_transfer_slot
         else:
-            peer_domains = ((containers._container_slot_name(window, index),) if furnace_fuel
+            peer_domains = ((containers._container_slot_name(window, index),) if furnace_slot
                             else ("LEVEL_ENTITY_CONTAINER",))
             peer_endpoint = containers._block_transfer_endpoint(index)
             known_peer = containers._known_container_cursor_slot
@@ -2025,24 +2025,24 @@ class Inventory:
                         write_peer(corrected)
                 return
             cursor_receipt = _exchange_receipt(response, (_CURSOR_CONTAINER,), 0)
+            if furnace_slot:
+                # Smelting can change the peer count independently. A receipt row can still disprove a re-report.
+                disproved = set()
+                for endpoint, old, receipt in zip(endpoints, originals, (cursor_receipt, peer_receipt), strict=True):
+                    if receipt is None or not observations.get(endpoint):
+                        continue
+                    net_id = receipt.item_stack_net_id
+                    count_and_id = int(receipt.amount), 0 if net_id is None else int(net_id.raw_id)
+                    if count_and_id != (old.count, old.net_id or 0):
+                        disproved.add(endpoint)
+                if disproved:
+                    current = (_stack_snapshot(observed_cursor), _stack_snapshot(observed_peer()))
+                    self._retire_disproved_cursor_observations(
+                        endpoints, originals, current, (None, None), disproved, crafting=crafting,
+                    )
             groups = response.containers or ()
             if (peer_receipt is None or cursor_receipt is None
                     or (strict and (len(groups) != 2 or any(len(group.slots) != 1 for group in groups)))):
-                if furnace_fuel:
-                    # A matching row can disprove a repeated pre-click report without confirming the transfer.
-                    disproved = set()
-                    for endpoint, old, receipt in zip(endpoints, originals, (cursor_receipt, peer_receipt), strict=True):
-                        if receipt is None or not observations.get(endpoint):
-                            continue
-                        net_id = receipt.item_stack_net_id
-                        count_and_id = int(receipt.amount), 0 if net_id is None else int(net_id.raw_id)
-                        if count_and_id != (old.count, old.net_id or 0):
-                            disproved.add(endpoint)
-                    if disproved:
-                        current = (_stack_snapshot(observed_cursor), _stack_snapshot(observed_peer()))
-                        self._retire_disproved_cursor_observations(
-                            endpoints, originals, current, (None, None), disproved, crafting=crafting,
-                        )
                 return
             peer_delta = int(peer_receipt.amount) - int(peer_item.stack_size)
             cursor_delta = int(cursor_receipt.amount) - int(cursor_item.stack_size)
@@ -2050,7 +2050,7 @@ class Inventory:
             if peer_delta + cursor_delta != 0 or not 0 < moved <= amount or (take and moved != amount):
                 return
             source_item = peer_item if take else cursor_item
-            if crafting is not None or armor or furnace_fuel:
+            if crafting is not None or armor or furnace_slot:
                 source_row, target_row = ((peer_receipt, cursor_receipt) if take else (cursor_receipt, peer_receipt))
                 target_item = cursor_item if take else peer_item
                 source_id = int(source_item.net_id_variant)
@@ -2076,9 +2076,9 @@ class Inventory:
                         and current[0] != originals[0] and observed_cursor is not None):
                     self._cursor_item = observed_cursor
                 return
-            if (crafting is None and not armor and not furnace_fuel) or cursor_endpoint not in observations:
+            if (crafting is None and not armor and not furnace_slot) or cursor_endpoint not in observations:
                 self._cursor_item = cursor_after
-            if (crafting is None and not armor and not furnace_fuel) or peer_endpoint not in observations:
+            if (crafting is None and not armor and not furnace_slot) or peer_endpoint not in observations:
                 write_peer(peer_after)
             if on_confirmed is not None:
                 on_confirmed(moved, _stack_snapshot(cursor_after))
