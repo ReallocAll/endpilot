@@ -551,6 +551,7 @@ class Bot:
         )
         # Capture the player state assembled later for this session.
         player_state: PlayerState | None = None
+        creative: CreativeInventory | None = None
         self._movement = Movement(
             session.packets, session.player_id,
             input_source=self._input_source, on_input_sent=self._on_input_sent, clock=session.clock,
@@ -558,7 +559,10 @@ class Bot:
             _gap_jump_allowed=lambda: player_state is not None and player_state._gap_jump_allowed(),
             _navigation_air_supply=lambda: None if player_state is None else player_state.air_supply,
         )
-        self._inventory = Inventory(session.packets, session.player_id)
+        self._inventory = Inventory(
+            session.packets, session.player_id,
+            game_mode_generation=lambda: None if creative is None else creative._game_mode_generation,
+        )
         for raw in session.inventory_packets:
             self._inventory._on_packet(raw)
         self._books = Books(self._inventory, session.item_names, identity.name, _xuid=xuid)
@@ -2531,13 +2535,14 @@ class Bot:
         return await _transfer_cursor(self, destination_slots, mode="return", area="container", timeout=timeout)
 
     async def click_window_slot(
-        self, slot: int, *, area: Literal["inventory", "container", "crafting"] = "inventory",
+        self, slot: int, *, area: Literal["inventory", "container", "crafting", "armor"] = "inventory",
         button: Literal["left", "right"] = "left", timeout: float = 15,
     ):
-        """Click an observed main inventory, ordinary chest or crafting input slot.
+        """Click an observed main inventory, ordinary chest, crafting input or armor slot.
 
         Crafting uses native slots 28–31 in a survival inventory window or
-        slots 32–40 at a workbench in survival.
+        slots 32–40 at a workbench in survival. Armor uses slots 0–3 (head,
+        chest, legs, feet) in a survival inventory window.
         Return the matching BDS item-stack verdict, or None for two empty slots
         or an observed compatible full stack. Each click submits at most one request.
         """

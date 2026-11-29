@@ -12,6 +12,7 @@ from ._stack_limits_2225 import STACK_LIMITS
 from .compression import PacketConnection
 from .inventory import (
     _ARMOR_SLOT_NAMES, _DAMAGE_OFFHAND_SLOT, _CraftingGridEndpoint, _correct_observed_item, _exchange_receipt,
+    _normal_armor_fits_slot,
     _response_item, _stack_snapshot, _valid_transfer_stack,
 )
 from .item_user_data import read_item_user_data
@@ -25,7 +26,6 @@ _OFFHAND, _OFFHAND_REQUEST_SLOT = _DAMAGE_OFFHAND_SLOT[0], 1
 # Plain protocol 2225 descriptors from the creative catalog. Shields include eight extra zero bytes.
 _OFFHAND_CATALOG_USER_DATA = {"minecraft:shield": bytes(18), "minecraft:arrow": bytes(10)}
 _IRON_ARMOR_ITEMS = ("minecraft:iron_helmet", "minecraft:iron_chestplate", "minecraft:iron_leggings", "minecraft:iron_boots")
-_ARMOR_SUFFIXES = ("_helmet", "_chestplate", "_leggings", "_boots")
 
 
 @dataclass(frozen=True, slots=True)
@@ -488,8 +488,8 @@ class CreativeInventory:
         modern = self._packets.protocol.number == 2225
         name = item.name
         if modern:
-            supported = (name in ARMOR_VALUES and self._item_names.get(item.item_id) == name
-                         and (name.endswith(_ARMOR_SUFFIXES[slot]) or (slot == 1 and name == "minecraft:elytra")))
+            supported = (self._item_names.get(item.item_id) == name
+                         and (_normal_armor_fits_slot(name, slot) or (slot == 1 and name == "minecraft:elytra")))
         else:
             supported = name == _IRON_ARMOR_ITEMS[slot]
         if not supported:

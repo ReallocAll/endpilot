@@ -244,13 +244,21 @@ obtain current grid and cursor descriptions, including after closing and
 reopening a workbench. These clicks move ingredients between the selected
 input cell and the cursor.
 
+Use `await bot.click_window_slot(0, area="armor")` in your own open protocol
+2225 survival inventory. Slots `0`, `1`, `2` and `3` select head, chest, legs
+and feet. The armor slot and cursor need current server descriptions in the
+same window. Either button takes or places one piece of ordinary armor.
+Clicking an occupied slot with a different armor item for the same body slot
+swaps the two items. A piece for another body slot fails before sending a
+request. Refresh the personal inventory to get current descriptions.
+
 An empty cursor picks up the entire stack with a left-click, or half rounded
 up with a right-click. An occupied cursor left-click fills a compatible slot
 up to its stack limit, or places the entire stack in an empty slot. A
 right-click places one item. Both buttons swap entire incompatible stacks
 when the item types differ or when two otherwise identical name-only
 descriptions have different custom names in the main inventory or ordinary
-chests. In a crafting grid, exchange requires different item
+chests. In a crafting grid or armor slot, exchange requires different item
 IDs. Compatible stacks have matching
 item IDs, auxiliary values, block runtime IDs and serialized item data.
 

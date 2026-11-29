@@ -17,7 +17,8 @@ from .containers import (
     _SHULKER_CONTAINER, _same_slot, _storage_window_domain,
 )
 from .inventory import (
-    HeldItemStack, _CraftingGridEndpoint, _InventoryMoveNotSubmitted, _stack_snapshot, _valid_transfer_stack,
+    HeldItemStack, _CraftingGridEndpoint, _DAMAGE_ARMOR_SLOTS, _InventoryMoveNotSubmitted, _normal_armor_fits_slot,
+    _stack_snapshot, _valid_transfer_stack,
 )
 from .item_user_data import _read_name_only_item_data
 from .recipes import _PERSONAL_GRID_SLOTS, _WORKBENCH_GRID_SLOTS
@@ -166,18 +167,21 @@ def _receipt_stack(stack: HeldItemStack, slot) -> HeldItemStack:
 
 
 async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, timeout: float):
-    if area not in ("inventory", "container", "crafting"):
-        raise ValueError("area must be 'inventory', 'container' or 'crafting'")
+    if area not in ("inventory", "container", "crafting", "armor"):
+        raise ValueError("area must be 'inventory', 'container', 'crafting' or 'armor'")
     if button not in ("left", "right"):
         raise ValueError("button must be 'left' or 'right'")
     if not isfinite(timeout) or timeout < 0:
         raise ValueError("timeout must be finite and nonnegative")
     chest_slot = area == "container"
     crafting_slot = area == "crafting"
+    armor_slot = area == "armor"
     inventory, window, containers = bot._inventory, bot.open_window, bot._containers
     workbench = window is not None and window.container_type == "WORKBENCH"
     if crafting_slot:
         slots = _WORKBENCH_GRID_SLOTS if workbench else _PERSONAL_GRID_SLOTS
+    elif armor_slot:
+        slots = range(len(_DAMAGE_ARMOR_SLOTS))
     else:
         slots = range(_DOUBLE_CHEST_SIZE if chest_slot else _PLAYER_SIZE)
     if type(slot) is not int or slot not in slots:
@@ -194,6 +198,10 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
             raise RuntimeError("open the personal inventory or a workbench before clicking a crafting slot")
         if bot.game_mode != GameType.SURVIVAL:
             raise RuntimeError("clicking a crafting grid requires survival mode")
+    if armor_slot:
+        if not containers._is_personal_inventory_window(window) or bot.game_mode != GameType.SURVIVAL:
+            raise RuntimeError("clicking armor requires an open personal inventory in survival mode")
+    if crafting_slot or armor_slot:
         creative = bot._creative
         mode_generation = creative._game_mode_generation
     chest = window.container_type == "CONTAINER"
@@ -208,7 +216,7 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
 
     def window_is_current():
         return (inventory._cursor_window is window
-                and (not crafting_slot or creative._game_mode_generation is mode_generation)
+                and (not (crafting_slot or armor_slot) or creative._game_mode_generation is mode_generation)
                 and (not chest or (
                     containers._layout_token is layout and containers._ordinary_chest_width(window) == width
                 )))
@@ -216,6 +224,9 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
     if crafting_slot:
         peer_endpoint = _CraftingGridEndpoint(id(window), slot, personal=not workbench)
         peer = crafting._known_grid_slot(window, slot)
+    elif armor_slot:
+        peer_endpoint = _DAMAGE_ARMOR_SLOTS[slot]
+        peer = inventory._known_armor_transfer_slot(slot)
     elif chest_slot:
         peer_endpoint = containers._block_transfer_endpoint(slot)
         peer = containers._known_container_cursor_slot(slot)
@@ -236,6 +247,25 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
     take = not cursor.id
     peer_container = containers if chest_slot else None
     validate_at_write = None
+    if armor_slot:
+        occupied = tuple(item for item in (cursor, peer) if item.id)
+
+        def armor_names():
+            registry = bot.item_registry
+            return tuple(None if registry is None else registry.name_for_id(item.id) for item in occupied)
+
+        names = armor_names()
+        if any(item.stack_size != 1 or not _normal_armor_fits_slot(name, slot)
+               for item, name in zip(occupied, names, strict=True)):
+            raise ValueError("clicking armor requires single pieces of ordinary armor matching the selected slot")
+
+        def check_armor_names():
+            if armor_names() != names:
+                raise _InventoryMoveNotSubmitted("armor item registry changed before click submission")
+
+        validate_at_write = check_armor_names
+        if cursor.id == peer.id and _merge_key(cursor) == _merge_key(peer):
+            return None
     if take:
         if not peer.id:
             return None
@@ -247,7 +277,7 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
         if source_key != target_key:
             same_item = cursor.id == peer.id
             if same_item:
-                if crafting_slot:
+                if crafting_slot or armor_slot:
                     raise RuntimeError("cannot determine click compatibility for these item descriptions")
                 source_name = _read_name_only_item_data(source_key[-1])
                 target_name = _read_name_only_item_data(target_key[-1])
@@ -256,7 +286,7 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
                     raise RuntimeError("cannot determine click compatibility for these item descriptions")
             return await inventory._swap_cursor_with_slot(
                 window, slot, timeout=timeout, containers=peer_container, crafting=crafting, window_check=window_is_current,
-                deadline=deadline, allow_same_item=same_item,
+                armor=armor_slot, deadline=deadline, allow_same_item=same_item, validate_at_write=validate_at_write,
             )
 
         def merge_amount():
@@ -278,8 +308,8 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
 
     return await inventory._move_cursor_step(
         window, slot, amount, take=take, peer_item=peer, cursor_item=cursor, timeout=timeout,
-        window_is_current=window_is_current, containers=peer_container, crafting=crafting, deadline=deadline, strict=True,
-        validate_at_write=validate_at_write,
+        window_is_current=window_is_current, containers=peer_container, crafting=crafting, armor=armor_slot,
+        deadline=deadline, strict=True, validate_at_write=validate_at_write,
     )
 
 

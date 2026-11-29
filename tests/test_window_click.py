@@ -10,6 +10,8 @@ import test_range_transfer as ranges
 
 CURSOR = "CURSOR_CONTAINER"
 GRID = "CRAFTING_INPUT_CONTAINER"
+ARMOR = "ARMOR_CONTAINER"
+IRON_HELMET, GOLD_HELMET, IRON_CHEST, GOLD_CHEST = 346, 354, 347, 355
 
 
 def named(name, *, suffix=bytes(10)):
@@ -45,6 +47,15 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
 
     def grid_item(self, slot):
         return self.bot._recipes._grid_slot(self.bot.open_window, slot)
+
+    def armor(self, slot, *values, **kwargs):
+        self.set_slot(self.b.ContainerID.ARMOR, slot, self.stack(*values, **kwargs))
+
+    def armor_registry(self, *, chest="minecraft:iron_chestplate"):
+        self.emit(self.b.ItemRegistryPacket(items=[self.b.ItemData(id=key, name=name) for key, name in (
+            (IRON_HELMET, "minecraft:iron_helmet"), (GOLD_HELMET, "minecraft:golden_helmet"), (IRON_CHEST, chest),
+            (GOLD_CHEST, "minecraft:golden_chestplate"),
+        )]))
 
     @staticmethod
     def address(part):
@@ -202,7 +213,7 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_click_validates_arguments_and_supported_layouts_before_writing(self):
         click = self.bot.click_window_slot
-        for slot, options in ((True, {}), (-1, {}), (36, {}), (54, {"area": "container"}), (0, {"area": "armor"}),
+        for slot, options in ((True, {}), (-1, {}), (36, {}), (54, {"area": "container"}), (0, {"area": "offhand"}),
                               (0, {"button": "middle"}), (0, {"timeout": float("nan")})):
             with self.assertRaises(ValueError):
                 await click(slot, **options)
@@ -1026,6 +1037,337 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIs(self.bot._inventory._cursor_item, current)
                     blocked = await self.bot.place_one_from_cursor(slot, destination_area=area)
                     self.assertEqual((blocked.stop_reason, len(self.outgoing())), ("unobserved", before))
+
+    async def test_armor_click_requires_a_current_survival_slot_and_matching_equipment(self):
+        self.addCleanup(self.stream.subscribe_raw(self.bot._session._on_item_registry))
+        self.armor_registry()
+        self.game_mode("SURVIVAL")
+        self.armor(0, IRON_HELMET, 1, 41)
+        self.open_window("WORKBENCH", width=None)
+        self.cursor()
+        with self.assertRaisesRegex(RuntimeError, "open personal inventory"):
+            await self.bot.click_window_slot(0, area="armor")
+        self.open_window("INVENTORY", width=None)
+        self.cursor()
+        self.player_slot(0, self.stack(ranges.PAPER, 5, 27))
+        with self.assertRaisesRegex(RuntimeError, "observed cursor and slot"):
+            await self.bot.click_window_slot(0, area="armor")
+        self.armor(0)
+        self.armor(4)
+        self.assertIsNone(await self.bot.click_window_slot(0, area="armor"))
+        for slot in (True, -1, 4):
+            with self.subTest(slot=slot), self.assertRaisesRegex(ValueError, "0..3"):
+                await self.bot.click_window_slot(slot, area="armor")
+
+        for item, count, slot, custom in (
+            (IRON_CHEST, 1, 0, None), (IRON_HELMET, 2, 0, None),
+            (IRON_CHEST, 1, 1, "custom:iron_chestplate"), (IRON_CHEST, 1, 1, "minecraft:elytra"),
+        ):
+            with self.subTest(item=item, count=count, custom=custom):
+                self.armor(slot)
+                self.armor_registry(chest=custom or "minecraft:iron_chestplate")
+                self.cursor(item, count, 51)
+                with self.assertRaisesRegex(ValueError, "matching the selected slot"):
+                    await self.bot.click_window_slot(slot, area="armor")
+        self.armor(0, IRON_HELMET, 1, 41)
+        self.cursor(IRON_HELMET, 1, 51)
+        self.assertIsNone(await self.bot.click_window_slot(0, area="armor"))
+        self.cursor(IRON_HELMET, 1, 51, user_data=named("distinct"))
+        with self.assertRaisesRegex(RuntimeError, "compatibility"):
+            await self.bot.click_window_slot(0, area="armor")
+        self.game_mode("CREATIVE")
+        with self.assertRaisesRegex(RuntimeError, "survival mode"):
+            await self.bot.click_window_slot(0, area="armor")
+        self.assertEqual(self.outgoing(), [])
+        self.assertEqual(self.bot.inventory_slots[0].id, ranges.PAPER)
+
+    async def test_armor_click_confirms_a_whole_move_and_preserves_authoritative_reports(self):
+        self.addCleanup(self.stream.subscribe_raw(self.bot._session._on_item_registry))
+        self.armor_registry()
+        self.game_mode("SURVIVAL")
+        self.open_window("INVENTORY", width=None)
+        pending = self.hold_requests()
+        data = named("survival helmet")
+        self.cursor()
+        self.armor(0, IRON_HELMET, 1, 41, user_data=data)
+        taking = self.start(self.bot.click_window_slot(0, area="armor", button="right"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        action, = request.actions
+        self.assertEqual((type(action).__name__, action.amount), ("TakeActionData", 1))
+        self.assertEqual((self.address(action.source), self.address(action.destination)), ((ARMOR, 0, 41), (CURSOR, 0, 0)))
+        self.armor(0)
+        new_armor = self.bot._inventory.armor_slots[0]
+        self.reply(request, [(ARMOR, 0, 0, None), (CURSOR, 0, 1, 41)])
+        self.assertEqual((await taking).result.name, "SUCCESS")
+        self.assertIs(self.bot._inventory.armor_slots[0], new_armor)
+        self.assertEqual(self.bot._inventory._cursor_item.user_data_buffer, data)
+
+        placing = self.start(self.bot.click_window_slot(0, area="armor"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.reply(request, verdict="CANNOT_PLACE_ITEM")
+        self.assertEqual((await placing).result.name, "CANNOT_PLACE_ITEM")
+        self.cursor(IRON_HELMET, 1, 41, user_data=data)
+        with self.assertRaisesRegex(RuntimeError, "observed cursor and slot"):
+            await self.bot.click_window_slot(0, area="armor")
+
+        self.armor(0, GOLD_HELMET, 1, 42)
+        swapping = self.start(self.bot.click_window_slot(0, area="armor", button="right"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.armor(0, GOLD_HELMET, 1, 57, user_data=named("new observation"))
+        new_armor = self.bot._inventory.armor_slots[0]
+        self.reply(request, [(CURSOR, 0, 1, 42), (ARMOR, 0, 1, 41)])
+        self.assertEqual((await swapping).result.name, "SUCCESS")
+        self.assertIs(self.bot._inventory.armor_slots[0], new_armor)
+        self.assertIsNone(self.bot._inventory._cursor_item)
+
+    async def test_armor_click_rechecks_registry_slots_window_and_mode_at_write(self):
+        self.addCleanup(self.stream.subscribe_raw(self.bot._session._on_item_registry))
+        for change in ("registry", "peer", "window", "mode"):
+            with self.subTest(change=change):
+                self.game_mode("SURVIVAL")
+                self.open_window("INVENTORY", width=None)
+                self.armor_registry()
+                self.cursor(IRON_CHEST, 1, 51)
+                # Distinct valid chestplates make this branch exercise the Swap write gate.
+                if change == "peer":
+                    self.armor(1, GOLD_CHEST, 1, 41)
+                else:
+                    self.armor(1)
+                send = self.stream.send
+                started, release = asyncio.Event(), asyncio.Event()
+
+                async def defer(packet, **kwargs):
+                    started.set()
+                    await release.wait()
+                    await send(packet, **kwargs)
+
+                with patch.object(self.stream, "send", defer):
+                    clicking = self.start(self.bot.click_window_slot(1, area="armor"))
+                    await asyncio.wait_for(started.wait(), 1)
+                    if change == "registry":
+                        self.armor_registry(chest="custom:iron_chestplate")
+                    elif change == "peer":
+                        self.armor(1, GOLD_CHEST, 1, 57)
+                    elif change == "window":
+                        self.open_window("INVENTORY", width=None)
+                        self.cursor(IRON_CHEST, 1, 51)
+                        self.armor(1)
+                    else:
+                        self.game_mode("CREATIVE")
+                        self.game_mode("SURVIVAL")
+                    release.set()
+                    with self.assertRaisesRegex(RuntimeError, "registry|window|slots changed"):
+                        await clicking
+                self.assertEqual(self.outgoing(), [])
+                self.assertEqual(self.bot._inventory._cursor_item.net_id_variant, 51)
+
+    async def test_armor_click_does_not_use_partial_or_mismatched_success(self):
+        self.addCleanup(self.stream.subscribe_raw(self.bot._session._on_item_registry))
+        self.armor_registry()
+        self.game_mode("SURVIVAL")
+        self.open_window("INVENTORY", width=None)
+        pending = self.hold_requests()
+        for armor_result in (None, (ARMOR, 0, 1, 42), (ranges.PLAYER, 0, 1, 41)):
+            with self.subTest(armor_result=armor_result):
+                self.armor(0)
+                self.cursor(IRON_HELMET, 1, 41)
+                self.player_slot(0, self.stack(ranges.PAPER, 5, 57))
+                clicking = self.start(self.bot.click_window_slot(0, area="armor"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                corrections = [(CURSOR, 0, 0, None)]
+                if armor_result is not None:
+                    corrections.append(armor_result)
+                self.reply(request, corrections)
+                self.assertEqual((await clicking).result.name, "SUCCESS")
+                self.assertIsNone(self.bot._inventory._cursor_item)
+                self.assertEqual(self.bot.armor_slots[0].id, 0)
+                self.assertEqual(self.bot.inventory_slots[0].id, ranges.PAPER)
+                self.cursor(IRON_HELMET, 1, 41)
+                with self.assertRaisesRegex(RuntimeError, "observed cursor and slot"):
+                    await self.bot.click_window_slot(0, area="armor")
+
+    async def test_late_armor_click_uses_physical_slot_ownership_and_window_generation(self):
+        self.addCleanup(self.stream.subscribe_raw(self.bot._session._on_item_registry))
+        self.armor_registry()
+        self.game_mode("SURVIVAL")
+        pending = self.hold_requests()
+        for reopen in (False, True):
+            with self.subTest(reopen=reopen):
+                self.open_window("INVENTORY", width=None)
+                self.armor(0)
+                self.cursor(IRON_HELMET, 1, 41)
+                clicking = self.start(self.bot.click_window_slot(0, area="armor"))
+                request = await asyncio.wait_for(pending.get(), 1)
+                clicking.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await clicking
+                self.player_slot(0, self.stack(GOLD_HELMET, 1, 42))
+                if reopen:
+                    self.open_window("INVENTORY", width=None)
+                self.armor(0)
+                self.cursor(IRON_HELMET, 1, 41)
+                with self.assertRaisesRegex(RuntimeError, "unsettled"):
+                    await self.bot.click_window_slot(0, area="armor")
+                with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                    await self.bot.equip_armor(0, 0)
+                self.reply(request, [(CURSOR, 0, 0, None), (ARMOR, 0, 1, 41)])
+                if reopen:
+                    self.assertEqual(self.bot._inventory._cursor_item.net_id_variant, 41)
+                    self.assertEqual(self.bot._inventory.armor_slots[0].id, 0)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "observed cursor and slot"):
+                        await self.bot.click_window_slot(0, area="armor")
+        self.assertEqual(len(self.outgoing()), 2)
+
+    async def test_armor_click_needs_evidence_after_an_ordinary_armor_request(self):
+        self.addCleanup(self.stream.subscribe_raw(self.bot._session._on_item_registry))
+        self.armor_registry()
+        self.game_mode("SURVIVAL")
+        self.open_window("INVENTORY", width=None)
+        self.player_slot(9, self.stack(IRON_HELMET, 1, 41))
+        self.cursor(GOLD_HELMET, 1, 51)
+        pending = self.hold_requests()
+        self.armor(0)
+        equipping = self.start(self.bot.equip_armor(9, 0))
+        request = await asyncio.wait_for(pending.get(), 1)
+        with self.assertRaisesRegex(RuntimeError, "unsettled"):
+            await self.bot.click_window_slot(0, area="armor")
+        self.reply(request)
+        self.assertEqual((await equipping).result.name, "SUCCESS")
+        with self.assertRaisesRegex(RuntimeError, "observed cursor and slot"):
+            await self.bot.click_window_slot(0, area="armor")
+        self.assertEqual(len(self.outgoing()), 1)
+
+    async def ordinary_armor_receipt_revokes_prewrite_armor(self, *, equip):
+        self.addCleanup(self.stream.subscribe_raw(self.bot._session._on_item_registry))
+        self.armor_registry()
+        self.game_mode("SURVIVAL")
+        pending = self.hold_requests()
+        self.open_window("INVENTORY", width=None)
+        original = () if equip else (IRON_HELMET, 1, 41)
+        cursor = (GOLD_HELMET, 1, 51) if equip else ()
+        self.armor(0, *original)
+        self.armor(1)
+        self.cursor(*cursor)
+        self.player_slot(9, self.stack(IRON_HELMET, 1, 41) if equip else self.stack())
+        operation = self.bot.equip_armor(9, 0, timeout=1) if equip else self.bot.unequip_armor(0, 9, timeout=1)
+        old = self.start(operation)
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.armor(0, *original)
+        self.reply(request, [(ranges.PLAYER, 9, 0, None) if equip else (ranges.PLAYER, 9, 1, 41)])
+        self.assertEqual((await old).result.name, "SUCCESS")
+
+        sent = len(self.outgoing())
+        try:
+            with self.assertRaisesRegex(RuntimeError, "observed cursor and slot"):
+                await self.bot.click_window_slot(0, area="armor", timeout=0.05)
+        except TimeoutError:
+            leaked, = self.outgoing()[sent:]
+            action, = leaked.actions
+            self.fail(f"stale armor reached the wire: {self.address(action.source)} -> {self.address(action.destination)}")
+        self.assertEqual(len(self.outgoing()), sent)
+        self.player_slot(10, self.stack(GOLD_HELMET, 1, 61))
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+            await self.bot.equip_armor(10, 0)
+        self.assertEqual(len(self.outgoing()), sent)
+        self.cursor()
+        self.assertIsNone(await self.bot.click_window_slot(1, area="armor"))
+
+        write_complete = asyncio.Event()
+        send = self.stream.send
+
+        async def observe_refresh(packet, **kwargs):
+            await send(packet, **kwargs)
+            if isinstance(packet, self.b.InventoryTransactionPacket):
+                self.assertIsInstance(packet.variant_transaction, self.b.InventoryMismatchData)
+                write_complete.set()
+
+        with patch.object(self.stream, "send", observe_refresh):
+            refreshing = self.start(self.bot.refresh_personal_inventory())
+            await asyncio.wait_for(write_complete.wait(), 1)
+            main = self.bot.inventory_slots
+            self.content(*(main[index] if index in main else self.stack() for index in range(36)),
+                         width=36, inventory_id=self.b.ContainerID.INVENTORY, name=ranges.PLAYER)
+            self.content(self.stack(IRON_HELMET, 1, 57), width=5, inventory_id=self.b.ContainerID.ARMOR, name=ARMOR)
+            self.content(width=1, inventory_id=self.b.ContainerID.PLAYER_ONLY_UI, name=CURSOR)
+            await refreshing
+        clicking = self.start(self.bot.click_window_slot(0, area="armor"))
+        retry = await asyncio.wait_for(pending.get(), 1)
+        action, = retry.actions
+        self.assertEqual(self.address(action.source), (ARMOR, 0, 57))
+        self.reply(retry, [(ARMOR, 0, 0, None), (CURSOR, 0, 1, 57)])
+        self.assertEqual((await clicking).result.name, "SUCCESS")
+
+    async def test_equip_receipt_revokes_reobserved_empty_armor(self):
+        await self.ordinary_armor_receipt_revokes_prewrite_armor(equip=True)
+
+    async def test_unequip_receipt_revokes_reobserved_old_armor(self):
+        await self.ordinary_armor_receipt_revokes_prewrite_armor(equip=False)
+
+    async def test_abandoned_ordinary_armor_request_keeps_newer_authority(self):
+        self.addCleanup(self.stream.subscribe_raw(self.bot._session._on_item_registry))
+        self.armor_registry()
+        pending = self.hold_requests()
+        for scenario in ("stale", "armor_changed", "window_changed", "mode_changed", "different_inventory_net_id"):
+            with self.subTest(scenario=scenario):
+                self.game_mode("SURVIVAL")
+                self.open_window("INVENTORY", width=None)
+                self.armor(0, IRON_HELMET, 1, 41)
+                self.cursor()
+                self.player_slot(9, self.stack())
+                old = self.start(self.bot.unequip_armor(0, 9))
+                request = await asyncio.wait_for(pending.get(), 1)
+                old.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await old
+
+                if scenario == "window_changed":
+                    self.open_window("INVENTORY", width=None)
+                    self.cursor()
+                if scenario == "mode_changed":
+                    self.game_mode("CREATIVE")
+                    self.game_mode("SURVIVAL")
+                net_id = 57 if scenario == "armor_changed" else 41
+                self.armor(0, IRON_HELMET, 1, net_id)
+                with self.assertRaisesRegex(RuntimeError, "unsettled"):
+                    await self.bot.click_window_slot(0, area="armor")
+                main_id = 61 if scenario == "different_inventory_net_id" else 41
+                corrections = [(ranges.PLAYER, 9, 1, main_id)]
+                if scenario == "armor_changed":
+                    corrections.append((ARMOR, 0, 0, None))
+                self.reply(request, corrections)
+
+                if scenario == "stale":
+                    with self.assertRaisesRegex(RuntimeError, "observed cursor and slot"):
+                        await self.bot.click_window_slot(0, area="armor")
+                    continue
+
+                click = self.start(self.bot.click_window_slot(0, area="armor"))
+                retry = await asyncio.wait_for(pending.get(), 1)
+                action, = retry.actions
+                self.assertEqual(self.address(action.source), (ARMOR, 0, net_id))
+                self.reply(retry, [(ARMOR, 0, 0, None), (CURSOR, 0, 1, net_id)])
+                self.assertEqual((await click).result.name, "SUCCESS")
+
+    async def test_automatic_unequip_partial_receipt_revokes_prewrite_armor(self):
+        self.addCleanup(self.stream.subscribe_raw(self.bot._session._on_item_registry))
+        self.armor_registry()
+        self.game_mode("SURVIVAL")
+        self.open_window("INVENTORY", width=None)
+        self.armor(0, IRON_HELMET, 1, 41)
+        self.cursor()
+        self.player_slot(9, self.stack())
+        pending = self.hold_requests()
+        unequipping = self.start(self.bot.unequip_armor(0))
+        request = await asyncio.wait_for(pending.get(), 1)
+        action, = request.actions
+        self.assertEqual(self.address(action.destination), (ranges.PLAYER, 9, 0))
+        self.armor(0, IRON_HELMET, 1, 41)
+        self.reply(request, [(ranges.PLAYER, 9, 1, 41)])
+        self.assertEqual((await unequipping).result.name, "SUCCESS")
+        with self.assertRaisesRegex(RuntimeError, "observed cursor and slot"):
+            await self.bot.click_window_slot(0, area="armor")
+        self.assertEqual(len(self.outgoing()), 1)
 
     async def test_cursor_transport_failure_before_the_write_does_not_retain_the_slots(self):
         self.open_window("INVENTORY", width=None)

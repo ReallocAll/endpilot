@@ -7,6 +7,8 @@ from itertools import count
 from math import isfinite
 from typing import Literal
 
+from ._armor_values_2225 import ARMOR_VALUES
+
 
 @dataclass(frozen=True, slots=True)
 class HeldItemStack:
@@ -66,9 +68,15 @@ def _stack_snapshot(item) -> HeldItemStack | None:
 _MAIN_INVENTORY_SIZE = 36
 _PLAYER_CONTAINERS = ("COMBINED_HOTBAR_AND_INVENTORY_CONTAINER", "INVENTORY_CONTAINER", "HOTBAR_CONTAINER")
 _CURSOR_CONTAINER = "CURSOR_CONTAINER"
+_ARMOR_CONTAINER = "ARMOR_CONTAINER"
 _ARMOR_SLOT_NAMES = ("head", "chest", "legs", "feet")
-_DAMAGE_ARMOR_SLOTS = tuple(("ARMOR_CONTAINER", slot) for slot in range(len(_ARMOR_SLOT_NAMES)))
+_ARMOR_SUFFIXES = ("_helmet", "_chestplate", "_leggings", "_boots")
+_DAMAGE_ARMOR_SLOTS = tuple((_ARMOR_CONTAINER, slot) for slot in range(len(_ARMOR_SLOT_NAMES)))
 _DAMAGE_OFFHAND_SLOT = ("OFFHAND_CONTAINER", 0)
+
+
+def _normal_armor_fits_slot(name: str | None, slot: int) -> bool:
+    return name in ARMOR_VALUES and name.endswith(_ARMOR_SUFFIXES[slot])
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,14 +224,16 @@ def _exchange_receipt(response, names, index, *, required_name=None):
 
 
 class Inventory:
-    def __init__(self, packets, player_id: int):
+    def __init__(self, packets, player_id: int, *, game_mode_generation: Callable[[], object] | None = None):
         self.packets = packets
         self.player_id = int(player_id)
+        self._game_mode_generation = game_mode_generation or (lambda: None)
         self._slots = {}
         self._drop_origins = {}
         self._drop_key_counts: dict[int, int] = {}
         self._drop_key_lock = asyncio.Lock()
         self._armor_slots = {}
+        self._window_armor_slots: dict[int, tuple[HeldItemStack, object]] = {}
         self._offhand_slot = None  # None means the server has not described this slot.
         self._last_cursor_observation: CursorObservation | None = None
         self._cursor_window: object | None = None
@@ -275,7 +285,20 @@ class Inventory:
         else:
             self._armor_slots[slot] = item
         if 0 <= slot < len(_DAMAGE_ARMOR_SLOTS):
-            self._record_damage_descriptor(_DAMAGE_ARMOR_SLOTS[slot], item, received=received)
+            endpoint = _DAMAGE_ARMOR_SLOTS[slot]
+            if received:
+                self._observe_armor_slot(endpoint, item)
+            else:
+                self._record_damage_descriptor(endpoint, item, received=False)
+
+    def _observe_armor_slot(self, endpoint, item):
+        self._record_damage_descriptor(endpoint, item, received=True)
+        index = endpoint[1]
+        if self._cursor_window is not None and _valid_transfer_stack(item):
+            self._window_armor_slots[index] = (_stack_snapshot(item), self._game_mode_generation())
+        else:
+            self._window_armor_slots.pop(index, None)
+        self._observe_transfer_slot(endpoint, item)
 
     def _set_offhand_slot(self, item, *, received=False):
         self._offhand_slot = item
@@ -315,6 +338,7 @@ class Inventory:
                 self._fail_request(refresh, error)
         self._cursor_window = window
         self._cursor_item = None
+        self._window_armor_slots.clear()
 
     async def _refresh_personal_inventory(self, window, *, timeout: float, grid_slots=(), read_grid_slot=None) -> None:
         if not isfinite(timeout) or timeout < 0:
@@ -499,9 +523,7 @@ class Inventory:
             if inventory_id == int(b.ContainerID.ARMOR):
                 self._armor_slots = dict(enumerate(packet.slots))
                 for endpoint in _DAMAGE_ARMOR_SLOTS:
-                    item = self._armor_slots.get(endpoint[1])
-                    self._record_damage_descriptor(endpoint, item, received=True)
-                    self._observe_transfer_slot(endpoint, item)
+                    self._observe_armor_slot(endpoint, self._armor_slots.get(endpoint[1]))
                 return
             if inventory_id == int(b.ContainerID.OFFHAND):
                 self._set_offhand_slot(packet.slots[0] if packet.slots else None, received=True)
@@ -545,7 +567,6 @@ class Inventory:
             elif inventory_id == int(b.ContainerID.ARMOR):
                 slot = int(packet.slot)
                 self._set_armor_slot(slot, packet.item, received=True)
-                self._observe_transfer_slot(("ARMOR_CONTAINER", slot), packet.item)
             elif inventory_id == int(b.ContainerID.OFFHAND) and int(packet.slot) == 0:
                 self._set_offhand_slot(packet.item, received=True)
         elif raw.packet_id == b.MobEquipmentPacket.ID:
@@ -579,7 +600,6 @@ class Inventory:
                 elif inventory_id == int(b.ContainerID.ARMOR):
                     slot = int(action.slot)
                     self._set_armor_slot(slot, action.to_item_descriptor, received=True)
-                    self._observe_transfer_slot(("ARMOR_CONTAINER", slot), action.to_item_descriptor)
                 elif inventory_id == int(b.ContainerID.OFFHAND) and int(action.slot) == 0:
                     self._set_offhand_slot(action.to_item_descriptor, received=True)
             self._notify_held_item()
@@ -895,6 +915,10 @@ class Inventory:
                 if reply.done():
                     raise RuntimeError("item-stack request ended before submission")
                 _at_write()
+            if armor_endpoints and not _range_step:
+                # Other armor operations can accept receipts without describing the armor endpoint.
+                for _, index in armor_endpoints:
+                    self._window_armor_slots.pop(index, None)
             self._mark_range_overlap(endpoints, except_request=pending)
             pending.submitted = True
 
@@ -1087,6 +1111,35 @@ class Inventory:
         if any(pending.automatic_unequip for pending in self._requests_for_endpoints(endpoints)):
             raise RuntimeError("an armor transfer slot has an automatic unequip request in flight")
 
+    def _watch_ordinary_armor_slot(self, armor_slot, armor_before, main_slot, main_after):
+        window = self._cursor_window
+        mode = self._game_mode_generation()
+        original = _stack_snapshot(armor_before)
+
+        def same_scope():
+            return self._cursor_window is window and self._game_mode_generation() is mode
+
+        def keep_observation():
+            observed = self._known_armor_transfer_slot(armor_slot)
+            return observed is not None and (not same_scope() or _stack_snapshot(observed) != original)
+
+        def retire_if_disproved(response):
+            if (main_after is None or response.result.name != "SUCCESS" or not same_scope()
+                    or getattr(window, "container_type", None) != "INVENTORY"
+                    or not _valid_transfer_stack(armor_before)
+                    or _stack_snapshot(self._armor_slots.get(armor_slot)) != original):
+                return
+            reply = _exchange_receipt(response, _PLAYER_CONTAINERS, main_slot)
+            if reply is None:
+                return
+            net_id = 0 if reply.item_stack_net_id is None else int(reply.item_stack_net_id.raw_id)
+            if (int(reply.amount), net_id) == main_after:
+                # A same-state report can precede the transfer confirmed at the other endpoint.
+                self._window_armor_slots.pop(armor_slot, None)
+                self._unconfirmed_swap_slots.add(_DAMAGE_ARMOR_SLOTS[armor_slot])
+
+        return keep_observation, retire_if_disproved
+
     async def equip_armor(self, source_slot: int, armor_slot: int, *, timeout: float = 15):
         """Swap a player inventory item with armor slot 0=head, 1=chest, 2=legs, 3=feet.
 
@@ -1139,6 +1192,13 @@ class Inventory:
         )
         armor_endpoint = _DAMAGE_ARMOR_SLOTS[armor_slot]
         armor_received = False
+        main_after = None
+        if _valid_transfer_stack(source) and (placing or (
+                _valid_transfer_stack(destination) and destination.net_id_variant != source.net_id_variant)):
+            remaining = int(source.stack_size) - 1 if placing else int(destination.stack_size)
+            resulting_stack = source if placing else destination
+            main_after = (remaining, int(resulting_stack.net_id_variant) if remaining else 0)
+        keep_armor, retire_armor = self._watch_ordinary_armor_slot(armor_slot, armor_observed, source_slot, main_after)
 
         def observe(endpoint, item):
             nonlocal armor_received
@@ -1154,6 +1214,8 @@ class Inventory:
                     index = int(slot.slot)
                     if name == "ARMOR_CONTAINER" and index == armor_slot:
                         armor_corrected = True
+                        if keep_armor():
+                            continue
                         item = source if success else destination
                         current = self._armor_slots.get(index)
                         if current is not armor_observed:
@@ -1176,6 +1238,7 @@ class Inventory:
             if success and not armor_corrected and not armor_received:
                 # An accepted equip can omit the destination from its verdict.
                 self._damage_descriptors.pop(armor_endpoint, None)
+            retire_armor(response)
 
         return await self._request_item_stack(request, apply, timeout=timeout, _on_slot_observed=observe)
 
@@ -1256,6 +1319,11 @@ class Inventory:
             "COMBINED_HOTBAR_AND_INVENTORY_CONTAINER", destination_slot, destination,
         )
         taking = automatic or int(destination.id) == 0
+        main_after = None
+        if _valid_transfer_stack(source) and (source.stack_size == 1 if taking else (
+                _valid_transfer_stack(destination) and destination.net_id_variant != source.net_id_variant)):
+            main_after = (int(source.stack_size), int(source.net_id_variant))
+        keep_armor, retire_armor = self._watch_ordinary_armor_slot(armor_slot, source, destination_slot, main_after)
         action = (
             cereal.TakeActionData(
                 amount=1, source=armor_info, destination=inventory_info,
@@ -1305,6 +1373,8 @@ class Inventory:
                 for slot in container.slots:
                     index = int(slot.slot)
                     if name == "ARMOR_CONTAINER" and index == armor_slot:
+                        if keep_armor():
+                            continue
                         expected = (destination if not taking else self.item_or_empty(-1)
                                     ) if success else source
                         current = self._armor_slots.get(index)
@@ -1338,6 +1408,7 @@ class Inventory:
                         else:
                             updated = _response_item(b, expected, expected, slot)
                         self._set_slot(index, updated)
+            retire_armor(response)
 
         return await self._request_item_stack(
             request, apply, timeout=timeout, _automatic_unequip=automatic,
@@ -1496,6 +1567,18 @@ class Inventory:
             return item
         return None
 
+    def _known_armor_transfer_slot(self, index):
+        item = self._armor_slots.get(index)
+        if (_valid_transfer_stack(item)
+                and self._window_armor_slots.get(index) == (_stack_snapshot(item), self._game_mode_generation())
+                and not self._swap_slots_need_observation((_DAMAGE_ARMOR_SLOTS[index],))):
+            return item
+        return None
+
+    def _write_cursor_armor_correction(self, index, item):
+        self._set_armor_slot(index, item)
+        self._window_armor_slots[index] = (_stack_snapshot(item), self._game_mode_generation())
+
     def _invalidate_cursor_peer(self, endpoint, crafting):
         if crafting is None:
             self._unconfirmed_swap_slots.add(endpoint)
@@ -1526,7 +1609,8 @@ class Inventory:
         return await self._swap_cursor_with_slot(window, slot, timeout=timeout)
 
     async def _swap_cursor_with_slot(self, window, slot: int, *, timeout: float, containers=None, crafting=None,
-                                     window_check=None, deadline=None, allow_same_item=False):
+                                     armor=False, window_check=None, deadline=None, allow_same_item=False,
+                                     validate_at_write: Callable[[], None] | None = None):
         cursor_endpoint = (id(window), 0)
         loop = asyncio.get_running_loop()
         if deadline is None and containers is not None:
@@ -1537,6 +1621,10 @@ class Inventory:
 
             def known_peer(index):
                 return crafting._known_grid_slot(window, index)
+        elif armor:
+            peer_domains = (_ARMOR_CONTAINER,)
+            peer_endpoint = _DAMAGE_ARMOR_SLOTS[slot]
+            known_peer = self._known_armor_transfer_slot
         elif containers is None:
             peer_domains = _PLAYER_CONTAINERS
             peer_endpoint = (None, slot)
@@ -1598,6 +1686,8 @@ class Inventory:
             if any(item is not original or _stack_snapshot(item) != snapshot
                    for item, original, snapshot in zip(current, originals, snapshots, strict=True)):
                 raise _InventoryMoveNotSubmitted("cursor swap slots changed before submission")
+            if validate_at_write is not None:
+                validate_at_write()
             self._cursor_item = None
             self._invalidate_cursor_peer(peer_endpoint, crafting)
 
@@ -1615,7 +1705,7 @@ class Inventory:
         def apply(response):
             if not window_is_current() or response.result.name != "SUCCESS":
                 return
-            if containers is not None or crafting is not None:
+            if containers is not None or crafting is not None or armor:
                 groups = response.containers or ()
                 if len(groups) != 2 or any(len(group.slots) != 1 for group in groups):
                     return
@@ -1628,7 +1718,10 @@ class Inventory:
                         or receipt.amount != snapshot.count or receipt.item_stack_net_id is None
                         or int(receipt.item_stack_net_id.raw_id) != snapshot.net_id):
                     return
-            if crafting is None:
+            if armor:
+                peer_current = self._armor_slots.get(slot)
+                peer_unobserved = originals[1]
+            elif crafting is None:
                 peer_slots = self._slots if containers is None else containers._slots
                 peer_current = peer_slots.get(slot)
                 peer_unobserved = originals[1]
@@ -1656,6 +1749,8 @@ class Inventory:
             if peer_endpoint in updates:
                 if crafting is not None:
                     crafting._set_grid_slot(slot, updates[peer_endpoint])
+                elif armor:
+                    self._write_cursor_armor_correction(slot, updates[peer_endpoint])
                 elif containers is None:
                     self._set_slot(slot, updates[peer_endpoint])
                 else:
@@ -1676,7 +1771,7 @@ class Inventory:
 
     async def _move_cursor_step(self, window, index, amount, *, take, peer_item, cursor_item, timeout,
                                 window_is_current, on_submitted=None, on_confirmed=None, containers=None,
-                                crafting=None, deadline=None, strict=False,
+                                crafting=None, armor=False, deadline=None, strict=False,
                                 validate_at_write: Callable[[], None] | None = None):
         b = self.packets.protocol.binding
         cereal = b.ItemStackRequestCereal
@@ -1687,6 +1782,10 @@ class Inventory:
 
             def known_peer(slot):
                 return crafting._known_grid_slot(window, slot)
+        elif armor:
+            peer_domains = (_ARMOR_CONTAINER,)
+            peer_endpoint = _DAMAGE_ARMOR_SLOTS[index]
+            known_peer = self._known_armor_transfer_slot
         elif containers is None:
             peer_domains = _PLAYER_CONTAINERS
             peer_endpoint = (None, index)
@@ -1712,12 +1811,16 @@ class Inventory:
         def observed_peer():
             if crafting is not None:
                 return crafting._grid_slot(window, index)
+            if armor:
+                return self._armor_slots.get(index)
             return self._slots.get(index) if containers is None else containers._slots.get(index)
 
         def write_peer(updated):
             self._unconfirmed_swap_slots.discard(peer_endpoint)
             if crafting is not None:
                 crafting._set_grid_slot(index, updated)
+            elif armor:
+                self._write_cursor_armor_correction(index, updated)
             elif containers is None:
                 self._set_slot(index, updated)
             else:
@@ -1783,7 +1886,7 @@ class Inventory:
             if response.result.name != "SUCCESS":
                 # A rejection alone does not verify the cached peer slot.
                 # A full description received while pending has already cleared the mark.
-                if (crafting is None and not overlapped and peer_endpoint in self._unconfirmed_swap_slots
+                if (crafting is None and not armor and not overlapped and peer_endpoint in self._unconfirmed_swap_slots
                         and peer_receipt is not None and not observations.get(peer_endpoint)):
                     corrected = _correct_observed_item(b, observed_peer(), peer_receipt)
                     if corrected is not None:
@@ -1802,7 +1905,7 @@ class Inventory:
             if peer_delta + cursor_delta != 0 or not 0 < moved <= amount or (take and moved != amount):
                 return
             source_item = peer_item if take else cursor_item
-            if crafting is not None:
+            if crafting is not None or armor:
                 source_row, target_row = ((peer_receipt, cursor_receipt) if take else (cursor_receipt, peer_receipt))
                 target_item = cursor_item if take else peer_item
                 source_id = int(source_item.net_id_variant)
@@ -1828,9 +1931,9 @@ class Inventory:
                         and current[0] != originals[0] and observed_cursor is not None):
                     self._cursor_item = observed_cursor
                 return
-            if crafting is None or cursor_endpoint not in observations:
+            if (crafting is None and not armor) or cursor_endpoint not in observations:
                 self._cursor_item = cursor_after
-            if crafting is None or peer_endpoint not in observations:
+            if (crafting is None and not armor) or peer_endpoint not in observations:
                 write_peer(peer_after)
             if on_confirmed is not None:
                 on_confirmed(moved, _stack_snapshot(cursor_after))
