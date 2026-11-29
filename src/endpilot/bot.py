@@ -92,7 +92,7 @@ from .qa_terrain import _TerrainObserver
 from .range_transfer import (
     RangeTransferResult, _click_window_slot, _drop_cursor_item, _is_survival_cursor_workstation, _transfer_cursor,
 )
-from .recipes import Recipe, RecipeDeltaPlan, Recipes
+from .recipes import Recipe, RecipeCatalogFactory, RecipeCatalogHandler, RecipeDeltaPlan, Recipes
 from .recoverable_error import RecoverableError
 from .resource_packs import PackDecisionHandler, ResourcePackIndex
 from .scoreboard import Scoreboard, ScoreboardFactory, ScoreboardHandler, ScoreboardObserver, ScoreboardSnapshot
@@ -152,13 +152,14 @@ class Bot:
                  on_input_sent: Callable[[int, int], None] | None = None,
                  auto_respawn: bool = False, skin: Skin | None = None,
                  inventory_enabled: bool = True,
+                 load_builtin_handlers: bool = True,
                  chat_languages: Mapping[str, bytes] | None = None,
                  scoreboard_factory: ScoreboardFactory | None | _DefaultDisplayHandler = _DEFAULT_DISPLAY_HANDLER,
                  display_handlers: Mapping[str, bool | None | ScoreboardFactory | BossBarsFactory | TitlesFactory]
                  | None = None,
                  builtin_handlers: Mapping[
                      str, bool | None | ScoreboardFactory | BossBarsFactory | TitlesFactory | WorldFeedbackFactory
-                     | IncomingChatFactory | FishingFactory,
+                     | IncomingChatFactory | FishingFactory | RecipeCatalogFactory,
                  ] | None = None):
         """Create a bot with an optional classic skin for each login.
 
@@ -170,9 +171,10 @@ class Bot:
         receives the client tick and monotonic nanoseconds. Explicit player
         actions use the same lock.
         Supply local Bedrock .lang bytes by locale to render translated chat.
-        Configure scoreboard, boss_bars, titles, world_feedback, chat, and fishing with builtin_handlers.
+        Configure scoreboard, boss_bars, titles, world_feedback, chat, fishing, and recipe_catalog with builtin_handlers.
         True selects the built-in handler, False or None disables it, and a callable
-        supplies a fresh handler for each connection. Missing keys keep their defaults.
+        supplies a fresh handler for each connection. Set load_builtin_handlers=False
+        to default unspecified handlers to disabled.
         The world_feedback factory borrows the connection and the default feedback
         handler for that session. Each name can be configured through one argument,
         including the existing display_handlers and scoreboard_factory arguments.
@@ -182,6 +184,8 @@ class Bot:
             raise TypeError("skin must be a Skin")
         if type(inventory_enabled) is not bool:
             raise TypeError("inventory_enabled must be bool")
+        if type(load_builtin_handlers) is not bool:
+            raise TypeError("load_builtin_handlers must be bool")
         if display_handlers is not None and not isinstance(display_handlers, Mapping):
             raise TypeError("display_handlers must be a mapping or None")
         options = {} if display_handlers is None else dict(display_handlers)
@@ -199,7 +203,8 @@ class Bot:
             raise TypeError("builtin_handlers must be a mapping or None")
         if builtin_handlers is not None:
             for handler_name, option in builtin_handlers.items():
-                if handler_name not in ("scoreboard", "boss_bars", "titles", "world_feedback", "chat", "fishing"):
+                if handler_name not in ("scoreboard", "boss_bars", "titles", "world_feedback", "chat", "fishing",
+                                        "recipe_catalog"):
                     raise ValueError(f"unknown built-in handler {handler_name!r}")
                 if option is not None and type(option) is not bool and not callable(option):
                     raise TypeError(f"builtin_handlers[{handler_name!r}] must be True, False, None, or callable")
@@ -208,12 +213,14 @@ class Bot:
                 if handler_name == "scoreboard" and scoreboard_factory is not _DEFAULT_DISPLAY_HANDLER:
                     raise ValueError("scoreboard_factory and builtin_handlers['scoreboard'] overlap")
                 options[handler_name] = option
-        scoreboard = options.get("scoreboard", True) if scoreboard_factory is _DEFAULT_DISPLAY_HANDLER else scoreboard_factory
-        boss_bars = options.get("boss_bars", True)
-        titles = options.get("titles", True)
-        feedback = options.get("world_feedback", True)
-        chat = options.get("chat", True)
-        fishing = options.get("fishing", True)
+        scoreboard = (options.get("scoreboard", load_builtin_handlers) if scoreboard_factory is _DEFAULT_DISPLAY_HANDLER
+                      else scoreboard_factory)
+        boss_bars = options.get("boss_bars", load_builtin_handlers)
+        titles = options.get("titles", load_builtin_handlers)
+        feedback = options.get("world_feedback", load_builtin_handlers)
+        chat = options.get("chat", load_builtin_handlers)
+        fishing = options.get("fishing", load_builtin_handlers)
+        recipe_catalog = options.get("recipe_catalog", load_builtin_handlers)
         self._skin = skin
         self._chat_languages = dict(chat_languages or {})
         self._offline_identity = OfflineIdentity(name)
@@ -273,6 +280,10 @@ class Bot:
         self._player_state: PlayerState | None = None
         self._trading: Trading | None = None
         self._recipes: Recipes | None = None
+        self._recipe_catalog_option: Literal[True] | RecipeCatalogFactory | None = (
+            True if recipe_catalog is True else cast(RecipeCatalogFactory, recipe_catalog) if callable(recipe_catalog) else None
+        )
+        self._recipe_catalog_handler: RecipeCatalogHandler | None = None
         self._scoreboard_factory = (_default_scoreboard if scoreboard is True
                                     else cast(ScoreboardFactory, scoreboard) if callable(scoreboard) else None)
         self._scoreboard: ScoreboardHandler | None = None
@@ -545,6 +556,9 @@ class Bot:
         custom_titles = callable(self._titles_factory)
         custom_feedback = callable(self._feedback_factory)
         custom_chat = callable(self._chat_factory)
+        custom_recipe_catalog = callable(self._recipe_catalog_option)
+        if self._recipe_catalog_option is None:
+            kwargs["_retain_recipe_catalog"] = False
         if self._boss_bars_factory is not _DEFAULT_DISPLAY_HANDLER:
             kwargs["_raw_boss_bars"] = True
 
@@ -598,7 +612,8 @@ class Bot:
                 session.packets._defer_receiving_until(start_complete)
                 self._start_session(session, locale=locale, load_announced_terrain=load_announced_terrain,
                                     terrain_storage=terrain_storage)
-                if ((custom_scoreboard or custom_boss_bars or custom_titles or custom_feedback or custom_chat)
+                if ((custom_scoreboard or custom_boss_bars or custom_titles or custom_feedback or custom_chat
+                     or custom_recipe_catalog)
                         and self._session is session):
                     # Let a cancellation or close queued by the factory run before publishing spawn.
                     await asyncio.sleep(0)
@@ -707,7 +722,8 @@ class Bot:
             self._terrain = _TerrainObserver(self._blocks)
 
     def _create_builtin_handler[
-        Handler: (ScoreboardHandler, BossBarsHandler, TitlesHandler, WorldFeedbackHandler, IncomingChat, FishingHandler)
+        Handler: (ScoreboardHandler, BossBarsHandler, TitlesHandler, WorldFeedbackHandler, IncomingChat, FishingHandler,
+                  RecipeCatalogHandler)
     ](
         self, session: JoinSession, create: Callable[[], Handler], name: str, *,
         borrowed_default: WorldFeedback | Fishing | None = None,
@@ -715,7 +731,8 @@ class Bot:
         pending_join = self._online_join
         # A factory can close the Bot reentrantly and then return a detached handler.
         owned = (self._scoreboard, self._boss_bars, self._titles)
-        other_owned = (self._feedback, self._default_feedback, self._chat, self._fishing, self._default_fishing)
+        other_owned = (self._feedback, self._default_feedback, self._chat, self._fishing, self._default_fishing,
+                       self._recipe_catalog_handler)
         method_names = {
             "scoreboard": ("snapshot", "subscribe"),
             "boss_bars": ("snapshot", "wait_for_event"),
@@ -726,8 +743,11 @@ class Bot:
             ),
             "chat": ("project_text", "project_command_entry"),
             "fishing": ("cast", "wait_for_bite", "reel", "cancel", "fish"),
+            "recipe_catalog": (),
         }[name]
-        if name in ("world_feedback", "fishing"):
+        if name == "recipe_catalog":
+            required_methods = "close"
+        elif name in ("world_feedback", "fishing"):
             required_methods = f"{', '.join(method_names)}, and close"
         else:
             first, extra = method_names
@@ -754,7 +774,7 @@ class Bot:
                 if any(handler is component for component in other_owned):
                     raise TypeError("built-in factories must return independent handlers")
                 if any(handler is component for component in owned):
-                    label = "built-in" if name in ("world_feedback", "chat", "fishing") else "display"
+                    label = "display" if name in ("scoreboard", "boss_bars", "titles") else "built-in"
                     raise TypeError(f"{label} factories must return independent handlers")
             try:
                 closer = getattr(handler, "close", None)
@@ -960,13 +980,21 @@ class Bot:
                 )
                 if self._feedback is not default_feedback:
                     self._default_feedback = default_feedback
-        self._recipes = Recipes(
-            session.packets, session.item_names, session.crafting_data_packets,
-            inventory=self._inventory, containers=self._containers, environment=self._environment,
-            vanilla_recipe_tags=session.vanilla_recipe_tags, initial_inventory_packets=initial_grid_packets,
-            game_mode_generation=lambda: creative._game_mode_generation,
-            _observe_inventory=self._inventory_enabled,
-        )
+        recipe_catalog_option = self._recipe_catalog_option
+        observe_recipe_catalog = recipe_catalog_option is True
+        if observe_recipe_catalog or self._inventory_enabled:
+            self._recipes = Recipes(
+                session.packets, session.item_names, session.crafting_data_packets if observe_recipe_catalog else (),
+                inventory=self._inventory, containers=self._containers, environment=self._environment,
+                vanilla_recipe_tags=session.vanilla_recipe_tags, initial_inventory_packets=initial_grid_packets,
+                game_mode_generation=lambda: creative._game_mode_generation,
+                _observe_inventory=self._inventory_enabled, _observe_catalog=observe_recipe_catalog,
+            )
+        if callable(recipe_catalog_option):
+            self._recipe_catalog_handler = self._create_builtin_handler(
+                session, partial(recipe_catalog_option, session.packets, tuple(session.crafting_data_packets)),
+                "recipe_catalog",
+            )
         session.crafting_data_packets.clear()
         session.inventory_packets.clear()
         scoreboard_factory = self._scoreboard_factory
@@ -1250,18 +1278,25 @@ class Bot:
             raise RuntimeError("world feedback is disabled")
         raise RuntimeError("player has not joined")
 
+    def _require_recipe_catalog(self, *, inventory_action: bool = False) -> Recipes:
+        session = self._session
+        catalog_enabled = self._recipe_catalog_option is True
+        if not catalog_enabled and session is not None and self._session_end_state is session._end_state:
+            raise RuntimeError("recipe catalog is disabled")
+        if inventory_action:
+            self._require_inventory_enabled()
+        if not catalog_enabled or self._recipes is None:
+            raise RuntimeError("player has not joined")
+        return self._recipes
+
     @property
     def recipes(self) -> tuple[Recipe, ...]:
         """Current server-issued recipes, not locally assumed vanilla recipes."""
-        if self._recipes is None:
-            raise RuntimeError("player has not joined")
-        return self._recipes.snapshot()
+        return self._require_recipe_catalog().snapshot()
 
     def get_recipe(self, recipe_id: str | int) -> Recipe | None:
         """Find a server-issued recipe by string ID or network ID."""
-        if self._recipes is None:
-            raise RuntimeError("player has not joined")
-        return self._recipes.get(recipe_id)
+        return self._require_recipe_catalog().get(recipe_id)
 
     def plan_recipe_delta(self, recipe_id: str | int, *, times: int = 1) -> RecipeDeltaPlan | None:
         """Estimate the main inventory change for one material assignment, without sending packets.
@@ -1275,9 +1310,9 @@ class Bot:
         if not isinstance(times, int) or isinstance(times, bool) or times <= 0:
             raise ValueError("times must be a positive integer")
         state = self._get_session_end_state()
-        if self._recipes is None or state is None or state.result is not None:
+        if self._session is None or state is None or state.result is not None:
             return None
-        return self._recipes.plan_delta(recipe_id, times)
+        return self._require_recipe_catalog().plan_delta(recipe_id, times)
 
     @property
     def limited_crafting(self) -> bool | None:
@@ -1287,9 +1322,7 @@ class Bot:
     @property
     def unlocked_recipe_ids(self) -> frozenset[str]:
         """Recipe book IDs known to be unlocked for this player."""
-        if self._recipes is None:
-            raise RuntimeError("player has not joined")
-        return self._recipes.unlocked_ids
+        return self._require_recipe_catalog().unlocked_ids
 
     def recipes_all(self, item: str, aux_value: int | None = None, *,
                     crafting_table: bool = True, grid_size: Literal[2, 3] | None = None) -> tuple[Recipe, ...]:
@@ -1301,9 +1334,7 @@ class Bot:
         The catalog includes recipes regardless of materials or recipe-book
         membership.
         """
-        if self._recipes is None:
-            raise RuntimeError("player has not joined")
-        return self._recipes.recipes_all(item, aux_value, crafting_table=crafting_table, grid_size=grid_size)
+        return self._require_recipe_catalog().recipes_all(item, aux_value, crafting_table=crafting_table, grid_size=grid_size)
 
     def recipes_for(self, item: str, aux_value: int | None = None, min_result_count: int = 1, *,
                     crafting_table: bool = True, grid_size: Literal[2, 3] | None = None) -> tuple[Recipe, ...]:
@@ -1313,17 +1344,13 @@ class Bot:
         individually. Materials already staged in the grid are outside the
         carried inventory considered here.
         """
-        if self._recipes is None:
-            raise RuntimeError("player has not joined")
-        return self._recipes.recipes_for(
+        return self._require_recipe_catalog().recipes_for(
             item, aux_value, min_result_count, crafting_table=crafting_table, grid_size=grid_size,
         )
 
     async def wait_for_recipes(self, *, timeout: float = 15) -> tuple[Recipe, ...]:
         """Wait for the first CraftingData from BDS, which may be an empty catalog."""
-        if self._recipes is None:
-            raise RuntimeError("player has not joined")
-        return await self._recipes.wait_loaded(timeout=timeout)
+        return await self._require_recipe_catalog().wait_loaded(timeout=timeout)
 
     async def craft_recipe_auto(
         self, recipe_id: str | int, destination_slot: int, *,
@@ -1337,10 +1364,7 @@ class Bot:
         On protocol 2225, craft one multi-result recipe with an empty personal
         grid and one distinct confirmed empty main inventory slot per result.
         """
-        self._require_inventory_enabled()
-        if self._recipes is None:
-            raise RuntimeError("player has not joined")
-        return await self._recipes.craft_auto(
+        return await self._require_recipe_catalog(inventory_action=True).craft_auto(
             recipe_id, destination_slot, additional_destination_slots=additional_destination_slots,
             times=times, timeout=timeout,
         )
@@ -1410,12 +1434,10 @@ class Bot:
         workbench, supply a distinct confirmed empty main inventory slot for
         each result, in the server's recipe order.
         """
-        self._require_inventory_enabled()
-        if self._recipes is None:
-            raise RuntimeError("player has not joined")
-        return await self._recipes.craft_grid(recipe_id, destination_slot,
-                                              additional_destination_slots=additional_destination_slots,
-                                              times=times, timeout=timeout)
+        return await self._require_recipe_catalog(inventory_action=True).craft_grid(
+            recipe_id, destination_slot, additional_destination_slots=additional_destination_slots,
+            times=times, timeout=timeout,
+        )
 
     async def craft_recipe_grid_to_cursor(self, recipe_id: str | int, *, timeout: float = 15):
         """Craft one single-result recipe from observed inputs to the cursor.
@@ -1424,12 +1446,10 @@ class Bot:
         be confirmed empty or hold a compatible stack with room for the whole
         result. Return the matching BDS item-stack verdict.
         """
-        self._require_inventory_enabled()
-        if self._recipes is None:
-            raise RuntimeError("player has not joined")
+        recipes = self._require_recipe_catalog(inventory_action=True)
         if self.game_mode != GameType.SURVIVAL:
             raise RuntimeError("crafting to the cursor requires Survival mode")
-        return await self._recipes.craft_grid_to_cursor(recipe_id, timeout=timeout)
+        return await recipes.craft_grid_to_cursor(recipe_id, timeout=timeout)
 
     @property
     def player_id(self) -> int:
@@ -5375,12 +5395,14 @@ class Bot:
         trading, self._trading = self._trading, None
         close_component(trading)
         recipes, self._recipes = self._recipes, None
+        recipe_catalog_handler, self._recipe_catalog_handler = self._recipe_catalog_handler, None
         scoreboard, self._scoreboard = self._scoreboard, None
         close_component(scoreboard)
         environment, self._environment = self._environment, None
         feedback, self._feedback = self._feedback, None
         default_feedback, self._default_feedback = self._default_feedback, None
-        for component in (feedback, default_feedback, environment, recipes, player_state, entities, item_use):
+        for component in (feedback, default_feedback, recipe_catalog_handler, environment, recipes, player_state,
+                          entities, item_use):
             close_component(component)
         # Cancel the input ticker before draining another component can yield to it.
         movement_errors: list[BaseException] = []

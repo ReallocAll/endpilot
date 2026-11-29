@@ -342,6 +342,7 @@ class JoinSession:
         _online_join: _PendingOnlineJoin | None = None,
         _check_endpoint: bool = False,
         _raw_boss_bars: bool = False,
+        _retain_recipe_catalog: bool = True,
     ):
         from nethernet import ConnectionClosed
 
@@ -360,7 +361,7 @@ class JoinSession:
             _transport_closed=ConnectionClosed,
             chunk_radius=chunk_radius, locale=locale, load_screen=load_screen,
             retain_initial_chunks=retain_initial_chunks, on_resource_packs=on_resource_packs, on_world_start=on_world_start,
-            _raw_boss_bars=_raw_boss_bars,
+            _raw_boss_bars=_raw_boss_bars, _retain_recipe_catalog=_retain_recipe_catalog,
         )
 
     @classmethod
@@ -374,6 +375,7 @@ class JoinSession:
         _online_join: _PendingOnlineJoin | None = None,
         _address: str | None = None,
         _raw_boss_bars: bool = False,
+        _retain_recipe_catalog: bool = True,
     ):
         from .transport.raknet import advertised_protocol, connect
 
@@ -406,7 +408,7 @@ class JoinSession:
             dial, identity, _address or f"{host}:{port}", protocol, timeout, timeline, clock,
             _online_join=_online_join, _candidate_transport="raknet", chunk_radius=chunk_radius, locale=locale,
             retain_initial_chunks=retain_initial_chunks, on_resource_packs=on_resource_packs, on_world_start=on_world_start,
-            _raw_boss_bars=_raw_boss_bars,
+            _raw_boss_bars=_raw_boss_bars, _retain_recipe_catalog=_retain_recipe_catalog,
         )
 
     @classmethod
@@ -540,19 +542,20 @@ class JoinSession:
         retain_initial_chunks: bool = False, on_resource_packs: PackDecisionHandler | None = None,
         on_world_start: _WorldStartAdmission | None = None,
         _raw_boss_bars: bool = False,
+        _retain_recipe_catalog: bool = True,
     ) -> None:
         packs = ResourcePackExchange(self.packets, on_resource_packs)
         try:
             await self._join(packs, chunk_radius=chunk_radius, locale=locale, load_screen=load_screen,
                              retain_initial_chunks=retain_initial_chunks, on_world_start=on_world_start,
-                             raw_boss_bars=_raw_boss_bars)
+                             raw_boss_bars=_raw_boss_bars, retain_recipe_catalog=_retain_recipe_catalog)
         finally:
             packs.close()
 
     async def _join(
         self, packs: ResourcePackExchange, *, chunk_radius: int, locale: str, load_screen: bool,
         retain_initial_chunks: bool, on_world_start: _WorldStartAdmission | None,
-        raw_boss_bars: bool,
+        raw_boss_bars: bool, retain_recipe_catalog: bool,
     ) -> None:
         protocol = self.packets.protocol
         binding = protocol.binding
@@ -622,7 +625,8 @@ class JoinSession:
                     )
             elif raw.packet_id in (binding.CraftingDataPacket.ID, binding.UnlockedRecipesPacket.ID):
                 # Retain the recipe catalog and recipe-book updates in wire order.
-                self.crafting_data_packets.append(raw)
+                if retain_recipe_catalog:
+                    self.crafting_data_packets.append(raw)
             elif raw.packet_id in creative_ids:
                 packet = protocol.decode(raw)
                 if raw.packet_id == binding.CreativeContentPacket.ID:

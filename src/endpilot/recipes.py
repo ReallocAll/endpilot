@@ -9,7 +9,7 @@ from importlib.resources import files
 import json
 from math import gcd
 from operator import index
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from ._stack_limits_2225 import STACK_LIMITS
 from .compression import PacketConnection
@@ -18,6 +18,7 @@ from .inventory import (
     _InventoryMoveNotSubmitted, _correct_observed_item, _exchange_receipt, _response_item, _single_cursor_receipt,
     _stack_snapshot, _valid_transfer_stack,
 )
+from .protocol import RawPacket
 
 if TYPE_CHECKING:
     from .containers import ContainerSlotChange, _ContainerSlotObserver
@@ -32,6 +33,15 @@ _CRAFTING_GRID_KINDS = ("shaped_recipes", "shapeless_recipes", "user_data_shapel
 _PERSONAL_GRID_SLOTS = range(28, 32)
 _WORKBENCH_GRID_SLOTS = range(32, 41)
 _ANY_AUX_VALUE = 32767
+
+
+class RecipeCatalogHandler(Protocol):
+    """A factory-owned recipe catalog listener for one Bot session."""
+
+    def close(self) -> None: ...
+
+
+type RecipeCatalogFactory = Callable[[PacketConnection, tuple[RawPacket, ...]], RecipeCatalogHandler]
 
 
 @cache
@@ -159,15 +169,16 @@ def _craft_result_actions(binding, recipe, times, destinations, request_id, slot
 class Recipes:
     def __init__(self, packets, item_names: dict[int, str], initial_packets=(), inventory=None, containers=None,
                  *, environment=None, vanilla_recipe_tags=False, initial_inventory_packets=(), game_mode_generation=None,
-                 _observe_inventory: bool = True):
+                 _observe_inventory: bool = True, _observe_catalog: bool = True):
         self.packets = packets
         self.item_names = item_names
         self.inventory = inventory
         self.containers = containers
         self.environment = environment
         self._observe_inventory = _observe_inventory
+        self._observe_catalog = _observe_catalog
         self._game_mode_generation = game_mode_generation
-        self._tag_members = _vanilla_recipe_tags() if vanilla_recipe_tags else {}
+        self._tag_members = _vanilla_recipe_tags() if _observe_catalog and vanilla_recipe_tags else {}
         self._unlocked: set[str] = set()
         self._grid_slots = {}  # Server-described player UI slots (124), plus confirmed request slots.
         # Write-side invalidation can withdraw an actionable descriptor without changing the last observation.
@@ -188,7 +199,7 @@ class Recipes:
         self._by_net_id: dict[int, Recipe] = {}
         timeline = getattr(packets, "_timeline", None)
         self._qa_recipe_aliases: dict[str | int, Recipe] | None = (
-            {} if getattr(timeline, "_retain_legacy_recipes", False) else None
+            {} if _observe_catalog and getattr(timeline, "_retain_legacy_recipes", False) else None
         )
         self._loaded = asyncio.Event()
         # Process login-time packets before switching to the live subscriber.
@@ -374,11 +385,11 @@ class Recipes:
 
     def _on_packet(self, raw) -> None:
         b = self.packets.protocol.binding
-        if raw.packet_id == b.CraftingDataPacket.ID:
+        if self._observe_catalog and raw.packet_id == b.CraftingDataPacket.ID:
             self.load(self.packets.protocol.decode(raw))
-        elif raw.packet_id == b.ItemRegistryPacket.ID:
+        elif self._observe_catalog and raw.packet_id == b.ItemRegistryPacket.ID:
             self._refresh_result_names()
-        elif raw.packet_id == b.UnlockedRecipesPacket.ID:
+        elif self._observe_catalog and raw.packet_id == b.UnlockedRecipesPacket.ID:
             self._load_unlocked(self.packets.protocol.decode(raw))
         elif not self._observe_inventory:
             return

@@ -547,6 +547,28 @@ If slot 12 is occupied, the request asks the server to swap the two stacks.
 While an automatic unequip awaits its verdict, an explicit armor action
 that uses either of its slots raises `RuntimeError` before sending.
 
+## Configure the recipe catalog
+
+Use `Bot(builtin_handlers={"recipe_catalog": True})` to read the server's
+recipe catalog, including with `inventory_enabled=False`. The catalog is
+enabled by default. Set `recipe_catalog` to `False` or `None` to disable it.
+
+A synchronous factory receives `(packets, startup)` before the initial spawn
+callback. `startup` is a tuple of raw `CraftingDataPacket` and
+`UnlockedRecipesPacket` announcements in their received order. The factory
+can consume the tuple and subscribe on the borrowed `PacketConnection` for
+later announcements. It returns a fresh `RecipeCatalogHandler` with a
+synchronous `close()` that releases its own subscriptions. Bot closes the
+returned handler during session teardown. The protocol and `RecipeCatalogFactory`
+type are available in `endpilot.recipes`.
+
+With the catalog disabled or supplied by a factory, the SDK's recipe queries,
+wait and recipe-ID crafting methods raise `RuntimeError("recipe catalog is disabled")`
+after joining. A custom handler manages its own catalog. With inventory
+enabled, you can still observe, stage and return ingredients in the crafting
+grid and refresh the player inventory. `limited_crafting` and
+`set_recipe_book_settings()` remain available.
+
 ## Craft from the observed recipe book
 
 Use `await bot.wait_for_recipes()` to read the recipes advertised by the

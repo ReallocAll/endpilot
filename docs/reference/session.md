@@ -60,6 +60,16 @@ version string as sent in the active session's `StartGame`, or `None` if
 unavailable. RakNet startup and shutdown cleanup can extend the time
 before a cancelled or timed-out join returns.
 
+## Select built-in handlers
+
+`Bot(load_builtin_handlers=False, builtin_handlers={"chat": True})` enables
+incoming chat and defaults the other named handlers to disabled. Omit
+`load_builtin_handlers` or pass `True` to enable unspecified handlers. The
+option accepts a `bool`. Explicit `builtin_handlers`, `display_handlers`, and
+`scoreboard_factory` settings still apply, and each name can be configured
+through one argument. `inventory_enabled` controls personal inventory
+independently. [Recipe catalog configuration](items.md#configure-the-recipe-catalog)
+
 ## Join without a personal inventory
 
 Use `Bot("ChatObserver", inventory_enabled=False)` for a bot that uses chat,
@@ -72,7 +82,7 @@ transactions raise `RuntimeError` with an inventory-disabled message before
 sending a request or starting a wait. Estimates that need unavailable
 equipment evidence return `None`. Chat, raw packet subscriptions, spawn
 notifications, game mode, world and entity observations, ordinary movement
-input, and server recipe announcements are available. Recipe book settings,
+input, and an enabled recipe catalog are available. Recipe book settings,
 item-use flags, cooldown announcements, and observations of an owned fishing
 hook and its bites also remain available. Use a spawn callback to attach
 session-scoped subscriptions again after each join.
