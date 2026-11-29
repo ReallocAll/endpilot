@@ -2194,11 +2194,11 @@ class Blocks:
         state = None if block is None else self._vanilla_state(block.runtime_id)
         if state is None:
             return False
-        if state.name in ("minecraft:blue_carpet", "minecraft:red_carpet",
-                          "minecraft:black_carpet", "minecraft:moss_carpet"):
+        if state.name == "minecraft:moss_carpet":
             return True
         if state.name != "minecraft:pale_moss_carpet":
-            return False
+            return (state.name.endswith("_carpet")
+                    and state.collision_boxes == ((0, 0, 0, 1, 1 / 16, 1),))
         properties = _vanilla_state_properties(state.name, block.runtime_id, hashed=self.hashed_runtime_ids)
         sides = tuple(properties[f"pale_moss_carpet_side_{side}"]
                       for side in ("north", "east", "south", "west"))

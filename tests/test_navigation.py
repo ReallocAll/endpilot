@@ -704,6 +704,34 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             self.assert_released()
         self.assertEqual(runs, [runs[0]] * 3)
 
+    async def test_same_shape_wool_carpets_keep_the_same_walking_profile(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        ids = self.prepare_vegetation_corridor(hashed=True)
+        goal = FootGoal((2, 100, 0))
+        rules = NavigationRules(2, 0)
+        inputs = []
+        for carpet in (1037929218, 0x570CA146, 0x84AF9EFC):  # Blue, white, yellow.
+            with self.subTest(carpet=carpet):
+                self.set_block((1, 100, 0), carpet)
+                self.set_block(goal.position, carpet)
+                self.set_position(.5, .5, on_ground=True, teleport=True)
+                self.stream.sent.clear()
+                result = await self.bot.navigate(goal, rules=rules)
+                self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                self.assertAlmostEqual(self.stream.sent[-1].pos.y, 101.62 + 1 / 16, places=4)
+                self.assert_released()
+                inputs.append([(round(f.pos.x, 5), round(f.pos.y, 5)) for f in self.stream.sent])
+        self.assertEqual(inputs, [inputs[0]] * 3)
+
+        for extra, status in ((ids["water"], "unreachable"), (ids["unknown"], "unknown")):
+            with self.subTest(status=status):
+                self.set_block((1, 100, 0), extra, layer=1)
+                self.set_position(.5, .5, on_ground=True, teleport=True)
+                self.stream.sent.clear()
+                self.assertEqual((await self.bot.navigate(goal, rules=rules)).status, status)
+                self.assertEqual(self.stream.sent, [])
+
     async def test_interaction_goal_crosses_carpet_to_a_plain_floor_chest_stance(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
