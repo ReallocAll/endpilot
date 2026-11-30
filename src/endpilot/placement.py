@@ -1,7 +1,7 @@
 """Submit an ordinary survival placement and observe its world and inventory context."""
 
 import asyncio
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from itertools import product
 from math import ceil, floor, hypot, isclose, isfinite
@@ -341,6 +341,7 @@ async def _wait_for_placement[Result](
     timeout: float,
     result: Callable[[_PlacementReason], Result],
     *unsubscribe: Callable[[], None],
+    advance: Callable[[], Awaitable[int]] | None = None,
 ) -> Result:
     sending = asyncio.create_task(submit)
     try:
@@ -350,7 +351,14 @@ async def _wait_for_placement[Result](
                 if finished.done():
                     return result(finished.result())
                 failure = sending.result()
-                return result(failure or await finished)
+                if failure is not None:
+                    return result(failure)
+                if advance is not None:
+                    while not finished.done():
+                        await asyncio.wait((finished,), timeout=0.05)
+                        if not finished.done():
+                            await advance()
+                return result(await finished)
         except TimeoutError:
             return result("timed_out")
         finally:
@@ -375,6 +383,8 @@ async def observe_placement(
     replace: bool = False,
     click_pos: tuple[float, float, float] | None = None,
     timeout: float = 15,
+    _validate_click: Callable[[], bool] | None = None,
+    _advance: Callable[[], Awaitable[int]] | None = None,
 ) -> PlacementResult:
     """Send one click, then wait for both observations or an observation boundary."""
     if face not in FACE_OFFSETS:
@@ -409,9 +419,12 @@ async def observe_placement(
     inventory_change = None
     inventory_baseline = None
     last_slot_descriptor = None
+    observe_during_write = _validate_click is not None
 
     def result(reason: _PlacementReason) -> PlacementResult:
-        return PlacementResult(dimension, target, slot, submitted, reason, world_change, inventory_change)
+        return PlacementResult(dimension, target, slot, submitted, reason,
+                               world_change if submitted is True else None,
+                               inventory_change if submitted is True else None)
 
     if blocks._closed:
         return result("disconnected")
@@ -436,6 +449,13 @@ async def observe_placement(
         if not finished.done():
             finished.set_result(reason)
 
+    def receiving_receipts() -> bool:
+        return submitted is True or (observe_during_write and submitted is None)
+
+    def finish_if_observed() -> None:
+        if submitted is True and world_change is not None and inventory_change is not None:
+            finish("observations_complete")
+
     def matches_expected(runtime_id: int | None) -> bool:
         if expected_runtime_id is not None:
             return runtime_id == expected_runtime_id
@@ -446,7 +466,7 @@ async def observe_placement(
 
     def on_block(change: BlockChange) -> None:
         nonlocal world_change
-        if submitted is not True or finished.done() or world_change is not None:
+        if not receiving_receipts() or finished.done() or world_change is not None:
             return
         if replace:
             if change.before != baseline or change.after.is_air is not False:
@@ -455,19 +475,18 @@ async def observe_placement(
             return
         if matches_expected(change.after.runtime_id):
             world_change = change
-            if inventory_change is not None:
-                finish("observations_complete")
+            finish_if_observed()
 
     inventory_packets = (binding.InventoryContentPacket.ID, binding.InventorySlotPacket.ID,
                          binding.InventoryTransactionPacket.ID, binding.ItemStackResponsePacket.ID)
 
     def on_packet(raw) -> None:
-        nonlocal inventory_change, last_slot_descriptor
+        nonlocal inventory_baseline, inventory_change, last_slot_descriptor
         if raw.packet_id == binding.ChangeDimensionPacket.ID:
             finish("dimension_changed")
         elif raw.packet_id == binding.DisconnectPacket.ID:
             finish("disconnected")
-        elif (submitted is True and not finished.done() and inventory_change is None
+        elif (receiving_receipts() and not finished.done() and inventory_change is None
               and inventory_baseline is not None and raw.packet_id in inventory_packets):
             descriptor = inventory._slots.get(slot)
             # Inventory replaces the descriptor only when it applies a report for this slot.
@@ -477,11 +496,12 @@ async def observe_placement(
             after = inventory._observed_stack(slot)
             if _one_item_decrease(inventory_baseline, after):
                 inventory_change = PlacementInventoryChange(inventory_baseline, after)
-                if world_change is not None:
-                    finish("observations_complete")
+                finish_if_observed()
+            elif observe_during_write and after != inventory_baseline:
+                inventory_baseline = None
 
     def before_send() -> None:
-        nonlocal submitted
+        nonlocal submitted, inventory_baseline, last_slot_descriptor
         if movement._changing_dimension or blocks.dimension_id != dimension:
             finish("dimension_changed")
         if blocks._closed:
@@ -491,8 +511,12 @@ async def observe_placement(
             or inventory.selection_revision != selection_revision
             or current.slot != slot or current.observed_item != before or current.predicted_count is not None
             or blocks.observed_block(against) != clicked
-            or (not replace and blocks.observed_block(target) != baseline)):
+            or (not replace and blocks.observed_block(target) != baseline)
+            or (_validate_click is not None and not _validate_click())):
             raise _PreconditionChanged
+        if observe_during_write:
+            inventory_baseline = before
+            last_slot_descriptor = inventory._slots.get(slot)
         submitted = None
 
     async def submit() -> _PlacementReason | None:
@@ -511,11 +535,13 @@ async def observe_placement(
             if submitted is False:
                 raise
             return "send_failed"
-        last_slot_descriptor = inventory._slots.get(slot)
-        observed = inventory._observed_stack(slot)
-        if observed is not None and observed.count > 0 and _item_identity(observed) == _item_identity(before):
-            inventory_baseline = observed
+        if not observe_during_write:
+            last_slot_descriptor = inventory._slots.get(slot)
+            observed = inventory._observed_stack(slot)
+            if observed is not None and observed.count > 0 and _item_identity(observed) == _item_identity(before):
+                inventory_baseline = observed
         submitted = True
+        finish_if_observed()
         return None
 
     unsubscribe_block = blocks.subscribe_block_changes(on_block, dimension_id=dimension, position=target, layer=0)
@@ -523,6 +549,7 @@ async def observe_placement(
     unsubscribe_end = packets.subscribe_reader_end(lambda _cause: finish("disconnected"))
     return await _wait_for_placement(
         submit(), finished, timeout, result, unsubscribe_block, unsubscribe_packet, unsubscribe_end,
+        advance=_advance,
     )
 
 

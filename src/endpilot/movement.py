@@ -3,9 +3,9 @@
 import asyncio
 import math
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import ExitStack, asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import islice
 from struct import pack, unpack
@@ -19,7 +19,7 @@ from .expression import animation
 from .stair_motion import is_stair_ascent, stair_height
 from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, BlockInteractionGoal, Cell, EntityNearGoal, EntityVisibilityGoal, FootGoal, NavigationEvent, NavigationGoal,
-    NavigationPlan, NavigationResult, NavigationRules, Point,
+    NavigationEdit, NavigationPlan, NavigationResult, NavigationRules, Point,
     _GoalState, _LADDER_APPROACH, _LADDER_DECK_LENGTH, _LADDER_STRIDE, _STANDING_HEAD_HEIGHT,
     _StandingGraph,
     _VisibilityBudgetExhausted, _VisibilityScanBudget, _WATER_DECK_LENGTH, _WATER_SHORT_SPAN, _aim_point,
@@ -34,6 +34,13 @@ from .simulation import (
 
 if TYPE_CHECKING:
     from .blocks import Blocks
+
+
+_EditResources = Callable[[NavigationRules], tuple[Callable[[Cell], bool] | None, int, object]]
+_ApplyEdit = Callable[
+    [NavigationEdit, Callable[[], bool], Callable[[], bool], Callable[[], Awaitable[int]], float],
+    Awaitable[Literal["confirmed", "unknown", "unreachable"]],
+]
 
 
 # Stock surfaces measured to share the ordinary full-height speed and coast.
@@ -493,6 +500,7 @@ class Movement:
         self._active_done: asyncio.Event | None = None
         self._navigation_pose: asyncio.Task | None = None
         self._navigation_wake: asyncio.Event | None = None
+        self._navigation_edit: asyncio.Task | None = None
         self._follow_target_id: int | None = None
         self._ticker: asyncio.Task | None = None
         self._closing = False
@@ -983,6 +991,7 @@ class Movement:
             self._sprint_jump_extra = (0.0, 0.0)
             if self._respawn_pending:
                 self._stop_requested = True
+                self._cancel_navigation_edit()
                 self._input_position = None
                 self._ray_pose_current = False
                 self._updated.clear()
@@ -1002,6 +1011,7 @@ class Movement:
             self._clear_pose_observations()
             self._velocity = (0.0, 0.0, 0.0)
             self._stop_requested = True
+            self._cancel_navigation_edit()
             self._clear_manual_input()
             self._clear_horse_input()
             self._finish_jump()
@@ -2533,6 +2543,7 @@ class Movement:
             self._stop_requested = True
             if self._navigation_pose is not None:
                 self._navigation_pose.cancel()
+            self._cancel_navigation_edit()
             if self._navigation_wake is not None:
                 self._navigation_wake.set()
             await done.wait()
@@ -2542,6 +2553,10 @@ class Movement:
                     self._move_target = None
                     self._held_controls.difference_update(_DIRECTION_CONTROLS)
                     self._manual_vector = (0.0, 0.0)
+
+    def _cancel_navigation_edit(self) -> None:
+        if self._navigation_edit is not None and not self._navigation_edit.cancelling():
+            self._navigation_edit.cancel()
 
     async def walk_forward(self, ticks: int = 24) -> int:
         """Submit forward input at 20 Hz, then release it. Return submitted moving frames."""
@@ -3190,7 +3205,8 @@ class Movement:
     def _carpet_walking(self, blocks, goal, rules):
         return isinstance(_singleton_goal(goal), (FootGoal, BlockInteractionGoal)) and self._standard_ground_motion(blocks)
 
-    def plan_navigation(self, blocks, goal: NavigationGoal, rules: NavigationRules) -> NavigationPlan:
+    def plan_navigation(self, blocks, goal: NavigationGoal, rules: NavigationRules, *,
+                        edit_resources: _EditResources | None = None) -> NavigationPlan:
         _require_goal(goal)
         if not isinstance(rules, NavigationRules):
             raise TypeError("expected NavigationRules")
@@ -3208,6 +3224,8 @@ class Movement:
         if not self._navigation_start_is_standing(blocks, start, grass_path_walking, carpet=start_carpet):
             return NavigationPlan(goal, rules, blocks.dimension_id, start, "unreachable")
         calibrated = self._standard_ground_motion(blocks)
+        can_dig, place_count, _ = (edit_resources(rules) if edit_resources is not None
+                                   and (rules.max_digs or rules.max_placements) else (None, 0, None))
         graph = _StandingGraph(blocks, start, rules, allow_vertical=not (self._sprint_key or self._sneaking),
                                allow_gap=calibrated, allow_stone_ledge_drop=calibrated, allow_ladder=calibrated,
                                allow_lower_slab_lane=calibrated,
@@ -3219,12 +3237,14 @@ class Movement:
         return graph.plan(start, current_goal, limit=rules.max_expansions,
                           start_visibility_standing=self._navigation_visibility_standing,
                           dry_flat_stance=partial(_dry_cruise_stance, blocks) if calibrated else None,
-                          window_origins=frozenset({start}))
+                          window_origins=frozenset({start}), can_dig=can_dig, place_count=place_count)
 
     async def navigate(self, blocks, goal: NavigationGoal, rules: NavigationRules, *,
                        ticks: int, timeout: float, follow: bool = False,
                        on_plan: Callable[[NavigationPlan], None] | None = None,
-                       on_event: Callable[[NavigationEvent], None] | None = None) -> NavigationResult:
+                       on_event: Callable[[NavigationEvent], None] | None = None,
+                       edit_resources: _EditResources | None = None,
+                       apply_edit: _ApplyEdit | None = None) -> NavigationResult:
         _require_goal(goal)
         if not isinstance(rules, NavigationRules):
             raise TypeError("expected NavigationRules")
@@ -3238,7 +3258,8 @@ class Movement:
         deadline = loop.time() + timeout
         if on_event is None:
             return await self._navigate_goal(blocks, goal, rules, ticks, deadline=deadline, follow=follow,
-                                             on_plan=on_plan, local_windows=True)
+                                             on_plan=on_plan, local_windows=True,
+                                             edit_resources=edit_resources, apply_edit=apply_edit)
 
         def emit(event: NavigationEvent) -> None:
             try:
@@ -3252,7 +3273,7 @@ class Movement:
         try:
             result = await self._navigate_goal(
                 blocks, goal, rules, ticks, deadline=deadline, follow=follow, on_plan=on_plan, emit_event=emit,
-                local_windows=True,
+                local_windows=True, edit_resources=edit_resources, apply_edit=apply_edit,
             )
         except asyncio.CancelledError:
             emit(NavigationEvent("finished", goal, reason="cancelled"))
@@ -3280,7 +3301,9 @@ class Movement:
                              emit_event: Callable[[NavigationEvent], None] | None = None,
                              near_anchor: Callable[[], Point | None] | None = None,
                              near_clearance: Callable[[Point, Point], bool | None] | None = None,
-                             settle_epoch: int | None = None):
+                             settle_epoch: int | None = None,
+                             edit_resources: _EditResources | None = None,
+                             apply_edit: _ApplyEdit | None = None):
         self._require_prediction()
         loop = asyncio.get_running_loop()
         if near_anchor is not None:
@@ -3361,6 +3384,7 @@ class Movement:
                         instances=instances, preferred_goal=preferred_goal, on_plan=on_plan, emit_event=emit_event,
                         near_anchor=near_anchor, near_clearance=near_clearance, follow_wake=wake,
                         grass_path_walking=grass_path_walking, local_windows=local_windows,
+                        edit_resources=edit_resources, apply_edit=apply_edit,
                     )
             finally:
                 self._navigation_wake = None
@@ -3377,7 +3401,7 @@ class Movement:
                              instances, preferred_goal=None, on_plan: Callable[[NavigationPlan], None] | None = None,
                              emit_event: Callable[[NavigationEvent], None] | None = None,
                              near_anchor=None, near_clearance=None, follow_wake: asyncio.Event | None = None,
-                             grass_path_walking=None, local_windows=False):
+                             grass_path_walking=None, local_windows=False, edit_resources=None, apply_edit=None):
         calibrated = not legacy and self._standard_ground_motion(blocks)
         destination_goal = _singleton_goal(goal)
         foot_goal = destination_goal if isinstance(destination_goal, FootGoal) else None
@@ -3415,6 +3439,20 @@ class Movement:
         pending_error = None
         window_origins = {start} if local_windows else None
         moving_anchors = ()
+        planned_edit = None
+        edit_stamp = replacement_plan = None
+        digs = placements = 0
+        edit_submitted = False
+        edits_enabled = apply_edit is not None and edit_resources is not None and (rules.max_digs or rules.max_placements)
+
+        def target_ids(target):
+            if isinstance(target, (EntityNearGoal, EntityVisibilityGoal)):
+                yield target.entity_id
+            elif isinstance(target, (AnyGoal, AllGoal)):
+                for child in target.goals:
+                    yield from target_ids(child)
+
+        edit_target_ids = tuple(target_ids(goal)) if edits_enabled else ()
 
         flat_columns = set()
         flat_sections = {}
@@ -3470,7 +3508,7 @@ class Movement:
             return NavigationResult(status, submitted, expanded, cell, matches)
 
         def invalidate(reason, *, preserve_cruise=False):
-            nonlocal route, active_plan, corner_corridor, last_cruise_corridor, recenter_corridor
+            nonlocal route, active_plan, corner_corridor, last_cruise_corridor, recenter_corridor, planned_edit
             # A new target can replace the path while the current footprint still
             # straddles a cell from the previous, already checked cruise.
             if route is not None and (preserve_cruise or (follow_wake is not None and reason == "goal_unmatched")):
@@ -3480,6 +3518,7 @@ class Movement:
                       and self._foot_cell(self._input_position) in recenter_corridor):
                 recenter_corridor = None
             route = corner_corridor = last_cruise_corridor = None
+            planned_edit = None
             plan, active_plan = active_plan, None
             if emit_event is not None and plan is not None:
                 emit_event(NavigationEvent("invalidated", original_goal, plan=plan, reason=reason))
@@ -3695,6 +3734,31 @@ class Movement:
         visibility_budget = _VisibilityScanBudget(rules.max_expansions, expired)
         visibility_standing = self._navigation_visibility_standing
 
+        def search_rules():
+            return (replace(rules, max_digs=rules.max_digs - digs, max_placements=rules.max_placements - placements)
+                    if digs or placements else rules)
+
+        def edit_observations(resource_snapshot):
+            targets = tuple(self._navigation_entity_feet(entity_id, instances) for entity_id in edit_target_ids)
+            return blocks._navigation_revision, targets, resource_snapshot
+
+        def search(current, current_goal, start_eye, bounds, resources):
+            nonlocal expanded
+            can_dig, place_count, resource_snapshot = resources
+            stamp = edit_observations(resource_snapshot) if edits_enabled else None
+            graph.rules = bounds
+            try:
+                plan = graph.plan(
+                    current, current_goal, limit=None if legacy else rules.max_expansions - expanded,
+                    used_ascents=used_ascents, expired=None if legacy else expired, start_eye=start_eye,
+                    start_visibility_standing=visibility_standing, dry_flat_stance=dry_cruise_stance if calibrated else None,
+                    window_origins=window_origins, can_dig=can_dig, place_count=place_count,
+                )
+            finally:
+                graph.rules = rules
+            expanded += plan.expanded
+            return (replace(plan, rules=rules) if bounds is not rules else plan), stamp
+
         def interrupted(*, check_deadline=True):
             if self._server_disconnected:
                 raise ConnectionError("server disconnected during movement")
@@ -3778,6 +3842,78 @@ class Movement:
                 release_input = False
             aimed_cell = cell
             route = None
+
+        async def execute_edit(edit):
+            nonlocal remaining, edit_submitted
+            start_tick = self._tick
+
+            def valid_stance():
+                position = self._input_position
+                return (dimension_is_current() and not self._stop_requested and not expired()
+                        and (follow_wake is None or self._navigation_entity_feet(goal.entity_id, instances) is not None)
+                        and self._can_send_input and self._stationary_mining_pose() is not None
+                        and self._teleport_pending is None and self._observed_ground is not False
+                        and position is not None and self._foot_cell(position) == edit.stance
+                        and self._at_standing_height(edit.stance[1])
+                        and at_center(edit.stance, position[0], position[2]) and horizontal_speed() < _REST_SPEED
+                        and blocks._flat_stance(edit.stance, allow_vegetation=True) is True)
+
+            def mark_submitted():
+                nonlocal edit_submitted, replacement_plan
+                bounds = search_rules()
+                resources = edit_resources(bounds)
+                current_goal = self._navigation_goal(blocks, goal, instances, visibility_budget=visibility_budget)
+                position = self._input_position
+                goal_met, _ = graph.check_goal(current_goal, edit.stance, eye=position,
+                                               visibility_standing=visibility_standing)
+                if goal_met is True or edit_observations(resources[2]) != edit_stamp:
+                    revised = search(edit.stance, current_goal, position, bounds, resources)
+                    plan, _ = revised
+                    if goal_met is True or plan.status != "found" or not plan.edits or plan.edits[0] != edit:
+                        replacement_plan = revised
+                        return False
+                if expired():
+                    return False
+                edit_submitted = True
+                return True
+
+            async def advance():
+                # Keep the input stream active until the server's receipt. Mining reserves release.
+                if remaining - (self._tick - start_tick) <= int(edit.kind == "dig") or expired():
+                    raise TimeoutError("navigation edit input exhausted")
+                if not valid_stance():
+                    raise TimeoutError("navigation edit stance changed")
+                return await self._send_input(False, move_vector=(0.0, 0.0))
+
+            task = self._navigation_edit = asyncio.create_task(
+                apply_edit(edit, valid_stance, mark_submitted, advance, max(0, deadline - loop.time())),
+            )
+            try:
+                await asyncio.wait((task,))
+                if self._server_disconnected and edit_submitted:
+                    return outcome("unknown")
+                result = interrupted(check_deadline=False)
+                if result is not None:
+                    return result
+                if expired():
+                    return outcome("unknown" if edit_submitted else "budget")
+                return task.result()
+            finally:
+                self._cancel_navigation_edit()
+                try:
+                    cancellation = None
+                    while not task.done():
+                        try:
+                            await asyncio.wait((task,))
+                        except asyncio.CancelledError as error:
+                            cancellation = error
+                    if not task.cancelled():
+                        task.exception()
+                    if cancellation is not None:
+                        raise cancellation
+                finally:
+                    self._navigation_edit = None
+                    remaining -= self._tick - start_tick
 
         @asynccontextmanager
         async def release_on_exit(*, sneak_changed=False, budgeted=False, guard=None):
@@ -5288,6 +5424,25 @@ class Movement:
                                 return abandon(status, "stance_unavailable")
                             invalidate("stance_unavailable")
                         elif current == aimed_cell and reached_cell(current, x, z) and self._teleport_pending is None:
+                            if planned_edit is not None:
+                                if remaining < (2 if planned_edit.kind == "dig" else 1):
+                                    return outcome("budget")
+                                result = await execute_edit(planned_edit)
+                                if isinstance(result, NavigationResult):
+                                    return result
+                                if replacement_plan is not None:
+                                    aimed_cell = None
+                                    invalidate("edge_unavailable")
+                                    continue
+                                if result != "confirmed":
+                                    return outcome(result)
+                                digs += int(planned_edit.kind == "dig")
+                                placements += int(planned_edit.kind == "place")
+                                if emit_event is not None:
+                                    emit_event(NavigationEvent("transition_completed", original_goal, plan=active_plan))
+                                edit_submitted = False
+                                planned_edit = active_plan = aimed_cell = None
+                                continue
                             if active_plan is not None and active_plan.status == "partial":
                                 if partial_advances(current_goal, current):
                                     window_origins.add(current)
@@ -5343,20 +5498,21 @@ class Movement:
                             elif active_plan is not None and active_plan.status == "partial":
                                 if not partial_advances(current_goal, route[-1]):
                                     invalidate("goal_unmatched")
-                            elif graph.check_goal(current_goal, route[-1])[0] is not True:
+                            elif planned_edit is None and graph.check_goal(current_goal, route[-1])[0] is not True:
                                 invalidate("goal_unmatched")
                         if route is None:
                             # An invalidation observer can synchronously request a stop.
                             if emit_event is not None and self._stop_requested:
                                 return interrupted()
-                            limit = None if legacy else rules.max_expansions - expanded
                             start_eye = (x, y, z) if reached_cell(current, x, z) else None
-                            plan = graph.plan(current, current_goal, limit=limit, used_ascents=used_ascents,
-                                              expired=None if legacy else expired, start_eye=start_eye,
-                                              start_visibility_standing=visibility_standing,
-                                              dry_flat_stance=dry_cruise_stance if calibrated else None,
-                                              window_origins=window_origins)
-                            expanded += plan.expanded
+                            bounds = search_rules()
+                            resources = edit_resources(bounds) if edits_enabled else (None, 0, None)
+                            if (replacement_plan is not None and replacement_plan[0].start == current
+                                    and replacement_plan[1] == edit_observations(resources[2])):
+                                plan, edit_stamp = replacement_plan
+                            else:
+                                plan, edit_stamp = search(current, current_goal, start_eye, bounds, resources)
+                            replacement_plan = None
                             search_expired = expired()
                             has_route = plan.status in ("found", "partial")
                             adopted = (not search_expired and has_route and (legacy or remaining >= 0)
@@ -5393,9 +5549,12 @@ class Movement:
                                 and self._fall_velocity is None and self._at_standing_height(current_y, tolerance=.001)
                                 and dry_cruise_stance(current) else None
                             )
-                            route = deque(plan.nodes)
+                            planned_edit = plan.edits[0] if plan.edits else None
+                            prefix = (plan.nodes if planned_edit is None else
+                                      plan.nodes[:plan.nodes.index(planned_edit.stance) + 1])
+                            route = deque(prefix)
                             if local_windows:
-                                update_flat_watch(plan.nodes)
+                                update_flat_watch(prefix)
                             notify_plan = on_plan is not None and adopted
                             if notify_plan:
                                 try:
@@ -5409,7 +5568,7 @@ class Movement:
                                 if result is not None:
                                     return result
                             # An ascent starts from rest, including after a flat approach to the ledge.
-                            use_ground_velocity |= any(cell[1] > current_y for cell in plan.nodes)
+                            use_ground_velocity |= any(cell[1] > current_y for cell in prefix)
 
                         extra = cruise_target(anchor, route)
                         corner = (None if corner_corridor is not None or skipped_corner == (anchor, route[0])
@@ -5437,7 +5596,7 @@ class Movement:
                             corner_corridor = corner = recenter_corridor = None
                             anchor = route.popleft()
                             if not route:
-                                if active_plan is not None and active_plan.status == "partial":
+                                if planned_edit is not None or (active_plan is not None and active_plan.status == "partial"):
                                     await release_at_arrival(anchor)
                                     continue
                                 matches, faces = graph.check_goal(current_goal, anchor, eye=(x, y, z),
@@ -5500,7 +5659,8 @@ class Movement:
                             route = aimed_cell = corner_corridor = None
                             continue
                         if remaining <= 0:
-                            if (foot_goal is not None and (active_plan is None or active_plan.status == "found")
+                            if (foot_goal is not None and planned_edit is None
+                                    and (active_plan is None or active_plan.status == "found")
                                     and len(route) == 1 and current == route[0]
                                     and release_input and use_ground_velocity and at_center(current, x, z)
                                     and self._observed_ground is True and self._teleport_pending is None
@@ -5611,6 +5771,8 @@ class Movement:
                     raise
                 if pending_error is not None:
                     raise pending_error from error
+                if edit_submitted:
+                    return outcome("unknown")
                 if follow_wake is not None:
                     return parked_status() if parked else interrupted()
                 return outcome("budget")
@@ -5630,9 +5792,12 @@ class Movement:
         async with self._action_lock:
             if self._input_position is None:
                 await self.wait_for_position_sync()
-            item_use = None if build_item_use is None else build_item_use()
-            return await self._send_input(False, block_actions=actions, before_send=before_send,
-                                          item_use_transaction=item_use, manual_input=True)
+            return await self._send_block_actions_owned(actions, before_send=before_send, build_item_use=build_item_use)
+
+    async def _send_block_actions_owned(self, actions, *, before_send=None, build_item_use=None) -> int:
+        item_use = None if build_item_use is None else build_item_use()
+        return await self._send_input(False, block_actions=actions, before_send=before_send,
+                                      item_use_transaction=item_use, manual_input=True)
 
     async def aclose(self):
         """Stop active movement and drain the input ticker before the transport closes."""
@@ -5658,6 +5823,7 @@ class Movement:
         self._clock.stop()
         self._clear_swimming()
         self._stop_requested = True
+        self._cancel_navigation_edit()
         if self._navigation_wake is not None:
             self._navigation_wake.set()
         self._clear_manual_input()

@@ -326,6 +326,7 @@ class _MiningOperation:
     epoch: int
     interrupted: asyncio.Future[None]
     released: asyncio.Future[tuple[bool, int | None, Exception | None]]
+    send_actions: Callable | None = None
     attempt: _MiningAttempt | None = None
     accepts_stop: bool = True
     interruption: Literal["stopped", "replaced"] | None = None
@@ -461,6 +462,7 @@ class Blocks:
         self._sub_chunks: dict[tuple[int, int, int], SubChunk | None] = {}
         self._terrain_storage = _terrain_storage
         self._terrain_epoch = 0
+        self._navigation_revision = 0
         if _terrain_storage is not None:
             self._terrain_encoder = _TerrainEncoder(_terrain_storage.session, self._terrain_value)
         self._block_entities: dict[tuple[int, int, int], dict[tuple[int, int, int], nbt.CompoundTag]] = {}
@@ -646,6 +648,7 @@ class Blocks:
             bounds = _publisher_bounds(self.packets.protocol.decode(raw))
             if bounds != self._published_bounds:
                 self._published_bounds = bounds
+                self._navigation_revision += 1
                 for key in tuple(self._sub_chunks):
                     if not self._column_is_published(key[0], key[2]):
                         del self._sub_chunks[key]
@@ -801,7 +804,10 @@ class Blocks:
             return
         before = self.observed_block(position, layer=layer) if self._block_observers else None
         runtime_id = int(change.runtime_id)
-        self._updates[(*position, layer)] = runtime_id
+        key = (*position, layer)
+        if self._updates.get(key) != runtime_id:
+            self._navigation_revision += 1
+        self._updates[key] = runtime_id
         storage = self._terrain_storage
         if storage is not None and storage.accepting:
             storage.sparse(self.dimension_id, position, layer, self._terrain_encoder, runtime_id)
@@ -817,6 +823,7 @@ class Blocks:
                 self._notify_observers(self._block_observers, BlockChange(self.dimension_id, before, after))
 
     def _set_sub_chunk(self, key: tuple[int, int, int], chunk: SubChunk | None, block_entities=None) -> None:
+        self._navigation_revision += 1
         replacing = key in self._sub_chunks
         self._sub_chunks[key] = chunk
         for pos in tuple(self._updates):
@@ -2779,6 +2786,7 @@ class Blocks:
         self, actions, target: MiningTarget | None, epoch: int, *,
         validate: Callable[[], None] | None = None, build_item_use: Callable[[], object] | None = None,
         continuing_generation: int | None = None, on_commit: Callable[[], None] | None = None,
+        send_actions: Callable | None = None,
     ) -> int:
         def commit():
             self._check_mining_epoch(epoch)
@@ -2797,7 +2805,9 @@ class Blocks:
             if on_commit is not None:
                 on_commit()
 
-        return await self.movement.send_block_actions(
+        if send_actions is None:
+            send_actions = self.movement.send_block_actions
+        return await send_actions(
             actions, before_send=commit, build_item_use=build_item_use,
         )
 
@@ -3024,6 +3034,8 @@ class Blocks:
         before_start: Callable[[], None] | None = None,
         _prepare_start: Callable[[], None] | None = None,
         _accept_update: Callable[[BlockUpdate], bool] | None = None,
+        _send_actions: Callable | None = None,
+        _advance: Callable | None = None,
     ) -> BlockUpdate:
         """Hold a server-authoritative break until a block update is observed.
 
@@ -3102,7 +3114,14 @@ class Blocks:
                     unsubscribe = self._watch_source_water_target(water)
 
             try:
-                if replace_current:
+                if _send_actions is not None:
+                    # Navigation already owns movement. Never queue behind a
+                    # miner which can be holding this lock while awaiting input.
+                    if self._mining_lock.locked() or self._mining_target is not None:
+                        raise MiningAborted("another mining action owns the input")
+                    async with asyncio.timeout(0):
+                        await self._mining_lock.acquire()
+                elif replace_current:
                     check_start()
                     await self._acquire_mining_replacement(epoch)
                 else:
@@ -3114,10 +3133,10 @@ class Blocks:
         try:
             self._check_mining_epoch(epoch)
             loop = asyncio.get_running_loop()
-            operation = _MiningOperation(epoch, loop.create_future(), loop.create_future())
+            operation = _MiningOperation(epoch, loop.create_future(), loop.create_future(), send_actions=_send_actions)
             self._mining_operation = operation
             return await self._mine_observed(
-                position, face, budget.when(), before_start, operation, prepare_start, _accept_update, water,
+                position, face, budget.when(), before_start, operation, prepare_start, _accept_update, water, _advance,
             )
         finally:
             if unsubscribe is not None:
@@ -3125,7 +3144,7 @@ class Blocks:
             self._finish_mining_turn()
 
     async def _mine_observed(self, position, face, deadline, before_start, operation, prepare_start,
-                             accept_update, water: _SourceWaterMining | None) -> BlockUpdate:
+                             accept_update, water: _SourceWaterMining | None, advance=None) -> BlockUpdate:
         b = self.packets.protocol.binding
         target = MiningTarget(position, face)
         loop = asyncio.get_running_loop()
@@ -3218,13 +3237,21 @@ class Blocks:
                 actions.append(("START_DESTROY_BLOCK", position, face))
                 submission = asyncio.create_task(self._submit_mining(
                     actions, target, epoch, validate=start, build_item_use=prepare, on_commit=remember_attempt,
+                    send_actions=operation.send_actions,
                 ))
                 await asyncio.wait((submission, operation.interrupted), return_when=asyncio.FIRST_COMPLETED)
                 if submission.done():
                     submission.result()
                 check_interruption()
-                await asyncio.wait((waiter, operation.interrupted), return_when=asyncio.FIRST_COMPLETED)
-                check_interruption()
+                while True:
+                    ready, _ = await asyncio.wait(
+                        (waiter, operation.interrupted), return_when=asyncio.FIRST_COMPLETED,
+                        timeout=None if advance is None else 0.05,
+                    )
+                    check_interruption()
+                    if ready:
+                        break
+                    await advance()
                 raw = waiter.result()
             if raw.packet_id == b.DisconnectPacket.ID:
                 raise ConnectionError("server disconnected while mining")
@@ -3275,6 +3302,7 @@ class Blocks:
             try:
                 return await self._submit_mining(
                     self._release_mining_actions(release), None, operation.epoch, validate=commit_release,
+                    send_actions=operation.send_actions,
                 )
             except asyncio.CancelledError:
                 self._check_mining_epoch(operation.epoch)

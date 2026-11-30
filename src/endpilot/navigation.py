@@ -1,19 +1,28 @@
 """Immutable goals and bounded planning over observed standing positions."""
 
 from collections.abc import Callable
+from copy import copy
 from dataclasses import dataclass, field
 from fractions import Fraction
 from heapq import heappop, heappush
 import math
+import re
 from typing import Literal
 
 from .stair_motion import is_stair_ascent, stair_edge
-from .block_raycast import BlockRaycastResult, _UNIT_BOX, _block_interaction_probe, _trace_blocks, _validate_distance
-from .blocks import FACE_OFFSETS
+from .block_raycast import (
+    BlockRaycastResult, OutlineObservation, _UNIT_BOX, _block_interaction_probe, _trace_blocks, _validate_distance,
+    trace_mining_face,
+)
+from .blocks import (
+    FACE_OFFSETS, BlockObservation, Blocks, BlockState, BlockStateObservation, _ORDINARY_MINING_REACH,
+    vanilla_block_state_from_properties,
+)
 
 
 Cell = tuple[int, int, int]
 Point = tuple[float, float, float]
+type _OutlineAt = Callable[[Cell], OutlineObservation]
 _STANDING_HEAD_HEIGHT = 1.52
 _HORIZONTAL_STEPS = ((0, 1), (1, 0), (0, -1), (-1, 0))
 _HORIZONTAL_FACES = {offset: face for face, offset in FACE_OFFSETS.items() if offset[1] == 0}
@@ -47,6 +56,15 @@ def _radius(value) -> float:
     if not math.isfinite(value) or value < 0:
         raise ValueError("radius must be finite and nonnegative")
     return value
+
+
+def _block_name(name: str) -> str:
+    if not isinstance(name, str):
+        raise TypeError("expected a block name")
+    qualified = name if ":" in name else f"minecraft:{name}"
+    if re.fullmatch(r"[a-z0-9_.-]+:[a-z0-9_./-]+", qualified) is None:
+        raise ValueError("expected a valid block name")
+    return qualified
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,7 +244,7 @@ def _require_goal(goal) -> None:
 
 @dataclass(frozen=True, slots=True)
 class NavigationCosts:
-    """Positive costs for directed standing steps.
+    """Positive costs for directed standing steps and authorized edits.
 
     A gap jump costs two walks. A stone ledge drop costs one downward step per block.
     A ladder traversal costs one upward or downward step per rung.
@@ -236,9 +254,11 @@ class NavigationCosts:
     walk: float = 1.0
     up: float = 1.0
     down: float = 1.0
+    dig: float = 8.0
+    place: float = 4.0
 
     def __post_init__(self):
-        for name in ("walk", "up", "down"):
+        for name in ("walk", "up", "down", "dig", "place"):
             value = float(getattr(self, name))
             if not math.isfinite(value) or value <= 0:
                 raise ValueError("navigation costs must be positive and finite")
@@ -247,7 +267,7 @@ class NavigationCosts:
 
 @dataclass(frozen=True, slots=True)
 class NavigationRules:
-    """Search bounds and budgets, with optional verified still-water crossings.
+    """Search bounds and budgets with optional water crossings and block edits.
 
     Goal navigation can advance its horizontal search window after confirmed progress.
     The vertical bounds remain relative to the initial feet height.
@@ -255,6 +275,9 @@ class NavigationRules:
     Fully observed dry routes take priority. Swimming supports calibrated
     orthogonal crossings of still-water pools four to six columns across and
     three blocks deep.
+    An observed route without edits takes priority over an edited route.
+    Digging also requires an allowed block name and usable mining equipment.
+    Placement requires an available, stable full-cube support with a known state.
     """
 
     search_radius: int = 8
@@ -262,6 +285,10 @@ class NavigationRules:
     max_expansions: int = 16384
     costs: NavigationCosts = NavigationCosts()
     allow_swimming: bool = False
+    max_digs: int = 0
+    max_placements: int = 0
+    dig_blocks: tuple[str, ...] = ()
+    support_block: str = "minecraft:stone"
 
     def __post_init__(self):
         for name in ("search_radius", "vertical_radius", "max_expansions"):
@@ -272,6 +299,14 @@ class NavigationRules:
             raise TypeError("expected NavigationCosts")
         if not isinstance(self.allow_swimming, bool):
             raise TypeError("allow_swimming must be a bool")
+        for name in ("max_digs", "max_placements"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        if isinstance(self.dig_blocks, str):
+            raise TypeError("dig_blocks must be a sequence of block names")
+        object.__setattr__(self, "dig_blocks", tuple(map(_block_name, self.dig_blocks)))
+        object.__setattr__(self, "support_block", _block_name(self.support_block))
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,8 +341,25 @@ def _aim_point(matches: tuple[BlockFaceMatch, ...]) -> Point | None:
 
 
 @dataclass(frozen=True, slots=True)
+class NavigationEdit:
+    """A conditional block action from the specified standing cell."""
+
+    kind: Literal["dig", "place"]
+    stance: Cell
+    position: Cell
+    block_name: str
+
+    def __post_init__(self):
+        if self.kind not in ("dig", "place"):
+            raise ValueError("expected a dig or place edit")
+        object.__setattr__(self, "stance", _cell(self.stance))
+        object.__setattr__(self, "position", _cell(self.position))
+        object.__setattr__(self, "block_name", _block_name(self.block_name))
+
+
+@dataclass(frozen=True, slots=True)
 class NavigationPlan:
-    """Read-only route snapshot, including both endpoints of a found or partial route."""
+    """Read-only route snapshot including both endpoints and any conditional edits in traversal order."""
 
     goal: NavigationGoal
     rules: NavigationRules
@@ -318,6 +370,7 @@ class NavigationPlan:
     matches: tuple[BlockFaceMatch, ...] = ()
     cost: Fraction | None = None
     expanded: int = 0
+    edits: tuple[NavigationEdit, ...] = ()
 
     @property
     def endpoint(self) -> Cell | None:
@@ -375,7 +428,7 @@ class _GoalState:
     block_exists: bool | None = None
     children: "tuple[_GoalState, ...]" = ()
     interaction_probe: Callable[[Point], BlockRaycastResult] | None = None
-    visibility_probe: Callable[[Point], bool | None] | None = None
+    visibility_probe: Callable[[Point, _OutlineAt | None], bool | None] | None = None
 
     def moving_anchors(self) -> tuple[Cell | None, ...]:
         if isinstance(self.goal, (EntityNearGoal, EntityVisibilityGoal)):
@@ -431,6 +484,7 @@ class _GoalState:
 
     def check(
         self, cell: Cell, *, eye: Point | None = None, visibility_standing: Callable[[], bool] | None = None,
+        edited_blocks: "_EditedBlocks | None" = None,
     ) -> tuple[bool | None, tuple[BlockFaceMatch, ...]]:
         goal = self.goal
         if isinstance(goal, FootGoal):
@@ -453,9 +507,12 @@ class _GoalState:
         if isinstance(goal, BlockFaceGoal):
             delta = tuple(a - b for a, b in zip(cell, goal.position))
             face = _HORIZONTAL_FACES.get(delta)
-            if face is None or self.block_exists is False:
+            if face is None:
                 return False, ()
-            if self.block_exists is None:
+            exists = self.block_exists if edited_blocks is None else _block_exists(edited_blocks, goal.position)
+            if exists is False:
+                return False, ()
+            if exists is None:
                 return None, ()
             return True, (BlockFaceMatch(goal.position, face),)
         if isinstance(goal, EntityVisibilityGoal):
@@ -468,12 +525,13 @@ class _GoalState:
                 # The synchronized input origin is 1.62 blocks above the feet.
                 x, y, z = eye
                 head = (x, y - 1.62 + _STANDING_HEAD_HEIGHT, z)
-            return self.visibility_probe(head), ()
+            return self.visibility_probe(head, None if edited_blocks is None else edited_blocks._outline_at), ()
         if self.interaction_probe is not None:
             x, y, z = cell
             if isinstance(goal, BlockPlacementGoal) and goal.destination in (cell, (x, y + 1, z)):
                 return False, ()
-            hit = self.interaction_probe(eye if eye is not None else (x + 0.5, y + 1.62, z + 0.5))
+            probe = self.interaction_probe if edited_blocks is None else _interaction_probe(goal, edited_blocks)
+            hit = probe(eye if eye is not None else (x + 0.5, y + 1.62, z + 0.5))
             if hit.status == "hit":
                 assert hit.position is not None and hit.face is not None and hit.click_pos is not None
                 if isinstance(goal, BlockPlacementGoal):
@@ -481,7 +539,8 @@ class _GoalState:
                 return True, (BlockInteractionMatch(hit.position, hit.face, hit.click_pos),)
             return (None if hit.status == "unknown" else False), ()
 
-        values = tuple(child.check(cell, eye=eye, visibility_standing=visibility_standing) for child in self.children)
+        values = tuple(child.check(cell, eye=eye, visibility_standing=visibility_standing, edited_blocks=edited_blocks)
+                       for child in self.children)
         if isinstance(goal, AllGoal):
             if any(value is False for value, _ in values):
                 return False, ()
@@ -537,19 +596,19 @@ def _block_placement_probe(goal: BlockPlacementGoal, blocks) -> Callable[[Point]
 
 def _entity_visibility_probe(
     goal: EntityVisibilityGoal, point: Point, blocks, budget: _VisibilityScanBudget,
-) -> Callable[[Point], bool | None]:
+) -> Callable[[Point, _OutlineAt | None], bool | None]:
     dimension = blocks.dimension_id
     outline_at = blocks._outline_at
     target = tuple(map(Fraction, point))
     range_squared = Fraction(goal.max_distance) ** 2
 
-    def visible(eye: Point) -> bool | None:
+    def visible(eye: Point, edited_outline: _OutlineAt | None) -> bool | None:
         origin = tuple(map(Fraction, eye))
         direction = tuple(end - start for end, start in zip(target, origin, strict=True))
         length_squared = sum(value * value for value in direction)
         if length_squared > range_squared:
             return False
-        hit = _trace_blocks(origin, direction, dimension, goal.max_distance, outline_at,
+        hit = _trace_blocks(origin, direction, dimension, goal.max_distance, edited_outline or outline_at,
                             direction_length_squared=length_squared, stop_at_point=True, any_known_hit=True,
                             visit_cell=budget.visit_cell)
         budget.check_deadline()
@@ -558,20 +617,26 @@ def _entity_visibility_probe(
     return visible
 
 
+def _block_exists(blocks, position: Cell) -> bool | None:
+    block = blocks.observed_block(position)
+    return None if block is None or block.is_air is None else not block.is_air
+
+
+def _interaction_probe(goal: BlockInteractionGoal | BlockPlacementGoal, blocks) -> Callable[[Point], BlockRaycastResult]:
+    if isinstance(goal, BlockPlacementGoal):
+        return _block_placement_probe(goal, blocks)
+    return _block_interaction_probe(goal.position, dimension_id=blocks.dimension_id,
+                                    max_distance=goal.max_distance, outline_at=blocks._outline_at)
+
+
 def _resolve_goal(
     goal: NavigationGoal, blocks, entity_feet: Callable[[int], Point | None],
     visibility_budget: _VisibilityScanBudget | None,
 ) -> _GoalState:
     if isinstance(goal, BlockFaceGoal):
-        block = blocks.observed_block(goal.position)
-        exists = None if block is None or block.is_air is None else not block.is_air
-        return _GoalState(goal, block_exists=exists)
-    if isinstance(goal, BlockInteractionGoal):
-        probe = _block_interaction_probe(goal.position, dimension_id=blocks.dimension_id,
-                                         max_distance=goal.max_distance, outline_at=blocks._outline_at)
-        return _GoalState(goal, interaction_probe=probe)
-    if isinstance(goal, BlockPlacementGoal):
-        return _GoalState(goal, interaction_probe=_block_placement_probe(goal, blocks))
+        return _GoalState(goal, block_exists=_block_exists(blocks, goal.position))
+    if isinstance(goal, (BlockInteractionGoal, BlockPlacementGoal)):
+        return _GoalState(goal, interaction_probe=_interaction_probe(goal, blocks))
     if isinstance(goal, NearGoal):
         return _GoalState(goal, point=goal.position)
     if isinstance(goal, EntityNearGoal):
@@ -678,12 +743,53 @@ class _RouteRank:
         return ordered
 
 
+@dataclass(frozen=True, slots=True)
+class _EditState:
+    dug: frozenset[Cell] = frozenset()
+    placed: frozenset[Cell] = frozenset()
+
+
+_NO_EDITS = _EditState()
+
+
+class _EditedBlocks(Blocks):
+    """Apply conditional effects only to the read side of the standing graph."""
+
+    def __init__(self, source: Blocks, edits: _EditState, support: BlockState | None):
+        self._source = source
+        self._edits = edits
+        self._support = support
+        self.dimension_id = source.dimension_id
+        self.hashed_runtime_ids = source.hashed_runtime_ids
+        self._protocol = source._protocol
+        self._custom_blocks = source._custom_blocks
+
+    def observed_block(self, position, *, layer=0):
+        if layer == 0:
+            if position in self._edits.dug:
+                return BlockObservation(position, None, layer, True)
+            if position in self._edits.placed:
+                assert self._support is not None
+                return BlockObservation(position, self._support.runtime_id, layer, False)
+        return self._source.observed_block(position, layer=layer)
+
+    def observed_block_state(self, position, *, layer=0):
+        if layer == 0:
+            if position in self._edits.dug:
+                return BlockStateObservation(position, None, layer, "minecraft:air", {})
+            if position in self._edits.placed:
+                assert self._support is not None
+                return BlockStateObservation(position, self._support.runtime_id, layer, self._support.name,
+                                             self._support.properties)
+        return self._source.observed_block_state(position, layer=layer)
+
+
 class _StandingGraph:
     def __init__(self, blocks, start: Cell, rules: NavigationRules, *, allow_vertical: bool,
                  allow_gap: bool = False, allow_stone_ledge_drop: bool = False, allow_ladder: bool = False,
                  allow_water: bool = False, allow_lower_slab_lane: bool = False,
-                 allow_short_descent: bool = False, allow_door: bool = False,
-                 grass_path_walking: Callable[[], bool] | None = None, carpet_walking: bool = False):
+                  allow_short_descent: bool = False, allow_door: bool = False,
+                  grass_path_walking: Callable[[], bool] | None = None, carpet_walking: bool = False):
         self.blocks = blocks
         self.origin = start
         self._min_y = start[1] - rules.vertical_radius
@@ -727,7 +833,10 @@ class _StandingGraph:
             stance = self.blocks._flat_stance(cell, allow_vegetation=True)
             if stance is False:
                 return False, ()
-        matches, faces = goal.check(cell, eye=eye, visibility_standing=visibility_standing)
+        if isinstance(self.blocks, _EditedBlocks):
+            matches, faces = goal.check(cell, eye=eye, visibility_standing=visibility_standing, edited_blocks=self.blocks)
+        else:
+            matches, faces = goal.check(cell, eye=eye, visibility_standing=visibility_standing)
         return (None, ()) if stance is None and matches is not False else (matches, faces)
 
     def in_bounds(self, cell: Cell) -> bool:
@@ -924,7 +1033,7 @@ class _StandingGraph:
         if not self.in_bounds(destination):
             return True
         x, y, z = destination
-        if _is_water_crossing(source, destination):
+        if _water_crossing_span(source, destination) is not None:
             extra = _WATER_DECK_LENGTH - 1
         elif _is_stone_ledge_drop(source, destination):
             extra = 2
@@ -934,6 +1043,113 @@ class _StandingGraph:
             return False
         return not self.in_bounds((x + dx * extra, y, z + dz * extra))
 
+    def _with_edits(self, edits: _EditState, support: BlockState | None) -> "_StandingGraph":
+        if edits == _NO_EDITS:
+            return self
+        graph = copy(self)
+        graph.blocks = _EditedBlocks(self.blocks, edits, support)
+        return graph
+
+    def _support_to_place(self, place_count: int) -> BlockState | None:
+        if place_count <= 0 or self.blocks._protocol != 2225:
+            return None
+        name = self.rules.support_block
+        # A falling block may leave the destination immediately after placement.
+        if name in ("minecraft:sand", "minecraft:red_sand", "minecraft:gravel",
+                    "minecraft:suspicious_sand", "minecraft:suspicious_gravel") or name.endswith("_concrete_powder"):
+            return None
+        support = vanilla_block_state_from_properties(name, {}, hashed=self.blocks.hashed_runtime_ids)
+        material = None if support is None else self.blocks._vanilla_state(support.runtime_id)
+        if material is None or material.unsafe_support or not material.unit_cube or material.outline != _UNIT_BOX:
+            return None
+        return support
+
+    def _edit_step(
+        self, graph: "_StandingGraph", source: Cell, destination: Cell, edits: _EditState,
+        support: BlockState | None, eye: Point | None, can_dig: Callable[[Cell], bool] | None, place_count: int,
+    ) -> tuple[_EditState, tuple[NavigationEdit, ...], bool] | None:
+        sx, sy, sz = source
+        x, y, z = destination
+        rising = y == sy + 1
+        if not graph.in_bounds(destination) or (rising and not graph.allow_vertical):
+            return None
+        blocks = graph.blocks
+        floor = (x, y - 1, z)
+        source_floor = (sx, sy - 1, sz)
+        stance_evidence = (
+            blocks._flat_stance(source),
+            blocks._stance_air(blocks.observed_block(source_floor, layer=1)),
+            blocks._stance_air(blocks.observed_block(floor, layer=1)),
+        )
+        if False in stance_evidence:
+            return None
+        confirmed = all(stance_evidence)
+        if eye is None:
+            eye = (sx + 0.5, sy + 1.62, sz + 0.5)
+        clearance = [(destination, not rising), ((x, y + 1, z), False)]
+        if rising:
+            clearance.extend((((sx, sy + 2, sz), False), ((sx, sy + 3, sz), False)))
+            ceiling = (x, y + 2, z)
+            if blocks._ascent_low_roof(ceiling) is not True:
+                clearance.append((ceiling, False))
+        digs = []
+        for position, vegetation in clearance:
+            clear = blocks._stance_clearance(position, allow_vegetation=vegetation)
+            if clear is not False:
+                continue
+            extra = blocks._stance_air(blocks.observed_block(position, layer=1))
+            if (can_dig is None or len(edits.dug) + len(digs) >= self.rules.max_digs
+                    or position in edits.placed or extra is False):
+                return None
+            observed = blocks.observed_block(position)
+            material = None if observed is None else blocks._vanilla_state(observed.runtime_id)
+            # Equipment eligibility is independent of the secondary layer checked here.
+            if (material is None or not material.unit_cube or material.name not in self.rules.dig_blocks
+                    or not can_dig(position)):
+                return None
+            confirmed &= extra is True
+            digs.append(NavigationEdit("dig", source, position, material.name))
+
+        place = blocks._stance_support(floor) is False
+        if place:
+            if (support is None or len(edits.placed) >= place_count or floor in edits.dug
+                    or blocks._stance_air(blocks.observed_block(floor)) is not True):
+                return None
+        if not digs and not place:
+            return None
+
+        actions = []
+        while digs:
+            unresolved = None
+            for edit in digs:
+                hit = trace_mining_face(eye, edit.position, dimension_id=blocks.dimension_id,
+                                        max_distance=_ORDINARY_MINING_REACH, outline_at=blocks._outline_at)
+                if hit.status == "hit":
+                    break
+                if hit.status == "unknown":
+                    unresolved = edit
+            else:
+                if unresolved is None:
+                    return None
+                edit = unresolved
+                confirmed = False
+            digs.remove(edit)
+            actions.append(edit)
+            edits = _EditState(edits.dug | {edit.position}, edits.placed)
+            blocks = self._with_edits(edits, support).blocks
+        if place:
+            assert support is not None
+            hit = _block_placement_probe(BlockPlacementGoal(floor), blocks)(eye)
+            if hit.status == "miss":
+                return None
+            confirmed &= hit.status == "hit"
+            actions.append(NavigationEdit("place", source, floor, support.name))
+            edits = _EditState(edits.dug, edits.placed | {floor})
+        edge = self._with_edits(edits, support).edge(source, destination)
+        if edge is False:
+            return None
+        return edits, tuple(actions), confirmed and edge is True
+
     def plan(self, start: Cell, goal: _GoalState, *, limit: int | None,
              used_ascents: set[tuple[Cell, Cell]] | frozenset[tuple[Cell, Cell]] = frozenset(),
              expired: Callable[[], bool] | None = None,
@@ -941,6 +1157,7 @@ class _StandingGraph:
              start_visibility_standing: Callable[[], bool] | None = None,
              dry_flat_stance: Callable[[Cell], bool] | None = None,
              window_origins: set[Cell] | frozenset[Cell] | None = None,
+             can_dig: Callable[[Cell], bool] | None = None, place_count: int = 0,
              ) -> NavigationPlan:
         expanded = 0
         args = goal.goal, self.rules, self.blocks.dimension_id, start
@@ -950,15 +1167,18 @@ class _StandingGraph:
         if stance is False:
             return NavigationPlan(*args, "unreachable")
 
-        def route_to(cell, previous):
+        def route_to(state, previous, *, allow_edits=False, edits_by_arrival=None):
             path = []
-            while cell is not None:
-                path.append(cell)
-                cell = previous[cell]
+            actions = []
+            while state is not None:
+                path.append(state[0] if allow_edits else state)
+                if edits_by_arrival and state in edits_by_arrival:
+                    actions.extend(reversed(edits_by_arrival[state]))
+                state = previous[state]
             nodes = tuple(reversed(path))
-            if isinstance(goal.goal, FootGoal) and dry_flat_stance is not None and len(nodes) >= 5:
+            if not actions and isinstance(goal.goal, FootGoal) and dry_flat_stance is not None and len(nodes) >= 5:
                 nodes = self._straighten_flat_dogleg(nodes, dry_flat_stance, expired)
-            return nodes
+            return nodes, tuple(reversed(actions))
 
         down = Fraction(self.rules.costs.down)
         up = Fraction(self.rules.costs.up)
@@ -987,19 +1207,31 @@ class _StandingGraph:
             goal_xz = destination.position
         else:
             goal_xz = None
-        searches = [(False, False)]
+        required_foot = goal.required_foot() if window_origins is not None else None
+        # A conditional route must prove the full goal within this window.
+        # An exact endpoint outside the window cannot justify any edits here.
+        goal_in_window = (required_foot is None or self.in_bounds(required_foot)) and (
+            goal_xz is None or self._in_horizontal_bounds((goal_xz[0], start[1], goal_xz[1]))
+        )
+        place_count = min(self.rules.max_placements, place_count)
+        support = self._support_to_place(place_count) if goal_in_window else None
+        dig_enabled = can_dig is not None and self.rules.max_digs > 0 and bool(self.rules.dig_blocks)
+        can_edit = goal_in_window and (support is not None or dig_enabled)
+        edit_costs = {"dig": Fraction(self.rules.costs.dig), "place": Fraction(self.rules.costs.place)} if can_edit else {}
+        searches = [(False, False, False)]
         if self.allow_water:
-            searches.append((False, True))
-        searches.append((True, self.allow_water))
+            searches.append((False, True, False))
+        if can_edit:
+            searches.append((False, self.allow_water, True))
+        searches.append((True, self.allow_water, can_edit))
         distance_to_goal = None if window_origins is None else self._window_metric(goal)
         progress_limit = None if distance_to_goal is None else min(distance_to_goal(self.origin), distance_to_goal(start))
-        required_foot = goal.required_foot() if distance_to_goal is not None else None
         partial = None
         clipped = unresolved_exit = False
         confirmed = frozenset()
         # Dry routes take priority over observed water routes. Both take priority
-        # over a route that would depend on missing information.
-        for optimistic, water in searches:
+        # over editing the terrain or depending on missing information.
+        for optimistic, water, allow_edits in searches:
             if not optimistic and stance is None:
                 continue
             if optimistic and not uncertain:
@@ -1016,23 +1248,29 @@ class _StandingGraph:
                 return cost_per_block * (abs(cell[0] - goal_xz[0]) + abs(cell[2] - goal_xz[1]))
 
             start_rank = _RouteRank(Fraction(0), None, -1)
-            queue = [(lower_bound(start), start_rank, start)]
-            previous = {start: None}
-            ranks = {start: start_rank}
+            initial = (start, _NO_EDITS) if allow_edits else start
+            queue = [(lower_bound(start), start_rank, initial)]
+            previous = {initial: None}
+            ranks = {initial: start_rank}
+            edits_by_arrival = {}
             while queue:
-                _, rank, cell = heappop(queue)
-                if rank is not ranks[cell]:
+                _, rank, state = heappop(queue)
+                if rank is not ranks[state]:
                     continue
                 if (limit is not None and expanded >= limit) or (expired is not None and expired()):
                     return NavigationPlan(*args, "budget", expanded=expanded)
                 expanded += 1
-                is_start = cell == start
+                cell, edits = state if allow_edits else (state, _NO_EDITS)
+                graph = self._with_edits(edits, support) if allow_edits else self
+                is_start = state == initial
                 try:
-                    matches, faces = self.check_goal(goal, cell, eye=start_eye if is_start else None,
-                                                     visibility_standing=start_visibility_standing if is_start else None)
+                    matches, faces = graph.check_goal(
+                        goal, cell, eye=start_eye if is_start else None,
+                        visibility_standing=start_visibility_standing if is_start else None,
+                    )
                 except _VisibilityBudgetExhausted:
                     return NavigationPlan(*args, "budget", expanded=expanded)
-                if cell == required_foot and matches is False:
+                if edits == _NO_EDITS and cell == required_foot and matches is False:
                     # A different search window cannot give a conjunction a different required stance.
                     progress_limit = partial = None
                     clipped = unresolved_exit = False
@@ -1040,35 +1278,64 @@ class _StandingGraph:
                     return NavigationPlan(*args, "unknown", expanded=expanded)
                 uncertain |= matches is None
                 if matches is True:
-                    return NavigationPlan(*args, "found", route_to(cell, previous), faces, rank.cost, expanded)
+                    nodes, actions = route_to(state, previous, allow_edits=allow_edits, edits_by_arrival=edits_by_arrival)
+                    return NavigationPlan(*args, "found", nodes, faces, rank.cost, expanded, actions)
                 x, y, z = cell
                 for i, (dx, dz) in enumerate(_HORIZONTAL_STEPS):
                     for j, (dy, stride, cost) in enumerate(moves):
                         neighbor = (x + stride * dx, y + dy, z + stride * dz)
                         if dy == 1 and (cell, neighbor) in used_ascents:
                             continue
+                        next_state = (neighbor, edits) if allow_edits else neighbor
                         candidate = rank.cost + cost
-                        old_rank = ranks.get(neighbor)
-                        if old_rank is not None and candidate > old_rank.cost:
+                        can_edit_step = allow_edits and stride == 1 and dy in (0, 1)
+                        old_rank = ranks.get(next_state)
+                        move = i * len(moves) + j
+                        if not can_edit_step and old_rank is not None and candidate > old_rank.cost:
                             continue
-                        next_rank = _RouteRank(candidate, rank, i * len(moves) + j)
-                        if old_rank is not None and not next_rank < old_rank:
+                        next_rank = _RouteRank(candidate, rank, move)
+                        ranked = old_rank is None or next_rank < old_rank
+                        if not ranked and not can_edit_step:
                             continue
-                        edge = self.edge(cell, neighbor)
+                        edge = graph.edge(cell, neighbor)
                         uncertain |= edge is None
-                        if edge is False or (edge is None and not optimistic):
+                        actions = ()
+                        if edge is False and can_edit_step:
+                            edited = self._edit_step(graph, cell, neighbor, edits, support, start_eye if is_start else None,
+                                                     can_dig, place_count)
+                            if edited is None:
+                                continue
+                            updated, actions, edit_confirmed = edited
+                            uncertain |= not edit_confirmed
+                            if not edit_confirmed and not optimistic:
+                                continue
+                            candidate += sum(edit_costs[action.kind] for action in actions)
+                            next_state = (neighbor, updated)
+                            next_rank = _RouteRank(candidate, rank, move)
+                            old_rank = ranks.get(next_state)
+                            ranked = old_rank is None or next_rank < old_rank
+                        elif edge is False or (edge is None and not optimistic):
                             continue
-                        previous[neighbor] = cell
-                        ranks[neighbor] = next_rank
-                        heappush(queue, (candidate + lower_bound(neighbor), next_rank, neighbor))
-            if progress_limit is None or partial is not None:
+                        if not ranked:
+                            continue
+                        if actions:
+                            edits_by_arrival[next_state] = actions
+                        elif allow_edits:
+                            edits_by_arrival.pop(next_state, None)
+                        previous[next_state] = state
+                        ranks[next_state] = next_rank
+                        heappush(queue, (candidate + lower_bound(neighbor), next_rank, next_state))
+            if progress_limit is None or partial is not None or (allow_edits and not optimistic):
                 continue
             # A bounded search may stop at an otherwise usable edge. Check its
             # observed geometry without adding the edge to the route.
             best = None
-            for cell, rank in ranks.items():
+            for state, rank in ranks.items():
                 if expired is not None and expired():
                     return NavigationPlan(*args, "budget", expanded=expanded)
+                cell, edits = state if allow_edits else (state, _NO_EDITS)
+                if edits != _NO_EDITS:
+                    continue
                 if optimistic and cell in confirmed:
                     continue
                 x, y, z = cell
@@ -1095,7 +1362,8 @@ class _StandingGraph:
                                     best = candidate
             if best is not None:
                 _, cost, cell = best
-                partial = route_to(cell, previous), cost
+                nodes, _ = route_to(cell, previous)
+                partial = nodes, cost
             if not optimistic:
                 confirmed = ranks.keys()
         if partial is not None:
