@@ -27,7 +27,8 @@ from .compression import PacketConnection
 from .protocol import RawPacket
 from .recoverable_error import RecoverableError
 from .simulation import (
-    _AIR_FRICTION, _PLAYER_HALF_WIDTH, _REST_SPEED, _horizontal_velocity, _jump_step, _manual_acceleration,
+    _AIR_FRICTION, _EPSILON, _PLAYER_HALF_WIDTH, _POSE_TOLERANCE, _REST_SPEED,
+    _horizontal_velocity, _jump_step, _manual_acceleration, _slide,
 )
 from .subchunks import SubChunk, _PalettedStorage, parse_biome_sections, parse_sub_chunk_prefix
 from .terrain_storage import TerrainSectionData, _TerrainEncoder, _TerrainWriter, _cell_key, _state_bytes
@@ -280,6 +281,7 @@ class BlockEntityUpdate:
 class _ColumnCoverage:
     announced: bool = False
     requestable_sections: range = range(0)
+    announced_air_sections: range = range(0)
     pending: set[int] = field(default_factory=set)
     requested: set[int] = field(default_factory=set)
     received: set[int] = field(default_factory=set)
@@ -601,6 +603,9 @@ class Blocks:
                 if dimension == self.dimension_id and self._section_range(dimension) != bounds._sections:
                     for state in self._coverage.values():
                         state.biomes = ()
+                        if state.announced_air_sections:
+                            state.announced_air_sections = range(0)
+                            self._navigation_revision += 1
                 self._dimension_definitions[dimension] = bounds
         elif raw.packet_id == b.LevelChunkPacket.ID:
             self._observe_column(self.packets.protocol.decode(raw))
@@ -774,10 +779,22 @@ class Blocks:
         state.biomes = ()
         state.requestable_sections = range(0)
         bounds = self._section_range(self.dimension_id)
+        limit = packet.client_request_sub_chunk_limit
+        announced_air = range(0)
+        if bounds is not None and not packet.cache_enabled and limit is not None:
+            lower, upper = bounds
+            stop = upper if limit == -1 else min(upper, lower + int(limit))
+            state.requestable_sections = range(lower, stop)
+            if (limit >= 0 and self._protocol == 2225 and packet.sub_chunks_count == 0
+                    and bounds == _VANILLA_SECTION_RANGES.get(self.dimension_id)):
+                # A limited stock request column advertises empty sections above its request range.
+                announced_air = range(stop, upper)
+        if announced_air != state.announced_air_sections:
+            state.announced_air_sections = announced_air
+            self._navigation_revision += 1
         if bounds is None or packet.cache_enabled:
             return
         lower, upper = bounds
-        limit = packet.client_request_sub_chunk_limit
         if limit is not None:
             diagnostic = None
             if (self._protocol == 2225 and bounds == _VANILLA_SECTION_RANGES.get(self.dimension_id)
@@ -787,8 +804,6 @@ class Blocks:
                 except ValueError as error:
                     # A failed biome decode leaves block announcements and requests intact.
                     diagnostic = RecoverableError("blocks", packet.ID, type(error).__name__, str(error))
-            stop = upper if limit == -1 else min(upper, lower + int(limit))
-            state.requestable_sections = range(lower, stop)
             if self._request_column is not None:
                 self._request_column(column, state.requestable_sections)
             if diagnostic is not None and self._publish_error is not None:
@@ -1118,11 +1133,11 @@ class Blocks:
         runtime_id = self._updates.get((x, y, z, layer))
         if runtime_id is None:
             key = (x >> 4, y >> 4, z >> 4)
-            if key not in self._sub_chunks:
+            chunk = self._sub_chunks.get(key)
+            if chunk is None and not self._section_observed(key):
                 if self._missing_sections is not None:
                     self._missing_sections.add(key)
                 return None
-            chunk = self._sub_chunks[key]
             if chunk is not None:
                 runtime_id = chunk.get_block(x & 15, y & 15, z & 15, layer)
             if runtime_id is None:
@@ -2210,6 +2225,123 @@ class Blocks:
                             return False
         return True if known else None
 
+    def _level_walk_clearance(
+        self, start: tuple[float, float, float], end: tuple[float, float, float],
+    ) -> bool | None:
+        """Prove continuous dry support and clearance for both horizontal collision orders."""
+        feet_y = start[1]
+        head_y = feet_y + 1.8
+        dx, dz = end[0] - start[0], end[2] - start[2]
+        diagonal = abs(dx) > _EPSILON and abs(dz) > _EPSILON
+
+        def horizontal_overlap(axis, low, high):
+            a, b = start[axis], end[axis]
+            low -= _PLAYER_HALF_WIDTH - _EPSILON
+            high += _PLAYER_HALF_WIDTH - _EPSILON
+            if a == b:
+                return (float("-inf"), float("inf")) if low < a < high else (1.0, 0.0)
+            enter, leave = (low - a) / (b - a), (high - a) / (b - a)
+            return min(enter, leave), max(enter, leave)
+
+        def footprint(x, min_x, max_x, z, min_z, max_z):
+            x0, x1 = horizontal_overlap(0, x + min_x, x + max_x)
+            z0, z1 = horizontal_overlap(2, z + min_z, z + max_z)
+            return max(x0, z0), min(x1, z1)
+
+        columns, rows = (range(floor(min(start[axis], end[axis]) - _PLAYER_HALF_WIDTH),
+                               ceil(max(start[axis], end[axis]) + _PLAYER_HALF_WIDTH))
+                         for axis in (0, 2))
+        # Include shapes that extend above or below their owning cell.
+        layers = range(floor(feet_y - 0.5 - _POSE_TOLERANCE), ceil(head_y + 0.0625))
+        support = []
+        blockers = []
+        unknown = False
+        for x, z in product(columns, rows):
+            enter, leave = footprint(x, 0, 1, z, 0, 1)
+            # An axis leg can reach columns outside the straight-line sweep.
+            if not diagonal and max(enter, 0) >= min(leave, 1):
+                continue
+            for y in layers:
+                cell = x, y, z
+                extra = self._stance_air(self.observed_block(cell, layer=1))
+                if extra is False:
+                    return False
+                unknown |= extra is None
+                block = self.observed_block(cell)
+                if block is not None and block.is_air is True:
+                    continue
+                state = None if block is None else self._vanilla_state(block.runtime_id)
+                if state is None or state.unresolved_overhang:
+                    unknown = True
+                    continue
+                if state.name in _ORDINARY_FLUID_BLOCKS:
+                    return False
+                boxes = self.observed_block_collision_boxes(cell)
+                if boxes is None and state.unit_cube:
+                    boxes = (_UNIT_BOX,)
+                if boxes is None:
+                    unknown = True
+                    continue
+                for x0, y0, z0, x1, y1, z1 in boxes:
+                    enter, leave = footprint(x, x0, x1, z, z0, z1)
+                    sweeps_box = max(enter, 0) < min(leave, 1)
+                    top = y + y1
+                    if top > feet_y + _POSE_TOLERANCE and y + y0 < head_y - _POSE_TOLERANCE:
+                        if sweeps_box:
+                            return False
+                        if diagonal:
+                            blockers.append(((x + x0, y + y0, z + z0, x + x1, top, z + z1), False))
+                    if sweeps_box and abs(top - feet_y) <= _POSE_TOLERANCE:
+                        if state.unsafe_support:
+                            return False
+                        support.append((enter, leave))
+
+        if blockers:
+            x, _, z = start
+            w = _PLAYER_HALF_WIDTH
+            body = (x - w, feet_y, z - w, x + w, head_y, z + w)
+            if _slide(body, tuple(blockers), dx, dz) != (dx, dz):
+                return False
+
+        # The overlap intervals are open. Touching edges alone cannot support a foot.
+        covered = 0.0
+        for enter, leave in sorted(support):
+            if enter >= covered:
+                break
+            covered = max(covered, leave)
+            if covered > 1:
+                return None if unknown else True
+        return None if unknown else False
+
+    def _level_walk_alignment_offsets(
+        self, start: tuple[float, float, float], end: tuple[float, float, float],
+    ) -> tuple[tuple[float, ...], tuple[float, ...]]:
+        """Sample between collision and support boundaries within the starting column."""
+        feet_y = start[1]
+        source = floor(start[0]), floor(start[2])
+        target = floor(end[0]), floor(end[2])
+        bounds = tuple({float(cell), float(cell + 1)} for cell in source)
+        columns, rows = (range(min(a, b) - 1, max(a, b) + 2) for a, b in zip(source, target))
+        layers = range(floor(feet_y - 0.5 - _POSE_TOLERANCE), ceil(feet_y + 1.8 + 0.0625))
+        for cell in product(columns, layers, rows):
+            boxes = self.observed_block_collision_boxes(cell)
+            if boxes is None and self._has_full_collision(cell):
+                boxes = (_UNIT_BOX,)
+            for box in boxes or ():
+                if cell[1] + box[4] < feet_y - _POSE_TOLERANCE or cell[1] + box[1] >= feet_y + 1.8:
+                    continue
+                for axis, lower, values in zip((0, 2), source, bounds):
+                    left = cell[axis] + box[axis] - _PLAYER_HALF_WIDTH
+                    right = cell[axis] + box[axis + 3] + _PLAYER_HALF_WIDTH
+                    values.update(value for value in (left, right) if lower < value < lower + 1)
+
+        def midpoints(axis, values):
+            ordered = sorted(values)
+            return tuple(sorted(((a + b) / 2 for a, b in zip(ordered, ordered[1:])),
+                                key=lambda value: abs(value - start[axis])))
+
+        return midpoints(0, bounds[0]), midpoints(2, bounds[1])
+
     def _has_full_collision(self, position: tuple[int, int, int]) -> bool:
         block = self.observed_block(position)
         state = None if block is None else self._vanilla_state(block.runtime_id)
@@ -2688,6 +2820,13 @@ class Blocks:
         x, y, z = position
         state = self._coverage.get((x >> 4, z >> 4))
         return state if state is not None and y >> 4 in state.requestable_sections else None
+
+    def _section_observed(self, section: tuple[int, int, int]) -> bool:
+        if section in self._sub_chunks:
+            return True
+        x, y, z = section
+        state = self._coverage.get((x, z))
+        return state is not None and y in state.announced_air_sections
 
     @contextmanager
     def _track_missing_sections(self) -> Iterator[set[tuple[int, int, int]]]:

@@ -85,6 +85,53 @@ class BlocksTests(unittest.IsolatedAsyncioTestCase):
 
         return protocol, stream, blocks, observe
 
+    async def test_limited_subchunk_announcement_observes_only_empty_sections_above_its_range(self):
+        protocol, stream, blocks, observe = self.mining_fixture()
+        b = protocol.binding
+        column = b.ChunkPos(x=0, z=0)
+        boundary, above, sky = (0, 111, 0), (0, 112, 0), (0, 128, 0)
+
+        def announce(limit, **fields):
+            stream.emit(protocol.encode(b.LevelChunkPacket(
+                pos=column, client_request_sub_chunk_limit=limit, **fields,
+            )))
+
+        announce(11)
+        self.assertIsNone(blocks.observed_block(boundary))
+        self.assertIsNotNone(blocks._requestable_column(boundary))
+        self.assertIsNone(blocks._requestable_column(above))
+        self.assertEqual(blocks.observed_block(above), BlockObservation(above, HASHED_AIR_RUNTIME_ID, 0, True))
+        self.assertTrue(blocks.observed_block(above, layer=1).is_air)
+        self.assertTrue(blocks.observed_block((0, 319, 0)).is_air)
+        self.assertIsNone(blocks.observed_block((0, 320, 0)))
+        self.assertIsNone(blocks.observed_block((0, -65, 0)))
+        self.assertIsNone(blocks.observed_block((16, 112, 0)))
+        self.assertEqual(blocks.column_coverage((0, 0)).received_section_ys, ())
+
+        observe(above)
+        self.assertFalse(blocks.observed_block(above).is_air)
+        announce(12)
+        self.assertFalse(blocks.observed_block(above).is_air)
+        self.assertIsNone(blocks.observed_block((1, 112, 0)))
+        self.assertTrue(blocks.observed_block(sky).is_air)
+        announce(-1, is_client_biome_update=True)
+        self.assertTrue(blocks.observed_block(sky).is_air)
+        announce(11, cache_enabled=True)
+        self.assertIsNone(blocks.observed_block(sky))
+        announce(11)
+        self.assertTrue(blocks.observed_block(sky).is_air)
+        stream.emit(protocol.encode(b.NetworkChunkPublisherUpdatePacket(position=b.BlockPos(x=160, y=0, z=0), radius=0)))
+        self.assertIsNone(blocks.observed_block(sky))
+        self.assertIsNone(blocks.observed_block(above))
+
+        stream.emit(protocol.encode(b.NetworkChunkPublisherUpdatePacket(position=b.BlockPos(x=0, y=0, z=0), radius=0)))
+        announce(11)
+        self.assertTrue(blocks.observed_block(sky).is_air)
+        stream.emit(protocol.encode(b.DimensionDataPacket(dimension_definitions={
+            "test:height": b.DimensionDataPacket.DimensionDefinition(dimension_type=0, min_y=0, height_range=256),
+        })))
+        self.assertIsNone(blocks.observed_block(sky))
+
     async def test_phased_start_switch_and_release_share_one_target(self):
         protocol, stream, blocks, observe = self.mining_fixture()
         a, b = (1, 100, 0), (2, 100, 0)

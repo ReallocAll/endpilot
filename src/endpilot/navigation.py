@@ -31,6 +31,7 @@ Point = tuple[float, float, float]
 type _OutlineAt = Callable[[Cell], OutlineObservation]
 _STANDING_HEAD_HEIGHT = 1.52
 _HORIZONTAL_STEPS = ((0, 1), (1, 0), (0, -1), (-1, 0))
+_ENTRY_STEPS = _HORIZONTAL_STEPS + ((1, 1), (1, -1), (-1, 1), (-1, -1))
 _HORIZONTAL_FACES = {offset: face for face, offset in FACE_OFFSETS.items() if offset[1] == 0}
 _STONE_DROP_HEIGHTS = (2, 3)
 _LADDER_APPROACH = 2
@@ -521,8 +522,13 @@ class _GoalState:
         self, cell: Cell, *, eye: Point | None = None, visibility_standing: Callable[[], bool] | None = None,
         edited_blocks: "_EditedBlocks | None" = None,
         interaction_stance: Callable[[Cell], bool | None] | None = None,
+        edge_pose: bool = False,
     ) -> tuple[bool | None, tuple[BlockFaceMatch, ...]]:
         goal = self.goal
+        if edge_pose:
+            assert eye is not None
+            if isinstance(goal, (FootGoal, BlockFaceGoal, BlockInteractionGoal, BlockPlacementGoal)):
+                return False, ()
         if isinstance(goal, FootGoal):
             return cell == goal.position, ()
         if isinstance(goal, XZGoal):
@@ -538,8 +544,8 @@ class _GoalState:
         if isinstance(goal, (NearGoal, EntityNearGoal)):
             if self.point is None:
                 return None, ()
-            center = cell[0] + 0.5, cell[1], cell[2] + 0.5
-            return math.dist(center, self.point) <= goal.radius, ()
+            feet = (eye[0], eye[1] - 1.62, eye[2]) if edge_pose else (cell[0] + 0.5, cell[1], cell[2] + 0.5)
+            return math.dist(feet, self.point) <= goal.radius, ()
         if isinstance(goal, BlockFaceGoal):
             delta = tuple(a - b for a, b in zip(cell, goal.position))
             face = _HORIZONTAL_FACES.get(delta)
@@ -584,7 +590,8 @@ class _GoalState:
             return (None if hit.status == "unknown" else False), ()
 
         values = tuple(child.check(cell, eye=eye, visibility_standing=visibility_standing,
-                                   edited_blocks=edited_blocks, interaction_stance=interaction_stance)
+                                   edited_blocks=edited_blocks, interaction_stance=interaction_stance,
+                                   edge_pose=edge_pose)
                        for child in self.children)
         if isinstance(goal, AllGoal):
             if any(value is False for value, _ in values):
@@ -929,12 +936,14 @@ class _StandingGraph:
     def check_goal(
         self, goal: _GoalState, cell: Cell, *, eye: Point | None = None,
         visibility_standing: Callable[[], bool] | None = None,
+        edge_pose: bool = False,
     ) -> tuple[bool | None, tuple[BlockFaceMatch, ...]]:
         # Traversal over partial-height surfaces does not establish a block interaction stance.
         edited_blocks = self.blocks if isinstance(self.blocks, _EditedBlocks) else None
         return goal.check(cell, eye=eye, visibility_standing=visibility_standing,
                           edited_blocks=edited_blocks,
-                          interaction_stance=self._interaction_stance if self.grass_path_walking else None)
+                          interaction_stance=self._interaction_stance if self.grass_path_walking else None,
+                          edge_pose=edge_pose)
 
     def _interaction_stance(self, cell: Cell) -> bool | None:
         return self.blocks._flat_stance(cell, allow_vegetation=True)
@@ -1320,6 +1329,7 @@ class _StandingGraph:
              used_ascents: set[tuple[Cell, Cell]] | frozenset[tuple[Cell, Cell]] = frozenset(),
              expired: Callable[[], bool] | None = None,
              start_eye: Point | None = None,
+             entry_edge: Callable[[Cell], bool | None] | None = None,
              ascent_start: tuple[Point, tuple[float, float]] | None = None,
              start_visibility_standing: Callable[[], bool] | None = None,
              dry_flat_stance: Callable[[Cell], bool] | None = None,
@@ -1333,12 +1343,20 @@ class _StandingGraph:
         args = goal.goal, self.rules, self.blocks.dimension_id, start
         if not self.in_bounds(start):
             return NavigationPlan(*args, "unreachable")
-        stance = self.walk_stance(start)
+        def start_stance():
+            return entry_edge(start) if entry_edge is not None else self.walk_stance(start)
+
+        stance = start_stance()
         if stance is False:
             return NavigationPlan(*args, "unreachable")
         terrain_goal = goal.terrain_goal() if accept_terrain is not None else None
         if terrain_goal is None:
             accept_terrain = None
+
+        def walk_edge(graph, source, destination, *, entry, bounded=True, ascent_start=None):
+            if entry:
+                return entry_edge(destination) if not bounded or graph.in_bounds(destination) else False
+            return graph.edge(source, destination, bounded=bounded, ascent_start=ascent_start)
 
         def route_to(state, previous, *, allow_edits=False, edits_by_arrival=None, ranks=None):
             path = []
@@ -1355,14 +1373,14 @@ class _StandingGraph:
             if handoffs is not None:
                 handoffs.reverse()
             nodes = tuple(reversed(path))
-            if not actions and not handoffs and dry_flat_stance is not None and len(nodes) >= 5:
+            if entry_edge is None and not actions and not handoffs and dry_flat_stance is not None and len(nodes) >= 5:
                 nodes = self._straighten_flat_dogleg(nodes, dry_flat_stance, expired)
             return nodes, tuple(reversed(actions))
 
         def capture_frontier(state, previous, ranks, *, allow_edits=False, exit_to=None, goal_missing=()):
             if stance is None:
                 with self.blocks._track_missing_sections() as missing:
-                    self.walk_stance(start)
+                    start_stance()
                 return bool(missing and accept_terrain(_TerrainFrontier((start,), Fraction(0), frozenset(missing))))
             path = []
             while state is not None:
@@ -1372,8 +1390,8 @@ class _StandingGraph:
             steps = nodes if exit_to is None else (*nodes, exit_to)
             for index, (source, destination) in enumerate(pairwise(steps)):
                 with self.blocks._track_missing_sections() as missing:
-                    edge = self.edge(source, destination, bounded=index < len(nodes) - 1,
-                                     ascent_start=ascent_start if index == 0 else None)
+                    edge = walk_edge(self, source, destination, entry=index == 0 and entry_edge is not None,
+                                     bounded=index < len(nodes) - 1, ascent_start=ascent_start if index == 0 else None)
                 if edge is not True:
                     return bool(edge is None and missing and accept_terrain(
                         _TerrainFrontier(nodes[:index + 1], costs[index], frozenset(missing))))
@@ -1485,6 +1503,7 @@ class _StandingGraph:
                 window = self if origin == self.origin else self._with_origin(origin)
                 graph = window._with_edits(edits, support) if allow_edits else window
                 is_start = state == initial
+                entering = is_start and entry_edge is not None
                 edge_start = ascent_start if is_start else None
                 try:
                     track_goal = optimistic and accept_terrain is not None and edits == _NO_EDITS
@@ -1492,6 +1511,7 @@ class _StandingGraph:
                         matches, faces = graph.check_goal(
                             search_goal, cell, eye=start_eye if is_start else None,
                             visibility_standing=start_visibility_standing if is_start else None,
+                            edge_pose=entering,
                         )
                         if track_goal and matches is None:
                             # Block-face goals resolve their target before testing the stance.
@@ -1501,10 +1521,11 @@ class _StandingGraph:
                             and (not optimistic_match or cell == required_foot)):
                         # An unobserved entity can keep the outcome unknown without justifying a request.
                         matches, _ = graph.check_goal(goal, cell, eye=start_eye if is_start else None,
-                                                      visibility_standing=start_visibility_standing if is_start else None)
+                                                      visibility_standing=start_visibility_standing if is_start else None,
+                                                      edge_pose=entering)
                 except _VisibilityBudgetExhausted:
                     return NavigationPlan(*args, "budget", expanded=expanded)
-                if edits == _NO_EDITS and cell == required_foot and matches is False:
+                if not entering and edits == _NO_EDITS and cell == required_foot and matches is False:
                     # A different search window cannot give a conjunction a different required stance.
                     foot_unmatched = True
                     partial = None
@@ -1529,14 +1550,15 @@ class _StandingGraph:
                 # A previously proved exit may be used after an edit when the suffix is still viable.
                 can_handoff = (distance is not None and cell not in window_origins
                                and distance < min(proof_start_distance, proof_metric(origin)))
-                for i, (dx, dz) in enumerate(_HORIZONTAL_STEPS):
-                    for j, (dy, stride, cost) in enumerate(moves):
+                for i, (dx, dz) in enumerate(_ENTRY_STEPS if entering else _HORIZONTAL_STEPS):
+                    strides = [(0, 1, walk * (abs(dx) + abs(dz)))] if entering else moves
+                    for j, (dy, stride, cost) in enumerate(strides):
                         neighbor = (x + stride * dx, y + dy, z + stride * dz)
                         if dy == 1 and (cell, neighbor) in used_ascents:
                             continue
                         next_state = (neighbor, edits, origin) if allow_edits else neighbor
                         candidate = rank.cost + cost
-                        can_edit_step = (allow_edits and can_edit and stride == 1
+                        can_edit_step = (not entering and allow_edits and can_edit and stride == 1
                                          and (dy in (0, 1) or (dy == -1 and dig_enabled)))
                         can_take_exit = can_handoff and graph._window_clips_edge(cell, neighbor, dx, dz)
                         old_rank = ranks.get(next_state)
@@ -1547,11 +1569,12 @@ class _StandingGraph:
                         ranked = old_rank is None or next_rank < old_rank
                         if not (ranked or can_edit_step or can_take_exit):
                             continue
-                        edge = graph.edge(cell, neighbor, ascent_start=edge_start)
+                        edge = walk_edge(graph, cell, neighbor, entry=entering, ascent_start=edge_start)
                         uncertain |= edge is None
                         actions = ()
                         if edge is False and can_take_exit:
-                            exit_edge = graph.edge(cell, neighbor, bounded=False, ascent_start=edge_start)
+                            exit_edge = walk_edge(graph, cell, neighbor, entry=entering, bounded=False,
+                                                  ascent_start=edge_start)
                             uncertain |= exit_edge is None
                             if exit_edge is True:
                                 if recentered is None:
@@ -1625,14 +1648,16 @@ class _StandingGraph:
                 x, y, z = cell
                 distance = distance_to_goal(cell)
                 edge_start = ascent_start if cell == start else None
-                for dx, dz in _HORIZONTAL_STEPS:
-                    for dy, stride, _ in moves:
+                entering = entry_edge is not None and cell == start
+                for dx, dz in _ENTRY_STEPS if entering else _HORIZONTAL_STEPS:
+                    for dy, stride, _ in ((0, 1, walk),) if entering else moves:
                         neighbor = (x + dx * stride, y + dy, z + dz * stride)
                         if (dy == 1 and (cell, neighbor) in used_ascents
                                 or not self._window_clips_edge(cell, neighbor, dx, dz)
-                                or self.edge(cell, neighbor) is not False):
+                                or walk_edge(self, cell, neighbor, entry=entering) is not False):
                             continue
-                        exit_edge = self.edge(cell, neighbor, bounded=False, ascent_start=edge_start)
+                        exit_edge = walk_edge(self, cell, neighbor, entry=entering, bounded=False,
+                                              ascent_start=edge_start)
                         if exit_edge is False:
                             continue
                         if optimistic or exit_edge is None:

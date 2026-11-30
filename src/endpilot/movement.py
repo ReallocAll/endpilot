@@ -34,7 +34,7 @@ from .navigation import (
 from .player_state import PlayerState, movement_speed_attribute, swimming_metadata
 from .simulation import (
     PlayerSimulationState, _AIR_FRICTION, _GROUND_ACCELERATION, _GROUND_FRICTION, _JUMP_BOOST_PER_LEVEL,
-    _JUMP_TAKEOFF_SPEED, _PLAYER_HALF_WIDTH,
+    _JUMP_TAKEOFF_SPEED, _PLAYER_HALF_WIDTH, _POSE_TOLERANCE,
     _REST_SPEED, _capture_simulation_pose, _horizontal_delta, _horizontal_velocity, _jump_step, _manual_acceleration,
 )
 
@@ -428,7 +428,8 @@ class _FollowTargetLost(Exception):
 class _StandingNearState(_GoalState):
     clearance: Callable[[Point, Point], bool | None] = field(kw_only=True)
 
-    def check(self, cell, *, eye=None, visibility_standing=None, interaction_stance=None, edited_blocks=None):
+    def check(self, cell, *, eye=None, visibility_standing=None, interaction_stance=None, edited_blocks=None,
+              edge_pose=False):
         near, matches = _GoalState.check(self, cell, eye=eye, visibility_standing=visibility_standing)
         if near is not True:
             return near, matches
@@ -3336,6 +3337,78 @@ class Movement:
             return "unknown"
         return "unreachable"
 
+    def _navigation_edge_pose(self, level: int) -> bool:
+        return (self._observed_ground is not False
+                and self._pending_landing is None and self._fall_velocity is None
+                and not (self._incompatible_pose() or self._gliding_or_crawling() or self._swimming)
+                and self._at_standing_height(level, tolerance=_POSE_TOLERANCE))
+
+    def _navigation_walk_stance(self, graph: _StandingGraph, cell: Cell) -> tuple[bool | None, bool]:
+        stance = graph.walk_stance(cell)
+        if stance is True or graph.grass_path_walking is None or not self._navigation_edge_pose(cell[1]):
+            return stance, False
+        x, y, z = self._input_position
+        if len(_walking_footprint(cell[1], x, z)) == 1:
+            return stance, False
+        feet = (x, y - 1.62, z)
+        return graph.blocks._level_walk_clearance(feet, feet), True
+
+    @staticmethod
+    def _navigation_entry_path(blocks, origin: Point, destination: Cell) -> tuple[Point, ...] | Literal[False] | None:
+        x, level, z = destination
+        feet = (origin[0], origin[1] - 1.62, origin[2])
+        stance = blocks._flat_stance(destination, allow_vegetation=True)
+        if stance is False or abs(feet[1] - level) > _POSE_TOLERANCE:
+            return False
+        if stance is None:
+            return None
+        target = (x + .5, feet[1], z + .5)
+        tracking = blocks._missing_sections is not None
+
+        def clear(start, end):
+            with blocks._track_missing_sections() if tracking else nullcontext(()) as missing:
+                status = blocks._level_walk_clearance(start, end)
+            if tracking and status is None:
+                blocks._record_missing_sections(missing)
+            return status
+
+        if clear(feet, target) is True:
+            return (target,)
+
+        def via(axis, coordinate):
+            aligned = (coordinate, feet[1], feet[2]) if axis == 0 else (feet[0], feet[1], coordinate)
+            if aligned == feet or clear(feet, aligned) is not True:
+                return None
+            if clear(aligned, target) is True:
+                return aligned, target
+            # Cross at the aligned coordinate, then finish centering within the destination.
+            crossed = (coordinate, feet[1], target[2]) if axis == 0 else (target[0], feet[1], coordinate)
+            if crossed != aligned and clear(aligned, crossed) is True and clear(crossed, target) is True:
+                return aligned, crossed, target
+            return None
+
+        for axis in (0, 2):
+            if math.floor(target[axis]) == math.floor(feet[axis]):
+                if (path := via(axis, target[axis])) is not None:
+                    return path
+        # Offset sampling proposes sweeps. Only unresolved sweeps establish terrain dependencies.
+        with blocks._track_missing_sections() if tracking else nullcontext():
+            candidates = blocks._level_walk_alignment_offsets(feet, target)
+        for axis, offsets in zip((0, 2), candidates):
+            for coordinate in offsets:
+                if (path := via(axis, coordinate)) is not None:
+                    return path
+        # The sampled alignments do not exhaust the continuous walkable region.
+        return None
+
+    def _navigation_entry_edge(self, blocks, origin: Point, source: Cell, destination: Cell) -> bool | None:
+        if destination == source:
+            # The graph's initial node names the mover's actual pose here.
+            feet = (origin[0], origin[1] - 1.62, origin[2])
+            return blocks._level_walk_clearance(feet, feet)
+        path = self._navigation_entry_path(blocks, origin, destination)
+        return True if isinstance(path, tuple) else path
+
     async def _acquire_recovery_stance(self, blocks, mining_epoch: int) -> bool:
         """Acquire the action lock at a standing pose after a routed pickup."""
         after_tick = None
@@ -3520,11 +3593,15 @@ class Movement:
         start_status = self._navigation_start_status(graph, start)
         if start_status is not None:
             return NavigationPlan(goal, rules, blocks.dimension_id, start, start_status)
+        _, edge_pose = self._navigation_walk_stance(graph, start)
+        entry_edge = partial(self._navigation_entry_edge, blocks, self._input_position, start) if edge_pose else None
         resources = (edit_resources(rules, None) if edit_resources is not None
                      and (rules.max_digs or rules.max_placements) else _NO_EDIT_RESOURCES)
         can_dig, place_count = resources.plan_inputs()
         current_goal = self._navigation_goal(blocks, goal, visibility_budget=_VisibilityScanBudget(rules.max_expansions))
         return graph.plan(start, current_goal, limit=rules.max_expansions,
+                           start_eye=self._input_position if edge_pose else None,
+                           entry_edge=entry_edge,
                           ascent_start=self._navigation_ascent_start(graph.ascent_jump_boost),
                           start_visibility_standing=self._navigation_visibility_standing,
                           dry_flat_stance=partial(_dry_cruise_stance, blocks) if graph.allow_gap else None,
@@ -3638,7 +3715,7 @@ class Movement:
                 wake.set()
 
         async def submit(key, position, column):
-            if (current() and key not in blocks._sub_chunks
+            if (current() and not blocks._section_observed(key)
                     and blocks._requestable_column(position) is column):
                 await blocks.request_sub_chunk(position)
 
@@ -3661,12 +3738,12 @@ class Movement:
                         pending = None
                     if requested is not None:
                         key, column = requested
-                        if key in blocks._sub_chunks:
+                        if blocks._section_observed(key):
                             return True
                         if refused or blocks._requestable_column(positions[key]) is not column:
                             return False
                     else:
-                        if any(key in blocks._sub_chunks for key in positions):
+                        if any(map(blocks._section_observed, positions)):
                             return True
                         for key, position in positions.items():
                             column = blocks._requestable_column(position)
@@ -3890,6 +3967,8 @@ class Movement:
         release_input = False
         release_sneak = False
         release_walk_height = None
+        release_edge_walk = False
+        edge_entry = None
         stair_release_unconfirmed = False
         release_ground_corridor = None
         ladder_deck = None
@@ -4012,7 +4091,7 @@ class Movement:
 
         def invalidate(reason, *, preserve_cruise=False):
             nonlocal route, active_plan, corner_corridor, last_cruise_corridor, recenter_corridor, planned_edit
-            nonlocal terrain_prefix
+            nonlocal terrain_prefix, edge_entry
             # A new target can replace the path while the current footprint still
             # straddles a cell from the previous, already checked cruise.
             if route is not None and (preserve_cruise or (follow_wake is not None and reason == "goal_unmatched")):
@@ -4022,6 +4101,7 @@ class Movement:
                       and self._foot_cell(self._input_position) in recenter_corridor):
                 recenter_corridor = None
             route = corner_corridor = last_cruise_corridor = None
+            edge_entry = None
             planned_edit = None
             terrain_prefix = False
             plan, active_plan = active_plan, None
@@ -4336,6 +4416,22 @@ class Movement:
                     if cell not in corridor or not stance(cell):
                         raise _StraightWalkUnsafe
 
+        def check_entry_coast(origin, proposal, *, stay_in=None):
+            feet = (origin[0], origin[1] - 1.62, origin[2])
+            if proposal[1] != origin[1] or not self._navigation_edge_pose(round(feet[1])):
+                raise _StraightWalkUnsafe
+            dx, dz = proposal[0] - origin[0], proposal[2] - origin[2]
+            while True:
+                end = (feet[0] + dx, feet[1], feet[2] + dz)
+                if stay_in is not None and any(math.floor(end[i]) != stay_in[i] for i in (0, 2)):
+                    raise _StraightWalkUnsafe
+                if blocks._level_walk_clearance(feet, end) is not True:
+                    raise _StraightWalkUnsafe
+                dx, dz = _horizontal_velocity(dx, dz, True)
+                if not (dx or dz):
+                    break
+                feet = end
+
         def recoverable_sprint(corridor=None):
             marker = self._observed_sprint_speed_at
             if (marker is None or marker[1] != self._pose_generation
@@ -4473,8 +4569,8 @@ class Movement:
             boxes = tuple(self._navigation_placement_boxes(blocks)) if rules.max_placements > placements else ()
             return blocks._navigation_revision, targets, resource_snapshot, boost, self._navigation_ascent_start(boost), boxes
 
-        def search(current, current_goal, start_eye, bounds, resources, *, ignore_permissions=False, resume=(),
-                   accept_terrain=None):
+        def search(current, current_goal, start_eye, bounds, resources, *, entry_edge=None,
+                   ignore_permissions=False, resume=(), accept_terrain=None):
             before = expanded
             can_dig, place_count = resources.plan_inputs(ignore_permissions=ignore_permissions)
             can_edit = can_dig is not None or place_count > 0
@@ -4488,6 +4584,7 @@ class Movement:
                 plan = graph.plan(
                     current, current_goal, limit=None if legacy else rules.max_expansions - expanded,
                     used_ascents=used_ascents, expired=None if legacy else expired, start_eye=start_eye,
+                    entry_edge=entry_edge,
                     ascent_start=ascent_start, start_visibility_standing=visibility_standing,
                     dry_flat_stance=dry_cruise_stance if calibrated else None,
                     window_origins=window_origins, can_dig=can_dig if allow_edits else None,
@@ -4575,18 +4672,20 @@ class Movement:
                 return abandon("unknown", "position_changed")
             cell = self._foot_cell(position)
             on_carpet = graph.carpet_walking and blocks._walking_carpet(cell)
+            stance, edge_pose = self._navigation_walk_stance(graph, cell)
             if (not graph.in_bounds(cell)
                     or not (ladder_has_footing(position)
                             or self._navigation_start_is_standing(blocks, cell, grass_path_walking, carpet=on_carpet))
-                    or not at_center(cell, position[0], position[2])
+                    or (not edge_pose and not at_center(cell, position[0], position[2]))
                     or horizontal_speed() >= _REST_SPEED
                     or self._teleport_pending is not None):
                 reason = "position_changed"
-            elif (stance := graph.walk_stance(cell)) is None:
+            elif stance is None:
                 return abandon("unknown", "stance_unavailable")
             elif not stance:
                 reason = "stance_unavailable"
-            elif graph.check_goal(self._navigation_goal(blocks, goal, instances), cell, eye=position)[0] is not True:
+            elif graph.check_goal(self._navigation_goal(blocks, goal, instances), cell,
+                                  eye=position, edge_pose=edge_pose)[0] is not True:
                 reason = "goal_unmatched"
             else:
                 reason = None
@@ -4668,6 +4767,8 @@ class Movement:
                     validate = None
                     if release_walk_height is not None:
                         validate = partial(check_surface_coast, release_walk_height)
+                    elif release_edge_walk:
+                        validate = check_entry_coast
                     elif release_ground_corridor is not None:
                         validate = partial(check_cruise_coast, corridor=release_ground_corridor)
                     try:
@@ -6622,6 +6723,57 @@ class Movement:
                         x, y, z = self._input_position
                         current = self._foot_cell(self._input_position)
                         current_y = current[1]
+                        if edge_entry is not None:
+                            destination = route[0]
+                            ty = destination[1]
+                            if (not self._navigation_edge_pose(ty)
+                                    or any(current[i] not in (anchor[i], destination[i]) for i in (0, 2))):
+                                invalidate("position_changed")
+                                continue
+                            tx, _, tz = edge_entry[0]
+                            feet = (x, y - 1.62, z)
+                            waypoint = (tx, feet[1], tz)
+                            if (blocks._flat_stance(destination, allow_vegetation=True) is not True
+                                    or blocks._level_walk_clearance(feet, waypoint) is not True):
+                                invalidate("edge_unavailable")
+                                continue
+                            intermediate = len(edge_entry) > 1
+                            if (not intermediate and reached_cell(destination, x, z)
+                                    and self._teleport_pending is None):
+                                anchor = destination
+                                edge_entry = None
+                            else:
+                                if intermediate:
+                                    nx, _, nz = edge_entry[1]
+                                    following = (nx, feet[1], nz)
+                                    if blocks._level_walk_clearance(waypoint, following) is not True:
+                                        invalidate("edge_unavailable")
+                                        continue
+                                    if (math.hypot(tx - x, tz - z) <= .12 and horizontal_speed() < _REST_SPEED
+                                            and blocks._level_walk_clearance(feet, following) is True):
+                                        edge_entry.popleft()
+                                        continue
+                                if remaining <= 0:
+                                    return outcome("budget")
+                                directions = ground_directions(tx - x, tz - z)
+                                if directions is None:
+                                    return abandon("unreachable", "edge_unavailable")
+                                stay_in = (anchor if intermediate and self._foot_cell((tx, y, tz)) == anchor else None)
+                                frame_tick = self._tick
+                                try:
+                                    await send_ground_frame(directions, {},
+                                                            partial(check_entry_coast, stay_in=stay_in), None)
+                                except _StraightWalkUnsafe:
+                                    return abandon("unknown", "edge_unavailable")
+                                finally:
+                                    # A reserved frame may reach the transport before cancellation unwinds the send.
+                                    if self._tick != frame_tick:
+                                        release_input = release_edge_walk = True
+                                        release_walk_height = release_ground_corridor = None
+                                submitted += int(max(map(abs, directions)) > .01)
+                                remaining -= 1
+                                await asyncio.sleep(.05)
+                                continue
                         if water_runout is not None and current not in water_runout[2]:
                             water_runout = None
                         carpet_overlap = self._carpet_overlap(graph, current) if not route or anchor == route[0] else None
@@ -6695,7 +6847,10 @@ class Movement:
                             window_origins.clear()
                             window_origins.add(graph.origin)
                         target = current_goal.block_exists if legacy else True
-                        status = stance_failure(graph.walk_stance(current), target)
+                        stance, edge_pose = (self._navigation_walk_stance(graph, current) if route is None
+                                             else (graph.walk_stance(current), False))
+                        status = stance_failure(stance, target)
+                        settled = horizontal_speed() < _REST_SPEED if edge_pose else reached_cell(current, x, z)
                         if budget_arrival and (status is not None or not (self._observed_ground is True or descent_walk)
                                                or not dry_cruise_stance(current)
                                                or not self._standard_ground_motion(blocks)):
@@ -6704,7 +6859,7 @@ class Movement:
                             if legacy or status == "unreachable":
                                 return abandon(status, "stance_unavailable")
                             invalidate("stance_unavailable")
-                        elif current == aimed_cell and reached_cell(current, x, z) and self._teleport_pending is None:
+                        elif current == aimed_cell and settled and self._teleport_pending is None:
                             if planned_edit is not None:
                                 if remaining < (2 if planned_edit.kind == "dig" else 1):
                                     return outcome("budget")
@@ -6742,7 +6897,8 @@ class Movement:
                                     invalidate("goal_unmatched")
                             else:
                                 matches, faces = graph.check_goal(current_goal, current, eye=(x, y, z),
-                                                                  visibility_standing=visibility_standing)
+                                                                  visibility_standing=visibility_standing,
+                                                                  edge_pose=edge_pose)
                                 if matches is True:
                                     if follow_wake is not None:
                                         if window_origins is not None:
@@ -6801,7 +6957,9 @@ class Movement:
                             # An invalidation observer can synchronously request a stop.
                             if emit_event is not None and self._stop_requested:
                                 return interrupted()
-                            start_eye = (x, y, z) if reached_cell(current, x, z) else None
+                            start_eye = (x, y, z) if edge_pose or reached_cell(current, x, z) else None
+                            entry_edge = (partial(self._navigation_entry_edge, blocks, (x, y, z), current)
+                                          if edge_pose else None)
                             bounds = search_rules()
                             resources = edit_resources(bounds, None) if edits_enabled else _NO_EDIT_RESOURCES
                             terrain = None
@@ -6829,7 +6987,8 @@ class Movement:
                                 plan, edit_stamp, proof_eye, proof_handoffs = replacement_plan
                             else:
                                 plan, edit_stamp, proof_eye, proof_handoffs = search(
-                                    current, current_goal, start_eye, bounds, resources, resume=resume_handoffs,
+                                    current, current_goal, start_eye, bounds, resources,
+                                    entry_edge=entry_edge, resume=resume_handoffs,
                                     accept_terrain=accept_terrain if can_observe_terrain else None,
                                 )
                             resume_handoffs = ()
@@ -6868,7 +7027,7 @@ class Movement:
                                     # Attribute failure to a permission only when an otherwise viable
                                     # route requires an edit the server explicitly disallows.
                                     possible, _, _, _ = search(current, current_goal, start_eye, bounds, resources,
-                                                               ignore_permissions=True)
+                                                                entry_edge=entry_edge, ignore_permissions=True)
                                     if expired():
                                         return outcome("budget")
                                     if possible.status == "found":
@@ -6890,7 +7049,8 @@ class Movement:
                                         if interrupted() is not None:
                                             return False
                                         if (self._pose_generation != pose or self._input_position is None
-                                                or self._foot_cell(self._input_position) != current):
+                                                or self._foot_cell(self._input_position) != current
+                                                or edge_pose and self._input_position != start_eye):
                                             return False
                                         if target_points:
                                             return self._navigation_goal(blocks, requested_goal, instances,
@@ -6946,6 +7106,20 @@ class Movement:
                                     return result
                             # An ascent starts from rest, including after a flat approach to the ledge.
                             use_ground_velocity |= any(cell[1] > current_y for cell in prefix)
+                            if edge_pose:
+                                route.popleft()
+                                use_ground_velocity = True
+                                if route:
+                                    entry = self._navigation_entry_path(blocks, self._input_position, route[0])
+                                    if isinstance(entry, tuple):
+                                        edge_entry = deque(entry)
+                                    else:
+                                        invalidate("edge_unavailable")
+                                else:
+                                    release_edge_walk = True
+                                    release_walk_height = release_ground_corridor = None
+                                    await release_at_arrival(current)
+                                continue
 
                         extra = cruise_target(anchor, route)
                         corner = None
@@ -7247,6 +7421,7 @@ class Movement:
                             release_ground_corridor = None
                             submitted += 1
                         release_walk_height = walk_height if not (door_entry or door_exit) else None
+                        release_edge_walk = False
                         release_input = True
                         remaining -= 1
                         aimed_cell = None

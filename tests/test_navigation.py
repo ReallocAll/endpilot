@@ -309,6 +309,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
     AIR = 0xDBF44120
     STONE = 0x80310E21
     DANDELION = 0x8E0BE318
+    CLOSED_NORTH_GATE = 0xBCCD50F2
     TARGET = (4, 100, 0)
     LADDER_FACINGS = {(0, 1): 0x547A1F1A, (0, -1): 0x50D01713,
                       (1, 0): 0x4D260F0C, (-1, 0): 0x497C0705}
@@ -374,6 +375,208 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     if pos not in unknown:
                         solid = y == 99 or pos == self.TARGET or pos in blocked
                         self.set_block(pos, self.STONE if solid else self.AIR)
+
+    def prepare_edge_terrain(self, *, unknown_support=False, diagonal=False):
+        for x in range(-2, 4):
+            for z in range(-2, 4):
+                for y in (99, 100, 101):
+                    cell = x, y, z
+                    self.set_block(cell, self.AIR, layer=1)
+                    if unknown_support and cell == (0, 99, 0):
+                        continue
+                    stone = y == 99 and x <= 0 and (not diagonal or z <= 0)
+                    self.set_block(cell, self.STONE if stone else self.AIR)
+
+    async def test_neighbor_support_enters_the_graph_without_walking_to_the_air_column_center(self):
+        self.prepare_edge_terrain()
+        self.set_position(1.1, .5, teleport=True)
+        goal = FootGoal((-1, 100, 0))
+        plan = self.bot.plan_navigation(goal)
+        self.assertEqual((plan.status, plan.nodes), ("found", ((1, 100, 0), (0, 100, 0), goal.position)))
+        adopted = []
+        result = await self.bot.navigate(goal, ticks=60, on_plan=adopted.append)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertEqual([p.nodes for p in adopted], [plan.nodes])
+        self.assertGreater(result.frames, 0)
+        frames = self.stream.sent
+        self.assertLess(frames[0].pos.x, 1.1)
+        for frame in frames:
+            self.assertLessEqual(frame.pos.x, 1.1)
+            self.assertAlmostEqual(frame.pos.y, 101.62, places=4)
+        self.assertAlmostEqual(frames[-1].pos.x, -.5, delta=.12)
+        self.assertEqual([list(p.input_data) for p in frames[-2:]], [[], []])
+
+    async def test_neighbor_support_can_enter_over_a_diagonal_contact(self):
+        self.prepare_edge_terrain(diagonal=True)
+        self.set_position(1.1, 1.1, on_ground=True)
+        goal = FootGoal((0, 100, 0))
+        plan = self.bot.plan_navigation(goal)
+        self.assertEqual((plan.status, plan.nodes), ("found", ((1, 100, 1), goal.position)))
+        result = await self.bot.navigate(goal)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertLess(self.stream.sent[0].pos.x, 1.1)
+        self.assertLess(self.stream.sent[0].pos.z, 1.1)
+
+    async def test_neighbor_support_rejects_missing_contact_and_head_collision(self):
+        goal = FootGoal((-1, 100, 0))
+        self.prepare_edge_terrain()
+        self.set_position(1.31, .5, on_ground=True)
+        self.assertEqual(self.bot.plan_navigation(goal).status, "unreachable")
+        result = await self.bot.navigate(goal)
+        self.assertEqual((result.status, result.frames), ("unreachable", 0))
+        self.set_position(1.1, .5, on_ground=True)
+        self.set_block((0, 101, 0), self.STONE)
+        self.assertEqual(self.bot.plan_navigation(goal).status, "unreachable")
+        result = await self.bot.navigate(goal)
+        self.assertEqual((result.status, result.frames), ("unreachable", 0))
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_neighbor_support_keeps_unobserved_floor_unknown(self):
+        self.prepare_edge_terrain(unknown_support=True)
+        self.set_position(1.1, .5, on_ground=True)
+        goal = FootGoal((-1, 100, 0))
+        self.assertEqual(self.bot.plan_navigation(goal).status, "unknown")
+        result = await self.bot.navigate(goal)
+        self.assertEqual((result.status, result.frames), ("unknown", 0))
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_neighbor_support_uses_the_stair_collision_top_at_the_actual_feet(self):
+        self.prepare_edge_terrain()
+        self.set_position(1.1, .5, on_ground=True)
+        goal = FootGoal((0, 100, 1))
+        # Only the stair's eastern half can overlap the feet at x = 1.1.
+        self.set_block((0, 99, 0), 0xFC5D11FA)
+        self.assertEqual(self.bot.plan_navigation(goal).status, "unreachable")
+        rejected = await self.bot.navigate(goal)
+        self.assertEqual((rejected.status, rejected.frames), ("unreachable", 0))
+        self.assertEqual(self.stream.sent, [])
+        self.set_block((0, 99, 0), 0xF8B309F3)
+        self.assertEqual(self.bot.plan_navigation(goal).status, "found")
+        reached = await self.bot.navigate(goal)
+        self.assertEqual((reached.status, reached.stand_position), ("reached", goal.position))
+
+    async def test_neighbor_support_is_rechecked_after_the_plan_observer(self):
+        self.prepare_edge_terrain()
+        self.set_position(1.1, .5, on_ground=True)
+        goal = FootGoal((-1, 100, 0))
+
+        def on_plan(plan):
+            self.assertEqual(plan.status, "found")
+            self.set_block((0, 99, 0), self.AIR)
+
+        result = await self.bot.navigate(goal, on_plan=on_plan)
+        self.assertEqual((result.status, result.frames), ("unreachable", 0))
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_neighbor_support_matches_goals_at_the_actual_settled_start(self):
+        self.prepare_edge_terrain()
+        self.set_position(1.1, .5, on_ground=True)
+        start = (1, 100, 0)
+        height, column = YGoal(100), XZGoal((1, 0))
+        near = NearGoal((1.1, 100, .5), .1)
+        foot = FootGoal(start)
+        rules = NavigationRules(search_radius=1, vertical_radius=0)
+        for goal in (height, column, NearXZGoal((1, 0), 0), near, AllGoal((height, column, near)),
+                     AnyGoal((foot, AllGoal((near, height))))):
+            with self.subTest(goal=goal):
+                plan = self.bot.plan_navigation(goal, rules=rules)
+                self.assertEqual((plan.status, plan.nodes), ("found", (start,)))
+                adopted = []
+                result = await self.bot.navigate(goal, rules=rules, ticks=0, on_plan=adopted.append)
+                self.assertEqual((result.status, result.frames, result.stand_position), ("reached", 0, start))
+                self.assertEqual(adopted, [plan])
+        for goal in (foot, AllGoal((height, column, near, foot)), AnyGoal((foot, YGoal(101)))):
+            with self.subTest(goal=goal):
+                self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
+                result = await self.bot.navigate(goal, rules=rules)
+                self.assertEqual((result.status, result.frames), ("unreachable", 0))
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_neighbor_support_cancel_during_first_send_releases_input_for_reuse(self):
+        self.prepare_edge_terrain()
+        self.set_position(1.1, .5, on_ground=True)
+        goal = FootGoal((0, 100, 0))
+        send = self.stream.send
+        driving = asyncio.Event()
+
+        async def hold_first_moving_send(packet):
+            await send(packet)
+            if packet.move.x or packet.move.y:
+                driving.set()
+                await asyncio.Future()
+
+        with patch.object(self.stream, "send", hold_first_moving_send):
+            task = asyncio.create_task(self.bot.navigate(goal))
+            await asyncio.wait_for(driving.wait(), timeout=1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual([bool(f.move.x or f.move.y) for f in self.stream.sent], [True, False, False])
+        self.assertIsNone(self.movement._active_done)
+
+        self.stream.sent.clear()
+        result = await asyncio.wait_for(self.bot.navigate(goal), timeout=2)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        frames = sum(max(abs(p.move.x), abs(p.move.y)) > .01 for p in self.stream.sent)
+        self.assertEqual(result.frames, frames)
+        self.assertEqual([bool(f.move.x or f.move.y) for f in self.stream.sent[-2:]], [False, False])
+
+    async def test_neighbor_support_aligns_before_passage_past_a_closed_gate(self):
+        self.prepare_edge_terrain()
+        self.set_position(1.1, .7815, on_ground=True)
+        goal = FootGoal((0, 100, 0))
+        rules = NavigationRules(search_radius=1, vertical_radius=0)
+        gate, closed = (0, 100, 1), 0x61370A13
+        self.set_block(gate, closed)
+        plan = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((plan.status, plan.nodes), ("found", ((1, 100, 0), goal.position)))
+        result = await self.bot.navigate(goal, rules=rules)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        frames = self.stream.sent
+        self.assertAlmostEqual(frames[0].pos.x, 1.1, places=5)
+        self.assertLess(frames[0].pos.z, .7815)
+        positions = [(1.1, .7815), *((p.pos.x, p.pos.z) for p in frames)]
+        # The panel reaches x=.625 and starts at z=1. Account for the half-width
+        # and test both axis orders from each reported frame's start.
+        for (x0, z0), (x1, z1) in zip(positions, positions[1:]):
+            if min(x0, x1) < .925:
+                self.assertLessEqual(max(z0, z1), .7)
+        self.assertEqual(self.blocks.observed_block(gate).runtime_id, closed)
+        self.assertEqual([list(p.input_data) for p in frames[-2:]], [[], []])
+
+    async def test_neighbor_support_can_align_away_from_the_destination_centerline(self):
+        self.prepare_edge_terrain()
+        self.set_position(1.1, .95, on_ground=True)
+        goal = FootGoal((0, 100, 0))
+        gate = (1, 100, 0)
+        self.set_block(gate, self.CLOSED_NORTH_GATE)
+        self.assertEqual(self.bot.plan_navigation(goal).status, "found")
+        result = await self.bot.navigate(goal)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        positions = [(1.1, .95), *((p.pos.x, p.pos.z) for p in self.stream.sent)]
+        for (x0, z0), (x1, z1) in zip(positions, positions[1:]):
+            if max(x0, x1) > .7:
+                self.assertGreaterEqual(min(z0, z1), .925)
+        self.assertEqual(self.blocks.observed_block(gate).runtime_id, self.CLOSED_NORTH_GATE)
+
+    async def test_neighbor_support_keeps_unsearched_alignments_unknown(self):
+        self.prepare_edge_terrain()
+        self.set_position(1.1, .95, on_ground=True)
+        for x in range(-2, 1):
+            for z in range(-2, 4):
+                self.set_block((x, 99, z), self.AIR)
+        # The stair tops could support a longer detour outside the starting
+        # column. The only adjacent graph stance is beyond the gate.
+        for z in (-1, 0):
+            self.set_block((0, 99, z), 0xF8B309F3)
+        self.set_block((1, 99, -1), self.STONE)
+        self.set_block((1, 100, 0), self.CLOSED_NORTH_GATE)
+        goal = FootGoal((1, 100, -1))
+        rules = NavigationRules(search_radius=1, vertical_radius=0)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unknown")
+        result = await self.bot.navigate(goal, rules=rules)
+        self.assertEqual((result.status, result.frames), ("unknown", 0))
+        self.assertEqual(self.stream.sent, [])
 
     def prepare_window_corridor(self, path, *, unknown=()):
         for x in range(-1, 16):
@@ -9036,21 +9239,22 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             pos=b.ChunkPos(x=x, z=z), dimension_id=0, client_request_sub_chunk_limit=limit,
         )))
 
-    def chunk_navigation_section(self, x, *, z=0, fail=False, stones=(), carpets=()):
+    def chunk_navigation_section(self, x, *, z=0, fail=False, stones=(), carpets=(), floor_y=219):
         b = self.binding
         words = [0] * 128
         words = [0] * 256
-        for positions, state in (([(bx, 219, bz) for bx in range(16) for bz in range(16)], 1),
+        for positions, state in (([(bx, floor_y, bz) for bx in range(16) for bz in range(16)], 1),
                                  (stones, 1), (carpets, 2)):
             for bx, by, bz in positions:
                 index = ((bx & 15) << 8) | ((bz & 15) << 4) | (by & 15)
                 words[index // 16] |= state << (2 * (index % 16))
         palette = b"".join(signed_varint(value - (1 << 32) if value >= (1 << 31) else value)
                            for value in (self.AIR, self.STONE, 1037929218))
-        data = bytes((9, 1, 13, 5)) + struct.pack("<256I", *words) + signed_varint(3) + palette
+        section = floor_y >> 4
+        data = bytes((9, 1, section & 0xff, 5)) + struct.pack("<256I", *words) + signed_varint(3) + palette
         result = b.SubChunkPacket.SubChunkRequestResult
         self.stream.observe(self.stream.protocol.encode(b.SubChunkPacket(
-            dimension_type=0, center_pos=b.SubChunkPos(x=x, y=13, z=z),
+            dimension_type=0, center_pos=b.SubChunkPos(x=x, y=section, z=z),
             sub_chunk_data=[b.SubChunkPacket.SubChunkPacketData(
                 sub_chunk_pos_offset=b.SubChunkPacket.SubChunkPosOffset(x=0, y=0, z=0),
                 result=result.LEVEL_CHUNK_DOESNT_EXIST if fail else result.SUCCESS,
@@ -9139,6 +9343,134 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         result = await self.bot.navigate(goal)
         self.assertEqual(requests, [0, 1])
         self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assert_released()
+
+    async def test_neighbor_support_observes_the_missing_support_column_before_moving(self):
+        self.blocks.start()
+        self.chunk_navigation_section(1)
+        self.chunk_navigation_announcement(0, 0)
+        self.chunk_navigation_announcement(1, 1)
+        self.set_block((16, 219, 8), self.AIR)
+        self.set_position(16.1, 8.5, y=221.62, on_ground=True)
+        goal = FootGoal((14, 220, 8))
+        rules = NavigationRules(3, 0)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unknown")
+        self.assertEqual(self.stream.sent, [])
+        requests = []
+
+        def receive():
+            packet = self.stream.sent[-1]
+            if isinstance(packet, self.binding.SubChunkRequestPacket):
+                requests.append((packet.center_pos.x, packet.center_pos.z))
+                self.assertFalse(any(isinstance(frame, self.binding.PlayerAuthInputPacket)
+                                     for frame in self.stream.sent))
+                self.chunk_navigation_section(packet.center_pos.x, z=packet.center_pos.z)
+
+        events = []
+        self.stream.on_send = receive
+        result = await self.bot.navigate(goal, rules=rules, on_event=events.append)
+        self.assertEqual(requests, [(0, 0)])
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertEqual([event.plan.status for event in events if event.plan], ["unknown", "found"])
+        frames = [p for p in self.stream.sent if isinstance(p, self.binding.PlayerAuthInputPacket)]
+        self.assertLess(frames[0].pos.x, 16.1)
+        self.assert_released()
+
+    async def assert_cold_neighbor_support_with_announced_air(self, *, center_initial_limit):
+        self.blocks.start()
+        self.chunk_navigation_announcement(16, 17, limit=11)
+        self.chunk_navigation_announcement(17, 17, limit=center_initial_limit)
+        self.set_position(272.1, 272.5, on_ground=True)
+        goal = FootGoal((270, 100, 272))
+        self.assertEqual(self.bot.plan_navigation(goal).status, "unknown")
+        self.assertEqual(self.stream.sent, [])
+        requests = []
+        b = self.binding
+
+        def receive():
+            packet = self.stream.sent[-1]
+            if isinstance(packet, b.SubChunkRequestPacket):
+                offset, = packet.sub_chunk_pos_offsets
+                column = packet.center_pos.x + offset.x, packet.center_pos.z + offset.z
+                requests.append((column, packet.center_pos.y + offset.y))
+                self.assertFalse(any(isinstance(frame, b.PlayerAuthInputPacket) for frame in self.stream.sent))
+                if column == (16, 17):
+                    self.chunk_navigation_section(column[0], z=column[1], floor_y=99)
+                elif center_initial_limit == -1:
+                    self.chunk_navigation_announcement(17, 17, limit=1)
+                else:
+                    self.fail(f"request for announced empty section: {column}")
+
+        self.stream.on_send = receive
+        result = await self.bot.navigate(goal)
+        expected = [((16, 17), 6)]
+        if center_initial_limit == -1:
+            expected.append(((17, 17), 6))
+        self.assertEqual(requests, expected)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertEqual(self.blocks.column_coverage((17, 17)).received_section_ys, ())
+        self.assertEqual(self.blocks.column_coverage((16, 17)).received_section_ys, (6,))
+        self.assertTrue(self.bot.observed_block((272, 99, 272)).is_air)
+        frames = [packet for packet in self.stream.sent if isinstance(packet, b.PlayerAuthInputPacket)]
+        self.assertLess(frames[0].pos.x, 272.1)
+        self.assertAlmostEqual(frames[0].pos.y, 101.62, places=4)
+        self.assert_released()
+
+    async def test_neighbor_support_uses_announced_air_from_a_fully_cold_start(self):
+        await self.assert_cold_neighbor_support_with_announced_air(center_initial_limit=1)
+
+    async def test_neighbor_support_replans_when_a_pending_section_is_announced_as_air(self):
+        await self.assert_cold_neighbor_support_with_announced_air(center_initial_limit=-1)
+
+    async def test_neighbor_support_distinguishes_unannounced_from_announced_empty_support(self):
+        self.blocks.start()
+        self.chunk_navigation_announcement(17, 17, limit=1)
+        self.set_position(272.1, 272.5, on_ground=True)
+        goal = FootGoal((270, 100, 272))
+        for announced, status in ((False, "unknown"), (True, "unreachable")):
+            with self.subTest(status=status):
+                if announced:
+                    self.chunk_navigation_announcement(16, 17, limit=1)
+                self.assertEqual(self.bot.plan_navigation(goal).status, status)
+                result = await self.bot.navigate(goal)
+                self.assertEqual((result.status, result.frames), (status, 0))
+                self.assertEqual(self.stream.sent, [])
+
+    async def test_neighbor_support_replans_the_same_route_when_its_later_section_arrives(self):
+        self.blocks.start()
+        self.chunk_navigation_section(0)
+        self.chunk_navigation_announcement(0, 1)
+        self.set_block((1, 219, 8), self.AIR)
+        self.set_position(1.1, 8.5, y=221.62, on_ground=True)
+        goal = FootGoal((-2, 220, 8))
+        rules = NavigationRules(4, 0)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unknown")
+        self.assertEqual(self.stream.sent, [])
+        requests = []
+
+        def receive():
+            packet = self.stream.sent[-1]
+            if isinstance(packet, self.binding.SubChunkRequestPacket):
+                requests.append((packet.center_pos.x, packet.center_pos.z))
+                self.chunk_navigation_section(packet.center_pos.x, z=packet.center_pos.z)
+            elif not requests:
+                self.assertGreater(packet.pos.x - .3, 0)
+
+        events = []
+
+        def observe(event):
+            events.append(event)
+            if event.plan is not None and event.plan.status == "unknown":
+                self.assertEqual(event.plan.start, (0, 220, 8))
+                asyncio.get_running_loop().call_soon(self.chunk_navigation_announcement, -1, 0)
+
+        self.stream.on_send = receive
+        result = await self.bot.navigate(goal, rules=rules, on_event=observe)
+        self.assertEqual(requests, [(-1, 0)])
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        plans = [event.plan for event in events if event.plan]
+        self.assertEqual([plan.status for plan in plans], ["partial", "unknown", "found"])
+        self.assertEqual(plans[0].nodes, ((1, 220, 8), (0, 220, 8)))
         self.assert_released()
 
     async def test_navigation_releases_a_pending_missing_section_on_failure_stop_or_cancel(self):
