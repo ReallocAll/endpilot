@@ -4996,6 +4996,30 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.jump_input()), 1)
         self.assertTrue(all(self.up not in frame.input_data for frame in self.stream.sent[12:]))
 
+    async def test_gap_brakes_after_a_single_grounded_correction_with_horizontal_velocity(self):
+        goal = self.prepare_gap()
+        b = self.binding
+        launch = None
+        corrections = self.bot.movement_state.correction_count
+
+        def report_landing():
+            nonlocal launch
+            frame = self.stream.sent[-1]
+            tick = int(frame.client_tick)
+            if b.PlayerAuthInputPacket.InputData.START_JUMPING in frame.input_data:
+                launch = tick
+            if launch is not None and tick == launch + 14:
+                self.correct_position(2.4, 101.62, 0.5, on_ground=True, tick=tick, delta=(0.04, 0.0, 0.0))
+
+        self.stream.on_send = report_landing
+        result = await self.bot.navigate(goal, rules=NavigationRules(2, 0), ticks=26)
+
+        self.assertEqual((result.status, result.frames, result.stand_position), ("reached", 12, goal.position))
+        self.assertEqual(self.bot.movement_state.correction_count, corrections + 1)
+        self.assertEqual(self.bot.movement_state.velocity, (0.0, 0.0, 0.0))
+        self.assertGreater(self.bot.movement_state.feet_position[0], self.bot.position[0])
+        self.assertEqual(len(self.stream.sent), 26)
+
     async def test_gap_settles_on_the_far_bank_without_replacing_the_last_position_observation(self):
         goal = self.prepare_gap()
         observation = self.bot.position_observation

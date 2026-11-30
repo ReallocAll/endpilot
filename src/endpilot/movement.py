@@ -5815,12 +5815,14 @@ class Movement:
                                 or math.hypot(observed[0] - sx - 0.5, observed[2] - sz - 0.5) > 0.05):
                             return abandon("unknown", "position_changed")
                         # Vanilla can report the adjacent float32 value for the stone surface.
-                        if y != observed[1] or (self._ground_correction_tick is None
-                                               and abs(y - wire_eye_y) > wire_height_step):
+                        wire_height_matches = abs(y - wire_eye_y) <= wire_height_step
+                        if y != observed[1] or (self._ground_correction_tick is None and not wire_height_matches):
                             return abandon("unknown", "edge_unavailable")
-                        if (self._observed_ground is True and self._input_position == observed
-                                and horizontal_speed() == 0.0):
-                            launch_observation = self.position_observation
+                        observation = self.position_observation
+                        if (observation is not None and observation.source in ("MovePlayer", "CorrectPlayerMovePrediction")
+                                and self._observed_ground is True and self._input_position == observed
+                                and wire_height_matches and horizontal_speed() == 0.0):
+                            launch_observation = observation
                             launch_generation = self._pose_generation
                             launch_corrections = self._correction_count
                             launch_pose = self._ordinary_prediction_pose()
@@ -5841,10 +5843,12 @@ class Movement:
                         return abandon("unreachable", "position_changed")
 
                     grounding = self._server_grounding
-                    if grounding is not None and grounding[1] and jump_tick + _GAP_FORWARD_FRAMES <= grounding[0] < self._tick:
+                    if (grounding is not None and grounding[1] and self.position is grounding[2]
+                            and jump_tick + _GAP_FORWARD_FRAMES <= grounding[0] < self._tick):
                         if not on_landing(grounding[2]):
                             return abandon("unreachable", "position_changed")
-                        if self._observed_ground is True and on_landing(self.position) and self._input_position == self.position:
+                        if (self._observed_ground is True and self._jump_floor_y is None and self._fall_velocity is None
+                                and on_landing(self._input_position) and horizontal_speed() < _REST_SPEED):
                             if self.position != settled_at:
                                 settled_at, settled_frames = self.position, 0
                             if settled_frames >= _GAP_SETTLE_FRAMES:
@@ -5874,9 +5878,9 @@ class Movement:
                     silent_resting = (launch_observation is not None and silent_contact and self._jump_floor_y is None
                                       and horizontal_speed() < _REST_SPEED and _walking_footprint(sy, x, z) == {landing})
                     if silent_resting:
-                        if silent_settled_frames >= _GAP_SETTLE_FRAMES:
-                            if self._pending_landing is not None and self._pending_landing[0] == jump_tick:
-                                self._pending_landing = None
+                        if (silent_settled_frames >= _GAP_SETTLE_FRAMES and self._pending_landing is not None
+                                and self._pending_landing[0] == jump_tick):
+                            self._pending_landing = None
                             release_input = False
                             return None
                     else:
