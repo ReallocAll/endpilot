@@ -899,7 +899,7 @@ class _StandingGraph:
         return goal.progress_distance if goal.progress_distance(self.origin) is not None else None
 
     def edge(self, source: Cell, destination: Cell, *, check_descent_source: bool = True,
-             bounded: bool = True) -> bool | None:
+             bounded: bool = True, ascent_start: tuple[Point, tuple[float, float]] | None = None) -> bool | None:
         if not self._min_y <= destination[1] <= self._max_y or (bounded and not self._in_horizontal_bounds(destination)):
             return False
         if is_stair_ascent(source, destination):
@@ -954,7 +954,7 @@ class _StandingGraph:
                     or abs(destination[0] - source[0]) + abs(destination[2] - source[2]) != 1):
                 return False
             speed = _JUMP_TAKEOFF_SPEED + _JUMP_BOOST_PER_LEVEL * self.ascent_jump_boost
-            frames = self.blocks._boosted_ascent_frames(source, destination, speed)
+            frames = self.blocks._boosted_ascent_frames(source, destination, speed, start=ascent_start)
             return None if frames is None else bool(frames)
         if self.allow_ladder and (ladder := _ladder_descent_geometry(source, destination)) is not None:
             return self._ladder_descent(ladder, source[1], destination[1])
@@ -1132,6 +1132,7 @@ class _StandingGraph:
     def _edit_step(
         self, graph: "_StandingGraph", source: Cell, destination: Cell, edits: _EditState,
         support: BlockState | None, eye: Point | None, can_dig: Callable[[Cell], bool] | None, place_count: int,
+        ascent_start: tuple[Point, tuple[float, float]] | None,
     ) -> tuple[_EditState, tuple[NavigationEdit, ...], bool] | None:
         sx, sy, sz = source
         x, y, z = destination
@@ -1213,7 +1214,7 @@ class _StandingGraph:
             confirmed &= hit.status == "hit"
             actions.append(NavigationEdit("place", source, floor, support.name))
             edits = _EditState(edits.dug, edits.placed | {floor})
-        edge = self._with_edits(edits, support).edge(source, destination)
+        edge = self._with_edits(edits, support).edge(source, destination, ascent_start=ascent_start)
         if edge is False:
             return None
         return edits, tuple(actions), confirmed and edge is True
@@ -1222,6 +1223,7 @@ class _StandingGraph:
              used_ascents: set[tuple[Cell, Cell]] | frozenset[tuple[Cell, Cell]] = frozenset(),
              expired: Callable[[], bool] | None = None,
              start_eye: Point | None = None,
+             ascent_start: tuple[Point, tuple[float, float]] | None = None,
              start_visibility_standing: Callable[[], bool] | None = None,
              dry_flat_stance: Callable[[Cell], bool] | None = None,
              window_origins: set[Cell] | frozenset[Cell] | None = None,
@@ -1330,6 +1332,7 @@ class _StandingGraph:
                 cell, edits = state if allow_edits else (state, _NO_EDITS)
                 graph = self._with_edits(edits, support) if allow_edits else self
                 is_start = state == initial
+                edge_start = ascent_start if is_start else None
                 try:
                     matches, faces = graph.check_goal(
                         goal, cell, eye=start_eye if is_start else None,
@@ -1365,12 +1368,12 @@ class _StandingGraph:
                         ranked = old_rank is None or next_rank < old_rank
                         if not ranked and not can_edit_step:
                             continue
-                        edge = graph.edge(cell, neighbor)
+                        edge = graph.edge(cell, neighbor, ascent_start=edge_start)
                         uncertain |= edge is None
                         actions = ()
                         if edge is False and can_edit_step:
                             edited = self._edit_step(graph, cell, neighbor, edits, support, start_eye if is_start else None,
-                                                     can_dig, place_count)
+                                                     can_dig, place_count, edge_start)
                             if edited is None:
                                 continue
                             updated, actions, edit_confirmed = edited
@@ -1417,6 +1420,7 @@ class _StandingGraph:
                     continue
                 x, y, z = cell
                 distance = distance_to_goal(cell)
+                edge_start = ascent_start if cell == start else None
                 for dx, dz in _HORIZONTAL_STEPS:
                     for dy, stride, _ in moves:
                         neighbor = (x + dx * stride, y + dy, z + dz * stride)
@@ -1424,7 +1428,7 @@ class _StandingGraph:
                                 or not self._window_clips_edge(cell, neighbor, dx, dz)
                                 or self.edge(cell, neighbor) is not False):
                             continue
-                        exit_edge = self.edge(cell, neighbor, bounded=False)
+                        exit_edge = self.edge(cell, neighbor, bounded=False, ascent_start=edge_start)
                         if exit_edge is False:
                             continue
                         if optimistic or exit_edge is None:

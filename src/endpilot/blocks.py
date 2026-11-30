@@ -26,7 +26,7 @@ from .compression import PacketConnection
 from .protocol import RawPacket
 from .recoverable_error import RecoverableError
 from .simulation import (
-    _AIR_FRICTION, _GROUND_FRICTION, _PLAYER_HALF_WIDTH, _horizontal_velocity, _jump_step, _manual_acceleration,
+    _AIR_FRICTION, _PLAYER_HALF_WIDTH, _REST_SPEED, _horizontal_velocity, _jump_step, _manual_acceleration,
 )
 from .subchunks import SubChunk, _PalettedStorage, parse_biome_sections, parse_sub_chunk_prefix
 from .terrain_storage import TerrainSectionData, _TerrainEncoder, _TerrainWriter, _cell_key, _state_bytes
@@ -2435,14 +2435,16 @@ class Blocks:
 
     def _boosted_ascent_frames(
         self, source: tuple[int, int, int], landing: tuple[int, int, int], speed: float, *,
-        feet: tuple[float, float, float] | None = None, velocity: tuple[float, float] = (0., 0.),
+        start: tuple[tuple[float, float, float], tuple[float, float]] | None = None,
     ) -> tuple[bool, ...] | Literal[False] | None:
-        """Find a grounded launch and a clear, bounded approach to the upper surface."""
+        """Find a clear grounded launch, approach, and coast to rest on the upper surface."""
         sx, sy, sz = source
         lx, ly, lz = landing
         dx, dz = lx - sx, lz - sz
-        if feet is None:
-            feet = (sx + .5, float(sy), sz + .5)
+        feet, velocity = ((sx + .5, float(sy), sz + .5), (0., 0.)) if start is None else start
+        if (hypot(feet[0] - sx - .5, feet[2] - sz - .5) > .12 or abs(feet[1] - sy) > .005
+                or max(map(abs, velocity)) >= _REST_SPEED):
+            return False
 
         clearance = (
             self._flat_stance(source), self._flat_stance(landing),
@@ -2500,11 +2502,22 @@ class Blocks:
                 vx, vz = _horizontal_velocity(mx, mz, frame == 0)
                 frames.append(forward)
             else:
-                if (progress(x, z) > .5
-                        and progress(x + vx / (1 - _GROUND_FRICTION), z + vz / (1 - _GROUND_FRICTION)) <= limit):
-                    if safe:
-                        return tuple(frames)
-                    uncertain = True
+                if progress(x, z) <= .5:
+                    continue
+                while vx or vz:
+                    new = (x + vx, y, z + vz)
+                    clear = self._flight_clearance((x, y, z), new, swept_bounds=True)
+                    if clear is False:
+                        break
+                    safe &= clear is True
+                    x, y, z = new
+                    vx, vz = _horizontal_velocity(vx, vz, True)
+                    frames.append(False)
+                else:
+                    if min(x - lx, lx + 1 - x, z - lz, lz + 1 - z) > _PLAYER_HALF_WIDTH:
+                        if safe:
+                            return tuple(frames)
+                        uncertain = True
         return None if uncertain else False
 
     def _ordinary_stone_support(self, position: tuple[int, int, int]) -> bool | None:

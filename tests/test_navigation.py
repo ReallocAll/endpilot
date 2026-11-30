@@ -4978,6 +4978,100 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result.status, result.frames), ("unreachable", 0))
         self.assertEqual(self.stream.sent, [])
 
+    async def test_boosted_ascent_plans_the_first_edge_from_the_actual_feet(self):
+        for x, roof, status in ((.52, (1, 104, 0), "unreachable"),
+                                (.60, (1, 104, 0), "unreachable"), (.60, None, "reached")):
+            with self.subTest(x=x, roof=roof):
+                goal, rules = await self.prepare_boosted_ascent(roof=roof)
+                self.report_ascent_effect("ADD")
+                self.set_position(x, .5, on_ground=True)
+                plan = self.bot.plan_navigation(goal, rules=rules)
+                self.assertEqual(plan.status, "found" if status == "reached" else status)
+                self.assertEqual(self.stream.sent, [])
+                result = await self.bot.navigate(goal, rules=rules, ticks=40)
+                self.assertEqual(result.status, status)
+                self.assertEqual(bool(self.jump_input()), status == "reached")
+                if status == "unreachable":
+                    self.assertEqual(self.stream.sent, [])
+
+    async def test_boosted_ascent_requires_six_committed_still_frames_for_silent_contact(self):
+        for disturbance in (None, "motion", "position", "terrain"):
+            with self.subTest(disturbance=disturbance):
+                goal, rules = await self.prepare_boosted_ascent(roof=(1, 104, 0))
+                self.report_ascent_effect("ADD")
+                launch_observation = self.movement.position_observation
+                contacted = False
+                resting = 0
+                completions = []
+
+                def observe_input():
+                    nonlocal contacted, resting
+                    frame = self.stream.sent[-1]
+                    contacted |= frame.pos_delta.y < 0 and abs(frame.pos.y - 102.62) < .001 and frame.pos.x > 1
+                    if not (contacted and 1.3 < frame.pos.x < 1.7 and not frame.input_data
+                            and not any((frame.pos_delta.x, frame.pos_delta.y, frame.pos_delta.z))):
+                        resting = 0
+                        return
+                    resting += 1
+                    if resting == 6:
+                        if disturbance == "motion":
+                            b = self.binding
+                            self.movement._on_packet(self.stream.protocol.encode(b.SetActorMotionPacket(
+                                runtime_id=1, motion=b.Vec3(x=.2),
+                            )))
+                        elif disturbance == "position":
+                            self.set_position(frame.pos.x, frame.pos.z, y=frame.pos.y, on_ground=True)
+                        elif disturbance == "terrain":
+                            self.set_block((0, 104, 0), self.STONE, layer=1)
+
+                def observe_event(event):
+                    if event.kind == "transition_completed":
+                        completions.append(resting)
+
+                self.stream.on_send = observe_input
+                result = await self.bot.navigate(goal, rules=rules, ticks=40, on_event=observe_event)
+                launch, = self.jump_input()
+                self.assertAlmostEqual(launch.pos_delta.y, .62, places=5)
+                self.assertTrue(contacted)
+                if disturbance is None:
+                    self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                    self.assertEqual(completions, [6])
+                    self.assertIsNone(self.movement._pending_landing)
+                    self.assertIs(self.movement.position_observation, launch_observation)
+                else:
+                    self.assertIn(result.status, ("unknown", "unreachable"))
+                    self.assertIsNone(result.stand_position)
+                    self.assertEqual(completions, [])
+                self.assert_released()
+
+    async def test_boosted_ascent_reserves_flight_coast_and_still_frames_before_launch(self):
+        goal, rules = await self.prepare_boosted_ascent(roof=(1, 104, 0))
+        self.report_ascent_effect("ADD")
+        for ticks, timeout in ((26, 10), (40, 1.3)):
+            with self.subTest(ticks=ticks, timeout=timeout):
+                result = await self.bot.navigate(goal, rules=rules, ticks=ticks, timeout=timeout)
+                self.assertEqual((result.status, result.frames, result.stand_position), ("budget", 0, None))
+                self.assertEqual(self.stream.sent, [])
+
+    async def test_boosted_ascent_midflight_budget_releases_with_the_committed_jump(self):
+        goal, rules = await self.prepare_boosted_ascent(roof=(1, 104, 0))
+        self.report_ascent_effect("ADD")
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+
+        def elapsed():
+            return clock() + (3 if self.jump_input() else 0)
+
+        with patch.object(loop, "time", side_effect=elapsed):
+            result = await self.bot.navigate(goal, rules=rules, ticks=40)
+        self.assertEqual((result.status, result.frames, result.stand_position), ("budget", 0, None))
+        launch, release, neutral = self.stream.sent
+        self.assertEqual(self.jump_input(), [launch])
+        self.assertIn(self.binding.PlayerAuthInputPacket.InputData.JUMP_RELEASED_RAW, release.input_data)
+        self.assertAlmostEqual(release.pos_delta.y, .5292, places=5)
+        self.assertAlmostEqual(neutral.pos_delta.y, .440216, places=5)
+        self.assertFalse(neutral.input_data)
+
     async def test_ascent_replans_for_effect_changes_before_launch(self):
         for event, speed in (("ADD", .62), ("REMOVE", .42)):
             with self.subTest(event=event):
@@ -5038,8 +5132,8 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                             runtime_id=1, motion=b.Vec3(x=.2),
                         )))
                     elif change == "correction":
-                        self.correct_position(frame.pos.x, frame.pos.y + .4, frame.pos.z,
-                                              on_ground=False, tick=frame.client_tick)
+                        self.correct_position(frame.pos.x, frame.pos.y, frame.pos.z, on_ground=False,
+                                              tick=frame.client_tick, delta=(0, 1.2, 0))
                     else:
                         asyncio.current_task().cancel()
 
@@ -5054,6 +5148,11 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(result.stand_position)
                 self.assertEqual(len(self.jump_input()), 1)
                 self.assert_released()
+                if change == "cancel":
+                    self.assertAlmostEqual(self.stream.sent[-2].pos_delta.y, .440216, places=5)
+                    self.assertAlmostEqual(self.stream.sent[-1].pos_delta.y, .35301168, places=5)
+                else:
+                    self.assertEqual([frame.pos_delta.y for frame in self.stream.sent[-2:]], [0, 0])
                 self.stream.sent.clear()
 
     def prepare_gap(self, *, blocked=None, landing=True):
