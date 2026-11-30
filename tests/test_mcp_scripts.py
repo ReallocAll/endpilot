@@ -1119,6 +1119,49 @@ async def main(bot):
         self.assertEqual(result["result"], {"position": [1, 100, 0], "endpoint": [1, 100, 0], "status": "found",
                                             "cost": [3, 2], "walk": 1.5, "unresolved": ["unknown", None]})
 
+    async def test_conditional_navigation_plan_projects_edits_and_decodes_rules(self):
+        from endpilot import AllGoal, FootGoal, NavigationEdit, NavigationPlan, NavigationResult, NavigationRules, XZGoal
+
+        start, end = (0, 100, 0), (2, 100, 0)
+        target = (1, 100, 0)
+        expected_goal = AllGoal((FootGoal(end), XZGoal((2, 0))))
+        expected_rules = NavigationRules(max_digs=1, max_placements=2,
+                                         dig_blocks=("minecraft:stone",), support_block="minecraft:cobblestone")
+
+        def plan(goal, *, rules):
+            self.assertEqual((goal, rules), (expected_goal, expected_rules))
+            return NavigationPlan(goal, rules, 0, start, "found", (start, target, end), edits=(
+                NavigationEdit("dig", start, target, "minecraft:stone"),
+                NavigationEdit("place", target, (2, 99, 0), "minecraft:cobblestone"),
+            ))
+
+        async def navigate(goal, *, rules):
+            self.assertEqual((goal, rules), (expected_goal, expected_rules))
+            return NavigationResult("rejected", 0, reason="build_permission")
+
+        with (patch.object(self.bot, "plan_navigation", new=plan),
+              patch.object(self.bot, "navigate", new=navigate)):
+            result = await self.completed(await self.start("""
+from endpilot import AllGoal, FootGoal, NavigationRules, XZGoal
+
+async def main(bot):
+    goal = AllGoal((FootGoal((2, 100, 0)), XZGoal((2, 0))))
+    rules = NavigationRules(max_digs=1, max_placements=2, dig_blocks=("minecraft:stone",),
+                           support_block="minecraft:cobblestone")
+    plan = bot.plan_navigation(goal, rules=rules)
+    result = await bot.navigate(goal, rules=rules)
+    return {"edits": [[edit.kind, edit.stance, edit.position, edit.block_name] for edit in plan.edits],
+            "outcome": [result.status, result.reason]}
+"""))
+        self.assertEqual(result["state"], "succeeded", result)
+        self.assertEqual(result["result"], {
+            "edits": [
+                ["dig", [0, 100, 0], [1, 100, 0], "minecraft:stone"],
+                ["place", [1, 100, 0], [2, 99, 0], "minecraft:cobblestone"],
+            ],
+            "outcome": ["rejected", "build_permission"],
+        })
+
     async def test_errors_and_path_validation(self):
         with self.assertRaisesRegex(ValueError, "exactly one"):
             await self.start()

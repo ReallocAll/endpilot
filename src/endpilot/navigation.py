@@ -382,13 +382,17 @@ class NavigationPlan:
 
 @dataclass(frozen=True, slots=True)
 class NavigationResult:
-    """An execution outcome, submitted moving frames and final block faces."""
+    """An execution outcome, submitted moving frames and final block faces.
 
-    status: Literal["reached", "unknown", "unreachable", "range_limited", "budget", "stopped"]
+    A rejected terrain edit carries the known denial in reason.
+    """
+
+    status: Literal["reached", "unknown", "unreachable", "range_limited", "budget", "stopped", "rejected"]
     frames: int
     expanded: int = 0
     stand_position: Cell | None = None
     matches: tuple[BlockFaceMatch, ...] = ()
+    reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

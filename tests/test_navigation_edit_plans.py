@@ -13,6 +13,7 @@ from endpilot.blocks import vanilla_block_state_from_properties
 from endpilot.containers import Containers
 from endpilot.inventory import Inventory
 from endpilot.item_registry import ItemRegistrySnapshot
+from endpilot.movement import _NavigationEditResources
 import test_navigation
 
 
@@ -41,8 +42,11 @@ class NavigationEditPlanTests(unittest.IsolatedAsyncioTestCase):
                 self.set_block(cell, material)
 
     def plan(self, goal, *, rules=RULES, can_dig=True, place_count=1):
+        resources = _NavigationEditResources(
+            can_dig=lambda _position: can_dig, place_count=place_count, snapshot=(can_dig, place_count),
+        )
         return self.movement.plan_navigation(
-            self.blocks, goal, rules, edit_resources=lambda _: (lambda _position: can_dig, place_count, None),
+            self.blocks, goal, rules, edit_resources=lambda _rules, _owned_request: resources,
         )
 
     def test_rules_snapshot_block_names_and_costs_validate(self):

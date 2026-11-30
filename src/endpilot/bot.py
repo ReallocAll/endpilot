@@ -1,6 +1,7 @@
 """Public player entry point; game state delegates to the relevant feature."""
 
 import asyncio
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from functools import partial
@@ -69,7 +70,7 @@ from .game_hp_estimate import (
 from .harvest import HarvestTool, HarvestToolChest, HarvestTools
 from .inventory import (
     CursorObservation, EquipmentSlotChange, HeldItemSnapshot, HeldItemStack, Inventory, InventorySlotChange, _EquipmentSlot,
-    _stack_snapshot,
+    _InventoryMoveNotSubmitted, _MAIN_INVENTORY_SIZE, _stack_snapshot,
 )
 from .item_registry import ItemRegistrySnapshot
 from .item_use import ItemConsumption, ItemCooldownEvent, ItemUse
@@ -80,7 +81,7 @@ from .login import (
 )
 from .movement import (
     BlockApproach, FlightResult, ForwardInput, Movement, MovementState, PositionObservation, PredictedLanding,
-    PredictionStep, _Control,
+    PredictionStep, _Control, _NavigationEditResources,
 )
 from .navigation import (
     BlockPlacementGoal, NavigationEdit, NavigationEvent, NavigationGoal, NavigationPlan, NavigationResult, NavigationRules,
@@ -1965,7 +1966,7 @@ class Bot:
         """Plan one search window from the current feet block without sending packets.
 
         A partial plan ends at an observed waypoint for a later search.
-        Conditional terrain edits use the allowed counts and observed survival hotbar resources.
+        Conditional terrain edits use the allowed counts and observed survival inventory.
         """
         if self._movement is None or self._blocks is None:
             raise RuntimeError("player has not joined")
@@ -1983,9 +1984,11 @@ class Bot:
         latest stance satisfies the goal. A later interaction has its own
         server response.
 
-        With terrain edits enabled, navigation selects observed hotbar items as
-        needed. It replans after an observed break or a placement confirmed by
-        both the world and the inventory. An uncertain edit ends with unknown.
+        With terrain edits enabled, navigation can move a confirmed carried
+        stack into the hotbar and select it. It replans after an observed break
+        or a placement confirmed by both the world and the inventory. An
+        uncertain edit ends with unknown. Explicit refusals return rejected
+        with a reason.
 
         With a top-level EntityNearGoal, follow=True keeps the action active after arrival.
         It holds the movement lock and sends no inputs while the route remains
@@ -2009,32 +2012,41 @@ class Bot:
             edit_resources=self._navigation_edit_resources, apply_edit=self._apply_navigation_edit,
         )
 
-    def _navigation_edit_allowed(self, kind):
-        if self.protocol.number != 2225 or self.game_mode != GameType.SURVIVAL or self._inventory is None:
-            return False
+    def _navigation_edits_supported(self):
+        return self.protocol.number == 2225 and self.game_mode == GameType.SURVIVAL and self._inventory is not None
+
+    def _navigation_edit_permission_denied(self, kind):
         player = self._player_state
         if player is None:
-            return True
+            return False
         ability = self.protocol.binding.AbilitiesIndex
         mask = 1 << int(ability.MINE if kind == "dig" else ability.BUILD)
         abilities = player.abilities
-        return not (abilities.abilities_set & mask) or bool(abilities.ability_values & mask)
+        return bool(abilities.abilities_set & mask) and not bool(abilities.ability_values & mask)
 
-    def _navigation_hotbar(self):
+    @staticmethod
+    def _navigation_inventory_slot(inventory, slot, owned_request=None):
+        item = inventory._known_main_transfer_slot(slot)
+        if (item is None or inventory._request_stream_ended
+                or not inventory._main_slot_agrees_with_equipment(slot, _stack_snapshot(item))
+                or any(request is not owned_request for request in inventory._requests_for_endpoints(((None, slot),)))):
+            return None
+        return item
+
+    def _navigation_carried_slots(self, owned_request=None):
         inventory = self._inventory
         if inventory is None or inventory._request_stream_ended:
             return {}
-        available = {}
-        for slot in range(9):
-            item = inventory._known_main_transfer_slot(slot)
-            if item is not None and not inventory._requests_for_endpoints(((None, slot),)):
-                available[slot] = item
-        return available
+        slots = {slot: item for slot in range(_MAIN_INVENTORY_SIZE)
+                 if (item := self._navigation_inventory_slot(inventory, slot, owned_request)) is not None}
+        if (self._containers is not None and not self._containers._window_close_requested
+                and any(slot < 9 for slot in slots)):
+            return slots
+        return {slot: item for slot, item in slots.items() if slot < 9}
 
     def _navigation_dig_rule(self, position, *, require_dry=True):
         blocks = self._blocks
-        if (blocks is None or not self._navigation_edit_allowed("dig")
-                or (require_dry and blocks._stance_air(blocks.observed_block(position, layer=1)) is not True)):
+        if blocks is None or (require_dry and blocks._stance_air(blocks.observed_block(position, layer=1)) is not True):
             return None
         block = blocks.observed_block(position)
         state = None if block is None else blocks._vanilla_state(block.runtime_id)
@@ -2042,41 +2054,129 @@ class Bot:
             return None
         return state
 
-    def _navigation_edit_resources(self, rules: NavigationRules):
-        hotbar = self._navigation_hotbar()
+    def _navigation_edit_resources(self, rules: NavigationRules, owned_request):
+        if not self._navigation_edits_supported():
+            return _NavigationEditResources()
+        slots = self._navigation_carried_slots(owned_request)
         registry = self.item_registry
-        dig_allowed = self._navigation_edit_allowed("dig")
-        place_allowed = self._containers is not None and self._navigation_edit_allowed("place")
-        resource_snapshot = (dig_allowed, place_allowed, registry,
-                             tuple((slot, _stack_snapshot(item)) for slot, item in hotbar.items()))
+        mine_denied = self._navigation_edit_permission_denied("dig")
+        build_denied = self._navigation_edit_permission_denied("place")
+        # A confirmed swap preserves the carried resources even though its slots change.
+        resource_snapshot = (mine_denied, build_denied, registry, Counter(map(_stack_snapshot, slots.values())))
 
         def can_dig(position):
             state = self._navigation_dig_rule(position, require_dry=False)
             if state is None:
                 return False
             required = state.mining_rule.required
-            return bool(hotbar) if required is None else any(
-                registry is not None and registry.name_for_id(item.id) in required for item in hotbar.values()
+            return bool(slots) if required is None else any(
+                registry is not None and registry.name_for_id(item.id) in required for item in slots.values()
             )
 
-        digs = can_dig if (rules.max_digs and hotbar and dig_allowed) else None
+        digs = can_dig if rules.max_digs and rules.dig_blocks and slots else None
         count = 0
-        if rules.max_placements and registry is not None and place_allowed:
-            count = sum(item.stack_size for item in hotbar.values() if registry.name_for_id(item.id) == rules.support_block)
-        return digs, count, resource_snapshot
+        if rules.max_placements and registry is not None and self._containers is not None:
+            count = sum(item.stack_size for item in slots.values() if registry.name_for_id(item.id) == rules.support_block)
+        return _NavigationEditResources(digs, count, resource_snapshot, mine_denied, build_denied)
 
-    async def _apply_navigation_edit(self, edit: NavigationEdit, valid_stance, mark_submitted, advance, timeout):
+    async def _swap_navigation_item(self, inventory, source, destination, slots, admit, time_left):
+        containers = self._containers
+        if containers is None:
+            return "unreachable"
+        source_before, destination_before = (_stack_snapshot(slots[index]) for index in (source, destination))
+        endpoints = frozenset(((None, source), (None, destination)))
+        owned_window = None
+        confirmed = False
+
+        def remember_window(window):
+            nonlocal owned_window
+            owned_window = window
+
+        def require_swap_slots():
+            if (not admit(None)
+                    or _stack_snapshot(self._navigation_inventory_slot(inventory, source)) != source_before
+                    or _stack_snapshot(self._navigation_inventory_slot(inventory, destination)) != destination_before):
+                raise _InventoryMoveNotSubmitted("navigation inventory changed before transfer")
+
+        def mark_confirmed():
+            nonlocal confirmed
+            confirmed = True
+
+        failure = rejection = None
+        try:
+            window = containers.window
+            if window is None:
+                window = await containers.open_inventory_screen(
+                    timeout=time_left(), _on_observed=remember_window, _before_send=require_swap_slots,
+                )
+            require_swap_slots()
+
+            def current():
+                if containers.window is not window or containers._window_close_requested:
+                    return False
+                # The checked swap registers its request before calling this guard.
+                pending = inventory._requests_for_endpoints(endpoints)
+                if len(pending) != 1 or pending[0].endpoints != endpoints or pending[0].submitted:
+                    return False
+                own, = pending
+                return (_stack_snapshot(self._navigation_inventory_slot(inventory, source, own)) == source_before
+                        and _stack_snapshot(self._navigation_inventory_slot(inventory, destination, own)) == destination_before
+                        and admit(own, submitting=True))
+
+            reply = await inventory.swap_items(
+                source, destination, timeout=time_left(), _checked_window=current, _on_confirmed=mark_confirmed,
+            )
+            if reply.result.name != "SUCCESS":
+                rejection = ("rejected", f"inventory_swap:{reply.result.name}")
+                return rejection
+            if (not confirmed or _stack_snapshot(self._navigation_inventory_slot(inventory, source)) != destination_before
+                    or _stack_snapshot(self._navigation_inventory_slot(inventory, destination)) != source_before):
+                return "unknown"
+        except BaseException as error:
+            failure = error
+            raise
+        finally:
+            if owned_window is not None and owned_window is containers.window:
+                try:
+                    # An owned window still needs a close request when the swap wait was interrupted.
+                    remaining = time_left()
+                    cleanup_time = min(remaining, 1) if remaining > 0 else 1
+                    async with asyncio.timeout(cleanup_time):
+                        await containers.close_window(timeout=cleanup_time, _expected_window=owned_window)
+                except Exception as error:
+                    if failure is None and rejection is None:
+                        raise
+                    if failure is not None:
+                        failure.add_note(f"navigation inventory close failed: {error!r}")
+        return "confirmed"
+
+    async def _apply_navigation_edit(self, edit: NavigationEdit, valid_stance, validate_edit, mark_submitted, advance, deadline):
         blocks, movement, inventory, creative = self._blocks, self._movement, self._inventory, self._creative
         if (blocks is None or movement is None or inventory is None or creative is None
-                or not valid_stance() or not self._navigation_edit_allowed(edit.kind)):
+                or not valid_stance() or not self._navigation_edits_supported()):
+            return "unreachable"
+        if self._navigation_edit_permission_denied(edit.kind):
+            validate_edit(None)
             return "unreachable"
         registry = self.item_registry
         generation = creative._game_mode_generation
-        hotbar = self._navigation_hotbar()
+        slots = self._navigation_carried_slots()
+        loop = asyncio.get_running_loop()
+
+        def time_left():
+            return max(0, deadline - loop.time())
+
         dig = edit.kind == "dig"
         dig_state = self._navigation_dig_rule(edit.position) if dig else None
         if dig and (dig_state is None or dig_state.name != edit.block_name):
             return "unknown"
+        placement_goal = None if dig else BlockPlacementGoal(edit.position)
+
+        def click_ray():
+            if dig:
+                return blocks._sample_mining_face(edit.position, encoded=True)
+            probe = _block_placement_probe(placement_goal, blocks)
+            return BlockRaycastResult("miss", blocks.dimension_id) if probe is None else probe(movement.input_position)
 
         def eligible(item):
             name = None if registry is None else registry.name_for_id(item.id)
@@ -2085,39 +2185,77 @@ class Bot:
             required = dig_state.mining_rule.required
             return required is None or name in required
 
-        slot = next((index for index in sorted(hotbar, key=lambda index: index != inventory.selected_slot)
-                     if eligible(hotbar[index])), None)
+        selected = inventory.selected_slot
+        slot = next((index for index in sorted(slots, key=lambda index: (index != selected, index))
+                     if eligible(slots[index])), None)
         if slot is None:
             return "unreachable"
-        item = hotbar[slot]
+        item = slots[slot]
         before = _stack_snapshot(item)
         selection = inventory.selection_revision
         submitted = False
 
+        def current_edit(owned_request=None):
+            if (not valid_stance() or self._blocks is not blocks or self._inventory is not inventory
+                    or self._creative is not creative or creative._game_mode_generation is not generation
+                    or not self._navigation_edits_supported() or self.item_registry is not registry):
+                return False
+            if self._navigation_edit_permission_denied(edit.kind):
+                if not submitted:
+                    validate_edit(owned_request)
+                return False
+            return True
+
+        def mining_idle():
+            return not blocks._mining_lock.locked() and blocks.mining_target is None
+
+        def admit(owned_request, *, submitting=False):
+            if not current_edit(owned_request) or not mining_idle() or inventory.selection_revision != selection:
+                return False
+            # Validate the click geometry before changing the hand or either slot.
+            if submitting:
+                return click_ray().status == "hit" and mark_submitted(owned_request)
+            return validate_edit(owned_request) and click_ray().status == "hit"
+
         def preconditions():
-            return (valid_stance() and self._blocks is blocks and self._inventory is inventory
-                    and self._creative is creative and creative._game_mode_generation is generation
-                    and self._navigation_edit_allowed(edit.kind) and self.item_registry is registry
-                    and _stack_snapshot(inventory._known_main_transfer_slot(slot)) == before
-                    and not inventory._requests_for_endpoints(((None, slot),)))
+            return (current_edit()
+                    and _stack_snapshot(self._navigation_inventory_slot(inventory, slot)) == before)
 
         def held():
             return (preconditions() and inventory.selection_revision == selection
-                    and inventory.selected_slot == slot and inventory._main_slot_agrees_with_equipment(slot, before))
+                    and inventory.selected_slot == slot)
 
         def mark():
             nonlocal submitted
-            submitted = mark_submitted()
+            submitted = mark_submitted(None)
             return submitted
 
         def verify_selection():
-            if not preconditions() or inventory.selection_revision != selection:
+            if not preconditions() or not admit(None):
                 raise MiningFaceUnavailable("target_changed")
 
         try:
-            if slot != inventory.selected_slot:
+            if not admit(None):
+                return "unknown"
+            swapped = slot >= 9
+            if swapped:
+                destination = min((index for index in slots if index < 9
+                                   and slots[index].net_id_variant != item.net_id_variant),
+                                  key=lambda index: (bool(slots[index].id), index != selected, index), default=None)
+                if destination is None:
+                    return "unreachable"
+                status = await self._swap_navigation_item(
+                    inventory, slot, destination, slots, admit, time_left,
+                )
+                if status != "confirmed":
+                    return status
+                slot = destination
+                item = self._navigation_inventory_slot(inventory, slot)
+                if _stack_snapshot(item) != before:
+                    return "unknown"
+            if slot != selected or swapped:
                 await inventory.announce_equipment(slot, item, _before_send=verify_selection)
-                expected_selection = selection + 1
+                expected_selection = selection + int(slot != selected)
                 if inventory.selection_revision != expected_selection:
                     return "unknown"
                 selection = expected_selection
@@ -2142,12 +2280,15 @@ class Bot:
                         return await movement._send_block_actions_owned(actions, before_send=before_send)
 
                 async def advance_mining():
-                    if self._navigation_dig_rule(edit.position) != dig_state:
+                    current_item = self._navigation_inventory_slot(inventory, slot)
+                    if (not current_edit() or self._navigation_dig_rule(edit.position) != dig_state
+                            or inventory.selection_revision != selection or inventory.selected_slot != slot
+                            or current_item is None or not eligible(current_item)):
                         raise MiningFaceUnavailable("target_changed")
                     return await advance()
 
                 await blocks.mine_block(
-                    edit.position, face=None, timeout=timeout, before_start=check_start, _accept_update=accept_air,
+                    edit.position, face=None, timeout=time_left(), before_start=check_start, _accept_update=accept_air,
                     _send_actions=send_actions, _advance=advance_mining,
                 )
                 air = all(blocks._stance_air(blocks.observed_block(edit.position, layer=layer)) is True
@@ -2155,26 +2296,22 @@ class Bot:
                 return "confirmed" if air else "unknown"
             if self._containers is None:
                 return "unreachable"
-            goal = BlockPlacementGoal(edit.position)
             eye = movement.input_position
-            probe = _block_placement_probe(goal, blocks)
-            if probe is None:
-                return "unreachable"
-            hit = probe(eye)
+            hit = click_ray()
             if hit.status != "hit":
                 return "unknown" if hit.status == "unknown" else "unreachable"
             assert hit.position is not None and hit.face is not None and hit.click_pos is not None
             await movement.look_at(tuple(cell + local for cell, local in zip(hit.position, hit.click_pos, strict=True)))
 
             def validate_click():
-                if not held() or movement.input_position != eye:
+                if (not held() or not mining_idle() or movement.input_position != eye
+                        or click_ray() != hit):
                     return False
-                latest_probe = _block_placement_probe(goal, blocks)
-                return latest_probe is not None and latest_probe(eye) == hit and mark()
+                return mark()
 
             result = await observe_placement(
                 self._containers, blocks, creative, hit.position, face=hit.face, click_pos=hit.click_pos,
-                expected_block_name=edit.block_name, timeout=timeout, _validate_click=validate_click, _advance=advance,
+                expected_block_name=edit.block_name, timeout=time_left(), _validate_click=validate_click, _advance=advance,
             )
             if result.reason == "observations_complete":
                 state = blocks._observed_2225_block_state(edit.position)
@@ -2185,7 +2322,7 @@ class Bot:
                                                       "placement completion observer failed")
                     return "confirmed"
             return "unknown" if submitted else "unreachable"
-        except (MiningAborted, MiningFaceUnavailable, TimeoutError, ConnectionError):
+        except (MiningAborted, MiningFaceUnavailable, TimeoutError, ConnectionError, _InventoryMoveNotSubmitted):
             return "unknown"
         except Exception:
             if submitted:

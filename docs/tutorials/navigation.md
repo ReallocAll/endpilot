@@ -152,6 +152,71 @@ if route.status == "reached":
 Navigation completes at the aiming stance. `place_block()` attempts the click
 and reports the resulting server observations. [Placement reference](../reference/testing.md#place-a-block)
 
+## Clear an obstacle and bridge a missing block
+
+Both edit limits default to zero. Set `max_digs` and `max_placements` to the
+maximum number of each edit the navigation call may make. Use `dig_blocks`
+to list the exact block names it may break and `support_block` to name the
+block it may place. This example permits one stone break and one cobblestone
+placement.
+
+On the same disposable world, run these commands with the bot connected.
+The low ceiling and walls confine it to the corridor. The tool and support
+start in the main inventory where the bot can observe and equip them.
+
+```text
+fill 0 219 1 9 222 3 minecraft:stone
+fill 1 220 2 8 221 2 minecraft:air
+setblock 4 220 2 minecraft:stone
+setblock 6 219 2 minecraft:air
+gamemode survival Knight
+clear Knight
+replaceitem entity Knight slot.inventory 0 minecraft:stone_pickaxe 1
+replaceitem entity Knight slot.inventory 1 minecraft:cobblestone 1
+tp Knight 1.5 220 2.5
+```
+
+```python
+from endpilot import FootGoal, NavigationRules
+
+await bot.wait_for_position_sync()
+await bot.request_sub_chunk((4, 220, 2))
+await bot.wait_for_column_coverage((0, 0), range(13, 14))
+
+goal = FootGoal((8, 220, 2))
+rules = NavigationRules(
+    search_radius=8, vertical_radius=1, max_digs=1, max_placements=1,
+    dig_blocks=("minecraft:stone",), support_block="minecraft:cobblestone",
+)
+plan = bot.plan_navigation(goal, rules=rules)
+print(plan.status, [(edit.kind, edit.position, edit.block_name) for edit in plan.edits])
+if plan.status == "found":
+    registry = bot.item_registry
+    item_id = registry.id_for_name("minecraft:cobblestone") if registry else None
+    before = bot.inventory_count(item_id) if item_id is not None else None
+    result = await bot.navigate(goal, rules=rules, ticks=200, timeout=20)
+    print(result.status, result.stand_position, result.frames)
+    if result.status == "reached":
+        cleared = bot.observed_block((4, 220, 2))
+        support = bot.observed_block_state((6, 219, 2))
+        after = bot.inventory_count(item_id) if item_id is not None else None
+        print(cleared.is_air if cleared else None, support.name if support else None, before, after)
+```
+
+The preview lists conditional edits in route order and sends no packets.
+During execution, the bot observes the main block turn to air before
+walking through it. It waits for the placed block and a one-item inventory
+decrease before crossing the support. Each confirmed edit triggers a new
+search toward the same `FootGoal` using the call's remaining budgets.
+An edit with an uncertain outcome ends the action with `unknown`.
+When the bounded search finds an otherwise viable edit route blocked by a
+known permission denial, the result is `rejected` with `reason` set to
+`mine_permission` or `build_permission`.
+A server rejection of the inventory swap used to equip an edit returns
+`rejected` with a reason such as `inventory_swap:ERROR`. An incomplete
+or missing receipt leaves the outcome `unknown`. The reason is `None`
+for outcomes without an explicit rejection.
+
 ## Stop a route
 
 Run the same script with `--stop` and repeat the setup. The script asks the

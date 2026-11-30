@@ -17,6 +17,7 @@ OBSTACLE = (2, 100, 0)
 GAP = (1, 99, 0)
 PICKAXE_ID = 100
 STONE_ID = 101
+OTHER_ITEM_ID = 102
 STONE_NAME = "minecraft:stone"
 DIG = NavigationRules(search_radius=5, vertical_radius=1, max_digs=1, dig_blocks=(STONE_NAME,))
 PLACE = NavigationRules(search_radius=5, vertical_radius=1, max_placements=1)
@@ -38,13 +39,13 @@ class NavigationEditExecutionTests(_PlacementHarness):
         self.movement = movement
         self.addAsyncCleanup(self.bot.close)
 
-    async def corridor(self, *, obstacle=None, gap=None, tool=True, support=0, unknown_secondary=None,
+    async def corridor(self, *, obstacle=None, gap=None, gaps=(), tool=True, support=0, unknown_secondary=None,
                        end=DESTINATION[0]):
         terrain = []
         for x, y, z in product(range(-1, end + 2), range(98, 104), range(-1, 2)):
             cell = (x, y, z)
             tunnel = z == 0 and 0 <= x <= end and y in (100, 101)
-            runtime_id = STONE if cell == obstacle or (not tunnel and cell != gap) else HASHED_AIR_RUNTIME_ID
+            runtime_id = STONE if cell == obstacle or (not tunnel and cell not in (gap, *gaps)) else HASHED_AIR_RUNTIME_ID
             terrain.append(self.block(cell, runtime_id))
             if cell != unknown_secondary:
                 terrain.append(self.block(cell, layer=1))
@@ -68,6 +69,50 @@ class NavigationEditExecutionTests(_PlacementHarness):
 
     def placement_clicks(self):
         return [packet for packet in self.wire.sent if isinstance(packet, self.b.InventoryTransactionPacket)]
+
+    def equipment_packets(self):
+        return [packet for packet in self.wire.sent if isinstance(packet, self.b.MobEquipmentPacket)]
+
+    def reply_to_inventory_swaps(self, *, verdict="SUCCESS", partial=False):
+        b = self.b
+        original_send = self.packets.send
+        swaps = []
+
+        async def send(packet, **kwargs):
+            await original_send(packet, **kwargs)
+            if isinstance(packet, b.InteractPacket):
+                self.assertEqual(packet.action, b.InteractPacket.Action.OPEN_INVENTORY)
+                self.wire.push(b.ContainerOpenPacket(container_id=2, type=b.ContainerType.INVENTORY,
+                                                     entity_unique_id=-1))
+            elif isinstance(packet, b.ContainerClosePacket):
+                self.wire.push(b.ContainerClosePacket(
+                    container_id=packet.container_id, container_type=packet.container_type,
+                    server_initiated_close=True,
+                ))
+            elif isinstance(packet, b.ItemStackRequestPacket):
+                request, = packet.requests
+                action, = request.actions
+                self.assertIsInstance(action, b.ItemStackRequestCereal.SwapActionData)
+                source, destination = int(action.source.slot), int(action.destination.slot)
+                swaps.append((source, destination))
+                if verdict is None:
+                    return
+                corrections = []
+                for index, previous in ((destination, source), (source, destination)):
+                    stack = self.inventory._observed_stack(previous)
+                    corrections.append(b.ItemStackResponseSlotInfo(
+                        slot=index, requested_slot=index, amount=stack.count,
+                        item_stack_net_id=None if not stack.net_id else b.ItemStackNetId(raw_id=stack.net_id),
+                    ))
+                self.wire.push(b.ItemStackResponsePacket(responses=[b.ItemStackResponseInfo(
+                    client_request_id=request.client_request_id, result=b.ItemStackNetResult[verdict],
+                    containers=[b.ItemStackResponseContainerInfo(full_container_name=action.source.full_container_name,
+                                                                slots=corrections[:1] if partial else corrections)]
+                    if verdict == "SUCCESS" else None,
+                )]))
+
+        self.packets.send = send
+        return swaps
 
     async def arm_mining(self, **kwargs):
         sent = asyncio.Event()
@@ -299,6 +344,7 @@ class NavigationEditExecutionTests(_PlacementHarness):
                 self.assertGreater(result.expanded, plans[0].expanded)
                 self.assertEqual(self.mining_actions(), [])
                 self.assertEqual(self.placement_clicks(), [])
+                self.assertEqual(self.equipment_packets(), [])
 
     async def test_edit_revalidation_cannot_exceed_the_navigation_expansion_budget(self):
         await self.corridor(obstacle=OBSTACLE)
@@ -361,17 +407,46 @@ class NavigationEditExecutionTests(_PlacementHarness):
             abilities_set=(1 << int(self.b.AbilitiesIndex.BUILD)) | (1 << int(self.b.AbilitiesIndex.MINE)),
         ))
         try:
-            for rules, terrain in ((DIG, {"obstacle": OBSTACLE}), (PLACE, {"gap": GAP, "support": 1})):
+            cases = (
+                (DIG, {"obstacle": OBSTACLE}, "mine_permission"),
+                (PLACE, {"gap": GAP, "support": 1}, "build_permission"),
+            )
+            for rules, terrain, reason in cases:
                 with self.subTest(rules=rules):
                     await self.corridor(**terrain)
                     plan = self.bot.plan_navigation(self.goal, rules=rules)
                     self.assertIn(plan.status, ("unreachable", "unknown"))
                     self.assertEqual(plan.edits, ())
                     result = await self.bot.navigate(self.goal, rules=rules)
-                    self.assertIn(result.status, ("unreachable", "unknown"))
+                    self.assertEqual((result.status, result.reason), ("rejected", reason))
                     self.assertEqual(self.wire.sent, [])
+            await self.corridor()
+            walking = await self.bot.navigate(self.goal, rules=replace(DIG, max_placements=1))
+            self.assertEqual((walking.status, walking.reason, walking.stand_position), ("reached", None, DESTINATION))
+            self.assertEqual((self.mining_actions(), self.placement_clicks(), self.equipment_packets()), ([], [], []))
+            await self.corridor(obstacle=OBSTACLE, tool=False)
+            shortage = await self.bot.navigate(self.goal, rules=DIG)
+            self.assertIn(shortage.status, ("unreachable", "unknown"))
+            self.assertIsNone(shortage.reason)
+            self.assertEqual(self.wire.sent, [])
         finally:
             self.bot._player_state = None
+
+    async def test_permission_revoked_before_edit_keeps_equipment_unchanged(self):
+        await self.corridor(gap=GAP, support=1)
+
+        def revoke(_plan):
+            self.bot._player_state = SimpleNamespace(
+                abilities=PlayerAbilities(abilities_set=1 << int(self.b.AbilitiesIndex.BUILD)),
+            )
+
+        try:
+            result = await self.bot.navigate(self.goal, rules=PLACE, on_plan=revoke)
+        finally:
+            self.bot._player_state = None
+        self.assertEqual((result.status, result.reason), ("rejected", "build_permission"))
+        self.assertEqual((self.equipment_packets(), self.placement_clicks()), ([], []))
+        self.assertEqual(self.inventory.selected_slot, 0)
 
     async def test_unknown_secondary_layer_keeps_dig_prospective_and_sends_nothing(self):
         await self.corridor(obstacle=OBSTACLE, unknown_secondary=OBSTACLE)
@@ -380,3 +455,134 @@ class NavigationEditExecutionTests(_PlacementHarness):
         result = await self.bot.navigate(self.goal, rules=DIG)
         self.assertEqual(result.status, "unknown")
         self.assertEqual(self.wire.sent, [])
+
+    async def test_carried_tool_swaps_into_a_full_hotbar_without_losing_displaced_item(self):
+        await self.corridor(obstacle=OBSTACLE, tool=False)
+        full = [self.slot(1, slot=index, item_id=OTHER_ITEM_ID, net_id=index + 101).item for index in range(36)]
+        full[35] = self.slot(1, item_id=PICKAXE_ID, net_id=500, block_runtime_id=0).item
+        await self.deliver(self.b.InventoryContentPacket(inventory_id=self.b.ContainerID.INVENTORY, slots=full))
+        displaced = self.inventory._observed_stack(0)
+        tool = self.inventory._observed_stack(35)
+        plan = self.bot.plan_navigation(self.goal, rules=DIG)
+        self.assertEqual([edit.kind for edit in plan.edits], ["dig"])
+        self.assertEqual(self.wire.sent, [])
+        swaps = self.reply_to_inventory_swaps()
+        pending = await self.arm_mining()
+        self.assertEqual(swaps, [(35, 0)])
+        self.assertEqual(self.inventory._observed_stack(35), displaced)
+        self.assertEqual(self.inventory._observed_stack(0), tool)
+        equip, = self.equipment_packets()
+        self.assertEqual((equip.selected_slot, equip.item.id, equip.item.net_id_variant), (0, PICKAXE_ID, tool.net_id))
+        self.assertIsNone(self.containers.window)
+        await self.deliver(self.block(OBSTACLE))
+        self.assertEqual((await asyncio.wait_for(pending, 3)).status, "reached")
+
+    async def test_two_carried_stacks_count_toward_plan_and_existing_hotbar_takes_priority(self):
+        await self.corridor(gaps=(GAP, (3, 99, 0)))
+        rules = replace(PLACE, max_placements=2)
+        await self.deliver(self.slot(1, slot=10, item_id=STONE_ID, net_id=71, block_runtime_id=STONE))
+        self.assertNotEqual(self.bot.plan_navigation(self.goal, rules=rules).status, "found")
+        await self.deliver(self.slot(1, slot=34, item_id=STONE_ID, net_id=72, block_runtime_id=STONE))
+        self.assertEqual([edit.kind for edit in self.bot.plan_navigation(self.goal, rules=rules).edits],
+                         ["place", "place"])
+        self.assertEqual(self.wire.sent, [])
+        await self.corridor(gap=GAP, support=1)
+        swaps = self.reply_to_inventory_swaps()
+        pending = await self.arm_click(self.bot.navigate(self.goal, rules=PLACE))
+        self.assertEqual(swaps, [])
+        await self.deliver(self.block(GAP, STONE), self.slot(0, slot=1))
+        self.assertEqual((await asyncio.wait_for(pending, 3)).status, "reached")
+
+    async def test_carried_support_uses_empty_hotbar_alongside_unrelated_request(self):
+        await self.corridor(gap=GAP)
+        await self.deliver(self.slot(1, slot=32, item_id=STONE_ID, net_id=73, block_runtime_id=STONE),
+                           self.slot(1, slot=20, item_id=OTHER_ITEM_ID, net_id=74),
+                           self.slot(0, slot=21))
+        sent = asyncio.Event()
+        unsubscribe = self.packets.subscribe_sent(
+            lambda packet_id: sent.set() if packet_id == self.b.ItemStackRequestPacket.ID else None,
+        )
+        unrelated = asyncio.create_task(self.inventory.move_item(20, 21))
+        self.addAsyncCleanup(self.stop_task, unrelated)
+        try:
+            await asyncio.wait_for(sent.wait(), 1)
+        finally:
+            unsubscribe()
+        swaps = self.reply_to_inventory_swaps()
+        pending = await self.arm_click(self.bot.navigate(self.goal, rules=PLACE))
+        self.assertEqual(swaps, [(32, 1)])
+        self.assertFalse(unrelated.done())
+        self.assertEqual(self.inventory._observed_stack(32).count, 0)
+        self.assertEqual(self.inventory._observed_stack(0).item_id, PICKAXE_ID)
+        click, = self.placement_clicks()
+        self.assertEqual(click.variant_transaction.slot, 1)
+        await self.deliver(self.block(GAP, STONE), self.slot(0, slot=1))
+        self.assertEqual((await asyncio.wait_for(pending, 3)).status, "reached")
+
+    async def test_partial_swap_does_not_select_or_place_and_preserves_uncertainty(self):
+        await self.corridor(gap=GAP)
+        await self.deliver(self.slot(1, slot=17, item_id=STONE_ID, net_id=75, block_runtime_id=STONE))
+        swaps = self.reply_to_inventory_swaps(partial=True)
+        result = await self.bot.navigate(self.goal, rules=PLACE)
+        self.assertEqual((result.status, result.reason), ("unknown", None))
+        self.assertEqual(swaps, [(17, 1)])
+        self.assertEqual((self.equipment_packets(), self.placement_clicks()), ([], []))
+        self.assertTrue(self.inventory._main_transfer_slot_is_unconfirmed(1))
+        self.assertTrue(self.inventory._main_transfer_slot_is_unconfirmed(17))
+        self.assertIsNone(self.containers.window)
+
+    async def test_matched_swap_rejection_distinguishes_a_missing_verdict(self):
+        send = self.packets.send
+        for verdict, expected in (("ERROR", ("rejected", "inventory_swap:ERROR")), (None, ("unknown", None))):
+            with self.subTest(verdict=verdict):
+                await self.corridor(gap=GAP)
+                await self.deliver(self.slot(1, slot=18, item_id=STONE_ID, net_id=76, block_runtime_id=STONE))
+                swaps = self.reply_to_inventory_swaps(verdict=verdict)
+                try:
+                    result = await self.bot.navigate(self.goal, rules=PLACE, timeout=0.8)
+                finally:
+                    self.packets.send = send
+                self.assertEqual((result.status, result.reason), expected)
+                self.assertEqual(swaps, [(18, 1)])
+                self.assertEqual((self.equipment_packets(), self.placement_clicks()), ([], []))
+
+    async def test_stop_drains_navigation_while_resource_swap_is_unconfirmed(self):
+        await self.corridor(gap=GAP)
+        await self.deliver(self.slot(1, slot=19, item_id=STONE_ID, net_id=75, block_runtime_id=STONE))
+        swaps = self.reply_to_inventory_swaps(verdict=None)
+        sent = asyncio.Event()
+        unsubscribe = self.packets.subscribe_sent(
+            lambda packet_id: sent.set() if packet_id == self.b.ItemStackRequestPacket.ID else None,
+        )
+        pending = asyncio.create_task(self.bot.navigate(self.goal, rules=PLACE))
+        self.addAsyncCleanup(self.stop_task, pending)
+        try:
+            await asyncio.wait_for(sent.wait(), 1)
+        finally:
+            unsubscribe()
+        await asyncio.wait_for(self.bot.stop_moving(), 1)
+        self.assertEqual((await pending).status, "stopped")
+        self.assertEqual(swaps, [(19, 1)])
+        self.assertEqual((self.equipment_packets(), self.placement_clicks()), ([], []))
+        self.assertIsNone(self.containers.window)
+        self.assertFalse(self.movement._action_lock.locked())
+        self.assertFalse(self.bot.plan_navigation(self.goal, rules=PLACE).edits)
+
+    async def test_independent_miner_keeps_its_selected_slot(self):
+        await self.corridor(obstacle=OBSTACLE, tool=False)
+        await self.deliver(self.slot(1, slot=2, item_id=PICKAXE_ID, net_id=77, block_runtime_id=0))
+        await self.bot.start_mining(OBSTACLE, face=4)
+        result = await self.bot.navigate(self.goal, rules=DIG)
+        self.assertEqual(result.status, "unknown")
+        self.assertEqual(self.equipment_packets(), [])
+        self.assertEqual(self.inventory.selected_slot, 0)
+        self.assertEqual([a.player_action_type.name for a in self.mining_actions()], ["START_DESTROY_BLOCK"])
+
+    async def test_losing_held_tool_during_dig_releases_it(self):
+        await self.corridor(obstacle=OBSTACLE)
+        pending = await self.arm_mining()
+        await self.deliver(self.slot(0))
+        self.assertEqual((await asyncio.wait_for(pending, 1)).status, "unknown")
+        self.assertEqual([a.player_action_type.name for a in self.mining_actions()],
+                         ["START_DESTROY_BLOCK", "ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+        self.assertIsNone(self.blocks.mining_target)

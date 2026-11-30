@@ -36,10 +36,32 @@ if TYPE_CHECKING:
     from .blocks import Blocks
 
 
-_EditResources = Callable[[NavigationRules], tuple[Callable[[Cell], bool] | None, int, object]]
+@dataclass(frozen=True, slots=True)
+class _NavigationEditResources:
+    can_dig: Callable[[Cell], bool] | None = None
+    place_count: int = 0
+    snapshot: object = None
+    mine_denied: bool = False
+    build_denied: bool = False
+
+    def plan_inputs(self, *, ignore_permissions=False):
+        return (None if self.mine_denied and not ignore_permissions else self.can_dig,
+                0 if self.build_denied and not ignore_permissions else self.place_count)
+
+    def rejection(self, edit: NavigationEdit) -> str | None:
+        if edit.kind == "dig" and self.mine_denied:
+            return "mine_permission"
+        if edit.kind == "place" and self.build_denied:
+            return "build_permission"
+        return None
+
+
+_NO_EDIT_RESOURCES = _NavigationEditResources()
+_EditResources = Callable[[NavigationRules, object | None], _NavigationEditResources]
+_ValidateEdit = Callable[[object | None], bool]
 _ApplyEdit = Callable[
-    [NavigationEdit, Callable[[], bool], Callable[[], bool], Callable[[], Awaitable[int]], float],
-    Awaitable[Literal["confirmed", "unknown", "unreachable"]],
+    [NavigationEdit, Callable[[], bool], _ValidateEdit, _ValidateEdit, Callable[[], Awaitable[int]], float],
+    Awaitable[Literal["confirmed", "unknown", "unreachable"] | tuple[Literal["rejected"], str]],
 ]
 
 
@@ -3266,8 +3288,9 @@ class Movement:
         start_status = self._navigation_start_status(graph, start)
         if start_status is not None:
             return NavigationPlan(goal, rules, blocks.dimension_id, start, start_status)
-        can_dig, place_count, _ = (edit_resources(rules) if edit_resources is not None
-                                  and (rules.max_digs or rules.max_placements) else (None, 0, None))
+        resources = (edit_resources(rules, None) if edit_resources is not None
+                     and (rules.max_digs or rules.max_placements) else _NO_EDIT_RESOURCES)
+        can_dig, place_count = resources.plan_inputs()
         current_goal = self._navigation_goal(blocks, goal, visibility_budget=_VisibilityScanBudget(rules.max_expansions))
         return graph.plan(start, current_goal, limit=rules.max_expansions,
                           start_visibility_standing=self._navigation_visibility_standing,
@@ -3532,8 +3555,8 @@ class Movement:
             changed_columns.clear()
             return False
 
-        def outcome(status, cell=None, matches=()):
-            return NavigationResult(status, submitted, expanded, cell, matches)
+        def outcome(status, cell=None, matches=(), *, reason=None):
+            return NavigationResult(status, submitted, expanded, cell, matches, reason)
 
         def invalidate(reason, *, preserve_cruise=False):
             nonlocal route, active_plan, corner_corridor, last_cruise_corridor, recenter_corridor, planned_edit
@@ -3831,10 +3854,10 @@ class Movement:
             targets = tuple(self._navigation_entity_feet(entity_id, instances) for entity_id in edit_target_ids)
             return blocks._navigation_revision, targets, resource_snapshot
 
-        def search(current, current_goal, start_eye, bounds, resources):
+        def search(current, current_goal, start_eye, bounds, resources, *, ignore_permissions=False):
             nonlocal expanded
-            can_dig, place_count, resource_snapshot = resources
-            stamp = edit_observations(resource_snapshot) if edits_enabled else None
+            can_dig, place_count = resources.plan_inputs(ignore_permissions=ignore_permissions)
+            stamp = edit_observations(resources.snapshot) if edits_enabled else None
             graph.rules = bounds
             try:
                 plan = graph.plan(
@@ -3993,21 +4016,28 @@ class Movement:
                         and at_center(edit.stance, position[0], position[2]) and horizontal_speed() < _REST_SPEED
                         and blocks._flat_stance(edit.stance, allow_vegetation=True) is True)
 
-            def mark_submitted():
-                nonlocal edit_submitted, replacement_plan
+            def validate_edit(owned_request):
+                nonlocal edit_stamp, replacement_plan
+                if replacement_plan is not None or not valid_stance():
+                    return False
                 bounds = search_rules()
-                resources = edit_resources(bounds)
+                resources = edit_resources(bounds, owned_request)
                 current_goal = self._navigation_goal(blocks, goal, instances, visibility_budget=visibility_budget)
                 position = self._input_position
                 goal_met, _ = graph.check_goal(current_goal, edit.stance, eye=position,
                                                visibility_standing=visibility_standing)
-                if goal_met is True or edit_observations(resources[2]) != edit_stamp:
+                if goal_met is True or edit_observations(resources.snapshot) != edit_stamp:
                     revised = search(edit.stance, current_goal, position, bounds, resources)
-                    plan, _ = revised
+                    plan, stamp = revised
                     if goal_met is True or plan.status != "found" or not plan.edits or plan.edits[0] != edit:
                         replacement_plan = revised
                         return False
-                if expired():
+                    edit_stamp = stamp
+                return not expired()
+
+            def mark_submitted(owned_request):
+                nonlocal edit_submitted
+                if not validate_edit(owned_request):
                     return False
                 edit_submitted = True
                 return True
@@ -4021,7 +4051,7 @@ class Movement:
                 return await self._send_input(False, move_vector=(0.0, 0.0))
 
             task = self._navigation_edit = asyncio.create_task(
-                apply_edit(edit, valid_stance, mark_submitted, advance, max(0, deadline - loop.time())),
+                apply_edit(edit, valid_stance, validate_edit, mark_submitted, advance, deadline),
             )
             try:
                 await asyncio.wait((task,))
@@ -4030,9 +4060,13 @@ class Movement:
                 result = interrupted(check_deadline=False)
                 if result is not None:
                     return result
+                result = task.result()
+                if isinstance(result, tuple):
+                    status, reason = result
+                    return outcome(status, reason=reason)
                 if expired():
                     return outcome("unknown" if edit_submitted else "budget")
-                return task.result()
+                return result
             finally:
                 self._cancel_navigation_edit()
                 try:
@@ -5633,9 +5667,9 @@ class Movement:
                                 return interrupted()
                             start_eye = (x, y, z) if reached_cell(current, x, z) else None
                             bounds = search_rules()
-                            resources = edit_resources(bounds) if edits_enabled else (None, 0, None)
+                            resources = edit_resources(bounds, None) if edits_enabled else _NO_EDIT_RESOURCES
                             if (replacement_plan is not None and replacement_plan[0].start == current
-                                    and replacement_plan[1] == edit_observations(resources[2])):
+                                    and replacement_plan[1] == edit_observations(resources.snapshot)):
                                 plan, edit_stamp = replacement_plan
                             else:
                                 plan, edit_stamp = search(current, current_goal, start_eye, bounds, resources)
@@ -5658,6 +5692,19 @@ class Movement:
                                 elif plan.status != "budget":
                                     continue
                             if not has_route:
+                                if (plan.status != "budget" and remaining > 0 and expanded < rules.max_expansions
+                                        and resources.plan_inputs() != resources.plan_inputs(ignore_permissions=True)):
+                                    # Attribute failure to a permission only when an otherwise viable
+                                    # route requires an edit the server explicitly disallows.
+                                    possible, _ = search(current, current_goal, start_eye, bounds, resources,
+                                                         ignore_permissions=True)
+                                    if expired():
+                                        return outcome("budget")
+                                    if possible.status == "found":
+                                        for edit in possible.edits:
+                                            reason = resources.rejection(edit)
+                                            if reason is not None:
+                                                return outcome("rejected", reason=reason)
                                 return outcome(plan.status)
                             if not legacy and remaining < 0:
                                 return outcome("budget")

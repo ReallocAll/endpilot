@@ -165,7 +165,7 @@ _RECORDS = {
     "inventory": "CursorObservation HeldItemStack HeldItemSnapshot InventorySlotChange",
     "item_use": "ItemConsumption",
     "movement": "BlockApproach FlightResult MovementState PositionObservation PredictedLanding PredictionStep",
-    "navigation": "NavigationPlan NavigationResult BlockFaceMatch BlockInteractionMatch BlockPlacementMatch",
+    "navigation": "NavigationPlan NavigationEdit NavigationResult BlockFaceMatch BlockInteractionMatch BlockPlacementMatch",
     "placement": "PlacementResult PlacementInventoryChange EntityPlacementResult BoatPlacementResult",
     "player_state": "PlayerVitals PlayerEffect PlayerAbilities DeathEvent",
     "range_transfer": "RangeTransferResult RangeTransferStep",
