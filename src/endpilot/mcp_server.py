@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 from ._join_address import _parse_join_address
 from ._join_failure import JoinFailureDetails, _join_failure_code, _symbol_code
 from ._mcp_accounts import AccountError, MCPAccounts
+from ._skin_source import _SkinSourceError, _load_skin_source
 from .authentication import DEFAULT_LOCALE, _validate_locale
 from .blocks import BlockChange, BlockUpdate
 from .bot import Bot
@@ -23,6 +24,7 @@ from .login import LoginRefused, SessionEnd
 from .navigation import BlockInteractionGoal, BlockInteractionMatch, NavigationResult, NavigationRules
 from .protocol import DEFAULT_PROTOCOL, _supports_feature
 from .resource_packs import ResourcePackDecision, ResourcePackError
+from .skin import Skin
 
 if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
@@ -51,9 +53,12 @@ class _ConnectionTarget:
     accept_resource_packs: bool = False
     locale: str = DEFAULT_LOCALE
     protocol: int = DEFAULT_PROTOCOL
+    skin_path: str | None = None
 
     def __post_init__(self) -> None:
         if self.xuid is not None:
+            if self.skin_path is not None:
+                raise _SkinSourceError("skin_path is only available for offline login")
             if not _supports_feature(self.protocol, "xbox_login"):
                 raise AccountError(_XBOX_PROTOCOL_HELP)
             try:
@@ -334,7 +339,7 @@ class MCPPlayer:
 
     async def connect(self, url: str, name: str = "EndPilot", xuid: str | None = None, *,
                       accept_resource_packs: bool = False, locale: str = DEFAULT_LOCALE,
-                      protocol: int = DEFAULT_PROTOCOL) -> dict:
+                      protocol: int = DEFAULT_PROTOCOL, skin_path: str | None = None) -> dict:
         """Join a server by address with a fixed Bedrock protocol."""
         if type(accept_resource_packs) is not bool:
             raise TypeError("accept_resource_packs must be a boolean")
@@ -345,13 +350,11 @@ class MCPPlayer:
             if self.bot is not None and self.bot.session_end is None:
                 raise RuntimeError("a player is already connected")
             target = _ConnectionTarget(url, name, xuid, accept_resource_packs=accept_resource_packs,
-                                       locale=locale, protocol=protocol)
-            if self.bot is not None:
-                await self._disconnect_owned(self.bot)
-            return await self._join(target)
+                                       locale=locale, protocol=protocol, skin_path=skin_path)
+            return await self._replace_connection(target)
 
     async def reconnect(self) -> dict:
-        """Open a fresh connection using the last requested server, identity and protocol."""
+        """Open a fresh connection using the last server, identity, protocol and offline skin path."""
         async with self._admit_target() as target:
             return await self._replace_connection(target)
 
@@ -360,7 +363,9 @@ class MCPPlayer:
         if xuid is None and name is None:
             raise ValueError("select a remembered Xbox XUID or provide an offline name")
         async with self._admit_target() as target:
-            return await self._replace_connection(replace(target, xuid=xuid, name=target.name if name is None else name))
+            name = target.name if name is None else name
+            skin_path = target.skin_path if xuid is None and name == target.name else None
+            return await self._replace_connection(replace(target, xuid=xuid, name=name, skin_path=skin_path))
 
     @asynccontextmanager
     async def _admit_target(self) -> AsyncIterator[_ConnectionTarget]:
@@ -375,11 +380,12 @@ class MCPPlayer:
             yield target
 
     async def _replace_connection(self, target: _ConnectionTarget) -> dict:
+        skin = None if target.skin_path is None else await asyncio.to_thread(_load_skin_source, target.skin_path)
         if self.bot is not None:
             await self._disconnect_owned(self.bot)
-        return await self._join(target)
+        return await self._join(target, skin)
 
-    async def _join(self, target: _ConnectionTarget) -> dict:
+    async def _join(self, target: _ConnectionTarget, skin: Skin | None) -> dict:
         self._join_generation += 1
         self._joining = True
         self._join_failure = None
@@ -412,6 +418,8 @@ class MCPPlayer:
                     bot_options["chat_languages"] = self._chat_languages
                 if target.protocol != DEFAULT_PROTOCOL:
                     bot_options["protocol"] = target.protocol
+                if skin is not None:
+                    bot_options["skin"] = skin
                 bot = Bot(target.name, **bot_options)
                 options = {}
                 if target.locale != DEFAULT_LOCALE:
@@ -790,7 +798,7 @@ def create_server(*extensions: Callable[["MCPServer", MCPPlayer], None],
 
     async def connect(url: str, name: str = "EndPilot", xuid: str | None = None, *,
                       accept_resource_packs: StrictBool = False, locale: str = DEFAULT_LOCALE,
-                      protocol: StrictInt = DEFAULT_PROTOCOL) -> dict:
+                      protocol: StrictInt = DEFAULT_PROTOCOL, skin_path: str | None = None) -> dict:
         """Join a Bedrock server. Use xuid for a remembered Xbox account.
 
         Use host:port (or [IPv6]:port) to try NetherNet HTTPS, NetherNet HTTP,
@@ -803,16 +811,18 @@ def create_server(*extensions: Callable[["MCPServer", MCPPlayer], None],
         Set locale to the Bedrock language code for this connection.
         Set protocol to a Bedrock protocol number supported by the installed codec. The
         default is 2225, which is required for Xbox login.
+        Set skin_path to a host-local PNG, single-entry .mcpack, or single-entry skin-pack
+        directory for offline login. Use account_skin_set for a remembered Xbox account.
         """
         return await player.connect(url, name, xuid, accept_resource_packs=accept_resource_packs,
-                                    locale=locale, protocol=protocol)
+                                    locale=locale, protocol=protocol, skin_path=skin_path)
 
     def register_join(tool):
         @wraps(tool)
         async def report_failure(*args, **kwargs):
             try:
                 return await tool(*args, **kwargs)
-            except (_JoinError, AccountError) as error:
+            except (_JoinError, AccountError, _SkinSourceError) as error:
                 if isinstance(error, _JoinError) and error.attempts:
                     text = f"Error executing tool {tool.__name__}: {error}"
                     return CallToolResult(content=[TextContent(type="text", text=text)],

@@ -246,6 +246,11 @@ authentication, use `account_list` to find a remembered XUID, then call
 `reconnect` reuses the last address and identity. Both `reconnect` and
 `switch_account` retain the selected protocol.
 
+For offline login, pass a host-local PNG, single-entry `.mcpack`, or single-entry
+skin-pack directory as `skin_path`. Install the `skin` extra to load images.
+`reconnect` reads the source again. Switching to a different identity clears the
+explicit path. For a remembered Xbox account, use `account_skin_set` instead.
+
 To render translated chat entries, add a local Bedrock `.lang` file to the MCP
 server's launch arguments. Repeat `--chat-language` to provide other locales.
 

@@ -15,13 +15,14 @@ import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
 from uuid import UUID
 
-from endpilot import Bot, ResourcePackDecision
+from endpilot import Bot, ResourcePackDecision, Skin
 from endpilot._mcp_accounts import AccountError
 from endpilot.login import LoginRefused, SessionEnd
 from endpilot.mcp_server import MCPPlayer
 from endpilot.protocol import Protocol, read_batch, write_batch
 from test_mcp import FakeBot
 from test_resource_packs import PackTransport, archive_bytes
+from test_skin import _png, _texture
 
 
 async def _accept_raknet(peer, player_id, **start_game_options):
@@ -255,7 +256,9 @@ class MCPSessionTests(unittest.IsolatedAsyncioTestCase):
         self.factory.side_effect = [bot, replacement, offline]
         bot.join_nethernet = AsyncMock()
         offline.join_nethernet = AsyncMock()
-        await player.connect("http://localhost:19132", "Original", accept_resource_packs=True)
+        skin = Skin(bytes(64 * 64 * 4))
+        with patch("endpilot.mcp_server._load_skin_source", return_value=skin):
+            await player.connect("http://localhost:19132", "Original", accept_resource_packs=True, skin_path="skin.png")
         self.assertIs(bot.join_nethernet.call_args.kwargs["on_resource_packs"](None), ResourcePackDecision.ACCEPT)
         credential = AsyncMock()
         provider = Mock(return_value=credential)
@@ -278,6 +281,7 @@ class MCPSessionTests(unittest.IsolatedAsyncioTestCase):
                          {"name": "Offline", "player_id": 17, "transport": "nethernet_http"})
         self.assertIs(offline.join_nethernet.call_args.kwargs["on_resource_packs"](None), ResourcePackDecision.ACCEPT)
         self.assertTrue(replacement.closed)
+        self.assertEqual(self.factory.call_args_list, [call("Original", skin=skin), call("Original"), call("Offline")])
         await player.disconnect()
         status = await player.session_status()
         self.assertEqual((status["state"], status["last_end"]), ("disconnected", SessionEnd("local_close")))
@@ -304,6 +308,77 @@ class MCPSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(options["on_resource_packs"](None), ResourcePackDecision.ACCEPT)
         for bot in bots[2:]:
             bot.join_raknet.assert_awaited_once_with("localhost", 19133)
+
+    @unittest.skipUnless(find_spec("PIL"), "install the skin extra")
+    async def test_offline_skin_is_reloaded_and_stays_with_the_selected_identity(self):
+        url = "raknet://localhost:19132"
+        player = self.player
+        names = ("Original", "Original", "Original", "Other", "Original")
+        bots = [FakeBot(name) for name in names]
+        self.factory.side_effect = bots
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / "skin.png"
+            first, second = (_texture(seed) for seed in (2, 3))
+            path.write_bytes(_png(64, 64, first))
+            await player.connect(url, "Original", skin_path=str(path))
+            path.write_bytes(_png(64, 64, second))
+            await player.reconnect()
+            await player.switch_account(name="Original")
+            await player.switch_account(name="Other")
+            await player.switch_account(name="Original")
+
+        first_skin, second_skin = (Skin(b"".join(rows)) for rows in (first, second))
+        self.assertEqual(self.factory.call_args_list, [
+            call("Original", skin=first_skin), call("Original", skin=second_skin),
+            call("Original", skin=second_skin), call("Other"), call("Original"),
+        ])
+        self.assertTrue(all(bot.closed for bot in bots[:-1]))
+        self.assertIs(player.connected_bot(), bots[-1])
+
+    @unittest.skipUnless(find_spec("PIL"), "install the skin extra")
+    async def test_invalid_skin_keeps_the_existing_session_and_its_reconnect_target(self):
+        url = "raknet://localhost:19132"
+        player = self.player
+        self.factory.side_effect = [FakeBot("Original"), FakeBot("Original")]
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / "skin.png"
+            with self.assertRaisesRegex(ValueError, "Could not load the skin PNG"):
+                await player.connect(url, "Original", skin_path=str(path))
+            self.assertEqual((await player.session_status())["state"], "idle")
+            self.factory.assert_not_called()
+            image = _png(64, 64, _texture(4))
+            path.write_bytes(image)
+            await player.connect(url, "Original", skin_path=str(path))
+            original, status = player.connected_bot(), await player.session_status()
+            path.unlink()
+            with self.assertRaisesRegex(RuntimeError, "already connected"):
+                await player.connect(url, "Other", skin_path=str(path))
+            with self.assertRaisesRegex(ValueError, "Could not load the skin PNG"):
+                await player.reconnect()
+            self.assertEqual(await player.session_status(), status)
+            self.assertIs(player.connected_bot(), original)
+            self.assertFalse(original.closed)
+            self.factory.assert_called_once()
+            path.write_bytes(image)
+            await player.reconnect()
+            self.assertTrue(original.closed)
+            self.assertEqual(self.factory.call_args_list[0], self.factory.call_args_list[1])
+
+    async def test_failed_join_keeps_the_skin_path_for_explicit_reconnect(self):
+        url = "raknet://localhost:19132"
+        failed, replacement = FakeBot("Original"), FakeBot("Original")
+        failed.join_raknet = AsyncMock(side_effect=OSError("connection refused"))
+        self.factory.side_effect = [failed, replacement]
+        skin = Skin(bytes(64 * 64 * 4))
+        with patch("endpilot.mcp_server._load_skin_source", return_value=skin) as load:
+            with self.assertRaisesRegex(RuntimeError, "Join failed"):
+                await self.player.connect(url, "Original", skin_path="skin.png")
+            self.assertTrue(failed.closed)
+            self.assertEqual((await self.player.session_status())["state"], "join_failed")
+            await self.player.reconnect()
+        self.assertEqual(load.call_args_list, [call("skin.png"), call("skin.png")])
+        self.assertEqual(self.factory.call_args_list, [call("Original", skin=skin)] * 2)
+        self.assertIs(self.player.connected_bot(), replacement)
 
     async def test_protocol_persists_across_reconnect_and_offline_name_switch(self):
         player = self.player

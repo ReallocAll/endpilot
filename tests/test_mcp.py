@@ -1518,7 +1518,10 @@ with patch("endpilot.mcp_server.MCPPlayer", Player), patch("endpilot.transport.n
                 connect = tools["connect"].input_schema
                 self.assertEqual(set(connect["required"]), {"url"})
                 self.assertEqual(set(connect["properties"]),
-                                 {"url", "name", "xuid", "accept_resource_packs", "locale", "protocol"})
+                                 {"url", "name", "xuid", "accept_resource_packs", "locale", "protocol", "skin_path"})
+                skin_path = connect["properties"]["skin_path"]
+                self.assertIsNone(skin_path["default"])
+                self.assertEqual({choice["type"] for choice in skin_path["anyOf"]}, {"string", "null"})
                 self.assertEqual(connect["properties"]["locale"]["default"], "en_US")
                 self.assertEqual(connect["properties"]["accept_resource_packs"]["type"], "boolean")
                 self.assertIs(connect["properties"]["accept_resource_packs"]["default"], False)
@@ -1537,6 +1540,17 @@ with patch("endpilot.mcp_server.MCPPlayer", Player), patch("endpilot.transport.n
                 })
                 self.assertTrue(rejected.is_error)
                 self.assertIn("Xbox login requires Bedrock protocol 2225", rejected.content[0].text)
+                rejected = await session.call_tool("connect", {
+                    "url": "localhost:19132", "xuid": "123", "skin_path": "skin.mcpack",
+                })
+                self.assertTrue(rejected.is_error)
+                self.assertIn("skin_path is only available for offline login", rejected.content[0].text)
+                with TemporaryDirectory() as temporary:
+                    rejected = await session.call_tool("connect", {
+                        "url": "localhost:19132", "skin_path": str(Path(temporary) / "missing.mcpack"),
+                    })
+                self.assertTrue(rejected.is_error)
+                self.assertIn("Could not read the skin pack", rejected.content[0].text)
                 self.assertEqual((await session.call_tool("session_status")).structured_content["state"], "idle")
                 observation = tools["observe_script"].input_schema
                 self.assertEqual(observation["required"], ["run_id"])
