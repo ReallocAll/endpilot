@@ -3443,15 +3443,64 @@ class Movement:
             assert isinstance(goal, EntityNearGoal) and preferred_goal is None and not legacy and near_clearance is not None
         instances = self._navigation_instances(goal, preferred_goal)
 
+        cleanup = ExitStack()
+        death = None
         try:
-            async with asyncio.timeout_at(deadline):
-                if settle_epoch is None:
-                    await self._action_lock.acquire()
-                elif not await self._acquire_recovery_stance(blocks, settle_epoch):
+            wake = asyncio.Event() if follow else None
+            if wake is not None and goal.entity_id in instances:
+                entities = self._entities
+                entity_id = goal.entity_id
+                if entities._navigation_target(entity_id, exclude_dead=True) is None:
                     return NavigationResult("unknown", 0)
-        except TimeoutError:
-            return NavigationResult("budget", 0)
-        try:
+                target = entities._get_by_unique_id(entity_id)
+                instance = instances[entity_id]
+                death = loop.create_future()
+
+                def observe_death(event):
+                    if (death.done() or event.entity.entity_id != entity_id
+                            or entities._actor_instance(event.entity.runtime_id) is not instance):
+                        return
+                    # The binding stays invalid for this call even if the ID is observed again.
+                    instances[entity_id] = None
+                    death.set_result(None)
+                    wake.set()
+                    if self._navigation_wake is wake:
+                        if self._navigation_pose is not None:
+                            self._navigation_pose.cancel()
+                        self._cancel_navigation_edit()
+
+                # Bind the subscription before awaiting the movement lock or a position.
+                cleanup.callback(entities.subscribe_entity_health_events(
+                    observe_death, kind="death", runtime_id=target.runtime_id,
+                ))
+            try:
+                async with asyncio.timeout_at(deadline):
+                    if death is not None:
+                        async def acquire_action_lock():
+                            await self._action_lock.acquire()
+                            # Register ownership even when the death notification wins the race.
+                            cleanup.callback(self._action_lock.release)
+
+                        acquire = asyncio.create_task(acquire_action_lock())
+                        try:
+                            await asyncio.wait((acquire, death), return_when=asyncio.FIRST_COMPLETED)
+                        finally:
+                            if not acquire.done():
+                                acquire.cancel()
+                            await asyncio.gather(acquire, return_exceptions=True)
+                        if death.done():
+                            return NavigationResult("unknown", 0)
+                        acquire.result()
+                    else:
+                        if settle_epoch is None:
+                            await self._action_lock.acquire()
+                        elif not await self._acquire_recovery_stance(blocks, settle_epoch):
+                            return NavigationResult("unknown", 0)
+                        cleanup.callback(self._action_lock.release)
+            except TimeoutError:
+                if death is not None and death.done():
+                    return NavigationResult("unknown", 0)
+                return NavigationResult("budget", 0)
             if self._closing:
                 raise ConnectionError("movement is closed")
             if follow:
@@ -3462,11 +3511,12 @@ class Movement:
                 return NavigationResult("unknown", 0)
             if deadline is not None and loop.time() >= deadline:
                 return NavigationResult("budget", 0)
-            if follow and goal.entity_id not in instances:
+            if follow and instances.get(goal.entity_id) is None:
                 return NavigationResult("unknown", 0)
             dimension, epoch = blocks.dimension_id, self._dimension_epoch
             self._stop_requested = False
             done = self._active_done = asyncio.Event()
+            self._navigation_wake = wake
             try:
                 if self._input_position is None:
                     if legacy and self._pending_landing is not None:
@@ -3475,12 +3525,17 @@ class Movement:
                     pose = self._navigation_pose = asyncio.create_task(self.wait_for_position_sync(wait_time))
                     try:
                         await asyncio.wait((pose,))
-                        if pose.cancelled() and self._stop_requested:
-                            return NavigationResult("stopped", 0)
+                        if pose.cancelled():
+                            if self._stop_requested:
+                                return NavigationResult("stopped", 0)
+                            if follow and instances[goal.entity_id] is None:
+                                return NavigationResult("unknown", 0)
                         pose.result()
                     except TimeoutError as error:
                         if follow:
                             self._require_follow_reader(error)
+                            if instances[goal.entity_id] is None:
+                                return NavigationResult("unknown", 0)
                         if legacy:
                             raise
                         return NavigationResult("budget", 0)
@@ -3490,6 +3545,8 @@ class Movement:
                             pose.cancel()
                         await asyncio.gather(pose, return_exceptions=True)
                     self._require_ground_input()
+                if follow and instances[goal.entity_id] is None:
+                    return NavigationResult("unknown", 0)
                 if self._changing_dimension or blocks.dimension_id != dimension or self._dimension_epoch != epoch:
                     return NavigationResult("unknown", 0)
                 if not legacy and not self._ray_pose_current:
@@ -3500,23 +3557,19 @@ class Movement:
                 if start_status is not None:
                     return NavigationResult(start_status, 0)
                 self._pending_landing = None
-                with ExitStack() as subscriptions:
-                    wake = None
-                    if follow:
-                        wake = self._navigation_wake = asyncio.Event()
+                if wake is not None:
+                    def wake_navigation(_):
+                        wake.set()
 
-                        def wake_navigation(_):
-                            wake.set()
-
-                        subscriptions.callback(self.packets.subscribe_raw(wake_navigation))
-                        subscriptions.callback(self.packets.subscribe_reader_end(wake_navigation))
-                    return await self._navigate_from(
-                        blocks, goal, rules, ticks, start, dimension, epoch, deadline, legacy,
-                        instances=instances, preferred_goal=preferred_goal, on_plan=on_plan, emit_event=emit_event,
-                        near_anchor=near_anchor, near_clearance=near_clearance, follow_wake=wake,
-                        graph=graph, local_windows=local_windows,
-                        edit_resources=edit_resources, apply_edit=apply_edit,
-                    )
+                    cleanup.callback(self.packets.subscribe_raw(wake_navigation))
+                    cleanup.callback(self.packets.subscribe_reader_end(wake_navigation))
+                return await self._navigate_from(
+                    blocks, goal, rules, ticks, start, dimension, epoch, deadline, legacy,
+                    instances=instances, preferred_goal=preferred_goal, on_plan=on_plan, emit_event=emit_event,
+                    near_anchor=near_anchor, near_clearance=near_clearance, follow_wake=wake,
+                    graph=graph, local_windows=local_windows,
+                    edit_resources=edit_resources, apply_edit=apply_edit,
+                )
             finally:
                 self._navigation_wake = None
                 self._active_done = None
@@ -3526,7 +3579,7 @@ class Movement:
                 self._require_follow_reader(error)
             raise
         finally:
-            self._action_lock.release()
+            cleanup.close()
 
     async def _navigate_from(self, blocks, goal, rules, ticks, start, dimension, epoch, deadline, legacy, *,
                              instances, preferred_goal=None, on_plan: Callable[[NavigationPlan], None] | None = None,
@@ -4233,11 +4286,13 @@ class Movement:
                 return outcome("reached", cell) if reason is None else outcome("budget")
             return reason
 
-        def check_near_anchor():
-            if near_anchor() is None:
+        def check_follow_target():
+            if ((near_anchor is not None and near_anchor() is None)
+                    or (follow_wake is not None and instances[goal.entity_id] is None)):
                 raise _FollowTargetLost
 
-        send_input = self._send_input if near_anchor is None else partial(self._send_input, before_send=check_near_anchor)
+        send_input = (partial(self._send_input, before_send=check_follow_target)
+                      if near_anchor is not None or follow_wake is not None else self._send_input)
 
         async def send_ground_frame(directions, walk_args, validate, slot_ns):
             if slot_ns is None:

@@ -1995,7 +1995,8 @@ class Bot:
         With a top-level EntityNearGoal, follow=True keeps the action active after arrival.
         It holds the movement lock and sends no inputs while the route remains
         settled in range. It can replan for the same observed actor with the
-        remaining budget. At the deadline, reached requires a confirmed arrival
+        remaining budget. An observed death of that actor ends the follow with
+        unknown. At the deadline, reached requires a confirmed arrival
         and a current stance that still matches the goal.
 
         If supplied, on_plan runs synchronously each time this call adopts a

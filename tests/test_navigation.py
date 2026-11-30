@@ -7479,7 +7479,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         return unique_id, runtime_id, roster
 
     def observe_entity(self, packet):
-        raw = self.stream.protocol.encode(packet)
+        raw = packet if isinstance(packet, RawPacket) else self.stream.protocol.encode(packet)
         self.bot._entities._on_packet(raw)
         self.stream.observe(raw)
 
@@ -8364,6 +8364,155 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.stream.sent, [])
                 if trigger != "close":
                     self.observe_entity(self.binding.RemoveActorPacket(entity_id=unique_id))
+
+    def stock_follow_death(self, *, x):
+        entity_id, runtime_id = self.spawn_navigation_actor(entity_id=-4294967290, runtime_id=6, x=x)
+        # Original BDS 1.26.66.1, ActorEvent.DEATH followed later by RemoveActor for this villager.
+        death = RawPacket(self.binding.ActorEventPacket.ID, bytes.fromhex("06030000"))
+        removal = RawPacket(self.binding.RemoveActorPacket.ID, bytes.fromhex("f3ffffff1f"))
+        return EntityNearGoal(entity_id, 0.25), runtime_id, death, removal
+
+    async def test_navigation_follow_rechecks_death_before_submitting_next_direction(self):
+        self.prepare_terrain()
+        goal, _, death, removal = self.stock_follow_death(x=3.5)
+        send_input = self.movement._send_input
+        events = []
+        delivered = False
+
+        async def send_after_possible_death(forward, **kwargs):
+            nonlocal delivered
+            if not delivered and self.stream.sent and (forward or any(kwargs.get("move_vector") or ())):
+                delivered = True
+                self.observe_entity(death)
+            return await send_input(forward, **kwargs)
+
+        with patch.object(self.movement, "_send_input", send_after_possible_death):
+            result = await asyncio.wait_for(self.bot.navigate(goal, follow=True, on_event=events.append), 2)
+
+        self.assertTrue(delivered)
+        self.assertEqual((result.status, result.frames), ("unknown", 1))
+        self.assertEqual([e.reason for e in events if e.kind == "invalidated"], ["goal_unmatched"])
+        self.assertTrue(all(not (p.move.x or p.move.y) for p in self.stream.sent[1:]))
+        self.assert_released()
+        self.assertEqual(self.bot._entities._health_observers, [])
+        self.assertIn(goal.entity_id, {actor.entity_id for actor in self.bot.observed_entities})
+        self.observe_entity(removal)
+        self.assertEqual(await asyncio.wait_for(self.bot.walk_forward(1), 1), 1)
+
+    async def test_navigation_follow_parked_death_matches_instance_and_allows_reuse(self):
+        self.prepare_terrain()
+        goal, runtime_id, death, removal = self.stock_follow_death(x=0.5)
+        _, other_runtime = self.spawn_navigation_actor(entity_id=-4294967289, runtime_id=7, x=1.5)
+        armed = asyncio.Event()
+        events = []
+
+        async with asyncio.TaskGroup() as tasks:
+            follow = tasks.create_task(self.bot.navigate(goal, ticks=0, follow=True, on_event=events.append,
+                                                        on_plan=lambda _: armed.set()))
+            await asyncio.wait_for(armed.wait(), 1)
+            self.observe_entity(self.binding.ActorEventPacket(runtime_id=other_runtime,
+                                                               event_id=self.binding.ActorEvent.DEATH, data=0))
+            await asyncio.sleep(0)
+            self.assertFalse(follow.done())
+            self.observe_entity(death)
+            self.assertEqual(await asyncio.wait_for(follow, 1), NavigationResult("unknown", 0, 1))
+            self.assertEqual([e.reason for e in events if e.kind == "invalidated"], ["goal_unmatched"])
+            self.assertEqual(self.bot._entities._health_observers, [])
+
+            one_shot = await self.bot.navigate(goal, ticks=0)
+            self.assertEqual((one_shot.status, one_shot.frames), ("reached", 0))
+            self.observe_entity(removal)
+            self.spawn_navigation_actor(entity_id=goal.entity_id, runtime_id=runtime_id, x=0.5)
+            armed.clear()
+            next_follow = tasks.create_task(self.bot.navigate(goal, ticks=0, follow=True,
+                                                             on_plan=lambda _: armed.set()))
+            await asyncio.wait_for(armed.wait(), 1)
+            await self.bot.stop_moving()
+            self.assertEqual(await next_follow, NavigationResult("stopped", 0, 1))
+
+        self.assertEqual(self.stream.sent, [])
+        self.assertEqual(self.bot._entities._health_observers, [])
+
+    async def test_navigation_follow_observes_death_before_movement_lock(self):
+        self.prepare_terrain()
+        goal, _, death, removal = self.stock_follow_death(x=0.5)
+        events = []
+
+        async with self.movement._action_lock:
+            follow = asyncio.create_task(self.bot.navigate(goal, ticks=0, follow=True, on_event=events.append))
+            await asyncio.sleep(0)
+            self.observe_entity(death)
+            self.assertEqual(await asyncio.wait_for(follow, 1), NavigationResult("unknown", 0))
+            self.assertTrue(self.movement._action_lock.locked())
+        self.assertEqual([event.kind for event in events], ["started", "finished"])
+        self.assertEqual(self.bot._entities._health_observers, [])
+        self.observe_entity(removal)
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_navigation_follow_releases_lock_if_death_coincides_with_acquisition(self):
+        self.prepare_terrain()
+        goal, _, death, removal = self.stock_follow_death(x=0.5)
+        lock = self.movement._action_lock
+        acquire = lock.acquire
+
+        async def acquire_then_observe_death():
+            await acquire()
+            self.observe_entity(death)
+            return True
+
+        with patch.object(lock, "acquire", acquire_then_observe_death):
+            self.assertEqual(await asyncio.wait_for(self.bot.navigate(goal, follow=True), 1),
+                             NavigationResult("unknown", 0))
+
+        self.assertFalse(lock.locked())
+        self.assertEqual(self.stream.sent, [])
+        self.assertEqual(self.bot._entities._health_observers, [])
+        self.observe_entity(removal)
+        self.assertEqual(await asyncio.wait_for(self.bot.walk_forward(1), 1), 1)
+
+    async def test_navigation_follow_rejects_death_observed_before_any_follow(self):
+        self.prepare_terrain()
+        goal, runtime_id, death, removal = self.stock_follow_death(x=0.5)
+        b = self.binding
+        self.observe_entity(death)
+        self.observe_entity(b.UpdateAttributesPacket(runtime_id=runtime_id, attribute_data=[
+            b.AttributeData(name="minecraft:health", current_value=20),
+            b.AttributeData(name="minecraft:movement", current_value=0.1),
+        ]))
+        events = []
+
+        async with self.movement._action_lock:
+            result = await asyncio.wait_for(self.bot.navigate(goal, ticks=0, follow=True, on_event=events.append), 1)
+            self.assertTrue(self.movement._action_lock.locked())
+        self.assertEqual(result, NavigationResult("unknown", 0))
+        self.assertEqual([event.kind for event in events], ["started", "finished"])
+        self.assertEqual((await self.bot.navigate(goal, ticks=0)).status, "reached")
+        self.assertEqual(self.bot._entities._health_observers, [])
+        self.observe_entity(removal)
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_navigation_follow_observes_death_while_waiting_for_position(self):
+        self.prepare_terrain()
+        self.movement.position = self.movement._input_position = None
+        self.movement._updated.clear()
+        goal, _, death, removal = self.stock_follow_death(x=0.5)
+        wait_for_position = self.movement.wait_for_position_sync
+        waiting = asyncio.Event()
+        events = []
+
+        async def wait_then_sync(timeout):
+            waiting.set()
+            return await wait_for_position(timeout)
+
+        with patch.object(self.movement, "wait_for_position_sync", wait_then_sync):
+            follow = asyncio.create_task(self.bot.navigate(goal, ticks=0, follow=True, on_event=events.append))
+            await asyncio.wait_for(waiting.wait(), 1)
+            self.observe_entity(death)
+            self.assertEqual(await asyncio.wait_for(follow, 1), NavigationResult("unknown", 0))
+        self.assertEqual([event.kind for event in events], ["started", "finished"])
+        self.assertEqual(self.bot._entities._health_observers, [])
+        self.observe_entity(removal)
+        self.assertEqual(self.stream.sent, [])
 
     async def test_open_trade_after_navigation_uses_the_last_committed_input_origin(self):
         self.prepare_terrain()

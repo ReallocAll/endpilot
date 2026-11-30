@@ -573,6 +573,7 @@ class _LlamaInventory:
 @dataclass(eq=False, slots=True)
 class _ActorInstance:
     feet_known: bool
+    death_observed: bool = False
     riding_block: bool = False
     unlisted_game_mode: tuple[int, GameType] | None = None
     equipment: ActorEquipmentSnapshot | None = None
@@ -1471,8 +1472,6 @@ class Entities:
                                       "entity critical effect observer failed", kind=kind)
 
     def _observe_actor_event(self, raw: RawPacket) -> None:
-        if not self._health_observers and not self._actor_event_observers:
-            return
         protocol = self.packets.protocol
         packet = protocol.decode(raw)
         runtime_id = int(packet.runtime_id)
@@ -1481,9 +1480,12 @@ class Entities:
             return
 
         event_id = packet.event_id
+        types = protocol.binding.ActorEvent
+        instance = self._actor_instances.get(runtime_id)
+        if event_id == types.DEATH and instance is not None:
+            instance.death_observed = True
         actor_event_observers = tuple(self._actor_event_observers)
         if self._health_observers:
-            types = protocol.binding.ActorEvent
             kind: EntityHealthEventKind | None = None
             if event_id == types.HURT:
                 kind = "hurt"
@@ -1741,14 +1743,14 @@ class Entities:
             return self._non_player_feet(state)
         return None
 
-    def _navigation_target(self, entity_id: int) -> tuple[object, tuple[float, float, float] | None] | None:
+    def _navigation_target(self, entity_id: int, *, exclude_dead: bool = False) -> tuple[object, tuple[float, float, float] | None] | None:
         """Resolve a visible instance and its feet when the position reference is known."""
         self._sync_reader_end()
         state = self._get_by_unique_id(entity_id)
         if state is None:
             return None
         instance = self._actor_instances.get(state.runtime_id)
-        if instance is None:
+        if instance is None or (exclude_dead and instance.death_observed):
             return None
         feet = self._player_feet_by_runtime.get(state.runtime_id)
         if feet is not None:

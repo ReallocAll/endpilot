@@ -954,6 +954,33 @@ class NavigationEditExecutionTests(_PlacementHarness):
         self.assertEqual(result.stand_position, plans[0].edits[0].stance)
         self.assertEqual(self.mining_actions(), [])
 
+    async def test_follow_target_death_drains_an_active_mining_action(self):
+        await self.corridor(obstacle=OBSTACLE)
+        entities = self.bot._entities = self.movement._entities = Entities(self.packets, own_runtime_id=7)
+        entities.start()
+        b = self.b
+        await self.deliver(b.AddActorPacket(entity_id=41, runtime_id=42, actor_type="minecraft:villager_v2",
+                                           pos=b.Vec3(x=4.5, y=100, z=0.5)))
+        started = asyncio.Event()
+        unsubscribe = self.packets.subscribe_sent(lambda _: started.set() if self.mining_actions() else None)
+        pending = asyncio.create_task(self.bot.navigate(EntityNearGoal(41, 0.1), rules=DIG, follow=True))
+        self.addAsyncCleanup(self.stop_task, pending)
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+        finally:
+            unsubscribe()
+
+        cutoff = len(self.wire.sent)
+        await self.deliver(b.ActorEventPacket(runtime_id=42, event_id=b.ActorEvent.DEATH, data=0))
+        self.assertEqual((await asyncio.wait_for(pending, 1)).status, "unknown")
+        self.assertEqual([a.player_action_type.name for a in self.mining_actions()],
+                         ["START_DESTROY_BLOCK", "ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+        self.assertTrue(all(not (p.move.x or p.move.y) for p in self.wire.sent[cutoff:]
+                            if isinstance(p, b.PlayerAuthInputPacket)))
+        self.assertFalse(self.blocks._mining_lock.locked())
+        self.assertFalse(self.movement._action_lock.locked())
+        self.assertEqual(entities._health_observers, [])
+
     async def test_refuses_unavailable_tool_and_does_not_take_over_independent_mining(self):
         await self.corridor(obstacle=OBSTACLE, tool=False)
         result = await self.bot.navigate(self.goal, rules=DIG)
