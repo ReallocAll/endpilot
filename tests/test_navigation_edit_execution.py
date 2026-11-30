@@ -163,6 +163,34 @@ class NavigationEditExecutionTests(_PlacementHarness):
         self.assertEqual(result.expanded, sum(plan.expanded for plan in plans))
         self.assertIsNone(self.blocks.mining_target)
 
+    async def test_dig_does_not_advance_after_the_air_receipt_matches(self):
+        await self.corridor(obstacle=OBSTACLE, tool=False)
+        await self.deliver(self.slot(1, slot=19, item_id=PICKAXE_ID, net_id=75, block_runtime_id=0))
+        moves = self.reply_to_inventory_transfers()
+        wait_for_packet = self.packets.wait_for_packet
+        delayed_updates = []
+        plans = []
+
+        async def delay_mining_receipt(packet_ids, **kwargs):
+            raw = await wait_for_packet(packet_ids, **kwargs)
+            if raw.packet_id == self.b.UpdateBlockPacket.ID:
+                delayed_updates.append(raw)
+                await asyncio.sleep(0.10)
+            return raw
+
+        with patch.object(self.packets, "wait_for_packet", delay_mining_receipt):
+            pending = await self.arm_mining(on_plan=plans.append)
+            self.assertEqual(moves, [(19, 0)])
+            await self.deliver(self.block(OBSTACLE), self.block(OBSTACLE, layer=1))
+            result = await asyncio.wait_for(pending, 3)
+
+        self.assertEqual(len(delayed_updates), 1)
+        self.assertEqual((result.status, result.stand_position), ("reached", DESTINATION))
+        self.assertEqual([a.player_action_type.name for a in self.mining_actions()],
+                         ["START_DESTROY_BLOCK", "ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+        self.assertEqual([plan.goal for plan in plans], [self.goal, self.goal])
+        self.assertEqual(plans[1].edits, ())
+
     async def test_partial_route_replans_for_a_distant_dig_then_reaches_original_goal(self):
         obstacle = (7, 100, 0)
         goal = FootGoal((9, 100, 0))

@@ -3253,12 +3253,14 @@ class Blocks:
                 while True:
                     ready, _ = await asyncio.wait(
                         (waiter, operation.interrupted), return_when=asyncio.FIRST_COMPLETED,
-                        timeout=None if advance is None else 0.05,
+                        timeout=0.05 if advance is not None and operation.accepts_stop else None,
                     )
                     check_interruption()
                     if ready:
                         break
-                    await advance()
+                    # The matcher can accept the receipt before the waiter resumes.
+                    if advance is not None and operation.accepts_stop:
+                        await advance()
                 raw = waiter.result()
             if raw.packet_id == b.DisconnectPacket.ID:
                 raise ConnectionError("server disconnected while mining")
