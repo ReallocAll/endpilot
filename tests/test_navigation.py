@@ -1,5 +1,6 @@
 """Known-flat-ground route selection and input release behavior."""
 import asyncio
+from contextlib import contextmanager
 from dataclasses import FrozenInstanceError
 from fractions import Fraction
 import math
@@ -1468,6 +1469,116 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((result.status, len(self.stream.sent)), (expected, cap + 2))
                 self.assert_released()
                 self.stream.on_send = None
+
+    @contextmanager
+    def time_navigation(self, *, send_ms=0, stall=False, on_wait=None):
+        clock = ManualClock()
+        sleep, send = asyncio.sleep, self.stream.send
+        sent_ms = []
+
+        async def tick_sleep(delay):
+            clock.now_ns += round(delay * 1_000_000_000)
+            if on_wait is not None:
+                on_wait(clock)
+            await sleep(0)
+
+        async def send_with_cost(packet):
+            clock.now_ns += (120 if stall and len(sent_ms) == 3 else send_ms) * 1_000_000
+            sent_ms.append(clock.now_ns // 1_000_000)
+            await send(packet)
+
+        with (clock.patch_scheduler(), patch("endpilot.movement.asyncio.sleep", tick_sleep),
+              patch.object(self.stream, "send", send_with_cost)):
+            yield sent_ms
+
+    async def replay_flat_walk(self, *, send_ms=0, stall=False, on_wait=None):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.prepare_window_corridor({(x, 0) for x in range(7)})
+        self.set_position(.5, .5, on_ground=True, teleport=True)
+        self.stream.sent.clear()
+        with self.time_navigation(send_ms=send_ms, stall=stall, on_wait=on_wait) as sent_ms:
+            result = await self.bot.navigate(FootGoal((6, 100, 0)), rules=NavigationRules(6, 0))
+        frames = self.stream.sent
+        first_tick = frames[0].client_tick
+        self.assertEqual([p.client_tick - first_tick for p in frames], list(range(len(frames))))
+        encoded = []
+        for frame in frames:
+            wire_packet = self.stream.protocol.decode(self.stream.protocol.encode(frame))
+            wire_packet.client_tick = wire_packet.client_tick - first_tick + 1
+            encoded.append(self.stream.protocol.encode(wire_packet))
+        return result, self.bot.movement_state.feet_position, encoded, sent_ms
+
+    async def test_flat_walk_send_cost_does_not_accumulate(self):
+        clean = await self.replay_flat_walk()
+        cost = await self.replay_flat_walk(send_ms=5)
+        self.assertEqual(clean[:3], cost[:3])
+        self.assertEqual((cost[0].status, cost[0].stand_position), ("reached", (6, 100, 0)))
+        self.assertGreater(len(cost[3]), 30)
+        for i, at in enumerate(cost[3][:-2]):
+            self.assertEqual(at, 5 + i * 50, (i, cost[3]))
+        self.assertEqual(cost[3][-1] - cost[3][-2], 55)
+        self.assertEqual(cost[3][-2] - cost[3][-3], 55)
+
+    async def test_flat_walk_skips_slots_during_a_stalled_send(self):
+        clean = await self.replay_flat_walk(send_ms=5)
+        stalled = await self.replay_flat_walk(send_ms=5, stall=True)
+        self.assertEqual(clean[:3], stalled[:3])
+        # A single send spans 150 to 270 ms. The next grid deadline at least
+        # one full period after it completes is 350 ms, plus 5 ms to send.
+        self.assertEqual(stalled[3][:6], [5, 55, 105, 270, 355, 405])
+
+    async def test_flat_walk_skips_slots_after_a_delayed_wake(self):
+        clean = await self.replay_flat_walk(send_ms=5)
+        delayed = False
+
+        def late_wake(clock):
+            nonlocal delayed
+            if not delayed and len(self.stream.sent) == 3:
+                delayed = True
+                clock.now_ns += 120_000_000
+
+        stalled = await self.replay_flat_walk(send_ms=5, on_wait=late_wake)
+        self.assertTrue(delayed)
+        self.assertEqual(clean[:3], stalled[:3])
+        self.assertEqual(stalled[3][:6], [5, 55, 105, 305, 355, 405])
+
+    async def test_flat_walk_restarts_its_cadence_from_a_correction_during_wait(self):
+        corrected = None
+
+        def correct_during_wait(_):
+            nonlocal corrected
+            if corrected is None and len(self.stream.sent) == 3:
+                packet = self.stream.sent[-1]
+                self.correct_position(.70, packet.pos.y, .57, on_ground=True, tick=packet.client_tick)
+                corrected = self.movement.position
+
+        result, _, _, times = await self.replay_flat_walk(send_ms=5, on_wait=correct_during_wait)
+        self.assertEqual((result.status, result.stand_position), ("reached", (6, 100, 0)))
+        self.assertIsNotNone(corrected)
+        rebased = self.stream.sent[3]
+        self.assertAlmostEqual(rebased.pos.x - rebased.pos_delta.x, corrected[0], places=6)
+        self.assertAlmostEqual(rebased.pos.z - rebased.pos_delta.z, corrected[2], places=6)
+        self.assertEqual(times[:5], [5, 55, 105, 160, 210])
+
+    async def test_flat_walk_cancelled_during_wait_sends_only_the_neutral_release(self):
+        cancelled_at = None
+
+        def cancel_during_wait(clock):
+            nonlocal cancelled_at
+            if len(self.stream.sent) == 1:
+                self.assertTrue(self.movement._action_lock.locked())
+                cancelled_at = clock.now_ns
+                asyncio.current_task().cancel()
+
+        with self.assertRaises(asyncio.CancelledError):
+            await self.replay_flat_walk(send_ms=5, on_wait=cancel_during_wait)
+        self.assertEqual(cancelled_at, 50_000_000)
+        self.assertEqual(len(self.stream.sent), 3)
+        self.assertNotEqual(self.stream.sent[0].move.y, 0)
+        self.assertEqual([(p.move.x, p.move.y) for p in self.stream.sent[1:]], [(0, 0), (0, 0)])
+        self.assert_released()
+        self.assertFalse(self.movement._action_lock.locked())
 
     async def test_dry_straight_walk_passes_through_fern_but_stops_before_a_new_obstacle(self):
         await self.assert_dry_cruise_past_ground_cover(0xBBAB0B0A)
@@ -7061,6 +7172,61 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([event.kind for event in events], ["started", "plan", "finished"])
         self.assertEqual(events[-1].reason, "error")
         self.assertIsNone(events[-1].result)
+
+    async def test_entity_visibility_keeps_the_ray_budget_across_a_walk_release_boundary(self):
+        self.prepare_visibility_terrain()
+        actor, runtime_id = self.spawn_navigation_actor(x=1.5)
+        goal = EntityVisibilityGoal(actor, aim_offset=(0, 1.52, 0), max_distance=.55)
+        for x, cap, frames, expanded in ((1.5, 14, 5, 3), (2.5, 25, 10, 9), (3.5, 36, 15, 19)):
+            for limit in (cap - 1, cap):
+                with self.subTest(x=x, limit=limit):
+                    self.set_position(.5, .5, on_ground=True)
+                    self.move_villager(runtime_id, x=x)
+                    self.stream.sent.clear()
+                    with self.time_navigation(send_ms=5):
+                        result = await self.bot.navigate(goal, rules=NavigationRules(6, 0, limit))
+                    status = "reached" if limit == cap else "budget"
+                    stand = (int(x), 100, 0) if limit == cap else None
+                    self.assertEqual(result, NavigationResult(status, frames, expanded, stand))
+                    self.assert_released()
+
+    async def test_entity_visibility_rechecks_changes_during_the_walk_release_boundary(self):
+        self.prepare_visibility_terrain()
+        actor, runtime_id = self.spawn_navigation_actor(x=1.5)
+        goal = EntityVisibilityGoal(actor, aim_offset=(0, 1.52, 0), max_distance=.55)
+        for change, limit, status, stand in (
+            ("target", 14, "budget", None),
+            ("target", 100, "reached", (2, 100, 0)),
+            ("terrain", 14, "unreachable", None),
+            ("pose", 14, "budget", None),
+        ):
+            with self.subTest(change=change, limit=limit):
+                self.set_position(.5, .5, on_ground=True)
+                self.move_villager(runtime_id, x=1.5)
+                self.set_block((1, 101, 0), self.AIR)
+                self.stream.sent.clear()
+                observed = False
+
+                def update_during_wait(clock):
+                    nonlocal observed
+                    if not observed and len(self.stream.sent) == 11 and clock.now_ns == 555_000_000:
+                        observed = True
+                        if change == "target":
+                            self.move_villager(runtime_id, x=2.5)
+                        elif change == "terrain":
+                            self.set_block((1, 101, 0), self.STONE)
+                        else:
+                            packet = self.stream.sent[-1]
+                            self.correct_position(.65, packet.pos.y, packet.pos.z,
+                                                  on_ground=True, tick=packet.client_tick)
+
+                with self.time_navigation(send_ms=5, on_wait=update_during_wait):
+                    result = await self.bot.navigate(goal, rules=NavigationRules(6, 0, limit))
+                self.assertTrue(observed)
+                self.assertEqual((result.status, result.stand_position), (status, stand))
+                if change in ("target", "pose"):
+                    self.assertGreater(result.frames, 5)
+                self.assert_released()
 
     async def test_entity_visibility_checks_the_shared_ray_limit_at_final_stance(self):
         self.prepare_visibility_terrain()

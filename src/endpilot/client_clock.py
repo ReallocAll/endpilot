@@ -10,6 +10,23 @@ from weakref import ref
 TICK_PERIOD_NS = 50_000_000
 
 
+def _skip_expired_input_slots(deadline_ns: int, now_ns: int) -> int:
+    late_ns = now_ns - deadline_ns
+    if late_ns >= TICK_PERIOD_NS:
+        return deadline_ns + (late_ns // TICK_PERIOD_NS + 1) * TICK_PERIOD_NS
+    return deadline_ns
+
+
+def _next_input_slot(deadline_ns: int, completed_ns: int, *, contended: bool = False) -> int:
+    eligible_ns = deadline_ns + TICK_PERIOD_NS
+    overrun_ns = completed_ns - eligible_ns
+    if contended or overrun_ns >= 0:
+        # After contention or overrun, leave a full period on the same grid.
+        skipped = (overrun_ns + TICK_PERIOD_NS - 1) // TICK_PERIOD_NS
+        eligible_ns += (skipped + 1) * TICK_PERIOD_NS
+    return eligible_ns
+
+
 class ClientClock:
     def __init__(self):
         self.tick = 0

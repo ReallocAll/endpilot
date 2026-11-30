@@ -12,7 +12,7 @@ from struct import pack, unpack
 from time import perf_counter_ns
 from typing import Literal, TYPE_CHECKING
 
-from .client_clock import ClientClock, TICK_PERIOD_NS
+from .client_clock import ClientClock, TICK_PERIOD_NS, _next_input_slot, _skip_expired_input_slots
 from .compression import PacketConnection
 from .entities import Entities, EntityLifecycleEvent, EntityState, VehicleLinkChange
 from .expression import animation
@@ -1788,10 +1788,8 @@ class Movement:
                 if (self._changing_dimension or self._respawn_pending
                         or (self._active_boat() is None and not self._updated.is_set())):
                     continue
-                late_ns = perf_counter_ns() - deadline_ns
-                if late_ns >= TICK_PERIOD_NS:
-                    # The event loop or a player action occupied one or more slots.
-                    eligible_ns = deadline_ns + (late_ns // TICK_PERIOD_NS + 1) * TICK_PERIOD_NS
+                eligible_ns = _skip_expired_input_slots(deadline_ns, perf_counter_ns())
+                if eligible_ns != deadline_ns:
                     continue
                 try:
                     if self._input_source is None:
@@ -1809,12 +1807,7 @@ class Movement:
                     self._qa_jump_presses.clear()
                     self._clock.stop(error)
                     raise
-            eligible_ns = deadline_ns + TICK_PERIOD_NS
-            overrun_ns = perf_counter_ns() - eligible_ns
-            if waited_for_action or overrun_ns >= 0:
-                # Give the contended frame a full period before sending again, on the same grid.
-                skipped = (overrun_ns + TICK_PERIOD_NS - 1) // TICK_PERIOD_NS
-                eligible_ns += (skipped + 1) * TICK_PERIOD_NS
+            eligible_ns = _next_input_slot(deadline_ns, perf_counter_ns(), contended=waited_for_action)
 
     async def wait_for_input_end(self) -> None:
         """Wait for ticker shutdown and propagate failures without taking ownership of the task."""
@@ -3511,6 +3504,18 @@ class Movement:
         digs = placements = 0
         edit_submitted = False
         edits_enabled = apply_edit is not None and edit_resources is not None and (rules.max_digs or rules.max_placements)
+        walk_slot_ns = None
+        walk_completed_ns = 0
+
+        async def wait_walk_slot():
+            nonlocal walk_slot_ns
+            while True:
+                now_ns = perf_counter_ns()
+                walk_slot_ns = _skip_expired_input_slots(walk_slot_ns, now_ns)
+                delay_ns = walk_slot_ns - now_ns
+                if delay_ns <= 0:
+                    return
+                await asyncio.sleep(delay_ns / 1e9)
 
         def target_ids(target):
             if isinstance(target, (EntityNearGoal, EntityVisibilityGoal)):
@@ -3518,6 +3523,31 @@ class Movement:
             elif isinstance(target, (AnyGoal, AllGoal)):
                 for child in target.goals:
                     yield from target_ids(child)
+
+        def boundary_observations():
+            requested = goal if preferred_goal is None else preferred_goal
+            targets = (() if self._entities is None else
+                       tuple(self._entities._navigation_target(entity_id) for entity_id in target_ids(requested)))
+            hunger = self._navigation_hunger() if rules.allow_sprinting and self._navigation_hunger is not None else None
+            return (blocks._navigation_revision, self._input_position, self._velocity, self._observed_ground,
+                    self._last_correction_tick, self._pose_generation, self._teleport_pending, self._rotation,
+                    self._ordinary_prediction_pose(), self._standard_ground_motion(blocks),
+                    self._observed_sprint_speed_at, hunger, targets, self._stop_requested, self._closing,
+                    self._can_send_input, self._awaiting_dismount_pose, dimension_is_current(), expired())
+
+        async def finish_walk_segment(*, recheck=False):
+            nonlocal walk_slot_ns
+            if walk_slot_ns is None:
+                return False
+            finish_ns = max(walk_slot_ns, walk_completed_ns + TICK_PERIOD_NS)
+            walk_slot_ns = None
+            delay_ns = finish_ns - perf_counter_ns()
+            if delay_ns <= 0:
+                return False
+            # An unexpected boundary may need a little more time after validation.
+            observed = boundary_observations() if recheck else None
+            await asyncio.sleep(delay_ns / 1e9)
+            return recheck and observed != boundary_observations()
 
         edit_target_ids = tuple(target_ids(goal)) if edits_enabled else ()
 
@@ -4248,6 +4278,8 @@ class Movement:
             unwinding_error = False
             try:
                 yield
+                if not sneak_changed and release_input and not release_sneak:
+                    await finish_walk_segment()
             except (Exception, asyncio.CancelledError) as error:
                 unwinding_error = not isinstance(error, _VisibilityBudgetExhausted) or pending_error is error
                 if not sneak_changed and unwinding_error and not isinstance(error, asyncio.CancelledError):
@@ -5826,6 +5858,8 @@ class Movement:
                                 mixed_footing = abs(y - release_walk_height(x, z)) <= .001
                             except _StraightWalkUnsafe:
                                 if remaining > 0 and recoverable_sprint():
+                                    if await finish_walk_segment(recheck=True):
+                                        continue
                                     try:
                                         await release_sprint(last_cruise_corridor, {}, mixed_surface=True)
                                     except _StraightWalkUnsafe:
@@ -5852,6 +5886,8 @@ class Movement:
                                 and self._observed_ground is True and self._teleport_pending is None
                                 and remaining > 0 and recoverable_sprint()
                                 and blocks._dry_grass_path_stance(current) is True):
+                            if await finish_walk_segment(recheck=True):
+                                continue
                             try:
                                 await release_sprint(corner_corridor, {})
                             except _StraightWalkUnsafe:
@@ -5964,6 +6000,8 @@ class Movement:
                             elif planned_edit is None and graph.check_goal(current_goal, route[-1])[0] is not True:
                                 invalidate("goal_unmatched")
                         if route is None:
+                            if await finish_walk_segment(recheck=True):
+                                continue
                             if sprint_start is not None:
                                 result = await brake_sprint()
                                 if result is not None:
@@ -6083,6 +6121,8 @@ class Movement:
                         door_stair_start = (not stopped_here and current == anchor == route[0] and len(route) > 1
                                             and is_stair_ascent(current, route[1]) and graph.is_door(route[1]))
                         if route[0][1] == current_y and (stopped_here or through_center or ladder_top or door_stair_start):
+                            if len(route) == 1 and await finish_walk_segment(recheck=True):
+                                continue
                             if stopped_here:
                                 rolling = False
                                 release_walk_height = release_ground_corridor = None
@@ -6142,6 +6182,8 @@ class Movement:
                         else:
                             transition = None
                         if transition is not None:
+                            if await finish_walk_segment(recheck=True):
+                                continue
                             water_runout = None
                             if deck_walk:
                                 return abandon("unknown", "edge_unavailable")
@@ -6174,6 +6216,8 @@ class Movement:
                                     and release_input and use_ground_velocity and at_center(current, x, z)
                                     and self._observed_ground is True and self._teleport_pending is None
                                     and dry_cruise_stance(current) and self._standard_ground_motion(blocks)):
+                                if await finish_walk_segment(recheck=True):
+                                    continue
                                 # Reuse normal arrival checks after the existing two neutral cleanup frames.
                                 await release_at_arrival(current)
                                 budget_arrival = True
@@ -6199,6 +6243,9 @@ class Movement:
                         walk_args = {} if walk_height is None else {"walk_height": walk_height}
                         door_exit = graph.is_door(anchor)
                         door_entry = graph.is_door(route[0])
+                        paced_walk = ordinary_land and use_ground_velocity and not (deck_walk or door_entry or door_exit)
+                        if not paced_walk and await finish_walk_segment(recheck=True):
+                            continue
                         if use_ground_velocity or door_entry or door_exit:
                             # Door motion must use the swept check even without ground velocity.
                             dx, dz = cell_x + 0.5 - x, cell_z + 0.5 - z
@@ -6251,6 +6298,9 @@ class Movement:
                                 else:
                                     validate = step_check
                             if sprint_strip is not None and directions[1] >= _SPRINT_FORWARD_THRESHOLD:
+                                paced_walk = False
+                                if await finish_walk_segment(recheck=True):
+                                    continue
                                 if sprint_start is None:
                                     sprint_start = self._tick, self._pose_generation
                                     self._sprint_key = True
@@ -6266,11 +6316,16 @@ class Movement:
                             # Give it one geometry-checked release, never a boosted drive.
                             if (sprint_start is None and corridor is not None and not door_entry and not door_exit
                                     and recoverable_sprint(corridor)):
+                                if await finish_walk_segment(recheck=True):
+                                    continue
                                 try:
                                     await release_sprint(corridor, walk_args)
                                 except _StraightWalkUnsafe:
                                     return abandon("unknown", "edge_unavailable")
                                 continue
+                            if paced_walk:
+                                send_slot_ns = perf_counter_ns() if walk_slot_ns is None else walk_slot_ns
+                                walk_pose = self._last_correction_tick, self._pose_generation
                             try:
                                 await send_input(False, move_vector=directions, **walk_args, validate_step=validate)
                             except _StraightWalkUnsafe:
@@ -6321,7 +6376,22 @@ class Movement:
                         release_input = True
                         remaining -= 1
                         aimed_cell = None
-                        await asyncio.sleep(0.05)
+                        if paced_walk:
+                            walk_completed_ns = perf_counter_ns()
+                            walk_slot_ns = _next_input_slot(send_slot_ns, walk_completed_ns)
+                            # Finish a known stop before checking the goal and releasing input.
+                            position = self._input_position
+                            ending_walk = (remaining <= 0 or position is None or not route
+                                           or reached_cell(route[0], position[0], position[2]))
+                            if ending_walk:
+                                await finish_walk_segment()
+                            else:
+                                await wait_walk_slot()
+                                if (walk_pose != (self._last_correction_tick, self._pose_generation)
+                                        or self._teleport_pending is not None):
+                                    await finish_walk_segment()
+                        else:
+                            await asyncio.sleep(0.05)
             except _FollowTargetLost:
                 return abandon("unknown", "goal_unmatched")
             except _VisibilityBudgetExhausted as error:
