@@ -16,7 +16,7 @@ from .client_clock import ClientClock, TICK_PERIOD_NS
 from .compression import PacketConnection
 from .entities import Entities, EntityLifecycleEvent, EntityState, VehicleLinkChange
 from .expression import animation
-from .stair_motion import is_stair_ascent, stair_height
+from .stair_motion import _DOOR_PANEL_THICKNESS, _GRASS_PATH_DROP, is_stair_ascent, stair_height
 from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, Cell, EntityNearGoal, EntityVisibilityGoal, NavigationEvent, NavigationGoal,
     NavigationEdit, NavigationPlan, NavigationResult, NavigationRules, Point,
@@ -71,7 +71,7 @@ _DRY_CRUISE_FLOORS = frozenset({
     "minecraft:stone_bricks", "minecraft:oak_planks", "minecraft:deepslate", "minecraft:gold_block",
 })
 _HORIZONTAL_STEPS = ((0, 1), (1, 0), (0, -1), (-1, 0))
-_DOOR_PANEL_INSET = 3 / 16 + _PLAYER_HALF_WIDTH
+_DOOR_PANEL_INSET = _DOOR_PANEL_THICKNESS + _PLAYER_HALF_WIDTH
 _SPRINT_FORWARD_THRESHOLD = 0.8
 _SPRINT_RESET_TIMEOUT = 4 * TICK_PERIOD_NS / 1e9
 _DROP_PICKUP_RADIUS = 1.2
@@ -5295,17 +5295,30 @@ class Movement:
             nonlocal accepted_level, remaining, submitted, release_input
             tx, ty, tz = landing[0] + .5, landing[1] + 1.62, landing[2] + .5
             x, y, z = self._input_position
-            if (not reached_cell(source, x, z) or not self._at_standing_height(source[1], tolerance=.005)
+            door = graph.is_door(landing)
+            source_height = source[1] - (_GRASS_PATH_DROP if door else 0)
+            if (not reached_cell(source, x, z) or not self._at_standing_height(source_height, tolerance=.005)
                     or self._observed_ground is not True or self._teleport_pending is not None):
                 return abandon("unknown", "position_changed")
             axis = 0 if source[0] != landing[0] else 2
             along, lateral = (tx, tz) if axis == 0 else (tz, tx)
+            doorway = None
+            if door:
+                panel = blocks._open_door_panel(landing)
+                if not isinstance(panel, tuple):
+                    return abandon("unknown" if panel is None else "unreachable", "edge_unavailable")
+                doorway = source, landing, panel
+                end = (tx, z) if axis == 0 else (x, tz)
+                level = stair_height(blocks, (x, source_height, z), end, axis, doorway=doorway)
+                if level is False or level != landing[1]:
+                    return abandon("unknown" if level is None else "unreachable", "edge_unavailable")
             yaw = math.atan2(source[0] - landing[0], landing[2] - source[2])
             self._set_facing(0., math.degrees(yaw))
             bank_tick = None
-            moved = False
+            moved = door and release_input
             move_ground = None
             silent_ascent = True
+            generation = self._pose_generation
             binding = self.packets.protocol.binding
 
             def track_ground(raw):
@@ -5332,38 +5345,66 @@ class Movement:
             class UnsafeStep(Exception):
                 pass
 
+            def edge_status():
+                safe = graph.edge(source, landing)
+                if safe is True and doorway is not None:
+                    return blocks._open_door_panel(landing) == doorway[2]
+                return safe
+
             def walk_height(next_x, next_z):
                 x, y, z = self._input_position
-                feet = round((y - 1.62) * 2) / 2
-                if abs(y - 1.62 - feet) > .005 or not source[1] <= feet <= landing[1]:
+                units = 16 if door else 2
+                feet = round((y - 1.62) * units) / units
+                if abs(y - 1.62 - feet) > .005 or not source_height <= feet <= landing[1]:
                     raise UnsafeStep("unknown")
-                level = stair_height(blocks, (x, feet, z), (next_x, next_z), axis)
+                origin = (x, feet, z)
+                if door:
+                    if (self._observed_ground is not True or self._teleport_pending is not None
+                            or self._pose_generation != generation
+                            or not self._at_standing_height(feet, tolerance=.005)):
+                        raise UnsafeStep("unknown")
+                    standing = stair_height(blocks, origin, (x, z), axis, doorway=doorway)
+                    if standing is False or standing != feet:
+                        raise UnsafeStep("unreachable" if standing is False else "unknown")
+                level = stair_height(blocks, origin, (next_x, next_z), axis, doorway=doorway)
                 if level is None or level is False or level > landing[1]:
                     raise UnsafeStep("unknown" if level is None else "unreachable")
                 return level + 1.62
 
+            def check_coast(origin, proposal):
+                x, z = (origin[i] + (proposal[i] - origin[i]) / (1 - _GROUND_FRICTION) for i in (0, 2))
+                walk_height(x, z)
+
+            validate = check_coast if door else None
             unsubscribe = self.packets.subscribe_raw(track_ground)
             try:
                 while True:
                     stop = interrupted()
                     if stop is not None:
                         return stop
-                    safe = graph.edge(source, landing)
+                    safe = edge_status()
                     if safe is not True or not self._standard_ground_motion(blocks):
                         return abandon("unknown" if safe is None else "unreachable", "edge_unavailable")
                     x, y, z = self._input_position
                     grounded = self._server_grounding
                     if bank_tick is not None:
+                        if door:
+                            try:
+                                walk_height(x, z)
+                            except UnsafeStep as error:
+                                return abandon(str(error), "position_changed")
                         observed_landing = (move_ground is not None and move_ground == self.position
                                             or grounded is not None and grounded[0] >= bank_tick and grounded[1]
                                             and math.dist(grounded[2], (tx, ty, tz)) < .1)
                         # A full-width bank can support a settled, uninterrupted ascent
                         # even when the server sends no new pose acknowledgement.
                         stopped_on_bank = (silent_ascent and self._tick - bank_tick == 7
+                                           and (not door or self._pose_generation == generation)
                                            and self._teleport_pending is None
                                            and self._at_standing_height(landing[1], tolerance=.005)
                                            and math.hypot(x - tx, z - tz) < .05
-                                           and stair_height(blocks, (x, landing[1], z), (x, z), axis) == landing[1])
+                                           and stair_height(blocks, (x, landing[1], z), (x, z), axis,
+                                                            doorway=doorway) == landing[1])
                         if ((observed_landing or stopped_on_bank) and self._observed_ground is True
                                 and math.dist((x, y, z), (tx, ty, tz)) < .1
                                 and horizontal_speed() < _REST_SPEED):
@@ -5382,10 +5423,15 @@ class Movement:
                         tx - x if axis == 0 else 0., tz - z if axis == 2 else 0., yaw))
                     if directions is None:
                         return abandon("unknown", "edge_unavailable")
+                    frame_tick = self._tick
                     try:
-                        tick = await send_input(False, move_vector=directions, walk_height=walk_height)
+                        tick = await send_input(False, move_vector=directions, walk_height=walk_height,
+                                                validate_step=validate)
                     except UnsafeStep as error:
                         return abandon(str(error), "edge_unavailable")
+                    except asyncio.CancelledError:
+                        moved |= door and self._tick != frame_tick and directions != (0., 0.)
+                        raise
                     remaining -= 1
                     moved = directions != (0., 0.)
                     if moved:
@@ -5400,10 +5446,13 @@ class Movement:
                 if moved:
                     # Like ordinary navigation, allow terminal neutral releases after its frame budget.
                     for _ in range(2):
-                        if not can_release_input() or expired():
+                        if not can_release_input() or (not door and expired()):
                             break
                         try:
-                            await self._send_input(False, move_vector=(0., 0.), walk_height=walk_height)
+                            if door and (edge_status() is not True or not self._standard_ground_motion(blocks)):
+                                raise UnsafeStep
+                            await self._send_input(False, move_vector=(0., 0.), walk_height=walk_height,
+                                                   validate_step=validate)
                         except UnsafeStep:
                             # Release keys without projecting travel into unverified geometry.
                             await self._send_input(False)
@@ -5996,7 +6045,10 @@ class Movement:
                             if ladder is not None:
                                 lateral, forward = ladder.offsets(x, z)
                                 ladder_top = abs(lateral) <= 0.20 and forward >= 1.30
-                        if route[0][1] == current_y and (stopped_here or through_center or ladder_top):
+                        # The stair executor must validate the starting stripe before any recentering.
+                        door_stair_start = (not stopped_here and current == anchor == route[0] and len(route) > 1
+                                            and is_stair_ascent(current, route[1]) and graph.is_door(route[1]))
+                        if route[0][1] == current_y and (stopped_here or through_center or ladder_top or door_stair_start):
                             if stopped_here:
                                 rolling = False
                                 release_walk_height = release_ground_corridor = None

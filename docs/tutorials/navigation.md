@@ -450,6 +450,10 @@ On a seam between carpet and grass path, the highest support under the feet
 determines the walking height. The route needs observed clearance in both block
 layers. Block interaction still uses an ordinary full-height stance and checks
 the ray from the actual eye position after settling.
+A grounded bot can also walk from a dry grass path up one straight, dry stair
+into an already-open doorway on the upper floor. Both door halves and the
+floor must be observed, and the bot's full swept footprint must clear the
+hinged panel. Open the door before calling navigation for this ascent.
 Elevation changes require landing evidence before continuing. A ladder ascent
 can settle an observed short fall onto a verified dry stone deck, then continue
 on that deck. A ladder descent waits for a grounded server correction at the

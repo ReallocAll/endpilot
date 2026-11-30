@@ -15,6 +15,7 @@ from endpilot import (
     AllGoal, AnyGoal, BlockApproach, BlockFaceGoal, BlockFaceMatch, BlockInteractionGoal, BlockInteractionMatch,
     BlockPlacementGoal, BlockPlacementMatch, Bot, DimensionTransition, EntityNearGoal, EntityVisibilityGoal,
     FootGoal, NavigationCosts, NavigationEvent, NavigationResult, NavigationRules, NearGoal, NearXZGoal, XZGoal, YGoal,
+    vanilla_block_state_from_properties,
 )
 from endpilot.block_data import lookup_vanilla_block_state
 from endpilot.blocks import Blocks
@@ -454,6 +455,152 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.set_block((1, 99, 0), ids["air"], layer=1)
         result = await self.bot.navigate(goal)
         self.assertEqual((result.status, result.stand_position), ("reached", (2, 100, 0)))
+
+    def prepare_grass_path_door_stair(self, direction=0, *, offset=.00528717041015625):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        # Reconstruct the observed lane and roof from stock-sdk-narrow-02, with rotations and both hinges.
+        dx, dz, stair_facing, door_facing, hinge = (
+            (-1, 0, 1, "north", 1), (1, 0, 0, "south", 1),
+            (0, -1, 3, "east", 0), (0, 1, 2, "west", 0),
+        )[direction]
+        side_x, side_z = abs(dz), abs(dx)
+
+        def cell(along, y, across=0):
+            return 185 + along * dx + across * side_x, y, 121 + along * dz + across * side_z
+
+        source, stair, lower, upper, goal = (cell(0, 63), cell(1, 63), cell(2, 64), cell(2, 65), cell(3, 64))
+        solids = {
+            cell(0, 62): 1942424059,  # Grass path.
+            cell(1, 62): self.STONE,
+            cell(2, 63): 1741778478,  # Cobblestone.
+            cell(3, 63): 1921718966,  # Oak planks.
+            cell(2, 66): self.STONE,
+            cell(1, 66): 3983964734,  # Wall sign beyond the standing head space.
+            **{cell(2, y, side): self.STONE for y in (64, 65) for side in (-1, 1)},
+        }
+        door_properties = {"minecraft:cardinal_direction": door_facing, "door_hinge_bit": 0,
+                           "open_bit": 1, "upper_block_bit": 0}
+        for position, name, properties in (
+            (stair, "white_wool_stairs" if direction == 0 else "oak_stairs",
+             {"minecraft:corner": "none", "weirdo_direction": stair_facing, "upside_down_bit": 0}),
+            (lower, "wooden_door", door_properties),
+            (upper, "wooden_door", {"minecraft:cardinal_direction": "south", "door_hinge_bit": hinge,
+                                   "open_bit": 0, "upper_block_bit": 1}),
+        ):
+            solids[position] = vanilla_block_state_from_properties(f"minecraft:{name}", properties, hashed=True).runtime_id
+        for along in range(-4, 5):
+            for side in range(-4, 5):
+                for y in range(60, 68):
+                    position = cell(along, y, side)
+                    self.set_block(position, solids.get(position, self.AIR))
+                    self.set_block(position, self.AIR, layer=1)
+        self.set_position(source[0] + .5 - side_x * offset, source[2] + .5 - side_z * offset,
+                          y=62.9375 + 1.62, on_ground=True)
+        return source, stair, lower, upper, FootGoal(goal)
+
+    async def test_grass_path_stair_routes_through_open_door_in_all_directions(self):
+        rules = NavigationRules(4, 1)
+        for direction in range(4):
+            with self.subTest(direction=direction):
+                source, _, lower, _, goal = self.prepare_grass_path_door_stair(direction)
+                self.stream.sent.clear()
+                plan = self.bot.plan_navigation(goal, rules=rules)
+                self.assertEqual((plan.status, plan.nodes), ("found", (source, lower, goal.position)))
+                result = await self.bot.navigate(goal, rules=rules)
+                self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                heights = list(dict.fromkeys(round(f.pos.y - 1.62, 4) for f in self.stream.sent))
+                self.assertEqual(heights, [62.9375, 63.5, 64.0])
+                self.assertFalse(any(f.item_use_transaction or f.player_block_actions for f in self.stream.sent))
+                self.assertEqual(self.jump_input(), [])
+                self.assertFalse(any(f.move.x or f.move.y for f in self.stream.sent[-2:]))
+                self.set_position(lower[0] + .5, lower[2] + .5, y=65.62, on_ground=True)
+                reverse = self.bot.plan_navigation(FootGoal(source), rules=rules)
+                self.assertEqual(reverse.status, "unreachable")
+
+    async def test_grass_path_stair_rejects_unsafe_or_unobserved_doorway(self):
+        rules = NavigationRules(4, 1)
+        for fault, status in (
+            ("closed", "unreachable"), ("missing_half", "unreachable"), ("wet_tread", "unreachable"),
+            ("blocked", "unreachable"), ("unknown_overlay", "unknown"),
+            ("wrong_stair_facing", "unreachable"), ("intrudes_panel", "unreachable"), ("stock_offset", "unknown"),
+        ):
+            with self.subTest(fault=fault):
+                offset = {"intrudes_panel": .04, "stock_offset": .14}.get(fault, .00528717041015625)
+                _, stair, lower, upper, goal = self.prepare_grass_path_door_stair(offset=offset)
+                if fault == "closed":
+                    self.set_block(lower, 1424728638)
+                elif fault == "missing_half":
+                    self.set_block(upper, self.AIR)
+                elif fault == "wet_tread":
+                    self.set_block(stair, 0x483B8B2A, layer=1)
+                elif fault == "blocked":
+                    self.set_block((stair[0], stair[1] + 1, stair[2]), self.STONE)
+                elif fault == "unknown_overlay":
+                    self.set_block(upper, 0xFFFFFFFE, layer=1)
+                elif fault == "wrong_stair_facing":
+                    self.set_block(stair, 1191707346)  # White wool stair rising toward positive X.
+                result = await self.bot.navigate(goal, rules=rules)
+                self.assertEqual((result.status, result.frames), (status, 0))
+                self.assertEqual(self.stream.sent, [])
+
+    async def test_grass_path_stair_releases_on_change_bad_correction_or_budget(self):
+        rules = NavigationRules(4, 1)
+        for fault, status in (
+            ("closed", "unreachable"), ("hinge_changed", "unreachable"), ("disappeared", "unknown"), ("airborne", "unknown"),
+            ("shifted_to_panel", "unreachable"), ("unsafe_coast", "unreachable"), ("budget", "budget"),
+        ):
+            with self.subTest(fault=fault):
+                _, _, lower, upper, goal = self.prepare_grass_path_door_stair()
+                # Start each case independently of the last case's movement correction.
+                self.set_position(185.5, 121.49471282958984, y=62.9375 + 1.62, teleport=True, on_ground=True)
+                self.stream.on_send = None
+                await self.movement._send_input(False)
+                self.stream.sent.clear()
+
+                def on_send():
+                    frame = self.stream.sent[-1]
+                    if len(self.stream.sent) != 1:
+                        return
+                    if fault == "closed":
+                        self.set_block(lower, 1424728638)
+                    elif fault == "hinge_changed":
+                        self.set_block(upper, 1706008891)
+                    elif fault == "disappeared":
+                        self.set_block(upper, 0xFFFFFFFE)
+                    elif fault == "airborne":
+                        self.correct_position(frame.pos.x, frame.pos.y, frame.pos.z, on_ground=False,
+                                              tick=frame.client_tick)
+                    elif fault == "shifted_to_panel":
+                        self.correct_position(183.6, 65.62, 121.46, on_ground=True, tick=frame.client_tick)
+                    elif fault == "unsafe_coast":
+                        # Braking from this grounded correction fits for one tick but not for the full coast.
+                        self.correct_position(183.6, 65.62, frame.pos.z, on_ground=True, tick=frame.client_tick,
+                                              delta=(-.32, 0., 0.))
+
+                self.stream.on_send = on_send
+                result = await self.bot.navigate(goal, rules=rules, ticks=1 if fault == "budget" else 80)
+                self.assertEqual((result.status, result.frames), (status, 1))
+                self.assertEqual([bool(f.move.x or f.move.y) for f in self.stream.sent], [True, False, False])
+
+    async def test_cancel_during_first_grass_path_stair_send_releases_input(self):
+        _, _, _, _, goal = self.prepare_grass_path_door_stair()
+        send = self.stream.send
+        driving = asyncio.Event()
+
+        async def hold_first_moving_send(packet):
+            await send(packet)
+            if packet.move.x or packet.move.y:
+                driving.set()
+                await asyncio.Future()
+
+        with patch.object(self.stream, "send", hold_first_moving_send):
+            task = asyncio.create_task(self.bot.navigate(goal, rules=NavigationRules(4, 1)))
+            await asyncio.wait_for(driving.wait(), timeout=1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual([bool(f.move.x or f.move.y) for f in self.stream.sent], [True, False, False])
 
     async def test_oak_stair_turn_checks_bank_when_no_new_pose_arrives(self):
         self.blocks._player_game_type = "SURVIVAL"

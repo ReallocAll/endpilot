@@ -894,7 +894,9 @@ class _StandingGraph:
         if not self._min_y <= destination[1] <= self._max_y or (bounded and not self._in_horizontal_bounds(destination)):
             return False
         if is_stair_ascent(source, destination):
-            return stair_edge(self.blocks, source, destination) if self.allow_gap and self.allow_vertical else False
+            return stair_edge(self.blocks, source, destination, allow_path_door=(
+                self.allow_door and self.grass_path_walking is not None and self.grass_path_walking()
+            )) if self.allow_gap and self.allow_vertical else False
         if is_stair_ascent(destination, source):
             return stair_edge(self.blocks, destination, source) if self.allow_gap and self.allow_vertical else False
         if self.is_door(source) or self.is_door(destination):
