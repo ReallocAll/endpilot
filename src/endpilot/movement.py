@@ -3694,7 +3694,7 @@ class Movement:
             return (graph.carpet_walking and source[1] == destination[1]
                     and (blocks._walking_carpet(source) or blocks._walking_carpet(destination)))
 
-        def walked_flat_to(source, observed):
+        def walked_flat_to(source, observed, *, mixed_surfaces=False):
             if (observed is None or flat_walk_origin is None or source == plan.nodes[0]
                     or self._teleport_pending is not None):
                 return False
@@ -3708,10 +3708,23 @@ class Movement:
             confirmed = (ground is not None and ground[1] and observed is ground[2]
                          and self._ground_correction_tick == ground[0] >= start_tick
                          and _walking_footprint(source[1], observed[0], observed[2]).issubset(approach))
-            return ((observed is start_position or confirmed)
-                    and all(map(dry_cruise_stance, approach))
-                    and all(a[1] == b[1] and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
-                            for a, b in zip(approach, approach[1:])))
+            if observed is not start_position and not confirmed:
+                return False
+            legs = tuple(zip(approach, approach[1:]))
+            if not all(a[1] == b[1] and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1 for a, b in legs):
+                return False
+            if mixed_surfaces:
+                return all(walk_leg(a, b) is True for a, b in legs)
+            return all(map(dry_cruise_stance, approach))
+
+        def flat_walk_start(cell):
+            if dry_cruise_stance(cell) and self._at_standing_height(cell[1], tolerance=.001):
+                return True
+            if not graph.allow_lower_slab_lane or not ordinary_land:
+                return False
+            carpet = graph.carpet_walking and blocks._walking_carpet(cell)
+            return ((carpet or blocks._dry_grass_path_stance(cell) is True)
+                    and self._navigation_start_is_standing(blocks, cell, grass_path_walking, carpet=carpet))
 
         def carpet_height(cells, x, z):
             # The feet stay raised while any of the body footprint overlaps carpet.
@@ -5263,8 +5276,7 @@ class Movement:
                 first = (lx + dx, sy, lz + dz)
                 second = (first[0] + dx, sy, first[2] + dz)
                 return (ordinary_land and follow == (first, second)
-                        and graph.edge(landing, first) is True and graph.edge(first, second) is True
-                        and all(map(dry_cruise_stance, (landing, first, second))))
+                        and walk_leg(landing, first) is True and walk_leg(first, second) is True)
 
             def observe(tick, on_ground, position, _vertical_delta):
                 nonlocal low_tick, exit_tick, short_bank_overlap, departed
@@ -5343,10 +5355,14 @@ class Movement:
                                     or (deadline is not None and loop.time() + min_ticks * 0.05 > deadline)):
                                 return outcome("budget")
                             observed = self.position
+                            walked_here = (self._pending_landing is None and self._fall_velocity is None
+                                           and self._at_standing_height(sy, tolerance=.001)
+                                           and walked_flat_to(source, observed, mixed_surfaces=True))
+                            observed_here = (observed is not None and at_center(source, observed[0], observed[2])
+                                             and y == observed[1] and (self._ground_correction_tick is not None
+                                                                      or abs(y - wire_eye) <= wire_step))
                             if (not self._at_standing_height(sy) or self._observed_ground is False or not still
-                                    or observed is None or not at_center(source, x, z)
-                                    or not at_center(source, observed[0], observed[2]) or y != observed[1]
-                                    or (self._ground_correction_tick is None and abs(y - wire_eye) > wire_step)):
+                                    or not at_center(source, x, z) or not (observed_here or walked_here)):
                                 return abandon("unknown", "edge_unavailable")
                             if self._teleport_pending is not None or self._jump_was_pressed:
                                 await send_input(False, move_vector=(0.0, 0.0))
@@ -5728,10 +5744,10 @@ class Movement:
                                            and start_eye == self.position else None)
                             flat_walk_origin = (
                                 (self._tick, self._pose_generation, self.position)
-                                if (graph.allow_ladder or graph.allow_water) and start_eye == self.position
+                                if (graph.allow_ladder or graph.allow_water or graph.allow_lower_slab_lane)
+                                and start_eye == self.position
                                 and self._observed_ground is not False and self._pending_landing is None
-                                and self._fall_velocity is None and self._at_standing_height(current_y, tolerance=.001)
-                                and dry_cruise_stance(current) else None
+                                and self._fall_velocity is None and flat_walk_start(current) else None
                             )
                             planned_edit = plan.edits[0] if plan.edits else None
                             prefix = (plan.nodes if planned_edit is None else

@@ -3536,6 +3536,87 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                                  if f.client_tick > proof and max(abs(f.move.x), abs(f.move.y)) > .01)
                 self.assertEqual(direction - proof, first_drive_delay)
 
+    async def test_mixed_walk_enters_lower_slabs_without_an_approach_echo_and_continues_to_chest(self):
+        sleep = asyncio.sleep
+
+        async def yield_frame(delay):
+            await sleep(0 if delay == .05 else delay)
+
+        for dx, dz, start_carpet, teleport in ((1, 0, False, False), (0, -1, True, False), (1, 0, False, True)):
+            with self.subTest(direction=(dx, dz), start_carpet=start_carpet, teleport=teleport):
+                def cell(along, across, y=220):
+                    return 5 + along * dx - across * dz, y, 7 + along * dz + across * dx
+
+                approach = ((0, 0), (1, 0), (2, 0), (2, 1))
+                runout = ((6, 1), (7, 1), (8, 1), (8, 2), (8, 3))
+                route = approach + runout
+                chest = cell(8, 4)
+                goal = BlockInteractionGoal(chest, max_distance=1.4)
+                rules = NavigationRules(10, 0)
+                self.blocks._player_game_type = "SURVIVAL"
+                self.movement._gap_jump_allowed = lambda: True
+                for along in range(-1, 11):
+                    for across in range(-1, 6):
+                        for y in range(218, 223):
+                            block = self.AIR
+                            if y == 219 and (along, across) in route:
+                                block = 0x73C709FB if (along, across) == (1, 0) else self.STONE
+                            elif y == 219 and across == 1 and 3 <= along <= 5:
+                                block = 0x5ACCB052  # Lower stone-brick slab.
+                            elif y == 220 and ((along, across) == (7, 1) or start_carpet and (along, across) == (0, 0)):
+                                block = 1037929218  # Blue carpet.
+                            self.set_block(cell(along, across, y), block)
+                            self.set_block(cell(along, across, y), self.AIR, layer=1)
+                self.set_block(chest, 3162850062)
+                x, _, z = cell(0, 0)
+                self.set_position(x + .5, z + .5, y=221.62 + int(start_carpet) / 16, on_ground=True)
+                original_position = self.movement.position
+                self.stream.sent.clear()
+                self.assertEqual(self.bot.plan_navigation(goal, rules=rules).nodes, tuple(cell(*p) for p in route))
+                half_tick = exit_tick = None
+                bx, _, bz = cell(2, 1)
+                ex, _, ez = cell(6, 1)
+
+                def report():
+                    nonlocal half_tick, exit_tick
+                    frame = self.stream.sent[-1]
+                    tick = int(frame.client_tick)
+                    progress = (frame.pos.x - bx - .5) * dx + (frame.pos.z - bz - .5) * dz
+                    if half_tick is None and 1.9 <= progress < 3 and self.up in frame.input_data:
+                        self.assertIs(self.movement.position, original_position)
+                        half_tick = tick
+                        if teleport:
+                            self.set_position(bx + .5, bz + .5, y=221.62, teleport=True, on_ground=True)
+                        else:
+                            self.correct_position(frame.pos.x, 221.12, frame.pos.z, on_ground=True, tick=tick)
+                    elif (not teleport and half_tick is not None and exit_tick is None and abs(progress - 4) < .11
+                          and abs(frame.pos.y - 221.12) < .01 and not (frame.move.x or frame.move.y)):
+                        exit_tick = tick
+                        self.correct_position(ex + .5, 221.62, ez + .5, on_ground=True, tick=tick)
+
+                self.stream.on_send = report
+                try:
+                    with patch("endpilot.movement.asyncio.sleep", yield_frame):
+                        result = await self.bot.navigate(goal, rules=rules)
+                finally:
+                    self.stream.on_send = None
+                self.assertIsNotNone(half_tick)
+                if teleport:
+                    self.assertEqual((result.status, result.stand_position, result.matches), ("unreachable", None, ()))
+                    self.assertTrue(all(frame.client_tick <= half_tick for frame in self.moving_input()))
+                    continue
+                self.assertEqual((result.status, result.stand_position), ("reached", cell(8, 3)))
+                match, = result.matches
+                click = tuple(a + b for a, b in zip(match.position, match.click_pos))
+                ray = self.bot.raycast_block_towards(click, max_distance=goal.max_distance)
+                self.assertEqual((ray.status, ray.position, ray.face), ("hit", chest, match.face))
+                self.assertIsNotNone(exit_tick)
+                first_drive = next(frame for frame in self.moving_input() if frame.client_tick > exit_tick)
+                self.assertEqual(first_drive.client_tick, exit_tick + 1)
+                self.assertTrue(any(abs(frame.pos.y - (221.62 + 1 / 16)) < .001
+                                    for frame in self.moving_input() if frame.client_tick > exit_tick))
+                self.assert_released()
+
     async def test_lower_slab_lane_stops_after_contradictory_ground_report(self):
         result, half_tick, exit_tick = await self.run_lower_slab_lane("contradicted_half")
         self.assertIsNotNone(half_tick)
