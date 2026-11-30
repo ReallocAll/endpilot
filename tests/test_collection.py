@@ -331,7 +331,13 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
         self.assert_released()
 
     async def public_bot(self, *, tool_slot=1, clock=None, item_names=None):
-        self.enterContext((clock or ManualClock()).patch_scheduler())
+        if clock is None:
+            # Park connection ticks while navigation uses real elapsed time.
+            clock = ManualClock()
+            self.enterContext(patch("endpilot.client_clock.perf_counter_ns", lambda: clock.now_ns))
+            self.enterContext(patch("endpilot.client_clock.sleep", clock.sleep))
+        else:
+            self.enterContext(clock.patch_scheduler())
         bot = Bot("CollectionTest")
         session = JoinSession(self.packets, bot.identity, "127.0.0.1")
         session.player_id = session.player_unique_id = PLAYER
