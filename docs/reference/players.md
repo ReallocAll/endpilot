@@ -59,12 +59,12 @@ available. A scheduled external input source requires prediction.
 Prediction step waits count new steps again after resuming. Predicted landing
 events also pause.
 
-## Ride a saddled horse
+## Ride a saddled horse, donkey, or mule
 
 On protocol 2225, `await bot.set_horse_input("forward")` and
 `await bot.set_horse_input("backward")` hold a direction on scheduled input
-frames for the observed driver of a saddled, tamed adult horse. Use
-`await bot.set_horse_input(strafe="left")` for lateral movement or
+frames for the observed driver of a saddled, tamed adult horse, donkey, or
+mule. Use `await bot.set_horse_input(strafe="left")` for lateral movement or
 `await bot.set_horse_input("backward", strafe="right")` to combine both axes.
 The directions apply at full strength relative to the current view. Each call
 replaces both axes and leaves the view in place. `await bot.set_horse_input()`

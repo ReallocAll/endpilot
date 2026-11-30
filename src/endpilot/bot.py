@@ -4881,10 +4881,10 @@ class Bot:
         self, direction: Literal["forward", "backward"] | None = None, *,
         strafe: Literal["left", "right"] | None = None,
     ) -> None:
-        """Hold full-strength riding input for an observed saddled adult horse on protocol 2225.
+        """Hold full-strength riding input for an observed horse, donkey, or mule on protocol 2225.
 
-        The local player must occupy the driver's seat of a tamed ordinary
-        horse. Both axes are relative to the current view, which the call
+        The local player must occupy the driver's seat of a tamed, saddled
+        adult mount. Both axes are relative to the current view, which the call
         leaves in place. Each call replaces both axes. Omit both to release
         them while still mounted. Losing the seat or saddle discards both.
         The call sets future input. Observe the horse to confirm its motion.

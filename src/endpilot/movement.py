@@ -609,7 +609,8 @@ class Movement:
         if link is None or link.role != "RIDING" or link.vehicle_runtime_id is None:
             return None
         horse = self._entities.get(link.vehicle_runtime_id)
-        if horse is None or horse.entity_id != link.vehicle_entity_id or horse.actor_type != "minecraft:horse":
+        if (horse is None or horse.entity_id != link.vehicle_entity_id
+                or horse.actor_type not in ("minecraft:horse", "minecraft:donkey", "minecraft:mule")):
             return None
         metadata = self._entities.observed_entity_metadata(horse.runtime_id)
         flags = None if metadata is None else metadata.get(_ACTOR_FLAGS)
@@ -2134,7 +2135,9 @@ class Movement:
             horse = self._observed_driver_horse() if self.packets.protocol.number == 2225 else None
             if horse is None:
                 self._clear_horse_input()
-                raise RuntimeError("horse input requires an observed saddled adult horse driver seat")
+                raise RuntimeError(
+                    "horse input requires the observed driver seat of a saddled adult horse, donkey, or mule"
+                )
             if direction is None and strafe is None:
                 self._clear_horse_input()
                 return

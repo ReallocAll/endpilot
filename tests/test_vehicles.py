@@ -84,10 +84,10 @@ class VehicleTests(unittest.IsolatedAsyncioTestCase):
             b.DataItemEntry(id=0, payload=b.DataItemInt64Payload(value=flags)),
         ])
 
-    async def join_on_horse(self, role="RIDING", *, flags=("TAMED", "SADDLED")):
+    async def join_on_horse(self, role="RIDING", *, flags=("TAMED", "SADDLED"), species="horse"):
         b = self.binding
         await self.join(b.AddActorPacket(
-            entity_id=-4001, runtime_id=50, actor_type="minecraft:horse",
+            entity_id=-4001, runtime_id=50, actor_type=f"minecraft:{species}",
             pos=b.Vec3(x=4, y=80, z=7), data=self.horse_flags(*flags),
             links=[self.link(-4001, -2001, role)],
         ))
@@ -189,6 +189,48 @@ class VehicleTests(unittest.IsolatedAsyncioTestCase):
         await clock.wake_at(200)
         frame = self.sent(b.PlayerAuthInputPacket)[-1]
         self.assertEqual((frame.move.x, frame.move.y, frame.client_predicted_vehicle), (1, 0, -4002))
+
+    async def test_donkey_and_mule_use_the_same_driver_input_and_release(self):
+        b = self.binding
+        for species in ("donkey", "mule"):
+            with self.subTest(species=species):
+                clock = ManualClock()
+                with clock.patch_scheduler():
+                    await self.join_on_horse("PASSENGER", species=species)
+                    with self.assertRaisesRegex(RuntimeError, "driver seat"):
+                        await self.bot.set_horse_input("forward")
+                    await self.deliver(b.SetActorLinkPacket(link=self.link(-4001, -2001, "RIDING")))
+                    await self.bot.set_horse_input("forward", strafe="right")
+                    await clock.wake_at(50)
+                    self.assert_horse_frame(self.sent(b.PlayerAuthInputPacket)[-1], 1, strafe=-1)
+                    await self.bot.set_horse_input()
+                    await clock.wake_at(100)
+                    self.assert_horse_frame(self.sent(b.PlayerAuthInputPacket)[-1], 0)
+                    await self.bot.set_horse_input("backward")
+                    await self.bot.close()
+
+    async def test_rejoining_after_mounted_input_starts_neutral(self):
+        b = self.binding
+        clock = ManualClock()
+        with clock.patch_scheduler():
+            await self.join_on_horse(species="mule")
+            await self.bot.set_horse_input("forward")
+            await clock.wake_at(50)
+            self.assert_horse_frame(self.sent(b.PlayerAuthInputPacket)[-1], 1)
+            await self.bot.close()
+        clock = ManualClock()
+        with clock.patch_scheduler():
+            await self.join_on_horse(species="mule")
+            frames = len(self.sent(b.PlayerAuthInputPacket))
+            await clock.wake_at(50)
+            fresh, = self.sent(b.PlayerAuthInputPacket)[frames:]
+            self.assert_horse_frame(fresh, 0)
+            await self.bot.close()
+
+    async def test_unsupported_mount_cannot_use_horse_input(self):
+        await self.join_on_horse(species="llama")
+        with self.assertRaisesRegex(RuntimeError, "driver seat"):
+            await self.bot.set_horse_input("forward")
 
     async def test_boat_control_uses_scheduled_frames_and_server_vehicle_correction(self):
         clock = ManualClock()
