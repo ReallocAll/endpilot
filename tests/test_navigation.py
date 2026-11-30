@@ -5039,6 +5039,54 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.bot.position_observation, observation)
         self.assertIs(self.bot.position, observation.position)
 
+    async def test_gap_accepts_a_silent_walk_from_the_adopted_plan_to_the_launch_bank(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.addCleanup(self.stream.subscribe_raw(self.movement._on_packet))
+        for x in range(6, 11):
+            for z in range(4, 14):
+                for y in range(219, 224):
+                    cell = x, y, z
+                    supported = x == 8 and y == 219 and z in (6, 7, 9, 10, 11)
+                    self.set_block(cell, self.STONE if supported else self.AIR)
+                    self.set_block(cell, self.AIR, layer=1)
+        goal = FootGoal((8, 220, 11))
+        rules = NavigationRules(5, 0)
+        b = self.binding
+        impulse = self.stream.protocol.encode(b.SetActorMotionPacket(runtime_id=1, motion=b.Vec3(z=-0.2)))
+        approach_frames = None
+
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                self.stream.sent.clear()
+                self.set_position(8.5, 6.5, y=221.62001037597656, on_ground=True)
+                observation = self.bot.position_observation
+                plan = self.bot.plan_navigation(goal, rules=rules)
+                self.assertEqual(plan.nodes, tuple((8, 220, z) for z in (6, 7, 9, 10, 11)))
+                injected = []
+
+                def report_impulse():
+                    if len(self.stream.sent) == approach_frames:
+                        injected.append(self.stream.sent[-1])
+                        self.stream.observe(impulse)
+
+                self.stream.on_send = report_impulse if interrupted else None
+                result = await self.bot.navigate(goal, rules=rules, ticks=90)
+
+                self.assertIs(self.bot.position_observation, observation)
+                if interrupted:
+                    self.assertEqual((result.status, result.stand_position), ("unknown", None))
+                    self.assertEqual(self.jump_input(), [])
+                    last_approach, = injected
+                    self.assertAlmostEqual(last_approach.move.y, 0.0, places=6)
+                    self.assertAlmostEqual(last_approach.pos.z, 7.5, delta=0.05)
+                else:
+                    self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                    launch, = self.jump_input()
+                    approach_frames = self.stream.sent.index(launch)
+                    self.assertGreater(approach_frames, 0)
+                    self.assertAlmostEqual(launch.pos.z - launch.pos_delta.z, 7.5, delta=0.05)
+
     async def test_gap_last_silent_settle_frame_cannot_ignore_a_correction(self):
         flags = self.binding.PlayerAuthInputPacket.InputData
         for stale, status in ((False, "unreachable"), (True, "budget")):
@@ -5069,6 +5117,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNot(self.bot.position_observation, observation)
 
     async def test_gap_silent_landing_requires_no_external_motion_of_the_local_player(self):
+        self.addCleanup(self.stream.subscribe_raw(self.movement._on_packet))
         b = self.binding
         for actor, impulse, status in ((1, -0.20, "budget"), (2, -0.20, "reached"), (1, 0.0, "reached")):
             with self.subTest(actor=actor, impulse=impulse):
