@@ -335,8 +335,6 @@ minimum for the drop.
 Ladder descents support four to six rungs in the observed stone-backed layout.
 Set `vertical_radius` high enough to include the landing. For a direct six-rung
 descent, use `NavigationRules(vertical_radius=6)`.
-Still-water crossings are limited to supported pool layouts and require
-`NavigationRules(allow_swimming=True)`.
 On protocol 2225, ordinary same-level walking can pass through observed vanilla
 `minecraft:dandelion`, `minecraft:short_grass`, and `minecraft:wildflowers`
 in the primary feet layer.
@@ -369,3 +367,17 @@ walking steps. Missing terrain that could affect the route can yield `unknown`.
 The crossing requires grounded server corrections at slab height and then bank
 height, each matched to a submitted input. The bot releases movement input and
 settles on the far bank before resuming ordinary walking.
+
+`NavigationRules(allow_swimming=True)` permits straight crossings of verified
+source-water pools on protocol 2225. The pool must be four to six water columns
+long in the direction of travel, seven blocks wide, and three blocks deep.
+It needs a stone bottom and sides, level stone banks, clear space above the
+water, and a five-block dry runout on the far bank. The SDK checks for source
+water in the primary layer and air in the extra layer.
+Set `search_radius` to include that runout. Fully observed dry routes take
+priority. On five- and six-column crossings, the bot begins rising after a
+server correction confirms its swimming position near the far bank. On six
+columns it sends a level swimming input from that correction before rising.
+Dry walking resumes after a server correction confirms landing and newer
+swimming metadata confirms the bot has left swimming. The bot settles on the
+bank before taking another step.

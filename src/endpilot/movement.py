@@ -22,9 +22,9 @@ from .navigation import (
     NavigationPlan, NavigationResult, NavigationRules, Point,
     _GoalState, _LADDER_APPROACH, _LADDER_DECK_LENGTH, _LADDER_STRIDE, _STANDING_HEAD_HEIGHT,
     _StandingGraph,
-    _VisibilityBudgetExhausted, _VisibilityScanBudget, _WATER_DECK_LENGTH, _WATER_STRIDE, _aim_point,
+    _VisibilityBudgetExhausted, _VisibilityScanBudget, _WATER_DECK_LENGTH, _WATER_SHORT_SPAN, _aim_point,
     _block_face_cells, _is_gap_jump, _is_ladder_climb, _is_lower_slab_lane, _is_stone_ledge_drop,
-    _is_water_crossing, _ladder_descent_geometry, _require_goal, _resolve_goal, _runout, _singleton_goal,
+    _ladder_descent_geometry, _require_goal, _resolve_goal, _runout, _singleton_goal, _water_crossing_span,
 )
 from .player_state import PlayerState, movement_speed_attribute, swimming_metadata
 from .simulation import (
@@ -4517,12 +4517,16 @@ class Movement:
             nonlocal remaining, submitted, release_input, use_ground_velocity
             sx, sy, sz = source
             lx, _, lz = landing
-            dx, dz = (lx - sx) // _WATER_STRIDE, (lz - sz) // _WATER_STRIDE
+            span = abs(lx - sx) + abs(lz - sz)
+            dx, dz = (lx - sx) // span, (lz - sz) // span
             heading = math.degrees(math.atan2(-dx, dz))
             eye_y = sy + 1.62
             wire_eye = float(self.packets.protocol.binding.Vec3(y=eye_y).y)
             height_step = math.ldexp(1.0, math.frexp(wire_eye)[1] - 24)
-            lip_distance = _WATER_STRIDE - 0.5
+            lip_distance = span - 0.5
+            early_ascent = span > _WATER_SHORT_SPAN
+            needs_level_input = span == 8
+            aim_distance = 3.25 if needs_level_input else 3.0 if early_ascent else 0.35
             runout_end = lip_distance + _WATER_DECK_LENGTH - _PLAYER_HALF_WIDTH
             deck = frozenset((lx + dx * n, lz + dz * n) for n in range(_WATER_DECK_LENGTH))
             entry_tick = self._tick
@@ -4579,7 +4583,9 @@ class Movement:
                     return
                 observation = (tick, on_ground, position)
                 if tilt_tick is not None and tick >= tilt_tick and not on_ground:
-                    if dy > 0.05 and lip_distance - 0.36 <= along < lip_distance and y < eye_y - 0.05:
+                    if (dy > 0.05 and y < eye_y - 0.05
+                            and (observed_water(position) if early_ascent
+                                 else lip_distance - 0.36 <= along < lip_distance)):
                         rise_tick = tick
                     if (rise_tick is not None and tick > rise_tick and y >= eye_y - 0.05
                             and lip_distance - 0.21 <= along <= lip_distance + 1.5):
@@ -4610,10 +4616,25 @@ class Movement:
                             return outcome("budget")
                         observed = self.position
                         x, y, z = self._input_position
+                        walked_here = False
+                        if (observed is not None and water_walk_origin is not None and source != plan.nodes[0]
+                                and self._teleport_pending is None and self._pose_generation == water_walk_origin[1]):
+                            # Stock may leave the observed pose at the start of a dry approach
+                            # or confirm a later step with a grounded correction on that approach.
+                            approach = plan.nodes[:plan.nodes.index(source) + 1]
+                            ground = self._server_grounding
+                            confirmed = (ground is not None and ground[1] and observed is ground[2]
+                                         and self._ground_correction_tick == ground[0] >= water_walk_origin[0]
+                                         and walking_footprint(sy, observed[0], observed[2]).issubset(approach))
+                            walked_here = ((observed is water_walk_origin[2] or confirmed)
+                                           and all(map(dry_cruise_stance, approach))
+                                           and all(a[1] == b[1]
+                                                   and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
+                                                   for a, b in zip(approach, approach[1:])))
                         if (not self._standard_ground_motion(blocks) or not self._water_ready()
                                 or not self._at_standing_height(sy) or self._observed_ground is False
                                 or observed is None or not at_center(source, x, z)
-                                or not at_center(source, observed[0], observed[2])
+                                or (not walked_here and not at_center(source, observed[0], observed[2]))
                                 or max(abs(self._velocity[0]), abs(self._velocity[2])) >= _REST_SPEED
                                 or y != observed[1]
                                 or (self._ground_correction_tick is None and abs(y - wire_eye) > height_step)):
@@ -4641,8 +4662,16 @@ class Movement:
                             and self._swim_metadata_tick >= swim_tick):
                         confirmed_swim_tick = self._swim_metadata_tick
                         stage("wall")
+                    # Longer crossings start rising from a correction after swim input
+                    # and confirmed by the current pose. A six-column crossing first
+                    # commits a level input from that correction.
                     if (phase == "wall" and self._swimming is True and current is not None and not current[1]
-                            and observed_water(current[2]) and progress(current[2]) >= lip_distance - 0.35):
+                            and observed_water(current[2]) and progress(current[2]) >= lip_distance - aim_distance
+                            and (not early_ascent or (current[0] > swim_tick and current[0] >= confirmed_swim_tick
+                                                      and current[2] is self.position
+                                                      and self._observed_ground is False))
+                            and (not needs_level_input or (self._tick >= current[0] + 2
+                                                           and self._input_position is not current[2]))):
                         stage("rise")
                         tilt_tick = self._tick
                     if phase == "rise" and rim_tick is not None and rim_tick <= last_sent:
@@ -5328,6 +5357,13 @@ class Movement:
                             anchor = current
                             walk_origin = (self.position if self._observed_ground is True
                                            and start_eye == self.position else None)
+                            water_walk_origin = (
+                                (self._tick, self._pose_generation, self.position)
+                                if graph.allow_water and start_eye == self.position
+                                and self._observed_ground is not False and self._pending_landing is None
+                                and self._fall_velocity is None and self._at_standing_height(current_y, tolerance=.001)
+                                and dry_cruise_stance(current) else None
+                            )
                             route = deque(plan.nodes)
                             if foot_goal is not None and not legacy:
                                 update_flat_watch(plan.nodes)
@@ -5403,7 +5439,7 @@ class Movement:
                             transition = climb_ladder
                         elif _ladder_descent_geometry(anchor, route[0]) is not None:
                             transition = descend_ladder
-                        elif _is_water_crossing(anchor, route[0]):
+                        elif _water_crossing_span(anchor, route[0]) is not None:
                             transition = cross_water
                         elif _is_lower_slab_lane(anchor, route[0]):
                             transition = cross_lower_slab_lane

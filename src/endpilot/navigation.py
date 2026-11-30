@@ -23,7 +23,8 @@ _LADDER_STRIDE = _LADDER_APPROACH + 1
 _LADDER_DECK_LENGTH = 5
 _LADDER_DESCENT_HEIGHTS = range(4, 7)
 _LOWER_SLAB_STRIDES = (4, 3, 5)
-_WATER_STRIDE = 6
+_WATER_SHORT_SPAN = 6
+_WATER_SPANS = (_WATER_SHORT_SPAN, 7, 8)
 _WATER_DECK_LENGTH = 5
 
 
@@ -249,8 +250,9 @@ class NavigationRules:
     """Search bounds and budgets, with optional verified still-water crossings.
 
     max_expansions also sets a separate limit on entity visibility ray cells.
-    Fully observed dry routes take priority. Swimming currently supports the
-    calibrated orthogonal crossing of a four-column, three-block-deep pool.
+    Fully observed dry routes take priority. Swimming supports calibrated
+    orthogonal crossings of still-water pools four to six columns across and
+    three blocks deep.
     """
 
     search_radius: int = 8
@@ -552,9 +554,12 @@ def _is_lower_slab_lane(source: Cell, destination: Cell) -> bool:
     return destination[1] == source[1] and (dx == 0 or dz == 0) and dx + dz in _LOWER_SLAB_STRIDES
 
 
-def _is_water_crossing(source: Cell, landing: Cell) -> bool:
+def _water_crossing_span(source: Cell, landing: Cell) -> int | None:
     dx, dz = abs(landing[0] - source[0]), abs(landing[2] - source[2])
-    return landing[1] == source[1] and (dx, dz) in ((_WATER_STRIDE, 0), (0, _WATER_STRIDE))
+    span = dx + dz
+    if landing[1] == source[1] and (dx == 0 or dz == 0) and span in _WATER_SPANS:
+        return span
+    return None
 
 
 def _is_ladder_climb(source: Cell, landing: Cell) -> bool:
@@ -695,12 +700,12 @@ class _StandingGraph:
                 return False
             stances = (self.blocks._carpet_walk_stance(source), self.blocks._carpet_walk_stance(destination))
             return False if False in stances else True if all(stances) else None
-        if _is_water_crossing(source, destination):
+        if (span := _water_crossing_span(source, destination)) is not None:
             x, y, z = destination
-            dx, dz = (x - source[0]) // _WATER_STRIDE, (z - source[2]) // _WATER_STRIDE
+            dx, dz = (x - source[0]) // span, (z - source[2]) // span
             tail = _WATER_DECK_LENGTH - 1
             last = (x + dx * tail, y, z + dz * tail)
-            return self.blocks._still_water_crossing(source, dx, dz, _WATER_STRIDE, _WATER_DECK_LENGTH) if (
+            return self.blocks._still_water_crossing(source, dx, dz, span, _WATER_DECK_LENGTH) if (
                 self.allow_water and self.in_bounds(last)
             ) else False
         if _is_lower_slab_lane(source, destination):
@@ -871,7 +876,7 @@ class _StandingGraph:
             steps.append((-2, 3, max(3 * walk, walk + 2 * down)))
             steps.append((-1, 2, max(2 * walk, walk + down)))
         uncertain = stance is None
-        water_steps = (*steps, (0, _WATER_STRIDE, _WATER_STRIDE * walk))
+        water_steps = steps + [(0, span, span * walk) for span in _WATER_SPANS]
         destination = _singleton_goal(goal.goal)
         if isinstance(destination, FootGoal):
             goal_xz = (destination.position[0], destination.position[2])
