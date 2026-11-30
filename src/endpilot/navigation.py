@@ -15,7 +15,9 @@ from typing import Literal
 from .stair_motion import is_stair_ascent, stair_edge, tread_direct, tread_footing, tread_kind, tread_stance
 from .simulation import (
     PlayerSimulationControls, PlayerSimulationState, _JUMP_BOOST_PER_LEVEL, _JUMP_TAKEOFF_SPEED,
-    _PLAYER_HALF_WIDTH, _capture_terrain, _collision_pose, _feet_support, simulate_player_step,
+    _PLAYER_HALF_WIDTH, _OrdinaryEdge, _capture_terrain, _collision_pose, _feet_support, _ordinary_launch_pose,
+    _ordinary_step_edge,
+    simulate_player_step,
 )
 from .block_raycast import (
     BlockRaycastResult, OutlineObservation, _UNIT_BOX, _block_interaction_probe, _trace_blocks, _validate_distance,
@@ -1243,9 +1245,54 @@ class _StandingGraph:
             return lambda cell: min(metric(cell) - baseline for metric, baseline in alternatives)
         return goal.progress_distance if goal.progress_distance(self.origin) is not None else None
 
+    def ordinary_edge(self, source: Cell, destination: Cell, *, start=None):
+        dx = abs(destination[0] - source[0])
+        dz = abs(destination[2] - source[2])
+        dy = destination[1] - source[1]
+        if self.allow_gap and dy == 0 and (
+            _is_gap_jump(source, destination) or start is not None and max(dx, dz) == 1
+        ):
+            kind = "jump"
+        elif self.allow_short_descent and self.allow_vertical and dy == -1 and max(dx, dz) == 1:
+            kind = "drop"
+        else:
+            return False
+        unknown_gap = False
+        if kind == "jump" and _is_gap_jump(source, destination):
+            middle = tuple((a + b) // 2 for a, b in zip(source, destination, strict=True))
+            x, y, z = middle
+            # A supported column between the banks is not a gap. Its closed
+            # passage or other obstacle retains its own crossing contract.
+            floor = (x, y - 1, z)
+            support = self.blocks._stance_support(floor)
+            if support is True:
+                return False
+            boxes = self.blocks.observed_block_collision_boxes(floor)
+            low, high = .5 - _PLAYER_HALF_WIDTH, .5 + _PLAYER_HALF_WIDTH
+            if boxes is not None and any(
+                15 / 16 <= box[4] <= 1.0 and box[0] < high and box[3] > low
+                and box[2] < high and box[5] > low for box in boxes
+            ):
+                return False
+            unknown_gap = support is None or boxes is None
+        stance = self._level_stance(destination)
+        if stance is False:
+            return False
+        # Unknown terrain beyond the lip matters only if takeoff is possible.
+        launch = _ordinary_launch_pose(self.blocks, source, start)
+        if launch is False:
+            return False
+        if launch is None or stance is None or unknown_gap:
+            return None
+        edge = _ordinary_step_edge(self.blocks, destination, kind, launch)
+        if isinstance(edge, _OrdinaryEdge) or kind != "drop" or not self.allow_gap:
+            return edge
+        hop = _ordinary_step_edge(self.blocks, destination, "jump", launch)
+        return None if edge is None and hop is False else hop
+
     def edge(self, source: Cell, destination: Cell, *, check_descent_source: bool = True,
              bounded: bool = True, ascent_start: tuple[Point, tuple[float, float]] | None = None,
-             tread_origin: Point | None = None) -> bool | None:
+             tread_origin: Point | None = None, allow_ordinary: bool = True, ordinary_start=None) -> bool | None:
         if not self._min_y <= destination[1] <= self._max_y or (bounded and not self._in_horizontal_bounds(destination)):
             return False
         platform = self.ladder_platform_edge(source, destination)
@@ -1307,7 +1354,11 @@ class _StandingGraph:
             dx, dz = (destination[0] - source[0]) // span, (destination[2] - source[2]) // span
             return self.blocks._lower_slab_lane(source, dx, dz, span)
         if _is_gap_jump(source, destination):
-            return self.blocks._gap_jump(source, destination) if self.allow_gap else False
+            gap = self.blocks._gap_jump(source, destination) if self.allow_gap else False
+            if gap is True or not allow_ordinary:
+                return gap
+            ordinary = self.ordinary_edge(source, destination, start=ordinary_start)
+            return True if isinstance(ordinary, _OrdinaryEdge) else None if gap is None else ordinary
         if source[1] == destination[1]:
             return self._level_stance(destination)
         if not self.allow_vertical:
@@ -1325,6 +1376,17 @@ class _StandingGraph:
             return None if frames is None else bool(frames)
         if _ladder_descent_geometry(source, destination) is not None:
             return ladder
+        if source[1] - destination[1] == 1 and all(source[a] != destination[a] for a in (0, 2)):
+            ordinary = self.ordinary_edge(source, destination, start=ordinary_start) if allow_ordinary else False
+            return True if isinstance(ordinary, _OrdinaryEdge) else ordinary
+        descent = self._descent_edge(source, destination, bounded, check_descent_source)
+        if (descent is True or not allow_ordinary
+                or self.in_bounds(destination) and not self.in_bounds(_runout(source, destination))):
+            return descent
+        ordinary = self.ordinary_edge(source, destination, start=ordinary_start)
+        return True if isinstance(ordinary, _OrdinaryEdge) else None if descent is None else ordinary
+
+    def _descent_edge(self, source, destination, bounded, check_descent_source):
         buffer = _runout(source, destination)
         buffer_in_bounds = not bounded or self.in_bounds(buffer)
         if not buffer_in_bounds and not self.allow_short_descent:
@@ -1773,6 +1835,7 @@ class _StandingGraph:
         expired: Callable[[], bool] | None = None,
         start_eye: Point | None = None,
         entry_edge: Callable[[Cell], bool | None] | None = None,
+        ordinary_start=None,
         ascent_start: tuple[Point, tuple[float, float]] | None = None,
         start_visibility_standing: Callable[[], bool] | None = None,
         dry_flat_stance: Callable[[Cell], bool] | None = None,
@@ -1830,11 +1893,9 @@ class _StandingGraph:
                     return height
                 tread_origin = actual_feet[0], height, actual_feet[2]
             elif first and entry_edge is not None:
-                if source[1] != destination[1]:
-                    return False
                 return entry_edge(destination)
             return graph.edge(source, destination, bounded=bounded, ascent_start=ascent_start if first else None,
-                              tread_origin=tread_origin)
+                              tread_origin=tread_origin, ordinary_start=ordinary_start if first else None)
 
         def route_to(state, previous, *, using_states=False, edits_by_arrival=None, ranks=None):
             path = []
@@ -1917,6 +1978,11 @@ class _StandingGraph:
         entry_steps = tuple(steps)
         if self.allow_gap:
             steps.append((0, 2, 2 * walk))
+            entry_steps += ((0, 2, 2 * walk),)
+        diagonal_drop = ((-1, 1, down + walk),)
+        diagonal_entry_steps = ((0, 1, 2 * walk),) + diagonal_drop
+        directions = _ENTRY_STEPS if self.allow_short_descent else _HORIZONTAL_STEPS
+
         if self.allow_lower_slab_lane:
             steps.extend((0, span, span * walk) for span in _LOWER_SLAB_STRIDES)
         if self.allow_stone_ledge_drop:
@@ -2002,13 +2068,16 @@ class _StandingGraph:
             moves_per_direction = len(moves) + int(water) + 3 * max(0, self._ladder_max_y - self._ladder_min_y + 1)
 
             def neighbor_moves(graph, cell, dx, dz, entering):
-                if entering:
-                    x, y, z = cell
-                    candidates = ((0, 1, 2 * walk),) if dx and dz else entry_steps
-                    for dy, stride, cost in candidates:
-                        yield (x + stride * dx, y + dy, z + stride * dz), stride, cost
+                if dx and dz:
+                    candidates = diagonal_entry_steps if entering else diagonal_drop
+                elif entering:
+                    candidates = entry_steps
                 else:
                     yield from graph._moves_toward(cell, dx, dz, direction_moves(graph, cell, dx, dz), up, down)
+                    return
+                x, y, z = cell
+                for dy, stride, cost in candidates:
+                    yield (x + stride * dx, y + dy, z + stride * dz), stride, cost
 
             def lower_bound(cell):
                 if goal_xz is None:
@@ -2084,14 +2153,14 @@ class _StandingGraph:
                 # A previously proved exit may be used after an edit when the suffix is still viable.
                 can_handoff = (distance is not None and cell not in window_origins
                                and distance < min(proof_start_distance, proof_metric(origin)))
-                for i, (dx, dz) in enumerate(_ENTRY_STEPS if entering else _HORIZONTAL_STEPS):
+                for i, (dx, dz) in enumerate(_ENTRY_STEPS if entering else directions):
                     for j, (neighbor, stride, cost) in enumerate(neighbor_moves(graph, cell, dx, dz, entering)):
                         dy = neighbor[1] - y
                         if dy == 1 and (cell, neighbor) in used_ascents:
                             continue
                         next_state = (neighbor, edits, origin) if using_states else neighbor
                         candidate = rank.cost + cost
-                        can_edit_step = (not entering and allow_edits and can_edit and stride == 1
+                        can_edit_step = (not entering and not (dx and dz) and allow_edits and can_edit and stride == 1
                                          and (dy in (0, 1) or (dy == -1 and dig_enabled)))
                         can_open = not entering and neighbor in passage_positions
                         can_take_exit = can_handoff and graph._window_clips_edge(cell, neighbor, dx, dz)
@@ -2200,7 +2269,7 @@ class _StandingGraph:
                 graph = self._with_edits(edits, support) if using_states else self
                 first = state == initial
                 entering = entry_edge is not None and first
-                for dx, dz in _ENTRY_STEPS if entering else _HORIZONTAL_STEPS:
+                for dx, dz in _ENTRY_STEPS if entering else directions:
                     for neighbor, _, _ in neighbor_moves(graph, cell, dx, dz, entering):
                         dy = neighbor[1] - y
                         if (dy == 1 and (cell, neighbor) in used_ascents

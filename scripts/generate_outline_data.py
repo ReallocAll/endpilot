@@ -236,6 +236,9 @@ def collision_shape(row):
     elif name in _WOOL_CARPETS:
         if row["states"] != "{}" or row["collision_shapes"] != _WOOL_CARPET_COLLISION:
             raise ValueError(f"unexpected wool carpet state or collision geometry for {row['name']}")
+    elif name == "grass_path":
+        if row["states"] != "{}" or row["collision_shapes"] != [[0, 0, 0, 1, 0.9375, 1]]:
+            raise ValueError(f"unexpected grass path state or collision geometry for {row['name']}")
     elif name == "snow_layer":
         # The thinnest snow has a selection box but no player collision.
         height = parse_properties(row["states"])["height"][1]

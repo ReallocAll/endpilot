@@ -30,6 +30,7 @@ from endpilot.movement import Movement, _NavigationEditResources, _walking_segme
 from endpilot.navigation import _StandingGraph
 from endpilot.player_state import PlayerState
 from endpilot.protocol import Protocol, RawPacket
+from endpilot.stair_motion import tread_footing
 from endpilot.trading import Trading
 from test_block_state_lookup import state as vanilla_state_tag
 from test_scheduled_input import ManualClock
@@ -1390,17 +1391,19 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
 
     async def test_consecutive_oak_stair_descent_turns_only_on_the_lower_floor(self):
-        self.blocks._player_game_type = "SURVIVAL"
-        self.movement._gap_jump_allowed = lambda: True
-        self.prepare_multilevel((4, 100, 3), ((0, 99, 0), (1, 99, 0), (2, 100, 0),
-                                                 (3, 101, 0), (0, 99, 1)), 5)
-        self.set_block((1, 100, 0), 4172483059)
-        self.set_block((2, 101, 0), 4172483059)
         goal, rules = FootGoal((0, 100, 1)), NavigationRules(5, 2)
-        for eye in (101.62, 102.12, None):
+        for index, eye in enumerate((101.62, 102.12, None)):
             with self.subTest(eye=eye):
+                if index:
+                    await self.bot.close()
+                    await self.asyncSetUp()
+                self.blocks._player_game_type = "SURVIVAL"
+                self.movement._gap_jump_allowed = lambda: True
+                self.prepare_multilevel((4, 100, 3), ((0, 99, 0), (1, 99, 0), (2, 100, 0),
+                                                         (3, 101, 0), (0, 99, 1)), 5)
+                self.set_block((1, 100, 0), 4172483059)
+                self.set_block((2, 101, 0), 4172483059)
                 self.set_position(3.5, .5, y=103.62, on_ground=True)
-                self.stream.sent.clear()
                 landed = None
                 events = []
 
@@ -1412,24 +1415,26 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     if eye is not None and len(self.stream.sent) == 22:
                         landed = len(self.stream.sent)
                         self.correct_position(.12, eye, .5, on_ground=True, tick=f.client_tick)
+                        self.assertEqual(self.movement._last_correction_tick, f.client_tick)
 
                 self.stream.on_send = on_send
-                result = await self.bot.navigate(goal, rules=rules, on_event=lambda e: events.append(e.kind))
-                if eye is None:
-                    self.assertEqual(result.status, "unknown")
-                    self.assertNotIn("transition_completed", events)
-                    self.assertFalse(any(abs(f.move.y) > 1e-5 or abs(f.move.x) > 1e-5
-                                         for f in self.stream.sent[22:]))
-                    continue
-                self.assertIsNotNone(landed)
-                if eye == 101.62:
-                    self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
-                    self.assertIn("transition_completed", events)
+                result = await self.bot.navigate(goal, rules=rules,
+                                                 on_event=lambda e: events.append((len(self.stream.sent), e.kind)))
+                if eye is not None:
+                    self.assertIsNotNone(landed)
+                if eye == 102.12:
+                    self.assertEqual((result.status, result.stand_position), ("unknown", None))
+                    self.assertFalse(any(kind == "transition_completed" for at, kind in events if at >= landed))
+                    self.assertFalse(any(f.move.y or f.move.x for f in self.stream.sent[landed:]))
                 else:
-                    self.assertEqual(result.status, "unknown")
-                    self.assertNotIn("transition_completed", events)
-                    self.assertFalse(any(abs(f.move.y) > 1e-5 or abs(f.move.x) > 1e-5
-                                         for f in self.stream.sent[landed:]))
+                    self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                    if landed is None:
+                        self.assertTrue(any(kind == "transition_completed" for _, kind in events))
+                        self.assertAlmostEqual(self.stream.sent[-1].pos.y, 101.62, delta=.001)
+                    else:
+                        turned = [f for f in self.stream.sent[landed:] if (f.move.y or f.move.x) and f.pos_delta.z > .01]
+                        self.assertTrue(turned)
+                        self.assertTrue(all(abs(f.pos.y - 101.62) < .001 for f in turned))
 
     async def test_intermediate_stair_feedback_does_not_extend_limited_thrust(self):
         self.blocks._player_game_type = "SURVIVAL"
@@ -1439,26 +1444,27 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.set_block((1, 100, 0), 4172483059)
         self.set_block((2, 101, 0), 4172483059)
         self.set_position(3.39, .5, y=103.62, on_ground=True)
-        accepted = []
+        self.assertIs(tread_footing(self.blocks, (1.6, 100.5, .5)), False)
+        first_accepted = None
 
         def report_intermediate_position():
+            nonlocal first_accepted
             frame = self.stream.sent[-1]
-            # Keep supplying fresh non-landing corrections once low thrust has begun.
-            if 15 <= len(self.stream.sent) <= 24:
-                self.correct_position(1.6, 102.12, .5, on_ground=True, tick=frame.client_tick)
-                accepted.append(self.movement._last_correction_tick == frame.client_tick)
+            # Inject feedback once the approach reaches the intermediate tread.
+            if first_accepted is None and not (1 < frame.pos.x < 2 and abs(frame.pos.y - 102.62) < .001):
+                return
+            self.correct_position(1.6, 102.12, .5, on_ground=True, tick=frame.client_tick)
+            if first_accepted is None and self.movement._last_correction_tick == frame.client_tick:
+                first_accepted = len(self.stream.sent)
 
         self.stream.on_send = report_intermediate_position
         events = []
         result = await self.bot.navigate(FootGoal((0, 100, 1)), rules=NavigationRules(5, 2),
-                                         on_event=lambda event: events.append(event.kind))
-        self.assertEqual(accepted, [True] * 10)
-        self.assertEqual(result.status, "unknown")
-        self.assertNotIn("transition_completed", events)
-        phases = [i for i, f in enumerate(self.stream.sent) if .3 < f.move.y < .4]
-        self.assertEqual(phases, list(range(12, 17)))
-        self.assertFalse(any(abs(f.move.y) > 1e-5 or abs(f.move.x) > 1e-5
-                             for f in self.stream.sent[17:]))
+                                         on_event=lambda event: events.append((len(self.stream.sent), event.kind)))
+        self.assertIsNotNone(first_accepted)
+        self.assertEqual((result.status, result.stand_position), ("unknown", None))
+        self.assertFalse(any(kind == "transition_completed" for at, kind in events if at >= first_accepted))
+        self.assertFalse(any(f.move.x or f.move.y for f in self.stream.sent[first_accepted:]))
 
     async def test_dry_carpet_uses_raised_feet_on_entry_and_low_feet_on_exit(self):
         self.blocks._player_game_type = "SURVIVAL"
@@ -4197,6 +4203,17 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                          ("found", ((0, 100, 0), *expected_dry, upper), far + 9))
         denied = NavigationRules(search_radius=26, vertical_radius=8)
         self.assertNotEqual(self.bot.plan_navigation(goal, rules=denied).status, "found")
+
+        # Start over an unsupported cell, with only the west side of the
+        # actual footprint on a block. A diagonal hop joins the same route.
+        for y in (99, 100):
+            self.set_block((-1, y, 0), self.AIR)
+        self.set_block((-2, 99, -1), self.STONE)
+        self.set_position(-1., -.01, on_ground=True)
+        offset = self.bot.plan_navigation(goal, rules=allowed)
+        self.assertEqual((offset.status, offset.nodes, offset.cost),
+                         ("found", ((-1, 100, -1), *plan.nodes), plan.cost + 2))
+        self.assertNotEqual(self.bot.plan_navigation(goal, rules=denied).status, "found")
         self.assertEqual(self.stream.sent, [])
 
     async def replay_wading_shelf(self, *, confirm_lip=True, contradict_jump=False, dry_step=False, confirm_dry=True):
@@ -6234,6 +6251,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
         self.set_block(bank, grass)
         self.set_block((7, 219, 7), 0xF305ADB3)  # The upper half no longer forms a uniform lower slab lane.
+        for x in (5, 6, 7):
+            self.set_block((x, 222, 7), self.STONE)
+            self.set_block((x, 222, 7), self.AIR, layer=1)
         self.assertIs(self.blocks._lower_slab_lane(source, 1, 0, 3), False)
         with self.time_navigation():
             result = await self.bot.navigate(goal, rules=rules)
@@ -7144,6 +7164,213 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(walked.nodes, ((0, 100, 0), (1, 100, 0), (2, 100, 0)))
         self.assertEqual(walked.cost, Fraction(5))
         self.assertEqual(self.stream.sent, [])
+
+    def prepare_ordinary_corner_jump(self):
+        self.prepare_gap()
+        self.set_block((0, 99, 0), self.AIR)
+        self.set_block((2, 99, 0), self.AIR)
+        self.set_block((-1, 99, 0), self.STONE)
+        self.set_block((1, 99, -1), self.STONE)
+        self.set_position(0., 0., on_ground=True)
+        return FootGoal((1, 100, -1)), NavigationRules(search_radius=2, vertical_radius=0)
+
+    async def test_ordinary_jump_starts_from_supported_corner_feet(self):
+        goal, rules = self.prepare_ordinary_corner_jump()
+        read = self.blocks.observed_block
+
+        def missing_layer(cell, *, layer=0):
+            return None if cell == (0, 102, 0) and layer == 1 else read(cell, layer=layer)
+
+        with patch.object(self.blocks, "observed_block", missing_layer):
+            unknown = await self.bot.navigate(goal, rules=rules)
+        self.assertEqual((unknown.status, unknown.frames), ("unknown", 0))
+        self.assertEqual(self.stream.sent, [])
+
+        self.set_position(0., 0., on_ground=False)
+        airborne = await self.bot.navigate(goal, rules=rules)
+        self.assertEqual((airborne.status, airborne.frames), ("unreachable", 0))
+        self.assertEqual(self.stream.sent, [])
+
+        self.set_position(0., 0., on_ground=True)
+        result = await self.bot.navigate(goal, rules=rules)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        jumps = [frame for frame in self.stream.sent
+                 if self.binding.PlayerAuthInputPacket.InputData.START_JUMPING in frame.input_data]
+        self.assertEqual(len(jumps), 1)
+        self.assert_released()
+
+    async def test_ordinary_jump_continues_after_an_unrelated_block_update(self):
+        goal, rules = self.prepare_ordinary_corner_jump()
+
+        def update():
+            if len(self.stream.sent) == 6:
+                self.set_block((40, 101, 40), self.STONE)
+
+        self.stream.on_send = update
+        result = await self.bot.navigate(goal, rules=rules)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertEqual(self.bot.movement_state.velocity, (0., 0., 0.))
+        self.assertFalse(self.bot.movement_state.moving)
+
+    async def test_ordinary_jump_releases_without_entering_a_new_wall(self):
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                self.stream.sent.clear()
+                goal, rules = self.prepare_ordinary_corner_jump()
+                wall = asyncio.Event()
+
+                def update():
+                    if len(self.stream.sent) == 6:
+                        self.set_block((1, 101, -1), self.STONE)
+                        wall.set()
+
+                self.stream.on_send = update
+                task = asyncio.create_task(self.bot.navigate(goal, rules=rules))
+                await asyncio.wait_for(wall.wait(), 3)
+                if cancel:
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                else:
+                    result = await task
+                    self.assertEqual((result.status, result.reason), ("unknown", "input_release_unconfirmed"))
+                self.assertEqual(list(self.stream.sent[-1].input_data), [])
+                self.assertTrue(self.stream.sent[6:])
+                self.assertTrue(all(frame.pos.x <= .70001 for frame in self.stream.sent[6:]))
+                self.assertTrue(all(frame.move.x == frame.move.y == 0 for frame in self.stream.sent[6:]))
+                self.assertGreater(abs(self.bot.movement_state.velocity[0]), .05)
+                self.assertTrue(self.bot.movement_state.moving)
+                self.correct_position(1.5, 101.62, -.5, on_ground=True, tick=self.movement._tick - 1)
+                self.set_block((1, 101, -1), self.AIR)
+
+    async def test_ordinary_jump_stops_against_new_geometry_on_supported_ground(self):
+        goal, rules = self.prepare_ordinary_corner_jump()
+        changed = asyncio.Event()
+
+        def update():
+            if len(self.stream.sent) == 6:
+                self.set_block((1, 101, -1), self.STONE)
+                self.set_block((0, 99, -1), self.STONE)
+                changed.set()
+
+        self.stream.on_send = update
+        task = asyncio.create_task(self.bot.navigate(goal, rules=rules))
+        await asyncio.wait_for(changed.wait(), 3)
+        await self.bot.stop_moving()
+        result = await task
+        self.assertEqual((result.status, result.reason), ("stopped", None))
+        release = self.stream.sent[6:]
+        self.assertGreater(len(release), 2)
+        self.assertTrue(all(frame.move.x == frame.move.y == 0 for frame in release))
+        self.assertTrue(all(abs(frame.pos.x - .70) < 1e-5 for frame in release))
+        self.assertTrue(all(frame.pos_delta.x == 0 for frame in release[1:]))
+        self.assertAlmostEqual(release[-1].pos.y - 1.62, 100., delta=1e-5)
+        self.assertEqual(self.bot.movement_state.velocity, (0., 0., 0.))
+        self.assertFalse(self.bot.movement_state.moving)
+
+    async def test_ordinary_jump_releases_input_when_its_first_send_is_cancelled(self):
+        goal, rules = self.prepare_ordinary_corner_jump()
+        sent = asyncio.Event()
+        send = self.stream.send
+
+        async def stalled(packet, *, _before_send=None):
+            await send(packet, _before_send=_before_send)
+            if len(self.stream.sent) == 1:
+                sent.set()
+                await asyncio.Future()
+
+        with patch.object(self.stream, "send", stalled):
+            task = asyncio.create_task(self.bot.navigate(goal, rules=rules))
+            await asyncio.wait_for(sent.wait(), 3)
+            self.assertGreater(self.stream.sent[0].pos.x, 0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(len(self.stream.sent), 2)
+        release = self.stream.sent[-1]
+        self.assertEqual((release.move.x, release.move.y), (0., 0.))
+        self.assertEqual((release.pos_delta.x, release.pos_delta.y, release.pos_delta.z), (0., 0., 0.))
+        self.assertEqual(self.bot.movement_state.velocity, (0., 0., 0.))
+        self.assertTrue(self.bot.movement_state.moving)
+
+    async def test_ordinary_drop_replans_from_the_actual_landing(self):
+        self.prepare_gap()
+        self.set_block((2, 99, 0), self.AIR)
+        for x in range(-2, 5):
+            for z in range(-2, 3):
+                support = (x, z) in {(1, 0), (1, 1), (1, 2)}
+                self.set_block((x, 98, z), self.STONE if support else self.AIR)
+                self.set_block((x, 98, z), self.AIR, layer=1)
+        goal = FootGoal((1, 99, 2))
+        rules = NavigationRules(search_radius=4, vertical_radius=2)
+        events = []
+        result = await self.bot.navigate(goal, rules=rules, on_event=events.append)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertTrue(any(event.kind == "transition_completed" for event in events))
+        self.assertTrue(any(event.kind == "plan" and event.adopted and event.plan.start[1] == 99 for event in events))
+        self.assertTrue(any(frame.pos_delta.y < -.05 for frame in self.stream.sent))
+        self.assertEqual(self.bot.movement_state.velocity, (0., 0., 0.))
+
+    async def test_ordinary_drop_without_ground_receipt_replans_to_known_cardinal_descent(self):
+        start, ledge, lower, goal = (-1, 100, 0), (0, 100, 0), (1, 99, 0), FootGoal((1, 99, 1))
+        self.prepare_gap()
+        self.set_block((-1, 99, 0), self.STONE)
+        self.set_block((2, 99, 0), self.AIR)
+        for x in range(-2, 5):
+            for z in range(-2, 3):
+                support = (x, z) in {(1, 0), (2, 0), (1, 1)}
+                self.set_block((x, 98, z), self.STONE if support else self.AIR)
+                self.set_block((x, 98, z), self.AIR, layer=1)
+        b = self.binding
+        self.movement._on_packet(self.stream.protocol.encode(b.RespawnPacket(
+            pos=b.Vec3(x=-.5, y=101.62, z=.5), state=b.PlayerRespawnState.READY_TO_SPAWN, runtime_id=1,
+        )))
+        rules = NavigationRules(search_radius=4, vertical_radius=2)
+        plan = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((plan.status, plan.nodes), ("found", (start, ledge, goal.position)))
+        events = []
+        landing_tick = None
+
+        def confirm_cardinal_landing():
+            nonlocal landing_tick
+            frame = self.stream.sent[-1]
+            if landing_tick is None and frame.pos.x > 1.28:
+                self.assertIsNone(self.movement._observed_ground)
+                self.assertAlmostEqual(frame.pos.z, .5, delta=.005)
+                landing_tick = frame.client_tick
+                self.correct_position(1.5, 100.62, .5, on_ground=True, tick=landing_tick)
+
+        self.stream.on_send = confirm_cardinal_landing
+        result = await self.bot.navigate(goal, rules=rules, on_event=events.append)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertIsNotNone(landing_tick)
+        adopted = [e.plan.nodes for e in events if e.kind == "plan" and e.adopted]
+        self.assertIn((ledge, lower, goal.position), adopted)
+        self.assertTrue(any(f.client_tick > landing_tick and f.pos_delta.z > .01 for f in self.stream.sent))
+
+    async def test_ordinary_jump_without_ground_receipt_stays_unknown(self):
+        goal, rules = self.prepare_ordinary_corner_jump()
+        b = self.binding
+        self.movement._on_packet(self.stream.protocol.encode(b.RespawnPacket(
+            pos=b.Vec3(x=0., y=101.62, z=0.), state=b.PlayerRespawnState.READY_TO_SPAWN, runtime_id=1,
+        )))
+        self.assertIsNone(self.movement._observed_ground)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unknown")
+        result = await self.bot.navigate(goal, rules=rules)
+        self.assertEqual((result.status, result.frames), ("unknown", 0))
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_ordinary_drop_waits_for_a_teleport_to_establish_grounded_departure(self):
+        self.prepare_gap()
+        self.set_block((2, 99, 0), self.AIR)
+        self.set_block((1, 98, 1), self.STONE)
+        self.set_block((1, 98, 1), self.AIR, layer=1)
+        goal = FootGoal((1, 99, 1))
+        rules = NavigationRules(search_radius=2, vertical_radius=1)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "found")
+        self.set_position(.5, .5, teleport=True)
+        result = await self.bot.navigate(goal, rules=rules)
+        self.assertEqual((result.status, result.frames, self.stream.sent), ("unknown", 0, []))
 
     async def test_gap_known_blockers_and_unknown_clearance_emit_no_input(self):
         rules = NavigationRules(search_radius=2, vertical_radius=0)
@@ -8244,26 +8471,28 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.stream.sent, [])
 
     async def test_bounded_descent_stops_before_a_grass_path_runout(self):
-        self.blocks._player_game_type = "SURVIVAL"
-        self.movement._gap_jump_allowed = lambda: True
-        source, landing = (0, 100, 0), (1, 99, 0)
+        landing = (1, 99, 0)
         goal = FootGoal(landing)
         rules = NavigationRules(search_radius=2, vertical_radius=1)
         grass = lookup_vanilla_block_state(vanilla_state_tag("minecraft:grass_block", {}))[1]
-        for ceiling, overlay, status in (
+        for index, (ceiling, overlay, status) in enumerate((
             (self.AIR, self.AIR, "reached"),
             (self.STONE, self.AIR, "unreachable"),
-            (self.AIR, 0xFFFFFFFE, "unknown"),
-        ):
+            (self.AIR, 0xFFFFFFFE, "reached"),
+        )):
             with self.subTest(ceiling=ceiling, overlay=overlay):
+                if index:
+                    await self.bot.close()
+                    await self.asyncSetUp()
+                self.blocks._player_game_type = "SURVIVAL"
+                self.movement._gap_jump_allowed = lambda: True
                 self.prepare_descent()
                 self.set_block((0, 99, 0), grass)
                 self.set_block((1, 98, 0), grass)
                 self.set_block((2, 98, 0), 0x73C709FB)
-                self.set_block((2, 101, 0), ceiling)
+                self.set_block((1, 100, 0), ceiling)
                 self.set_block((2, 98, 0), overlay, layer=1)
-                self.set_position(.5, .5, on_ground=True, teleport=True)
-                self.stream.sent.clear()
+                self.set_position(.5, .5, on_ground=True)
                 reported = False
 
                 def report_landing():
@@ -8277,34 +8506,45 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 result = await self.bot.navigate(goal, rules=rules, ticks=45)
                 self.assertEqual(result.status, status)
                 if status == "reached":
-                    self.assertTrue(reported)
-                    self.assertLess(max(frame.pos.x for frame in self.stream.sent), 1.70)
+                    self.assertEqual(result.stand_position, landing)
+                    self.assertAlmostEqual(self.bot.movement_state.feet_position[1], 99., delta=.001)
+                    self.assertLess(max(frame.pos.x + .3 for frame in self.stream.sent), 2.)
+                    self.assert_released()
                 else:
                     self.assertEqual(self.stream.sent, [])
                 self.stream.on_send = None
 
     async def test_descent_accepts_only_the_observed_lower_grass_path_landing(self):
-        self.blocks._player_game_type = "SURVIVAL"
-        self.movement._gap_jump_allowed = lambda: True
-        source, landing = (0, 100, 0), (1, 99, 0)
+        landing = (1, 99, 0)
         goal = FootGoal(landing)
         rules = NavigationRules(search_radius=2, vertical_radius=1)
         grass = lookup_vanilla_block_state(vanilla_state_tag("minecraft:grass_block", {}))[1]
-        for ground_y, head, overlay, status in (
+        for index, (ground_y, head, overlay, status) in enumerate((
             (100.62 - 1 / 16, self.AIR, self.AIR, "reached"),
             (100.62, self.AIR, self.AIR, "budget"),
             (None, self.STONE, self.AIR, "unreachable"),
             (None, self.AIR, 0xFFFFFFFE, "unknown"),
-        ):
+        )):
             with self.subTest(ground_y=ground_y, head=head, overlay=overlay):
+                if index:
+                    await self.bot.close()
+                    await self.asyncSetUp()
+                self.blocks._player_game_type = "SURVIVAL"
+                self.movement._gap_jump_allowed = lambda: True
                 self.prepare_descent()
                 self.set_block((0, 99, 0), grass)
                 self.set_block((1, 98, 0), 0x73C709FB)
                 self.set_block((2, 98, 0), grass)
                 self.set_block((1, 101, 0), head)
                 self.set_block((1, 98, 0), overlay, layer=1)
-                self.set_position(.5, .5, on_ground=True, teleport=True)
-                self.stream.sent.clear()
+                if head == self.STONE:
+                    # Include the jump apex when the ledge's upper face is blocked.
+                    for x in range(-3, 4):
+                        for z in range(-3, 4):
+                            for y in (103, 104):
+                                self.set_block((x, y, z), self.AIR)
+                                self.set_block((x, y, z), self.AIR, layer=1)
+                self.set_position(.5, .5, on_ground=True)
                 reported = False
 
                 def report_landing():
@@ -8359,7 +8599,8 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.prepare_descent()
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
-        source, landing, goal = (0, 100, 0), (1, 99, 0), (1, 99, 1)
+        source, goal = (0, 100, 0), FootGoal((1, 99, 1))
+        rules = NavigationRules(3, 2)
         for cell in ((0, 99, 0), (1, 98, 0)):
             self.set_block(cell, 3727763636)  # grass block
         self.set_block((1, 98, 1), self.STONE)
@@ -8370,15 +8611,29 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         for floor in (self.STONE, 2186211206):  # stone or dirt under masonry
             with self.subTest(floor=floor):
                 self.set_block((2, 98, 0), floor)
-                plan = self.bot.plan_navigation(FootGoal(goal), rules=NavigationRules(3, 2))
-                self.assertEqual((plan.status, plan.nodes), ("found", (source, landing, goal)))
-                self.assertEqual(self.stream.sent, [])
+                self.set_position(.5, .5, on_ground=True)
+                plan = self.bot.plan_navigation(goal, rules=rules)
+                self.assertEqual((plan.status, plan.start, plan.endpoint), ("found", source, goal.position))
+                self.stream.sent.clear()
+                result = await self.bot.navigate(goal, rules=rules)
+                self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                self.assertTrue(any(f.pos_delta.y < -.01 for f in self.stream.sent))
+                self.assertLess(max(f.pos.x + .3 for f in self.stream.sent), 2.)
+                self.assertAlmostEqual(self.bot.movement_state.feet_position[1], 99., delta=.001)
+                self.assertEqual(self.bot.movement_state.velocity, (0., 0., 0.))
+                self.assert_released()
+
+        self.set_position(.5, .5, on_ground=True)
+        self.set_block(goal.position, self.STONE)
+        self.stream.sent.clear()
+        blocked = await self.bot.navigate(goal, rules=rules)
+        self.assertEqual((blocked.status, blocked.frames, self.stream.sent), ("unreachable", 0, []))
 
     async def test_composed_axis_goal_descends_then_turns(self):
         self.prepare_descent()
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
-        source, landing, destination = (0, 100, 0), (1, 99, 0), (1, 99, 1)
+        source, destination = (0, 100, 0), (1, 99, 1)
         for cell in ((0, 99, 0), (1, 98, 0)):
             self.set_block(cell, 3727763636)  # grass block
         self.set_block((1, 98, 1), self.STONE)
@@ -8388,23 +8643,15 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         goal = AllGoal((XZGoal((destination[0], destination[2])), YGoal(destination[1])))
         rules = NavigationRules(3, 2)
         plan = self.bot.plan_navigation(goal, rules=rules)
-        self.assertEqual((plan.status, plan.nodes), ("found", (source, landing, destination)))
+        self.assertEqual((plan.status, plan.start, plan.endpoint), ("found", source, destination))
         self.assertIs(plan.goal, goal)
 
-        grounded = False
-
-        def settle_landing():
-            nonlocal grounded
-            frame = self.stream.sent[-1]
-            if not grounded and frame.pos.x > 1.31 and frame.move.x == frame.move.y == 0:
-                grounded = True
-                self.correct_position(1.40, 100.62, 0.5, on_ground=True, tick=frame.client_tick)
-
-        self.stream.on_send = settle_landing
         events = []
         result = await self.bot.navigate(goal, rules=rules, on_event=events.append)
-        self.assertTrue(grounded)
         self.assertEqual((result.status, result.stand_position), ("reached", destination))
+        self.assertTrue(any(f.pos_delta.y < -.01 for f in self.stream.sent))
+        self.assertLess(max(f.pos.x + .3 for f in self.stream.sent), 2.)
+        self.assertAlmostEqual(self.bot.movement_state.feet_position[1], 99., delta=.001)
         self.assertTrue(any(event.kind == "transition_completed" for event in events))
         self.assertTrue(all(event.goal is goal for event in events))
         self.assert_released()
@@ -8666,6 +8913,91 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         await self.bot.navigate(goal, rules=rules, ticks=4)
         self.assertTrue(any(frame.move.y > 0 and frame.pos.x > 1.5 for frame in self.stream.sent[sent_before_walk:]))
         self.assertIs(self.bot.movement_state.on_ground, False)
+
+    async def test_ordinary_drop_can_leave_a_previously_committed_descent_landing(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        _, _, source = await self.settle_near_floor_descent_correction()
+        goal, rules = FootGoal((2, 98, 1)), NavigationRules(search_radius=3, vertical_radius=2)
+        for x in range(-1, 5):
+            for z in range(-2, 3):
+                self.set_block((x, 97, z), self.STONE if (x, z) == (2, 1) else self.AIR)
+                self.set_block((x, 97, z), self.AIR, layer=1)
+        plan = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((plan.status, plan.nodes), ("found", (source, goal.position)))
+        sent_before = len(self.stream.sent)
+
+        def confirm_landing(event):
+            if event.kind == "transition_completed":
+                f = self.stream.sent[-1]
+                self.assertAlmostEqual(f.pos.y - 1.62, 98., delta=.001)
+                self.correct_position(f.pos.x, f.pos.y, f.pos.z, on_ground=True, tick=f.client_tick)
+
+        result = await self.bot.navigate(goal, rules=rules, on_event=confirm_landing)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        first = next(f for f in self.stream.sent[sent_before:] if f.move.y or f.move.x)
+        self.assertGreater(first.pos_delta.x, .01)
+        self.assertGreater(first.pos_delta.z, .01)
+
+    async def test_cardinal_descent_rechecks_the_previous_committed_landing_before_launch(self):
+        for index, change in enumerate((None, "support", "airborne", "impulse")):
+            with self.subTest(change=change):
+                if index:
+                    await self.bot.close()
+                    await self.asyncSetUp()
+                self.blocks._player_game_type = "SURVIVAL"
+                self.movement._gap_jump_allowed = lambda: True
+                _, _, source = await self.settle_near_floor_descent_correction()
+                landing, goal = (1, 98, 1), FootGoal((1, 98, 2))
+                rules = NavigationRules(search_radius=3, vertical_radius=2)
+                for column in (landing, goal.position):
+                    floor = (column[0], column[1] - 1, column[2])
+                    self.set_block(floor, self.STONE)
+                    self.set_block(floor, self.AIR, layer=1)
+                plan = self.bot.plan_navigation(goal, rules=rules)
+                self.assertEqual((plan.status, plan.nodes), ("found", (source, landing, goal.position)))
+                sent_before = len(self.stream.sent)
+                adopted, fall_tick = False, None
+
+                def invalidate_previous_landing(event):
+                    nonlocal adopted
+                    if event.kind != "plan" or not event.adopted or adopted:
+                        return
+                    adopted = True
+                    if change == "support":
+                        self.set_block((1, 98, 0), self.AIR)
+                    if change == "airborne":
+                        f = self.stream.sent[-1]
+                        self.correct_position(f.pos.x, f.pos.y, f.pos.z, on_ground=False,
+                                              tick=f.client_tick, delta=(0., .2, 0.))
+                        self.assertEqual(self.movement._last_correction_tick, f.client_tick)
+                    if change == "impulse":
+                        b = self.binding
+                        self.movement._on_packet(self.stream.protocol.encode(b.SetActorMotionPacket(
+                            runtime_id=1, motion=b.Vec3(y=.2),
+                        )))
+
+                def confirm_second_fall():
+                    nonlocal fall_tick
+                    f = self.stream.sent[-1]
+                    if fall_tick is None and f.pos.z > 1.3:
+                        fall_tick = f.client_tick
+                        self.correct_position(1.5, 99.709335, 1.5, on_ground=False, tick=f.client_tick,
+                                              delta=(0., -.08, 0.))
+
+                self.stream.on_send = confirm_second_fall
+                result = await self.bot.navigate(goal, rules=rules, on_event=invalidate_previous_landing)
+                self.assertTrue(adopted)
+                self.assertIs(self.bot.movement_state.on_ground, False)
+                driven = [f for f in self.stream.sent[sent_before:] if f.move.x or f.move.y]
+                if change is None:
+                    self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                    self.assertIsNotNone(fall_tick)
+                    self.assertTrue(driven)
+                    self.assertTrue(all(abs(f.pos.x - 1.5) < .001 for f in driven))
+                else:
+                    self.assertIn(result.status, ("unknown", "unreachable"))
+                    self.assertEqual((result.stand_position, driven), (None, []))
 
     async def test_near_floor_descent_correction_after_an_airborne_lip_report(self):
         await self.settle_near_floor_descent_correction(lip_report=True)

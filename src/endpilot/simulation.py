@@ -1,6 +1,6 @@
 """Pure, bounded local prediction for ordinary dry movement."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import product
 import math
 from typing import Literal, TYPE_CHECKING
@@ -84,14 +84,16 @@ class _Terrain:
     origin: tuple[int, int, int]
     half_width: float
     height: float
-    cells: tuple[_Cell | None, ...]
+    cells: tuple[_Cell | Literal[False] | None, ...]
 
     def body(self, feet: tuple[float, float, float]) -> _Box:
         x, y, z = feet
         w = self.half_width
         return x - w, y, z - w, x + w, y + self.height, z + w
 
-    def boxes(self, body: _Box, delta: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> tuple[tuple[_Box, bool], ...] | None:
+    def boxes(
+        self, body: _Box, delta: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    ) -> tuple[tuple[_Box, bool], ...] | Literal[False] | None:
         # The collision catalog reaches half a block above and 1/16 below a cell.
         # Include that span when checking for cells with unresolved geometry.
         dx, dy, dz = delta
@@ -109,8 +111,8 @@ class _Terrain:
         boxes = []
         for x, y, z in product(columns, layers, rows):
             cell = self.cells[(x * _CAPTURE_HEIGHT + y) * _CAPTURE_WIDTH + z]
-            if cell is None:
-                return None
+            if cell is None or cell is False:
+                return cell
             shapes, ordinary = cell
             boxes.extend((shape, ordinary) for shape in shapes)
         return tuple(boxes)
@@ -164,7 +166,7 @@ def _feet_support(
 def _collision_pose(terrain: _Terrain, feet: tuple[float, float, float]) -> tuple[float, float, float] | None:
     body = terrain.body(feet)
     boxes = terrain.boxes(body)
-    if boxes is None:
+    if boxes is None or boxes is False:
         return None
     for box, _ in boxes:
         if not all(_overlap(body, box, axis) for axis in range(3)):
@@ -183,9 +185,21 @@ def _collision_pose(terrain: _Terrain, feet: tuple[float, float, float]) -> tupl
             body = terrain.body(feet)
             break
     boxes = terrain.boxes(body)
-    if boxes is None or any(all(_overlap(body, box, a) for a in range(3)) for box, _ in boxes):
+    if boxes is None or boxes is False or any(all(_overlap(body, box, a) for a in range(3)) for box, _ in boxes):
         return None
     return feet
+
+
+def _clip_step(terrain: _Terrain, body: _Box, delta: tuple[float, float, float]):
+    boxes = terrain.boxes(body, delta)
+    if boxes is None or boxes is False:
+        return boxes
+    dx, dy, dz = delta
+    dy = _clip(body, boxes, 1, dy)
+    slide = _slide(_offset(body, 1, dy), boxes, dx, dz)
+    if slide is None:
+        return False
+    return (slide[0], dy, slide[1]), boxes
 
 
 def _clip_ladder_step(terrain: _Terrain, feet: tuple[float, float, float],
@@ -193,16 +207,11 @@ def _clip_ladder_step(terrain: _Terrain, feet: tuple[float, float, float],
     feet = _collision_pose(terrain, feet)
     if feet is None:
         return None
-    body = terrain.body(feet)
-    boxes = terrain.boxes(body, delta)
-    if boxes is None:
+    clipped = _clip_step(terrain, terrain.body(feet), delta)
+    if clipped is None or clipped is False:
         return None
-    dx, dy, dz = delta
-    dy = _clip(body, boxes, 1, dy)
-    slide = _slide(_offset(body, 1, dy), boxes, dx, dz)
-    if slide is None:
-        return None
-    return feet[0] + slide[0], feet[1] + dy, feet[2] + slide[1]
+    movement, _ = clipped
+    return tuple(value + step for value, step in zip(feet, movement, strict=True))
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,41 +233,39 @@ def _capture_simulation_pose(
     blocks: "Blocks", feet: tuple[float, float, float], body_size: tuple[float, float],
     yaw: float,
 ) -> PlayerSimulationState | None:
-    x, y, z = feet
-    if not all(map(math.isfinite, feet)):
-        return None
-    terrain = _capture_terrain(blocks, feet, body_size)
-    body = terrain.body(feet)
-    boxes = terrain.boxes(body)
-    if boxes is None:
-        return None
-    support = _feet_support(body, boxes, _POSE_TOLERANCE)
-    if support is None or support is False:
-        return None
-    feet = (x, support, z)
-    body = terrain.body(feet)
-    if any(all(_overlap(body, box, axis) for axis in range(3)) for box, _ in boxes):
-        return None
-    return PlayerSimulationState(feet, (0.0, 0.0, 0.0), True, yaw, terrain)
+    pose = _capture_pose(blocks, feet, body_size, yaw, ordinary=False)
+    return None if pose is False else pose
 
 
-def _capture_terrain(blocks: "Blocks", feet, body_size=(.60, 1.80), *, ladder=False) -> _Terrain:
-    x, y, z = feet
-    ox, oy, oz = origin = (math.floor(x) - 2, math.floor(y + _POSE_TOLERANCE) - 2, math.floor(z) - 2)
+def _capture_terrain(
+    blocks: "Blocks", feet, body_size=(.60, 1.80), *, ladder=False, ordinary=False, origin=None,
+) -> _Terrain:
+    from .blocks import _ORDINARY_FLUID_BLOCKS
+
+    if origin is None:
+        x, y, z = feet
+        origin = math.floor(x) - 2, math.floor(y + _POSE_TOLERANCE) - 2, math.floor(z) - 2
+    ox, oy, oz = origin
     cells = []
     for cell in product(range(ox, ox + _CAPTURE_WIDTH), range(oy, oy + _CAPTURE_HEIGHT),
                         range(oz, oz + _CAPTURE_WIDTH)):
         primary = blocks.observed_block(cell)
         extra = blocks.observed_block(cell, layer=1)
         if primary is None or extra is None or extra.is_air is not True:
-            cells.append(None)
+            cells.append(False if ordinary and extra is not None and extra.is_air is False else None)
             continue
         if primary.is_air is True:
             cells.append(((), False))
             continue
         state = blocks._vanilla_state(primary.runtime_id)
         if (state is None or state.unsafe_support or state.unresolved_overhang
-                or not (ladder or state.unit_cube or state.name in _ORDINARY_SUPPORT)):
+                or state.name in _ORDINARY_FLUID_BLOCKS
+                or not (ladder or ordinary or state.unit_cube or state.name in _ORDINARY_SUPPORT)):
+            cells.append(None)
+            continue
+        # Rung contact changes movement mode. The dry transition model cannot
+        # treat the ladder's newly catalogued collision as ordinary footing.
+        if ordinary and state.name == "minecraft:ladder":
             cells.append(None)
             continue
         boxes = blocks.observed_block_collision_boxes(cell)
@@ -266,11 +273,38 @@ def _capture_terrain(blocks: "Blocks", feet, body_size=(.60, 1.80), *, ladder=Fa
             cells.append(None)
             continue
         world_boxes = tuple(tuple(value + cell[i % 3] for i, value in enumerate(box)) for box in boxes)
-        ordinary = state.name in _ORDINARY_SUPPORT or (ladder and (
-            state.name.endswith("_planks") or state.ladder_facing in (2, 3, 4, 5)))
-        cells.append((world_boxes, ordinary))
+        if ordinary:
+            # Tall barriers can clip the body but do not provide ordinary landing support.
+            supports = state.friction == 0.6 and state.name not in (
+                "minecraft:soul_soil", "minecraft:cactus", "minecraft:campfire", "minecraft:soul_campfire",
+            ) and all(0 < box[4] <= 1 for box in boxes)
+        else:
+            supports = state.name in _ORDINARY_SUPPORT or (ladder and (
+                state.name.endswith("_planks") or state.ladder_facing in (2, 3, 4, 5)))
+        cells.append((world_boxes, supports))
     width, height = body_size
     return _Terrain(origin, max(_PLAYER_HALF_WIDTH, width / 2), max(1.8, height), tuple(cells))
+
+
+def _capture_pose(
+    blocks, feet, body_size, yaw, *, ordinary, on_ground=True, velocity=(0., 0., 0.), terrain_origin=None,
+) -> PlayerSimulationState | Literal[False] | None:
+    if not all(map(math.isfinite, feet)):
+        return False
+    terrain = _capture_terrain(blocks, feet, body_size, ordinary=ordinary, origin=terrain_origin)
+    body = terrain.body(feet)
+    boxes = terrain.boxes(body)
+    if boxes is None or boxes is False:
+        return boxes
+    if on_ground:
+        support = _feet_support(body, boxes, _POSE_TOLERANCE)
+        if support is None or support is False:
+            return support
+        feet = (feet[0], support, feet[2])
+        body = terrain.body(feet)
+    if any(all(_overlap(body, box, axis) for axis in range(3)) for box, _ in boxes):
+        return False
+    return PlayerSimulationState(feet, velocity, on_ground, yaw, terrain)
 
 
 def simulate_player_step(
@@ -293,6 +327,14 @@ def simulate_player_step(
         raise TypeError("expected PlayerSimulationState and PlayerSimulationControls")
     if not math.isfinite(gravity) or not math.isfinite(vertical_drag):
         raise ValueError("gravity and vertical_drag must be finite")
+    result = _simulate_dry_step(state, controls, gravity=gravity, vertical_drag=vertical_drag)
+    return None if result is False else result
+
+
+def _simulate_dry_step(
+    state: PlayerSimulationState, controls: PlayerSimulationControls, *,
+    gravity: float = _JUMP_GRAVITY, vertical_drag: float = _JUMP_VERTICAL_DRAG,
+) -> PlayerSimulationState | Literal[False] | None:
     x, y, z = state.feet_position
     vx, rise, vz = state.velocity
     yaw = state.yaw if controls.yaw is None else controls.yaw
@@ -307,24 +349,20 @@ def simulate_player_step(
 
     terrain = state._terrain
     body = terrain.body(state.feet_position)
-    boxes = terrain.boxes(body, (dx, rise, dz))
-    if boxes is None:
-        return None
-    dy = _clip(body, boxes, 1, rise)
-    slide = _slide(_offset(body, 1, dy), boxes, dx, dz)
-    if slide is None:
-        return None
-    move_x, move_z = slide
-    if state.on_ground and rise == 0 and slide != (dx, dz):
+    clipped = _clip_step(terrain, body, (dx, rise, dz))
+    if clipped is None or clipped is False:
+        return clipped
+    (move_x, dy, move_z), boxes = clipped
+    if state.on_ground and rise == 0 and (move_x, move_z) != (dx, dz):
         step_boxes = terrain.boxes(body, (dx, _STEP_HEIGHT, dz))
-        if step_boxes is None:
-            return None
+        if step_boxes is None or step_boxes is False:
+            return step_boxes
         up = _clip(body, step_boxes, 1, _STEP_HEIGHT)
         raised = _offset(body, 1, up)
         step = _slide(raised, step_boxes, dx, dz)
         if step is None:
-            return None
-        if math.hypot(*step) > math.hypot(*slide) + _EPSILON:
+            return False
+        if math.hypot(*step) > math.hypot(move_x, move_z) + _EPSILON:
             move_x, move_z = step
             moved = _offset(_offset(raised, 0, move_x), 2, move_z)
             dy = up + _clip(moved, step_boxes, 1, -up)
@@ -333,10 +371,116 @@ def simulate_player_step(
     end = (x + move_x, y + dy, z + move_z)
     support = _feet_support(terrain.body(end), boxes)
     if support is None:
-        return None
+        return False
     on_ground = rise <= 0 and support is not False
     vx, vz = _horizontal_velocity(dx if move_x == dx else 0.0, dz if move_z == dz else 0.0, state.on_ground)
     rise_next = 0.0 if on_ground else ((rise if dy == rise else 0.0) - gravity) * vertical_drag
     if not math.isfinite(rise_next):
         return None
     return PlayerSimulationState(end, (vx, rise_next, vz), on_ground, yaw, terrain)
+
+@dataclass(frozen=True, slots=True)
+class _OrdinaryEdge:
+    kind: Literal["walk", "jump", "drop"]
+    frames: tuple[tuple[PlayerSimulationControls, PlayerSimulationState], ...] = ()
+    path: tuple[tuple[float, float, float], ...] = ()
+    stop_frames: int = 0
+
+
+def _ordinary_pose_cell(state: PlayerSimulationState) -> tuple[int, int, int]:
+    x, y, z = state.feet_position
+    return math.floor(x), round(round(y, 4)), math.floor(z)
+
+
+def _ordinary_coast(state, floor):
+    frames = []
+    neutral = PlayerSimulationControls()
+    for _ in range(28):
+        if state.on_ground and max(abs(state.velocity[0]), abs(state.velocity[2])) < _REST_SPEED:
+            return tuple(frames)
+        state = _simulate_dry_step(state, neutral)
+        if state is None or state is False:
+            return state
+        if state.feet_position[1] < floor - _POSE_TOLERANCE:
+            return False
+        frames.append((neutral, state))
+    return False
+
+
+def _ordinary_launch_pose(blocks, source, start) -> PlayerSimulationState | Literal[False] | None:
+    if callable(start):
+        start = start()
+        if start is None or start is False:
+            return start
+    if start is None:
+        x, y, z = source
+        if blocks._dry_grass_path_stance(source) is True:
+            y -= 1 / 16
+        start = (x + .5, y, z + .5), (0.0, 0.0)
+    feet, velocity = start
+    state = _capture_pose(blocks, feet, (.6, 1.8), 0.0, ordinary=True)
+    if not isinstance(state, PlayerSimulationState):
+        return state
+    if _ordinary_pose_cell(state) != source:
+        return False
+    return replace(state, velocity=(velocity[0], 0.0, velocity[1]))
+
+
+def _ordinary_step_edge(blocks, destination, kind, state: PlayerSimulationState) -> _OrdinaryEdge | Literal[False] | None:
+    feet = state.feet_position
+    x, y, z = destination
+    height = y - 1 / 16 if blocks._dry_grass_path_stance(destination) is True else y
+    center = x + .5, height, z + .5
+    center_pose = _capture_pose(blocks, center, (.6, 1.8), 0.0, ordinary=True)
+    if not isinstance(center_pose, PlayerSimulationState):
+        return center_pose
+
+    def landing(pos):
+        return (_ordinary_pose_cell(pos) == destination
+                and math.dist(pos.feet_position, center) <= .12
+                and blocks._level_walk_clearance(pos.feet_position, center) is True)
+
+    floor = min(height, state.feet_position[1])
+    if kind == "jump" and not 0 <= state.feet_position[1] - height <= 1.0625:
+        return False
+    if kind == "drop" and not .5 < state.feet_position[1] - height <= 1.0625:
+        return False
+    unknown = False
+    patterns = ((1, 1.), (0, 1.), (2, 1.), (3, 1.)) if kind == "jump" else ((0, 1.), (0, .65), (0, .4))
+    for ox, oz in ((0., 0.), (-.18, 0.), (.18, 0.), (0., -.18), (0., .18)):
+        dx, dz = center[0] + ox - feet[0], center[2] + oz - feet[2]
+        yaw = math.degrees(math.atan2(-dx, dz))
+        for approach, strength in patterns:
+            current = state
+            launched = False
+            frames = []
+            stop_frames = 0
+            for frame in range(24):
+                jump = kind == "jump" and frame == approach
+                control = PlayerSimulationControls(forward=strength, jump=jump, yaw=yaw)
+                proposed = _simulate_dry_step(current, control)
+                if proposed is None:
+                    unknown = True
+                    break
+                if proposed is False or proposed.feet_position[1] < floor - _POSE_TOLERANCE:
+                    break
+                if kind == "jump" and not launched and not jump and not proposed.on_ground:
+                    break
+                if jump and proposed.feet_position[1] <= current.feet_position[1]:
+                    break
+                coast = _ordinary_coast(proposed, floor)
+                if coast is None:
+                    unknown = True
+                    break
+                if coast is False:
+                    break
+                landed = coast[-1][1] if coast else proposed
+                frames.append((control, proposed))
+                stop_frames = max(stop_frames, len(frames) + max(1, len(coast)))
+                if landing(landed) and (kind == "drop" or launched or jump):
+                    # Send a release even if a clipping contact removed all carried speed.
+                    sequence = tuple(frames) + (coast or ((PlayerSimulationControls(), landed),))
+                    return _OrdinaryEdge(kind, sequence, stop_frames=stop_frames)
+                current = proposed
+                launched |= jump
+    return None if unknown else False

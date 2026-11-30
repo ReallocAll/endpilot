@@ -41,8 +41,9 @@ from .player_state import PlayerState, movement_speed_attribute, swimming_metada
 from .simulation import (
     PlayerSimulationControls, PlayerSimulationState, _AIR_FRICTION, _GROUND_ACCELERATION, _GROUND_FRICTION,
     _JUMP_BOOST_PER_LEVEL, _JUMP_TAKEOFF_SPEED, _PLAYER_HALF_WIDTH, _POSE_TOLERANCE, _REST_SPEED,
-    _capture_simulation_pose, _capture_terrain, _clip_ladder_step, _collision_pose, _feet_support,
-    _horizontal_delta, _horizontal_velocity, _jump_step, _manual_acceleration, simulate_player_step,
+    _OrdinaryEdge, _capture_pose, _capture_simulation_pose, _capture_terrain, _clip_ladder_step, _collision_pose,
+    _feet_support, _horizontal_delta, _horizontal_velocity, _jump_step, _manual_acceleration, _ordinary_coast,
+    _simulate_dry_step, simulate_player_step,
 )
 
 if TYPE_CHECKING:
@@ -1569,7 +1570,8 @@ class Movement:
                           track_stationary_jump: bool = False, _flight_toggle: bool = False,
                           predict_grounded: bool = False, _ascent_takeoff_speed: float | None = None,
                           descent_blocks: "Blocks | None" = None, descent_footing: _PredictedDescent | None = None,
-                          collision_motion: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None):
+                          collision_motion: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+                          ordinary_step: PlayerSimulationState | None = None, hold_position: bool = False):
         """Submit one predicted frame; only a later server observation proves acceptance."""
         self._require_input()
         sneaking, sprint_key, release_sprint = self._sneaking, self._sprint_key, self._sprint_release_pending
@@ -1622,6 +1624,7 @@ class Movement:
             or self._horse_input is not None or supplied is not None or jump_pressed or pose_action is not None
             or swim_change is not None or sneaking or sprint_key or sneak_changed or walk_height is not None
             or block_actions or item_use_transaction is not None or collision_motion is not None
+            or ordinary_step is not None or hold_position
             or not (neutral or descent_footing is descent
                     or (descent_blocks is descent.blocks and descent.position is None))
         ):
@@ -1770,6 +1773,17 @@ class Movement:
             # authoritative boat pose and velocity independently of the camera.
             next_pos = boat.position
             dx, dy, dz = boat.boat_velocity
+        if hold_position:
+            # Input can be released without advancing a pose that needs a server correction.
+            collision_motion = origin, self._velocity
+            jump_tick = jump_floor = active_surface = None
+            jump_velocity = 0.0
+        elif ordinary_step is not None:
+            px, py, pz = ordinary_step.feet_position
+            collision_motion = (px, py + 1.62, pz), ordinary_step.velocity
+            if ordinary_step.on_ground:
+                jump_tick = jump_floor = active_surface = None
+                jump_velocity = 0.0
         if (horse_directions := self._horse_directions()) is not None:
             # The server drives the horse from the input vectors. Keep the ordinary player pose and delta.
             scale = 1.0
@@ -2060,9 +2074,14 @@ class Movement:
                 try:
                     if self._input_source is None:
                         pressed = self._next_qa_jump_press()
-                        tick = await self._send_input(
-                            False, manual_input=True, jump_pressed=pressed, jump_edge=not self._jump_was_pressed,
-                        )
+                        hold = (self._unconfirmed_ground_release_tick is not None and not pressed
+                                and "jump" not in self._held_controls and not any(self._manual_directions() or ()))
+                        if hold:
+                            tick = await self._send_input(False, hold_position=True)
+                        else:
+                            tick = await self._send_input(
+                                False, manual_input=True, jump_pressed=pressed, jump_edge=not self._jump_was_pressed,
+                            )
                     else:
                         frame = self._input_source()
                         self._set_facing(0.0, frame.yaw)
@@ -3528,13 +3547,33 @@ class Movement:
         # The sampled alignments do not exhaust the continuous walkable region.
         return None
 
-    def _navigation_entry_edge(self, blocks, origin: Point, source: Cell, destination: Cell) -> bool | None:
+    def _navigation_ordinary_start(self, blocks) -> tuple[Point, tuple[float, float]] | Literal[False] | None:
+        """Preserve unknown contact and reuse only a still-current committed landing."""
+        if self._teleport_pending is not None:
+            return None
+        if (self._pending_landing is not None or self._jump_floor_y is not None or self._fall_velocity is not None
+                or self._jump_was_pressed):
+            return False
+        x, y, z = self._input_position
+        if self._observed_ground is not True and not self._descent_has_footing(blocks, self._foot_cell((x, y, z))[1]):
+            return self._observed_ground
+        return (x, y - 1.62, z), (self._velocity[0], self._velocity[2])
+
+    def _navigation_entry_motion(self, graph, origin: Point, source: Cell, destination: Cell):
+        blocks = graph.blocks
+        path = self._navigation_entry_path(blocks, origin, destination)
+        if isinstance(path, tuple) and max(abs(source[0] - destination[0]), abs(source[2] - destination[2])) == 1:
+            return _OrdinaryEdge("walk", path=path)
+        transition = graph.ordinary_edge(source, destination, start=partial(self._navigation_ordinary_start, blocks))
+        return None if path is None and transition is False else transition
+
+    def _navigation_entry_edge(self, graph, origin: Point, source: Cell, destination: Cell) -> bool | None:
         if destination == source:
             # The graph's initial node names the mover's actual pose here.
             feet = (origin[0], origin[1] - 1.62, origin[2])
-            return blocks._level_walk_clearance(feet, feet)
-        path = self._navigation_entry_path(blocks, origin, destination)
-        return True if isinstance(path, tuple) else path
+            return graph.blocks._level_walk_clearance(feet, feet)
+        motion = self._navigation_entry_motion(graph, origin, source, destination)
+        return True if isinstance(motion, _OrdinaryEdge) else motion
 
     def _unreported_tread_pose(self, blocks):
         if (self._observed_ground is not None or self._input_position is None or not self._can_send_input
@@ -3773,7 +3812,7 @@ class Movement:
         if start_status is not None:
             return NavigationPlan(goal, rules, blocks.dimension_id, start, start_status)
         _, edge_pose = self._navigation_walk_stance(graph, start)
-        entry_edge = partial(self._navigation_entry_edge, blocks, self._input_position, start) if edge_pose else None
+        entry_edge = partial(self._navigation_entry_edge, graph, self._input_position, start) if edge_pose else None
         resources = (edit_resources(rules, None) if edit_resources is not None
                      and (rules.max_digs or rules.max_placements) else _NO_EDIT_RESOURCES)
         can_dig, place_count = resources.plan_inputs()
@@ -3781,6 +3820,7 @@ class Movement:
         return graph.plan(start, current_goal, limit=rules.max_expansions,
                            start_eye=self._input_position if edge_pose or graph.tread_kind(start) is not None else None,
                            entry_edge=entry_edge,
+                           ordinary_start=partial(self._navigation_ordinary_start, blocks),
                            ascent_start=self._navigation_ascent_start(graph.ascent_jump_boost),
                            start_visibility_standing=self._navigation_visibility_standing,
                            dry_flat_stance=partial(_dry_cruise_stance, blocks) if graph.allow_gap else None,
@@ -4729,7 +4769,9 @@ class Movement:
             finally:
                 self._navigation_wake = previous_wake
 
-        def walk_leg(source, destination):
+        ordinary_departure = partial(self._navigation_ordinary_start, blocks)
+
+        def walk_leg(source, destination, *, live_departure=False):
             if source == destination and graph.is_door(source):
                 return graph.walk_stance(source)
             if graph.uses_tread(source, destination) and self._foot_cell(self._input_position) == source:
@@ -4740,7 +4782,7 @@ class Movement:
             if (graph.ascent_jump_boost and destination[1] > source[1]
                     and self._foot_cell(self._input_position) == source):
                 return graph.edge(source, destination, ascent_start=self._navigation_ascent_start(graph.ascent_jump_boost))
-            return graph.edge(source, destination)
+            return graph.edge(source, destination, ordinary_start=ordinary_departure if live_departure else None)
 
         def check_door_step(origin, proposal, source, destination):
             if (self._observed_ground is False or not self._standard_ground_motion(blocks)
@@ -4855,6 +4897,7 @@ class Movement:
             can_edit = can_dig is not None or place_count > 0
             preferred = tuple(handoff.stance for handoff in resume) if remaining > 0 else ()
             ascent_start = self._navigation_ascent_start(planning_graph.ascent_jump_boost)
+            ordinary_start = ordinary_departure if self._foot_cell(self._input_position) == current else None
 
             def plan_from_current(*, handoffs=None, preferred_handoffs=(), allow_edits=True, require_edit=True):
                 nonlocal expanded
@@ -4872,7 +4915,7 @@ class Movement:
                     steps = planning_graph._plan_steps(
                         current, current_goal, limit=None if legacy else rules.max_expansions - expanded,
                         used_ascents=used_ascents, expired=None if legacy else expired, start_eye=start_eye,
-                        entry_edge=entry_edge,
+                        entry_edge=entry_edge, ordinary_start=ordinary_start,
                         ascent_start=ascent_start, start_visibility_standing=visibility_standing,
                         dry_flat_stance=dry_cruise_stance if planning_graph.allow_gap else None,
                         window_origins=origins, can_dig=can_dig if allow_edits else None,
@@ -5941,15 +5984,16 @@ class Movement:
                         if not unwinding_error:
                             raise
 
-        async def descend(source, landing, *, terminal=False):
+        async def descend(source, landing, *, terminal=False, descent_footing=False):
             nonlocal remaining, submitted, release_input, accepted_level, use_ground_velocity
+            previous_descent = self._predicted_descent if descent_footing else None
             buffer = _runout(source, landing)
             path_landing = (grass_path_walking is not None and grass_path_walking()
                             and blocks._dry_grass_path_stance(landing) is True)
             short = blocks._descent_landing(buffer, runout=True) is not True
             x, _, z = self._input_position
             direct_stop = not short and (ordinary_land and terminal and at_center(source, x, z)
-                      and self._observed_ground is not False
+                      and (self._observed_ground is not False or descent_footing)
                       and self._standard_ground_motion(blocks)
                       and blocks._short_descent(source, landing, buffer) is True)
             short |= direct_stop or path_landing
@@ -6016,6 +6060,16 @@ class Movement:
                     return "position_changed"
 
                 x, y, z = self._input_position
+                if descent_footing and step_tick is None:
+                    # A verified landing can outlive the last airborne correction. Consume its
+                    # support only for the next launch and let the new descent own its landing.
+                    if (previous_descent is None or self._foot_cell(self._input_position) != source
+                            or not at_center(source, x, z) or max(map(abs, self._velocity)) >= _REST_SPEED
+                            or self._pending_landing is not None or self._fall_velocity is not None
+                            or self._position_sequence == self._external_motion_position_sequence
+                            or not self._descent_has_footing(blocks, source[1])
+                            or self._predicted_descent is not previous_descent):
+                        return abandon("unknown", "edge_unavailable")
                 column = (math.floor(x), math.floor(z))
                 on_lower = column in lower_columns
                 if (not lower_y - 0.05 <= y <= upper_y + 0.05
@@ -6053,7 +6107,7 @@ class Movement:
                             or (crossed and progress <= lip + margin)):
                         return abandon("unreachable", "position_changed")
                     if step_tick is None:
-                        if not at_center(source, x, z) or self._observed_ground is False:
+                        if not at_center(source, x, z) or (self._observed_ground is False and not descent_footing):
                             return abandon("unknown", "position_changed")
                         use_ground_velocity = True
                     crossed |= progress >= stop_at or y < upper_y - 0.05
@@ -6107,6 +6161,7 @@ class Movement:
                 try:
                     tick = await send_input(
                         forward, landing_target=(landing_feet_y, lower_columns) if first_step else None,
+                        predict_grounded=first_step and descent_footing,
                         move_vector=(0., strength) if short else None,
                         validate_step=check_short_step if short and not recovering else None,
                         descent_blocks=descent_blocks,
@@ -8666,6 +8721,156 @@ class Movement:
                     silent_settled_frames += 1
                 await asyncio.sleep(0.05)
 
+        async def cross_ordinary(edge, landing):
+            nonlocal accepted_level, remaining, submitted, release_input, use_ground_velocity
+            nonlocal release_ground_step, release_walk_height
+            generation = self._pose_generation
+            predicted = None
+            correction = self._last_correction_tick
+            observed_sequence = self._position_sequence
+            sent = indeterminate = completed = False
+            neutral_sent = uncertain_jump = False
+            floor = min(self._input_position[1] - 1.62, edge.frames[-1][1].feet_position[1])
+            # Keep the takeoff and landing floors in bounds when refreshing at the apex.
+            terrain_origin = edge.frames[0][1]._terrain.origin
+            reserved = edge.stop_frames + 2
+            if remaining < reserved or deadline is not None and loop.time() + reserved * .05 > deadline:
+                return outcome("budget")
+
+            def pose_current():
+                return (generation == self._pose_generation and self._input_position is not None
+                        and self._teleport_pending is None and can_release_input())
+
+            def observed_since_prediction():
+                return (self._last_correction_tick != correction or self._position_sequence != observed_sequence)
+
+            def current_pose():
+                if not pose_current() or indeterminate:
+                    return None
+                if predicted is None:
+                    if not isinstance(ordinary_departure(), tuple):
+                        return None
+                    grounded = True
+                else:
+                    grounded = self._observed_ground if observed_since_prediction() else predicted.on_ground
+                if grounded is None:
+                    return None
+                x, eye_y, z = self._input_position
+                vx, vy, vz = self._velocity
+                return _capture_pose(blocks, (x, eye_y - 1.62, z), (.6, 1.8), self._rotation[1],
+                                     ordinary=True, on_ground=grounded, terrain_origin=terrain_origin,
+                                     velocity=(vx, 0.0 if grounded else vy, vz))
+
+            def matches(expected, actual):
+                return (isinstance(actual, PlayerSimulationState) and actual.on_ground == expected.on_ground
+                        and math.dist(actual.feet_position, expected.feet_position) <= _POSE_TOLERANCE
+                        and math.dist(actual.velocity, expected.velocity) <= _POSE_TOLERANCE)
+
+            async def submit(control, state, *, releasing=False):
+                nonlocal remaining, submitted, release_input, predicted, correction, observed_sequence
+                nonlocal sent, indeterminate, neutral_sent, uncertain_jump, use_ground_velocity
+                nonlocal release_ground_step, release_walk_height
+                if control.yaw is not None:
+                    self._set_facing(0., control.yaw)
+                tick = self._tick
+                correction = self._last_correction_tick
+                observed_sequence = self._position_sequence
+                send = self._send_input if releasing else send_input
+                try:
+                    await send(
+                        False, move_vector=(control.strafe, control.forward), jump_pressed=control.jump,
+                        ordinary_step=state,
+                    )
+                except (Exception, asyncio.CancelledError):
+                    indeterminate = tick != self._tick
+                    uncertain_jump = indeterminate and control.jump
+                    raise
+                finally:
+                    if tick != self._tick:
+                        remaining -= 1
+                        moving = bool(control.forward or control.strafe or control.jump)
+                        submitted += moving
+                        neutral_sent = not moving
+                        sent = use_ground_velocity = True
+                        # All releases from this transition belong to this action.
+                        release_input = False
+                        release_ground_step = release_walk_height = None
+                predicted = state
+
+            async def settle():
+                nonlocal remaining
+                while remaining > 1 and pose_current() and self._standard_ground_motion(blocks):
+                    current = current_pose()
+                    if not isinstance(current, PlayerSimulationState):
+                        break
+                    coast = _ordinary_coast(current, floor)
+                    if not isinstance(coast, tuple):
+                        break
+                    if not coast:
+                        if not neutral_sent:
+                            await self._send_input(False, ordinary_step=current)
+                            remaining -= 1
+                        return True
+                    controls, frame = coast[0]
+                    await submit(controls, frame, releasing=True)
+                    await asyncio.sleep(.05)
+                if pose_current():
+                    self._unconfirmed_ground_release_tick = self._tick
+                    # The reserved frame could have delivered a raw jump press.
+                    self._jump_was_pressed |= uncertain_jump
+                    await self._send_input(False, hold_position=True)
+                    remaining -= 1
+                return False
+
+            result = "edge_unavailable"
+            settled = True
+            unwinding = False
+            try:
+                for controls, expected in edge.frames:
+                    if (stop := interrupted()) is not None:
+                        result = stop
+                        break
+                    if not self._standard_ground_motion(blocks):
+                        break
+                    current = current_pose()
+                    if not isinstance(current, PlayerSimulationState):
+                        break
+                    if predicted is not None and not matches(predicted, current):
+                        result = "position_changed"
+                        break
+                    step = _simulate_dry_step(current, controls)
+                    if not matches(expected, step) or not isinstance(_ordinary_coast(step, floor), tuple):
+                        break
+                    await submit(controls, step)
+                    await asyncio.sleep(.05)
+                else:
+                    current = current_pose()
+                    if matches(predicted, current):
+                        accepted_level = landing[1]
+                        completed = True
+                    else:
+                        result = "position_changed"
+            except (Exception, asyncio.CancelledError):
+                unwinding = True
+                raise
+            finally:
+                if sent and not completed:
+                    try:
+                        settled = await settle()
+                    except (Exception, asyncio.CancelledError):
+                        if not unwinding:
+                            raise
+            if completed:
+                return None
+            if sent and not settled:
+                if isinstance(result, NavigationResult):
+                    return replace(result, reason=result.reason or "input_release_unconfirmed")
+                invalidate("input_release_unconfirmed")
+                return outcome("unknown", reason="input_release_unconfirmed")
+            if sent and pose_current():
+                accepted_level = self._foot_cell(self._input_position)[1]
+            return result
+
         # A held sneak release must still be sent after the action deadline.
         async with release_on_exit(sneak_changed=True):
             try:
@@ -8996,7 +9201,7 @@ class Movement:
                             if (self._teleport_pending is not None or current not in (anchor, next_cell)
                                     or (corner_corridor is None and anchor != next_cell and off_axis > 0.12)):
                                 invalidate("position_changed")
-                            elif walk_leg(anchor, next_cell) is not True:
+                            elif walk_leg(anchor, next_cell, live_departure=current == anchor) is not True:
                                 invalidate("edge_unavailable")
                             elif blocked_flat_suffix():
                                 invalidate("edge_unavailable", preserve_cruise=True)
@@ -9019,7 +9224,7 @@ class Movement:
                                 return interrupted()
                             actual_footing = edge_pose or tread_standing
                             start_eye = (x, y, z) if actual_footing or reached_cell(current, x, z) else None
-                            entry_edge = (partial(self._navigation_entry_edge, blocks, (x, y, z), current)
+                            entry_edge = (partial(self._navigation_entry_edge, graph, (x, y, z), current)
                                           if edge_pose else None)
                             bounds = search_rules()
                             resources = edit_resources(bounds, None) if edits_enabled else _NO_EDIT_RESOURCES
@@ -9221,9 +9426,20 @@ class Movement:
                                 route.popleft()
                                 use_ground_velocity = True
                                 if route:
-                                    entry = self._navigation_entry_path(blocks, self._input_position, route[0])
-                                    if isinstance(entry, tuple):
-                                        edge_entry = deque(entry)
+                                    entry = self._navigation_entry_motion(graph, self._input_position, current, route[0])
+                                    if isinstance(entry, _OrdinaryEdge) and entry.kind == "walk":
+                                        edge_entry = deque(entry.path)
+                                    elif isinstance(entry, _OrdinaryEdge):
+                                        result = await cross_ordinary(entry, route[0])
+                                        if isinstance(result, NavigationResult):
+                                            return result
+                                        if result is not None:
+                                            invalidate(result)
+                                        else:
+                                            if emit_event is not None:
+                                                emit_event(NavigationEvent("transition_completed", original_goal,
+                                                                           plan=active_plan))
+                                            active_plan = route = None
                                     else:
                                         invalidate("edge_unavailable")
                                 else:
@@ -9334,7 +9550,7 @@ class Movement:
                                     remaining -= 1
                                 await release_at_arrival(anchor)
                                 continue
-                            if walk_leg(anchor, route[0]) is not True:
+                            if walk_leg(anchor, route[0], live_departure=current == anchor) is not True:
                                 invalidate("edge_unavailable")
                                 continue
                             extra = cruise_target(anchor, route)
@@ -9377,6 +9593,24 @@ class Movement:
                             transition = cross_ladder_platform
                         elif graph.ladder_edge(anchor, route[0]) is True:
                             transition = climb_ladder if route[0][1] > anchor[1] else descend_ladder
+                        elif ((_is_gap_jump(anchor, route[0]) or anchor[1] - route[0][1] == 1)
+                                and not graph.uses_tread(anchor, route[0])
+                                and graph.edge(anchor, route[0], allow_ordinary=False) is not True):
+                            edge = graph.ordinary_edge(anchor, route[0], start=ordinary_departure)
+                            if not isinstance(edge, _OrdinaryEdge):
+                                invalidate("edge_unavailable")
+                                continue
+                            result = await cross_ordinary(edge, route[0])
+                            if isinstance(result, NavigationResult):
+                                return result
+                            if result is not None:
+                                invalidate(result)
+                            else:
+                                if emit_event is not None:
+                                    emit_event(NavigationEvent("transition_completed", original_goal,
+                                                               plan=active_plan))
+                                active_plan = route = None
+                            continue
                         elif is_stair_ascent(anchor, route[0]):
                             transition = cross_stair
                             if not graph.is_door(route[0]):
@@ -9410,7 +9644,8 @@ class Movement:
                                 continue
                             water_runout = None
                             if (deck_walk or water_footing is not None
-                                    or (descent_walk and (transition is not ascend or graph.ascent_jump_boost != 0))):
+                                    or (descent_walk and transition is not descend
+                                        and (transition is not ascend or graph.ascent_jump_boost != 0))):
                                 return abandon("unknown", "edge_unavailable")
                             if transition is cross_water:
                                 shore = graph._water_shore(anchor, route[0], water_span)
@@ -9429,7 +9664,8 @@ class Movement:
                                 continuation = route[1] if len(route) > 1 else None
                                 result = await transition(anchor, route[0], continuation=continuation)
                             elif transition is descend:
-                                result = await transition(anchor, route[0], terminal=len(route) == 1)
+                                result = await transition(anchor, route[0], terminal=len(route) == 1,
+                                                          descent_footing=descent_walk)
                             elif transition is ascend:
                                 result = await transition(anchor, route[0], descent_footing=descent_walk)
                             else:
