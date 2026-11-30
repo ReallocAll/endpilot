@@ -1516,13 +1516,27 @@ with patch("endpilot.mcp_server.MCPPlayer", Player), patch("endpilot.transport.n
                 self.assertIs(tools["shutdown"].output_schema["properties"]["shutdown"]["const"], True)
                 connect = tools["connect"].input_schema
                 self.assertEqual(set(connect["required"]), {"url"})
-                self.assertEqual(set(connect["properties"]), {"url", "name", "xuid", "accept_resource_packs", "locale"})
+                self.assertEqual(set(connect["properties"]),
+                                 {"url", "name", "xuid", "accept_resource_packs", "locale", "protocol"})
                 self.assertEqual(connect["properties"]["locale"]["default"], "en_US")
                 self.assertEqual(connect["properties"]["accept_resource_packs"]["type"], "boolean")
                 self.assertIs(connect["properties"]["accept_resource_packs"]["default"], False)
                 rejected = await session.call_tool("connect", {"url": "invalid", "accept_resource_packs": "true"})
                 self.assertTrue(rejected.is_error)
                 self.assertIn("accept_resource_packs", rejected.content[0].text)
+                protocol = connect["properties"]["protocol"]
+                self.assertEqual((protocol["type"], protocol["default"]), ("integer", 2225))
+                for invalid in (True, "2193", 2193.0, None):
+                    with self.subTest(protocol=invalid):
+                        rejected = await session.call_tool("connect", {"url": "localhost:19132", "protocol": invalid})
+                        self.assertTrue(rejected.is_error)
+                        self.assertIn("protocol", rejected.content[0].text)
+                rejected = await session.call_tool("connect", {
+                    "url": "localhost:19132", "protocol": 2193, "xuid": "123",
+                })
+                self.assertTrue(rejected.is_error)
+                self.assertIn("Xbox login requires Bedrock protocol 2225", rejected.content[0].text)
+                self.assertEqual((await session.call_tool("session_status")).structured_content["state"], "idle")
                 observation = tools["observe_script"].input_schema
                 self.assertEqual(observation["required"], ["run_id"])
                 wait = observation["properties"]["wait_seconds"]

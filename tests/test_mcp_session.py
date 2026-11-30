@@ -12,10 +12,11 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 from uuid import UUID
 
-from endpilot import ResourcePackDecision
+from endpilot import Bot, ResourcePackDecision
+from endpilot._mcp_accounts import AccountError
 from endpilot.login import LoginRefused, SessionEnd
 from endpilot.mcp_server import MCPPlayer
 from endpilot.protocol import Protocol, read_batch, write_batch
@@ -268,6 +269,63 @@ class MCPSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(options["on_resource_packs"](None), ResourcePackDecision.ACCEPT)
         for bot in bots[2:]:
             bot.join_raknet.assert_awaited_once_with("localhost", 19133)
+
+    async def test_protocol_persists_across_reconnect_and_offline_name_switch(self):
+        player = self.player
+        url = "raknet://localhost:19132"
+        self.assertIsNone((await player.session_status())["protocol"])
+        for invalid in (True, "2193", 2193.0, None):
+            with self.subTest(protocol=invalid), self.assertRaisesRegex(TypeError, "protocol must be an integer"):
+                await player.connect(url, protocol=invalid)
+        self.factory.assert_not_called()
+
+        self.factory.side_effect = [FakeBot(name) for name in ("Original", "Offline", "Offline", "EndPilot")]
+        await player.connect(url, "Original", protocol=2193)
+        original = player.connected_bot()
+        status = await player.session_status()
+        self.assertEqual((status["state"], status["protocol"]), ("connected", 2193))
+        with (patch.object(player._accounts, "credential_provider") as credentials,
+              self.assertRaisesRegex(AccountError, "Xbox login requires Bedrock protocol 2225")):
+            await player.switch_account(xuid="123")
+        credentials.assert_not_called()
+        self.assertEqual(await player.session_status(), status)
+        self.assertIs(player.connected_bot(), original)
+        self.assertFalse(original.closed)
+
+        await player.switch_account(name="Offline")
+        await player.disconnect()
+        status = await player.session_status()
+        self.assertEqual((status["state"], status["protocol"]), ("disconnected", 2193))
+        await player.reconnect()
+        status = await player.session_status()
+        self.assertEqual((status["state"], status["name"], status["protocol"]), ("connected", "Offline", 2193))
+        await player.disconnect()
+        await player.connect(url)
+        self.assertEqual((await player.session_status())["protocol"], 2225)
+        self.assertEqual(self.factory.call_args_list, [
+            call("Original", protocol=2193), call("Offline", protocol=2193),
+            call("Offline", protocol=2193), call("EndPilot"),
+        ])
+
+    async def test_codec_missing_selected_protocol_reports_join_failure(self):
+        self.factory.side_effect = Bot
+        with self.assertRaisesRegex(RuntimeError, "installed Bedrock codec does not support protocol 999999"):
+            await self.player.connect("raknet://localhost:19132", protocol=999999)
+        status = await self.player.session_status()
+        self.assertEqual((status["state"], status["protocol"], status["player_id"]), ("join_failed", 999999, None))
+        self.assertEqual(status["last_join_failure"]["reason_name"], "UNSUPPORTED_PROTOCOL")
+
+    async def test_offline_refusal_on_older_protocol_explains_xbox_requirement(self):
+        bot = FakeBot("EndPilot")
+        denial = LoginRefused("private packet repr")
+        denial.reason_name = "NOT_AUTHENTICATED"
+        bot.join_raknet = AsyncMock(side_effect=denial)
+        self.factory.side_effect = [bot]
+        with self.assertRaisesRegex(RuntimeError, "Xbox login requires Bedrock protocol 2225"):
+            await self.player.connect("raknet://localhost:19132", protocol=2193)
+        status = await self.player.session_status()
+        self.assertEqual(status["last_join_failure"]["reason_name"], "NOT_AUTHENTICATED")
+        self.assertNotIn("account_list", status["last_join_failure"]["diagnostic"])
 
     async def test_queued_identity_requests_cannot_use_replacement_target(self):
         for same_address in (False, True):

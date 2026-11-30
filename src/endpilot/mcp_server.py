@@ -21,6 +21,7 @@ from .bot import Bot
 from .inventory import HeldItemStack
 from .login import LoginRefused, SessionEnd
 from .navigation import BlockInteractionGoal, BlockInteractionMatch, NavigationResult, NavigationRules
+from .protocol import DEFAULT_PROTOCOL, _supports_feature
 from .resource_packs import ResourcePackDecision, ResourcePackError
 
 if TYPE_CHECKING:
@@ -39,6 +40,7 @@ _XBOX_JOIN_HELP = (
     "account_list to find a remembered Xbox XUID, then call switch_account(xuid=...) for this server "
     "or connect(url=..., xuid=...)."
 )
+_XBOX_PROTOCOL_HELP = f"Xbox login requires Bedrock protocol {DEFAULT_PROTOCOL}."
 
 
 class _JoinError(RuntimeError):
@@ -52,9 +54,12 @@ class _ConnectionTarget:
     xuid: str | None = None
     accept_resource_packs: bool = False
     locale: str = DEFAULT_LOCALE
+    protocol: int = DEFAULT_PROTOCOL
 
     def __post_init__(self) -> None:
         if self.xuid is not None:
+            if not _supports_feature(self.protocol, "xbox_login"):
+                raise AccountError(_XBOX_PROTOCOL_HELP)
             try:
                 from .xbox._cache import _valid_xuid
             except ImportError:
@@ -72,7 +77,10 @@ class _JoinFailure(TypedDict):
 
 
 def _join_diagnostic(error: Exception, details: JoinFailureDetails | None, scheme: str | None,
-                     xuid: str | None, reason_name: str | None) -> str:
+                     target: _ConnectionTarget, reason_name: str | None) -> str:
+    if isinstance(error, ModuleNotFoundError) and reason_name == "UNSUPPORTED_PROTOCOL":
+        return f"The installed Bedrock codec does not support protocol {target.protocol}."
+    xbox_supported = _supports_feature(target.protocol, "xbox_login")
     transport = _JOIN_TRANSPORTS.get(_EXPLICIT_TRANSPORTS.get(scheme))
     if transport is None and details is not None:
         transport = _JOIN_TRANSPORTS.get(details.transport)
@@ -82,18 +90,21 @@ def _join_diagnostic(error: Exception, details: JoinFailureDetails | None, schem
             message = f"Bedrock rejected the connection{over} while negotiating network settings."
         else:
             message = f"Bedrock login was refused{over}."
-        if xuid is None and (
+        if target.xuid is None and (
             reason_name in ("NOT_AUTHENTICATED", "NOT_AUTHENTICATED_FAST_FAIL")
             or error.server_message == "disconnectionScreen.notAuthenticated"
         ):
-            return f"{message} The server requires authentication. Use {_XBOX_JOIN_HELP}"
+            help_text = f"Use {_XBOX_JOIN_HELP}" if xbox_supported else _XBOX_PROTOCOL_HELP
+            return f"{message} The server requires authentication. {help_text}"
         return f"{message} Check the server's login requirements."
     if isinstance(error, AccountError):
         return str(error)
     if reason_name == "IDENTITY_NOT_ALLOWED" and transport in ("NetherNet HTTPS", "NetherNet HTTP"):
         message = f"{transport} rejected the player identity."
-        if xuid is None:
-            return f"{message} If the server requires Xbox authentication, use {_XBOX_JOIN_HELP}"
+        if target.xuid is None:
+            if xbox_supported:
+                return f"{message} If the server requires Xbox authentication, use {_XBOX_JOIN_HELP}"
+            return f"{message} {_XBOX_PROTOCOL_HELP}"
         return f"{message} Check whether this Xbox account is authorized by the server."
     if details is not None:
         stage = details.stage
@@ -131,6 +142,7 @@ class _SessionStatus(TypedDict):
     server: str | None
     name: str | None
     xuid: str | None
+    protocol: int | None
     player_id: int | None
     last_end: SessionEnd | None
     last_join_failure: _JoinFailure | None
@@ -294,25 +306,30 @@ class MCPPlayer:
             name = bot.identity.name
         return {"state": state, "server": server, "name": name,
                 "xuid": None if target is None else target.xuid,
+                "protocol": None if target is None else target.protocol,
                 "player_id": bot.player_id if state == "connected" else None,
                 "last_end": end or self._last_end, "last_join_failure": self._join_failure}
 
     async def connect(self, url: str, name: str = "EndPilot", xuid: str | None = None, *,
-                      accept_resource_packs: bool = False, locale: str = DEFAULT_LOCALE) -> dict:
-        """Join a server by address, optionally accepting its resource packs."""
+                      accept_resource_packs: bool = False, locale: str = DEFAULT_LOCALE,
+                      protocol: int = DEFAULT_PROTOCOL) -> dict:
+        """Join a server by address with a fixed Bedrock protocol."""
         if type(accept_resource_packs) is not bool:
             raise TypeError("accept_resource_packs must be a boolean")
+        if type(protocol) is not int:
+            raise TypeError("protocol must be an integer")
         _validate_locale(locale)
         async with self._lifecycle:
             if self.bot is not None and self.bot.session_end is None:
                 raise RuntimeError("a player is already connected")
+            target = _ConnectionTarget(url, name, xuid, accept_resource_packs=accept_resource_packs,
+                                       locale=locale, protocol=protocol)
             if self.bot is not None:
                 await self._disconnect_owned(self.bot)
-            return await self._join(_ConnectionTarget(url, name, xuid, accept_resource_packs=accept_resource_packs,
-                                                      locale=locale))
+            return await self._join(target)
 
     async def reconnect(self) -> dict:
-        """Explicitly open a fresh connection using the last requested server and identity."""
+        """Open a fresh connection using the last requested server, identity and protocol."""
         async with self._admit_target() as target:
             return await self._replace_connection(target)
 
@@ -368,10 +385,12 @@ class MCPPlayer:
 
             self._target = target
             try:
+                bot_options = {}
                 if self._chat_languages:
-                    bot = Bot(target.name, chat_languages=self._chat_languages)
-                else:
-                    bot = Bot(target.name)
+                    bot_options["chat_languages"] = self._chat_languages
+                if target.protocol != DEFAULT_PROTOCOL:
+                    bot_options["protocol"] = target.protocol
+                bot = Bot(target.name, **bot_options)
                 options = {}
                 if target.locale != DEFAULT_LOCALE:
                     options["locale"] = target.locale
@@ -408,7 +427,10 @@ class MCPPlayer:
                     message = str(error)
                 elif isinstance(error, ResourcePackError) and str(error) == _PACK_HASH_MISMATCH:
                     message = _PACK_HASH_MISMATCH
-                diagnostic = _join_diagnostic(error, details, scheme, target.xuid, reason_name)
+                elif (bot is None and isinstance(error, ModuleNotFoundError)
+                      and error.name == f"bedrock_protocol.v{target.protocol}"):
+                    reason_name = "UNSUPPORTED_PROTOCOL"
+                diagnostic = _join_diagnostic(error, details, scheme, target, reason_name)
                 if details is not None and details.code_source != "http_status":
                     code = _join_failure_code(details)
                     if code is not None:
@@ -727,7 +749,7 @@ def create_server(*extensions: Callable[["MCPServer", MCPPlayer], None],
     """Register extra tools against the same player as the built-in tools."""
     from mcp.server.mcpserver import MCPServer
     from mcp.server.mcpserver.exceptions import ToolError
-    from pydantic import StrictBool
+    from pydantic import StrictBool, StrictInt
 
     from ._mcp_scripts import MCPScripts
 
@@ -737,7 +759,8 @@ def create_server(*extensions: Callable[["MCPServer", MCPPlayer], None],
     server = MCPServer("EndPilot", lifespan=player.lifespan)
 
     async def connect(url: str, name: str = "EndPilot", xuid: str | None = None, *,
-                      accept_resource_packs: StrictBool = False, locale: str = DEFAULT_LOCALE) -> dict:
+                      accept_resource_packs: StrictBool = False, locale: str = DEFAULT_LOCALE,
+                      protocol: StrictInt = DEFAULT_PROTOCOL) -> dict:
         """Join a Bedrock server. Use xuid for a remembered Xbox account.
 
         Use host:port (or [IPv6]:port) to try NetherNet HTTPS, NetherNet HTTP,
@@ -747,8 +770,11 @@ def create_server(*extensions: Callable[["MCPServer", MCPPlayer], None],
 
         Set accept_resource_packs to true to download and verify the server's resource packs.
         Set locale to the Bedrock language code for this connection.
+        Set protocol to a Bedrock protocol number supported by the installed codec. The
+        default is 2225, which is required for Xbox login.
         """
-        return await player.connect(url, name, xuid, accept_resource_packs=accept_resource_packs, locale=locale)
+        return await player.connect(url, name, xuid, accept_resource_packs=accept_resource_packs,
+                                    locale=locale, protocol=protocol)
 
     def register_join(tool):
         @wraps(tool)
