@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from bedrock_protocol import nbt
 
+from endpilot import vanilla_block_state_from_properties
 from endpilot.block_data import matches_vanilla_palette
 from endpilot.blocks import Blocks
 from endpilot.protocol import Protocol
@@ -40,10 +41,17 @@ class BlockSupportTests(unittest.TestCase):
             self.install(HEAD, AIR, layer=1)
 
     def install(self, position, ids, *, layer=0):
+        self.install_id(position, ids[self.id_index], layer=layer)
+
+    def install_state(self, position, name, properties):
+        state = vanilla_block_state_from_properties(name, properties, hashed=self.blocks.hashed_runtime_ids)
+        self.install_id(position, state.runtime_id)
+
+    def install_id(self, position, runtime_id, *, layer=0):
         x, y, z = position
         binding = self.codec.binding
         packet = binding.UpdateBlockPacket(
-            pos=binding.BlockPos(x=x, y=y, z=z), runtime_id=ids[self.id_index],
+            pos=binding.BlockPos(x=x, y=y, z=z), runtime_id=runtime_id,
             update_flags=0, layer=layer,
         )
         self.blocks._on_packet(self.codec.encode(packet))
@@ -94,6 +102,57 @@ class BlockSupportTests(unittest.TestCase):
                 self.assertIsNone(self.blocks._flat_stance(POSITION))
                 self.install(HEAD, GLASS)
                 self.assertIs(self.blocks._flat_stance(POSITION), False)
+
+    def test_snow_layer_collision_and_selection_heights_are_distinct(self):
+        for hashed in (True, False):
+            self.prepare_stance(hashed=hashed)
+            for covered in (0, 1):
+                for height in range(8):
+                    with self.subTest(hashed=hashed, covered=covered, height=height):
+                        self.install_state(POSITION, "minecraft:snow_layer", {"covered_bit": covered, "height": height})
+                        self.assertEqual(self.blocks.observed_block_collision_boxes(POSITION),
+                                         ((0, 0, 0, 1, height / 8, 1),) if height else ())
+                        self.assertEqual(self.blocks._outline_at(POSITION)[0],
+                                         (0, 0, 0, 1, (height + 1) / 8, 1))
+                        self.assertIs(self.blocks._flat_stance(POSITION, allow_vegetation=True), height == 0)
+
+    def test_thin_snow_clearance_checks_both_layers_and_excludes_powder_snow(self):
+        snow = (3699616834, 1179)
+        powder_snow = (0x0BB85623, 351)
+        for hashed in (True, False):
+            self.prepare_stance(hashed=hashed, explicit_extra=False)
+            self.install(HEAD, AIR, layer=1)
+            for primary, extra, expected in (
+                (snow, None, None),
+                (snow, UNKNOWN, None),
+                (snow, WATER, False),
+                (snow, AIR, True),
+                (UNKNOWN, AIR, None),
+                (powder_snow, AIR, False),
+            ):
+                with self.subTest(hashed=hashed, primary=primary, extra=extra):
+                    self.install(POSITION, primary)
+                    if extra is not None:
+                        self.install(POSITION, extra, layer=1)
+                    self.assertIs(self.blocks._flat_stance(POSITION, allow_vegetation=True), expected)
+
+    def test_collision_observation_distinguishes_torches_leaves_and_unknown(self):
+        for hashed in (True, False):
+            self.prepare_stance(hashed=hashed)
+            self.assertIsNone(self.blocks.observed_block_collision_boxes((4, 100, -10)))
+            for direction in ("unknown", "west", "east", "north", "south", "top"):
+                with self.subTest(hashed=hashed, direction=direction):
+                    self.install_state(POSITION, "minecraft:torch", {"torch_facing_direction": direction})
+                    self.assertEqual(self.blocks.observed_block_collision_boxes(POSITION), ())
+                    self.assertIsNotNone(self.blocks._outline_at(POSITION)[0])
+            for persistent in (0, 1):
+                for update in (0, 1):
+                    with self.subTest(hashed=hashed, persistent=persistent, update=update):
+                        self.install_state(
+                            POSITION, "minecraft:red_poplar_leaves", {"persistent_bit": persistent, "update_bit": update},
+                        )
+                        self.assertEqual(self.blocks.observed_block_collision_boxes(POSITION),
+                                         ((0, 0, 0, 1, 1, 1),))
 
     def test_only_a_complete_subchunk_can_confirm_an_omitted_extra_layer(self):
         for hashed in (True, False):

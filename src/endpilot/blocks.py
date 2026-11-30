@@ -2025,32 +2025,34 @@ class Blocks:
 
     def _stance_clearance(self, position: tuple[int, int, int], *, allow_vegetation: bool = False) -> bool | None:
         block = self.observed_block(position)
-        if allow_vegetation and block is not None and block.is_air is False:
+        body = None if block is None else block.is_air
+        if body is False:
             state = self._vanilla_state(block.runtime_id)
-            body = None if state is None else state.name in (
-                "minecraft:dandelion", "minecraft:fern", "minecraft:short_grass", "minecraft:wildflowers",
-            )
-            # A button or open gate does not change the walking surface. Use
-            # its observed shape, not the name alone: a closed gate is solid.
-            if (state is not None and state.collision_boxes == ()
-                    and state.name.endswith(("_button", "fence_gate"))):
-                x, y, z = position
-                body = self._stance_air(self.observed_block((x, y - 1, z), layer=1))
-            # Stock walking crossed these ground covers without stepping up.
-            if state is not None and state.name in (
-                "minecraft:allium", "minecraft:azure_bluet", "minecraft:blue_orchid",
-                "minecraft:brown_mushroom", "minecraft:bush", "minecraft:cornflower",
-                "minecraft:crimson_fungus", "minecraft:crimson_roots", "minecraft:deadbush",
-                "minecraft:firefly_bush", "minecraft:leaf_litter", "minecraft:lily_of_the_valley",
-                "minecraft:nether_sprouts", "minecraft:oxeye_daisy", "minecraft:pink_petals",
-                "minecraft:poppy", "minecraft:red_mushroom", "minecraft:red_tulip",
-                "minecraft:short_dry_grass", "minecraft:torchflower", "minecraft:warped_fungus",
-                "minecraft:warped_roots",
-            ):
-                x, y, z = position
-                body = self._stance_air(self.observed_block((x, y - 1, z), layer=1))
-        else:
-            body = self._stance_air(block)
+            if state is None:
+                body = None
+            elif state.name == "minecraft:snow_layer":
+                body = state.collision_boxes == ()
+            elif allow_vegetation:
+                body = state.name in (
+                    "minecraft:dandelion", "minecraft:fern", "minecraft:short_grass", "minecraft:wildflowers",
+                )
+                # A button or open gate with empty collision shares its dry supporting surface.
+                if state.collision_boxes == () and state.name.endswith(("_button", "fence_gate")):
+                    x, y, z = position
+                    body = self._stance_air(self.observed_block((x, y - 1, z), layer=1))
+                # Stock walking crossed these ground covers without stepping up.
+                if state.name in (
+                    "minecraft:allium", "minecraft:azure_bluet", "minecraft:blue_orchid",
+                    "minecraft:brown_mushroom", "minecraft:bush", "minecraft:cornflower",
+                    "minecraft:crimson_fungus", "minecraft:crimson_roots", "minecraft:deadbush",
+                    "minecraft:firefly_bush", "minecraft:leaf_litter", "minecraft:lily_of_the_valley",
+                    "minecraft:nether_sprouts", "minecraft:oxeye_daisy", "minecraft:pink_petals",
+                    "minecraft:poppy", "minecraft:red_mushroom", "minecraft:red_tulip",
+                    "minecraft:short_dry_grass", "minecraft:torchflower", "minecraft:warped_fungus",
+                    "minecraft:warped_roots",
+                ):
+                    x, y, z = position
+                    body = self._stance_air(self.observed_block((x, y - 1, z), layer=1))
         extra = self._stance_air(self.observed_block(position, layer=1))
         if body is False or extra is False:
             return False

@@ -5478,7 +5478,7 @@ class Movement:
                     discard_prediction()
                 raise
 
-        async def ascend(source, landing):
+        async def ascend(source, landing, *, descent_footing=False):
             nonlocal remaining, submitted, release_input, accepted_level, use_ground_velocity
             boost = self._navigation_ascent_boost(blocks)
             if boost is None or boost != graph.ascent_jump_boost:
@@ -5539,9 +5539,19 @@ class Movement:
                 if jump:
                     if not at_center(source, x, z):
                         return "position_changed"
+                    launch = self._input_position
                     await self.look_at((lx + 0.5, y, lz + 0.5))
                     if self._navigation_ascent_boost(blocks) != 0:
                         return "edge_unavailable"
+                    if descent_footing:
+                        # The previous descent can establish contact even when BDS sends no grounded correction.
+                        if self._input_position is not launch:
+                            return "position_changed"
+                        if not self._descent_has_footing(blocks, sy) or horizontal_speed() >= _REST_SPEED:
+                            return abandon("unknown", "edge_unavailable")
+                        status = stance_failure(graph.edge(source, landing), target)
+                        if status is not None:
+                            return abandon(status, "edge_unavailable")
                 # Under a qualified low roof, brake once the whole body clears the lip.
                 brake_progress = (0.5 + _PLAYER_HALF_WIDTH
                                   if blocks._ascent_low_roof((lx, ly + 2, lz)) is True else 0.7)
@@ -7583,7 +7593,7 @@ class Movement:
                             if await finish_walk_segment():
                                 continue
                             water_runout = None
-                            if deck_walk or descent_walk:
+                            if deck_walk or (descent_walk and (transition is not ascend or graph.ascent_jump_boost != 0)):
                                 return abandon("unknown", "edge_unavailable")
                             if transition is cross_tread:
                                 treads = tread_run(anchor, route)
@@ -7596,6 +7606,8 @@ class Movement:
                                 result = await transition(anchor, route[0], continuation=continuation)
                             elif transition is descend:
                                 result = await transition(anchor, route[0], terminal=len(route) == 1)
+                            elif transition is ascend:
+                                result = await transition(anchor, route[0], descent_footing=descent_walk)
                             else:
                                 result = await transition(anchor, route[0])
                             if isinstance(result, str):

@@ -7280,6 +7280,36 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
     async def test_near_floor_descent_correction_with_residual_horizontal_speed(self):
         await self.settle_near_floor_descent_correction(delta=(0.1, -0.08, 0.0))
 
+    async def test_walk_from_predicted_descent_landing_into_one_block_ascent(self):
+        self.prepare_descent()
+        self.set_position(0.5, 0.5, on_ground=True)
+        goal = FootGoal((3, 100, 0))
+        rules = NavigationRules(search_radius=3, vertical_radius=1)
+        falling = jumped = grounded = False
+
+        def report_position():
+            nonlocal falling, jumped, grounded
+            frame = self.stream.sent[-1]
+            flags = self.binding.PlayerAuthInputPacket.InputData
+            if not falling and frame.pos.x >= 1.3:
+                falling = True
+                self.correct_position(1.5, 100.72, 0.5, on_ground=False, tick=frame.client_tick,
+                                      delta=(0, -0.2, 0))
+            if flags.START_JUMPING in frame.input_data:
+                self.assertTrue(falling)
+                self.assertIs(self.bot.movement_state.on_ground, False)
+                jumped = True
+            if jumped and not grounded and frame.pos.x >= 3 and abs(frame.pos.y - 101.62) < 0.05:
+                grounded = True
+                self.correct_position(3.5, 101.62, 0.5, on_ground=True, tick=frame.client_tick)
+
+        self.stream.on_send = report_position
+        result = await self.bot.navigate(goal, rules=rules)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertTrue(grounded)
+        self.assertEqual(len(self.jump_input()), 1)
+        self.assert_released()
+
     async def test_new_airborne_correction_invalidates_predicted_descent_footing(self):
         goal, rules, landing = await self.settle_near_floor_descent_correction()
         self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "found")

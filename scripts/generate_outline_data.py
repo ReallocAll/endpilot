@@ -37,9 +37,9 @@ _SOLID_BLOCKS = frozenset("""
     mycelium nether_brick netherite_block netherrack obsidian
     packed_ice pale_moss_block podzol polished_andesite polished_basalt polished_blackstone
     polished_blackstone_bricks polished_deepslate polished_diorite polished_granite prismarine purpur_block
-    quartz_block quartz_bricks raw_copper_block raw_gold_block raw_iron_block red_nether_brick red_sand red_sandstone
-    redstone_block reinforced_deepslate sand sandstone smooth_stone snow stone stone_bricks stripped_crimson_stem
-    stripped_warped_stem tuff warped_stem
+    quartz_block quartz_bricks raw_copper_block raw_gold_block raw_iron_block red_nether_brick red_poplar_leaves
+    red_sand red_sandstone redstone_block reinforced_deepslate sand sandstone smooth_stone snow stone stone_bricks
+    stripped_crimson_stem stripped_warped_stem tuff warped_stem
     barrel blast_furnace crafting_table furnace lit_blast_furnace lit_furnace lit_smoker smithing_table smoker
 """.split())
 _SOLID_FAMILIES = (
@@ -235,6 +235,15 @@ def collision_shape(row):
     elif name in _WOOL_CARPETS:
         if row["states"] != "{}" or row["collision_shapes"] != _WOOL_CARPET_COLLISION:
             raise ValueError(f"unexpected wool carpet state or collision geometry for {row['name']}")
+    elif name == "snow_layer":
+        # The thinnest snow has a selection box but no player collision.
+        height = parse_properties(row["states"])["height"][1]
+        expected = [[0, 0, 0, 1, height / 8, 1]] if height else []
+        if row["collision_shapes"] != expected:
+            raise ValueError(f"unexpected snow layer collision geometry for {row['states']}")
+    elif name == "torch":
+        if row["collision_shapes"] != []:
+            raise ValueError(f"unexpected torch collision geometry for {row['states']}")
     elif name not in _COLLISION_BLOCKS and not name.endswith(_COLLISION_FAMILIES):
         return None
     return _exported_collision_shape(row)
