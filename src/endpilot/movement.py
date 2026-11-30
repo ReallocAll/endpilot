@@ -493,6 +493,7 @@ class Movement:
         self._move_target: tuple[float, float, float] | None = None
         self._movement_speed = 0.1 if movement_speed is None else movement_speed
         self._observed_sprint_speed_at = None
+        self._observed_walk_speed_at = None
         self._rotation = (0.0, 0.0)  # pitch, yaw in degrees
         self._last_submitted_rotation: tuple[float, float] | None = None
         self._sending_rotation: tuple[float, float] | None = None
@@ -955,18 +956,26 @@ class Movement:
                 if speed is not None:
                     self._movement_speed = speed
                     self._observed_sprint_speed_at = None
-                    if math.isclose(speed, .13, abs_tol=1e-6):
+                    walk_speed = math.isclose(speed, .10, abs_tol=1e-6)
+                    sprint_speed = math.isclose(speed, .13, abs_tol=1e-6)
+                    if walk_speed or sprint_speed:
                         attr = next(a for a in packet.attribute_data if str(a.name) == "minecraft:movement")
                         mods = attr.modifiers
-                        if len(mods) == 1:
+                        stamp = int(packet.tick), self._pose_generation
+                        if not math.isclose(attr.default_value, .10, abs_tol=1e-6):
+                            return
+                        if walk_speed and not mods:
+                            previous = self._observed_walk_speed_at
+                            if previous is None or previous[1] != stamp[1] or stamp[0] > previous[0]:
+                                self._observed_walk_speed_at = stamp
+                        elif sprint_speed and len(mods) == 1:
                             mod = mods[0]
                             if (str(mod.id) == "d208fc00-42aa-4aad-9276-d5446530de43"
                                     and str(mod.name) == "Sprinting speed boost"
                                     and mod.operation == b.AttributeModifierOperation.OPERATION_MULTIPLY_TOTAL
                                     and mod.operand == b.AttributeOperands.OPERAND_CURRENT
-                                    and math.isclose(mod.amount, .30, abs_tol=1e-6)
-                                    and math.isclose(attr.default_value, .10, abs_tol=1e-6)):
-                                self._observed_sprint_speed_at = int(packet.tick), self._pose_generation
+                                    and math.isclose(mod.amount, .30, abs_tol=1e-6)):
+                                self._observed_sprint_speed_at = (*stamp, self._tick)
             return
         elif raw.packet_id == b.SetActorDataPacket.ID:
             packet = self.packets.protocol.decode(raw)
@@ -3480,7 +3489,7 @@ class Movement:
         rolling = False
         corner_corridor = last_cruise_corridor = recenter_corridor = None
         skipped_corner = None
-        sprint_neutral_sent = False
+        recovered_sprint = None
         sprint_start = sprint_corridor = None
         used_ascents = set()
         aimed_cell = None
@@ -3803,15 +3812,28 @@ class Movement:
 
         def recoverable_sprint():
             marker = self._observed_sprint_speed_at
-            return (not sprint_neutral_sent and marker is not None
-                    and marker[1] == self._pose_generation and 0 < self._tick - marker[0] <= 2
-                    and math.isclose(self._movement_speed, .13, abs_tol=1e-6))
+            if (marker is None or marker[1] != self._pose_generation
+                    or not math.isclose(self._movement_speed, .13, abs_tol=1e-6)):
+                return False
+            tick, generation, received_tick = marker
+            age = self._tick - tick
+            # A stock corner boost can arrive after two further inputs. Use
+            # that extra tick only on receipt and inside the checked turn.
+            delayed_corner = corner_corridor is not None and age == 3 and received_tick == self._tick
+            if not (0 < age <= 2 or delayed_corner):
+                return False
+            if recovered_sprint is None or recovered_sprint[1] != generation:
+                return True
+            # A newer copy of the same boost is still part of the old sprint.
+            reset = self._observed_walk_speed_at
+            return reset is not None and reset[1] == generation and recovered_sprint[0] < reset[0] < tick
 
         async def release_sprint(corridor, walk_args):
-            nonlocal sprint_neutral_sent, remaining, release_input
+            nonlocal recovered_sprint, remaining, release_input
+            marker = self._observed_sprint_speed_at
             await send_input(False, move_vector=(0., 0.), **walk_args,
                              validate_step=lambda a, b: check_cruise_step(a, b, corridor, neutral_sprint=True))
-            sprint_neutral_sent = True
+            recovered_sprint = marker
             remaining -= 1
             release_input = True
             await asyncio.sleep(.05)

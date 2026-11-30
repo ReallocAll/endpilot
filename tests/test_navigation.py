@@ -1613,7 +1613,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
         goal = FootGoal((4, 100, 3))
         rules = NavigationRules(7, 0)
-        for mode in ("reset", "persistent", "unmarked", "stale", "blocked", "missing"):
+        for mode in ("reset", "delayed", "persistent", "unmarked", "stale", "blocked", "missing"):
             with self.subTest(mode=mode):
                 self.set_block((4, 99, 0), floor)
                 self.set_block((4, 99, 0), self.AIR, layer=1)
@@ -1629,7 +1629,8 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     tick = int(frame.client_tick)
                     if started is None and frame.pos.z > .55 and frame.pos_delta.x > .02:
                         started = len(self.stream.sent)
-                        update(.13, max(0, tick - (4 if mode == "stale" else 0)),
+                        delay = {"stale": 4, "delayed": 2}.get(mode, 0)
+                        update(.13, max(0, tick - delay),
                                [] if mode == "unmarked" else [sprint])
                         if mode == "blocked":
                             self.set_block((4, 99, 0), self.AIR)
@@ -1638,14 +1639,14 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     elif (started is not None and not releases
                           and max(abs(frame.move.x), abs(frame.move.y)) == 0):
                         releases.append(len(self.stream.sent))
-                        if mode == "reset":
+                        if mode in ("reset", "delayed"):
                             update(.10, tick, [])
 
                 self.stream.on_send = report
                 result = await self.bot.navigate(goal, ticks=160, rules=rules)
                 self.assertIsNotNone(started)
                 after = self.stream.sent[started:]
-                if mode == "reset":
+                if mode in ("reset", "delayed"):
                     self.assertEqual(result.status, "reached")
                     self.assertEqual(releases, [started + 1])
                     self.assertTrue(any(max(abs(p.move.x), abs(p.move.y)) > .01 for p in after[1:]))
@@ -1675,7 +1676,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             msg = b.UpdateAttributesPacket(runtime_id=1, tick=tick, attribute_data=[attr])
             self.movement._on_packet(self.stream.protocol.encode(msg))
 
-        for mode in ("reset", "persistent", "unmarked", "stale"):
+        for mode in ("reset", "delayed", "persistent", "unmarked", "stale"):
             with self.subTest(mode=mode):
                 self.set_position(.5, .5, on_ground=True)
                 self.stream.sent.clear()
@@ -1688,7 +1689,8 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     tick = int(frame.client_tick)
                     if started is None and frame.pos.x >= .90 and frame.move.y:
                         started = len(self.stream.sent)
-                        update(.13, max(0, tick - (4 if mode == "stale" else 0)),
+                        delay = {"stale": 4, "delayed": 2}.get(mode, 0)
+                        update(.13, max(0, tick - delay),
                                [] if mode == "unmarked" else [sprint])
                     elif started is not None and released is None and not (frame.move.x or frame.move.y):
                         released = len(self.stream.sent)
@@ -1733,6 +1735,52 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         attr = b.AttributeData(name="minecraft:movement", current_value=value, default_value=.1, modifiers=modifiers)
         packet = b.UpdateAttributesPacket(runtime_id=1, tick=tick, attribute_data=[attr])
         self.movement._on_packet(self.stream.protocol.encode(packet))
+
+    async def test_navigation_recovers_each_sprint_only_after_a_canonical_walk_reset(self):
+        goal = self.prepare_sprint_route()
+        sleep = asyncio.sleep
+
+        async def yield_frame(delay):
+            await sleep(0 if delay == .05 else delay)
+
+        for mode in ("reset", "duplicate", "stale_reset", "modified_reset"):
+            with self.subTest(mode=mode):
+                self.set_position(.5, .5, on_ground=True, teleport=True)
+                self.report_sprint_speed(self.movement._tick - 1, .10)
+                self.stream.sent.clear()
+                boosts, neutrals = [], []
+
+                def report():
+                    frame = self.stream.sent[-1]
+                    tick = frame.client_tick
+                    moving = max(abs(frame.move.x), abs(frame.move.y)) > .01
+                    if moving and ((not boosts and frame.pos.x >= .9)
+                                   or (len(boosts) == len(neutrals) == 1 and frame.pos.x >= 3.9)):
+                        boosts.append(tick)
+                        self.report_sprint_speed(tick, .13, vanilla=True)
+                    elif not moving and boosts and (len(neutrals) < len(boosts) or mode == "duplicate"):
+                        neutrals.append(tick)
+                        if mode == "duplicate":
+                            self.report_sprint_speed(tick, .13, vanilla=True)
+                        elif len(neutrals) == 1 or mode == "reset":
+                            reset = boosts[0] - 1 if mode == "stale_reset" else tick
+                            self.report_sprint_speed(reset, .10, vanilla=mode == "modified_reset")
+
+                self.stream.on_send = report
+                with patch("endpilot.movement.asyncio.sleep", yield_frame):
+                    result = await self.bot.navigate(goal, rules=NavigationRules(8, 0))
+                if mode == "reset":
+                    self.assertEqual((result.status, result.stand_position), ("reached", (8, 100, 0)))
+                    self.assertEqual(neutrals, [tick + 1 for tick in boosts])
+                    self.assertEqual(len(neutrals), 2)
+                else:
+                    self.assertEqual(result.status, "unknown")
+                    self.assertEqual(len(boosts), 1 if mode == "duplicate" else 2)
+                    after_boost = [p for p in self.stream.sent if p.client_tick > boosts[-1]]
+                    self.assertEqual(len(after_boost), 3 if mode == "duplicate" else 2)
+                    self.assertTrue(all(p.move.x == p.move.y == 0 for p in after_boost))
+                self.assert_released()
+        self.stream.on_send = None
 
     async def test_navigation_sprint_uses_vanilla_speed_then_brakes_for_arrival_or_turn(self):
         flags = self.binding.PlayerAuthInputPacket.InputData
