@@ -50,6 +50,11 @@ _ORDINARY_MINING_REACH = 4.5
 _ORDINARY_FLUID_BLOCKS = frozenset({
     "minecraft:water", "minecraft:flowing_water", "minecraft:lava", "minecraft:flowing_lava",
 })
+_FALLING_BLOCKS = frozenset({
+    "minecraft:sand", "minecraft:red_sand", "minecraft:gravel",
+    "minecraft:suspicious_sand", "minecraft:suspicious_gravel",
+})
+_DIG_FLOW_OFFSETS = tuple(offset for offset in FACE_OFFSETS.values() if offset[1] >= 0)
 # Entry cost and allowed properties of observed dry permutations. None blocks propagation.
 _BLOCK_LIGHT_MATERIALS = {
     "minecraft:stone": (None, {}),
@@ -121,6 +126,10 @@ async def _prepare_block_palette() -> None:
         vanilla_blocks(2225)
 
     await asyncio.to_thread(load)
+
+
+def _is_falling_block(name: str) -> bool:
+    return name in _FALLING_BLOCKS or name.endswith("_concrete_powder")
 
 
 def _publisher_bounds(packet) -> tuple[int, int, int, int]:
@@ -1954,6 +1963,24 @@ class Blocks:
         if observation.is_air:
             return True
         return False if self._vanilla_state(observation.runtime_id) is not None else None
+
+    def _navigation_dig_clearance(self, position: tuple[int, int, int]) -> bool | None:
+        """Check for flow into the break and for a falling block directly above."""
+        x, y, z = position
+        unknown = False
+        for dx, dy, dz in _DIG_FLOW_OFFSETS:
+            adjacent = (x + dx, y + dy, z + dz)
+            for layer in (0, 1):
+                block = self.observed_block(adjacent, layer=layer)
+                if block is not None and block.is_air is True:
+                    continue
+                state = None if block is None else self._vanilla_state(block.runtime_id)
+                if state is None:
+                    unknown = True
+                elif state.name in _ORDINARY_FLUID_BLOCKS or (
+                        dy == 1 and layer == 0 and _is_falling_block(state.name)):
+                    return False
+        return None if unknown else True
 
     def _water_contact(self, eye: tuple[float, float, float]) -> bool | None:
         """Find observed water in the center column of the standing player span."""

@@ -16,7 +16,8 @@ from .block_raycast import (
     trace_mining_face,
 )
 from .blocks import (
-    FACE_OFFSETS, BlockObservation, Blocks, BlockState, BlockStateObservation, _ORDINARY_MINING_REACH,
+    FACE_OFFSETS, BlockObservation, Blocks, BlockState, BlockStateObservation, _is_falling_block,
+    _ORDINARY_MINING_REACH,
     vanilla_block_state_from_properties,
 )
 
@@ -277,7 +278,8 @@ class NavigationRules:
     orthogonal crossings of still-water pools four to six columns across and
     three blocks deep.
     An observed route without edits takes priority over an edited route.
-    Digging also requires an allowed block name and usable mining equipment.
+    Digging requires an allowed block name, usable mining equipment, and
+    observed clearance from adjacent fluid and falling blocks directly above.
     Placement requires an available, stable full-cube support with a known state.
     Sprinting is an execution option for verified straight dry ground in Survival.
     """
@@ -1119,8 +1121,7 @@ class _StandingGraph:
             return None
         name = self.rules.support_block
         # A falling block may leave the destination immediately after placement.
-        if name in ("minecraft:sand", "minecraft:red_sand", "minecraft:gravel",
-                    "minecraft:suspicious_sand", "minecraft:suspicious_gravel") or name.endswith("_concrete_powder"):
+        if _is_falling_block(name):
             return None
         support = vanilla_block_state_from_properties(name, {}, hashed=self.blocks.hashed_runtime_ids)
         material = None if support is None else self.blocks._vanilla_state(support.runtime_id)
@@ -1200,11 +1201,14 @@ class _StandingGraph:
         while digs:
             unresolved = None
             for edit in digs:
+                safe = blocks._navigation_dig_clearance(edit.position)
+                if safe is False:
+                    continue
                 hit = trace_mining_face(eye, edit.position, dimension_id=blocks.dimension_id,
                                         max_distance=_ORDINARY_MINING_REACH, outline_at=blocks._outline_at)
-                if hit.status == "hit":
+                if safe is True and hit.status == "hit":
                     break
-                if hit.status == "unknown":
+                if hit.status in ("hit", "unknown"):
                     unresolved = edit
             else:
                 if unresolved is None:

@@ -2054,6 +2054,8 @@ class Bot:
         state = None if block is None else blocks._vanilla_state(block.runtime_id)
         if state is None or state.is_air or not state.unit_cube or state.mining_rule is None:
             return None
+        if require_dry and blocks._navigation_dig_clearance(position) is not True:
+            return None
         return state
 
     def _navigation_edit_resources(self, rules: NavigationRules, owned_request):
@@ -2207,6 +2209,7 @@ class Bot:
         dig = edit.kind == "dig"
         dig_state = self._navigation_dig_rule(edit.position) if dig else None
         if dig and (dig_state is None or dig_state.name != edit.block_name):
+            validate_edit(None)
             return "unknown"
         placement_goal = None if dig else BlockPlacementGoal(edit.position)
 
@@ -2306,8 +2309,12 @@ class Bot:
                 return "unknown"
             if dig:
                 def check_start():
-                    if not held() or self._navigation_dig_rule(edit.position) != dig_state or not mark():
-                        raise MiningFaceUnavailable("target_changed")
+                    if held():
+                        if self._navigation_dig_rule(edit.position) != dig_state:
+                            validate_edit(None)
+                        elif mark():
+                            return
+                    raise MiningFaceUnavailable("target_changed")
 
                 def accept_air(update):
                     state = blocks._vanilla_state(update.runtime_id)

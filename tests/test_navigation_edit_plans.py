@@ -9,6 +9,7 @@ from unittest.mock import patch
 from endpilot import (
     AllGoal, BlockInteractionGoal, FootGoal, NavigationCosts, NavigationEdit, NavigationRules, XZGoal, YGoal,
 )
+from endpilot.block_raycast import MiningFaceResult
 from endpilot.blocks import vanilla_block_state_from_properties
 from endpilot.containers import Containers
 from endpilot.inventory import Inventory
@@ -168,6 +169,53 @@ class NavigationEditPlanTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.plan(goal).edits,
                                  (NavigationEdit("dig", self.START, obstacle, "minecraft:stone"),))
         self.assertEqual(self.stream.sent, [])
+
+    def test_dig_checks_side_and_overhead_hazards_in_both_layers(self):
+        route = (self.START, (1, 100, 0), (2, 100, 0))
+        obstacle = (1, 101, 0)
+        side, above = (1, 101, -1), (1, 102, 0)
+        lava = vanilla_block_state_from_properties("minecraft:flowing_lava", {"liquid_depth": 1},
+                                                   hashed=True).runtime_id
+        sand = vanilla_block_state_from_properties("minecraft:sand", {}, hashed=True).runtime_id
+        goal = FootGoal(route[-1])
+        for position, layer, hazard in ((side, 0, self.WATER), (side, 1, self.WATER),
+                                        (above, 0, lava), (above, 0, sand)):
+            with self.subTest(position=position, layer=layer, hazard=hazard):
+                self.terrain(route, obstructions=(obstacle,))
+                self.set_block(position, hazard, layer=layer)
+                plan = self.plan(goal)
+                self.assertEqual((plan.status, plan.edits), ("unreachable", ()))
+        self.assertEqual(self.stream.sent, [])
+
+    def test_dig_keeps_missing_hazard_evidence_prospective(self):
+        route = (self.START, (1, 100, 0), (2, 100, 0))
+        obstacle, side = route[1], (1, 100, -1)
+        self.terrain(route, obstructions=(obstacle,))
+        goal = FootGoal(route[-1])
+        edit = (NavigationEdit("dig", self.START, obstacle, "minecraft:stone"),)
+        self.set_block((1, 100, -2), self.WATER)
+        self.assertEqual(self.plan(goal).edits, edit)
+        for layer in (0, 1):
+            with self.subTest(layer=layer):
+                key = (*side, layer)
+                dry = self.blocks._updates.pop(key)
+                plan = self.plan(goal)
+                self.assertEqual((plan.status, plan.edits), ("unknown", ()))
+                self.set_block(side, dry, layer=layer)
+                self.assertEqual(self.plan(goal).edits, edit)
+
+    def test_dig_only_keeps_unresolved_mining_rays_prospective(self):
+        route = (self.START, (1, 100, 0), (2, 100, 0))
+        obstacle = route[1]
+        self.terrain(route, obstructions=(obstacle,), unknown=(((1, 100, -1), 1),))
+        goal = FootGoal(route[-1])
+        for ray_status, status in (("excluded", "unreachable"), ("no_sample", "unreachable"),
+                                   ("unknown", "unknown")):
+            with self.subTest(ray_status=ray_status):
+                hit = MiningFaceResult(ray_status, self.blocks.dimension_id, obstacle)
+                with patch("endpilot.navigation.trace_mining_face", return_value=hit):
+                    plan = self.plan(goal)
+                self.assertEqual((plan.status, plan.edits), (status, ()))
 
     def test_normal_route_and_edit_search_share_the_expansion_budget(self):
         route = (self.START, (1, 100, 0), (2, 100, 0))

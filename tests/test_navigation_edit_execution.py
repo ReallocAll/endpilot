@@ -22,6 +22,7 @@ PICKAXE_ID = 100
 STONE_ID = 101
 OTHER_ITEM_ID = 102
 STONE_NAME = "minecraft:stone"
+WATER = vanilla_block_state_from_properties("minecraft:water", {"liquid_depth": 0}, hashed=True).runtime_id
 DIG = NavigationRules(search_radius=5, vertical_radius=1, max_digs=1, dig_blocks=(STONE_NAME,))
 PLACE = NavigationRules(search_radius=5, vertical_radius=1, max_placements=1)
 
@@ -237,6 +238,73 @@ class NavigationEditExecutionTests(_PlacementHarness):
                 self.assertIn(result.status, ("unknown", "unreachable"))
                 self.assertEqual(self.wire.sent, [])
                 self.assertEqual(self.blocks.observed_block(DESCENT_OBSTACLE).runtime_id, STONE)
+
+    async def test_water_at_commit_invalidates_a_dry_dig(self):
+        await self.corridor(obstacle=(1, 100, 0))
+        original_send = self.movement._send_block_actions_owned
+        became_wet = False
+
+        async def wet_before_start(actions, **kwargs):
+            nonlocal became_wet
+            if any(action == "START_DESTROY_BLOCK" for action, _, _ in actions):
+                await self.deliver(self.block((1, 100, -1), WATER))
+                became_wet = True
+            return await original_send(actions, **kwargs)
+
+        self.assertEqual(self.bot.plan_navigation(self.goal, rules=DIG).status, "found")
+        with patch.object(self.movement, "_send_block_actions_owned", wet_before_start):
+            result = await self.bot.navigate(self.goal, rules=DIG)
+        self.assertTrue(became_wet)
+        self.assertEqual(result.status, "unreachable")
+        self.assertEqual(self.mining_actions(), [])
+        self.assertIsNone(self.blocks.mining_target)
+
+    async def test_water_during_mining_releases_it(self):
+        await self.corridor(obstacle=(1, 100, 0))
+        pending = await self.arm_mining()
+        await self.deliver(self.block((1, 100, -1), WATER, layer=1))
+        self.assertEqual((await asyncio.wait_for(pending, 1)).status, "unknown")
+        self.assertEqual([a.player_action_type.name for a in self.mining_actions()],
+                         ["START_DESTROY_BLOCK", "ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+        self.assertIsNone(self.blocks.mining_target)
+
+    async def test_new_water_replans_to_the_other_dig(self):
+        primary, alternate = (1, 100, 0), (1, 100, 1)
+        side_water = self.block((1, 100, -1), WATER)
+        original_send = self.movement._send_block_actions_owned
+        for change_at in ("plan", "start"):
+            with self.subTest(change_at=change_at):
+                await self.corridor(obstacle=primary)
+                extra = [self.block((x, y, 1)) for x, y in product(range(3), (100, 101))
+                         if (x, y, 1) != alternate]
+                for x, y in product(range(-1, DESTINATION[0] + 2), range(98, 104)):
+                    extra.append(self.block((x, y, 2), STONE))
+                    extra.append(self.block((x, y, 2), layer=1))
+                await self.deliver(*extra)
+                plans = []
+
+                def observe_plan(plan):
+                    plans.append(plan)
+                    if change_at == "plan" and len(plans) == 1:
+                        self.blocks._on_packet(self.bot.protocol.encode(side_water))
+
+                async def wet_before_start(actions, **kwargs):
+                    if change_at == "start" and any(
+                        kind == "START_DESTROY_BLOCK" and position == primary for kind, position, _ in actions
+                    ):
+                        await self.deliver(side_water)
+                    return await original_send(actions, **kwargs)
+
+                with patch.object(self.movement, "_send_block_actions_owned", wet_before_start):
+                    pending = await self.arm_mining(on_plan=observe_plan)
+                    starts = [a for a in self.mining_actions() if a.player_action_type.name == "START_DESTROY_BLOCK"]
+                    start, = starts
+                    self.assertEqual((start.pos.x, start.pos.y, start.pos.z), alternate)
+                    await self.deliver(self.block(alternate))
+                    result = await asyncio.wait_for(pending, 5)
+                self.assertEqual((result.status, result.stand_position), ("reached", DESTINATION))
+                self.assertEqual([edit.position for plan in plans for edit in plan.edits], [primary, alternate])
+                self.assertEqual(self.blocks.observed_block(primary).runtime_id, STONE)
 
     async def test_dig_does_not_advance_after_the_air_receipt_matches(self):
         await self.corridor(obstacle=OBSTACLE, tool=False)
