@@ -212,9 +212,10 @@ An edit with an uncertain outcome ends the action with `unknown`.
 When the bounded search finds an otherwise viable edit route blocked by a
 known permission denial, the result is `rejected` with `reason` set to
 `mine_permission` or `build_permission`.
-A server rejection of the inventory swap used to equip an edit returns
-`rejected` with a reason such as `inventory_swap:ERROR`. An incomplete
-or missing receipt leaves the outcome `unknown`. The reason is `None`
+A server rejection of a move or swap used to equip an edit returns
+`rejected` with a reason such as `inventory_move:ERROR` or
+`inventory_swap:ERROR`. An incomplete or missing receipt leaves the outcome
+`unknown`. The reason is `None`
 for outcomes without an explicit rejection.
 
 ## Stop a route

@@ -4,6 +4,7 @@ import asyncio
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from functools import partial
 from inspect import getattr_static, isasyncgenfunction, isawaitable, iscoroutine, iscoroutinefunction
 from math import inf, isclose
@@ -2061,8 +2062,9 @@ class Bot:
         registry = self.item_registry
         mine_denied = self._navigation_edit_permission_denied("dig")
         build_denied = self._navigation_edit_permission_denied("place")
-        # A confirmed swap preserves the carried resources even though its slots change.
-        resource_snapshot = (mine_denied, build_denied, registry, Counter(map(_stack_snapshot, slots.values())))
+        # A confirmed transfer can change a stack's slot or network ID without changing its contents.
+        stacks = Counter(replace(_stack_snapshot(item), net_id=None) for item in slots.values())
+        resource_snapshot = (mine_denied, build_denied, registry, stacks)
 
         def can_dig(position):
             state = self._navigation_dig_rule(position, require_dry=False)
@@ -2079,58 +2081,93 @@ class Bot:
             count = sum(item.stack_size for item in slots.values() if registry.name_for_id(item.id) == rules.support_block)
         return _NavigationEditResources(digs, count, resource_snapshot, mine_denied, build_denied)
 
-    async def _swap_navigation_item(self, inventory, source, destination, slots, admit, time_left):
+    async def _transfer_navigation_item(self, inventory, source, destination, slots, admit, time_left):
         containers = self._containers
         if containers is None:
             return "unreachable"
         source_before, destination_before = (_stack_snapshot(slots[index]) for index in (source, destination))
         endpoints = frozenset(((None, source), (None, destination)))
         owned_window = None
-        confirmed = False
+        confirmed_item = None
+        moving_to_empty = destination_before.item_id == 0
 
         def remember_window(window):
             nonlocal owned_window
             owned_window = window
 
-        def require_swap_slots():
+        def require_transfer_slots():
             if (not admit(None)
                     or _stack_snapshot(self._navigation_inventory_slot(inventory, source)) != source_before
                     or _stack_snapshot(self._navigation_inventory_slot(inventory, destination)) != destination_before):
                 raise _InventoryMoveNotSubmitted("navigation inventory changed before transfer")
 
-        def mark_confirmed():
-            nonlocal confirmed
-            confirmed = True
+        def confirm_swap():
+            nonlocal confirmed_item
+            confirmed_item = source_before
+
+        def confirm_move(amount):
+            nonlocal confirmed_item
+            item = inventory._observed_stack(destination)
+            if (amount == source_before.count and item is not None
+                    and item == replace(source_before, net_id=item.net_id)):
+                confirmed_item = item
 
         failure = rejection = None
         try:
             window = containers.window
             if window is None:
                 window = await containers.open_inventory_screen(
-                    timeout=time_left(), _on_observed=remember_window, _before_send=require_swap_slots,
+                    timeout=time_left(), _on_observed=remember_window, _before_send=require_transfer_slots,
                 )
-            require_swap_slots()
+            require_transfer_slots()
 
-            def current():
-                if containers.window is not window or containers._window_close_requested:
+            transfer_started = False
+
+            def window_current():
+                return containers.window is window and not containers._window_close_requested
+
+            def check_submission():
+                nonlocal transfer_started
+                if not window_current():
                     return False
-                # The checked swap registers its request before calling this guard.
+                # The checked transfer registers its request before calling this guard.
                 pending = inventory._requests_for_endpoints(endpoints)
                 if len(pending) != 1 or pending[0].endpoints != endpoints or pending[0].submitted:
                     return False
                 own, = pending
-                return (_stack_snapshot(self._navigation_inventory_slot(inventory, source, own)) == source_before
-                        and _stack_snapshot(self._navigation_inventory_slot(inventory, destination, own)) == destination_before
-                        and admit(own, submitting=True))
+                transfer_started = (
+                    _stack_snapshot(self._navigation_inventory_slot(inventory, source, own)) == source_before
+                    and _stack_snapshot(self._navigation_inventory_slot(inventory, destination, own)) == destination_before
+                    and admit(own, submitting=True)
+                )
+                return transfer_started
 
-            reply = await inventory.swap_items(
-                source, destination, timeout=time_left(), _checked_window=current, _on_confirmed=mark_confirmed,
-            )
+            if moving_to_empty:
+                def move_window_current():
+                    if not transfer_started:
+                        return check_submission()
+                    # Both endpoints are player slots, so the matching verdict
+                    # can still settle them after navigation closes its window.
+                    return self._inventory is inventory and not inventory._request_stream_ended
+
+                reply = await inventory.move_item(
+                    source, destination, source_before.count, timeout=time_left(),
+                    _expected_slots=(source_before, destination_before), _window_is_current=move_window_current,
+                    _on_range_confirmed=confirm_move,
+                )
+            else:
+                reply = await inventory.swap_items(
+                    source, destination, timeout=time_left(), _checked_window=check_submission, _on_confirmed=confirm_swap,
+                )
+            if reply is None:
+                return "unknown"
             if reply.result.name != "SUCCESS":
-                rejection = ("rejected", f"inventory_swap:{reply.result.name}")
+                operation = "move" if moving_to_empty else "swap"
+                rejection = ("rejected", f"inventory_{operation}:{reply.result.name}")
                 return rejection
-            if (not confirmed or _stack_snapshot(self._navigation_inventory_slot(inventory, source)) != destination_before
-                    or _stack_snapshot(self._navigation_inventory_slot(inventory, destination)) != source_before):
+            if (confirmed_item is None
+                    or _stack_snapshot(self._navigation_inventory_slot(inventory, source)) != destination_before
+                    or _stack_snapshot(self._navigation_inventory_slot(inventory, destination)) != confirmed_item):
                 return "unknown"
         except BaseException as error:
             failure = error
@@ -2138,7 +2175,7 @@ class Bot:
         finally:
             if owned_window is not None and owned_window is containers.window:
                 try:
-                    # An owned window still needs a close request when the swap wait was interrupted.
+                    # An owned window still needs a close request when the transfer wait was interrupted.
                     remaining = time_left()
                     cleanup_time = min(remaining, 1) if remaining > 0 else 1
                     async with asyncio.timeout(cleanup_time):
@@ -2148,7 +2185,7 @@ class Bot:
                         raise
                     if failure is not None:
                         failure.add_note(f"navigation inventory close failed: {error!r}")
-        return "confirmed"
+        return confirmed_item
 
     async def _apply_navigation_edit(self, edit: NavigationEdit, valid_stance, validate_edit, mark_submitted, advance, deadline):
         blocks, movement, inventory, creative = self._blocks, self._movement, self._inventory, self._creative
@@ -2237,23 +2274,24 @@ class Bot:
         try:
             if not admit(None):
                 return "unknown"
-            swapped = slot >= 9
-            if swapped:
+            transferred = slot >= 9
+            if transferred:
                 destination = min((index for index in slots if index < 9
                                    and slots[index].net_id_variant != item.net_id_variant),
                                   key=lambda index: (bool(slots[index].id), index != selected, index), default=None)
                 if destination is None:
                     return "unreachable"
-                status = await self._swap_navigation_item(
+                result = await self._transfer_navigation_item(
                     inventory, slot, destination, slots, admit, time_left,
                 )
-                if status != "confirmed":
-                    return status
+                if not isinstance(result, HeldItemStack):
+                    return result
                 slot = destination
                 item = self._navigation_inventory_slot(inventory, slot)
-                if _stack_snapshot(item) != before:
+                if _stack_snapshot(item) != result:
                     return "unknown"
-            if slot != selected or swapped:
+                before = result
+            if slot != selected or transferred:
                 await inventory.announce_equipment(slot, item, _before_send=verify_selection)
                 expected_selection = selection + int(slot != selected)
                 if inventory.selection_revision != expected_selection:

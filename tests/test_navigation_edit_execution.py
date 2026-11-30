@@ -73,10 +73,10 @@ class NavigationEditExecutionTests(_PlacementHarness):
     def equipment_packets(self):
         return [packet for packet in self.wire.sent if isinstance(packet, self.b.MobEquipmentPacket)]
 
-    def reply_to_inventory_swaps(self, *, verdict="SUCCESS", partial=False):
+    def reply_to_inventory_transfers(self, *, verdict="SUCCESS", partial=False, moved_count=None):
         b = self.b
         original_send = self.packets.send
-        swaps = []
+        transfers = []
 
         async def send(packet, **kwargs):
             await original_send(packet, **kwargs)
@@ -92,17 +92,27 @@ class NavigationEditExecutionTests(_PlacementHarness):
             elif isinstance(packet, b.ItemStackRequestPacket):
                 request, = packet.requests
                 action, = request.actions
-                self.assertIsInstance(action, b.ItemStackRequestCereal.SwapActionData)
                 source, destination = int(action.source.slot), int(action.destination.slot)
-                swaps.append((source, destination))
+                transfers.append((source, destination))
+                carried = self.inventory._observed_stack(source)
+                target = self.inventory._observed_stack(destination)
+                if target.item_id:
+                    self.assertIsInstance(action, b.ItemStackRequestCereal.SwapActionData)
+                    after = ((source, target.count, target.net_id), (destination, carried.count, carried.net_id))
+                else:
+                    self.assertIsInstance(action, b.ItemStackRequestCereal.PlaceActionData)
+                    self.assertEqual(action.amount, carried.count)
+                    moved = carried.count if moved_count is None else moved_count
+                    left = carried.count - moved
+                    after = ((source, left, carried.net_id if left else None),
+                             (destination, moved, carried.net_id + 1000))
                 if verdict is None:
                     return
                 corrections = []
-                for index, previous in ((destination, source), (source, destination)):
-                    stack = self.inventory._observed_stack(previous)
+                for index, count, net_id in reversed(after):
                     corrections.append(b.ItemStackResponseSlotInfo(
-                        slot=index, requested_slot=index, amount=stack.count,
-                        item_stack_net_id=None if not stack.net_id else b.ItemStackNetId(raw_id=stack.net_id),
+                        slot=index, requested_slot=index, amount=count,
+                        item_stack_net_id=None if not net_id else b.ItemStackNetId(raw_id=net_id),
                     ))
                 self.wire.push(b.ItemStackResponsePacket(responses=[b.ItemStackResponseInfo(
                     client_request_id=request.client_request_id, result=b.ItemStackNetResult[verdict],
@@ -112,7 +122,7 @@ class NavigationEditExecutionTests(_PlacementHarness):
                 )]))
 
         self.packets.send = send
-        return swaps
+        return transfers
 
     async def arm_mining(self, **kwargs):
         sent = asyncio.Event()
@@ -466,7 +476,7 @@ class NavigationEditExecutionTests(_PlacementHarness):
         plan = self.bot.plan_navigation(self.goal, rules=DIG)
         self.assertEqual([edit.kind for edit in plan.edits], ["dig"])
         self.assertEqual(self.wire.sent, [])
-        swaps = self.reply_to_inventory_swaps()
+        swaps = self.reply_to_inventory_transfers()
         pending = await self.arm_mining()
         self.assertEqual(swaps, [(35, 0)])
         self.assertEqual(self.inventory._observed_stack(35), displaced)
@@ -487,7 +497,7 @@ class NavigationEditExecutionTests(_PlacementHarness):
                          ["place", "place"])
         self.assertEqual(self.wire.sent, [])
         await self.corridor(gap=GAP, support=1)
-        swaps = self.reply_to_inventory_swaps()
+        swaps = self.reply_to_inventory_transfers()
         pending = await self.arm_click(self.bot.navigate(self.goal, rules=PLACE))
         self.assertEqual(swaps, [])
         await self.deliver(self.block(GAP, STONE), self.slot(0, slot=1))
@@ -508,48 +518,59 @@ class NavigationEditExecutionTests(_PlacementHarness):
             await asyncio.wait_for(sent.wait(), 1)
         finally:
             unsubscribe()
-        swaps = self.reply_to_inventory_swaps()
+        transfers = self.reply_to_inventory_transfers()
         pending = await self.arm_click(self.bot.navigate(self.goal, rules=PLACE))
-        self.assertEqual(swaps, [(32, 1)])
+        self.assertEqual(transfers, [(32, 1)])
         self.assertFalse(unrelated.done())
         self.assertEqual(self.inventory._observed_stack(32).count, 0)
         self.assertEqual(self.inventory._observed_stack(0).item_id, PICKAXE_ID)
         click, = self.placement_clicks()
-        self.assertEqual(click.variant_transaction.slot, 1)
+        self.assertEqual((click.variant_transaction.slot, click.variant_transaction.item.net_id_variant,
+                          click.variant_transaction.item.block_runtime_id), (1, 1073, STONE))
         await self.deliver(self.block(GAP, STONE), self.slot(0, slot=1))
         self.assertEqual((await asyncio.wait_for(pending, 3)).status, "reached")
 
-    async def test_partial_swap_does_not_select_or_place_and_preserves_uncertainty(self):
+    async def test_move_missing_source_receipt_does_not_select_or_place(self):
         await self.corridor(gap=GAP)
         await self.deliver(self.slot(1, slot=17, item_id=STONE_ID, net_id=75, block_runtime_id=STONE))
-        swaps = self.reply_to_inventory_swaps(partial=True)
+        transfers = self.reply_to_inventory_transfers(partial=True)
         result = await self.bot.navigate(self.goal, rules=PLACE)
         self.assertEqual((result.status, result.reason), ("unknown", None))
-        self.assertEqual(swaps, [(17, 1)])
+        self.assertEqual(transfers, [(17, 1)])
         self.assertEqual((self.equipment_packets(), self.placement_clicks()), ([], []))
         self.assertTrue(self.inventory._main_transfer_slot_is_unconfirmed(1))
         self.assertTrue(self.inventory._main_transfer_slot_is_unconfirmed(17))
         self.assertIsNone(self.containers.window)
 
-    async def test_matched_swap_rejection_distinguishes_a_missing_verdict(self):
+    async def test_partial_amount_receipt_does_not_retry_the_move(self):
+        await self.corridor(gap=GAP)
+        await self.deliver(self.slot(2, slot=17, item_id=STONE_ID, net_id=75, block_runtime_id=STONE))
+        transfers = self.reply_to_inventory_transfers(moved_count=1)
+        result = await self.bot.navigate(self.goal, rules=PLACE)
+        self.assertEqual((result.status, result.reason), ("unknown", None))
+        self.assertEqual(transfers, [(17, 1)])
+        self.assertEqual((self.inventory._observed_stack(17).count, self.inventory._observed_stack(1).count), (1, 1))
+        self.assertEqual((self.equipment_packets(), self.placement_clicks()), ([], []))
+
+    async def test_matched_move_rejection_distinguishes_a_missing_verdict(self):
         send = self.packets.send
-        for verdict, expected in (("ERROR", ("rejected", "inventory_swap:ERROR")), (None, ("unknown", None))):
+        for verdict, expected in (("ERROR", ("rejected", "inventory_move:ERROR")), (None, ("unknown", None))):
             with self.subTest(verdict=verdict):
                 await self.corridor(gap=GAP)
                 await self.deliver(self.slot(1, slot=18, item_id=STONE_ID, net_id=76, block_runtime_id=STONE))
-                swaps = self.reply_to_inventory_swaps(verdict=verdict)
+                transfers = self.reply_to_inventory_transfers(verdict=verdict)
                 try:
                     result = await self.bot.navigate(self.goal, rules=PLACE, timeout=0.8)
                 finally:
                     self.packets.send = send
                 self.assertEqual((result.status, result.reason), expected)
-                self.assertEqual(swaps, [(18, 1)])
+                self.assertEqual(transfers, [(18, 1)])
                 self.assertEqual((self.equipment_packets(), self.placement_clicks()), ([], []))
 
-    async def test_stop_drains_navigation_while_resource_swap_is_unconfirmed(self):
+    async def test_stop_drains_navigation_while_resource_move_is_unconfirmed(self):
         await self.corridor(gap=GAP)
         await self.deliver(self.slot(1, slot=19, item_id=STONE_ID, net_id=75, block_runtime_id=STONE))
-        swaps = self.reply_to_inventory_swaps(verdict=None)
+        transfers = self.reply_to_inventory_transfers(verdict=None)
         sent = asyncio.Event()
         unsubscribe = self.packets.subscribe_sent(
             lambda packet_id: sent.set() if packet_id == self.b.ItemStackRequestPacket.ID else None,
@@ -562,11 +583,28 @@ class NavigationEditExecutionTests(_PlacementHarness):
             unsubscribe()
         await asyncio.wait_for(self.bot.stop_moving(), 1)
         self.assertEqual((await pending).status, "stopped")
-        self.assertEqual(swaps, [(19, 1)])
+        self.assertEqual(transfers, [(19, 1)])
         self.assertEqual((self.equipment_packets(), self.placement_clicks()), ([], []))
         self.assertIsNone(self.containers.window)
         self.assertFalse(self.movement._action_lock.locked())
         self.assertFalse(self.bot.plan_navigation(self.goal, rules=PLACE).edits)
+        b = self.b
+        request_packet, = (packet for packet in self.wire.sent if isinstance(packet, b.ItemStackRequestPacket))
+        request, = request_packet.requests
+        await self.deliver(b.ItemStackResponsePacket(responses=[b.ItemStackResponseInfo(
+            client_request_id=request.client_request_id, result=b.ItemStackNetResult.SUCCESS,
+            containers=[b.ItemStackResponseContainerInfo(
+                full_container_name=request.actions[0].source.full_container_name,
+                slots=[
+                    b.ItemStackResponseSlotInfo(slot=19, requested_slot=19, amount=0),
+                    b.ItemStackResponseSlotInfo(slot=1, requested_slot=1, amount=1,
+                                                item_stack_net_id=b.ItemStackNetId(raw_id=1075)),
+                ],
+            )],
+        )]))
+        self.assertEqual(self.inventory._observed_stack(19).count, 0)
+        self.assertEqual(self.inventory._observed_stack(1).net_id, 1075)
+        self.assertEqual((self.equipment_packets(), self.placement_clicks()), ([], []))
 
     async def test_independent_miner_keeps_its_selected_slot(self):
         await self.corridor(obstacle=OBSTACLE, tool=False)
