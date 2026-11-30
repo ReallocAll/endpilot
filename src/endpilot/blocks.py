@@ -2046,7 +2046,7 @@ class Blocks:
             return None
         # These full-height dry supports use the measured ground friction.
         if state.name not in (
-            "minecraft:grass_block", "minecraft:stone", "minecraft:cobblestone",
+            "minecraft:grass_block", "minecraft:stone", "minecraft:cobblestone", "minecraft:deepslate",
             "minecraft:acacia_wood", "minecraft:acacia_planks", "minecraft:oak_log",
             "minecraft:oak_planks", "minecraft:spruce_planks",
         ):

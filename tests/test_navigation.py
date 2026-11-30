@@ -382,7 +382,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     if cell not in unknown:
                         self.set_block(cell, self.STONE if y == 99 or (x, z) not in path else self.AIR)
 
-    def prepare_vegetation_corridor(self, *, hashed):
+    def prepare_vegetation_corridor(self, *, hashed, along_z=False):
         self.blocks.hashed_runtime_ids = hashed
         palette = {
             "air": (self.AIR, 18894),
@@ -399,7 +399,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         for x in range(-1, 4):
             for z in range(-1, 2):
                 for y in (99, 100, 101):
-                    pos = (x, y, z)
+                    pos = (z, y, x) if along_z else (x, y, z)
                     solid = y == 99 or z != 0 or x in (-1, 3)
                     self.set_block(pos, ids["stone" if solid else "air"])
                     self.set_block(pos, ids["air"], layer=1)
@@ -439,6 +439,19 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         result = await self.bot.navigate(FootGoal((2, 100, 0)))
         self.assertEqual((result.status, result.frames), ("unknown", 0))
         self.assertFalse(any(packet.move.x or packet.move.y for packet in self.stream.sent))
+
+    async def test_open_poplar_door_exits_onto_dry_deepslate(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.prepare_vegetation_corridor(hashed=True, along_z=True)
+        self.set_position(.5, .5, on_ground=True)
+        # The west-facing door and level exit from territory 040, with stone on the approach.
+        self.set_block((0, 100, 1), 2709749168)
+        self.set_block((0, 101, 1), 188956210)
+        self.set_block((0, 99, 2), 994207970)
+        goal = FootGoal((0, 100, 2))
+        result = await self.bot.navigate(goal)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
 
     async def test_open_oak_door_requires_matching_halves_and_dry_floor(self):
         self.blocks._player_game_type = "SURVIVAL"
