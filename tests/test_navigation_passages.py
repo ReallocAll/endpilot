@@ -382,6 +382,49 @@ class NavigationPassageTests(_PlacementHarness):
         self.assertEqual((result.status, result.reason, len(self.clicks())), ("unknown", "passage_external_change", 1))
         self.assertIn("external_change", [event.passage_phase for event in events])
 
+    async def test_armor_stand_geometry_distinguishes_door_occupancy(self):
+        b = self.b
+        entities = self.bot._entities = self.movement._entities = Entities(self.packets, own_runtime_id=7)
+        entities.start()
+        for position, pose, collision_report, expected in (
+            ((3.5, 100, 1.5), 0, None, "reached"),
+            ((2.5, 100, .5), 0, None, "unknown"),
+            ((3.5, 100, 1.5), 1, None, "unknown"),
+            ((3.5, 100, 1.5), None, None, "unknown"),
+            ((3.5, 100, 1.5), 0, "spawn", "unknown"),
+            ((3.5, 100, 1.5), 0, "later", "unknown"),
+        ):
+            with self.subTest(position=position, pose=pose, collision_report=collision_report):
+                await self.corridor()
+                data = [(0, b.DataItemInt64Payload(value=0)), (92, b.DataItemInt64Payload(value=0)),
+                        (38, b.DataItemFloatPayload(value=1)), (53, b.DataItemFloatPayload(value=.5)),
+                        (54, b.DataItemFloatPayload(value=1.975))]
+                if pose is not None:
+                    data.append((int(b.ActorDataIDs.POSE_INDEX), b.DataItemIntPayload(value=pose)))
+                collision = b.DataItemEntry(id=int(b.ActorDataIDs.COLLISION_BOX),
+                                            payload=b.DataItemVec3Payload(value=b.Vec3(x=2, y=3, z=2)))
+                entries = [b.DataItemEntry(id=key, payload=value) for key, value in data]
+                if collision_report == "spawn":
+                    entries.append(collision)
+                await self.deliver(b.AddActorPacket(
+                    entity_id=41, runtime_id=42, actor_type="minecraft:armor_stand", pos=b.Vec3(
+                        x=position[0], y=position[1], z=position[2]),
+                    data=b.SynchedActorData.CopyableDataList(data=entries),
+                ))
+                if collision_report == "later":
+                    self.assertIsNotNone(self.bot.observed_entity_geometry(42).bounding_box)
+                    await self.deliver(b.SetActorDataPacket(
+                        id=42, packed_items=b.SynchedActorData.CopyableDataList(data=[collision]),
+                    ))
+                if collision_report is not None:
+                    geometry = self.bot.observed_entity_geometry(42)
+                    self.assertEqual((geometry.reported_width, geometry.reported_height), (.5, 1.975000023841858))
+                with self.receipts(WOOD_OPEN, WOOD_CLOSED):
+                    result = await self.bot.navigate(GOAL, rules=RULES)
+                self.assertEqual((result.status, len(self.clicks())), (expected, 2 if expected == "reached" else 0))
+                self.assertEqual(self.bot.observed_block_state(LOWER).runtime_id, WOOD_CLOSED)
+                await self.deliver(b.RemoveActorPacket(entity_id=41))
+
     async def test_actor_in_the_doorway_prevents_the_restore_click(self):
         await self.corridor()
         entities = self.bot._entities = self.movement._entities = Entities(self.packets, own_runtime_id=7)

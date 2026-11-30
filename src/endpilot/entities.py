@@ -16,7 +16,7 @@ from bedrock_protocol import (
     DecodeError, GameType, HandSlot, PlayerListPacketType, nbt,
 )
 
-from .block_raycast import _direction
+from .block_raycast import _direction, _float32
 from .entity_cursor import Box, expanded_box, trace_entities
 from .entity_registry import vanilla_entity_dimensions
 from .expression import animation
@@ -538,6 +538,7 @@ _CHICKEN = "minecraft:chicken"
 _CLIMATE_VARIANT_TYPES = frozenset({_COW, _PIG})
 _HOSTILE_CURSOR_TYPES = frozenset({"minecraft:zombie", "minecraft:skeleton"})
 _VILLAGER = "minecraft:villager_v2"
+_ARMOR_STAND = "minecraft:armor_stand"
 _FIREWORK = "minecraft:fireworks_rocket"
 _WOLF = "minecraft:wolf"
 _LLAMA = "minecraft:llama"
@@ -547,6 +548,7 @@ _STANDING_CURSOR_SIZES = {
     for name in (_COW, _SHEEP, _PIG, _MOOSHROOM, _CHICKEN, "minecraft:iron_golem", *_HOSTILE_CURSOR_TYPES)
 }
 _VILLAGER_CURSOR_SIZE = unpack("<ff", pack("<ff", *vanilla_entity_dimensions()[_VILLAGER]))
+_ARMOR_STAND_SIZE = unpack("<ff", pack("<ff", 0.5, 1.975))
 _CURSOR_BODY_TYPES = frozenset(_STANDING_CURSOR_SIZES)
 _STRICT_CURSOR_FEET_TYPES = _CURSOR_BODY_TYPES - {_COW}
 _GROUND_CURSOR_TYPES = _STRICT_CURSOR_FEET_TYPES - {_SHEEP}
@@ -775,6 +777,17 @@ def _cursor_pose(body: _CursorBody, binding, *, standing: bool, allow_baby: bool
 
 def _is_standing_villager_body(body: _CursorBody, binding) -> bool:
     return body.size == _VILLAGER_CURSOR_SIZE and body.scale == 1.0 and _cursor_pose(body, binding, standing=True)
+
+
+def _is_standing_armor_stand(body: _CursorBody, metadata, binding) -> bool:
+    # An explicit box has no verified interpretation in the upright spawn model.
+    if int(binding.ActorDataIDs.COLLISION_BOX) in metadata:
+        return False
+    # Stock protocol 2225 confirms the upright box at the AddActor feet.
+    pose = metadata.get(int(binding.ActorDataIDs.POSE_INDEX))
+    return (pose is not None and pose.type_id == 2 and pose.value == 0
+            and body.size == _ARMOR_STAND_SIZE and body.scale == 1.0
+            and _cursor_pose(body, binding, standing=True))
 
 
 def _actor_angle(value: int) -> float:
@@ -1772,7 +1785,19 @@ class Entities:
             return None
         binding = self.packets.protocol.binding
         body = self._cursor_bodies.get(runtime_id)
-        feet, box, _ = self._cursor_geometry(state, body, binding, blocks)
+        pose = self._reported_geometry_pose(state, instance, binding)
+        if state.actor_type == _ARMOR_STAND:
+            feet = (self._non_player_feet(state) if state.entity_id
+                    and self._runtime_by_id.get(state.entity_id) == runtime_id
+                    and body is not None and _is_standing_armor_stand(body, instance.metadata, binding)
+                    else None)
+            box = None
+            if feet is not None:
+                low, high = _upright_box(feet, *body.size)
+                box = tuple(map(_float32, low)), tuple(map(_float32, high))
+                pose = "standing"
+        else:
+            feet, box, _ = self._cursor_geometry(state, body, binding, blocks)
         reference = None
         if state.actor_type == "minecraft:item":
             if body is not None and state.entity_id not in self._rides and self._non_player_feet(state) is not None:
@@ -1780,7 +1805,7 @@ class Entities:
         elif feet is not None:
             reference = (self._player_feet_by_runtime[runtime_id].reference if state.actor_type == _PLAYER else "feet")
         return EntityGeometry(
-            state, reference, feet, self._reported_geometry_pose(state, instance, binding),
+            state, reference, feet, pose,
             _reported_dimension(instance.metadata, 53), _reported_dimension(instance.metadata, 54),
             _reported_dimension(instance.metadata, 38), box,
         )
@@ -2535,6 +2560,9 @@ class Entities:
                     self._cursor_bodies.pop(runtime_id)
                 else:
                     self._cursor_bodies[runtime_id] = body
+                    if (actor_type == _ARMOR_STAND and metadata_instance is not None
+                            and not _is_standing_armor_stand(body, metadata_instance.metadata, b)):
+                        metadata_instance.feet_known = False
                     if actor_type in _CURSOR_BODY_TYPES:
                         instance = self._actor_instances[runtime_id]
                         if not _cursor_pose(body, b, standing=True):
@@ -2723,6 +2751,14 @@ class Entities:
                 if actor.actor_type == _PIG:
                     instance.pig_spawn_feet_known = (not riding_block and _cursor_pose(body, b, standing=True, allow_baby=True)
                                                      and _idle_ground_cursor_velocity(state.reported_velocity))
+            elif actor.actor_type == _ARMOR_STAND and self.packets.protocol.number == 2225:
+                instance = self._actor_instances[runtime_id]
+                body = self._cursor_bodies[runtime_id] = _cursor_body(metadata, b)
+                instance.feet_known = (
+                    not riding_block and not actor.links and state.entity_id not in self._rides
+                    and _idle_ground_cursor_velocity(state.reported_velocity)
+                    and _is_standing_armor_stand(body, instance.metadata, b)
+                )
             elif (actor.actor_type == _VILLAGER and self.packets.protocol.number == 2225
                   and self._actor_instances[runtime_id].feet_known and _idle_ground_cursor_velocity(state.reported_velocity)):
                 # Only a fresh, ordinary spawn can establish a villager cursor anchor.
@@ -2754,6 +2790,9 @@ class Entities:
                 if state.actor_type == "minecraft:item":
                     assert instance is not None
                     instance.feet_known = False
+            elif riding_block and state is not None and state.actor_type == _ARMOR_STAND:
+                assert instance is not None
+                instance.feet_known = False
             elif (state is not None and state.actor_type in _BLOCK_RIDER_CURSOR_TYPES
                   and (body := self._cursor_bodies.get(runtime_id)) is not None):
                 self._cursor_bodies[runtime_id] = replace(body, riding_block=riding_block)
@@ -2901,7 +2940,7 @@ class Entities:
             if updates_report or updates_boat:
                 velocity = float(motion.motion.x), float(motion.motion.y), float(motion.motion.z)
                 if runtime_id in self._cursor_bodies and not _idle_ground_cursor_velocity(velocity):
-                    if state.actor_type == _CHICKEN or state.actor_type in _HOSTILE_CURSOR_TYPES:
+                    if state.actor_type in (_CHICKEN, _ARMOR_STAND) or state.actor_type in _HOSTILE_CURSOR_TYPES:
                         self._actor_instances[runtime_id].feet_known = False
                     elif state.actor_type == _PIG:
                         self._actor_instances[runtime_id].pig_spawn_feet_known = False
@@ -2920,7 +2959,9 @@ class Entities:
                 return
             protocol_2225 = getattr(self.packets.protocol, "number", None) == 2225
             item = state.actor_type == "minecraft:item" and protocol_2225
-            instance = self._actor_instances.get(runtime_id) if item or state.actor_type in _ACTOR_SPAWN_FEET_TYPES else None
+            spawn_only = protocol_2225 and state.actor_type == _ARMOR_STAND
+            instance = (self._actor_instances.get(runtime_id)
+                        if item or spawn_only or state.actor_type in _ACTOR_SPAWN_FEET_TYPES else None)
             pending_horizontal_force = False
             if packet_id == b.MoveActorAbsolutePacket.ID:
                 position = (float(move.pos.x), float(move.pos.y), float(move.pos.z))
@@ -2937,8 +2978,8 @@ class Entities:
                     float(value) if value is not None else old
                     for value, old in zip(axes, state.position)
                 )
-                if instance is not None and protocol_2225 and state.actor_type == _CHICKEN:
-                    # Stock confirms the grounded spawn anchor with rotation-only deltas.
+                if instance is not None and protocol_2225 and (spawn_only or state.actor_type == _CHICKEN):
+                    # A plain grounded rotation update leaves the spawn reference unchanged.
                     if (any(value is not None for value in axes) or not move.is_on_ground
                             or move.force_move or move.force_completion or move.force_move_local_entity):
                         instance.feet_known = False

@@ -158,14 +158,15 @@ class EntityCursorPacketTests(unittest.IsolatedAsyncioTestCase):
     def vec(self, x, y, z):
         return self.b.Vec3(x=x, y=y, z=z)
 
-    def metadata(self, *, width=None, height=None, scale=None, low=0, high=0):
+    def metadata(self, *, width=None, height=None, scale=None, low=0, high=0, pose=None, collision_box=None):
         b = self.b
         return b.SynchedActorData.CopyableDataList(data=[
             b.DataItemEntry(id=index, payload=payload(value=value))
             for index, payload, value in (
                 (0, b.DataItemInt64Payload, low), (92, b.DataItemInt64Payload, high),
                 (38, b.DataItemFloatPayload, scale), (53, b.DataItemFloatPayload, width),
-                (54, b.DataItemFloatPayload, height),
+                (54, b.DataItemFloatPayload, height), (int(b.ActorDataIDs.POSE_INDEX), b.DataItemIntPayload, pose),
+                (int(b.ActorDataIDs.COLLISION_BOX), b.DataItemVec3Payload, collision_box),
             ) if value is not None
         ])
 
@@ -210,6 +211,15 @@ class EntityCursorPacketTests(unittest.IsolatedAsyncioTestCase):
             **({} if velocity is None else {"velocity": self.vec(*velocity)}),
         ))
 
+    def spawn_armor_stand(self, *, entity_id=108, **overrides):
+        b = self.b
+        parameters = dict(width=.5, height=1.975, scale=1., pose=0)
+        parameters.update(overrides)
+        self.deliver(b.AddActorPacket(
+            runtime_id=8, entity_id=entity_id, actor_type="minecraft:armor_stand", pos=self.vec(8.5, 220, 11.5),
+            velocity=self.vec(0, -1e-5, 0), data=self.metadata(**parameters),
+        ))
+
     def put_block(self, runtime_id):
         b = self.b
         self.deliver(b.UpdateBlockPacket(pos=b.BlockPos(x=6, y=221, z=8), runtime_id=runtime_id, layer=0))
@@ -226,6 +236,93 @@ class EntityCursorPacketTests(unittest.IsolatedAsyncioTestCase):
         result = self.bot.entity_at_cursor(**options)
         self.assertEqual((len(self.stream.sent), self.bot.rotation), (sent, rotation))
         return result
+
+    async def test_armor_stand_geometry_matches_observed_upright_spawn(self):
+        await self.view()
+        b = self.b
+        self.spawn_armor_stand()
+        expected = ((8.25, 220., 11.25), (8.75, 221.97500610351562, 11.75))
+        first = self.bot.observed_entity_geometry(8)
+        self.assertEqual((first.position_reference, first.feet_position, first.pose, first.bounding_box),
+                         ("feet", (8.5, 220., 11.5), "standing", expected))
+        self.delta(rot_y_head=8)
+        self.deliver(b.SetActorDataPacket(id=8, packed_items=self.metadata(low=None, high=None, pose=0)))
+        self.assertEqual(self.bot.observed_entity_geometry(8).bounding_box, expected)
+
+    async def test_armor_stand_geometry_requires_identity_dimensions_and_ordinary_pose(self):
+        b = self.b
+        for overrides in ({"pose": None}, {"pose": 1}, {"width": None}, {"width": .25}, {"height": .8},
+                          {"scale": .5}, {"scale": None}, {"low": None}, {"high": None},
+                          {"low": 1 << int(b.ActorFlags.BABY)}, {"low": 1 << int(b.ActorFlags.RIDING)},
+                          {"entity_id": 0}):
+            with self.subTest(overrides=overrides):
+                self.spawn_armor_stand(**overrides)
+                geometry = self.bot.observed_entity_geometry(8)
+                self.assertIsNone(geometry.feet_position)
+                self.assertIsNone(geometry.bounding_box)
+
+    async def test_explicit_collision_box_invalidates_only_armor_stand_geometry(self):
+        b = self.b
+        dimensions = self.vec(2, 3, 2)
+        self.spawn_armor_stand(collision_box=dimensions)
+        geometry = self.bot.observed_entity_geometry(8)
+        self.assertEqual((geometry.reported_width, geometry.reported_height), (.5, 1.975000023841858))
+        self.assertIsNone(geometry.bounding_box)
+
+        self.spawn_armor_stand()
+        self.assertIsNotNone(self.bot.observed_entity_geometry(8).bounding_box)
+        self.deliver(b.SetActorDataPacket(id=8, packed_items=self.metadata(
+            low=None, high=None, collision_box=dimensions,
+        )))
+        self.deliver(b.SetActorDataPacket(id=8, packed_items=self.metadata(
+            low=None, high=None, width=.5, height=1.975, pose=0,
+        )))
+        geometry = self.bot.observed_entity_geometry(8)
+        self.assertEqual((geometry.reported_width, geometry.reported_height), (.5, 1.975000023841858))
+        self.assertIsNone(geometry.bounding_box)
+
+        self.spawn_actor(actor_type="minecraft:iron_golem", width=1.4, height=2.9, scale=1.)
+        original = self.bot.observed_entity_geometry(8).bounding_box
+        self.assertIsNotNone(original)
+        self.deliver(b.SetActorDataPacket(id=8, packed_items=self.metadata(
+            low=None, high=None, collision_box=dimensions,
+        )))
+        self.assertEqual(self.bot.observed_entity_geometry(8).bounding_box, original)
+
+    async def test_armor_stand_requires_fresh_spawn_after_losing_its_geometry_anchor(self):
+        b = self.b
+        mounted = b.SetPassengerOfBlockPacket(passenger=108,
+            passenger_of_block_data=b.PassengerOfBlockArguments(block_pos=b.BlockPos(x=8, y=220, z=11)))
+        rides = lambda kind: b.SetActorLinkPacket(link=b.ActorLink(a=110, b=108, type=kind))
+        for event in (
+            lambda: self.delta(x=8.75),
+            lambda: self.delta(on_ground=False, rot_y_head=1),
+            lambda: self.delta(force_move=True, rot_y_head=1),
+            lambda: self.deliver(b.MoveActorAbsolutePacket(move_data=b.MoveActorAbsoluteData(
+                runtime_id=8, pos=self.vec(8.5, 220, 11.5)))),
+            lambda: self.deliver(b.SetActorMotionPacket(runtime_id=8, motion=self.vec(.1, 0, 0))),
+            lambda: self.deliver(b.SetActorDataPacket(
+                id=8, packed_items=self.metadata(low=None, high=None, pose=1))),
+            lambda: self.deliver(mounted),
+            lambda: self.deliver(rides(b.ActorLinkType.PASSENGER)),
+        ):
+            self.spawn_armor_stand()
+            self.assertIsNotNone(self.bot.observed_entity_geometry(8).bounding_box)
+            event()
+            self.assertIsNone(self.bot.observed_entity_geometry(8).bounding_box)
+            self.deliver(b.SetPassengerOfBlockPacket(passenger=108))
+            self.deliver(rides(b.ActorLinkType.NONE))
+            self.deliver(b.SetActorDataPacket(id=8, packed_items=self.metadata(width=.5, height=1.975, scale=1., pose=0)))
+            self.delta(x=8.5, y=220, z=11.5)
+            self.delta(rot_y_head=1)
+            self.assertIsNone(self.bot.observed_entity_geometry(8).bounding_box)
+
+        self.spawn_armor_stand()
+        self.assertIsNotNone(self.bot.observed_entity_geometry(8).bounding_box)
+        self.spawn_armor_stand(entity_id=109, pose=None)
+        self.assertIsNone(self.bot.observed_entity_geometry(8).bounding_box)
+        self.deliver(b.ChangeDimensionPacket(dimension_id=1, pos=self.vec(4.5, 221.62, 8.5)))
+        self.assertIsNone(self.bot.observed_entity_geometry(8))
 
     async def test_public_player_cursor_uses_confirmed_head_height_and_sparse_metadata(self):
         await self.view()
