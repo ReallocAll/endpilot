@@ -314,20 +314,31 @@ this rule to inventory tools and authorized refill chests. The pickaxe's
 enchantments must be readable. Fortune pickups count by the actual quantity
 confirmed in inventory.
 
-Read `CountedBlockCollection.collected_count` for the confirmed increase of
-`item_id` in the main inventory. A single pickup can exceed the remaining
-count. `results` contains the evidence for each attempted or skipped block.
+Read `CountedBlockCollection.collected_count` for the quantity of `item_id`
+attributed to the targets and confirmed in the main inventory. A pickup or
+several pickups received together can exceed the remaining count.
+`results` contains the evidence for each attempted or skipped block.
 Each `BlockCollection.drops` keeps the new item actors observed in the
 harvested cell, including drops of other items. For example, when mature
 wheat yields wheat and seeds, a request for wheat pursues the wheat actor.
-Two actors with the requested ID, or a requested actor alongside one whose
-item ID is unknown, leave the pickup ambiguous. If no requested actor
+When several actors have the requested ID, matching pickup receipts can
+confirm their combined quantity. Receipts for known same-ID actors outside
+the harvest are accounted for separately when the inventory gain matches
+the observed receipts. If a later pickup cannot be attributed, the result can
+report `ambiguous_drop` while retaining the quantity already confirmed for
+the target. A timeout while some actors remain can likewise retain confirmed
+progress. The remaining count is checked before following another actor.
+
+The pickup packet names the actor and the collector. It carries no stack count
+or source block. A bag increase alone cannot establish the source of items
+from a changed or partially picked up stack. The SDK uses the stack quantity
+it can match to the observed actor and pickup. If no requested actor
 appears, the bot waits until the observation window ends without pursuing
 other items. The result is `drop_unobserved` unless the bot confirmed its
 pickup of the sole observed drop and its matching inventory gain. In that
 case it reports `collected` with `timed_out=True` and credits zero toward
-the requested count. `BlockCollection.pickup_drop` identifies the actor
-from `drops` whose pickup and inventory gain were confirmed.
+the requested count. `BlockCollection.pickup_drop` identifies the actor from
+`drops` when exactly one actor's pickup and inventory gain were confirmed.
 An interrupted call attaches its evidence to the exception as
 `collection_progress`.
 

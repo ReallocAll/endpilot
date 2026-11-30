@@ -33,10 +33,10 @@ class BlockCollection:
 
     Drops are new item actors first reported inside the target block. Their
     source may be indistinguishable on this stream. In counted collection,
-    the collector and inventory delta normally refer to the unique requested
-    candidate. After timeout, they may describe a confirmed pickup of another
-    item instead. pickup_drop identifies the confirmed actor. An unknown delta
-    is None. Ordered refills record each chest and its available
+    the collector and inventory delta normally refer to the requested item.
+    After timeout, they may describe a confirmed pickup of another item
+    instead. pickup_drop identifies a sole confirmed actor when available.
+    An unknown delta is None. Ordered refills record each chest and its available
     acquisition evidence in tool_refill_attempts. An opted-in storage trip
     records its last transfer and stopping reason in storage_attempt. A
     multi-chest trip also records each attempted chest in storage_attempts.
@@ -62,6 +62,7 @@ class BlockCollection:
     )
     pickup_drop: EntityState | None = field(default=None, kw_only=True)
     _pickup_confirmed: bool = field(default=False, kw_only=True, repr=False)
+    _confirmed_pickups: tuple[tuple[EntityState, int], ...] = field(default=(), kw_only=True, repr=False, compare=False)
 
     @property
     def pickup_confirmed(self) -> bool:
@@ -236,6 +237,9 @@ def _storage_items(bot: "Bot", storage: CollectionStorage | None, timeout: float
 
 
 def _confirmed_item_count(result: BlockCollection, item_id: int, *, item_name: str | None = None) -> int:
+    if result._confirmed_pickups:
+        return sum(count for drop, count in result._confirmed_pickups
+                   if drop.item_network_id == item_id and (item_name is None or drop.item_id == item_name))
     if not result.pickup_confirmed:
         return 0
     drop = result.pickup_drop
@@ -879,8 +883,7 @@ class _BlockCollector:
             observation.storage_attempt = attempt
             if chest is not None:
                 observation.storage_attempts[chest] = attempt
-            result = observation.result()
-            observation.storage_pickup_confirmed |= result.pickup_confirmed
+            result = observation.result(settle=not observation.batch_pending)
             if record is not None:
                 record(result)
 
@@ -1085,6 +1088,7 @@ class _BlockCollector:
             self.blocks, self.entities, position, face=match.face, timeout=timeout, follow_ticks=120,
             epoch=epoch, prepare_start=prepare_start, record=record if progress is not None else None, store=store,
             search_radius=search_radius, requested_drop_id=counted.item_id if counted is not None else None,
+            remaining_count=None if counted is None else counted.requested_count - counted.collected_count,
             allow_kelp=progress is None or type(progress) is _BatchProgress,
             on_pickup_movement=on_pickup_movement,
         )
@@ -1167,7 +1171,7 @@ def _drop_identity(drop: EntityState) -> tuple[int | None, int | None]:
 class _CollectionObservation:
     def __init__(
         self, blocks: Blocks, entities: Entities, before: BlockObservation, epoch: int, *, bind_drops: bool = False,
-        requested_drop_id: int | None = None, kelp: bool = False,
+        requested_drop_id: int | None = None, remaining_count: int | None = None, kelp: bool = False,
     ):
         self.blocks = blocks
         self.entities = entities
@@ -1180,25 +1184,29 @@ class _CollectionObservation:
         self.after = None
         self.started = False
         self.inventory_feedback: _InventoryObservation | None = None
-        self.known_drops = {}
         self.seen_drops = {_drop_identity(drop) for drop in entities.drops()}
         self.candidates = {}
         self.requested_drop_id = requested_drop_id
+        self.remaining_count = remaining_count
         self.instances = {} if bind_drops or requested_drop_id is not None or kelp else None
         self.pickups = {}
+        self.uncertain_candidates = set()
+        self.accounted_pickups = set()
+        self.accounted_delta = 0
+        self.confirmed_pickups = {}
+        self.confirmed_count = 0
         self.storage_item_id: int | None = None
         self.storage_attempt: CollectionStorageResult | None = None
         self.storage_attempts: dict[tuple[int, int, int], CollectionStorageResult] = {}
         self.storage_write_seen = False
-        self.storage_pickup_confirmed = False
+        self.batch_pending = False
         self.changed = asyncio.Event()
 
     def start(self):
         if self.blocks.observed_block(self.before.position) != self.before:
             raise _BeforeStartRejected("target_changed")
         self.inventory_feedback = _InventoryObservation(self.inventory)
-        self.known_drops = {drop.runtime_id: drop for drop in self.entities.drops()}
-        self.seen_drops.update(_drop_identity(drop) for drop in self.known_drops.values())
+        self.seen_drops.update(_drop_identity(drop) for drop in self.entities.drops())
         self.started = True
 
     def accept_kelp_update(self, update: BlockUpdate) -> bool:
@@ -1210,6 +1218,9 @@ class _CollectionObservation:
                 or current.properties != {"liquid_depth": 0}):
             return False
         self.after = self.blocks.observed_block(update.position)
+        # The mining observer runs after the collection observer for this packet.
+        if not self.batch_pending and self.pickups:
+            self.result(settle=True)
         return True
 
     def observe(self, raw) -> bool:
@@ -1229,7 +1240,6 @@ class _CollectionObservation:
             drop = self.entities.get(runtime_id)
             if drop is None:
                 return False
-            self.known_drops[runtime_id] = drop
             identity = _drop_identity(drop)
             if self.started and identity not in self.seen_drops and all(
                 corner <= value < corner + 1
@@ -1250,32 +1260,33 @@ class _CollectionObservation:
             self._observe_pickup(raw)
         elif packet_id != b.RemoveActorPacket.ID and self.inventory_feedback is not None:
             self.inventory_feedback.observe(raw)
-        if self.storage_item_id is not None and self.pickups and not self.storage_pickup_confirmed:
-            self.storage_pickup_confirmed = self.result().pickup_confirmed
-        self.changed.set()
         return False
 
+    def finish_batch(self) -> None:
+        if self.batch_pending:
+            self.batch_pending = False
+            if self.pickups:
+                self.result(settle=True)
+            self.changed.set()
+
     def _observe_pickup(self, raw) -> None:
-        if self.instances is None:
-            packet = self.blocks.packets.protocol.decode(raw)
-            player_id = int(packet.actor_id)
-            drop = self.known_drops.get(int(packet.item_id))
-            identity = _drop_identity(drop) if drop is not None else None
-        else:
-            observed = self.entities._observed_pickup(raw)
-            if observed is None:
-                return
-            pickup, instance = observed
-            player_id, drop = pickup.collector_runtime_id, pickup.item
-            identity = _drop_identity(drop) if drop is not None else None
-            candidate = self.candidates.get(identity)
-            if candidate is not None and (
+        observed = self.entities._observed_pickup(raw)
+        if observed is None:
+            return
+        pickup, instance = observed
+        player_id, drop = pickup.collector_runtime_id, pickup.item
+        identity = _drop_identity(drop) if drop is not None else None
+        candidate = self.candidates.get(identity)
+        if candidate is not None and (
+            drop.item_network_id != candidate.item_network_id or drop.item_count != candidate.item_count
+            or (self.instances is not None and (
                 instance is None or self.instances[identity] is not instance
                 or pickup.item_runtime_id != candidate.runtime_id
                 or not candidate.entity_id or pickup.item_entity_id != candidate.entity_id
-                or drop.item_network_id != candidate.item_network_id or drop.item_count != candidate.item_count
-            ):
-                identity, drop = None, None
+            ))
+        ):
+            self.uncertain_candidates.add(identity)
+            identity, drop = None, None
         collectors, _ = self.pickups.setdefault(identity, (set(), drop))
         collectors.add(player_id)
 
@@ -1292,9 +1303,13 @@ class _CollectionObservation:
 
     def live_drop(self, drop: EntityState) -> EntityState | None:
         identity = _drop_identity(drop)
-        candidates = self.pickup_candidates()
         if (self.blocks._mining_epoch != self.epoch or not drop.entity_id
-                or len(candidates) != 1 or candidates[0] is not drop or identity in self.pickups):
+                or self.candidates.get(identity) is not drop or not drop.item_network_id or not drop.item_count
+                or (self.kelp and drop.item_id != _KELP)
+                or (self.requested_drop_id is not None and drop.item_network_id != self.requested_drop_id)
+                or identity in self.pickups
+                or (self.remaining_count is not None and self.confirmed_count >= self.remaining_count)
+                or (self.storage_attempt is not None and len(self.pickup_candidates()) != 1)):
             return None
         if self.instances is None:
             current = self.entities._get_by_unique_id(drop.entity_id)
@@ -1303,7 +1318,7 @@ class _CollectionObservation:
             current = None if instance is None else self.entities._bound_item(drop, instance)
         if (current is not None and current.actor_type == "minecraft:item"
             and current.item_network_id == drop.item_network_id
-            and (self.instances is None or current.item_count == drop.item_count)):
+            and current.item_count == drop.item_count):
             return current
         return None
 
@@ -1327,7 +1342,34 @@ class _CollectionObservation:
             return None
         return delta + transfer.confirmed_count
 
-    def result(self, *, timed_out: bool = False, dimension_changed: bool = False) -> BlockCollection:
+    def _confirm_pickups(
+        self, item_id: int, candidates: dict, delta: int | None, *, ending: bool, settle: bool,
+    ) -> bool:
+        """Reconcile full pickup receipts since the last matching inventory balance."""
+        player_id = self.inventory.player_id
+        pending = {
+            identity: (collectors, drop) for identity, (collectors, drop) in self.pickups.items()
+            if identity not in self.accounted_pickups and player_id in collectors
+            and (drop is None or drop.item_network_id in (item_id, None, 0))
+        }
+        if any(collectors != {player_id} or drop is None or not drop.item_network_id or not drop.item_count
+               for collectors, drop in pending.values()):
+            return False
+        expected_delta = self.accounted_delta + sum(drop.item_count for _, drop in pending.values())
+        if settle and candidates.keys() & pending.keys() and delta == expected_delta:
+            for identity, (_, drop) in pending.items():
+                if identity in candidates:
+                    self.confirmed_pickups[identity] = drop.item_count
+                    self.confirmed_count += drop.item_count
+                self.accounted_delta += drop.item_count
+            self.accounted_pickups.update(pending)
+        return not ending or not any(
+            identity not in candidates and identity not in self.accounted_pickups for identity in pending
+        )
+
+    def result(
+        self, *, timed_out: bool = False, dimension_changed: bool = False, settle: bool = False,
+    ) -> BlockCollection:
         drops = tuple(self.candidates.values())
         collector_id = None
         delta = None
@@ -1342,38 +1384,53 @@ class _CollectionObservation:
             )
             if other_item_at_timeout:
                 candidates = drops
-            if len(candidates) > 1:
+            item_ids = {drop.item_network_id for drop in candidates if drop.item_network_id and drop.item_count}
+            if len(item_ids) > 1:
                 status = "ambiguous_drop"
-            elif candidates and (self.requested_drop_id is None or (candidates[0].item_count or 0) > 0):
-                drop, = candidates
-                identity = _drop_identity(drop)
-                collectors, _ = self.pickups.get(identity, (set(), None))
-                delta = self._pickup_delta(drop.item_network_id)
-                if len(collectors) > 1:
+            elif item_ids:
+                item_id, = item_ids
+                delta = self._pickup_delta(item_id)
+                known = {_drop_identity(drop): drop for drop in candidates
+                         if drop.item_network_id == item_id and drop.item_count}
+                ending = timed_out or dimension_changed
+                unambiguous = self._confirm_pickups(item_id, known, delta, ending=ending, settle=settle)
+                unconfirmed = {identity: drop for identity, drop in known.items()
+                               if identity not in self.confirmed_pickups}
+                player_id = self.inventory.player_id
+                opponent = set()
+                own_pending = False
+                for identity in unconfirmed:
+                    collectors, _ = self.pickups.get(identity, (set(), None))
+                    own_pending |= player_id in collectors
+                    opponent.update(collectors - {player_id})
+                received = tuple((drop, self.confirmed_pickups[identity]) for identity, drop in known.items()
+                                 if identity in self.confirmed_pickups)
+                if received:
+                    collector_id = player_id
+                    delta = self.confirmed_count
+                    if len(received) == 1 and (self.kelp or self.requested_drop_id is not None):
+                        pickup_drop = received[0][0]
+                elif own_pending:
+                    collector_id = player_id
+                elif len(opponent) == 1:
+                    collector_id, = opponent
+                if ((not unambiguous and collector_id == player_id)
+                        or (ending and (len(known) != len(candidates) or known.keys() & self.uncertain_candidates))):
                     status = "ambiguous_drop"
-                elif not collectors:
-                    status = "pickup_unconfirmed"
+                elif ((not unconfirmed and len(known) == len(candidates))
+                      or (received and self.remaining_count is not None and delta >= self.remaining_count)):
+                    status = "collected"
+                elif opponent and not own_pending and all(identity in self.pickups for identity in unconfirmed):
+                    status = "taken_by_other"
+                elif (collector_id == player_id
+                      and not any(self.live_drop(drop) is not None for drop in unconfirmed.values())):
+                    status = "inventory_unconfirmed"
                 else:
-                    collector_id, = collectors
-                    if collector_id != self.inventory.player_id:
-                        status = "taken_by_other"
-                    elif any(
-                        other != identity and collector_id in players
-                        and (source is None or source.item_network_id == drop.item_network_id
-                         or ((self.kelp or self.requested_drop_id is not None) and not source.item_network_id))
-                        for other, (players, source) in self.pickups.items()
-                    ):
-                        status = "ambiguous_drop"
-                    elif self.storage_pickup_confirmed or delta == drop.item_count:
-                        status = "collected"
-                        delta = drop.item_count
-                        if self.kelp or self.requested_drop_id is not None:
-                            pickup_drop = drop
-                    else:
-                        status = "inventory_unconfirmed"
+                    status = "pickup_unconfirmed"
             if other_item_at_timeout and status != "collected":
                 status, collector_id, delta = "drop_unobserved", None, None
-        pickup_confirmed = status == "collected"
+        confirmed = tuple((self.candidates[identity], count) for identity, count in self.confirmed_pickups.items())
+        pickup_confirmed = bool(confirmed)
         attempt = self.storage_attempt
         storage_attempts = tuple(self.storage_attempts.items())
         if attempt is not None and attempt.stop_reason != "complete":
@@ -1395,6 +1452,7 @@ class _CollectionObservation:
             storage_attempts=storage_attempts,
             pickup_drop=pickup_drop,
             _pickup_confirmed=pickup_confirmed and (dimension_changed or status != "collected"),
+            _confirmed_pickups=confirmed,
         )
 
 
@@ -1404,7 +1462,8 @@ async def _observe_mined_block(
     prepare_start: Callable[[], None] | None = None,
     record: Callable[[BlockCollection], None] | None = None,
     store: _StoreForDrop | None = None,
-    search_radius: int = 8, requested_drop_id: int | None = None, allow_kelp: bool = False,
+    search_radius: int = 8, requested_drop_id: int | None = None, remaining_count: int | None = None,
+    allow_kelp: bool = False,
     on_pickup_movement: Callable[[bool], None] | None = None,
 ) -> BlockCollection:
     before = blocks.observed_block(position)
@@ -1419,20 +1478,60 @@ async def _observe_mined_block(
     state = blocks.observed_block_state(position) if allow_kelp and blocks.hashed_runtime_ids else None
     kelp = state is not None and state.name == _KELP and state.properties == {"kelp_age": 0}
     observation = _CollectionObservation(
-        blocks, entities, before, epoch, bind_drops=store is not None, requested_drop_id=requested_drop_id, kelp=kelp,
+        blocks, entities, before, epoch, bind_drops=store is not None, requested_drop_id=requested_drop_id,
+        remaining_count=remaining_count, kelp=kelp,
     )
     deadline = asyncio.timeout(timeout)
-    watched_packets = (
+    watched_packets = {
         b.UpdateBlockPacket.ID, b.UpdateSubChunkBlocksPacket.ID, b.AddItemActorPacket.ID,
         b.TakeItemActorPacket.ID, b.InventoryContentPacket.ID, b.InventorySlotPacket.ID,
         b.InventoryTransactionPacket.ID, b.DisconnectPacket.ID, b.ChangeDimensionPacket.ID,
-        b.RespawnPacket.ID,
-    )
+        b.RespawnPacket.ID, b.RemoveActorPacket.ID,
+    }
     if store is not None:
-        watched_packets += (b.ItemStackResponsePacket.ID, b.RemoveActorPacket.ID)
+        watched_packets.add(b.ItemStackResponsePacket.ID)
 
     async def watch():
-        await packets.wait_for_packet(watched_packets, timeout=None, match=observation.observe)
+        reader = packets._reader_task
+        if reader is None:
+            raise RuntimeError("packet receiver has not started")
+        ended = asyncio.get_running_loop().create_future()
+
+        def observe(raw):
+            if ended.done():
+                return
+            try:
+                if raw.packet_id in watched_packets:
+                    observation.batch_pending = True
+                    if observation.observe(raw):
+                        # Later packets belong to the new world or session state.
+                        observation.finish_batch()
+                        ended.set_result(None)
+                        return
+                # The dispatch loop pops each raw packet from its current
+                # transport batch before notifying raw observers.
+                if not packets._pending and not packets._replayed:
+                    observation.finish_batch()
+            except (Exception, asyncio.CancelledError) as error:
+                ended.set_exception(error)
+
+        unsubscribe = packets.subscribe_raw(observe)
+        try:
+            done, _ = await asyncio.wait((ended, reader), return_when=asyncio.FIRST_COMPLETED)
+            if ended in done:
+                return ended.result()
+            if reader.cancelled():
+                raise ConnectionError("packet stream closed while waiting")
+            failure = reader.exception()
+            if failure is not None:
+                raise ConnectionError("packet stream lost while waiting") from failure
+            raise ConnectionError("packet reader stopped while waiting")
+        finally:
+            unsubscribe()
+            if not ended.done():
+                ended.cancel()
+            elif not ended.cancelled():
+                ended.exception()
 
     async def mine_and_wait():
         blocks._check_mining_epoch(epoch)
@@ -1443,17 +1542,24 @@ async def _observe_mined_block(
             )
         except _BeforeStartRejected as error:
             return BlockCollection(position, error.status, before)
-        followed = False
+        followed = set()
+        pickup_moved = False
         remaining_follow_ticks = follow_ticks
         while True:
+            if observation.batch_pending:
+                observation.changed.clear()
+                await observation.changed.wait()
+                continue
             result = observation.result()
             if result.status in ("collected", "ambiguous_drop", "taken_by_other"):
                 return result
-            if store is not None and observation.storage_attempt is None and result.status == "pickup_unconfirmed":
-                drop, = observation.pickup_candidates()
+            candidates = observation.pickup_candidates()
+            if (store is not None and observation.storage_attempt is None and len(candidates) == 1
+                    and result.status == "pickup_unconfirmed"):
+                drop, = candidates
                 remaining = deadline.when() - asyncio.get_running_loop().time()
                 if remaining <= 0:
-                    return observation.result(timed_out=True)
+                    return observation.result(timed_out=True, settle=not observation.batch_pending)
                 await store(observation, remaining, record)
                 attempt = observation.storage_attempt
                 if attempt is not None:
@@ -1478,15 +1584,18 @@ async def _observe_mined_block(
                             timed_out = asyncio.get_running_loop().time() >= deadline.when()
                             return replace(result, timed_out=timed_out)
                         remaining_follow_ticks = max(0, follow_ticks - (movement._tick - start_tick)) if reached else 0
-                        followed = False
-            if result.status == "pickup_unconfirmed" and (not followed or observation.storage_attempt is not None):
-                drop, = observation.pickup_candidates()
-                current = observation.live_drop(drop)
-                if current is None and observation.storage_attempt is not None:
-                    return result
+                        followed.discard(_drop_identity(drop))
+            if result.status == "pickup_unconfirmed":
                 resolve = observation.live_drop if observation.storage_attempt is None else observation.nearby_drop
-                if current is not None and remaining_follow_ticks and not followed and resolve(drop) is not None:
-                    followed = True
+                next_drop = next(((drop, current) for drop in candidates
+                                  if _drop_identity(drop) not in followed and (current := resolve(drop)) is not None),
+                                 None)
+                if next_drop is None and not followed and observation.storage_attempt is not None:
+                    return result
+                if next_drop is not None and remaining_follow_ticks:
+                    drop, current = next_drop
+                    followed.add(_drop_identity(drop))
+                    start_tick = blocks.movement._tick
                     if on_pickup_movement is not None:
                         # Following can be interrupted before it reports how many frames moved.
                         on_pickup_movement(True)
@@ -1496,8 +1605,10 @@ async def _observe_mined_block(
                         _resolve=lambda _: resolve(drop),
                         _clearance=None if observation.storage_attempt is None else blocks._flight_clearance,
                     )
+                    remaining_follow_ticks = max(0, remaining_follow_ticks - (blocks.movement._tick - start_tick))
+                    pickup_moved |= bool(moving_frames)
                     if on_pickup_movement is not None:
-                        on_pickup_movement(bool(moving_frames))
+                        on_pickup_movement(pickup_moved)
                     continue
             observation.changed.clear()
             await observation.changed.wait()
@@ -1527,7 +1638,7 @@ async def _observe_mined_block(
             raise
         timed_out = True
         if observation.storage_item_id is None:
-            return observation.result(timed_out=True)
+            return observation.result(timed_out=True, settle=not observation.batch_pending)
     finally:
         if not action.done():
             action.cancel()
@@ -1542,5 +1653,8 @@ async def _observe_mined_block(
             record(observation.result(
                 timed_out=timed_out and observation.storage_item_id is not None,
                 dimension_changed=dimension_changed and observation.storage_item_id is not None,
+                settle=not observation.batch_pending and timed_out,
             ))
-    return observation.result(timed_out=timed_out, dimension_changed=dimension_changed)
+    return observation.result(
+        timed_out=timed_out, dimension_changed=dimension_changed, settle=not observation.batch_pending and timed_out,
+    )

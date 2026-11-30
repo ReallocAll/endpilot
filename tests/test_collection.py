@@ -1809,14 +1809,15 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_storage_does_not_open_with_a_missing_slot_observation(self):
         await self.check_storage_requires_a_known_full_inventory(slots=35)
 
-    async def test_storage_does_not_open_for_ambiguous_counted_drops(self):
+    async def test_storage_does_not_open_for_multiple_counted_drops(self):
         bot, task = await self.start_storage_collection(
-            vein=True, timeout=0.2, other_drops=(self.drop(102),),
+            vein=True, timeout=0.5, other_drops=(self.drop(102),),
         )
         result = await asyncio.wait_for(task, 1)
         attempt, = result.results
         self.assertEqual([drop.runtime_id for drop in attempt.drops], [101, 102])
-        self.assertEqual((attempt.status, result.collected_count, attempt.storage_attempt), ("ambiguous_drop", 0, None))
+        self.assertEqual((attempt.status, result.collected_count, attempt.storage_attempt), ("pickup_unconfirmed", 0, None))
+        self.assertTrue(attempt.timed_out)
         self.assertIsNone(bot.open_window)
         while not self.wire.outgoing.empty():
             frame = self.wire.outgoing.get_nowait()
@@ -3275,10 +3276,10 @@ async def main(bot, item_id):
         bot._session.item_registry = ItemRegistrySnapshot(bot._session.item_names)
         return bot
 
-    async def start_wheat_collection(self, bot, *, counted=True):
+    async def start_wheat_collection(self, bot, *, counted=True, count=1, timeout=1):
         await self.emit(self.block(MATURE_WHEAT), self.content(*(self.item() for _ in range(36))))
-        options = {"ticks": 0, "search_radius": 0, "timeout": 1}
-        action = (bot.collect_by_count(MATURE_WHEAT, item_id=WHEAT, count=1, radius=2, **options) if counted
+        options = {"ticks": 0, "search_radius": 0, "timeout": timeout}
+        action = (bot.collect_by_count(MATURE_WHEAT, item_id=WHEAT, count=count, radius=2, **options) if counted
                   else bot.collect_block(TARGET, **options))
         task = asyncio.create_task(action)
         await self.expect_batch_start(TARGET)
@@ -3312,13 +3313,12 @@ async def main(bot, item_id):
 
     async def test_mixed_wheat_drops_still_require_unambiguous_counted_pickup_evidence(self):
         bot = await self.wheat_bot()
-        for index, case in enumerate(("two_wheat", "unknown_pickup", "outside_pickup", "uncounted")):
+        for index, case in enumerate(("unknown_pickup", "outside_pickup", "uncounted")):
             with self.subTest(case=case):
                 counted = case != "uncounted"
-                task = await self.start_wheat_collection(bot, counted=counted)
+                task = await self.start_wheat_collection(bot, counted=counted, timeout=0.4)
                 seed_id, wheat_id, other_id = range(110 + 3 * index, 113 + 3 * index)
                 extra = {
-                    "two_wheat": (self.drop(other_id, item_id=WHEAT),),
                     "unknown_pickup": (self.take(other_id),),
                     "outside_pickup": (self.drop(other_id, item_id=WHEAT, position=(-2.1, 100.5, 3.5)),
                                        self.take(other_id)),
@@ -3335,9 +3335,158 @@ async def main(bot, item_id):
                     self.assertEqual(result.collected_count, 0)
                 self.assertEqual(attempt.status, "ambiguous_drop")
                 self.assertFalse(attempt.pickup_confirmed)
-                expected_drops = [seed_id, wheat_id, other_id] if case == "two_wheat" else [seed_id, wheat_id]
-                self.assertEqual([drop.runtime_id for drop in attempt.drops], expected_drops)
+                self.assertEqual([drop.runtime_id for drop in attempt.drops], [seed_id, wheat_id])
                 self.assert_no_more_collection_inputs()
+
+    async def test_counted_collection_counts_two_same_item_actors_and_excludes_other_loot(self):
+        bot = await self.wheat_bot()
+        await self.emit(self.drop(112, item_id=WHEAT, count=4))
+        task = await self.start_wheat_collection(bot, count=3)
+        self.wire.emit(
+            self.block(HASHED_AIR_RUNTIME_ID),
+            self.drop(110, item_id=WHEAT), self.drop(111, item_id=WHEAT, count=2),
+            self.drop(113, item_id=0, position=(-2.1, 100.5, 3.5)),
+            self.take(112), self.take(111), self.take(110),
+        )
+        self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+        done, _ = await asyncio.wait((task,), timeout=0.03)
+        self.assertFalse(done)
+        await self.emit(self.slot(2, WHEAT, 7, net_id=15))
+        result = await asyncio.wait_for(task, 1)
+        attempt, = result.results
+        self.assertEqual((attempt.status, attempt.collector_id, attempt.inventory_delta), ("collected", PLAYER, 3))
+        self.assertEqual((result.collected_count, bot.inventory_count(WHEAT)), (3, 7))
+        self.assertEqual([drop.runtime_id for drop in attempt.drops], [110, 111])
+        self.assertIsNone(attempt.pickup_drop)
+        self.assert_no_more_collection_inputs()
+
+    async def test_counted_collection_keeps_first_same_item_pickup_when_later_source_is_ambiguous(self):
+        bot = await self.wheat_bot()
+        task = await self.start_wheat_collection(bot, count=3)
+        self.wire.emit(
+            self.block(HASHED_AIR_RUNTIME_ID),
+            self.drop(110, item_id=WHEAT), self.drop(111, item_id=WHEAT, count=2),
+        )
+        self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+        await self.next_mixed_move()
+        await self.emit(self.take(111), self.slot(2, WHEAT, 2, net_id=15))
+        done, _ = await asyncio.wait((task,), timeout=0.03)
+        self.assertFalse(done)
+        await self.emit(self.take(113), self.take(110), self.slot(2, WHEAT, 3, net_id=15))
+        result = await asyncio.wait_for(task, 1)
+        attempt, = result.results
+        self.assertEqual((attempt.status, attempt.inventory_delta, result.collected_count), ("ambiguous_drop", 2, 2))
+        self.assertTrue(attempt.pickup_confirmed)
+        self.assertEqual(attempt.pickup_drop.runtime_id, 111)
+
+    async def check_counted_collection_keeps_settled_batch(self, *, yield_before_next, transient=False):
+        bot = await self.wheat_bot()
+        task = await self.start_wheat_collection(bot, count=3)
+        first_gain = (self.slot(2, WHEAT, 1, net_id=15),)
+        if transient:
+            first_gain += (self.slot(2),)
+        self.wire.emit(
+            self.block(HASHED_AIR_RUNTIME_ID),
+            self.drop(110, item_id=WHEAT), self.drop(111, item_id=WHEAT, count=2),
+            self.take(110), *first_gain, self.b.SetTimePacket(),
+        )
+        if yield_before_next:
+            self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+            await self.next_mixed_move()
+        self.wire.emit(self.take(113), self.take(111), self.slot(2, WHEAT, 3, net_id=15))
+        result = await asyncio.wait_for(task, 1)
+        attempt, = result.results
+        self.assertEqual(attempt.status, "ambiguous_drop")
+        self.assertEqual(result.collected_count, 0 if transient else 1)
+        self.assertEqual(attempt.pickup_confirmed, not transient)
+
+    async def test_counted_collection_keeps_settled_gain_with_two_batches_already_queued(self):
+        await self.check_counted_collection_keeps_settled_batch(yield_before_next=False)
+
+    async def test_counted_collection_keeps_settled_gain_when_batches_are_yielded(self):
+        await self.check_counted_collection_keeps_settled_batch(yield_before_next=True)
+
+    async def test_counted_collection_does_not_credit_a_transient_gain_within_one_batch(self):
+        await self.check_counted_collection_keeps_settled_batch(yield_before_next=False, transient=True)
+
+    async def test_counted_collection_waits_for_own_inventory_after_other_player_takes_one_actor(self):
+        bot = await self.wheat_bot()
+        task = await self.start_wheat_collection(bot, count=2)
+        self.wire.emit(
+            self.block(HASHED_AIR_RUNTIME_ID),
+            self.drop(110, item_id=WHEAT), self.drop(111, item_id=WHEAT),
+            self.take(110), self.take(111, player=PLAYER + 1),
+        )
+        self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+        done, _ = await asyncio.wait((task,), timeout=0.03)
+        self.assertFalse(done)
+        await self.emit(self.slot(2, WHEAT, 1, net_id=15))
+        result = await asyncio.wait_for(task, 1)
+        attempt, = result.results
+        self.assertEqual((attempt.status, attempt.inventory_delta, result.collected_count), ("taken_by_other", 1, 1))
+        self.assertEqual(attempt.pickup_drop.runtime_id, 110)
+
+    async def test_counted_collection_keeps_pickup_when_another_candidate_remains(self):
+        bot = await self.wheat_bot()
+        task = await self.start_wheat_collection(bot, count=3, timeout=0.2)
+        self.wire.emit(
+            self.block(HASHED_AIR_RUNTIME_ID),
+            self.drop(110, item_id=WHEAT), self.drop(111, item_id=WHEAT, count=2),
+            self.take(110), self.slot(2, WHEAT, 1, net_id=15),
+        )
+        self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+        result = await asyncio.wait_for(task, 1)
+        attempt, = result.results
+        self.assertEqual((attempt.status, attempt.inventory_delta, result.collected_count), ("pickup_unconfirmed", 1, 1))
+        self.assertTrue(attempt.timed_out)
+        self.assertIsNotNone(bot._entities.get(111))
+
+    async def test_counted_collection_keeps_confirmed_pickup_after_an_unattributed_partial_gain(self):
+        bot = await self.wheat_bot()
+        task = await self.start_wheat_collection(bot, count=4, timeout=0.5)
+        self.wire.emit(
+            self.block(HASHED_AIR_RUNTIME_ID),
+            self.drop(110, item_id=WHEAT), self.drop(111, item_id=WHEAT, count=3),
+            self.take(110), self.slot(2, WHEAT, 1, net_id=15),
+        )
+        self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+        await self.next_mixed_move()
+        # This smaller bag gain has no matching actor receipt.
+        await self.emit(self.slot(2, WHEAT, 2, net_id=15))
+        result = await asyncio.wait_for(task, 1)
+        attempt, = result.results
+        self.assertEqual((attempt.status, attempt.inventory_delta, result.collected_count), ("pickup_unconfirmed", 1, 1))
+        self.assertEqual(bot.inventory_count(WHEAT), 2)
+        self.assertTrue(attempt.timed_out)
+
+    async def test_counted_collection_does_not_count_changed_stack_as_original_loot(self):
+        bot = await self.wheat_bot()
+        task = await self.start_wheat_collection(bot, timeout=0.3)
+        self.wire.emit(self.block(HASHED_AIR_RUNTIME_ID), self.drop(110, item_id=WHEAT))
+        self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+        await self.emit(self.drop(110, item_id=WHEAT, count=3), self.take(110), self.slot(2, WHEAT, 3, net_id=15))
+        result = await asyncio.wait_for(task, 1)
+        attempt, = result.results
+        self.assertEqual((attempt.status, result.collected_count), ("ambiguous_drop", 0))
+        self.assertEqual(bot.inventory_count(WHEAT), 3)
+        self.assert_no_more_collection_inputs()
+
+    async def test_counted_collection_stops_following_after_reaching_the_count(self):
+        bot = await self.wheat_bot()
+        task = await self.start_wheat_collection(bot)
+        self.wire.emit(
+            self.block(HASHED_AIR_RUNTIME_ID),
+            self.drop(110, item_id=WHEAT), self.drop(111, item_id=WHEAT, count=2),
+        )
+        self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+        await self.next_mixed_move()
+        await self.emit(self.take(111), self.slot(2, WHEAT, 2, net_id=15))
+        result = await asyncio.wait_for(task, 1)
+        attempt, = result.results
+        self.assertEqual((attempt.status, attempt.inventory_delta, result.collected_count), ("collected", 2, 2))
+        self.assertFalse(attempt.timed_out)
+        self.assertIsNotNone(bot._entities.get(110))
+        self.assert_no_more_collection_inputs()
 
     async def test_counted_collection_rejects_a_new_world_generation_with_the_same_id(self):
         bot = await self.log_bot(SECOND_TARGET, TARGET)
