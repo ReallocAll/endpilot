@@ -5664,6 +5664,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(roof=hex(roof_id), update=update):
                 self.prepare_ascent()
+                # Observe air below the side exits to rule out unknown drops.
+                for side in ((-1, 98, 0), (1, 98, 0), (0, 98, -1), (0, 98, 1)):
+                    self.set_block(side, self.AIR, layer=0)
                 self.set_block(roof, roof_id)
                 if update is not None:
                     cell, layer, runtime_id = update
