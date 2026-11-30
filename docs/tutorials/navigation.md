@@ -386,6 +386,18 @@ the original goal. The configured `vertical_radius` remains relative to the
 initial feet height. `navigate_to()` and `approach_block()` retain their
 initial search bounds.
 
+If the current window yields neither a full route nor a partial waypoint,
+`navigate()` can search across confirmed exits using authorized digs and
+available supports. Each new window must advance toward the original goal
+and use the same horizontal radius and vertical bounds. Execution requires
+a complete observed route to the original goal under the proposed edits.
+The reported `found` plan includes the full route. Navigation stops at
+the first edit stance and rechecks the route if the observations or pose
+change. After the edit is confirmed, navigation searches for the original
+goal again. It can continue through an exit from the proof if current
+observations still support the complete remaining route.
+`plan_navigation()` searches a single window.
+
 Both planning and execution can return `unknown` when missing observations
 could affect the route, `range_limited` when an observed exit exceeds the
 window and no new closer waypoint is available, or `unreachable` when the

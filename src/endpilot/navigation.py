@@ -787,6 +787,15 @@ class _EditState:
 _NO_EDITS = _EditState()
 
 
+@dataclass(frozen=True, slots=True)
+class _WindowHandoff:
+    stance: Cell
+    next_cell: Cell
+    remaining_nodes: int
+    prefix_cost: Fraction
+    before_edit: bool
+
+
 class _EditedBlocks(Blocks):
     """Apply conditional effects only to the read side of the standing graph."""
 
@@ -1117,6 +1126,11 @@ class _StandingGraph:
             return False
         return not self.in_bounds((x + dx * extra, y, z + dz * extra))
 
+    def _with_origin(self, origin: Cell) -> "_StandingGraph":
+        graph = copy(self)
+        graph.origin = origin
+        return graph
+
     def _with_edits(self, edits: _EditState, support: BlockState | None) -> "_StandingGraph":
         if edits == _NO_EDITS:
             return self
@@ -1255,6 +1269,8 @@ class _StandingGraph:
              window_origins: set[Cell] | frozenset[Cell] | None = None,
              can_dig: Callable[[Cell], bool] | None = None, place_count: int = 0,
              placement_boxes: Iterable[Box] = (),
+             handoffs: list[_WindowHandoff] | None = None, preferred_handoffs: tuple[Cell, ...] = (),
+             require_edit: bool = True,
              ) -> NavigationPlan:
         expanded = 0
         args = goal.goal, self.rules, self.blocks.dimension_id, start
@@ -1264,16 +1280,22 @@ class _StandingGraph:
         if stance is False:
             return NavigationPlan(*args, "unreachable")
 
-        def route_to(state, previous, *, allow_edits=False, edits_by_arrival=None):
+        def route_to(state, previous, *, allow_edits=False, edits_by_arrival=None, ranks=None):
             path = []
             actions = []
             while state is not None:
                 path.append(state[0] if allow_edits else state)
                 if edits_by_arrival and state in edits_by_arrival:
                     actions.extend(reversed(edits_by_arrival[state]))
-                state = previous[state]
+                predecessor = previous[state]
+                if handoffs is not None and predecessor is not None and state[2] != predecessor[2]:
+                    handoffs.append(_WindowHandoff(predecessor[0], state[0], len(path), ranks[predecessor].cost,
+                                                  predecessor[1] == _NO_EDITS))
+                state = predecessor
+            if handoffs is not None:
+                handoffs.reverse()
             nodes = tuple(reversed(path))
-            if not actions and dry_flat_stance is not None and len(nodes) >= 5:
+            if not actions and not handoffs and dry_flat_stance is not None and len(nodes) >= 5:
                 nodes = self._straighten_flat_dogleg(nodes, dry_flat_stance, expired)
             return nodes, tuple(reversed(actions))
 
@@ -1305,10 +1327,11 @@ class _StandingGraph:
         else:
             goal_xz = None
         required_foot = goal.required_foot() if window_origins is not None else None
-        # A conditional route must prove the full goal within this window.
-        # An exact endpoint outside the window cannot justify any edits here.
-        goal_in_window = (required_foot is None or self.in_bounds(required_foot)) and (
-            goal_xz is None or self._in_horizontal_bounds((goal_xz[0], start[1], goal_xz[1]))
+        prove_across_windows = handoffs is not None
+        # Ordinary plans search for edits within their current window.
+        goal_in_window = prove_across_windows or (
+            (required_foot is None or self.in_bounds(required_foot))
+            and (goal_xz is None or self._in_horizontal_bounds((goal_xz[0], start[1], goal_xz[1])))
         )
         place_count = min(self.rules.max_placements, place_count)
         support = self._support_to_place(place_count) if goal_in_window else None
@@ -1321,6 +1344,18 @@ class _StandingGraph:
         if can_edit:
             searches.append((False, self.allow_water, True))
         searches.append((True, self.allow_water, can_edit))
+        proof_metric = proof_start_distance = None
+        preferred_exits = None
+        if prove_across_windows:
+            assert window_origins is not None
+            proof_metric = self._window_metric(goal, start=start)
+            if ((require_edit and not can_edit) or stance is not True
+                    or proof_metric is None or not self.rules.search_radius):
+                return NavigationPlan(*args, "unreachable")
+            proof_start_distance = proof_metric(start)
+            if preferred_handoffs:
+                preferred_exits = dict(zip((self.origin, *preferred_handoffs[:-1]), preferred_handoffs, strict=True))
+            searches = [(False, self.allow_water, True)]
         origin_distance = distance_to_goal = None
         partial = None
         clipped = unresolved_exit = foot_unmatched = False
@@ -1346,7 +1381,7 @@ class _StandingGraph:
                 return cost_per_block * (abs(cell[0] - goal_xz[0]) + abs(cell[2] - goal_xz[1]))
 
             start_rank = _RouteRank(Fraction(0), None, -1)
-            initial = (start, _NO_EDITS) if allow_edits else start
+            initial = (start, _NO_EDITS, self.origin) if allow_edits else start
             queue = [(lower_bound(start), start_rank, initial)]
             previous = {initial: None}
             ranks = {initial: start_rank}
@@ -1358,8 +1393,9 @@ class _StandingGraph:
                 if (limit is not None and expanded >= limit) or (expired is not None and expired()):
                     return NavigationPlan(*args, "budget", expanded=expanded)
                 expanded += 1
-                cell, edits = state if allow_edits else (state, _NO_EDITS)
-                graph = self._with_edits(edits, support) if allow_edits else self
+                cell, edits, origin = state if allow_edits else (state, _NO_EDITS, self.origin)
+                window = self if origin == self.origin else self._with_origin(origin)
+                graph = window._with_edits(edits, support) if allow_edits else window
                 is_start = state == initial
                 edge_start = ascent_start if is_start else None
                 try:
@@ -1377,38 +1413,61 @@ class _StandingGraph:
                 if optimistic and matches is not False:
                     return NavigationPlan(*args, "unknown", expanded=expanded)
                 uncertain |= matches is None
-                if matches is True:
-                    nodes, actions = route_to(state, previous, allow_edits=allow_edits, edits_by_arrival=edits_by_arrival)
+                if matches is True and (not prove_across_windows or not require_edit or edits != _NO_EDITS):
+                    nodes, actions = route_to(state, previous, allow_edits=allow_edits, edits_by_arrival=edits_by_arrival,
+                                              ranks=ranks)
                     return NavigationPlan(*args, "found", nodes, faces, rank.cost, expanded, actions)
                 x, y, z = cell
+                recentered = None
+                may_continue = ((not require_edit or edits != _NO_EDITS)
+                                and (preferred_exits is None or preferred_exits.get(origin) == cell))
+                distance = proof_metric(cell) if proof_metric is not None and may_continue else None
+                # Before an edit receipt, ordinary search already had the chance to continue without edits.
+                # A previously proved exit may be used after an edit when the suffix is still viable.
+                can_handoff = (distance is not None and cell not in window_origins
+                               and distance < min(proof_start_distance, proof_metric(origin)))
                 for i, (dx, dz) in enumerate(_HORIZONTAL_STEPS):
                     for j, (dy, stride, cost) in enumerate(moves):
                         neighbor = (x + stride * dx, y + dy, z + stride * dz)
                         if dy == 1 and (cell, neighbor) in used_ascents:
                             continue
-                        next_state = (neighbor, edits) if allow_edits else neighbor
+                        next_state = (neighbor, edits, origin) if allow_edits else neighbor
                         candidate = rank.cost + cost
-                        can_edit_step = allow_edits and stride == 1 and (dy in (0, 1) or (dy == -1 and dig_enabled))
+                        can_edit_step = (allow_edits and can_edit and stride == 1
+                                         and (dy in (0, 1) or (dy == -1 and dig_enabled)))
+                        can_take_exit = can_handoff and graph._window_clips_edge(cell, neighbor, dx, dz)
                         old_rank = ranks.get(next_state)
                         move = i * len(moves) + j
-                        if not can_edit_step and old_rank is not None and candidate > old_rank.cost:
+                        if not (can_edit_step or can_take_exit) and old_rank is not None and candidate > old_rank.cost:
                             continue
                         next_rank = _RouteRank(candidate, rank, move)
                         ranked = old_rank is None or next_rank < old_rank
-                        if not ranked and not can_edit_step:
+                        if not (ranked or can_edit_step or can_take_exit):
                             continue
                         edge = graph.edge(cell, neighbor, ascent_start=edge_start)
                         uncertain |= edge is None
                         actions = ()
+                        if edge is False and can_take_exit:
+                            exit_edge = graph.edge(cell, neighbor, bounded=False, ascent_start=edge_start)
+                            uncertain |= exit_edge is None
+                            if exit_edge is True:
+                                if recentered is None:
+                                    recentered = graph._with_origin(cell)
+                                # The same exit must also fit the new window.
+                                if recentered.edge(cell, neighbor, ascent_start=edge_start) is True:
+                                    edge = True
+                                    next_state = neighbor, edits, cell
+                                    old_rank = ranks.get(next_state)
+                                    ranked = old_rank is None or next_rank < old_rank
                         if edge is False and can_edit_step:
                             eye = start_eye if is_start else None
-                            edited = self._edit_step(graph, cell, neighbor, edits, support, eye, can_dig,
-                                                     place_count, edge_start, placement_boxes,
-                                                     clear_runout=dy == -1 and not graph.allow_short_descent)
+                            edited = window._edit_step(graph, cell, neighbor, edits, support, eye, can_dig,
+                                                       place_count, edge_start, placement_boxes,
+                                                       clear_runout=dy == -1 and not graph.allow_short_descent)
                             if dy == -1 and graph.allow_short_descent and (edited is None or not edited[2]):
                                 # A bounded descent can keep an observed wall beyond the landing.
-                                extended = self._edit_step(graph, cell, neighbor, edits, support, eye, can_dig,
-                                                           place_count, edge_start, placement_boxes, clear_runout=True)
+                                extended = window._edit_step(graph, cell, neighbor, edits, support, eye, can_dig,
+                                                             place_count, edge_start, placement_boxes, clear_runout=True)
                                 if extended is not None and (edited is None or extended[2]):
                                     edited = extended
                             if edited is None:
@@ -1418,7 +1477,7 @@ class _StandingGraph:
                             if not edit_confirmed and not optimistic:
                                 continue
                             candidate += sum(edit_costs[action.kind] for action in actions)
-                            next_state = (neighbor, updated)
+                            next_state = neighbor, updated, origin
                             next_rank = _RouteRank(candidate, rank, move)
                             old_rank = ranks.get(next_state)
                             ranked = old_rank is None or next_rank < old_rank
@@ -1433,6 +1492,8 @@ class _StandingGraph:
                         previous[next_state] = state
                         ranks[next_state] = next_rank
                         heappush(queue, (candidate + lower_bound(neighbor), next_rank, next_state))
+            if prove_across_windows:
+                return NavigationPlan(*args, "unknown" if uncertain else "unreachable", expanded=expanded)
             if window_origins is None or foot_unmatched or partial is not None or (allow_edits and not optimistic):
                 continue
             if expired is not None and expired():
@@ -1450,7 +1511,7 @@ class _StandingGraph:
             for state, rank in ranks.items():
                 if expired is not None and expired():
                     return NavigationPlan(*args, "budget", expanded=expanded)
-                cell, edits = state if allow_edits else (state, _NO_EDITS)
+                cell, edits, _ = state if allow_edits else (state, _NO_EDITS, self.origin)
                 if edits != _NO_EDITS:
                     continue
                 if optimistic and cell in confirmed:

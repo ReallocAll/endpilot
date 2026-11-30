@@ -6,7 +6,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
-from endpilot import AllGoal, EntityNearGoal, FootGoal, ItemRegistrySnapshot, NavigationEdit, NavigationRules, PlayerAbilities, XZGoal
+from endpilot import (
+    AllGoal, BlockFaceGoal, BlockFaceMatch, EntityNearGoal, FootGoal, ItemRegistrySnapshot, NavigationEdit,
+    NavigationRules, PlayerAbilities, XZGoal,
+)
 from endpilot.blocks import HASHED_AIR_RUNTIME_ID, vanilla_block_state_from_properties
 from endpilot.entities import Entities
 from endpilot.movement import Movement
@@ -16,6 +19,8 @@ from test_placement import STONE, _PlacementHarness
 START = (0, 100, 0)
 DESTINATION = (4, 100, 0)
 OBSTACLE = (2, 100, 0)
+DISTANT = (10, 100, 0)
+FAR_WALL = (8, 100, 0)
 GAP = (1, 99, 0)
 DESCENT_START = (0, 101, 0)
 DESCENT_GOAL = FootGoal((2, 100, 0))
@@ -46,10 +51,12 @@ class NavigationEditExecutionTests(_PlacementHarness):
         self.addAsyncCleanup(self.bot.close)
 
     async def corridor(self, *, obstacle=None, gap=None, gaps=(), tool=True, support=0, unknown_secondary=None,
-                       end=DESTINATION[0]):
+                       unknown=None, end=DESTINATION[0]):
         terrain = []
         for x, y, z in product(range(-1, end + 2), range(98, 104), range(-1, 2)):
             cell = (x, y, z)
+            if cell == unknown:
+                continue
             tunnel = z == 0 and 0 <= x <= end and y in (100, 101)
             runtime_id = STONE if cell == obstacle or (not tunnel and cell not in (gap, *gaps)) else HASHED_AIR_RUNTIME_ID
             terrain.append(self.block(cell, runtime_id))
@@ -173,7 +180,7 @@ class NavigationEditExecutionTests(_PlacementHarness):
         self.packets.send = send
         return transfers
 
-    async def arm_mining(self, **kwargs):
+    async def arm_mining(self, *, goal=None, rules=DIG, **kwargs):
         sent = asyncio.Event()
 
         def observe(packet_id):
@@ -181,7 +188,7 @@ class NavigationEditExecutionTests(_PlacementHarness):
                 sent.set()
 
         stop = self.packets.subscribe_sent(observe)
-        pending = asyncio.create_task(self.bot.navigate(self.goal, rules=DIG, **kwargs))
+        pending = asyncio.create_task(self.bot.navigate(self.goal if goal is None else goal, rules=rules, **kwargs))
         self.addAsyncCleanup(self.stop_task, pending)
         try:
             await asyncio.wait_for(sent.wait(), 3)
@@ -411,12 +418,218 @@ class NavigationEditExecutionTests(_PlacementHarness):
         goal = FootGoal((9, 100, 0))
         rules = replace(DIG, vertical_radius=0)
         await self.corridor(obstacle=OBSTACLE, end=goal.position[0])
+        await self.deliver(self.block(FAR_WALL, STONE))
 
         plan = self.bot.plan_navigation(goal, rules=rules)
         self.assertEqual((plan.status, plan.nodes, plan.edits), ("unreachable", (), ()))
         result = await self.bot.navigate(goal, rules=rules)
         self.assertEqual((result.status, result.frames, result.stand_position), ("unreachable", 0, None))
         self.assertEqual(self.wire.sent, [])
+
+    async def test_observed_cross_window_dig_reaches_the_original_goal(self):
+        goal = FootGoal(DISTANT)
+        rules = replace(DIG, vertical_radius=0)
+        await self.corridor(obstacle=OBSTACLE, end=DISTANT[0])
+
+        plan = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((plan.status, plan.nodes, plan.edits), ("unreachable", (), ()))
+        self.assertEqual(self.wire.sent, [])
+
+        plans = []
+        pending = await self.arm_mining(goal=goal, rules=rules, on_plan=plans.append)
+        proof, = plans
+        self.assertEqual((proof.status, proof.goal, proof.endpoint, proof.matches), ("found", goal, DISTANT, ()))
+        self.assertEqual(proof.nodes, tuple((x, 100, 0) for x in range(DISTANT[0] + 1)))
+        self.assertEqual(proof.edits, (NavigationEdit("dig", (1, 100, 0), OBSTACLE, STONE_NAME),))
+        action, = self.mining_actions()
+        self.assertEqual(action.player_action_type.name, "START_DESTROY_BLOCK")
+        self.assertEqual((action.pos.x, action.pos.y, action.pos.z), OBSTACLE)
+        self.assertEqual(self.movement._foot_cell(self.movement.input_position), proof.edits[0].stance)
+        await self.deliver(self.block(OBSTACLE, STONE))
+        self.assertFalse(pending.done())
+        self.assertEqual(plans, [proof])
+
+        await self.deliver(self.block(OBSTACLE))
+        result = await asyncio.wait_for(pending, 8)
+        self.assertEqual((result.status, result.stand_position), ("reached", DISTANT))
+        self.assertEqual([(plan.status, plan.goal, plan.edits) for plan in plans[1:]],
+                         [("partial", goal, ()), ("found", goal, ())])
+
+    async def test_cross_window_proof_needs_observed_traversal_and_resources(self):
+        goal = FootGoal(DISTANT)
+        rules = replace(DIG, vertical_radius=0)
+        bedrock = vanilla_block_state_from_properties(
+            "minecraft:bedrock", {"infiniburn_bit": 0}, hashed=True,
+        ).runtime_id
+        for case, terrain, budget, status in (
+            ("unknown", {"unknown": FAR_WALL}, rules.max_expansions, "unknown"),
+            ("bedrock", {}, rules.max_expansions, "unreachable"),
+            ("budget", {}, 4, "budget"),
+            ("no tool", {"tool": False}, rules.max_expansions, "unreachable"),
+        ):
+            with self.subTest(case=case):
+                await self.corridor(obstacle=OBSTACLE, end=DISTANT[0], **terrain)
+                if case == "bedrock":
+                    await self.deliver(self.block(FAR_WALL, bedrock))
+                result = await self.bot.navigate(goal, rules=replace(rules, max_expansions=budget))
+                self.assertEqual((result.status, result.frames, result.stand_position), (status, 0, None))
+                if status == "budget":
+                    self.assertEqual(result.expanded, budget)
+                self.assertEqual(self.wire.sent, [])
+
+    async def passage_with_obstacle(self, passage):
+        await self.corridor(obstacle=OBSTACLE, end=DISTANT[0])
+        xs, zs = zip(*passage, strict=True)
+        terrain = []
+        for x, y, z in product(range(min(xs) - 1, max(xs) + 2), range(99, 103), range(min(zs) - 1, max(zs) + 2)):
+            cell = x, y, z
+            open_cell = (x, z) in passage and y in (100, 101) and cell != OBSTACLE
+            terrain.extend((self.block(cell, HASHED_AIR_RUNTIME_ID if open_cell else STONE), self.block(cell, layer=1)))
+        await self.deliver(*terrain)
+
+    async def branched_corridor(self):
+        # The closer exit at z=3 ends at x=6. Its recentered window cannot
+        # reach the through passage at z=-4.
+        passage = {(x, 3) for x in range(2, 7)} | {(x, -4) for x in range(2, 11)}
+        passage |= {(2, z) for z in range(-4, 4)} | {(10, z) for z in range(-4, 1)}
+        passage |= {(0, 0), (1, 0)}
+        await self.passage_with_obstacle(passage)
+
+    async def test_cross_window_edit_continues_through_the_proved_exit(self):
+        goal = FootGoal(DISTANT)
+        rules = replace(DIG, vertical_radius=0)
+        await self.branched_corridor()
+        plans = []
+        pending = await self.arm_mining(goal=goal, rules=rules, ticks=250, on_plan=plans.append)
+        proof, = plans
+        self.assertEqual((proof.status, proof.endpoint), ("found", DISTANT))
+        self.assertIn((5, 100, -4), proof.nodes)
+        self.assertNotIn((6, 100, 3), proof.nodes)
+        await self.deliver(self.block(OBSTACLE))
+        result = await asyncio.wait_for(pending, 12)
+        self.assertEqual((result.status, result.stand_position), ("reached", DISTANT))
+        self.assertEqual([(plan.status, plan.goal, plan.endpoint, plan.edits) for plan in plans[1:]],
+                         [("partial", goal, (5, 100, -4), ()), ("found", goal, DISTANT, ())])
+
+    async def test_cross_window_edit_replans_when_suffix_closes_at_receipt(self):
+        goal = FootGoal(DISTANT)
+        rules = replace(DIG, vertical_radius=0, max_digs=2)
+        await self.branched_corridor()
+        plans = []
+        pending = await self.arm_mining(goal=goal, rules=rules, on_plan=plans.append)
+        bedrock = vanilla_block_state_from_properties(
+            "minecraft:bedrock", {"infiniburn_bit": 0}, hashed=True,
+        ).runtime_id
+        await self.deliver(self.block((FAR_WALL[0], 100, -4), bedrock), self.block(OBSTACLE))
+        result = await asyncio.wait_for(pending, 12)
+        self.assertEqual((result.status, result.stand_position), ("range_limited", None))
+        self.assertLessEqual(result.expanded, rules.max_expansions)
+        self.assertEqual([(plan.status, plan.goal, plan.endpoint) for plan in plans],
+                         [("found", goal, DISTANT), ("partial", goal, (5, 100, 3))])
+        starts = [action for action in self.mining_actions() if action.player_action_type.name == "START_DESTROY_BLOCK"]
+        self.assertEqual([(action.pos.x, action.pos.y, action.pos.z) for action in starts], [OBSTACLE])
+        self.assertEqual(self.equipment_packets(), [])
+        self.assertEqual(self.placement_clicks(), [])
+
+    async def test_cross_window_edit_uses_the_observed_detour_after_receipt(self):
+        goal = FootGoal(DISTANT)
+        rules = replace(DIG, vertical_radius=0, max_digs=2, costs=replace(DIG.costs, dig=1))
+        detour = {(x, 1) for x in range(2, 5)}
+        await self.passage_with_obstacle({(x, 0) for x in range(DISTANT[0] + 1)} | detour)
+        plans = []
+        pending = await self.arm_mining(goal=goal, rules=rules, ticks=250, on_plan=plans.append)
+        await self.deliver(self.block((3, 100, 0), STONE), self.block(OBSTACLE))
+        result = await asyncio.wait_for(pending, 12)
+        self.assertEqual((result.status, result.stand_position), ("reached", DISTANT))
+        self.assertEqual([(plan.status, plan.goal) for plan in plans],
+                         [("found", goal), ("partial", goal), ("found", goal)])
+        self.assertTrue({(x, 100, z) for x, z in detour}.issubset(plans[1].nodes))
+        starts = [action for action in self.mining_actions() if action.player_action_type.name == "START_DESTROY_BLOCK"]
+        self.assertEqual([(action.pos.x, action.pos.y, action.pos.z) for action in starts], [OBSTACLE])
+
+    async def test_cross_window_edit_uses_a_different_exit_to_avoid_a_second_dig(self):
+        goal = FootGoal(DISTANT)
+        rules = replace(DIG, vertical_radius=0, max_digs=2)
+        passage = {(x, 0) for x in range(DISTANT[0] + 1)} | {(x, -4) for x in range(2, 11)}
+        passage |= {(x, z) for x in (2, 10) for z in range(-3, 0)}
+        await self.passage_with_obstacle(passage)
+        plans = []
+        pending = await self.arm_mining(goal=goal, rules=rules, ticks=250, on_plan=plans.append)
+        proof, = plans
+        self.assertEqual(proof.nodes, tuple((x, 100, 0) for x in range(DISTANT[0] + 1)))
+        await self.deliver(self.block((3, 100, 0), STONE), self.block(OBSTACLE))
+        result = await asyncio.wait_for(pending, 12)
+        self.assertEqual((result.status, result.stand_position), ("reached", DISTANT))
+        self.assertEqual([(plan.status, plan.goal, plan.endpoint, plan.edits) for plan in plans[1:]],
+                         [("partial", goal, (5, 100, -4), ()), ("found", goal, DISTANT, ())])
+        starts = [action for action in self.mining_actions() if action.player_action_type.name == "START_DESTROY_BLOCK"]
+        self.assertEqual([(action.pos.x, action.pos.y, action.pos.z) for action in starts], [OBSTACLE])
+
+    async def test_cross_window_edit_can_take_an_exit_that_first_moves_away_from_goal(self):
+        goal = FootGoal(DISTANT)
+        rules = replace(DIG, vertical_radius=0)
+        passage = {(x, 0) for x in range(5)} | {(4, z) for z in range(1, 7)}
+        passage |= {(x, 6) for x in range(5, 11)} | {(10, z) for z in range(6)}
+        await self.passage_with_obstacle(passage)
+        plans = []
+        pending = await self.arm_mining(goal=goal, rules=rules, ticks=360, timeout=25, on_plan=plans.append)
+        proof, = plans
+        exits = [(4, 100, 5), (9, 100, 6), (10, 100, 1)]
+        self.assertEqual((proof.status, proof.goal, proof.endpoint), ("found", goal, DISTANT))
+        self.assertEqual(proof.nodes[proof.nodes.index(exits[0]) + 1], (4, 100, 6))
+        await self.deliver(self.block(OBSTACLE))
+        result = await asyncio.wait_for(pending, 20)
+        self.assertEqual((result.status, result.stand_position), ("reached", DISTANT))
+        self.assertEqual([(plan.status, plan.goal, plan.endpoint, plan.edits) for plan in plans[1:]],
+                         [("partial", goal, exit, ()) for exit in exits] + [("found", goal, DISTANT, ())])
+
+    async def test_cross_window_suffix_blocked_by_callback_prevents_equipping_or_digging(self):
+        goal = FootGoal(DISTANT)
+        rules = replace(DIG, vertical_radius=0)
+        await self.corridor(obstacle=OBSTACLE, end=DISTANT[0], tool=False)
+        await self.deliver(self.slot(1, slot=19, item_id=PICKAXE_ID, net_id=75, block_runtime_id=0))
+        plans = []
+
+        def block_suffix(plan):
+            plans.append(plan)
+            self.blocks._on_packet(self.bot.protocol.encode(self.block(FAR_WALL, STONE)))
+
+        result = await self.bot.navigate(goal, rules=rules, on_plan=block_suffix)
+        self.assertEqual(result.status, "unreachable")
+        proof, = plans
+        self.assertEqual((proof.status, proof.endpoint), ("found", DISTANT))
+        self.assertGreater(result.expanded, proof.expanded)
+        self.assertEqual(self.mining_actions(), [])
+        self.assertEqual(self.placement_clicks(), [])
+        self.assertEqual(self.equipment_packets(), [])
+        self.assertFalse(any(isinstance(packet, (self.b.InteractPacket, self.b.ItemStackRequestPacket))
+                             for packet in self.wire.sent))
+
+    async def test_observed_cross_window_support_needs_both_receipts(self):
+        wall = (DISTANT[0] + 1, DISTANT[1], DISTANT[2])
+        goal = AllGoal((FootGoal(DISTANT), BlockFaceGoal(wall)))
+        matches = (BlockFaceMatch(wall, 4),)
+        rules = replace(PLACE, vertical_radius=0, max_placements=2)
+        await self.corridor(gaps=(GAP, (FAR_WALL[0], 99, 0)), tool=False, support=1, end=DISTANT[0])
+        result = await self.bot.navigate(goal, rules=rules)
+        self.assertEqual((result.status, result.frames), ("unreachable", 0))
+        self.assertEqual(self.wire.sent, [])
+
+        await self.corridor(gap=GAP, tool=False, support=1, end=DISTANT[0])
+        plans = []
+        pending = await self.arm_click(self.bot.navigate(goal, rules=rules, on_plan=plans.append))
+        proof, = plans
+        self.assertEqual((proof.status, proof.goal, proof.endpoint, proof.matches), ("found", goal, DISTANT, matches))
+        self.assertEqual(proof.edits, (NavigationEdit("place", START, GAP, STONE_NAME),))
+        await self.deliver(self.block(GAP, STONE))
+        self.assertFalse(pending.done())
+        self.assertEqual(plans, [proof])
+        self.assertEqual(self.inventory._observed_stack(1).count, 1)
+        await self.deliver(self.slot(0, slot=1))
+        result = await asyncio.wait_for(pending, 8)
+        self.assertEqual((result.status, result.stand_position, result.matches), ("reached", DISTANT, matches))
+        self.assertEqual(len(self.placement_clicks()), 1)
+        self.assertEqual(self.inventory._observed_stack(1).count, 0)
 
     async def test_place_needs_debit_even_when_world_receipt_arrives_first(self):
         await self.corridor(gap=GAP, support=1)
@@ -759,16 +972,18 @@ class NavigationEditExecutionTests(_PlacementHarness):
         ))
         try:
             cases = (
-                (DIG, {"obstacle": OBSTACLE}, "mine_permission"),
-                (PLACE, {"gap": GAP, "support": 1}, "build_permission"),
+                (self.goal, DIG, {"obstacle": OBSTACLE}, "mine_permission"),
+                (FootGoal(DISTANT), replace(DIG, vertical_radius=0),
+                 {"obstacle": OBSTACLE, "end": DISTANT[0]}, "mine_permission"),
+                (self.goal, PLACE, {"gap": GAP, "support": 1}, "build_permission"),
             )
-            for rules, terrain, reason in cases:
-                with self.subTest(rules=rules):
+            for goal, rules, terrain, reason in cases:
+                with self.subTest(goal=goal, rules=rules):
                     await self.corridor(**terrain)
-                    plan = self.bot.plan_navigation(self.goal, rules=rules)
+                    plan = self.bot.plan_navigation(goal, rules=rules)
                     self.assertIn(plan.status, ("unreachable", "unknown"))
                     self.assertEqual(plan.edits, ())
-                    result = await self.bot.navigate(self.goal, rules=rules)
+                    result = await self.bot.navigate(goal, rules=rules)
                     self.assertEqual((result.status, result.reason), ("rejected", reason))
                     self.assertEqual(self.wire.sent, [])
             await self.corridor()

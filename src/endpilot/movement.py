@@ -3569,7 +3569,9 @@ class Movement:
         window_origins = {start} if local_windows else None
         moving_anchors = ()
         planned_edit = None
-        edit_stamp = replacement_plan = None
+        edit_stamp = proof_eye = replacement_plan = None
+        proof_handoffs = resume_handoffs = ()
+        confirmed_window_edit = False
         placement_obstructed = False
         digs = placements = 0
         edit_submitted = False
@@ -3713,6 +3715,17 @@ class Movement:
         def partial_advances(current_goal, endpoint):
             distance = graph._window_metric(current_goal)
             return distance is not None and distance(endpoint) < distance(graph.origin)
+
+        def handoff_open(handoff):
+            source, destination = handoff.stance, handoff.next_cell
+            dx, dz = destination[0] - source[0], destination[2] - source[2]
+            dx, dz = (dx > 0) - (dx < 0), (dz > 0) - (dz < 0)
+            graph.ascent_jump_boost = self._navigation_ascent_boost(blocks)
+            ascent_start = self._navigation_ascent_start(graph.ascent_jump_boost)
+            return (graph._window_clips_edge(source, destination, dx, dz)
+                    and graph.edge(source, destination, ascent_start=ascent_start) is False
+                    and graph.edge(source, destination, bounded=False, ascent_start=ascent_start) is True
+                    and graph._with_origin(source).edge(source, destination, ascent_start=ascent_start) is True)
 
         dry_cruise_stance = partial(_dry_cruise_stance, blocks)
 
@@ -4108,27 +4121,69 @@ class Movement:
         def edit_observations(resource_snapshot):
             targets = tuple(self._navigation_entity_feet(entity_id, instances) for entity_id in edit_target_ids)
             boost = self._navigation_ascent_boost(blocks)
-            return blocks._navigation_revision, targets, resource_snapshot, boost, self._navigation_ascent_start(boost)
+            boxes = tuple(self._navigation_placement_boxes(blocks)) if rules.max_placements > placements else ()
+            return blocks._navigation_revision, targets, resource_snapshot, boost, self._navigation_ascent_start(boost), boxes
 
-        def search(current, current_goal, start_eye, bounds, resources, *, ignore_permissions=False):
-            nonlocal expanded
+        def search(current, current_goal, start_eye, bounds, resources, *, ignore_permissions=False, resume=()):
+            before = expanded
             can_dig, place_count = resources.plan_inputs(ignore_permissions=ignore_permissions)
+            can_edit = can_dig is not None or place_count > 0
+            preferred = tuple(handoff.stance for handoff in resume) if remaining > 0 else ()
             stamp = edit_observations(resources.snapshot) if edits_enabled else None
             graph.ascent_jump_boost = self._navigation_ascent_boost(blocks)
-            graph.rules = bounds
-            try:
+            ascent_start = self._navigation_ascent_start(graph.ascent_jump_boost)
+
+            def plan_from_current(*, handoffs=None, preferred_handoffs=(), allow_edits=True, require_edit=True):
+                nonlocal expanded
                 plan = graph.plan(
                     current, current_goal, limit=None if legacy else rules.max_expansions - expanded,
                     used_ascents=used_ascents, expired=None if legacy else expired, start_eye=start_eye,
-                    ascent_start=self._navigation_ascent_start(graph.ascent_jump_boost),
-                    start_visibility_standing=visibility_standing, dry_flat_stance=dry_cruise_stance if calibrated else None,
-                    window_origins=window_origins, can_dig=can_dig, place_count=place_count,
-                    placement_boxes=self._navigation_placement_boxes(blocks) if place_count else (),
+                    ascent_start=ascent_start, start_visibility_standing=visibility_standing,
+                    dry_flat_stance=dry_cruise_stance if calibrated else None,
+                    window_origins=window_origins, can_dig=can_dig if allow_edits else None,
+                    place_count=place_count if allow_edits else 0,
+                    placement_boxes=stamp[-1] if allow_edits and place_count else (),
+                    handoffs=handoffs, preferred_handoffs=preferred_handoffs, require_edit=require_edit,
                 )
+                expanded += plan.expanded
+                return plan
+
+            expected_eye = None
+            handoffs = []
+            graph.rules = bounds
+            try:
+                plan = None
+                if preferred:
+                    plan = plan_from_current(handoffs=handoffs, preferred_handoffs=preferred,
+                                             allow_edits=False, require_edit=False)
+                if (confirmed_window_edit and can_edit and not ignore_permissions and remaining > 0
+                        and (plan is None or plan.status not in ("found", "budget"))):
+                    # Another observed exit may reach the goal without another edit.
+                    plan = plan_from_current(handoffs=handoffs, allow_edits=False, require_edit=False)
+                if plan is None or plan.status not in ("found", "budget"):
+                    plan = plan_from_current()
+                if preferred and can_edit and plan.status not in ("found", "budget"):
+                    proof = plan_from_current(handoffs=handoffs, preferred_handoffs=preferred, require_edit=False)
+                    if proof.status in ("found", "budget"):
+                        plan = proof
+                if (local_windows and remaining > 0 and can_edit
+                        and plan.status not in ("found", "partial", "budget")):
+                    proof = plan_from_current(handoffs=handoffs)
+                    if proof.status in ("found", "budget", "unknown"):
+                        plan = proof
+                if handoffs and handoffs[0].before_edit:
+                    # The proven suffix authorizes movement only to the next window center.
+                    waypoint = handoffs[0]
+                    plan = replace(plan, status="partial", nodes=plan.nodes[:-waypoint.remaining_nodes],
+                                   cost=waypoint.prefix_cost, matches=(), edits=())
+                elif handoffs and plan.edits:
+                    stance = plan.edits[0].stance
+                    x, y, z = stance
+                    expected_eye = (start_eye if stance == current and start_eye is not None
+                                    else (x + 0.5, y + 1.62, z + 0.5))
             finally:
                 graph.rules = rules
-            expanded += plan.expanded
-            return (replace(plan, rules=rules) if bounds is not rules else plan), stamp
+            return replace(plan, rules=rules, expanded=expanded - before), stamp, expected_eye, tuple(handoffs)
 
         def interrupted(*, check_deadline=True):
             if self._server_disconnected:
@@ -4313,7 +4368,7 @@ class Movement:
                         and blocks._flat_stance(edit.stance, allow_vegetation=True) is True)
 
             def validate_edit(owned_request):
-                nonlocal edit_stamp, placement_obstructed, replacement_plan
+                nonlocal edit_stamp, proof_eye, proof_handoffs, placement_obstructed, replacement_plan
                 if replacement_plan is not None or placement_obstructed or not valid_stance():
                     return False
                 if edit.kind == "place" and _placement_blocked(edit.position, self._navigation_placement_boxes(blocks)):
@@ -4326,13 +4381,16 @@ class Movement:
                 position = self._input_position
                 goal_met, _ = graph.check_goal(current_goal, edit.stance, eye=position,
                                                visibility_standing=visibility_standing)
-                if goal_met is True or edit_observations(resources.snapshot) != edit_stamp:
-                    revised = search(edit.stance, current_goal, position, bounds, resources)
-                    plan, stamp = revised
+                if (goal_met is True or edit_observations(resources.snapshot) != edit_stamp
+                        or (proof_eye is not None and position != proof_eye)):
+                    # Keep the current legal window while proving the route from rest.
+                    revised = search(edit.stance, current_goal, position, bounds, resources,
+                                     resume=proof_handoffs if digs or placements else ())
+                    plan, stamp, expected_eye, handoffs = revised
                     if goal_met is True or plan.status != "found" or not plan.edits or plan.edits[0] != edit:
                         replacement_plan = revised
                         return False
-                    edit_stamp = stamp
+                    edit_stamp, proof_eye, proof_handoffs = stamp, expected_eye, handoffs
                 return not expired()
 
             def mark_submitted(owned_request):
@@ -6291,10 +6349,17 @@ class Movement:
                                 if emit_event is not None:
                                     emit_event(NavigationEvent("transition_completed", original_goal, plan=active_plan))
                                 edit_submitted = False
+                                confirmed_window_edit |= bool(proof_handoffs)
+                                resume_handoffs = proof_handoffs
                                 planned_edit = active_plan = aimed_cell = None
                                 continue
                             if active_plan is not None and active_plan.status == "partial":
                                 if partial_advances(current_goal, current):
+                                    if proof_handoffs:
+                                        if not handoff_open(proof_handoffs[0]):
+                                            invalidate("edge_unavailable")
+                                            continue
+                                        resume_handoffs = proof_handoffs[1:]
                                     window_origins.add(current)
                                     graph.origin = current
                                     active_plan = aimed_cell = None
@@ -6366,9 +6431,12 @@ class Movement:
                             resources = edit_resources(bounds, None) if edits_enabled else _NO_EDIT_RESOURCES
                             if (replacement_plan is not None and replacement_plan[0].start == current
                                     and replacement_plan[1] == edit_observations(resources.snapshot)):
-                                plan, edit_stamp = replacement_plan
+                                plan, edit_stamp, proof_eye, proof_handoffs = replacement_plan
                             else:
-                                plan, edit_stamp = search(current, current_goal, start_eye, bounds, resources)
+                                plan, edit_stamp, proof_eye, proof_handoffs = search(
+                                    current, current_goal, start_eye, bounds, resources, resume=resume_handoffs,
+                                )
+                            resume_handoffs = ()
                             replacement_plan = None
                             search_expired = expired()
                             has_route = plan.status in ("found", "partial")
@@ -6395,8 +6463,8 @@ class Movement:
                                         and resources.plan_inputs() != resources.plan_inputs(ignore_permissions=True)):
                                     # Attribute failure to a permission only when an otherwise viable
                                     # route requires an edit the server explicitly disallows.
-                                    possible, _ = search(current, current_goal, start_eye, bounds, resources,
-                                                         ignore_permissions=True)
+                                    possible, _, _, _ = search(current, current_goal, start_eye, bounds, resources,
+                                                               ignore_permissions=True)
                                     if expired():
                                         return outcome("budget")
                                     if possible.status == "found":
@@ -6562,9 +6630,11 @@ class Movement:
                             elif active_plan is not None:
                                 if emit_event is not None:
                                     emit_event(NavigationEvent("transition_completed", original_goal, plan=active_plan))
-                                if active_plan.status == "partial" and route[0] == active_plan.endpoint:
-                                    anchor = route[0]
-                                    continue
+                                if active_plan.status == "partial":
+                                    if route[0] == active_plan.endpoint:
+                                        anchor = route[0]
+                                        continue
+                                    resume_handoffs = proof_handoffs
                                 active_plan = None
                             route = aimed_cell = corner_corridor = None
                             continue
