@@ -278,6 +278,49 @@ request. A submitted drop returns the matching item-stack verdict, including
 a rejection. Use entity observations to confirm that the dropped item is
 visible in the world.
 
+### Organize window slots
+
+In protocol 2225 survival, use `await bot.quick_move_window_slot(3, area="container")`
+to move one observed stack from storage to main inventory. With `area="inventory"`,
+the move goes into storage. In the personal inventory it goes between hotbar
+slots 0–8 and main slots 9–35. It fills compatible stacks before empty slots,
+each in ascending order. The current cursor is untouched.
+
+Use `await bot.swap_window_slot_with_hotbar(3, 0, area="container")` to exchange
+storage slot 3 with hotbar slot 0. If one is empty, the occupied stack moves
+into it. An exchange between two occupied storage and hotbar slots follows the
+storage swap rules. The return value is the matched server verdict or `None`
+for an observed no-op.
+
+Quick move and hotbar swap support an open personal inventory, observed single
+or verified double chests, barrels, vanilla shulker boxes and personal ender
+chests. Crafting inputs, equipment and workstation slots use their dedicated
+operations.
+
+With an occupied cursor, `await bot.distribute_cursor([10, 12, 14], mode="one")`
+places one item into each eligible slot in order as long as items remain.
+`mode="even"` divides the cursor count by the number of eligible slots, rounds
+down, and caps each share at the slot's available capacity. Remainders and
+amounts that do not fit stay on the cursor. Ordered selections require distinct
+observed slots and a known stack limit for the cursor item.
+
+`await bot.collect_to_cursor([10, 12, 14])` adds exactly matching items to an
+occupied cursor up to the item's stack limit. The item ID, aux value, block
+runtime ID and item-data bytes must match. A missing descriptor for a potential
+match stops the operation with `unobserved`. Distribution and collect support
+main inventory in a personal inventory, workbench or observed ordinary chest,
+and `area="container"` for the slots in an observed ordinary chest.
+
+Quick move, distribution and collect return `RangeTransferResult`. For
+distribution and collect, `requested` is the total quantity planned for the
+selected slots. `confirmed_count` sums the matched and corroborated moves.
+A confirmed move preserves the stack identity of an occupied destination and
+any remainder at the source. An unexpected stack identity requires a fresh
+slot description before another write.
+A later rejection, slot change or window change preserves earlier confirmed
+steps. A wait error carries `transfer_progress` on the exception. Request
+verdicts and stack count corrections can arrive before a full item description.
+
 ### Click one observed slot
 
 Use `await bot.click_window_slot(12)` to left-click a main inventory slot in

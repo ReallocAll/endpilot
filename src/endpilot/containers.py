@@ -20,7 +20,8 @@ from .entities import Entities, EntityState, _LLAMA, _LlamaInventory, _player_fl
 from .inventory import (
     HeldItemStack, _BlockTransferEndpoint, _InventoryMoveNotSubmitted, _MAIN_INVENTORY_SIZE, _PLAYER_CONTAINERS,
     _TransferEndpoint,
-    _correct_observed_item, _exchange_receipt, _response_item, _stack_snapshot, _valid_transfer_stack,
+    _confirmed_move_amount, _correct_observed_item, _exchange_receipt, _response_item, _stack_snapshot,
+    _valid_transfer_stack,
 )
 from .item_user_data import read_item_user_data
 from .protocol import _supports_feature
@@ -270,28 +271,16 @@ def _same_slot(before, current):
 
 def _confirmed_entity_move(source, destination, receipts, amount, observed_slots):
     source_receipt, destination_receipt = receipts
-    if source_receipt is None or destination_receipt is None:
+    moved = _confirmed_move_amount(source, destination, source_receipt, destination_receipt, amount)
+    if moved is None:
         return None
-    moved = source.stack_size - source_receipt.amount
-    if not 1 <= moved <= amount or destination_receipt.amount - destination.stack_size != moved:
-        return None
-
-    source_id = int(source.net_id_variant)
-    destination_id = int(destination_receipt.item_stack_net_id.raw_id)
-    if source_receipt.amount and int(source_receipt.item_stack_net_id.raw_id) != source_id:
-        return None
-    if destination.id:
-        if destination_id != destination.net_id_variant:
-            return None
-    elif source_receipt.amount:
-        # A split must introduce a distinct ID for the newly occupied slot.
-        if destination_id == source_id or any(
+    if not destination.id and source_receipt.amount:
+        destination_id = int(destination_receipt.item_stack_net_id.raw_id)
+        if any(
             item is not None and item.id and item.net_id_variant == destination_id
             for slots, endpoints in observed_slots for index, item in slots.items() if index not in endpoints
         ):
             return None
-    elif destination_id != source_id:
-        return None
 
     for receipt, item in ((source_receipt, source), (destination_receipt, destination if destination.id else source)):
         if not receipt.amount:
@@ -1839,6 +1828,7 @@ class Containers:
 
     async def swap_items(
         self, container_slot: int, other_slot: int, *, other_area: str = "container", timeout: float = 15,
+        _window_check: Callable[[], bool] | None = None,
     ):
         if other_area not in ("container", "inventory"):
             raise ValueError("other_area must be 'container' or 'inventory'")
@@ -2000,7 +1990,7 @@ class Containers:
         conflicted = False
 
         def at_write():
-            if not window_is_current():
+            if not window_is_current() or (_window_check is not None and not _window_check()):
                 raise _InventoryMoveNotSubmitted("container swap window changed before submission")
             own = inventory._pending_requests[request_id]
             if any(pending is not own for pending in inventory._requests_for_endpoints(endpoints)):
@@ -2386,6 +2376,7 @@ class Containers:
         _range_window_current: Callable[[], bool] | None = None,
         _before_range_write: Callable[[int], None] | None = None,
         _on_range_confirmed: Callable[[int, object], None] | None = None,
+        _require_stack_identity: bool = False,
     ):
         window = self.window
         equipment = window is not None and window.container_type == "HORSE"
@@ -2798,6 +2789,26 @@ class Containers:
             if _same_slot(original_player, self.inventory.slots.get(player_slot)):
                 self.inventory._unconfirmed_swap_slots.add(player_endpoint)
 
+        def valid_move_receipts(response):
+            if not (smithing or _require_stack_identity) or response.result.name != "SUCCESS":
+                return True
+            chest = _exchange_receipt(response, (container_name,), wire_slot)
+            player = _exchange_receipt(response, _PLAYER_CONTAINERS, player_slot)
+            destination = original_chest if into_container else original_player
+            from_slot, to_slot = (player, chest) if into_container else (chest, player)
+            if _confirmed_move_amount(source, destination, from_slot, to_slot, amount) is not None:
+                return True
+            if smithing:
+                mark_smithing_uncertain()
+                return False
+            if _on_unconfirmed is not None:
+                _on_unconfirmed()
+            if window_is_current() and _same_slot(self._slots.get(chest_slot), original_chest):
+                self._mark_transfer_slot_unconfirmed(chest_slot, block_endpoint, window_current=True)
+            if _same_slot(self.inventory.slots.get(player_slot), original_player):
+                self.inventory._unconfirmed_transfer_slots.add(player_slot)
+            return False
+
         def mark_equipment_slots_unconfirmed():
             current = window_is_current() and equipment_layout_is_known()
             if current:
@@ -2878,7 +2889,7 @@ class Containers:
             mark_equipment_slots_unconfirmed()
 
         def apply_shulker(response):
-            if response.result.name != "SUCCESS":
+            if response.result.name != "SUCCESS" or not valid_move_receipts(response):
                 return
             own = self.inventory._pending_requests[request_id]
             for group in response.containers or ():
@@ -2927,24 +2938,14 @@ class Containers:
             # A reply can correct other slots as well as the action's endpoints.
             # The response carries amounts/net IDs, not item types: unknown
             # nonempty slots stay unknown until an inventory packet identifies them.
+            if not valid_move_receipts(response):
+                return
             before = {} if self._slot_observers and window_is_current() else None
             empty = self.inventory.item_or_empty(-1)
             player_slots = self.inventory.slots
             fresh_player = observed_player is not None and _same_slot(observed_player, player_slots.get(player_slot))
             success = response.result.name == "SUCCESS"
             chest_receipts = player_receipts = 0
-            if smithing and success:
-                chest_receipt = _exchange_receipt(response, (container_name,), wire_slot)
-                player_receipt = _exchange_receipt(response, _PLAYER_CONTAINERS, player_slot)
-                if chest_receipt is None or player_receipt is None:
-                    mark_smithing_uncertain()
-                    return
-                chest_delta = int(chest_receipt.amount) - int(original_chest.stack_size)
-                player_delta = int(player_receipt.amount) - int(original_player.stack_size)
-                moved = chest_delta if into_container else player_delta
-                if not 1 <= moved <= amount or chest_delta != -player_delta:
-                    mark_smithing_uncertain()
-                    return
 
             def correct(current, original, is_endpoint, slot):
                 stale_endpoint = is_endpoint and not _same_slot(original, current)
@@ -2966,7 +2967,7 @@ class Containers:
                 ):
                     return False
                 expected = _response_item(b, original or empty, source, slot)
-                if not _same_slot(expected, current):
+                if _on_unconfirmed is not None and not _same_slot(expected, current):
                     _on_unconfirmed()
                 return True
 

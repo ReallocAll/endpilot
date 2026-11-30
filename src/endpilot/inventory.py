@@ -263,6 +263,25 @@ def _exchange_receipt(response, names, index, *, required_name=None):
     return None
 
 
+def _confirmed_move_amount(source, destination, source_receipt, destination_receipt, amount):
+    if source_receipt is None or destination_receipt is None:
+        return None
+    moved = source.stack_size - source_receipt.amount
+    if not 0 < moved <= amount or destination_receipt.amount - destination.stack_size != moved:
+        return None
+    source_id = int(source.net_id_variant)
+    if source_receipt.amount and source_receipt.item_stack_net_id.raw_id != source_id:
+        return None
+    destination_id = int(destination_receipt.item_stack_net_id.raw_id)
+    if destination.id:
+        if destination_id != destination.net_id_variant:
+            return None
+    elif (destination_id == source_id) == bool(source_receipt.amount):
+        # A whole move keeps its ID. A split needs a distinct ID for the new stack.
+        return None
+    return moved
+
+
 def _single_cursor_receipt(response):
     groups = [group for group in response.containers or ()
               if group.full_container_name.name.name == _CURSOR_CONTAINER]
@@ -2049,6 +2068,7 @@ class Inventory:
     async def _move_cursor_step(self, window, index, amount, *, take, peer_item, cursor_item, timeout,
                                 window_is_current, on_submitted=None, on_confirmed=None, containers=None,
                                 crafting=None, armor=False, offhand=False, furnace=False, deadline=None, strict=False,
+                                require_stack_identity=False,
                                 validate_at_write: Callable[[], None] | None = None):
         b = self.packets.protocol.binding
         cereal = b.ItemStackRequestCereal
@@ -2194,19 +2214,13 @@ class Inventory:
             if peer_delta + cursor_delta != 0 or not 0 < moved <= amount or (take and moved != amount):
                 return None
             source_item = peer_item if take else cursor_item
-            if crafting is not None or armor or offhand or workstation_slot or furnace_return:
+            restricted_slot = crafting is not None or armor or offhand or workstation_slot or furnace_return
+            if restricted_slot and not furnace_return and moved != amount:
+                return None
+            if restricted_slot or require_stack_identity:
                 source_row, target_row = ((peer_receipt, cursor_receipt) if take else (cursor_receipt, peer_receipt))
                 target_item = cursor_item if take else peer_item
-                source_id = int(source_item.net_id_variant)
-                target_id = int(target_row.item_stack_net_id.raw_id)
-                if ((not furnace_return and moved != amount)
-                        or (source_row.amount and source_row.item_stack_net_id.raw_id != source_id)):
-                    return None
-                if target_item.id:
-                    if target_id != target_item.net_id_variant:
-                        return None
-                elif (target_id == source_id) == bool(source_row.amount):
-                    # A whole move carries the old ID, while a split needs a distinct ID.
+                if _confirmed_move_amount(source_item, target_item, source_row, target_row, amount) is None:
                     return None
             return (moved, _response_item(b, peer_item, source_item, peer_receipt),
                     _response_item(b, cursor_item, source_item, cursor_receipt))
@@ -2276,6 +2290,10 @@ class Inventory:
                         endpoints, originals, current, (None, None), disproved, crafting=crafting,
                     )
             if move is None:
+                if require_stack_identity:
+                    self._retire_disproved_cursor_observations(
+                        endpoints, originals, current, confirmed, observations, crafting=crafting,
+                    )
                 if furnace_result_take:
                     retire_conflicting_result_ids(known_peer(index), self._cursor_item)
                 return
@@ -2499,6 +2517,7 @@ class Inventory:
     async def swap_items(
         self, source_slot: int, destination_slot: int, *, timeout: float = 15, _queued: bool = False,
         _on_confirmed=None, _at_write: Callable[[], None] | None = None,
+        _checked_window: Callable[[], bool] | None = None,
     ):
         """Swap two inventory slots; reconcile only the matching BDS response slots.
 
@@ -2535,8 +2554,35 @@ class Inventory:
             strings_to_filter_origin=b.TextProcessingEventOrigin.UNKNOWN,
         )
 
+        endpoints = frozenset(((None, source_slot), (None, destination_slot)))
+
+        def require_new_swap_observations():
+            self._unconfirmed_swap_slots.update(
+                (None, index) for index, original in ((source_slot, source_observed),
+                                                      (destination_slot, destination_observed))
+                if _stack_snapshot(self._slots.get(index)) == _stack_snapshot(original)
+            )
+
+        def check_organization_swap():
+            if not _checked_window():
+                raise _InventoryMoveNotSubmitted("window_changed")
+            own = self._pending_requests[request_id]
+            if any(other is not own for other in self._requests_for_endpoints(endpoints)):
+                raise _InventoryMoveNotSubmitted("a swap slot has an unsettled item-stack request")
+            for index, original in ((source_slot, source), (destination_slot, destination)):
+                if _stack_snapshot(self._known_main_transfer_slot(index)) != _stack_snapshot(original):
+                    raise _InventoryMoveNotSubmitted("a swap slot changed before submission")
+
         def apply(response):
             success = response.result.name == "SUCCESS"
+            if _checked_window is not None and success:
+                for index, expected in ((source_slot, destination), (destination_slot, source)):
+                    receipt = _exchange_receipt(response, _PLAYER_CONTAINERS, index)
+                    if (receipt is None or receipt.amount != expected.stack_size
+                            or (0 if receipt.item_stack_net_id is None else receipt.item_stack_net_id.raw_id)
+                            != (expected.net_id_variant or 0)):
+                        require_new_swap_observations()
+                        return
             for container in response.containers or ():
                 if container.full_container_name.name.name not in (
                     "HOTBAR_CONTAINER", "INVENTORY_CONTAINER",
@@ -2559,7 +2605,10 @@ class Inventory:
                         source_observed if index == source_slot else destination_observed
                     )
                     current = self._slots.get(index)
-                    if current is not original:
+                    if _checked_window is not None:
+                        if _stack_snapshot(current) != _stack_snapshot(original):
+                            continue
+                    elif current is not original:
                         self._set_slot(index, _correct_observed_item(b, current, slot))
                         continue
                     self._set_slot(
@@ -2567,10 +2616,18 @@ class Inventory:
                         and (item is None or int(item.id) == 0)
                         else _response_item(b, item, item, slot)
                     )
+                    if _checked_window is not None and success:
+                        self._unconfirmed_swap_slots.discard((None, index))
             if _on_confirmed is not None and success:
                 _on_confirmed()
 
-        return await self._request_item_stack(request, apply, timeout=timeout, queued=_queued, _at_write=_at_write)
+        return await self._request_item_stack(
+            request, apply, timeout=timeout, queued=_queued,
+            _endpoints=endpoints if _checked_window is not None else None,
+            _at_write=_at_write if _checked_window is None else check_organization_swap,
+            _exclusive_exchange=_checked_window is not None,
+            _on_failed_submission=None if _checked_window is None else require_new_swap_observations,
+        )
 
     async def _drop_cursor_item(self, window, *, whole_stack: bool, timeout: float, window_is_current):
         endpoints = frozenset(((id(window), 0),))

@@ -94,7 +94,8 @@ from .player_state import (
 from .qa import PacketTimeline
 from .qa_terrain import _TerrainObserver
 from .range_transfer import (
-    RangeTransferResult, _click_window_slot, _drop_cursor_item, _is_survival_cursor_workstation, _transfer_cursor,
+    RangeTransferResult, _click_window_slot, _drop_cursor_item, _is_survival_cursor_workstation,
+    _organize_cursor, _quick_move_window_slot, _swap_window_slot_with_hotbar, _transfer_cursor,
 )
 from .recipes import Recipe, RecipeCatalogFactory, RecipeCatalogHandler, RecipeDeltaPlan, Recipes
 from .recoverable_error import RecoverableError
@@ -3259,6 +3260,56 @@ class Bot:
         """
         self._require_inventory_enabled()
         return await _click_window_slot(self, slot, area=area, button=button, timeout=timeout)
+
+    async def quick_move_window_slot(
+        self, slot: int, *, area: Literal["inventory", "container"] = "inventory", timeout: float = 15,
+    ) -> RangeTransferResult:
+        """Shift-click an observed stack without changing the cursor in protocol 2225 survival.
+
+        Move between storage and main inventory, or between the hotbar and
+        slots 9–35 in the personal inventory. Merge first, then fill empty
+        slots, each in ascending slot order. The result reports confirmed moves.
+        """
+        self._require_inventory_enabled()
+        return await _quick_move_window_slot(self, slot, area=area, timeout=timeout)
+
+    async def swap_window_slot_with_hotbar(
+        self, slot: int, hotbar_slot: int, *, area: Literal["inventory", "container"] = "inventory", timeout: float = 15,
+    ):
+        """Exchange an observed slot with hotbar index 0–8 without changing the cursor.
+
+        Use personal inventory or a supported storage window in protocol 2225
+        survival. Return the matching server verdict, or None for a no-op.
+        An occupied storage exchange follows the ordinary storage swap rules.
+        """
+        self._require_inventory_enabled()
+        return await _swap_window_slot_with_hotbar(self, slot, hotbar_slot, area=area, timeout=timeout)
+
+    async def distribute_cursor(
+        self, slots: Sequence[int], *, area: Literal["inventory", "container"] = "inventory",
+        mode: Literal["one", "even"] = "even", timeout: float = 15,
+    ) -> RangeTransferResult:
+        """Place one or an equal share of the cursor stack into selected compatible slots.
+
+        Supply distinct slots in the desired order. Even distribution leaves
+        remainders and amounts that do not fit on the cursor. Each confirmed
+        step remains applied if a later step stops.
+        """
+        self._require_inventory_enabled()
+        if mode not in ("one", "even"):
+            raise ValueError("mode must be 'one' or 'even'")
+        return await _organize_cursor(self, slots, area=area, mode=mode, timeout=timeout)
+
+    async def collect_to_cursor(
+        self, slots: Sequence[int], *, area: Literal["inventory", "container"] = "inventory", timeout: float = 15,
+    ) -> RangeTransferResult:
+        """Collect exactly matching observed stacks into an occupied cursor up to its stack limit.
+
+        Visit distinct slots in the supplied order. A matching description
+        includes the item data. Each confirmed step remains applied on a stop.
+        """
+        self._require_inventory_enabled()
+        return await _organize_cursor(self, slots, area=area, mode="collect", timeout=timeout)
 
     async def swap_cursor_with_inventory(self, slot: int, *, timeout: float = 15):
         """Swap different occupied cursor and main-inventory stacks in a supported window.

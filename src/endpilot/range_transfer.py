@@ -1,9 +1,9 @@
-"""Transfer named items between observed slot ranges."""
+"""Transfer and organize items in observed inventory and storage slots."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from inspect import isawaitable, iscoroutine
 from math import isfinite
@@ -36,6 +36,7 @@ _UTILITY_BLOCK_LAYOUTS = {
     "HOPPER": ("minecraft:hopper", 5),
 }
 _PLAYER_SIZE = 36
+_HOTBAR_SIZE = 9
 _MAX_STEP = 255
 _BREWING_CURSOR_MATERIALS = {_BREWING_INPUT: "minecraft:nether_wart", _BREWING_FUEL: "minecraft:blaze_powder"}
 _SPECIAL_WEARABLE_ARMOR_SLOTS = {"minecraft:carved_pumpkin": 0, "minecraft:elytra": 1}
@@ -138,7 +139,12 @@ def _brewing_material_guard(bot: Bot, cursor, expected_name: str) -> Callable[[]
 
 
 def _plan_step(source, destination, item_id, remaining, limit, source_slots, destination_slots, *,
-               match=None, window_is_current=None, writable_source=None, writable_destination=None):
+               match=None, window_is_current=None, writable_source=None, writable_destination=None,
+               exact_source=None):
+    if exact_source is not None and _stack_snapshot(source.get(source_slots.start)) != replace(
+        exact_source, count=remaining,
+    ):
+        return "unconfirmed"
     candidates = []
     for index, stack in source.items():
         if stack.id != item_id:
@@ -173,7 +179,12 @@ def _plan_step(source, destination, item_id, remaining, limit, source_slots, des
             continue
         key = _merge_key(stack)
         for origin, source_key, origin_writable in candidates:
+            if exact_source is not None and key[:-1] == source_key[:-1] and not (key[-1] and source_key[-1]):
+                capacity_unknown = True
+                break
             if key != source_key:
+                continue
+            if exact_source is not None and _same_occupied_stack_net_id(source[origin], stack):
                 continue
             if limit is None:
                 capacity_unknown = True
@@ -469,6 +480,244 @@ async def _click_window_slot(bot: Bot, slot: int, *, area: str, button: str, tim
     )
 
 
+def _organization_window(bot: Bot, timeout: float, *, cursor: bool = False):
+    if not isfinite(timeout) or timeout < 0:
+        raise ValueError("timeout must be finite and nonnegative")
+    inventory, containers, window = bot._inventory, bot._containers, bot.open_window
+    if (inventory is None or containers is None or window is None
+            or bot.protocol.number != 2225 or bot.game_mode != GameType.SURVIVAL):
+        raise RuntimeError("open a supported protocol 2225 window in survival mode")
+    width = None
+    storage_name = containers._window_open_block_name
+    personal = containers._is_personal_inventory_window(window)
+    workbench = cursor and containers._is_workbench_window(window)
+
+    def storage_width():
+        if window.container_type != "CONTAINER" or window.entity_unique_id != -1:
+            return None
+        if not cursor and (storage_name in ("minecraft:barrel", _ENDER_CHEST) or storage_name in _SHULKER_BOXES):
+            return _SINGLE_CONTAINER_SIZE if containers._storage_window_is_current(window, storage_name) else None
+        return containers._ordinary_chest_width(window)
+
+    if not (personal or workbench):
+        width = storage_width()
+        if width is None:
+            raise RuntimeError("organization requires a personal inventory or a supported observed storage window")
+    layout = containers._layout_token
+    mode = inventory._game_mode_generation()
+
+    def current():
+        return (bot._inventory is inventory and bot._containers is containers and containers.window is window
+                and bot.game_mode == GameType.SURVIVAL and not containers._window_close_requested
+                and containers._layout_token is layout
+                and inventory._game_mode_generation() is mode and (width is None or storage_width() == width)
+                and (not cursor or inventory._cursor_window is window))
+
+    if not current():
+        raise RuntimeError("the organization window is no longer current")
+    return inventory, containers, window, width, current
+
+
+def _organization_slots(area: str, width: int | None) -> range:
+    if area == "inventory":
+        return range(_PLAYER_SIZE)
+    if area != "container":
+        raise ValueError("area must be 'inventory' or 'container'")
+    if width is None:
+        raise RuntimeError("the window has no supported storage slots")
+    return range(width)
+
+
+async def _quick_move_window_slot(bot: Bot, slot: int, *, area: str, timeout: float) -> RangeTransferResult:
+    inventory, containers, _, width, current = _organization_window(bot, timeout)
+    if type(slot) is not int or slot not in _organization_slots(area, width):
+        raise ValueError("slot is outside the selected organization area")
+    into_container = area == "inventory"
+    read = inventory._known_main_transfer_slot if into_container else containers._known_container_cursor_slot
+    item = _stack_snapshot(read(slot))
+    if item is None:
+        return RangeTransferResult(0, (), "unobserved")
+    if not item.count:
+        return RangeTransferResult(0, (), "source_exhausted")
+    registry = bot.item_registry
+    name = None if registry is None else registry.name_for_id(item.item_id)
+    if name is None:
+        return RangeTransferResult(item.count, (), "unobserved")
+    source = range(slot, slot + 1)
+    if width is None:
+        destination = range(_HOTBAR_SIZE, _PLAYER_SIZE) if slot < _HOTBAR_SIZE else range(_HOTBAR_SIZE)
+        return await _transfer_within(
+            bot, item=name, count=item.count, source_slots=source, destination_slots=destination,
+            match=None, timeout=timeout, in_container=False, exact_source=item, window_guard=current,
+        )
+    return await _transfer_range(
+        bot, direction="put" if into_container else "take", item=name, count=item.count,
+        source_slots=source, destination_slots=range(width if into_container else _PLAYER_SIZE),
+        match=None, timeout=timeout, exact_source=item, window_guard=current,
+    )
+
+
+async def _swap_window_slot_with_hotbar(bot: Bot, slot: int, hotbar_slot: int, *, area: str, timeout: float):
+    if type(hotbar_slot) is not int or not 0 <= hotbar_slot < _HOTBAR_SIZE:
+        raise ValueError("hotbar_slot must be within 0..8")
+    inventory, containers, _, width, current = _organization_window(bot, timeout)
+    if type(slot) is not int or slot not in _organization_slots(area, width):
+        raise ValueError("slot is outside the selected organization area")
+    if area == "inventory" and slot == hotbar_slot:
+        return None
+    read = inventory._known_main_transfer_slot if area == "inventory" else containers._known_container_cursor_slot
+    selected, hotbar = read(slot), inventory._known_main_transfer_slot(hotbar_slot)
+    if selected is None or hotbar is None:
+        raise RuntimeError("the swap requires two confirmed organization slots")
+    if _same_occupied_stack_net_id(selected, hotbar):
+        raise RuntimeError("occupied swap slots require distinct stack network IDs")
+    selected_key, hotbar_key = _merge_key(selected), _merge_key(hotbar)
+    if (not selected.id and not hotbar.id) or (
+        selected.stack_size == hotbar.stack_size and selected_key[-1] and selected_key == hotbar_key
+    ):
+        return None
+    if area == "inventory":
+        source, destination = (slot, hotbar_slot) if selected.id else (hotbar_slot, slot)
+        return await inventory.swap_items(source, destination, timeout=timeout, _checked_window=current)
+    if selected.id and hotbar.id:
+        return await containers.swap_items(
+            slot, hotbar_slot, other_area="inventory", timeout=timeout, _window_check=current,
+        )
+    into_container = bool(hotbar.id)
+    source, destination = (hotbar_slot, slot) if into_container else (slot, hotbar_slot)
+    expected = (hotbar, selected) if into_container else (selected, hotbar)
+    reply = await containers._transfer(
+        source, destination, expected[0].stack_size, into_container=into_container, timeout=timeout,
+        block_container=_storage_window_domain(containers._window_open_block_name), _expected_slots=expected,
+        _expected_slot_count=width, _range_window_current=current, _require_stack_identity=True,
+    )
+    if reply is None:
+        raise RuntimeError("a swap slot has an unsettled item-stack request")
+    return reply
+
+
+async def _organize_cursor(
+    bot: Bot, slots: Sequence[int], *, area: str, mode: Literal["one", "even", "collect"], timeout: float,
+) -> RangeTransferResult:
+    inventory, containers, window, width, current = _organization_window(bot, timeout, cursor=True)
+    bounds = _organization_slots(area, width)
+    if not isinstance(slots, Sequence):
+        raise TypeError("slots must be an ordered sequence")
+    indices = tuple(slots)
+    if any(type(index) is not int or index not in bounds for index in indices) or len(set(indices)) != len(indices):
+        raise ValueError("slots must be distinct indices within the selected organization area")
+    cursor = inventory._cursor_item
+    if inventory._requests_for_endpoints(((id(window), 0),)):
+        return RangeTransferResult(0, (), "unconfirmed")
+    if not _valid_transfer_stack(cursor):
+        return RangeTransferResult(0, (), "unobserved")
+    if not cursor.id or not indices:
+        return RangeTransferResult(0, (), "complete")
+    limit = _registered_stack_limit(bot, cursor.id)
+    if limit is None or cursor.stack_size > limit:
+        return RangeTransferResult(0, (), "unobserved")
+    collect = mode == "collect"
+    remaining = limit - cursor.stack_size if collect else cursor.stack_size
+    if not remaining:
+        return RangeTransferResult(0, (), "complete")
+    source_key = _merge_key(cursor)
+    # Empty bytes can be produced by a verdict that has no item descriptor.
+    if collect and not source_key[-1]:
+        return RangeTransferResult(0, (), "unobserved")
+    peer_container = containers if area == "container" else None
+    read = containers._known_container_cursor_slot if peer_container else inventory._known_main_transfer_slot
+    selected = []
+    for index in indices:
+        if not remaining:
+            break
+        peer = read(index)
+        if peer is None or _same_occupied_stack_net_id(cursor, peer):
+            return RangeTransferResult(0, (), "unobserved")
+        peer_key = _merge_key(peer) if peer.id and (collect or peer.stack_size < limit) else None
+        if peer_key is not None and peer_key[:-1] == source_key[:-1] and not (peer_key[-1] and source_key[-1]):
+            return RangeTransferResult(0, (), "unobserved")
+        compatible = peer_key == source_key
+        if collect:
+            if compatible:
+                amount = min(remaining, peer.stack_size)
+                selected.append((index, peer, amount))
+                remaining -= amount
+        elif not peer.id or compatible:
+            selected.append((index, peer, limit - peer.stack_size))
+            if mode == "one" and len(selected) == remaining:
+                break
+
+    if not collect and selected:
+        share = 1 if mode == "one" else remaining // len(selected)
+        selected = [(index, peer, min(capacity, share)) for index, peer, capacity in selected] if share else []
+
+    requested = sum(amount for _, _, amount in selected)
+    steps = []
+
+    def result(reason):
+        return RangeTransferResult(requested, tuple(steps), reason)
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    expected_cursor = _stack_snapshot(cursor)
+    try:
+        for index, peer, amount in selected:
+            if not current():
+                return result("window_changed")
+            cursor = inventory._cursor_item
+            if _stack_snapshot(cursor) != expected_cursor or _stack_snapshot(read(index)) != _stack_snapshot(peer):
+                return result("unconfirmed")
+            time_left = deadline - loop.time()
+            if time_left <= 0:
+                raise TimeoutError("cursor organization timed out before the next step")
+            source, destination = (index, 0) if collect else (0, index)
+            step = RangeTransferStep(source, destination, amount, None, None, None)
+            steps.append(step)
+            confirmed = None
+
+            def validate():
+                if _registered_stack_limit(bot, cursor.id) != limit:
+                    raise _InventoryMoveNotSubmitted("unconfirmed")
+
+            def confirm(moved, cursor_after):
+                nonlocal confirmed, expected_cursor
+                confirmed, expected_cursor = moved, cursor_after
+
+            def record_reply(reply):
+                verdict = reply.result.name
+                steps[-1] = replace(step, request_id=int(reply.client_request_id.raw_id), verdict=verdict,
+                                    confirmed=confirmed if verdict == "SUCCESS" else 0)
+                if not current():
+                    return "window_changed"
+                if verdict != "SUCCESS":
+                    return "rejected"
+                if confirmed != amount:
+                    return "unconfirmed"
+                return None
+
+            try:
+                reply = await inventory._move_cursor_step(
+                    window, index, amount, take=collect, peer_item=peer, cursor_item=cursor,
+                    timeout=time_left, window_is_current=current, containers=peer_container, strict=True,
+                    deadline=deadline, on_confirmed=confirm, require_stack_identity=True, validate_at_write=validate,
+                )
+            except _InventoryMoveNotSubmitted as aborted:
+                steps.pop()
+                return result(str(aborted))
+            except (TimeoutError, asyncio.CancelledError, ConnectionError) as error:
+                if (reply := getattr(error, "_item_stack_response", None)) is not None:
+                    record_reply(reply)
+                elif (request_id := getattr(error, "_item_stack_request_id", None)) is not None:
+                    steps[-1] = replace(step, request_id=request_id)
+                raise
+            if (stop := record_reply(reply)) is not None:
+                return result(stop)
+        return result("complete")
+    except (Exception, asyncio.CancelledError) as error:
+        error.transfer_progress = result("cancelled" if isinstance(error, asyncio.CancelledError) else "unconfirmed")
+        raise
+
+
 async def _transfer_cursor(
     bot: Bot, slots: int | range, *, mode: Literal["take", "take_half", "place_one", "return"],
     area: Literal["inventory", "container"] = "inventory", timeout: float,
@@ -727,6 +976,8 @@ async def _transfer_range(
     whole_window: bool = False,
     before_write: Callable[[int], None] | None = None,
     on_confirmed: Callable[[int, HeldItemStack], None] | None = None,
+    exact_source: HeldItemStack | None = None,
+    window_guard: Callable[[], bool] | None = None,
 ) -> RangeTransferResult:
     if direction not in ("take", "put"):
         raise ValueError("direction must be take or put")
@@ -882,13 +1133,14 @@ async def _transfer_range(
         # The active double chest can gain a more precise physical pairing
         # without a new window or slot count. Capture each half before matching.
         paired_endpoints = ()
-        if match is not None and entity is None and slot_count == _DOUBLE_CHEST_SIZE:
+        if (match is not None or exact_source is not None) and entity is None and slot_count == _DOUBLE_CHEST_SIZE:
             paired_endpoints = tuple((slot, containers._block_transfer_endpoint(slot))
                                      for slot in (0, _SINGLE_CONTAINER_SIZE))
 
         def window_is_current():
             return (bot._containers is containers and bot._inventory is inventory
                     and containers.window is window and containers._layout_token is layout
+                    and (window_guard is None or window_guard())
                     and not containers._ordinary_chest_replaced()
                     and (guarded_block is None or (not containers._window_close_requested
                                                    and containers._storage_window_is_current(window, guarded_block)))
@@ -943,7 +1195,8 @@ async def _transfer_range(
             )
             plan = _plan_step(source, destination, item_id, remaining, limit, source_slots, destination_slots,
                               match=match, window_is_current=window_is_current,
-                              writable_source=source_writable, writable_destination=destination_writable)
+                              writable_source=source_writable, writable_destination=destination_writable,
+                              exact_source=exact_source)
             if any(containers._block_transfer_endpoint(slot) != endpoint for slot, endpoint in paired_endpoints):
                 return result("window_changed")
             if isinstance(plan, str):
@@ -1008,10 +1261,12 @@ async def _transfer_range(
                     _range_window_current=(
                         window_is_current if (guarded_block is not None or tracked_pair or whole_window
                                               or utility_layout is not None or entity is not None
-                                              or match is not None or before_write is not None) else None
+                                              or match is not None or before_write is not None
+                                              or window_guard is not None) else None
                     ),
                     _before_range_write=check_cargo_write if animal_cargo else before_write,
                     _on_range_confirmed=confirm_range_step if strict_receipts else None,
+                    _require_stack_identity=exact_source is not None,
                 )
             except _InventoryMoveNotSubmitted as stopped:
                 steps.pop()
@@ -1100,7 +1355,8 @@ async def transfer_container_range(
     )
 
 
-async def _transfer_within(bot, *, item, count, source_slots, destination_slots, match, timeout, in_container):
+async def _transfer_within(bot, *, item, count, source_slots, destination_slots, match, timeout, in_container,
+                           exact_source=None, window_guard=None):
     if not isinstance(item, str) or not item:
         raise ValueError("item must be a nonempty registered name")
     if type(count) is not int or count < 0:
@@ -1211,6 +1467,7 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
         def window_is_current():
             return (bot._inventory is inventory and bot._containers is containers
                     and containers.window is window and containers._layout_token is layout
+                    and (window_guard is None or window_guard())
                     and not target_replaced
                     and (not paired or containers._paired_chest_window_is_current(window))
                     and (not in_container or storage_entity is not None or (not containers._storage_block_replaced
@@ -1268,7 +1525,8 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
             plan = _plan_step(source, destination, item_id, remaining, limit, source_slots, destination_slots,
                               match=match, window_is_current=window_is_current if in_container or mode_sensitive else None,
                               writable_source={index for index in source if writable(index)},
-                              writable_destination={index for index in destination if writable(index)})
+                              writable_destination={index for index in destination if writable(index)},
+                              exact_source=exact_source)
             if isinstance(plan, str):
                 return result(plan)
             origin, target, amount = plan

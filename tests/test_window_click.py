@@ -3968,6 +3968,255 @@ class WindowClickTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await call).result.name, "SUCCESS")
 
 
+    async def test_organization_quick_move_merges_then_moves_across_a_chest_without_the_cursor(self):
+        self.game_mode("SURVIVAL")
+        self.open_chest(self.stack(ranges.PAPER, 7, 17, user_data=bytes(10)))
+        self.player_slot(0, self.stack())
+        self.player_slot(3, self.stack(ranges.PAPER, 62, 33, user_data=bytes(10)))
+        self.cursor(ranges.STICK, 9, 44)
+        pending = self.hold_requests()
+        operation = self.start(self.bot.quick_move_window_slot(0, area="container"))
+        first = await asyncio.wait_for(pending.get(), 1)
+        self.assertEqual(ranges.RangeTransferTests.action(first), (0, 3, 2, 17, 33))
+        self.reply(first, [(ranges.CHEST, 0, 5, 17), (ranges.PLAYER, 3, 64, 33)])
+        second = await asyncio.wait_for(pending.get(), 1)
+        self.assertEqual(ranges.RangeTransferTests.action(second), (0, 0, 5, 17, 0))
+        self.reply(second, verdict="ERROR")
+        result = await operation
+        self.assertEqual((result.requested, result.confirmed_count, result.stop_reason), (7, 2, "rejected"))
+        self.assertEqual([step.confirmed for step in result.steps], [2, 0])
+        self.assertEqual(self.bot.container_slots[0].stack_size + self.bot.inventory_slots[3].stack_size, 69)
+        self.assertEqual(self.bot._inventory._cursor_item.stack_size, 9)
+
+    async def test_organization_quick_move_uses_the_opposite_personal_inventory_section(self):
+        self.game_mode("SURVIVAL")
+        self.open_window("INVENTORY", width=None)
+        self.player_slot(0, self.stack())
+        self.player_slot(5, self.stack(ranges.PAPER, 4, 77))
+        self.player_slot(9, self.stack())
+        self.player_slot(11, self.stack())
+        pending = self.hold_requests()
+        forward = self.start(self.bot.quick_move_window_slot(5))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.assertEqual(ranges.RangeTransferTests.action(request), (5, 9, 4, 77, 0))
+        self.reply(request, [(ranges.PLAYER, 5, 0, None), (ranges.PLAYER, 9, 4, 77)])
+        self.assertEqual((await forward).confirmed_count, 4)
+        back = self.start(self.bot.quick_move_window_slot(9))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.assertEqual(ranges.RangeTransferTests.action(request), (9, 0, 4, 77, 0))
+        self.reply(request, [(ranges.PLAYER, 9, 0, None), (ranges.PLAYER, 0, 4, 77)])
+        self.assertEqual((await back).confirmed_count, 4)
+
+    async def test_organization_quick_move_does_not_confirm_a_changed_merge_stack_id(self):
+        self.game_mode("SURVIVAL")
+        metadata = bytes(10)
+        self.open_chest(self.stack(ranges.PAPER, 5, 17, user_data=metadata))
+        self.player_slot(1, self.stack(ranges.PAPER, 63, 21, user_data=metadata))
+        self.player_slot(3, self.stack(ranges.PAPER, 62, 33, user_data=metadata))
+        pending = self.hold_requests()
+        moving = self.start(self.bot.quick_move_window_slot(0, area="container"))
+        first = await asyncio.wait_for(pending.get(), 1)
+        self.assertEqual(ranges.RangeTransferTests.action(first), (0, 1, 1, 17, 21))
+        self.reply(first, [(ranges.CHEST, 0, 4, 17), (ranges.PLAYER, 1, 64, 21)])
+        second = await asyncio.wait_for(pending.get(), 1)
+        self.assertEqual(ranges.RangeTransferTests.action(second), (0, 3, 2, 17, 33))
+        self.reply(second, [(ranges.CHEST, 0, 2, 17), (ranges.PLAYER, 3, 64, 99)])
+        result = await moving
+        self.assertEqual((result.confirmed_count, result.stop_reason), (1, "unconfirmed"))
+        self.assertEqual([step.confirmed for step in result.steps], [1, None])
+        self.assertEqual(self.bot.inventory_slots[1].stack_size, 64)
+        self.assertEqual(self.bot.inventory_slots[3].net_id_variant, 33)
+        self.assertIsNone(self.bot._inventory._known_main_transfer_slot(3))
+        self.assertIsNone(self.bot._containers._known_container_cursor_slot(0))
+
+    async def test_organization_quick_move_does_not_replace_its_original_source(self):
+        self.game_mode("SURVIVAL")
+        self.open_window("INVENTORY", width=None)
+        self.player_slot(5, self.stack(ranges.PAPER, 7, 77, user_data=bytes(10)))
+        self.player_slot(9, self.stack(ranges.PAPER, 62, 33, user_data=bytes(10)))
+        self.player_slot(10, self.stack())
+        pending = self.hold_requests()
+        moving = self.start(self.bot.quick_move_window_slot(5))
+        first = await asyncio.wait_for(pending.get(), 1)
+        self.assertEqual(ranges.RangeTransferTests.action(first), (5, 9, 2, 77, 33))
+        self.reply(first, [(ranges.PLAYER, 5, 5, 77), (ranges.PLAYER, 9, 64, 33)])
+        self.player_slot(5, self.stack(ranges.PAPER, 5, 88, user_data=bytes(10)))
+        result = await asyncio.wait_for(moving, 1)
+        self.assertEqual((result.confirmed_count, result.stop_reason), (2, "unconfirmed"))
+        self.assertEqual(len(self.outgoing()), 1)
+
+    async def test_organization_swaps_hotbar_and_storage_then_uses_a_move_for_empty_hotbar(self):
+        self.game_mode("SURVIVAL")
+        self.open_chest(self.stack(ranges.PAPER, 7, 17))
+        self.player_slot(0, self.stack(ranges.STICK, 5, 33))
+        self.player_slot(1, self.stack())
+        self.cursor(ranges.DIAMOND, 6, 66)
+        pending = self.hold_requests()
+        swap = self.start(self.bot.swap_window_slot_with_hotbar(0, 0, area="container"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        action, = request.actions
+        self.assertIsInstance(action, self.b.ItemStackRequestCereal.SwapActionData)
+        self.assertEqual(self.address(action.source), (ranges.CHEST, 0, 17))
+        self.assertEqual(self.address(action.destination), (ranges.PLAYER, 0, 33))
+        self.reply(request, [(ranges.CHEST, 0, 5, 33), (ranges.PLAYER, 0, 7, 17)])
+        self.assertEqual((await swap).result.name, "SUCCESS")
+        move = self.start(self.bot.swap_window_slot_with_hotbar(0, 1, area="container"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.assertEqual(ranges.RangeTransferTests.action(request), (0, 1, 5, 33, 0))
+        self.reply(request, [(ranges.CHEST, 0, 0, None), (ranges.PLAYER, 1, 5, 33)])
+        self.assertEqual((await move).result.name, "SUCCESS")
+        self.assertEqual(self.bot._inventory._cursor_item.net_id_variant, 66)
+
+    async def test_organization_personal_hotbar_swap_keeps_an_independent_newer_observation(self):
+        self.game_mode("SURVIVAL")
+        self.open_window("INVENTORY", width=None)
+        self.player_slot(1, self.stack(ranges.STICK, 5, 33))
+        self.player_slot(12, self.stack(ranges.PAPER, 7, 17))
+        pending = self.hold_requests()
+        swap = self.start(self.bot.swap_window_slot_with_hotbar(12, 1))
+        request = await asyncio.wait_for(pending.get(), 1)
+        action, = request.actions
+        self.assertIsInstance(action, self.b.ItemStackRequestCereal.SwapActionData)
+        self.player_slot(12, self.stack(ranges.DIAMOND, 1, 91))
+        self.reply(request, [(ranges.PLAYER, 1, 7, 17), (ranges.PLAYER, 12, 5, 33)])
+        self.assertEqual((await swap).result.name, "SUCCESS")
+        self.assertEqual(int(self.bot.inventory_slots[12].net_id_variant), 91)
+        self.assertEqual(int(self.bot.inventory_slots[1].net_id_variant), 17)
+
+    async def test_organization_personal_hotbar_swap_retains_ownership_after_uncertain_send(self):
+        self.game_mode("SURVIVAL")
+        self.open_window("INVENTORY", width=None)
+        self.player_slot(1, self.stack(ranges.STICK, 5, 33))
+        self.player_slot(12, self.stack(ranges.PAPER, 7, 17))
+        original = self.stream.send
+
+        async def uncertain_send(packet, **kwargs):
+            await original(packet, **kwargs)
+            raise OSError("uncertain send")
+
+        with patch.object(self.stream, "send", uncertain_send):
+            with self.assertRaisesRegex(OSError, "uncertain send"):
+                await self.bot.swap_window_slot_with_hotbar(12, 1)
+        self.assertIsNone(self.bot._inventory._known_main_transfer_slot(12))
+        self.assertIsNone(self.bot._inventory._known_main_transfer_slot(1))
+        request, = self.outgoing()
+        self.reply(request, [(ranges.PLAYER, 1, 7, 17), (ranges.PLAYER, 12, 5, 33)])
+        self.assertEqual(self.bot._inventory._known_main_transfer_slot(12).net_id_variant, 33)
+        self.assertEqual(self.bot._inventory._known_main_transfer_slot(1).net_id_variant, 17)
+
+    async def test_organization_even_distribution_leaves_remainder_and_respects_each_slot_capacity(self):
+        self.game_mode("SURVIVAL")
+        self.open_window("INVENTORY", width=None)
+        identity = named("Notes")
+        self.cursor(ranges.PAPER, 7, 17, user_data=identity)
+        self.player_slot(7, self.stack(ranges.PAPER, 63, 23, user_data=identity))
+        self.player_slot(4, self.stack(ranges.PAPER, 50, 24, user_data=named("Drafts")))
+        self.player_slot(2, self.stack())
+        self.player_slot(5, self.stack())
+        pending = self.hold_requests()
+        distribute = self.start(self.bot.distribute_cursor([7, 4, 5, 2]))
+        for index, amount, target_id, target_count, receipt_id, count in (
+            (7, 1, 23, 64, 23, 6), (5, 2, 0, 2, 51, 4), (2, 2, 0, 2, 52, 2),
+        ):
+            request = await asyncio.wait_for(pending.get(), 1)
+            self.assertEqual(ranges.RangeTransferTests.action(request), (0, index, amount, 17, target_id))
+            self.reply(request, [(CURSOR, 0, count, 17), (ranges.PLAYER, index, target_count, receipt_id)])
+        result = await distribute
+        self.assertEqual((result.requested, result.confirmed_count, result.stop_reason), (5, 5, "complete"))
+        self.assertEqual(self.bot._inventory._cursor_item.stack_size, 2)
+
+    async def test_organization_one_per_slot_stops_on_a_changed_next_slot(self):
+        self.game_mode("SURVIVAL")
+        self.open_window("INVENTORY", width=None)
+        self.cursor(ranges.PAPER, 5, 17, user_data=bytes(10))
+        for index in (3, 5, 7):
+            self.player_slot(index, self.stack())
+        pending = self.hold_requests()
+        distribute = self.start(self.bot.distribute_cursor([7, 3, 5], mode="one"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.assertEqual(ranges.RangeTransferTests.action(request), (0, 7, 1, 17, 0))
+        self.player_slot(3, self.stack(ranges.DIAMOND, 2, 66))
+        self.reply(request, [(CURSOR, 0, 4, 17), (ranges.PLAYER, 7, 1, 23)])
+        result = await distribute
+        self.assertEqual((result.requested, result.confirmed_count, result.stop_reason), (3, 1, "unconfirmed"))
+        self.assertEqual(len(self.outgoing()), 1)
+        self.assertEqual(self.bot._inventory._cursor_item.stack_size, 4)
+
+    async def test_organization_distribution_retires_a_repeated_stack_after_a_different_merge_id(self):
+        self.game_mode("SURVIVAL")
+        self.open_window("INVENTORY", width=None)
+        metadata = bytes(10)
+        self.cursor(ranges.PAPER, 5, 17, user_data=metadata)
+        self.player_slot(5, self.stack())
+        self.player_slot(7, self.stack(ranges.PAPER, 2, 33, user_data=metadata))
+        pending = self.hold_requests()
+        distribute = self.start(self.bot.distribute_cursor([5, 7], mode="one"))
+        first = await asyncio.wait_for(pending.get(), 1)
+        self.reply(first, [(ranges.PLAYER, 5, 1, 23), (CURSOR, 0, 4, 17)])
+        second = await asyncio.wait_for(pending.get(), 1)
+        self.assertEqual(ranges.RangeTransferTests.action(second), (0, 7, 1, 17, 33))
+        self.cursor(ranges.PAPER, 4, 17, user_data=metadata)
+        self.player_slot(7, self.stack(ranges.PAPER, 2, 33, user_data=metadata))
+        self.reply(second, [(ranges.PLAYER, 7, 3, 99), (CURSOR, 0, 3, 17)])
+        result = await distribute
+        self.assertEqual((result.confirmed_count, result.stop_reason), (1, "unconfirmed"))
+        self.assertEqual(self.bot.inventory_slots[5].stack_size, 1)
+        self.assertEqual(self.bot.inventory_slots[7].net_id_variant, 33)
+        self.assertIsNone(self.bot._inventory._known_main_transfer_slot(7))
+        self.assertIsNone(self.bot._inventory._cursor_item)
+
+    async def test_organization_collect_matches_exact_metadata_and_stops_at_native_capacity(self):
+        self.game_mode("SURVIVAL")
+        identity = named("Notes")
+        self.open_chest(self.stack(ranges.PAPER, 3, 23, user_data=identity),
+                        self.stack(ranges.PAPER, 6, 24, user_data=named("Drafts")),
+                        self.stack(ranges.PAPER, 6, 25, user_data=identity))
+        self.cursor(ranges.PAPER, 60, 17, user_data=identity)
+        pending = self.hold_requests()
+        collect = self.start(self.bot.collect_to_cursor([1, 0, 2], area="container"))
+        first = await asyncio.wait_for(pending.get(), 1)
+        self.assertEqual(ranges.RangeTransferTests.action(first), (0, 0, 3, 23, 17))
+        self.reply(first, [(ranges.CHEST, 0, 0, None), (CURSOR, 0, 63, 17)])
+        second = await asyncio.wait_for(pending.get(), 1)
+        self.assertEqual(ranges.RangeTransferTests.action(second), (2, 0, 1, 25, 17))
+        self.reply(second, [(ranges.CHEST, 2, 5, 25), (CURSOR, 0, 64, 17)])
+        result = await collect
+        self.assertEqual((result.requested, result.confirmed_count, result.stop_reason), (4, 4, "complete"))
+        self.assertEqual(self.bot._inventory._cursor_item.stack_size, 64)
+        self.assertEqual([self.bot.container_slots[index].stack_size for index in range(3)], [0, 6, 5])
+
+    async def test_organization_collect_rejects_an_unidentified_cursor_stack(self):
+        self.game_mode("SURVIVAL")
+        metadata = bytes(10)
+        self.open_chest(self.stack(ranges.PAPER, 3, 23, user_data=metadata))
+        self.cursor(ranges.PAPER, 60, 17, user_data=metadata)
+        pending = self.hold_requests()
+        collect = self.start(self.bot.collect_to_cursor([0], area="container"))
+        request = await asyncio.wait_for(pending.get(), 1)
+        self.cursor(ranges.PAPER, 60, 17, user_data=metadata)
+        self.reply(request, [(ranges.CHEST, 0, 0, None), (CURSOR, 0, 63, 99)])
+        result = await collect
+        self.assertEqual((result.confirmed_count, result.stop_reason), (0, "unconfirmed"))
+        self.assertIsNone(self.bot._inventory._cursor_item)
+        self.assertIsNone(self.bot._containers._known_container_cursor_slot(0))
+
+    async def test_organization_rejects_unknown_item_data_duplicates_and_special_slots_before_sending(self):
+        self.game_mode("SURVIVAL")
+        self.open_window("INVENTORY", width=None)
+        self.cursor(ranges.PAPER, 4, 17, user_data=bytes(10))
+        self.player_slot(1, self.stack(ranges.PAPER, 5, 18))
+        result = await self.bot.collect_to_cursor([1])
+        self.assertEqual((result.confirmed_count, result.stop_reason), (0, "unobserved"))
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            await self.bot.distribute_cursor([1, 1])
+        with self.assertRaisesRegex(ValueError, "area"):
+            await self.bot.quick_move_window_slot(0, area="offhand")
+        self.open_furnace(self.stack(), self.stack(), self.stack(ranges.PAPER, 4, 25))
+        with self.assertRaisesRegex(RuntimeError, "storage window"):
+            await self.bot.quick_move_window_slot(2, area="container")
+        self.assertEqual(self.outgoing(), [])
+
+
 class WindowClickRegistryTests(unittest.IsolatedAsyncioTestCase):
     asyncSetUp = cursor_tests.CursorInventoryTests.asyncSetUp
     deliver = cursor_tests.CursorInventoryTests.deliver
