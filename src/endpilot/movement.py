@@ -3218,7 +3218,8 @@ class Movement:
         current_goal = self._navigation_goal(blocks, goal, visibility_budget=_VisibilityScanBudget(rules.max_expansions))
         return graph.plan(start, current_goal, limit=rules.max_expansions,
                           start_visibility_standing=self._navigation_visibility_standing,
-                          dry_flat_stance=partial(_dry_cruise_stance, blocks) if calibrated else None)
+                          dry_flat_stance=partial(_dry_cruise_stance, blocks) if calibrated else None,
+                          window_origins=frozenset({start}))
 
     async def navigate(self, blocks, goal: NavigationGoal, rules: NavigationRules, *,
                        ticks: int, timeout: float, follow: bool = False,
@@ -3237,7 +3238,7 @@ class Movement:
         deadline = loop.time() + timeout
         if on_event is None:
             return await self._navigate_goal(blocks, goal, rules, ticks, deadline=deadline, follow=follow,
-                                             on_plan=on_plan)
+                                             on_plan=on_plan, local_windows=True)
 
         def emit(event: NavigationEvent) -> None:
             try:
@@ -3251,6 +3252,7 @@ class Movement:
         try:
             result = await self._navigate_goal(
                 blocks, goal, rules, ticks, deadline=deadline, follow=follow, on_plan=on_plan, emit_event=emit,
+                local_windows=True,
             )
         except asyncio.CancelledError:
             emit(NavigationEvent("finished", goal, reason="cancelled"))
@@ -3273,7 +3275,7 @@ class Movement:
         return BlockApproach(status, result.frames, result.stand_position, face)
 
     async def _navigate_goal(self, blocks, goal, rules, ticks, *, deadline=None, legacy=False, preferred_goal=None,
-                             follow: bool = False,
+                             follow: bool = False, local_windows: bool = False,
                              on_plan: Callable[[NavigationPlan], None] | None = None,
                              emit_event: Callable[[NavigationEvent], None] | None = None,
                              near_anchor: Callable[[], Point | None] | None = None,
@@ -3358,7 +3360,7 @@ class Movement:
                         blocks, goal, rules, ticks, start, dimension, epoch, deadline, legacy,
                         instances=instances, preferred_goal=preferred_goal, on_plan=on_plan, emit_event=emit_event,
                         near_anchor=near_anchor, near_clearance=near_clearance, follow_wake=wake,
-                        grass_path_walking=grass_path_walking,
+                        grass_path_walking=grass_path_walking, local_windows=local_windows,
                     )
             finally:
                 self._navigation_wake = None
@@ -3375,7 +3377,7 @@ class Movement:
                              instances, preferred_goal=None, on_plan: Callable[[NavigationPlan], None] | None = None,
                              emit_event: Callable[[NavigationEvent], None] | None = None,
                              near_anchor=None, near_clearance=None, follow_wake: asyncio.Event | None = None,
-                             grass_path_walking=None):
+                             grass_path_walking=None, local_windows=False):
         calibrated = not legacy and self._standard_ground_motion(blocks)
         destination_goal = _singleton_goal(goal)
         foot_goal = destination_goal if isinstance(destination_goal, FootGoal) else None
@@ -3411,6 +3413,8 @@ class Movement:
         original_goal = goal
         active_plan = None
         pending_error = None
+        window_origins = {start} if local_windows else None
+        moving_anchors = ()
 
         flat_columns = set()
         flat_sections = {}
@@ -3429,7 +3433,7 @@ class Movement:
         @asynccontextmanager
         async def watch_flat_route():
             with ExitStack() as watches:
-                if foot_goal is not None and not legacy:
+                if local_windows:
                     watches.callback(blocks.subscribe_block_changes(notice_block_change, dimension_id=dimension))
                     watches.callback(blocks._subscribe_section_replacements(notice_section_replacement))
                 yield
@@ -3456,7 +3460,7 @@ class Movement:
             for destination in route:
                 if ((source[0], source[2]) in changed_columns
                         or (destination[0], destination[2]) in changed_columns):
-                    if graph.edge(source, destination) is False:
+                    if walk_leg(source, destination) is not True:
                         return True
                 source = destination
             changed_columns.clear()
@@ -3476,8 +3480,8 @@ class Movement:
                       and self._foot_cell(self._input_position) in recenter_corridor):
                 recenter_corridor = None
             route = corner_corridor = last_cruise_corridor = None
-            if emit_event is not None and active_plan is not None:
-                plan, active_plan = active_plan, None
+            plan, active_plan = active_plan, None
+            if emit_event is not None and plan is not None:
                 emit_event(NavigationEvent("invalidated", original_goal, plan=plan, reason=reason))
 
         def abandon(status, reason):
@@ -3492,6 +3496,10 @@ class Movement:
 
         def reached_cell(cell, x, z):
             return at_center(cell, x, z) and (not use_ground_velocity or horizontal_speed() < _REST_SPEED)
+
+        def partial_advances(current_goal, endpoint):
+            distance = graph._window_metric(current_goal)
+            return distance is not None and distance(endpoint) < distance(graph.origin)
 
         dry_cruise_stance = partial(_dry_cruise_stance, blocks)
 
@@ -5265,6 +5273,10 @@ class Movement:
                         else:
                             current_goal = _StandingNearState(requested_goal, point=near_anchor(),
                                                               clearance=near_clearance)
+                        if window_origins is not None and (anchors := current_goal.moving_anchors()) != moving_anchors:
+                            moving_anchors = anchors
+                            window_origins.clear()
+                            window_origins.add(graph.origin)
                         target = current_goal.block_exists if legacy else True
                         status = stance_failure(graph.walk_stance(current), target)
                         if budget_arrival and (status is not None or self._observed_ground is not True
@@ -5276,18 +5288,30 @@ class Movement:
                                 return abandon(status, "stance_unavailable")
                             invalidate("stance_unavailable")
                         elif current == aimed_cell and reached_cell(current, x, z) and self._teleport_pending is None:
-                            matches, faces = graph.check_goal(current_goal, current, eye=(x, y, z),
-                                                              visibility_standing=visibility_standing)
-                            if matches is True:
-                                if follow_wake is not None:
-                                    parked = True
-                                    continue
-                                point = _aim_point(faces)
-                                if point is not None:
-                                    await self.look_at(point)
-                                return outcome("reached", current, faces)
-                            if route is None:
-                                invalidate("goal_unmatched")
+                            if active_plan is not None and active_plan.status == "partial":
+                                if partial_advances(current_goal, current):
+                                    window_origins.add(current)
+                                    graph.origin = current
+                                    active_plan = aimed_cell = None
+                                else:
+                                    invalidate("goal_unmatched")
+                            else:
+                                matches, faces = graph.check_goal(current_goal, current, eye=(x, y, z),
+                                                                  visibility_standing=visibility_standing)
+                                if matches is True:
+                                    if follow_wake is not None:
+                                        if window_origins is not None:
+                                            window_origins.clear()
+                                            window_origins.add(current)
+                                            graph.origin = current
+                                        parked = True
+                                        continue
+                                    point = _aim_point(faces)
+                                    if point is not None:
+                                        await self.look_at(point)
+                                    return outcome("reached", current, faces)
+                                if route is None:
+                                    invalidate("goal_unmatched")
                         elif route is None and active_plan is not None:
                             # The pose changed after the tentative arrival and input release.
                             invalidate("position_changed")
@@ -5316,6 +5340,9 @@ class Movement:
                                 invalidate("edge_unavailable")
                             elif blocked_flat_suffix():
                                 invalidate("edge_unavailable", preserve_cruise=True)
+                            elif active_plan is not None and active_plan.status == "partial":
+                                if not partial_advances(current_goal, route[-1]):
+                                    invalidate("goal_unmatched")
                             elif graph.check_goal(current_goal, route[-1])[0] is not True:
                                 invalidate("goal_unmatched")
                         if route is None:
@@ -5327,14 +5354,16 @@ class Movement:
                             plan = graph.plan(current, current_goal, limit=limit, used_ascents=used_ascents,
                                               expired=None if legacy else expired, start_eye=start_eye,
                                               start_visibility_standing=visibility_standing,
-                                              dry_flat_stance=dry_cruise_stance if calibrated else None)
+                                              dry_flat_stance=dry_cruise_stance if calibrated else None,
+                                              window_origins=window_origins)
                             expanded += plan.expanded
                             search_expired = expired()
-                            adopted = (not search_expired and plan.status == "found" and (legacy or remaining >= 0)
+                            has_route = plan.status in ("found", "partial")
+                            adopted = (not search_expired and has_route and (legacy or remaining >= 0)
                                        and (remaining > 0 or (start_eye is not None and len(plan.nodes) == 1)))
+                            if adopted:
+                                active_plan = plan
                             if emit_event is not None:
-                                if adopted:
-                                    active_plan = plan
                                 emit_event(NavigationEvent("plan", original_goal, plan=plan, adopted=adopted))
                             if search_expired:
                                 return outcome("budget")
@@ -5345,7 +5374,7 @@ class Movement:
                                     goal = requested_goal
                                 elif plan.status != "budget":
                                     continue
-                            if plan.status != "found":
+                            if not has_route:
                                 return outcome(plan.status)
                             if not legacy and remaining < 0:
                                 return outcome("budget")
@@ -5365,7 +5394,7 @@ class Movement:
                                 and dry_cruise_stance(current) else None
                             )
                             route = deque(plan.nodes)
-                            if foot_goal is not None and not legacy:
+                            if local_windows:
                                 update_flat_watch(plan.nodes)
                             notify_plan = on_plan is not None and adopted
                             if notify_plan:
@@ -5408,6 +5437,9 @@ class Movement:
                             corner_corridor = corner = recenter_corridor = None
                             anchor = route.popleft()
                             if not route:
+                                if active_plan is not None and active_plan.status == "partial":
+                                    await release_at_arrival(anchor)
+                                    continue
                                 matches, faces = graph.check_goal(current_goal, anchor, eye=(x, y, z),
                                                                   visibility_standing=visibility_standing)
                                 if matches is not True:
@@ -5458,13 +5490,18 @@ class Movement:
                                 invalidate(result)
                             elif result is not None:
                                 return result
-                            elif emit_event is not None and active_plan is not None:
-                                emit_event(NavigationEvent("transition_completed", original_goal, plan=active_plan))
+                            elif active_plan is not None:
+                                if emit_event is not None:
+                                    emit_event(NavigationEvent("transition_completed", original_goal, plan=active_plan))
+                                if active_plan.status == "partial" and route[0] == active_plan.endpoint:
+                                    anchor = route[0]
+                                    continue
                                 active_plan = None
                             route = aimed_cell = corner_corridor = None
                             continue
                         if remaining <= 0:
-                            if (foot_goal is not None and len(route) == 1 and current == route[0]
+                            if (foot_goal is not None and (active_plan is None or active_plan.status == "found")
+                                    and len(route) == 1 and current == route[0]
                                     and release_input and use_ground_velocity and at_center(current, x, z)
                                     and self._observed_ground is True and self._teleport_pending is None
                                     and dry_cruise_stance(current) and self._standard_ground_motion(blocks)):

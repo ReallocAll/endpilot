@@ -249,6 +249,8 @@ class NavigationCosts:
 class NavigationRules:
     """Search bounds and budgets, with optional verified still-water crossings.
 
+    Goal navigation can advance its horizontal search window after confirmed progress.
+    The vertical bounds remain relative to the initial feet height.
     max_expansions also sets a separate limit on entity visibility ray cells.
     Fully observed dry routes take priority. Swimming supports calibrated
     orthogonal crossings of still-water pools four to six columns across and
@@ -305,13 +307,13 @@ def _aim_point(matches: tuple[BlockFaceMatch, ...]) -> Point | None:
 
 @dataclass(frozen=True, slots=True)
 class NavigationPlan:
-    """Read-only route snapshot. Nodes include the initial and final feet blocks."""
+    """Read-only route snapshot, including both endpoints of a found or partial route."""
 
     goal: NavigationGoal
     rules: NavigationRules
     dimension_id: int
     start: Cell | None
-    status: Literal["found", "unknown", "unreachable", "budget"]
+    status: Literal["found", "partial", "unknown", "unreachable", "range_limited", "budget"]
     nodes: tuple[Cell, ...] = ()
     matches: tuple[BlockFaceMatch, ...] = ()
     cost: Fraction | None = None
@@ -326,7 +328,7 @@ class NavigationPlan:
 class NavigationResult:
     """An execution outcome, submitted moving frames and final block faces."""
 
-    status: Literal["reached", "unknown", "unreachable", "budget", "stopped"]
+    status: Literal["reached", "unknown", "unreachable", "range_limited", "budget", "stopped"]
     frames: int
     expanded: int = 0
     stand_position: Cell | None = None
@@ -374,6 +376,58 @@ class _GoalState:
     children: "tuple[_GoalState, ...]" = ()
     interaction_probe: Callable[[Point], BlockRaycastResult] | None = None
     visibility_probe: Callable[[Point], bool | None] | None = None
+
+    def moving_anchors(self) -> tuple[Cell | None, ...]:
+        if isinstance(self.goal, (EntityNearGoal, EntityVisibilityGoal)):
+            return (None if self.point is None else tuple(map(math.floor, self.point)),)
+        return tuple(anchor for child in self.children for anchor in child.moving_anchors())
+
+    def required_foot(self) -> Cell | None:
+        if isinstance(self.goal, FootGoal):
+            return self.goal.position
+        if isinstance(self.goal, AllGoal):
+            return next((cell for child in self.children if (cell := child.required_foot()) is not None), None)
+        return None
+
+    def permits_height(self, low: int, high: int) -> bool:
+        goal = self.goal
+        if isinstance(goal, (FootGoal, BlockFaceGoal)):
+            return low <= goal.position[1] <= high
+        if isinstance(goal, YGoal):
+            return low <= goal.y <= high
+        if isinstance(goal, (NearGoal, EntityNearGoal)) and self.point is not None:
+            height, radius = Fraction(self.point[1]), Fraction(goal.radius)
+            return low <= height + radius and height - radius <= high
+        if isinstance(goal, (AnyGoal, AllGoal)):
+            return (any if isinstance(goal, AnyGoal) else all)(child.permits_height(low, high) for child in self.children)
+        return True
+
+    def progress_distance(self, cell: Cell) -> int | Fraction | None:
+        """Rank confirmed window endpoints without changing the goal matcher."""
+        goal = self.goal
+        x, y, z = cell
+        if isinstance(goal, (XZGoal, NearXZGoal)):
+            distance = (x - goal.position[0]) ** 2 + (z - goal.position[1]) ** 2
+            return max(0, distance - Fraction(goal.radius) ** 2) if isinstance(goal, NearXZGoal) else distance
+        if isinstance(goal, YGoal):
+            return (y - goal.y) ** 2
+        if isinstance(goal, (NearGoal, EntityNearGoal, EntityVisibilityGoal)):
+            if self.point is None:
+                return None
+            height = y + Fraction(_STANDING_HEAD_HEIGHT) if isinstance(goal, EntityVisibilityGoal) else y
+            radius = goal.max_distance if isinstance(goal, EntityVisibilityGoal) else goal.radius
+            center = (x + Fraction(1, 2), height, z + Fraction(1, 2))
+            distance = sum((a - Fraction(b)) ** 2 for a, b in zip(center, self.point, strict=True))
+            return max(0, distance - Fraction(radius) ** 2)
+        if isinstance(goal, BlockFaceGoal):
+            if self.block_exists is False:
+                return None
+            return min(sum((a - b) ** 2 for a, b in zip(cell, target, strict=True))
+                       for target in _block_face_cells(goal.position))
+        if isinstance(goal, (FootGoal, BlockInteractionGoal, BlockPlacementGoal)):
+            target = goal.destination if isinstance(goal, BlockPlacementGoal) else goal.position
+            return sum((a - b) ** 2 for a, b in zip(cell, target, strict=True))
+        return None
 
     def check(
         self, cell: Cell, *, eye: Point | None = None, visibility_standing: Callable[[], bool] | None = None,
@@ -528,7 +582,8 @@ def _resolve_goal(
             point = tuple(value + offset for value, offset in zip(feet, goal.aim_offset, strict=True))
             if all(map(math.isfinite, point)):
                 assert visibility_budget is not None
-                return _GoalState(goal, visibility_probe=_entity_visibility_probe(goal, point, blocks, visibility_budget))
+                return _GoalState(goal, point=point,
+                                  visibility_probe=_entity_visibility_probe(goal, point, blocks, visibility_budget))
     if isinstance(goal, (AnyGoal, AllGoal)):
         children = tuple(_resolve_goal(child, blocks, entity_feet, visibility_budget) for child in goal.goals)
         return _GoalState(goal, children=children)
@@ -631,6 +686,8 @@ class _StandingGraph:
                  grass_path_walking: Callable[[], bool] | None = None, carpet_walking: bool = False):
         self.blocks = blocks
         self.origin = start
+        self._min_y = start[1] - rules.vertical_radius
+        self._max_y = start[1] + rules.vertical_radius
         self.rules = rules
         self.allow_vertical = allow_vertical
         self.allow_gap = allow_gap
@@ -674,12 +731,30 @@ class _StandingGraph:
         return (None, ()) if stance is None and matches is not False else (matches, faces)
 
     def in_bounds(self, cell: Cell) -> bool:
+        return self._min_y <= cell[1] <= self._max_y and self._in_horizontal_bounds(cell)
+
+    def _in_horizontal_bounds(self, cell: Cell) -> bool:
         return (abs(cell[0] - self.origin[0]) <= self.rules.search_radius
-                and abs(cell[1] - self.origin[1]) <= self.rules.vertical_radius
                 and abs(cell[2] - self.origin[2]) <= self.rules.search_radius)
 
-    def edge(self, source: Cell, destination: Cell, *, check_descent_source: bool = True) -> bool | None:
-        if not self.in_bounds(destination):
+    def _window_metric(self, goal: _GoalState) -> Callable[[Cell], int | Fraction] | None:
+        low, high = (self._min_y, self._max_y) if self.allow_vertical else (self.origin[1], self.origin[1])
+        if not goal.permits_height(low, high):
+            return None
+        foot = goal.required_foot()
+        if foot is not None and self.walk_stance(foot) is False:
+            return None
+        if goal.children:
+            metrics = tuple(metric for child in goal.children if (metric := self._window_metric(child)) is not None)
+            if not metrics:
+                return None
+            combine = sum if isinstance(goal.goal, AllGoal) else min
+            return lambda cell: combine(metric(cell) for metric in metrics)
+        return goal.progress_distance if goal.progress_distance(self.origin) is not None else None
+
+    def edge(self, source: Cell, destination: Cell, *, check_descent_source: bool = True,
+             bounded: bool = True) -> bool | None:
+        if not self._min_y <= destination[1] <= self._max_y or (bounded and not self._in_horizontal_bounds(destination)):
             return False
         if is_stair_ascent(source, destination):
             return stair_edge(self.blocks, source, destination) if self.allow_gap and self.allow_vertical else False
@@ -706,10 +781,10 @@ class _StandingGraph:
             tail = _WATER_DECK_LENGTH - 1
             last = (x + dx * tail, y, z + dz * tail)
             return self.blocks._still_water_crossing(source, dx, dz, span, _WATER_DECK_LENGTH) if (
-                self.allow_water and self.in_bounds(last)
+                self.allow_water and (not bounded or self.in_bounds(last))
             ) else False
         if _is_lower_slab_lane(source, destination):
-            if not self.allow_lower_slab_lane or not self.in_bounds(source):
+            if not self.allow_lower_slab_lane or (bounded and not self.in_bounds(source)):
                 return False
             span = abs(destination[0] - source[0]) + abs(destination[2] - source[2])
             dx, dz = (destination[0] - source[0]) // span, (destination[2] - source[2]) // span
@@ -727,13 +802,13 @@ class _StandingGraph:
         if self.allow_ladder and (ladder := _ladder_descent_geometry(source, destination)) is not None:
             return self._ladder_descent(ladder, source[1], destination[1])
         buffer = _runout(source, destination)
-        buffer_in_bounds = self.in_bounds(buffer)
+        buffer_in_bounds = not bounded or self.in_bounds(buffer)
         if not buffer_in_bounds and not self.allow_short_descent:
             return False
         if _is_stone_ledge_drop(source, destination):
             last = _runout(destination, buffer)
             return self.blocks._stone_ledge_drop(source, (destination, buffer, last)) if (
-                self.allow_stone_ledge_drop and buffer_in_bounds and self.in_bounds(last)
+                self.allow_stone_ledge_drop and buffer_in_bounds and (not bounded or self.in_bounds(last))
             ) else False
         if source[1] - destination[1] != 1:
             return False
@@ -842,12 +917,30 @@ class _StandingGraph:
                 return nodes[:i + 2] + (elbow,) + nodes[i + 3:]
         return nodes
 
+    def _window_clips_edge(self, source: Cell, destination: Cell, dx: int, dz: int) -> bool:
+        # Some edges need room beyond the landing.
+        if not self._min_y <= destination[1] <= self._max_y:
+            return False
+        if not self.in_bounds(destination):
+            return True
+        x, y, z = destination
+        if _is_water_crossing(source, destination):
+            extra = _WATER_DECK_LENGTH - 1
+        elif _is_stone_ledge_drop(source, destination):
+            extra = 2
+        elif source[1] - y == 1:
+            extra = 1
+        else:
+            return False
+        return not self.in_bounds((x + dx * extra, y, z + dz * extra))
+
     def plan(self, start: Cell, goal: _GoalState, *, limit: int | None,
              used_ascents: set[tuple[Cell, Cell]] | frozenset[tuple[Cell, Cell]] = frozenset(),
              expired: Callable[[], bool] | None = None,
              start_eye: Point | None = None,
              start_visibility_standing: Callable[[], bool] | None = None,
              dry_flat_stance: Callable[[Cell], bool] | None = None,
+             window_origins: set[Cell] | frozenset[Cell] | None = None,
              ) -> NavigationPlan:
         expanded = 0
         args = goal.goal, self.rules, self.blocks.dimension_id, start
@@ -856,6 +949,16 @@ class _StandingGraph:
         stance = self.walk_stance(start)
         if stance is False:
             return NavigationPlan(*args, "unreachable")
+
+        def route_to(cell, previous):
+            path = []
+            while cell is not None:
+                path.append(cell)
+                cell = previous[cell]
+            nodes = tuple(reversed(path))
+            if isinstance(goal.goal, FootGoal) and dry_flat_stance is not None and len(nodes) >= 5:
+                nodes = self._straighten_flat_dogleg(nodes, dry_flat_stance, expired)
+            return nodes
 
         down = Fraction(self.rules.costs.down)
         up = Fraction(self.rules.costs.up)
@@ -888,6 +991,12 @@ class _StandingGraph:
         if self.allow_water:
             searches.append((False, True))
         searches.append((True, self.allow_water))
+        distance_to_goal = None if window_origins is None else self._window_metric(goal)
+        progress_limit = None if distance_to_goal is None else min(distance_to_goal(self.origin), distance_to_goal(start))
+        required_foot = goal.required_foot() if distance_to_goal is not None else None
+        partial = None
+        clipped = unresolved_exit = False
+        confirmed = frozenset()
         # Dry routes take priority over observed water routes. Both take priority
         # over a route that would depend on missing information.
         for optimistic, water in searches:
@@ -923,18 +1032,15 @@ class _StandingGraph:
                                                      visibility_standing=start_visibility_standing if is_start else None)
                 except _VisibilityBudgetExhausted:
                     return NavigationPlan(*args, "budget", expanded=expanded)
+                if cell == required_foot and matches is False:
+                    # A different search window cannot give a conjunction a different required stance.
+                    progress_limit = partial = None
+                    clipped = unresolved_exit = False
                 if optimistic and matches is not False:
                     return NavigationPlan(*args, "unknown", expanded=expanded)
                 uncertain |= matches is None
                 if matches is True:
-                    path = []
-                    while cell is not None:
-                        path.append(cell)
-                        cell = previous[cell]
-                    nodes = tuple(reversed(path))
-                    if isinstance(goal.goal, FootGoal) and dry_flat_stance is not None and len(nodes) >= 5:
-                        nodes = self._straighten_flat_dogleg(nodes, dry_flat_stance, expired)
-                    return NavigationPlan(*args, "found", nodes, faces, rank.cost, expanded)
+                    return NavigationPlan(*args, "found", route_to(cell, previous), faces, rank.cost, expanded)
                 x, y, z = cell
                 for i, (dx, dz) in enumerate(_HORIZONTAL_STEPS):
                     for j, (dy, stride, cost) in enumerate(moves):
@@ -955,4 +1061,45 @@ class _StandingGraph:
                         previous[neighbor] = cell
                         ranks[neighbor] = next_rank
                         heappush(queue, (candidate + lower_bound(neighbor), next_rank, neighbor))
-        return NavigationPlan(*args, "unreachable", expanded=expanded)
+            if progress_limit is None or partial is not None:
+                continue
+            # A bounded search may stop at an otherwise usable edge. Check its
+            # observed geometry without adding the edge to the route.
+            best = None
+            for cell, rank in ranks.items():
+                if expired is not None and expired():
+                    return NavigationPlan(*args, "budget", expanded=expanded)
+                if optimistic and cell in confirmed:
+                    continue
+                x, y, z = cell
+                distance = distance_to_goal(cell)
+                for dx, dz in _HORIZONTAL_STEPS:
+                    for dy, stride, _ in moves:
+                        neighbor = (x + dx * stride, y + dy, z + dz * stride)
+                        if (dy == 1 and (cell, neighbor) in used_ascents
+                                or not self._window_clips_edge(cell, neighbor, dx, dz)
+                                or self.edge(cell, neighbor) is not False):
+                            continue
+                        exit_edge = self.edge(cell, neighbor, bounded=False)
+                        if exit_edge is False:
+                            continue
+                        if optimistic or exit_edge is None:
+                            if self.rules.search_radius > 0:
+                                unresolved_exit |= ((not optimistic and dy == 0 and stride == 1)
+                                                    or distance_to_goal(neighbor) < progress_limit)
+                        else:
+                            clipped = True
+                            if distance < progress_limit and cell not in window_origins:
+                                candidate = (distance, rank.cost, cell)
+                                if best is None or candidate < best:
+                                    best = candidate
+            if best is not None:
+                _, cost, cell = best
+                partial = route_to(cell, previous), cost
+            if not optimistic:
+                confirmed = ranks.keys()
+        if partial is not None:
+            nodes, cost = partial
+            return NavigationPlan(*args, "partial", nodes, cost=cost, expanded=expanded)
+        status = "unknown" if unresolved_exit else "range_limited" if clipped else "unreachable"
+        return NavigationPlan(*args, status, expanded=expanded)

@@ -370,6 +370,15 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                         solid = y == 99 or pos == self.TARGET or pos in blocked
                         self.set_block(pos, self.STONE if solid else self.AIR)
 
+    def prepare_window_corridor(self, path, *, unknown=()):
+        for x in range(-1, 16):
+            for z in range(-1, 4):
+                for y in (99, 100, 101):
+                    cell = (x, y, z)
+                    self.set_block(cell, self.AIR, layer=1)
+                    if cell not in unknown:
+                        self.set_block(cell, self.STONE if y == 99 or (x, z) not in path else self.AIR)
+
     def prepare_vegetation_corridor(self, *, hashed):
         self.blocks.hashed_runtime_ids = hashed
         palette = {
@@ -1675,7 +1684,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         dry = NavigationRules(search_radius=10, vertical_radius=0)
         self.assertEqual(self.bot.plan_navigation(goal, rules=dry).status, "unreachable")
         short = NavigationRules(search_radius=9, vertical_radius=0, allow_swimming=True)
-        self.assertEqual(self.bot.plan_navigation(goal, rules=short).status, "unreachable")
+        self.assertEqual(self.bot.plan_navigation(goal, rules=short).status, "range_limited")
         for z in (1, 6):
             self.set_block((4, 99, z), self.STONE)
         detour = self.bot.plan_navigation(goal, rules=rules)
@@ -2919,7 +2928,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         plan = self.bot.plan_navigation(goal, rules=rules)
         self.assertEqual((plan.status, plan.nodes, plan.cost), ("found", ((0, 100, 0), (1, 98, 0)), Fraction(5)))
         too_narrow = NavigationRules(search_radius=2, vertical_radius=2, costs=costs)
-        self.assertEqual(self.bot.plan_navigation(goal, rules=too_narrow).status, "unreachable")
+        self.assertEqual(self.bot.plan_navigation(goal, rules=too_narrow).status, "range_limited")
         self.assertEqual(self.stream.sent, [])
 
     async def test_drop_two_requires_known_head_space_and_all_three_low_supports(self):
@@ -4271,12 +4280,13 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         roof = (2, 101, 0)
         rules = NavigationRules(search_radius=1, vertical_radius=1)
         goal = FootGoal(landing)
-        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "range_limited")
 
         self.set_block(roof, 1740500456)  # birch leaves
         plan = self.bot.plan_navigation(goal, rules=rules)
         self.assertEqual((plan.status, plan.nodes), ("found", (source, landing)))
-        self.assertEqual(self.bot.plan_navigation(FootGoal(runout), rules=rules).status, "unreachable")
+        prefix = self.bot.plan_navigation(FootGoal(runout), rules=rules)
+        self.assertEqual((prefix.status, prefix.nodes), ("partial", (source, landing)))
 
         observed = self.blocks.observed_block
         def missing_runout_layer(position, *, layer=0):
@@ -4929,7 +4939,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.stream.on_send = shift_eye_during_release
         result = await self.bot.navigate(goal, rules=rules)
         self.assertTrue(shifted)
-        self.assertEqual((result.status, result.stand_position, result.matches), ("unreachable", None, ()))
+        self.assertEqual((result.status, result.stand_position, result.matches), ("range_limited", None, ()))
         self.assert_released()
 
     async def test_interaction_goal_rejects_occlusion_and_returns_a_clickable_side(self):
@@ -5045,7 +5055,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.stream.on_send = move_in_the_same_cell
         result = await self.bot.navigate(goal, rules=rules)
         self.assertTrue(shifted)
-        self.assertEqual((result.status, result.stand_position, result.matches), ("unreachable", None, ()))
+        self.assertEqual((result.status, result.stand_position, result.matches), ("range_limited", None, ()))
         self.assertGreater(result.expanded, plan.expanded)
         self.assertEqual(self.bot.plan_navigation(goal, rules=rules).endpoint, plan.endpoint)
         self.assert_released()
@@ -5206,7 +5216,6 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             (XZGoal((1, 0)), "unknown"),
             (near, "unknown"),
             (AllGoal((near, YGoal(101))), "unreachable"),
-            (XZGoal((2, 0)), "unreachable"),
         ):
             with self.subTest(goal=goal):
                 events = []
@@ -6296,6 +6305,156 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.assertGreater(result.expanded, initial.expanded)
                 self.assert_released()
 
+    async def test_navigation_crosses_confirmed_windows_and_emits_each_plan(self):
+        self.prepare_window_corridor({(x, 0) for x in range(11)})
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.set_position(0.5, 0.5, on_ground=True)
+        goal = FootGoal((10, 100, 0))
+        initial = self.bot.plan_navigation(goal)
+        self.assertEqual((initial.status, initial.nodes, initial.matches, initial.cost),
+                         ("partial", tuple((x, 100, 0) for x in range(9)), (), Fraction(8)))
+        self.assertEqual(self.stream.sent, [])
+
+        plans, events = [], []
+        result = await self.bot.navigate(goal, on_plan=plans.append, on_event=events.append)
+        self.assertEqual([plan.status for plan in plans], ["partial", "found"])
+        self.assertEqual(plans[0], initial)
+        self.assertEqual((plans[1].start, plans[1].endpoint), ((8, 100, 0), goal.position))
+        self.assertEqual([event.kind for event in events], ["started", "plan", "plan", "finished"])
+        self.assertEqual([event.plan for event in events[1:-1]], plans)
+        self.assertTrue(all(event.adopted for event in events[1:-1]))
+        self.assertIs(events[-1].result, result)
+        self.assertEqual((result.status, result.stand_position, result.expanded),
+                         ("reached", goal.position, sum(plan.expanded for plan in plans)))
+        self.assert_released()
+
+    async def test_navigation_anchors_composed_and_entity_goals_and_takes_a_long_detour(self):
+        path = {(0, z) for z in range(3)} | {(x, 2) for x in range(13)} | {(12, z) for z in range(3)}
+        self.prepare_window_corridor(path)
+        entity_id, _ = self.spawn_navigation_actor(x=12.5, z=0.5)
+        rules = NavigationRules(vertical_radius=0)
+        target = (12, 100, 0)
+        for goal in (XZGoal((12, 0)), NearGoal((12.5, 100, 0.5), 0.1), NearXZGoal((12, 0), 0.1),
+                     BlockFaceGoal((13, 100, 0)), EntityNearGoal(entity_id, 0.1),
+                     AnyGoal((FootGoal(target), YGoal(101))), AnyGoal((FootGoal(target), FootGoal((1, 100, 0)))),
+                     AllGoal((AnyGoal((XZGoal((12, 0)), XZGoal((14, 0)))), YGoal(100)))):
+            with self.subTest(goal=goal):
+                plan = self.bot.plan_navigation(goal, rules=rules)
+                self.assertEqual((plan.status, plan.endpoint, plan.cost), ("partial", (8, 100, 2), Fraction(10)))
+        plans = []
+        result = await self.bot.navigate(XZGoal((12, 0)), rules=rules, ticks=300, timeout=20, on_plan=plans.append)
+        self.assertEqual((result.status, result.stand_position), ("reached", target))
+        self.assertEqual([plan.status for plan in plans], ["partial", "found"])
+        self.assertTrue(all((math.floor(frame.pos.x), math.floor(frame.pos.z)) in path
+                            for frame in self.stream.sent))
+        self.assert_released()
+
+    async def test_navigation_keeps_range_unknown_dead_end_and_search_budget_distinct(self):
+        goal = FootGoal((11, 100, 0))
+        corridor = {(x, 0) for x in range(9)} | {(11, 0)}
+        rules = NavigationRules(vertical_radius=0)
+        self.prepare_window_corridor(corridor, unknown={(9, 100, 0)})
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
+        self.set_block((9, 101, 0), self.AIR)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unknown")
+        self.assertEqual((await self.bot.navigate(goal, rules=rules)).status, "unknown")
+        self.assertEqual(self.stream.sent, [])
+
+        self.set_block((9, 100, 0), self.AIR)
+        limited = NavigationRules(vertical_radius=0, max_expansions=8)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=limited).status, "budget")
+        self.assertEqual(await self.bot.navigate(goal, rules=limited), NavigationResult("budget", 0, 8))
+        self.assertEqual(self.stream.sent, [])
+
+        plans = []
+        result = await self.bot.navigate(goal, rules=rules, on_plan=plans.append)
+        self.assertEqual((result.status, result.stand_position), ("unreachable", None))
+        self.assertEqual([(plan.status, plan.endpoint) for plan in plans], [("partial", (8, 100, 0))])
+        self.assertTrue(all(frame.pos.x < 9.0 for frame in self.stream.sent))
+        self.assert_released()
+
+        self.stream.sent.clear()
+        self.prepare_window_corridor({(0, z) for z in range(4)} | {(11, 0)})
+        self.set_position(0.5, 0.5)
+        small_window = NavigationRules(search_radius=2, vertical_radius=0)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=small_window).status, "range_limited")
+        self.assertEqual(await self.bot.navigate(goal, rules=small_window), NavigationResult("range_limited", 0, 3))
+        self.set_block((0, 100, 3), 0xFFFFFFFE)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=small_window).status, "unknown")
+        self.assertEqual(await self.bot.navigate(goal, rules=small_window), NavigationResult("unknown", 0, 3))
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_navigation_partial_prefix_obeys_frame_budget_legacy_scope_and_stop(self):
+        self.prepare_window_corridor({(x, 0) for x in range(12)})
+        goal = FootGoal((10, 100, 0))
+        with self.assertRaisesRegex(RuntimeError, "no route"):
+            await self.bot.navigate_to(goal.position, search_radius=8)
+        self.assertEqual(await self.bot.approach_block((12, 100, 0), search_radius=8), BlockApproach("unreachable", 0))
+        fixed = NavigationRules(search_radius=0, vertical_radius=0)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=fixed).status, "range_limited")
+        self.assertEqual(await self.bot.navigate(goal, rules=fixed), NavigationResult("range_limited", 0, 1))
+        self.assertEqual(self.stream.sent, [])
+
+        no_frames = []
+        self.assertEqual((await self.bot.navigate(goal, ticks=0, on_event=no_frames.append)).status, "budget")
+        self.assertEqual((no_frames[1].plan.status, no_frames[1].adopted), ("partial", False))
+        self.assertEqual(self.stream.sent, [])
+
+        moving = asyncio.Event()
+        self.stream.on_send = moving.set
+        events = []
+        action = asyncio.create_task(self.bot.navigate(goal, on_event=events.append))
+        await asyncio.wait_for(moving.wait(), 1)
+        await self.bot.stop_moving()
+        result = await action
+        self.assertEqual((result.status, result.stand_position), ("stopped", None))
+        self.assertEqual([event.kind for event in events], ["started", "plan", "finished"])
+        self.assertEqual(events[1].plan.status, "partial")
+        self.assert_released()
+        self.assertFalse(self.blocks._block_observers)
+
+    async def test_navigation_does_not_extend_a_prefix_into_unknown_terrain(self):
+        corridor = {(x, 0) for x in range(11)}
+        self.prepare_window_corridor(corridor, unknown={(10, 100, 0)})
+        goal = FootGoal((10, 100, 0))
+        rules = NavigationRules(vertical_radius=0)
+        plans = []
+        result = await self.bot.navigate(goal, rules=rules, on_plan=plans.append)
+        self.assertEqual((result.status, result.stand_position), ("unknown", None))
+        self.assertEqual([(plan.status, plan.endpoint) for plan in plans], [("partial", (8, 100, 0))])
+        self.assertTrue(self.stream.sent)
+        self.assertTrue(all(frame.pos.x < 9.0 for frame in self.stream.sent))
+        self.assert_released()
+
+        self.set_position(0.5, 0.5)
+        self.set_block((10, 100, 0), self.AIR)
+        limited = NavigationRules(vertical_radius=0, max_expansions=plans[0].expanded)
+        events = []
+        result = await self.bot.navigate(goal, rules=limited, on_event=events.append)
+        self.assertEqual((result.status, result.expanded), ("budget", limited.max_expansions))
+        self.assertEqual([(event.plan.status, event.adopted, event.plan.expanded) for event in events if event.plan],
+                         [("partial", True, limited.max_expansions), ("budget", False, 0)])
+
+    async def test_navigation_can_revisit_an_earlier_window_after_the_same_entity_reverses(self):
+        self.prepare_window_corridor({(x, 0) for x in range(11)})
+        entity_id, runtime_id = self.spawn_navigation_actor(x=10.5, z=0.5)
+        goal = EntityNearGoal(entity_id, 0.1)
+        rules = NavigationRules(search_radius=2, vertical_radius=0)
+        plans, events = [], []
+
+        def observe(plan):
+            plans.append(plan)
+            if plan.endpoint == (6, 100, 0):
+                self.move_villager(runtime_id, x=0.5, z=0.5)
+
+        result = await self.bot.navigate(goal, rules=rules, on_plan=observe, on_event=events.append)
+        self.assertEqual((result.status, result.stand_position), ("reached", (0, 100, 0)))
+        self.assertEqual([plan.endpoint[0] for plan in plans], [2, 4, 6, 2, 0])
+        self.assertEqual([event.reason for event in events if event.kind == "invalidated"], ["goal_unmatched"])
+        self.assertEqual(result.expanded, sum(plan.expanded for plan in plans))
+        self.assert_released()
+
     async def test_navigate_observes_the_adopted_route_before_moving_and_again_after_a_block_update(self):
         self.prepare_terrain()
         goal = FootGoal((3, 100, 0))
@@ -6353,7 +6512,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_navigate_replans_early_after_a_known_block_on_its_flat_suffix(self):
         self.prepare_terrain()
-        goal = FootGoal((6, 100, 0))
+        goal = XZGoal((6, 0))
         obstacle = (4, 100, 0)
         self.set_block(obstacle, self.AIR)
         plans = []
@@ -6374,7 +6533,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_flat_suffix_recheck_ignores_off_route_and_still_walkable_changes(self):
         self.prepare_terrain()
-        goal = FootGoal((6, 100, 0))
+        goal = XZGoal((6, 0))
         self.set_block((4, 100, 0), self.AIR)
         plans = []
 

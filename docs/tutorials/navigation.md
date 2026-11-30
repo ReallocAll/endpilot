@@ -171,8 +171,8 @@ navigation task also interrupts the route and propagates
 ## Observe adopted routes
 
 Pass `on_plan` to see the route this navigation call adopts and any replacement
-routes it adopts as observations change. The synchronous callback runs before
-the first movement frame for each route and receives an immutable
+routes it adopts as the window advances or observations change. The synchronous
+callback runs before the first movement frame for each route and receives an immutable
 `NavigationPlan`. For example, keep the snapshots to inspect after the call.
 
 ```python
@@ -291,7 +291,7 @@ After the bot releases its movement input and confirms arrival, it keeps
 exclusive control of movement while it waits for observations. The hold
 sends no input frames and spends no search expansions. If the entity moves
 out of range, the bot replans from its latest stance within the original
-search bounds, using the remaining tick and expansion budgets. Release
+vertical bounds, using the remaining tick and expansion budgets. Release
 frames count toward the remaining tick budget when following resumes.
 `result.frames` counts moving frames across all legs.
 
@@ -304,19 +304,30 @@ target feet, or a dimension change can yield `unknown`. Use
 ## Read the result
 
 `plan_navigation()` sends no packets. It returns an immutable snapshot of
-cached observations. A found route includes the start and endpoint in `nodes`,
-any matching faces in `matches`, the total cost as a `Fraction`, and the
-number of cells expanded. `NavigationRules` bounds the search on each axis
-from the start, and `NavigationCosts` weights walking, ascent, and descent.
+cached observations. A `found` or `partial` plan includes the start and endpoint
+in `nodes`, the total cost as a `Fraction`, and the number of cells expanded.
+A `found` plan satisfies the goal and includes any matching faces in `matches`.
+A `partial` plan has an observed route to a closer staging position with an
+observed exit clipped by the horizontal window. The endpoint of a partial
+plan is a waypoint, and its `matches` is empty.
+
+`navigate()` settles at that waypoint and searches again with the horizontal
+window centered there. It reports `reached` after the actual stance satisfies
+the original goal. The configured `vertical_radius` remains relative to the
+initial feet height. `navigate_to()` and `approach_block()` retain their
+initial search bounds.
 
 Both planning and execution can return `unknown` when missing observations
-could affect the result, or `unreachable` when the bounded search rules out
-a route. For interaction and placement goals, `unreachable` applies to the
-sampled aim points within the search bounds. Request missing terrain with
-`request_sub_chunk()` and wait for the observations before planning again.
+could affect the route, `range_limited` when an observed exit exceeds the
+window and no new closer waypoint is available, or `unreachable` when the
+search rules out a route under these constraints. Detours that need to move
+farther from the goal across an entire window can end with `range_limited`.
+For interaction and placement goals, the search uses the supported sampled
+aim points. Request missing terrain with `request_sub_chunk()` and wait for
+the observations before planning again.
 
-Execution can replan as the terrain or goal changes. Replans share the
-original bounds and the remaining search, frame, and time budgets. `budget`
+Execution also replans as the terrain or goal changes. All searches within
+an action use the remaining search, frame, and time budgets. `budget`
 means an applicable limit was exhausted. The `ticks` limit includes landing
 waits and braking before a replan. Terminal input release can take additional
 frames within `timeout`. The result's `frames` counts completed moving sends

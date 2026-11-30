@@ -1109,15 +1109,15 @@ async def main(bot):
     rules = NavigationRules(search_radius=1, vertical_radius=0, costs=NavigationCosts(walk=1.5))
     goal = AllGoal((FootGoal((1, 100, 0)), XZGoal((1, 0))))
     found = bot.plan_navigation(goal, rules=rules)
-    unreachable = bot.plan_navigation(FootGoal((5, 100, 0)), rules=rules)
+    unresolved = bot.plan_navigation(FootGoal((5, 100, 0)), rules=rules)
     return {'position': found.goal.goals[0].position, 'endpoint': found.endpoint, 'status': found.status,
             'cost': [found.cost.numerator, found.cost.denominator], 'walk': found.rules.costs.walk,
-            'unreachable': [unreachable.status, unreachable.cost]}
+            'unresolved': [unresolved.status, unresolved.cost]}
 """)
         result = await self.completed(run)
         self.assertEqual(result["state"], "succeeded", result)
         self.assertEqual(result["result"], {"position": [1, 100, 0], "endpoint": [1, 100, 0], "status": "found",
-                                            "cost": [3, 2], "walk": 1.5, "unreachable": ["unreachable", None]})
+                                            "cost": [3, 2], "walk": 1.5, "unresolved": ["unknown", None]})
 
     async def test_errors_and_path_validation(self):
         with self.assertRaisesRegex(ValueError, "exactly one"):
