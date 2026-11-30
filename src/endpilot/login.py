@@ -235,6 +235,7 @@ class JoinSession:
         self.clock = ClientClock() if clock is None else clock
         self.identity = identity
         self.address = address
+        self._transport_name: str | None = None
         self.player_id = None
         self.player_uuid: UUID | None = None
         self.player_unique_id = None
@@ -311,25 +312,38 @@ class JoinSession:
             return await cls.connect_nethernet(
                 target.value, identity, protocol, timeout, server_key_sha256=server_key_sha256, **options,
             )
-        if target.scheme is None and (
-            server_key_sha256 is not None or all(find_spec(module) is not None for module in ("nethernet", "aiohttp"))
-        ):
-            from .transport._nethernet_http import _NetherNetUnavailable
+        attempts: list[JoinFailureDetails] = []
+        try:
+            if target.scheme is None and (
+                server_key_sha256 is not None or all(find_spec(module) is not None for module in ("nethernet", "aiohttp"))
+            ):
+                from .transport._nethernet_http import _NetherNetUnavailable
 
-            for scheme in ("https", "http"):
-                candidate = await cls.connect_nethernet(
-                    f"{scheme}://{target.authority}", identity, protocol, timeout,
-                    server_key_sha256=server_key_sha256, _check_endpoint=True, **options,
-                )
-                if not isinstance(candidate, _NetherNetUnavailable):
-                    return candidate
-                if scheme == "http" and server_key_sha256 is not None:
-                    raise candidate.error
-        if raknet_connection_timeout_ms is not None:
-            options["raknet_connection_timeout_ms"] = raknet_connection_timeout_ms
-        return await cls.connect_raknet(
-            target.host, target.port, identity, protocol, timeout, _address=target.authority, **options,
-        )
+                for scheme in ("https", "http"):
+                    candidate = await cls.connect_nethernet(
+                        f"{scheme}://{target.authority}", identity, protocol, timeout,
+                        server_key_sha256=server_key_sha256, _check_endpoint=True, **options,
+                    )
+                    if not isinstance(candidate, _NetherNetUnavailable):
+                        return candidate
+                    if scheme == "http" and server_key_sha256 is not None:
+                        raise candidate.error
+                    details = getattr(candidate.error, "join_failure", None)
+                    if isinstance(details, JoinFailureDetails):
+                        attempts.append(details)
+            if raknet_connection_timeout_ms is not None:
+                options["raknet_connection_timeout_ms"] = raknet_connection_timeout_ms
+            return await cls.connect_raknet(
+                target.host, target.port, identity, protocol, timeout, _address=target.authority, **options,
+            )
+        except Exception as error:
+            if target.scheme is None:
+                details = getattr(error, "join_failure", None)
+                if isinstance(details, JoinFailureDetails):
+                    attempts.append(details)
+                if attempts:
+                    error.__dict__["join_attempts"] = tuple(attempts)
+            raise
 
     @classmethod
     async def connect_nethernet(
@@ -463,6 +477,7 @@ class JoinSession:
                     transport, identity, address, protocol, timeline, clock,
                     _online_join=_online_join, _supplied=_supplied, **join_options,
                 )
+                session._transport_name = _candidate_transport
             if _online_join is not None:
                 _online_join.take_transport()
             return session

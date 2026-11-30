@@ -55,9 +55,13 @@ def _connection_unavailable(error: BaseException) -> bool:
 
     if isinstance(error, (aiohttp.ServerDisconnectedError, TimeoutError)):
         return True
+    if isinstance(error, (aiohttp.ClientConnectorCertificateError, ssl.SSLCertVerificationError)):
+        return False
     if isinstance(error, aiohttp.ClientConnectorSSLError):
-        # OpenSSL reports this when the listener answers a TLS hello in plaintext.
-        return getattr(error.os_error, "reason", None) == "WRONG_VERSION_NUMBER"
+        return getattr(error.os_error, "reason", None) in (
+            "WRONG_VERSION_NUMBER", "SSLV3_ALERT_HANDSHAKE_FAILURE", "TLSV1_ALERT_PROTOCOL_VERSION",
+            "UNSUPPORTED_PROTOCOL", "NO_SHARED_CIPHER",
+        )
     if isinstance(error, aiohttp.ClientSSLError):
         return False
     if isinstance(error, aiohttp.ClientConnectorError):

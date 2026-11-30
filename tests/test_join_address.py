@@ -357,7 +357,7 @@ class JoinAddressTests(unittest.IsolatedAsyncioTestCase):
                     raknet.assert_not_awaited()
         await bot.close()
 
-    async def test_tls_handshake_alert_stops_before_offer_or_other_transport(self):
+    async def test_explicit_tls_handshake_alert_stops_before_post_or_other_transport(self):
         bot = Bot("Knight")
         self.addAsyncCleanup(bot.close)
         with TemporaryDirectory() as directory, socket.create_server(("127.0.0.1", 0)) as listener:
@@ -378,23 +378,26 @@ class JoinAddressTests(unittest.IsolatedAsyncioTestCase):
                     return rejected.exception.reason
 
             server = asyncio.create_task(asyncio.to_thread(serve))
+            connection = self._mock_connection()
             try:
                 with (
-                    patch("endpilot.transport.nethernet._check_signaling_endpoint", wraps=_check_signaling_endpoint) as probe,
-                    patch("endpilot.transport.nethernet.connect_http") as offer,
+                    patch("endpilot.transport._nethernet_http._make_http_session", return_value=connection),
+                    patch("endpilot.transport.nethernet.PlayerSigner", return_value=Mock(sign=str)),
                     patch("endpilot.transport.raknet.connect") as raknet,
-                    self.assertRaises(ClientConnectorSSLError) as caught,
+                    self.assertRaises(ConnectionFailed) as caught,
                 ):
-                    await bot.join_address(authority, timeout=2)
-                error = caught.exception
+                    await bot.join_address(f"https://{authority}", timeout=2)
+                self.assertIs(caught.exception.error, SessionError.NO_SIGNALING_CHANNEL)
+                error = caught.exception.__cause__
+                self.assertIsInstance(error, ClientConnectorSSLError)
                 self.assertIs(error.os_error, error.__cause__)
                 self.assertEqual(error.os_error.reason, "SSLV3_ALERT_HANDSHAKE_FAILURE")
                 self.assertEqual(error.join_failure, JoinFailureDetails(
                     "nethernet_https", "signaling_discovery", "tls_handshake", "openssl_reason",
                     "SSLV3_ALERT_HANDSHAKE_FAILURE",
                 ))
-                probe.assert_awaited_once_with(f"https://{authority}")
-                offer.assert_not_awaited()
+                self.assertIs(caught.exception.join_failure, error.join_failure)
+                connection._session.accept_answer.assert_not_awaited()
                 raknet.assert_not_awaited()
             finally:
                 server_result = await server
