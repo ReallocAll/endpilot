@@ -441,10 +441,11 @@ On a seam between carpet and grass path, the highest support under the feet
 determines the walking height. The route needs observed clearance in both block
 layers. Block interaction still uses an ordinary full-height stance and checks
 the ray from the actual eye position after settling.
-Elevation changes require server landing evidence before continuing. A ladder
-descent waits for a grounded server correction at the ladder foot before
-stepping off. Use `reached` and the final match to choose a click, then observe
-the server effect separately.
+Elevation changes require landing evidence before continuing. A ladder ascent
+can settle an observed short fall onto a verified dry stone deck, then continue
+on that deck. A ladder descent waits for a grounded server correction at the
+ladder foot before stepping off. Use `reached` and the final match to choose a
+click, then observe the server effect separately.
 
 With standard Survival movement, navigation can cross a straight lane of
 three contiguous dry lower smooth-stone slabs between observed dry stone banks.

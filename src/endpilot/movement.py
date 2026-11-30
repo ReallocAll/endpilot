@@ -1365,7 +1365,8 @@ class Movement:
                           ] | None = None,
                           walk_height: Callable[[float, float], float] | None = None,
                           manual_input: bool = False, control_update: _ManualControlUpdate | None = None,
-                          track_stationary_jump: bool = False, _flight_toggle: bool = False):
+                          track_stationary_jump: bool = False, _flight_toggle: bool = False,
+                          predict_grounded: bool = False):
         """Submit one predicted frame; only a later server observation proves acceptance."""
         self._require_input()
         sneaking, sprint_key, release_sprint = self._sneaking, self._sprint_key, self._sprint_release_pending
@@ -1451,7 +1452,7 @@ class Movement:
             sprint_changed = sprinting != self._sprinting
             step = (0.09 if supplied is None else supplied.distance) * scale * (1.3 if sprinting else 1.0)
             if move_vector is not None:
-                grounded = self._observed_ground is not False and jump_floor is None
+                grounded = (self._observed_ground is not False or predict_grounded) and jump_floor is None
                 step = _manual_acceleration(self._movement_speed, grounded, sprinting) * scale
             dx, dz = _horizontal_delta(strafe, direction, y_rad, step, scale)
             if move_vector is not None:
@@ -3474,6 +3475,7 @@ class Movement:
         release_sneak = False
         release_walk_height = None
         release_narrow_corridor = None
+        ladder_deck = None
         use_ground_velocity = not legacy and self._observed_ground is not False
         rolling = False
         corner_corridor = last_cruise_corridor = recenter_corridor = None
@@ -3602,6 +3604,8 @@ class Movement:
             return dry_cruise_stance
 
         def cruise_has_footing(level):
+            if ladder_deck is not None and level == ladder_deck[0] and ladder_has_footing(self._input_position):
+                return True
             if self._observed_ground is not None:
                 return self._observed_ground
             # A centered teleport can leave grounding unreported on stock BDS.
@@ -3693,6 +3697,18 @@ class Movement:
         def carpet_leg(source, destination):
             return (graph.carpet_walking and source[1] == destination[1]
                     and (blocks._walking_carpet(source) or blocks._walking_carpet(destination)))
+
+        def ladder_has_footing(position):
+            if (ladder_deck is None or position is None or self._teleport_pending is not None
+                    or self._jump_floor_y is not None):
+                return False
+            level, deck, descent, generation = ladder_deck
+            x, y, z = position
+            footprint = _walking_footprint(level, x, z)
+            return (self._server_grounding is descent and self.position is descent[2]
+                    and self._observed_ground is False and self._pose_generation == generation
+                    and abs(y - (level + 1.62)) <= .001 and self._standard_ground_motion(blocks)
+                    and footprint.issubset(deck) and all(map(dry_cruise_stance, footprint)))
 
         def walked_flat_to(source, observed, *, mixed_surfaces=False):
             if (observed is None or flat_walk_origin is None or source == plan.nodes[0]
@@ -3857,7 +3873,9 @@ class Movement:
             return timeout.expired() or (deadline is not None and loop.time() >= deadline)
 
         visibility_budget = _VisibilityScanBudget(rules.max_expansions, expired)
-        visibility_standing = self._navigation_visibility_standing
+
+        def visibility_standing():
+            return ladder_has_footing(self._input_position) or self._navigation_visibility_standing()
 
         def search_rules():
             return (replace(rules, max_digs=rules.max_digs - digs, max_placements=rules.max_placements - placements)
@@ -3914,7 +3932,8 @@ class Movement:
             cell = self._foot_cell(position)
             on_carpet = graph.carpet_walking and blocks._walking_carpet(cell)
             if (not graph.in_bounds(cell)
-                    or not self._navigation_start_is_standing(blocks, cell, grass_path_walking, carpet=on_carpet)
+                    or not (ladder_has_footing(position)
+                            or self._navigation_start_is_standing(blocks, cell, grass_path_walking, carpet=on_carpet))
                     or not at_center(cell, position[0], position[2])
                     or horizontal_speed() >= _REST_SPEED
                     or self._teleport_pending is not None):
@@ -3970,6 +3989,16 @@ class Movement:
                     except _StraightWalkUnsafe:
                         neutral = None
                         await self._send_input(False)
+                elif ladder_deck is not None and self._observed_ground is not True:
+                    if neutral is not None and not sneak_changed and ladder_has_footing(self._input_position):
+                        try:
+                            await self._send_input(False, move_vector=neutral, predict_grounded=True,
+                                                   validate_step=partial(check_cruise_step, corridor=ladder_deck[1]))
+                        except _StraightWalkUnsafe:
+                            neutral = None
+                            await self._send_input(False)
+                    else:
+                        await self._send_input(False, sneak_changed=sneak_changed and frame == 0)
                 elif neutral is not None and not sneak_changed:
                     validate = None
                     if release_walk_height is not None:
@@ -4514,7 +4543,7 @@ class Movement:
                 self._observe_travel_position = None
 
         async def climb_ladder(source, landing):
-            nonlocal remaining, submitted, release_input, accepted_level, use_ground_velocity
+            nonlocal remaining, submitted, release_input, accepted_level, use_ground_velocity, ladder_deck
             sx, sy, sz = source
             lx, ly, lz = landing
             dx, dz = (lx - sx) // _LADDER_STRIDE, (lz - sz) // _LADDER_STRIDE
@@ -4646,11 +4675,21 @@ class Movement:
                     elif not in_travel(predicted):
                         return abandon("unreachable", "position_changed")
 
-                    if (grounded_at is not None and self._observed_ground is True
-                            and on_deck(self.position) and on_deck(predicted)):
+                    observed_landing = (grounded_at is not None and self._observed_ground is True
+                                        and on_deck(self.position) and on_deck(predicted))
+                    projected_landing = (fall_sample is not None and self._server_grounding is fall_sample
+                                         and self.position is fall_sample[2] and self._observed_ground is False
+                                         and crest_tick is not None and y == top_eye and over_deck(predicted))
+                    if observed_landing or projected_landing:
                         if settled_at is None:
                             settled_at, settled_frames = self.position, 0
                         if settled_frames >= _LADDER_SETTLE_FRAMES and horizontal_speed() < _REST_SPEED:
+                            if projected_landing:
+                                # Keep the server's correction intact. Only this
+                                # action can walk on the verified collision plane.
+                                cells = tuple((x, ly, z) for x, z in deck)
+                                ladder_deck = (ly, cells, fall_sample, self._pose_generation)
+                                self._pending_landing = None
                             accepted_level = ly
                             release_input = False
                             use_ground_velocity = True
@@ -5574,8 +5613,13 @@ class Movement:
                         current = self._foot_cell(self._input_position)
                         current_y = current[1]
                         carpet_overlap = self._carpet_overlap(graph, current) if not route or anchor == route[0] else None
+                        if self._observed_ground is True:
+                            ladder_deck = None
+                        deck_walk = ladder_has_footing(self._input_position)
                         # Position-only updates cannot turn an airborne correction into a stance.
-                        if route and carpet_leg(anchor, route[0]):
+                        if deck_walk:
+                            standing = True
+                        elif route and carpet_leg(anchor, route[0]):
                             try:
                                 floor_y = carpet_height(carpet_overlap or (anchor, route[0]), x, z)
                             except _StraightWalkUnsafe:
@@ -5599,7 +5643,7 @@ class Movement:
                                 return abandon("unknown", "edge_unavailable")
                             continue
                         if not standing or not graph.in_bounds(current):
-                            return abandon("unreachable", "position_changed")
+                            return abandon("unknown" if ladder_deck is not None else "unreachable", "position_changed")
                         if self._teleport_pending is not None or resuming:
                             accepted_level = current_y
                             use_ground_velocity |= current_y > start[1]
@@ -5850,7 +5894,7 @@ class Movement:
                                 continue
                             extra = cruise_target(anchor, route)
 
-                        sprint_strip = sprint_runout(anchor, route, extra)
+                        sprint_strip = None if deck_walk else sprint_runout(anchor, route, extra)
                         if sprint_start is not None and sprint_strip is None:
                             result = await brake_sprint()
                             if result is not None:
@@ -5880,6 +5924,8 @@ class Movement:
                         else:
                             transition = None
                         if transition is not None:
+                            if deck_walk:
+                                return abandon("unknown", "edge_unavailable")
                             if transition is cross_lower_slab_lane:
                                 result = await transition(anchor, route[0], follow=tuple(islice(route, 1, 3)))
                             elif transition is descend:
@@ -5951,7 +5997,11 @@ class Movement:
                             rolling |= extra is not None
                             validate = corridor = None
                             chained_proposal = None
-                            if door_entry or door_exit:
+                            if deck_walk:
+                                corridor = ladder_deck[1]
+                                validate = partial(check_cruise_step, corridor=corridor)
+                                walk_args["predict_grounded"] = True
+                            elif door_entry or door_exit:
                                 validate = lambda a, b: check_door_step(a, b, anchor, route[0])
                             elif wide_corner or turning or corner_corridor is not None:
                                 corridor = corner if wide_corner or turning else corner_corridor
@@ -5995,6 +6045,8 @@ class Movement:
                             try:
                                 await send_input(False, move_vector=directions, **walk_args, validate_step=validate)
                             except _StraightWalkUnsafe:
+                                if deck_walk:
+                                    return abandon("unknown", "edge_unavailable")
                                 if wide_corner:
                                     skipped_corner = (anchor, route[0])
                                     continue
