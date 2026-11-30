@@ -1,7 +1,7 @@
 """Known-flat-ground route selection and input release behavior."""
 import asyncio
 from contextlib import contextmanager
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from fractions import Fraction
 from itertools import pairwise
 import math
@@ -29,10 +29,11 @@ from endpilot.inventory import Inventory
 from endpilot.movement import Movement, _NavigationEditResources, _walking_segment_cells
 from endpilot.navigation import _StandingGraph
 from endpilot.player_state import PlayerState
-from endpilot.protocol import Protocol, RawPacket
+from endpilot.protocol import Protocol, RawPacket, read_batch
 from endpilot.stair_motion import tread_footing
 from endpilot.trading import Trading
 from test_block_state_lookup import state as vanilla_state_tag
+from test_join import _spawn_transport
 from test_scheduled_input import ManualClock
 from test_subchunks import signed_varint
 
@@ -3246,7 +3247,10 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
         goal = FootGoal((4, 100, 3))
         rules = NavigationRules(7, 0)
-        for mode in ("reset", "delayed", "persistent", "unmarked", "stale", "blocked", "missing"):
+        modes = ("reset", "delayed", "persistent", "unmarked", "stale", "blocked", "missing")
+        if not lowered:
+            modes += ("preceding_walk_reset",)
+        for mode in modes:
             with self.subTest(mode=mode):
                 self.set_block((4, 99, 0), floor)
                 self.set_block((4, 99, 0), self.AIR, layer=1)
@@ -3262,7 +3266,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     tick = int(frame.client_tick)
                     if started is None and frame.pos.z > .55 and frame.pos_delta.x > .02:
                         started = len(self.stream.sent)
-                        delay = {"stale": 4, "delayed": 2}.get(mode, 0)
+                        delay = {"stale": 4, "delayed": 2, "preceding_walk_reset": 2}.get(mode, 0)
                         update(.13, max(0, tick - delay),
                                [] if mode == "unmarked" else [sprint])
                         if mode == "blocked":
@@ -3272,14 +3276,15 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     elif (started is not None and not releases
                           and max(abs(frame.move.x), abs(frame.move.y)) == 0):
                         releases.append(len(self.stream.sent))
-                        if mode in ("reset", "delayed"):
-                            update(.10, tick, [])
+                        if mode in ("reset", "delayed", "preceding_walk_reset"):
+                            reset_tick = tick - 1 if mode == "preceding_walk_reset" else tick
+                            update(.10, reset_tick, [])
 
                 self.stream.on_send = report
                 result = await self.bot.navigate(goal, ticks=160, rules=rules)
                 self.assertIsNotNone(started)
                 after = self.stream.sent[started:]
-                if mode in ("reset", "delayed"):
+                if mode in ("reset", "delayed", "preceding_walk_reset"):
                     self.assertEqual(result.status, "reached")
                     self.assertEqual(releases, [started + 1])
                     self.assertTrue(any(max(abs(p.move.x), abs(p.move.y)) > .01 for p in after[1:]))
@@ -3368,6 +3373,40 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         attr = b.AttributeData(name="minecraft:movement", current_value=value, default_value=.1, modifiers=modifiers)
         packet = b.UpdateAttributesPacket(runtime_id=1, tick=tick, attribute_data=[attr])
         self.movement._on_packet(self.stream.protocol.encode(packet))
+
+    async def test_navigation_owned_sprint_releases_when_its_first_send_is_cancelled(self):
+        goal = self.prepare_sprint_route()
+        self.set_position(.5, .5, on_ground=True)
+        self.report_sprint_speed(0, .10)
+        send = self.stream.send
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        entered = asyncio.Event()
+        accepted = []
+
+        async def gate(frame, *, _before_send=None):
+            self.assertTrue(self.movement._action_lock.locked())
+            await send(frame, _before_send=_before_send)
+            if flags.START_SPRINTING in frame.input_data:
+                accepted.append(frame)
+                entered.set()
+                await asyncio.Future()
+
+        with patch.object(self.stream, "send", gate):
+            task = asyncio.create_task(self.bot.navigate(goal, rules=NavigationRules(allow_sprinting=True)))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(asyncio.shield(task), 1)
+            finally:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(len(accepted), 1)
+        tail = self.stream.sent[self.stream.sent.index(accepted[0]) + 1:]
+        self.assertEqual([(frame.move.x, frame.move.y) for frame in tail], [(0., 0.), (0., 0.)])
+        self.assertIn(flags.STOP_SPRINTING, tail[0].input_data)
+        self.assertFalse(self.movement.state.sprint_key_down)
 
     async def test_navigation_recovers_each_sprint_only_after_a_canonical_walk_reset(self):
         goal = self.prepare_sprint_route()
@@ -7296,6 +7335,1336 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual([frame.pos_delta.y for frame in self.stream.sent[-2:]], [0, 0])
                 self.stream.sent.clear()
+
+    def test_parkour_touchdown_requires_descent_and_positive_observed_support(self):
+        from endpilot.movement import _parkour_top_support, _parkour_touchdown
+
+        goal = (10, 24, -4)
+        air = self.AIR
+        prismarine = lookup_vanilla_block_state(vanilla_state_tag("minecraft:prismarine_bricks", {}))[1]
+        for z in range(-5, -1):
+            for y in range(23, 28):
+                cell = (10, y, z)
+                self.set_block(cell, prismarine if cell == (10, 23, -4) else air)
+                self.set_block(cell, air, layer=1)
+
+        # The strict Sample trace has overlap before its center enters the pad.
+        start = (10.5, 24.121294, -2.969157)
+        landing = (10.5, 24.0, -3.204399)
+        self.assertIs(_parkour_top_support(self.blocks, goal, 10.5, -2.7), False)
+        self.assertIs(_parkour_top_support(self.blocks, goal, 10.5, start[2]), True)
+        self.assertEqual(_parkour_touchdown(self.blocks, goal, start, landing), landing)
+        self.assertIs(_parkour_touchdown(self.blocks, goal, landing, landing), False)
+        self.assertIs(_parkour_touchdown(self.blocks, goal, start, (10.5, 24.0, -2.69)), False)
+
+        self.set_block((10, 25, -3), 0xFFFFFFFE)
+        self.assertIsNone(_parkour_touchdown(self.blocks, goal, start, landing))
+        self.set_block((10, 25, -3), self.STONE)
+        self.assertIs(_parkour_touchdown(self.blocks, goal, start, landing), False)
+
+    def test_parkour_goal_stop_distinguishes_contact_from_strict_arrival(self):
+        from endpilot.movement import _parkour_goal_stop, _parkour_top_support
+
+        goal = (60, 15, 0)
+        diorite = lookup_vanilla_block_state(vanilla_state_tag("minecraft:diorite", {}))[1]
+        pads = {(57, 14, -1), (60, 14, 0), (61, 14, 0)}
+        for x in range(57, 63):
+            for y in range(14, 19):
+                for z in range(-2, 2):
+                    cell = (x, y, z)
+                    self.set_block(cell, diorite if cell in pads else self.AIR)
+                    self.set_block(cell, self.AIR, layer=1)
+
+        # The second Tower launch still overlaps the intermediate pad.
+        middle = (57, 15, -1)
+        self.assertIs(_parkour_top_support(self.blocks, middle, 57.956312, -.379277), True)
+        self.assertIs(_parkour_top_support(self.blocks, middle, 58.30, -.379277), False)
+
+        # A real touchdown can still end outside the goal after releasing forward.
+        contact = (60.644833, 15.0, .584606)
+        braked = (60.121471, 15.000010, .383235)
+        overshot = (61.390579, 15.000010, .745956)
+        self.assertIs(_parkour_goal_stop(self.blocks, goal, contact, (.128186, 0., 0.)), False)
+        self.assertIs(_parkour_goal_stop(self.blocks, goal, braked, (0., 0., 0.)), True)
+        self.assertIs(_parkour_top_support(self.blocks, (61, 15, 0), overshot[0], overshot[2]), True)
+        self.assertIs(_parkour_goal_stop(self.blocks, goal, overshot, (0., 0., 0.)), False)
+
+    def test_parkour_chain_plans_to_final_goal_from_observed_geometry(self):
+        source = (53, 15, -2)
+        goal = FootGoal((60, 15, 0))
+        self.blocks._player_game_type = "ADVENTURE"
+        self.movement._gap_jump_allowed = lambda: True
+        self.movement._navigation_hunger = lambda: 20.
+        self.set_position(53.5, -1.5, y=16.62, on_ground=True)
+        self.report_sprint_speed(0, .10)
+        diorite = lookup_vanilla_block_state(vanilla_state_tag("minecraft:diorite", {}))[1]
+        floors = {(53, 14, -2), (53, 14, -3), (54, 14, -2), (54, 14, -3), (57, 14, -1), (60, 14, 0)}
+        for x in range(51, 63):
+            for y in range(14, 20):
+                for z in range(-4, 3):
+                    cell = (x, y, z)
+                    self.set_block(cell, diorite if cell in floors else self.AIR)
+                    self.set_block(cell, self.AIR, layer=1)
+
+        rules = NavigationRules(allow_sprinting=True, allow_parkour=True, vertical_radius=2)
+        self.assertNotEqual(self.bot.plan_navigation(goal).status, "found")
+        plan = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((plan.status, plan.nodes, plan.edits), ("found", (source, goal.position), ()))
+        column = XZGoal((goal.position[0], goal.position[2]))
+        self.assertEqual(self.bot.plan_navigation(column, rules=rules).nodes, (source, goal.position))
+
+        oak = lookup_vanilla_block_state(vanilla_state_tag("minecraft:oak_planks", {}))[1]
+        self.set_block((57, 14, -1), oak)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).nodes, (source, goal.position))
+        ice = lookup_vanilla_block_state(vanilla_state_tag("minecraft:ice", {}))[1]
+        for cell, bad in (((57, 14, -1), self.AIR), ((57, 14, -1), ice), ((56, 17, -1), self.STONE),
+                          ((56, 17, -1), 0xFFFFFFFE)):
+            self.set_block(cell, bad)
+            self.assertNotEqual(self.bot.plan_navigation(goal, rules=rules).status, "found")
+            self.set_block(cell, diorite if cell in floors else self.AIR)
+        self.assertEqual(self.stream.sent, [])
+
+    def test_parkour_chain_can_cross_air_next_to_overlapping_support(self):
+        source = (0, 24, 0)
+        middle = (-4, 24, -1)
+        goal = FootGoal((-7, 24, -2))
+        self.blocks._player_game_type = "ADVENTURE"
+        self.movement._gap_jump_allowed = lambda: True
+        self.movement._navigation_hunger = lambda: 20.
+        self.set_position(.5, .5, y=25.62, on_ground=True)
+        self.report_sprint_speed(0, .10)
+        floors = {(-8, -2), (-7, -2), (-5, -1), (-4, -1)}
+        floors.update((x, 0) for x in range(-5, 1))
+        floors.update((x, 1) for x in range(-5, 3))
+        for x in range(-10, 5):
+            for y in range(23, 29):
+                for z in range(-5, 4):
+                    cell = (x, y, z)
+                    self.set_block(cell, self.STONE if y == 23 and (x, z) in floors else self.AIR)
+                    self.set_block(cell, self.AIR, layer=1)
+
+        rules = NavigationRules(allow_sprinting=True, allow_parkour=True, vertical_radius=2)
+        plan = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((plan.status, plan.nodes), ("found", (source, goal.position)))
+        graph = self.movement._navigation_graph(self.blocks, source, rules)
+        self.assertEqual(graph.parkour_chains(source, destination=goal.position)[goal.position].middle, middle)
+        self.assertNotEqual(self.bot.plan_navigation(goal).status, "found")
+        self.set_block((-4, 26, -1), self.STONE)
+        self.assertNotEqual(self.bot.plan_navigation(goal, rules=rules).nodes, (source, goal.position))
+
+    def prepare_parkour_chain_with_walkoff(self):
+        _, rules = self.prepare_parkour_chain()
+        source = (53, 15, -2)
+        landing = (60, 15, -2)
+        destination = (61, 15, -2)
+        self.set_position(53.5, -1.5, y=16.62, on_ground=True)
+        stone = lookup_vanilla_block_state(vanilla_state_tag("minecraft:stone_bricks", {}))[1]
+        floors = {(53, 14, -2), (53, 14, -3), (54, 14, -2), (54, 14, -3),
+                  (57, 14, -2), (60, 14, -2), (61, 14, -2)}
+        for x in range(51, 64):
+            for y in range(14, 20):
+                for z in range(-5, 4):
+                    cell = (x, y, z)
+                    self.set_block(cell, stone if cell in floors else self.AIR)
+                    self.set_block(cell, self.AIR, layer=1)
+        return AllGoal((FootGoal(destination), YGoal(15))), rules, (source, landing, destination)
+
+    async def test_parkour_chain_crosses_straight_pads_and_walks_to_composed_goal(self):
+        goal, rules, expected = self.prepare_parkour_chain_with_walkoff()
+        plan = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((plan.status, plan.nodes), ("found", expected))
+        destination = expected[-1]
+
+        corrected = False
+        upgrades = self.binding.PlayerAuthInputPacket.InputData
+
+        def report_speed():
+            nonlocal corrected
+            frame = self.stream.sent[-1]
+            if len(self.stream.sent) == 2:
+                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+            elif upgrades.STOP_SPRINTING in frame.input_data:
+                self.report_sprint_speed(frame.client_tick, .10)
+            if not corrected and frame.pos.y > 17.62 and frame.pos_delta.y > 0:
+                delta = frame.pos_delta
+                self.correct_position(frame.pos.x, frame.pos.y, frame.pos.z, on_ground=False,
+                                      tick=frame.client_tick, delta=(delta.x * .91, (delta.y - .08) * .98,
+                                                                     delta.z * .91))
+                corrected = True
+
+        self.stream.on_send = report_speed
+        result = await self.bot.navigate(goal, rules=rules, ticks=120, timeout=8)
+        self.assertTrue(corrected)
+        self.assertEqual((result.status, result.stand_position), ("reached", destination))
+        self.assertEqual(len(self.jump_input()), 2)
+        final = self.stream.sent[-1].pos
+        self.assertLessEqual(math.hypot(final.x - 61.5, final.z + 1.5), .12)
+
+    async def check_parkour_interrupted_walkoff(self, *, stop=False, interrupt_release=False):
+        goal, rules, _ = self.prepare_parkour_chain_with_walkoff()
+        send = self.stream.send
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        entered, releasing = asyncio.Event(), asyncio.Event()
+        finished_chain = False
+        drive_count = 0
+        releases = []
+
+        def observe(event):
+            nonlocal finished_chain
+            if event.kind == "transition_completed":
+                finished_chain = True
+
+        async def gate(frame, *, _before_send=None):
+            nonlocal drive_count
+            await send(frame, _before_send=_before_send)
+            if len(self.stream.sent) == 2:
+                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+            elif flags.STOP_SPRINTING in frame.input_data:
+                self.report_sprint_speed(frame.client_tick, .10)
+            if not finished_chain:
+                return
+            if entered.is_set():
+                self.assertEqual((frame.move.x, frame.move.y), (0., 0.))
+                self.assertTrue(self.movement._action_lock.locked())
+                releases.append(frame)
+                if interrupt_release:
+                    releasing.set()
+                    await asyncio.Future()
+                return
+            drive_count += 1
+            if drive_count == (2 if interrupt_release else 1):
+                self.assertGreater(max(abs(frame.pos_delta.x), abs(frame.pos_delta.z)), .01)
+                entered.set()
+                await asyncio.Future()
+
+        with patch.object(self.stream, "send", gate):
+            task = asyncio.create_task(self.bot.navigate(goal, rules=rules, ticks=120, timeout=8, on_event=observe))
+            try:
+                await asyncio.wait_for(entered.wait(), 4)
+                if stop:
+                    await asyncio.wait_for(self.bot.stop_moving(), 1)
+                    self.assertEqual(task.result().status, "stopped")
+                else:
+                    task.cancel()
+                    if interrupt_release:
+                        await asyncio.wait_for(releasing.wait(), 1)
+                        task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(asyncio.shield(task), 1)
+                self.assertTrue(finished_chain)
+                self.assertEqual(len(self.jump_input()), 2)
+                self.assertEqual(len(releases), 1 if interrupt_release else 2)
+                if interrupt_release:
+                    self.assertGreater(max(map(abs, self.movement.state.velocity)), .01)
+                    self.assertEqual(self.movement._unconfirmed_ground_release_tick, releases[0].client_tick)
+                else:
+                    self.assertIsNone(self.movement._unconfirmed_ground_release_tick)
+                self.assertFalse(self.movement._action_lock.locked())
+            finally:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_parkour_walkoff_releases_after_first_accepted_drive(self):
+        for stop in (False, True):
+            with self.subTest(stop=stop):
+                await self.check_parkour_interrupted_walkoff(stop=stop)
+                await self.asyncTearDown()
+                await self.asyncSetUp()
+
+    async def test_parkour_walkoff_requires_new_grounding_when_cleanup_is_interrupted(self):
+        await self.check_parkour_interrupted_walkoff(interrupt_release=True)
+
+    async def check_parkour_uncommitted_walkoff(self, *, sent, cleanup, grounded_during_cleanup=False):
+        goal, rules, _ = self.prepare_parkour_chain_with_walkoff()
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        send = self.stream.send
+        entered, releasing = asyncio.Event(), asyncio.Event()
+        finished_chain = False
+        drive = None
+        releases = []
+
+        def observe(event):
+            nonlocal finished_chain
+            if event.kind == "transition_completed":
+                finished_chain = True
+
+        async def gate(frame, *, _before_send=None):
+            nonlocal drive
+            if not finished_chain:
+                await send(frame, _before_send=_before_send)
+                if len(self.stream.sent) == 2:
+                    self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                elif flags.STOP_SPRINTING in frame.input_data:
+                    self.report_sprint_speed(frame.client_tick, .10)
+            elif drive is None:
+                drive = frame
+                self.assertGreater(max(abs(frame.move.x), abs(frame.move.y)), .01)
+                if sent:
+                    await send(frame, _before_send=_before_send)
+                entered.set()
+                await asyncio.Future()
+            else:
+                self.assertTrue(self.movement._action_lock.locked())
+                self.assertEqual((frame.move.x, frame.move.y), (0., 0.))
+                releases.append(frame)
+                if not cleanup:
+                    if grounded_during_cleanup:
+                        self.correct_position(*self.movement._input_position, on_ground=True, tick=drive.client_tick)
+                    releasing.set()
+                    await asyncio.Future()
+                await send(frame, _before_send=_before_send)
+
+        with patch.object(self.stream, "send", gate):
+            task = asyncio.create_task(self.bot.navigate(goal, rules=rules, ticks=120, timeout=8, on_event=observe))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                self.assertEqual(self.movement.state.velocity, (0., 0., 0.))
+                self.assertEqual(drive in self.stream.sent, sent)
+                task.cancel()
+                if sent and not cleanup:
+                    await asyncio.wait_for(releasing.wait(), 1)
+                    self.assertNotIn(releases[0], self.stream.sent)
+                    task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(asyncio.shield(task), 1)
+            finally:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        self.assertFalse(self.movement._action_lock.locked())
+        self.assertEqual(len(releases), (2 if cleanup else 1) if sent else 0)
+        pending = sent and not (cleanup or grounded_during_cleanup)
+        self.assertEqual(self.movement._unconfirmed_ground_release_tick, drive.client_tick if pending else None)
+        if pending:
+            pose = self.movement._input_position
+            count = len(self.stream.sent)
+            for ground, tick in ((True, drive.client_tick - 1), (False, drive.client_tick)):
+                self.correct_position(*pose, on_ground=ground, tick=tick)
+                result = await self.bot.navigate(goal, rules=rules, ticks=30, timeout=2)
+                self.assertEqual((result.status, result.frames, len(self.stream.sent)), ("unknown", 0, count))
+            self.correct_position(*pose, on_ground=True, tick=releases[0].client_tick)
+            self.assertIsNone(self.movement._unconfirmed_ground_release_tick)
+        result = await self.bot.navigate(goal, rules=rules, ticks=30, timeout=2)
+        self.assertEqual(result.status, "reached")
+
+    async def test_parkour_walkoff_zero_cached_speed_requires_fresh_grounding(self):
+        await self.check_parkour_uncommitted_walkoff(sent=True, cleanup=False)
+
+    async def test_parkour_walkoff_zero_cached_speed_reuses_completed_cleanup(self):
+        await self.check_parkour_uncommitted_walkoff(sent=True, cleanup=True)
+
+    async def test_parkour_walkoff_cancelled_before_submission_keeps_grounding(self):
+        await self.check_parkour_uncommitted_walkoff(sent=False, cleanup=True)
+
+    async def test_parkour_walkoff_accepts_current_grounding_during_interrupted_cleanup(self):
+        await self.check_parkour_uncommitted_walkoff(sent=True, cleanup=False, grounded_during_cleanup=True)
+
+    async def test_parkour_keeps_verified_route_when_terrain_edits_are_permitted(self):
+        goal, original = self.prepare_parkour_chain()
+        rules = replace(original, max_digs=1, dig_blocks=("minecraft:stone",), max_placements=1)
+        resources = _NavigationEditResources(lambda _: True, place_count=1)
+        plan = self.movement.plan_navigation(self.blocks, goal, rules, edit_resources=lambda *_: resources)
+        self.assertEqual((plan.status, plan.nodes, plan.edits),
+                         ("found", ((-12, 24, 3), goal.position), ()))
+        self.assertFalse(self.stream.sent)
+        flags = self.binding.PlayerAuthInputPacket.InputData
+
+        def feedback():
+            frame = self.stream.sent[-1]
+            if len(self.stream.sent) == 2:
+                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+            elif flags.STOP_SPRINTING in frame.input_data:
+                self.report_sprint_speed(frame.client_tick, .10)
+
+        self.stream.on_send = feedback
+        result = await self.bot.navigate(goal, rules=rules, ticks=120, timeout=8)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertEqual(len(self.jump_input()), 2)
+        self.assertFalse(any(flags.PERFORM_BLOCK_ACTIONS in frame.input_data for frame in self.stream.sent))
+
+    async def test_parkour_chains_continue_from_settled_relay_after_airborne_correction(self):
+        self.prepare_parkour_chain()
+        self.set_position(.5, .5, y=25.62, on_ground=True)
+        stone = lookup_vanilla_block_state(vanilla_state_tag("minecraft:stone_bricks", {}))[1]
+        floors = {(0, 0), (1, 0), (0, -1), (1, -1), (4, 1), (7, 2),
+                  (8, 2), (7, 1), (8, 1), (11, 3), (14, 4), (15, 4)}
+        for x in range(-3, 18):
+            for y in range(22, 30):
+                for z in range(-4, 8):
+                    cell = (x, y, z)
+                    self.set_block(cell, stone if y == 23 and (x, z) in floors else self.AIR)
+                    self.set_block(cell, self.AIR, layer=1)
+        rules = NavigationRules(search_radius=16, vertical_radius=2, allow_sprinting=True, allow_parkour=True)
+        goal = FootGoal((14, 24, 4))
+        plan = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((plan.status, plan.nodes), ("found", ((0, 24, 0), (7, 24, 1), goal.position)))
+
+        corrected = False
+        sprint_tick = None
+        flags = self.binding.PlayerAuthInputPacket.InputData
+
+        def feedback():
+            nonlocal corrected, sprint_tick
+            frame = self.stream.sent[-1]
+            if flags.START_SPRINTING in frame.input_data:
+                sprint_tick = frame.client_tick
+            if sprint_tick is not None and frame.client_tick == sprint_tick + 1:
+                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+            if flags.STOP_SPRINTING in frame.input_data:
+                self.report_sprint_speed(frame.client_tick, .10)
+            if not corrected and frame.pos.y > 26.62 and frame.pos_delta.y > 0:
+                delta = frame.pos_delta
+                self.correct_position(frame.pos.x, frame.pos.y, frame.pos.z, on_ground=False,
+                                      tick=frame.client_tick, delta=(delta.x * .91, (delta.y - .08) * .98,
+                                                                     delta.z * .91))
+                corrected = True
+
+        self.stream.on_send = feedback
+        result = await self.bot.navigate(goal, rules=rules, ticks=180, timeout=14)
+        self.assertTrue(corrected)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertEqual(len(self.jump_input()), 4)
+        final = self.stream.sent[-1].pos
+        self.assertLessEqual(math.hypot(final.x - 14.5, final.z - 4.5), .12)
+
+    async def test_parkour_chain_extends_second_forward_input_when_short_release_cannot_land(self):
+        self.prepare_parkour_chain()
+        self.set_position(.5, .5, y=25.62, on_ground=True)
+        stone = lookup_vanilla_block_state(vanilla_state_tag("minecraft:stone_bricks", {}))[1]
+        floors = {(0, 0), (1, 0), (0, -1), (1, -1), (4, 1), (8, 2)}
+        for x in range(-3, 12):
+            for y in range(22, 29):
+                for z in range(-4, 7):
+                    cell = (x, y, z)
+                    self.set_block(cell, stone if y == 23 and (x, z) in floors else self.AIR)
+                    self.set_block(cell, self.AIR, layer=1)
+        rules = NavigationRules(search_radius=10, vertical_radius=2, allow_sprinting=True, allow_parkour=True)
+        goal = FootGoal((8, 24, 2))
+        plan = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((plan.status, plan.nodes), ("found", ((0, 24, 0), goal.position)))
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        corrected = False
+
+        def feedback():
+            nonlocal corrected
+            frame = self.stream.sent[-1]
+            if len(self.stream.sent) == 2:
+                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+            elif flags.STOP_SPRINTING in frame.input_data:
+                self.report_sprint_speed(frame.client_tick, .10)
+            if (not corrected and flags.JUMP_RELEASED_RAW in frame.input_data
+                    and len(self.jump_input()) == 2):
+                delta = frame.pos_delta
+                self.correct_position(frame.pos.x + .035, frame.pos.y, frame.pos.z - .03, on_ground=False,
+                                      tick=frame.client_tick, delta=(delta.x * .91, (delta.y - .08) * .98,
+                                                                     delta.z * .91))
+                corrected = True
+
+        self.stream.on_send = feedback
+        result = await self.bot.navigate(goal, rules=rules, ticks=120, timeout=8)
+        self.assertTrue(corrected)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        first, second = self.jump_input()
+        self.assertLess(first.client_tick, second.client_tick)
+        after_takeoff = [frame for frame in self.stream.sent
+                         if second.client_tick < frame.client_tick <= second.client_tick + 2]
+        self.assertEqual([frame.move.y for frame in after_takeoff], [1., 1.])
+        final = self.stream.sent[-1].pos
+        self.assertLessEqual(math.hypot(final.x - 8.5, final.z - 2.5), .12)
+
+    def test_parkour_route_prices_a_descent_and_ascent_before_the_final_stance(self):
+        self.prepare_parkour_chain()
+        self.set_position(.5, .5, y=25.62, on_ground=True)
+        high = {(0, 23, 0), (1, 23, 0), (0, 23, -1), (1, 23, -1), (4, 23, 1), (7, 23, 2)}
+        low = {(x, 22, 2) for x in range(7)} | {(0, 22, 1)}
+        for x in range(-3, 12):
+            for y in range(21, 29):
+                for z in range(-4, 7):
+                    cell = (x, y, z)
+                    self.set_block(cell, self.STONE if cell in high | low else self.AIR)
+                    self.set_block(cell, self.AIR, layer=1)
+        goal = FootGoal((7, 24, 2))
+        ordinary = self.bot.plan_navigation(goal, rules=NavigationRules(vertical_radius=2))
+        self.assertEqual(ordinary.status, "found")
+        self.assertTrue(any(y == 23 for _, y, _ in ordinary.nodes))
+        rules = NavigationRules(allow_sprinting=True, allow_parkour=True, vertical_radius=2)
+        plan = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((plan.status, plan.nodes), ("found", ((0, 24, 0), goal.position)))
+
+    def test_parkour_chain_finish_selects_a_common_brake_for_different_carry(self):
+        from endpilot.movement import _parkour_chain_finish
+
+        middle = (57, 15, -1)
+        goal = (60, 15, 0)
+        diorite = lookup_vanilla_block_state(vanilla_state_tag("minecraft:diorite", {}))[1]
+        pads = {(57, 14, -1), (60, 14, 0)}
+        for x in range(56, 63):
+            for y in range(14, 19):
+                for z in range(-2, 2):
+                    cell = (x, y, z)
+                    self.set_block(cell, diorite if cell in pads else self.AIR)
+                    self.set_block(cell, self.AIR, layer=1)
+
+        first = (57.956314, 15., -.379277)
+        second = (57.676044, 15., -.450033)
+        def candidates(location):
+            return tuple((location, (.28027 * drag, 0., .07076 * drag)) for drag in (.546, .91))
+
+        yaw, brake = _parkour_chain_finish(self.blocks, middle, goal, candidates(first), first)
+        self.assertAlmostEqual(math.degrees(yaw), -70.9313, places=3)
+        self.assertEqual(brake, -1.)
+        self.assertEqual(_parkour_chain_finish(self.blocks, middle, goal, candidates(second), second)[1], 0.)
+        late = (58.370350, 15., -.345153)
+        self.assertIsNone(_parkour_chain_finish(self.blocks, middle, goal, candidates(first) + candidates(late), first))
+        self.assertIsNone(_parkour_chain_finish(self.blocks, middle, goal, ((first, (.75, 0., .19)),), first))
+
+    def prepare_parkour_chain(self):
+        self.blocks._player_game_type = "ADVENTURE"
+        self.movement._gap_jump_allowed = lambda: True
+        self.movement._navigation_hunger = lambda: 20.
+        self.set_position(-11.5, 3.5, y=25.62, on_ground=True)
+        self.report_sprint_speed(0, .10)
+        stone = lookup_vanilla_block_state(vanilla_state_tag("minecraft:diorite", {}))[1]
+        floors = {(-12, 23, 3), (-11, 23, 3), (-12, 23, 2), (-11, 23, 2),
+                  (-13, 23, -1), (-14, 23, -4)}
+        for x in range(-16, -9):
+            for y in range(23, 29):
+                for z in range(-6, 6):
+                    cell = (x, y, z)
+                    self.set_block(cell, stone if cell in floors else self.AIR)
+                    self.set_block(cell, self.AIR, layer=1)
+        return FootGoal((-14, 24, -4)), NavigationRules(allow_sprinting=True, allow_parkour=True, vertical_radius=2)
+
+    def test_parkour_chain_plans_with_ordinary_passage_permissions(self):
+        goal, _ = self.prepare_parkour_chain()
+        self.blocks._player_game_type = "SURVIVAL"
+        gate = (-12, 24, 4)
+        closed = vanilla_block_state_from_properties(
+            "minecraft:fence_gate", {"open_bit": False, "in_wall_bit": 0, "minecraft:cardinal_direction": "north"},
+            hashed=True,
+        ).runtime_id
+        for x in range(-14, -9):
+            for z in range(4, 8):
+                for y in range(23, 29):
+                    cell = x, y, z
+                    self.set_block(cell, self.STONE if y == 23 and x == -12 and z <= 6 else self.AIR)
+                    self.set_block(cell, self.AIR, layer=1)
+        self.set_block(gate, closed)
+        self.set_position(-11.5, 5.5, y=25.62, on_ground=True)
+        options = dict(allow_sprinting=True, allow_parkour=True, vertical_radius=2, search_radius=12)
+
+        blocked = self.bot.plan_navigation(goal, rules=NavigationRules(**options))
+        self.assertNotEqual(blocked.status, "found")
+        plan = self.bot.plan_navigation(goal, rules=NavigationRules(**options, open_passages=(gate,)))
+        self.assertEqual((plan.status, plan.nodes), ("found", ((-12, 24, 5), gate, goal.position)))
+        self.assertEqual(tuple(p.position for p in plan.passages), (gate,))
+        self.assertEqual(self.blocks.observed_block(gate).runtime_id, closed)
+        self.assertFalse(self.stream.sent)
+
+    def test_parkour_and_pressure_passage_compete_in_the_same_zero_edit_search(self):
+        goal, _ = self.prepare_parkour_chain()
+        self.blocks._player_game_type = "SURVIVAL"
+        source, middle = (-12, 24, 3), (-13, 24, -1)
+        plate, door = (-10, 24, 4), (-9, 24, 4)
+        inactive = vanilla_block_state_from_properties(
+            "minecraft:spruce_pressure_plate", {"redstone_signal": 0}, hashed=True,
+        ).runtime_id
+        closed, upper = 1832207010, 2887513581
+        bypass = {(-11, 4), (-10, 4), (-9, 4), (-8, 4)}
+        bypass.update((-8, z) for z in range(-4, 5))
+        bypass.update((x, -4) for x in range(-14, -7))
+        for x, z in bypass:
+            self.set_block((x, 23, z), self.STONE)
+            self.set_block((x, 23, z), self.AIR, layer=1)
+            for y in range(24, 29):
+                self.set_block((x, y, z), self.AIR)
+                self.set_block((x, y, z), self.AIR, layer=1)
+        self.set_block(plate, inactive)
+        self.set_block(door, closed)
+        self.set_block((-9, 25, 4), upper)
+
+        options = dict(search_radius=12, vertical_radius=0, allow_sprinting=True,
+                       max_digs=1, dig_blocks=("minecraft:stone",))
+        both = NavigationRules(**options, allow_parkour=True, pressure_passages=((plate, door),))
+        pressure = NavigationRules(**options, pressure_passages=((plate, door),))
+        parkour = NavigationRules(**options, allow_parkour=True)
+        neither = NavigationRules(**options)
+
+        preferred = self.bot.plan_navigation(goal, rules=both)
+        self.assertEqual((preferred.status, preferred.nodes, preferred.edits, preferred.passages),
+                         ("found", (source, goal.position), (), ()))
+        self.assertEqual(self.bot.plan_navigation(goal, rules=parkour).nodes, preferred.nodes)
+        walking = self.bot.plan_navigation(goal, rules=pressure)
+        self.assertEqual((walking.status, walking.edits), ("found", ()))
+        self.assertEqual(tuple(p.position for p in walking.passages), (door,))
+        self.assertIn(plate, walking.nodes)
+        without_sprint = self.bot.plan_navigation(goal, rules=replace(both, allow_sprinting=False))
+        self.assertEqual((without_sprint.nodes, without_sprint.passages), (walking.nodes, walking.passages))
+        self.assertLess(preferred.cost, walking.cost)
+        self.assertNotEqual(self.bot.plan_navigation(goal, rules=neither).status, "found")
+
+        self.set_block((middle[0], middle[1] - 1, middle[2]), self.AIR)
+        alternative = self.bot.plan_navigation(goal, rules=both)
+        self.assertEqual((alternative.status, alternative.nodes, alternative.edits, alternative.passages),
+                         ("found", walking.nodes, (), walking.passages))
+        self.assertNotEqual(self.bot.plan_navigation(goal, rules=parkour).status, "found")
+        self.assertEqual(self.blocks.observed_block(plate).runtime_id, inactive)
+        self.assertEqual(self.blocks.observed_block(door).runtime_id, closed)
+        self.assertFalse(self.stream.sent)
+
+    def test_pressure_plate_is_not_a_verified_parkour_landing_with_or_without_authorization(self):
+        goal, rules = self.prepare_parkour_chain()
+        self.blocks._player_game_type = "SURVIVAL"
+        source, middle = (-12, 24, 3), (-13, 24, -1)
+        door = (-13, 24, -2)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).nodes, (source, goal.position))
+        inactive = vanilla_block_state_from_properties(
+            "minecraft:spruce_pressure_plate", {"redstone_signal": 0}, hashed=True,
+        ).runtime_id
+        for landing in (middle, goal.position):
+            with self.subTest(landing=landing):
+                self.set_block(landing, inactive)
+                for passages in ((), ((landing, door),)):
+                    with self.subTest(passages=passages):
+                        opted_in = replace(rules, pressure_passages=passages)
+                        graph = self.movement._navigation_graph(self.blocks, source, opted_in)
+                        self.assertNotIn(goal.position, graph.parkour_chains(source, destination=goal.position))
+                        self.assertNotEqual(self.bot.plan_navigation(goal, rules=opted_in).status, "found")
+                self.set_block(landing, self.AIR)
+        self.assertFalse(self.stream.sent)
+
+    async def test_parkour_chain_cancelled_second_submission_keeps_first_pending_landing(self):
+        goal, rules = self.prepare_parkour_chain()
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        send = self.stream.send
+        attempts = 0
+
+        async def cancel_second_launch(frame, *, _before_send=None):
+            nonlocal attempts
+            if flags.START_JUMPING in frame.input_data:
+                attempts += 1
+                if attempts == 2:
+                    raise asyncio.CancelledError
+            await send(frame, _before_send=_before_send)
+            if len(self.stream.sent) == 2:
+                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+
+        with patch.object(self.stream, "send", cancel_second_launch):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.bot.navigate(goal, rules=rules, ticks=120, timeout=8)
+        launches = [frame for frame in self.stream.sent if flags.START_JUMPING in frame.input_data]
+        self.assertEqual((attempts, len(launches)), (2, 1))
+        self.assertEqual(self.movement._pending_landing, (launches[0].client_tick, 24, frozenset({(-13, -1)})))
+        self.assertFalse(self.movement._action_lock.locked())
+        self.assertFalse(self.movement.state.sprint_key_down)
+        self.assertFalse(self.movement.state.sprinting)
+        self.assertEqual((self.stream.sent[-1].move.x, self.stream.sent[-1].move.y), (0., 0.))
+
+        # A fresh goal can accept the first platform after the server confirms grounding.
+        last_tick = self.stream.sent[-1].client_tick
+        self.correct_position(-12.5, 25.62, -.5, on_ground=True, tick=last_tick)
+        self.report_sprint_speed(last_tick, .10)
+        sent = len(self.stream.sent)
+        middle = FootGoal((-13, 24, -1))
+        replacement = await self.bot.navigate(middle, rules=rules, ticks=6, timeout=1)
+        self.assertEqual((replacement.status, replacement.stand_position), ("reached", middle.position))
+        self.assertIsNone(self.movement._pending_landing)
+        self.assertEqual(len(self.stream.sent), sent)
+
+    async def test_parkour_chain_revalidates_middle_before_sending_input(self):
+        goal, rules = self.prepare_parkour_chain()
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "found")
+
+        def obstruct_middle(plan):
+            self.assertEqual(plan.status, "found")
+            self.set_block((-13, 26, -1), self.STONE)
+
+        result = await self.bot.navigate(goal, rules=rules, ticks=120, timeout=8, on_plan=obstruct_middle)
+        self.assertEqual((result.status, result.frames, self.stream.sent), ("unknown", 0, []))
+        self.assertFalse(self.movement.state.sprint_key_down)
+
+    async def test_parkour_chain_stops_when_middle_support_is_lost_in_flight(self):
+        goal, rules = self.prepare_parkour_chain()
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        launches = []
+
+        def feedback():
+            frame = self.stream.sent[-1]
+            if len(self.stream.sent) == 2:
+                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+            if flags.START_JUMPING in frame.input_data:
+                launches.append(frame.client_tick)
+                self.set_block((-13, 23, -1), self.AIR)
+
+        self.stream.on_send = feedback
+        result = await self.bot.navigate(goal, rules=rules, ticks=120, timeout=8)
+        self.assertEqual((result.status, len(launches)), ("unknown", 1))
+        self.assertEqual(self.movement._pending_landing, (launches[0], 24, frozenset({(-13, -1)})))
+        self.assertFalse(self.movement.state.sprinting)
+        self.assertEqual((self.stream.sent[-1].move.x, self.stream.sent[-1].move.y), (0., 0.))
+
+    async def test_parkour_chain_unrebuildable_correction_releases_with_first_landing_pending(self):
+        goal, rules = self.prepare_parkour_chain()
+        flags = self.binding.PlayerAuthInputPacket.InputData
+
+        def feedback():
+            frame = self.stream.sent[-1]
+            if len(self.stream.sent) == 2:
+                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+            if flags.START_JUMPING in frame.input_data:
+                self.correct_position(frame.pos.x, frame.pos.y + 4, frame.pos.z,
+                                      on_ground=False, tick=frame.client_tick)
+
+        self.stream.on_send = feedback
+        result = await self.bot.navigate(goal, rules=rules, ticks=120, timeout=8)
+        self.assertEqual(result.status, "unknown")
+        launches = [frame for frame in self.stream.sent if flags.START_JUMPING in frame.input_data]
+        self.assertEqual(len(launches), 1)
+        self.assertEqual(self.movement._pending_landing, (launches[0].client_tick, 24, frozenset({(-13, -1)})))
+        self.assertEqual(self.stream.sent[-1].pos.y, self.movement.position[1])
+        self.assertAlmostEqual(self.stream.sent[-1].pos_delta.y, 0.)
+        self.assertFalse(self.movement.state.sprint_key_down)
+        self.assertFalse(self.movement.state.sprinting)
+
+    async def test_parkour_chain_late_actor_motion_invalidates_only_own_landing(self):
+        self.addCleanup(self.stream.subscribe_raw(self.movement._on_packet))
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        for runtime_id, expected in ((2, "reached"), (1, "unknown")):
+            with self.subTest(runtime_id=runtime_id):
+                goal, rules = self.prepare_parkour_chain()
+                self.stream.sent.clear()
+                launches = 0
+                injected = False
+
+                def feedback():
+                    nonlocal launches, injected
+                    frame = self.stream.sent[-1]
+                    if len(self.stream.sent) == 2:
+                        self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                    if flags.START_JUMPING in frame.input_data:
+                        launches += 1
+                    if (not injected and launches == 2 and self.movement._foot_cell(
+                            (frame.pos.x, frame.pos.y, frame.pos.z)) == goal.position
+                            and not any((frame.move.y, frame.pos_delta.x, frame.pos_delta.y, frame.pos_delta.z))):
+                        injected = True
+                        packet = self.binding.SetActorMotionPacket(
+                            runtime_id=runtime_id, motion=self.binding.Vec3(x=.1),
+                        )
+                        self.stream.observe(self.stream.protocol.encode(packet))
+
+                self.stream.on_send = feedback
+                result = await self.bot.navigate(goal, rules=rules, ticks=120, timeout=8)
+                self.assertEqual((result.status, launches, injected), (expected, 2, True))
+                self.assertFalse(self.movement.state.sprinting)
+                self.assertEqual((self.stream.sent[-1].move.x, self.stream.sent[-1].move.y), (0., 0.))
+                if runtime_id == 1:
+                    self.assertIsNotNone(self.movement._pending_landing)
+
+    async def test_parkour_chain_settled_contact_survives_an_earlier_airborne_correction(self):
+        goal, rules = self.prepare_parkour_chain()
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        launches = 0
+        corrected = False
+
+        def feedback():
+            nonlocal launches, corrected
+            frame = self.stream.sent[-1]
+            if len(self.stream.sent) == 2:
+                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+            elif flags.STOP_SPRINTING in frame.input_data:
+                self.report_sprint_speed(frame.client_tick, .10)
+            if flags.START_JUMPING in frame.input_data:
+                launches += 1
+            if launches == 1 and not corrected and frame.pos.y > 26.62 and frame.pos_delta.y > 0:
+                delta = frame.pos_delta
+                self.correct_position(frame.pos.x, frame.pos.y, frame.pos.z, on_ground=False,
+                                      tick=frame.client_tick, delta=(delta.x * .91, (delta.y - .08) * .98,
+                                                                     delta.z * .91))
+                corrected = True
+
+        self.stream.on_send = feedback
+        result = await self.bot.navigate(goal, rules=rules, ticks=120, timeout=8)
+        self.assertTrue(corrected)
+        self.assertEqual((result.status, result.stand_position, launches), ("reached", goal.position, 2))
+        final = self.stream.sent[-1].pos
+        self.assertLessEqual(math.hypot(final.x - goal.position[0] - .5, final.z - goal.position[2] - .5), .12)
+        self.assertIs(self.movement.state.on_ground, False)
+
+    async def test_parkour_chain_adds_a_grounded_frame_only_with_budget_for_the_second_jump(self):
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        for ticks, hold in ((120, True), (42, False)):
+            with self.subTest(ticks=ticks):
+                goal, rules = self.prepare_parkour_chain()
+                self.stream.sent.clear()
+
+                def feedback():
+                    frame = self.stream.sent[-1]
+                    if len(self.stream.sent) == 2:
+                        self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                    elif flags.STOP_SPRINTING in frame.input_data:
+                        self.report_sprint_speed(frame.client_tick, .10)
+
+                self.stream.on_send = feedback
+                result = await self.bot.navigate(goal, rules=rules, ticks=ticks, timeout=8)
+                self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                _, second = self.jump_input()
+                index = self.stream.sent.index(second)
+                before, after = self.stream.sent[index - 1], self.stream.sent[index + 1]
+                self.assertAlmostEqual(before.pos.y, 25.62, places=4)
+                self.assertEqual(bool(before.move.y), not hold)
+                self.assertEqual(bool(after.move.y), hold)
+                self.assertNotIn(flags.START_JUMPING, before.input_data)
+                final = self.stream.sent[-1].pos
+                self.assertLessEqual(math.hypot(final.x - goal.position[0] - .5, final.z - goal.position[2] - .5), .12)
+
+    async def test_parkour_chain_deadline_reserves_two_neutral_submissions(self):
+        goal, rules = self.prepare_parkour_chain()
+        send_input = self.movement._send_input
+        loop = asyncio.get_running_loop()
+        timeout = 8.
+        near_deadline = loop.time() + timeout - .075
+        guarded = False
+
+        async def run_near_deadline(*args, validate_step=None, **kwargs):
+            if len(self.stream.sent) == 1 and validate_step is not None:
+                valid = validate_step
+
+                def validate_step(origin, proposal):
+                    nonlocal guarded
+                    guarded = True
+                    with patch.object(loop, "time", return_value=near_deadline):
+                        valid(origin, proposal)
+
+            return await send_input(*args, validate_step=validate_step, **kwargs)
+
+        with patch.object(self.movement, "_send_input", run_near_deadline):
+            result = await self.bot.navigate(goal, rules=rules, ticks=120, timeout=timeout)
+        self.assertEqual((result.status, guarded), ("budget", True))
+        self.assertEqual([frame.move.y for frame in self.stream.sent], [1., 0., 0.])
+        self.assertFalse(self.movement._action_lock.locked())
+        self.assertFalse(self.movement.state.sprint_key_down)
+        self.assertFalse(self.movement.state.sprinting)
+
+    async def check_parkour_stalled_send(self, *, chain=True, block_release=False, cancel=False, transport_error=None):
+        if chain:
+            goal, rules = self.prepare_parkour_chain()
+        else:
+            goal = self.prepare_parkour_runway()
+            rules = NavigationRules(allow_sprinting=True, allow_parkour=True, vertical_radius=2)
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        send = self.stream.send
+        blocked_send = asyncio.Event()
+        gate = asyncio.Event()
+        timeout = 2.45
+        attempts, owners, cancelled, events = [], [], [], []
+
+        async def send_with_gate(frame, *, _before_send=None):
+            attempts.append(frame)
+            owners.append((asyncio.current_task(), self.movement._action_lock.locked()))
+            index = len(attempts)
+            if index == 2 or (index >= 3 and block_release):
+                blocked_send.set()
+                try:
+                    await gate.wait()
+                except asyncio.CancelledError:
+                    cancelled.append(index)
+                    if index == 2 and transport_error is not None:
+                        raise transport_error
+                    raise
+            await send(frame, _before_send=_before_send)
+
+        with patch.object(self.stream, "send", send_with_gate):
+            task = asyncio.create_task(self.bot.navigate(goal, rules=rules, ticks=120, timeout=timeout,
+                                                        on_event=events.append))
+            try:
+                await asyncio.wait_for(blocked_send.wait(), 1)
+                if cancel:
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(asyncio.shield(task), timeout + .75)
+                    self.assertEqual(events[-1].reason, "cancelled")
+                elif transport_error is not None:
+                    with self.assertRaises(TimeoutError) as raised:
+                        await asyncio.wait_for(asyncio.shield(task), timeout + .75)
+                    self.assertIs(raised.exception, transport_error)
+                    self.assertEqual(events[-1].reason, "error")
+                else:
+                    result = await asyncio.wait_for(asyncio.shield(task), timeout + .75)
+                    self.assertEqual((result.status, result.frames), ("budget", 1))
+                    self.assertIs(events[-1].result, result)
+
+                self.assertEqual(events[-1].kind, "finished")
+                self.assertEqual([frame.move.y for frame in attempts],
+                                 [1., 1., 0.] if block_release else [1., 1., 0., 0.])
+                self.assertIn(flags.START_SPRINTING, attempts[0].input_data)
+                self.assertIn(flags.STOP_SPRINTING, attempts[2].input_data)
+                self.assertTrue(all(owner is task and locked for owner, locked in owners))
+                self.assertEqual(cancelled, [2, 3] if block_release else [2])
+                expected = attempts[:1] if block_release else attempts[:1] + attempts[2:]
+                self.assertEqual(self.stream.sent, expected)
+                if not block_release:
+                    self.assertFalse(self.movement.state.sprint_key_down)
+                    self.assertFalse(self.movement.state.sprinting)
+                self.assertFalse(self.movement._action_lock.locked())
+                await asyncio.wait_for(self.movement._action_lock.acquire(), .25)
+                self.movement._action_lock.release()
+                gate.set()
+                await asyncio.sleep(.05)
+                self.assertEqual(self.stream.sent, expected)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+    async def test_parkour_chain_send_deadline_releases_two_frames_under_the_action_lock(self):
+        await self.check_parkour_stalled_send()
+
+    async def test_parkour_single_send_deadline_releases_two_frames_under_the_action_lock(self):
+        await self.check_parkour_stalled_send(chain=False)
+
+    async def test_parkour_chain_send_deadline_cancels_a_stalled_release(self):
+        await self.check_parkour_stalled_send(block_release=True)
+
+    async def test_parkour_chain_send_external_cancel_releases_two_frames_under_the_action_lock(self):
+        await self.check_parkour_stalled_send(cancel=True)
+
+    async def test_parkour_chain_send_external_cancel_survives_a_stalled_release(self):
+        await self.check_parkour_stalled_send(block_release=True, cancel=True)
+
+    async def test_parkour_chain_send_deadline_preserves_the_transport_timeout(self):
+        await self.check_parkour_stalled_send(transport_error=TimeoutError("transport timed out"))
+
+    async def check_parkour_transport_interruption(self, *, second_jump, accepted, interrupt):
+        await self.bot.close()
+        self.bot = Bot("ParkourTransport", protocol=2225)
+        transport = _spawn_transport(self.bot.protocol, 1)
+        await self.bot.join_transport(transport, server_address="127.0.0.1:19132", load_announced_terrain=False)
+        self.stream, self.movement, self.blocks = self.bot.packets, self.bot._movement, self.bot._blocks
+        self.blocks.hashed_runtime_ids = True
+        goal, rules = self.prepare_parkour_chain()
+
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        frame_id = self.binding.PlayerAuthInputPacket.ID
+        entered = asyncio.Event()
+        send = transport.send
+        attempts, received, released = [], [], []
+        action = None
+        launches = 0
+
+        async def gate(data):
+            nonlocal launches
+            frames = [self.bot.protocol.decode(raw) for raw in read_batch(data) if raw.packet_id == frame_id]
+            if not frames or asyncio.current_task() is not action:
+                await send(data)
+                return
+            frame, = frames
+            attempts.append(frame)
+            self.assertTrue(self.movement._action_lock.locked())
+            launches += flags.START_JUMPING in frame.input_data
+            block = (launches == 2 and flags.START_JUMPING in frame.input_data if second_jump
+                     else flags.START_SPRINTING in frame.input_data)
+            if block:
+                if accepted:
+                    await send(data)
+                    received.append(frame)
+                entered.set()
+                await asyncio.Future()
+            await send(data)
+            received.append(frame)
+            if entered.is_set():
+                released.append(frame)
+            elif len(attempts) == 2:
+                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+
+        with patch.object(transport, "send", gate):
+            # Default navigation may not drive or jump on the isolated route.
+            action = asyncio.current_task()
+            denied = await self.bot.navigate(goal, ticks=120, timeout=2.75)
+            self.assertNotEqual(denied.status, "reached")
+            self.assertFalse(attempts)
+            action = asyncio.create_task(self.bot.navigate(goal, rules=rules, ticks=120, timeout=2.75))
+            try:
+                await asyncio.wait_for(entered.wait(), 1.5)
+                uncertain = attempts[-1]
+                prior = self.movement._pending_landing
+                y_before_launch = self.movement._input_position[1]
+                if second_jump:
+                    self.assertEqual(prior[2], frozenset({(-13, -1)}))
+                if interrupt == "cancel":
+                    action.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(asyncio.shield(action), 1)
+                elif interrupt == "stop":
+                    await asyncio.wait_for(self.bot.stop_moving(), .75)
+                    result = action.result()
+                    self.assertEqual((result.status, result.stand_position), ("stopped", None))
+                else:
+                    result = await asyncio.wait_for(asyncio.shield(action), 3)
+                    self.assertEqual((result.status, result.stand_position), ("budget", None))
+                self.assertEqual(uncertain in received, accepted)
+                self.assertEqual(released, received[-2:])
+                self.assertEqual([(frame.move.x, frame.move.y) for frame in released], [(0., 0.)] * 2)
+                self.assertTrue(all(a.client_tick < b.client_tick for a, b in zip(attempts, attempts[1:])))
+                self.assertAlmostEqual(released[0].pos.y, y_before_launch, places=5)
+                self.assertIn(flags.STOP_SPRINTING, released[0].input_data)
+                if second_jump:
+                    self.assertIn(flags.JUMP_RELEASED_RAW, released[0].input_data)
+                    self.assertNotIn(flags.START_JUMPING, released[0].input_data)
+                    self.assertEqual(self.movement._pending_landing,
+                                     (uncertain.client_tick, 24, frozenset({(-14, -4)})))
+                else:
+                    self.assertIsNone(self.movement._pending_landing)
+                self.assertNotIn(flags.JUMP_RELEASED_RAW, released[1].input_data)
+                self.assertNotIn(flags.STOP_SPRINTING, released[1].input_data)
+                self.assertFalse(self.movement.state.sprint_key_down)
+                self.assertFalse(self.movement.state.sprinting)
+                self.assertFalse(self.movement._action_lock.locked())
+            finally:
+                if not action.done():
+                    action.cancel()
+                await asyncio.gather(action, return_exceptions=True)
+
+        if second_jump:
+            # An observed on-ground pose after the ambiguous frame resolves either outcome.
+            recovered = goal if accepted else FootGoal((-13, 24, -1))
+            x, y, z = recovered.position
+            last = released[-1].client_tick
+            self.correct_position(x + .5, y + 1.62, z + .5, on_ground=True, tick=last)
+            self.report_sprint_speed(last, .10)
+            result = await self.bot.navigate(recovered, rules=rules, ticks=6, timeout=1)
+            self.assertEqual((result.status, result.stand_position), ("reached", recovered.position))
+            self.assertIsNone(self.movement._pending_landing)
+
+    async def test_parkour_first_sprint_transport_releases_after_cancel_and_timeout(self):
+        for accepted in (False, True):
+            for interrupt in ("cancel", "timeout"):
+                with self.subTest(accepted=accepted, interrupt=interrupt):
+                    await self.check_parkour_transport_interruption(
+                        second_jump=False, accepted=accepted, interrupt=interrupt,
+                    )
+
+    async def test_parkour_second_launch_transport_releases_after_public_stop(self):
+        for accepted in (False, True):
+            with self.subTest(accepted=accepted):
+                await self.check_parkour_transport_interruption(
+                    second_jump=True, accepted=accepted, interrupt="stop",
+                )
+
+    async def test_parkour_accepted_second_launch_transport_releases_after_cancel_and_timeout(self):
+        for interrupt in ("cancel", "timeout"):
+            with self.subTest(interrupt=interrupt):
+                await self.check_parkour_transport_interruption(second_jump=True, accepted=True, interrupt=interrupt)
+
+    async def check_parkour_chain_release_deadline(self, phase, *, block_cleanup=False):
+        goal, rules = self.prepare_parkour_chain()
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        release_edges = (flags.STOP_SPRINTING, flags.JUMP_RELEASED_RAW)
+        clock = ManualClock()
+        loop = asyncio.get_running_loop()
+        start_time = loop.time()
+        send, sleep = self.stream.send, asyncio.sleep
+        blocked, gate = asyncio.Event(), asyncio.Event()
+        attempts, cancelled = [], []
+        launches = quiet_frames = 0
+        braked = False
+
+        async def hold(label):
+            blocked.set()
+            try:
+                await gate.wait()
+            except asyncio.CancelledError:
+                cancelled.append((label, clock.now_ns // 1_000_000))
+                raise
+
+        async def tick_sleep(delay):
+            if phase == "slot" and launches == 2 and not blocked.is_set():
+                await hold(phase)
+            clock.now_ns += round(delay * 1_000_000_000)
+            await sleep(0)
+
+        async def send_with_gate(frame, *, _before_send=None):
+            nonlocal launches, braked, quiet_frames
+            attempts.append((frame, loop.time(), asyncio.current_task(), self.movement._action_lock.locked()))
+            if block_cleanup and cancelled:
+                await hold("cleanup")
+            elif not blocked.is_set() and launches == 2 and not frame.move.y:
+                if phase == "release" and all(edge in frame.input_data for edge in release_edges):
+                    await hold(phase)
+                if braked:
+                    previous = self.stream.sent[-1]
+                    if phase == "brake_release" and previous.move.y < 0:
+                        self.assertTrue(all(edge not in frame.input_data for edge in release_edges))
+                        await hold(phase)
+                    if not any((frame.pos_delta.x, frame.pos_delta.y, frame.pos_delta.z)):
+                        quiet_frames += 1
+                        if phase == "confirm" and quiet_frames == 6:
+                            self.assertFalse(previous.move.y)
+                            self.assertTrue(all(edge not in frame.input_data for edge in release_edges))
+                            await hold(phase)
+            await send(frame, _before_send=_before_send)
+            if len(self.stream.sent) == 2:
+                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+            if flags.START_JUMPING in frame.input_data:
+                launches += 1
+            if frame.move.y < 0:
+                braked = True
+                if phase == "brake_release":
+                    # This correction consumes the brake frame from replay history.
+                    delta = (frame.pos_delta.x * .546, 0., frame.pos_delta.z * .546)
+                    self.correct_position(frame.pos.x, frame.pos.y, frame.pos.z, on_ground=True,
+                                          tick=frame.client_tick, delta=delta)
+
+        async def advance_to(milliseconds):
+            clock.now_ns = milliseconds * 1_000_000
+            for _ in range(4):
+                await sleep(0)
+
+        with (clock.patch_scheduler(), patch.object(loop, "time", lambda: start_time + clock.now_ns / 1e9),
+              patch.object(loop, "slow_callback_duration", math.inf),
+              patch("endpilot.movement.asyncio.sleep", tick_sleep), patch.object(self.stream, "send", send_with_gate)):
+            # The tight frame budget exercises the immediate second jump's combined release.
+            task = asyncio.create_task(self.bot.navigate(goal, rules=rules, ticks=44, timeout=8))
+            waiting = asyncio.create_task(blocked.wait())
+            try:
+                await asyncio.wait((task, waiting), return_when=asyncio.FIRST_COMPLETED)
+                self.assertTrue(blocked.is_set(), task.result() if task.done() else None)
+                self.assertEqual(launches, 2)
+                before = self.stream.sent.copy()
+                attempted = len(attempts)
+                if phase == "confirm":
+                    await advance_to(7875)
+                    self.assertFalse(task.done())
+                    self.assertEqual(cancelled, [])
+                    gate.set()
+                    for _ in range(4):
+                        await sleep(0)
+                    self.assertTrue(task.done())
+                    result = task.result()
+                    self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                    self.assertEqual(self.stream.sent, before + [attempts[-1][0]])
+                    self.assertEqual(len(attempts), attempted)
+                else:
+                    # Check the 150 ms reserve itself and delivery one 50 ms tick late.
+                    early_wake = 7851 if block_cleanup else 7901
+                    await advance_to(early_wake)
+                    self.assertEqual(cancelled, [(phase, early_wake)])
+                    if block_cleanup:
+                        self.assertFalse(task.done())
+                        self.assertTrue(self.movement._action_lock.locked())
+                        self.assertEqual(self.stream.sent, before)
+                        await advance_to(8001)
+                        self.assertEqual(cancelled, [(phase, early_wake), ("cleanup", 8001)])
+                    self.assertTrue(task.done())
+                    result = task.result()
+                    self.assertEqual((result.status, result.frames, result.stand_position),
+                                     ("budget", sum(bool(frame.move.y) for frame in before), None))
+                    tail = attempts[attempted:]
+                    self.assertEqual([round((when - start_time) * 1000) for _, when, _, _ in tail],
+                                     [early_wake] if block_cleanup else [early_wake, early_wake + 50])
+                    self.assertTrue(all((frame.move.x, frame.move.y) == (0., 0.) for frame, _, _, _ in tail))
+                    if phase != "brake_release":
+                        self.assertTrue(all(edge in tail[0][0].input_data for edge in release_edges))
+                    self.assertEqual(self.stream.sent, before if block_cleanup else before + [row[0] for row in tail])
+                self.assertTrue(all(owner is task and locked for _, _, owner, locked in attempts))
+                self.assertFalse(self.movement._action_lock.locked())
+                if not block_cleanup:
+                    self.assertFalse(self.movement.state.sprinting)
+                    self.assertFalse(self.movement._jump_was_pressed)
+                await self.movement._action_lock.acquire()
+                self.movement._action_lock.release()
+                sent = self.stream.sent.copy()
+                gate.set()
+                await sleep(0)
+                self.assertEqual(self.stream.sent, sent)
+            finally:
+                gate.set()
+                for pending in (task, waiting):
+                    if not pending.done():
+                        pending.cancel()
+                await asyncio.gather(task, waiting, return_exceptions=True)
+
+    async def test_parkour_chain_first_release_leaves_two_neutral_frames_after_a_late_wake(self):
+        await self.check_parkour_chain_release_deadline("release")
+
+    async def test_parkour_chain_first_release_still_obeys_the_total_deadline_when_cleanup_stalls(self):
+        await self.check_parkour_chain_release_deadline("release", block_cleanup=True)
+
+    async def test_parkour_chain_first_zero_after_braking_leaves_time_for_release(self):
+        await self.check_parkour_chain_release_deadline("brake_release")
+
+    async def test_parkour_chain_waiting_for_a_slot_with_pending_controls_leaves_time_for_release(self):
+        await self.check_parkour_chain_release_deadline("slot")
+
+    async def test_parkour_chain_confirmation_can_run_past_the_control_deadline(self):
+        await self.check_parkour_chain_release_deadline("confirm")
+
+    def prepare_parkour_runway(self, game_type="ADVENTURE"):
+        self.blocks._player_game_type = game_type
+        self.movement._gap_jump_allowed = lambda: True
+        self.movement._navigation_hunger = lambda: 20.
+        self.correct_position(10.5, 25.620010375976562, 2.5, on_ground=True, tick=self.movement._tick - 1)
+        prismarine = lookup_vanilla_block_state(vanilla_state_tag("minecraft:prismarine_bricks", {}))[1]
+        for x in range(9, 12):
+            for y in range(23, 28):
+                for z in range(-6, 4):
+                    cell = (x, y, z)
+                    supported = x == 10 and y == 23 and z in (-5, -4, 0, 1, 2)
+                    self.set_block(cell, prismarine if supported else self.AIR)
+                    self.set_block(cell, self.AIR, layer=1)
+        return FootGoal((10, 24, -4))
+
+    def test_parkour_prediction_rejects_a_late_release_that_leaves_the_goal(self):
+        from endpilot.movement import _parkour_predict_jump
+
+        landing = self.prepare_parkour_runway().position
+        start = (10.5, 24., .11184)
+        velocity = (0., 0., -.155775)
+        nominal = _parkour_predict_jump(self.blocks, start, velocity, math.pi, landing, 10, .13)
+        self.assertAlmostEqual(nominal[2], -3.970412, places=5)
+        self.assertIsNone(_parkour_predict_jump(self.blocks, start, velocity, math.pi, landing, 11, .13))
+
+    def test_parkour_plan_requires_both_permissions_and_observed_geometry(self):
+        goal = self.prepare_parkour_runway()
+        for sprint, parkour in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(sprint=sprint, parkour=parkour):
+                rules = NavigationRules(allow_sprinting=sprint, allow_parkour=parkour, vertical_radius=2)
+                plan = self.bot.plan_navigation(goal, rules=rules)
+                self.assertEqual(plan.status == "found", sprint and parkour)
+        self.assertEqual(plan.nodes, ((10, 24, 2), (10, 24, -4)))
+        self.assertEqual(plan.edits, ())
+        for cell in ((10, 25, -2), (10, 27, -2)):
+            self.set_block(cell, self.STONE)
+            self.assertNotEqual(self.bot.plan_navigation(goal, rules=rules).status, "found")
+            self.set_block(cell, self.AIR)
+        self.set_block((10, 23, 1), self.AIR)
+        self.assertNotEqual(self.bot.plan_navigation(goal, rules=rules).status, "found")
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_parkour_navigation_reserves_budget_and_finishes_at_the_exact_goal(self):
+        rules = NavigationRules(allow_sprinting=True, allow_parkour=True, vertical_radius=2)
+        sleep = asyncio.sleep
+
+        async def yield_frame(delay):
+            await sleep(0 if delay == .05 else delay)
+
+        for game_type in ("ADVENTURE", "SURVIVAL"):
+            with self.subTest(game_type=game_type):
+                goal = self.prepare_parkour_runway(game_type)
+                self.stream.sent.clear()
+                self.report_sprint_speed(self.movement._tick, .10)
+                result = await self.bot.navigate(goal, rules=rules, ticks=15, timeout=8)
+                self.assertEqual((result.status, result.frames, self.stream.sent), ("budget", 0, []))
+
+                def report():
+                    frame = self.stream.sent[-1]
+                    if len(self.stream.sent) == 2:
+                        self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                    elif "STOP_SPRINTING" in {flag.name for flag in frame.input_data}:
+                        self.report_sprint_speed(frame.client_tick, .10)
+
+                self.stream.on_send = report
+                with patch("endpilot.movement.asyncio.sleep", yield_frame):
+                    result = await self.bot.navigate(goal, rules=rules, ticks=120, timeout=8)
+                self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                self.assertGreater(result.frames, 19)
+                flags = [{flag.name for flag in frame.input_data} for frame in self.stream.sent]
+                self.assertEqual([i for i, names in enumerate(flags) if "START_JUMPING" in names], [9])
+                final = self.stream.sent[-1].pos
+                self.assertLessEqual(math.hypot(final.x - 10.5, final.z + 3.5), .12)
+                self.assertTrue(all("PERFORM_BLOCK_ACTIONS" not in names for names in flags))
+                self.assertEqual(self.movement.state.velocity, (0., 0., 0.))
+                self.assertFalse(self.movement.state.sprinting)
+                self.assertFalse(self.movement.state.sprint_key_down)
+                self.stream.on_send = None
+
+    async def test_parkour_cancel_after_launch_releases_keys_and_preserves_pending_landing(self):
+        goal = self.prepare_parkour_runway()
+        rules = NavigationRules(allow_sprinting=True, allow_parkour=True, vertical_radius=2)
+        self.report_sprint_speed(self.movement._tick, .10)
+        sleep = asyncio.sleep
+
+        async def yield_frame(delay):
+            await sleep(0 if delay == .05 else delay)
+
+        def report():
+            frame = self.stream.sent[-1]
+            if len(self.stream.sent) == 2:
+                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+            if "START_JUMPING" in {flag.name for flag in frame.input_data}:
+                asyncio.current_task().cancel()
+
+        self.stream.on_send = report
+        with patch("endpilot.movement.asyncio.sleep", yield_frame):
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.create_task(self.bot.navigate(goal, rules=rules, ticks=120, timeout=8))
+        self.assertFalse(self.movement._action_lock.locked())
+        self.assertFalse(self.movement.state.sprinting)
+        self.assertFalse(self.movement.state.sprint_key_down)
+        self.assertIsNotNone(self.movement._pending_landing)
+        self.assertEqual(self.stream.sent[-1].move.y, 0.)
+
+    async def test_parkour_external_motion_invalidates_prediction_through_final_frame(self):
+        rules = NavigationRules(allow_sprinting=True, allow_parkour=True, vertical_radius=2)
+        self.addCleanup(self.stream.subscribe_raw(self.movement._on_packet))
+        b = self.binding
+        sleep = asyncio.sleep
+
+        async def yield_frame(delay):
+            await sleep(0 if delay == .05 else delay)
+
+        # Frames 10, 11, 21 and 29 are takeoff, flight, coast and final settle.
+        cases = [(frame, 1, -.20, "unknown") for frame in (5, 10, 11, 21, 29)]
+        cases.extend(((29, 2, -.20, "reached"), (29, 1, 0., "reached")))
+        for inject_at, actor, impulse, status in cases:
+            with self.subTest(inject_at=inject_at, actor=actor, impulse=impulse):
+                goal = self.prepare_parkour_runway()
+                self.stream.sent.clear()
+                self.report_sprint_speed(self.movement._tick, .10)
+                position = self.bot.position_observation
+                report = self.stream.protocol.encode(b.SetActorMotionPacket(
+                    runtime_id=actor, motion=b.Vec3(z=impulse), tick=5000,
+                ))
+                injected = []
+
+                def report_motion():
+                    frame = self.stream.sent[-1]
+                    if len(self.stream.sent) == 2:
+                        self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                    elif len(self.stream.sent) == inject_at:
+                        injected.append(frame)
+                        self.stream.observe(report)
+                    elif "STOP_SPRINTING" in {flag.name for flag in frame.input_data}:
+                        self.report_sprint_speed(frame.client_tick, .10)
+
+                self.stream.on_send = report_motion
+                with patch("endpilot.movement.asyncio.sleep", yield_frame):
+                    result = await self.bot.navigate(goal, rules=rules, ticks=120, timeout=8)
+
+                self.assertIs(self.bot.position_observation, position)
+                self.assertEqual(injected, self.stream.sent[inject_at - 1:inject_at])
+                self.assertEqual(injected[0].move.y, float(inject_at <= 19))
+                self.assertEqual(result.status, status)
+                jump = self.jump_input()
+                self.assertEqual(jump, self.stream.sent[9:10] if inject_at >= 10 else [])
+                self.assertEqual(self.stream.sent[-1].move.y, 0.)
+                self.assertFalse(self.movement.state.sprinting)
+                self.assertFalse(self.movement.state.sprint_key_down)
+                if status == "unknown":
+                    self.assertIsNone(result.stand_position)
+                    self.assertEqual(result.frames, min(inject_at, 19))
+                    self.assertTrue(all(frame.move.y == 0. for frame in self.stream.sent[inject_at:]))
+                    if jump:
+                        self.assertEqual(self.movement._pending_landing[0], jump[0].client_tick)
+                    else:
+                        self.assertIsNone(self.movement._pending_landing)
+                else:
+                    self.assertEqual(result.stand_position, goal.position)
+                    self.assertGreater(result.frames, 19)
+                    final = self.stream.sent[-1].pos
+                    self.assertLessEqual(math.hypot(final.x - 10.5, final.z + 3.5), .12)
+                    self.assertIsNone(self.movement._pending_landing)
 
     def prepare_gap(self, *, blocked=None, landing=True):
         self.blocks._player_game_type = "SURVIVAL"

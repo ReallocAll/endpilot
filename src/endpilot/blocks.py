@@ -28,7 +28,7 @@ from .compression import PacketConnection
 from .protocol import RawPacket
 from .recoverable_error import RecoverableError
 from .simulation import (
-    _AIR_FRICTION, _EPSILON, _PLAYER_HALF_WIDTH, _POSE_TOLERANCE, _REST_SPEED,
+    _AIR_FRICTION, _DRY_CRUISE_FLOORS, _EPSILON, _PLAYER_HALF_WIDTH, _POSE_TOLERANCE, _REST_SPEED,
     _horizontal_velocity, _jump_step, _manual_acceleration, _slide,
 )
 from .subchunks import SubChunk, _PalettedStorage, parse_biome_sections, parse_sub_chunk_prefix
@@ -2779,6 +2779,19 @@ class Blocks:
                                   or state.name == "minecraft:soul_soil"):
             return False
         return extra
+
+    def _parkour_support(self, position: tuple[int, int, int]) -> bool | None:
+        floor = self.observed_block(position)
+        if floor is not None and floor.is_air is True:
+            return False
+        state = None if floor is None else self._vanilla_state(floor.runtime_id)
+        if state is None:
+            return None
+        if (not state.unit_cube or state.unsafe_support or not (
+                state.plain_masonry or state.name.startswith("minecraft:prismarine")
+                or state.name in _DRY_CRUISE_FLOORS)):
+            return False
+        return self._stance_air(self.observed_block(position, layer=1))
 
     def _dry_lower_masonry_slab(self, position: tuple[int, int, int]) -> bool | None:
         floor = self.observed_block(position)

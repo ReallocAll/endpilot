@@ -14,10 +14,9 @@ from typing import Literal
 
 from .stair_motion import is_stair_ascent, stair_edge, tread_direct, tread_footing, tread_kind, tread_stance
 from .simulation import (
-    PlayerSimulationControls, PlayerSimulationState, _JUMP_BOOST_PER_LEVEL, _JUMP_TAKEOFF_SPEED,
-    _PLAYER_HALF_WIDTH, _OrdinaryEdge, _capture_terrain, _collision_pose, _feet_support, _ordinary_launch_pose,
-    _ordinary_step_edge,
-    simulate_player_step,
+    PlayerSimulationControls, PlayerSimulationState, _GROUND_FRICTION, _JUMP_BOOST_PER_LEVEL, _JUMP_TAKEOFF_SPEED,
+    _PLAYER_HALF_WIDTH, _OrdinaryEdge, _capture_terrain, _collision_pose, _feet_support, _jump_step,
+    _manual_acceleration, _ordinary_launch_pose, _ordinary_step_edge, simulate_player_step,
 )
 from .block_raycast import (
     BlockRaycastResult, OutlineObservation, _UNIT_BOX, _block_interaction_probe, _trace_blocks, _validate_distance,
@@ -46,6 +45,7 @@ _LADDER_STRIDE = _LADDER_APPROACH + 1
 _LOWER_SLAB_STRIDES = (4, 3, 5)
 _WATER_SHORT_SPAN = 6
 _WATER_SPANS = (_WATER_SHORT_SPAN, 7, 8)
+_PARKOUR_STRIDE = 6
 
 
 def _finish_navigation_search[T](steps: Generator[int, None, T]) -> T:
@@ -55,6 +55,21 @@ def _finish_navigation_search[T](steps: Generator[int, None, T]) -> T:
         return done.value
     steps.close()
     raise AssertionError("synchronous navigation search suspended")
+
+
+def _vertical_control_frames(height: int) -> int:
+    feet, rise = 0., _JUMP_TAKEOFF_SPEED if height > 0 else 0.
+    frames = 0
+    while abs(feet) < 1.:
+        feet, rise = _jump_step(feet, float(min(0, height)), rise)
+        frames += 1
+    # The ordinary transition needs a stable ground stance before it can feed a new leg.
+    return frames + 2
+
+
+_SPRINT_FRAMES_PER_BLOCK = math.ceil((1 - _GROUND_FRICTION) / _manual_acceleration(.13, True, True))
+_PARKOUR_VERTICAL_COST = {height: 1 + Fraction(_vertical_control_frames(height), _SPRINT_FRAMES_PER_BLOCK)
+                          for height in (-1, 1)}
 
 
 def _cell(position) -> Cell:
@@ -300,6 +315,8 @@ class NavigationRules:
     observed clearance from adjacent fluid and falling blocks directly above.
     Placement requires an available, stable full-cube support with a known state.
     Sprinting is an execution option for verified straight dry ground in Survival.
+    Parkour also requires sprint permission. It can cross a calibrated straight
+    gap or connect two level jumps across observed, supported platforms.
     """
 
     search_radius: int = 8
@@ -314,6 +331,7 @@ class NavigationRules:
     allow_sprinting: bool = False
     open_passages: tuple[Cell, ...] = ()
     pressure_passages: tuple[tuple[Cell, Cell], ...] = ()
+    allow_parkour: bool = False
 
     def __post_init__(self):
         for name in ("search_radius", "vertical_radius", "max_expansions"):
@@ -322,7 +340,7 @@ class NavigationRules:
                 raise ValueError(f"{name} must be a nonnegative integer")
         if not isinstance(self.costs, NavigationCosts):
             raise TypeError("expected NavigationCosts")
-        for name in ("allow_swimming", "allow_sprinting"):
+        for name in ("allow_swimming", "allow_sprinting", "allow_parkour"):
             if not isinstance(getattr(self, name), bool):
                 raise TypeError(f"{name} must be a bool")
         for name in ("max_digs", "max_placements"):
@@ -905,6 +923,24 @@ def _is_lower_slab_lane(source: Cell, destination: Cell) -> bool:
     return destination[1] == source[1] and (dx == 0 or dz == 0) and dx + dz in _LOWER_SLAB_STRIDES
 
 
+def _parkour_lane(source: Cell, landing: Cell) -> tuple[Cell, ...] | None:
+    x, y, z = source
+    dx, dz = landing[0] - x, landing[2] - z
+    if y != landing[1] or (abs(dx), abs(dz)) not in ((_PARKOUR_STRIDE, 0), (0, _PARKOUR_STRIDE)):
+        return None
+    dx, dz = dx // _PARKOUR_STRIDE, dz // _PARKOUR_STRIDE
+    return tuple((x + i * dx, y, z + i * dz) for i in range(_PARKOUR_STRIDE + 2))
+
+
+@dataclass(frozen=True, slots=True)
+class _ParkourChain:
+    runway: tuple[Cell, ...]
+    middle: Cell
+    landing: Cell
+    second_drive_limit: int = 1
+    first_yaw: float | None = None
+
+
 def _water_crossing_span(source: Cell, landing: Cell) -> int | None:
     dx, dz = abs(landing[0] - source[0]), abs(landing[2] - source[2])
     span = dx + dz
@@ -1054,6 +1090,10 @@ class _EditedBlocks(Blocks):
         self._custom_blocks = source._custom_blocks
         self._opened = dict(edits.opened)
 
+    @property
+    def _navigation_revision(self):
+        return self._source._navigation_revision
+
     def observed_block(self, position, *, layer=0):
         if layer == 0:
             if position in self._opened:
@@ -1087,7 +1127,11 @@ class _StandingGraph:
                  allow_water: bool = False, allow_lower_slab_lane: bool = False,
                   allow_short_descent: bool = False, allow_door: bool = False,
                   grass_path_walking: Callable[[], bool] | None = None, carpet_walking: bool = False,
-                  ascent_jump_boost: int | None = 0):
+                  ascent_jump_boost: int | None = 0,
+                  allow_parkour: bool = False,
+                  parkour_chains: Callable[[Blocks, Cell, Callable[[Cell], bool], Callable[[], bool] | None,
+                                            bool, Cell | None],
+                                           dict[Cell, _ParkourChain]] | None = None):
         self.blocks = blocks
         self.origin = start
         self._min_y = start[1] - rules.vertical_radius
@@ -1095,6 +1139,10 @@ class _StandingGraph:
         self.rules = rules
         self.allow_vertical = allow_vertical
         self.allow_gap = allow_gap
+        self.allow_parkour = allow_parkour
+        self._parkour_chains = parkour_chains if allow_parkour else None
+        self._parkour_sources = {}
+        self._parkour_terrain = None
         self.allow_stone_ledge_drop = allow_stone_ledge_drop
         self.allow_ladder = allow_ladder
         dimension = blocks.dimension_bounds if allow_ladder else None
@@ -1297,6 +1345,49 @@ class _StandingGraph:
             return lambda cell: min(metric(cell) - baseline for metric, baseline in alternatives)
         return goal.progress_distance if goal.progress_distance(self.origin) is not None else None
 
+    def parkour_edge(self, source: Cell, landing: Cell, *, bounded=True) -> bool | None:
+        if not self.allow_parkour:
+            return False
+        lane = _parkour_lane(source, landing)
+        if lane is None:
+            return False
+        if bounded and (not self.in_bounds(source) or not self.in_bounds(lane[-1])):
+            return False
+        checks = []
+        for i, (x, y, z) in enumerate(lane):
+            floor = (x, y - 1, z)
+            if 3 <= i < _PARKOUR_STRIDE:
+                support = self.blocks._stance_support(floor)
+                checks.extend((
+                    None if support is None else not support,
+                    self.blocks._stance_air(self.blocks.observed_block(floor, layer=1)),
+                ))
+            else:
+                checks.append(self.blocks._parkour_support(floor))
+            checks.extend(self.blocks._stance_clearance((x, y + h, z)) for h in range(4))
+        return False if False in checks else True if all(checks) else None
+
+    def parkour_chains(self, source: Cell, expired: Callable[[], bool] | None = None, *,
+                       adaptive: bool = True, destination: Cell | None = None) -> dict[Cell, _ParkourChain]:
+        if self._parkour_chains is None:
+            return {}
+        terrain = self.blocks._navigation_revision, self.origin
+        if terrain != self._parkour_terrain:
+            self._parkour_terrain = terrain
+            self._parkour_sources = {}
+        edits = self.blocks._edits if isinstance(self.blocks, _EditedBlocks) else _NO_EDITS
+        complete_key = source, adaptive, edits
+        key = complete_key if destination is None else (*complete_key, destination)
+        if destination is not None and (complete := self._parkour_sources.get(complete_key)) is not None:
+            edge = complete.get(destination)
+            return {} if edge is None else {destination: edge}
+        if key not in self._parkour_sources:
+            generated = self._parkour_chains(self.blocks, source, self.in_bounds, expired, adaptive, destination)
+            if expired is not None and expired():
+                return {}
+            self._parkour_sources[key] = generated
+        return self._parkour_sources[key]
+
     def ordinary_edge(self, source: Cell, destination: Cell, *, start=None):
         dx = abs(destination[0] - source[0])
         dz = abs(destination[2] - source[2])
@@ -1344,7 +1435,8 @@ class _StandingGraph:
 
     def edge(self, source: Cell, destination: Cell, *, check_descent_source: bool = True,
              bounded: bool = True, ascent_start: tuple[Point, tuple[float, float]] | None = None,
-             tread_origin: Point | None = None, allow_ordinary: bool = True, ordinary_start=None) -> bool | None:
+             tread_origin: Point | None = None, allow_ordinary: bool = True,
+             ordinary_start=None, allow_parkour: bool = True) -> bool | None:
         if not self._min_y <= destination[1] <= self._max_y or (bounded and not self._in_horizontal_bounds(destination)):
             return False
         for plate, door in self.rules.pressure_passages:
@@ -1388,6 +1480,11 @@ class _StandingGraph:
             stances = tuple(self.blocks._carpet_walk_stance(cell, allow_path=allow_path)
                             for cell in (source, destination))
             return False if False in stances else True if all(stances) else None
+        parkour = self.parkour_edge(source, destination, bounded=bounded) if (
+            self.allow_parkour and allow_parkour
+        ) else False
+        if parkour is True:
+            return True
         if self.uses_tread(source, destination):
             direct = False if tread_origin is None else tread_direct(self.blocks, tread_origin, destination)
             if direct is True:
@@ -1408,7 +1505,7 @@ class _StandingGraph:
                     return True
                 shore = False
             if not _is_lower_slab_lane(source, destination):
-                return shore
+                return None if shore is False and parkour is None else shore
         if _is_lower_slab_lane(source, destination):
             if not self.allow_lower_slab_lane or (bounded and not self.in_bounds(source)):
                 return False
@@ -1422,6 +1519,9 @@ class _StandingGraph:
             ordinary = self.ordinary_edge(source, destination, start=ordinary_start)
             return True if isinstance(ordinary, _OrdinaryEdge) else None if gap is None else ordinary
         if source[1] == destination[1]:
+            if (allow_parkour and self._parkour_chains is not None
+                    and abs(source[0] - destination[0]) + abs(source[2] - destination[2]) > 1):
+                return False
             return self._level_stance(destination)
         if not self.allow_vertical:
             return False
@@ -1582,10 +1682,15 @@ class _StandingGraph:
         model = PlayerSimulationState(feet, (0., 0., 0.), True, platform.exit_yaw, terrain)
         return _ladder_platform_jump(model, platform.upper, launch=True)
 
-    def _moves_toward(self, source: Cell, dx: int, dz: int, moves, up: Fraction, down: Fraction):
+    def _moves_toward(self, source: Cell, dx: int, dz: int, moves, up: Fraction, down: Fraction, walk: Fraction):
         x, y, z = source
-        for dy, stride, cost in (*moves, *self._ladder_moves(source, dx, dz, up, down)):
+        # A ladder includes support, ascent/descent and settling through its horizontal approach.
+        # Compare it with parkour using at least the cost of that much level walking.
+        ladder_floor = _LADDER_STRIDE * walk if self.allow_parkour else 0
+        for dy, stride, cost in moves:
             yield (x + stride * dx, y + dy, z + stride * dz), stride, cost
+        for dy, stride, cost in self._ladder_moves(source, dx, dz, up, down):
+            yield (x + stride * dx, y + dy, z + stride * dz), stride, max(ladder_floor, cost)
         if not self.allow_ladder or not self.allow_vertical or self.ascent_jump_boost != 0:
             return
         rx, rz = x + _LADDER_APPROACH * dx, z + _LADDER_APPROACH * dz
@@ -1595,7 +1700,7 @@ class _StandingGraph:
                     break
                 top = rung_y + 2
                 for side in (-1, 1):
-                    yield (rx + dz * side, top, rz - dx * side), _LADDER_STRIDE, up * (top - y)
+                    yield (rx + dz * side, top, rz - dx * side), _LADDER_STRIDE, max(ladder_floor, up * (top - y))
         facing = _HORIZONTAL_FACES[dx, 0, dz]
         for side in (-1, 1):
             rx, rz = x + dz * side, z - dx * side
@@ -1604,7 +1709,9 @@ class _StandingGraph:
             for rung_y in range(y - 2, self._ladder_min_y - 1, -1):
                 if self.blocks._ladder_rung((rx, rung_y, rz), facing) is False:
                     break
-                yield (rx + _LADDER_APPROACH * dx, rung_y, rz + _LADDER_APPROACH * dz), _LADDER_STRIDE, down * (y - rung_y)
+                yield (rx + _LADDER_APPROACH * dx, rung_y, rz + _LADDER_APPROACH * dz), _LADDER_STRIDE, (
+                    max(ladder_floor, down * (y - rung_y))
+                )
 
     def _ladder_deck_cell(self, cell: Cell) -> bool | None:
         x, y, z = cell
@@ -1712,6 +1819,9 @@ class _StandingGraph:
             return True
         if self.uses_tread(source, destination):
             return False
+        if (self.allow_parkour and (lane := _parkour_lane(source, destination)) is not None
+                and not self.in_bounds(lane[-1]) and self.parkour_edge(source, destination, bounded=False) is not False):
+            return True
         x, y, z = destination
         descent = _ladder_descent_geometry(source, destination)
         if (descent is not None and not self.in_bounds(descent.at(-_LADDER_STRIDE, y))
@@ -2018,13 +2128,13 @@ class _StandingGraph:
                     return False
                 # Request terrain beyond a provable opening, but approach only
                 # as far as the live terrain permits with the door still closed.
-                graph = self._with_edits(edits, None)
+                graph = search_graph._with_edits(edits, None)
                 before = edits_by_node[index]
                 first = index == 0
                 with self.blocks._track_missing_sections() as missing:
                     if before.opened != edits.opened:
                         opening = self._passage_step(
-                            self._with_edits(before, None), source, destination, before, None,
+                            search_graph._with_edits(before, None), source, destination, before, None,
                             start_eye if first else None, ascent_start if first else None,
                         )
                         if opening is None:
@@ -2070,6 +2180,7 @@ class _StandingGraph:
             steps.append((-1, 2, max(2 * walk, walk + down)))
         uncertain = stance is None
         water_steps = steps + [(0, span, span * walk) for span in _WATER_SPANS]
+
 
         def direction_moves(graph, cell, dx, dz):
             nonlocal unresolved_exit
@@ -2134,13 +2245,21 @@ class _StandingGraph:
             if allow_edits and support is not None:
                 placement_boxes = tuple(placement_boxes)
             using_states = allow_edits or bool(passage_positions)
+            search_graph = self
+            if allow_edits and self.allow_parkour:
+                search_graph = copy(self)
+                search_graph.allow_parkour = False
+                search_graph._parkour_chains = None
             moves = water_steps if water else steps
+            if search_graph.allow_parkour and (not water or _PARKOUR_STRIDE not in _WATER_SPANS):
+                moves = [*moves, (0, _PARKOUR_STRIDE, _PARKOUR_STRIDE * walk)]
             search_goal = terrain_goal if optimistic and terrain_goal is not None else goal
-            # Each edge covers its horizontal stride along one axis. The
-            # cheapest cost per block is a lower bound even for longer moves
-            # and custom costs; ignoring elevation cannot overestimate.
+            # Bound horizontal travel with the cheapest cost per block in this search.
             cost_per_block = min(cost / stride for _, stride, cost in moves) if goal_xz is not None else 0
-            if self.allow_ladder:
+            if search_graph.allow_parkour:
+                if self.allow_short_descent or entry_edge is not None:
+                    cost_per_block = min(cost_per_block, (down + walk) / 2)
+            elif self.allow_ladder:
                 cost_per_block = min(cost_per_block, up / _LADDER_STRIDE, down / _LADDER_STRIDE)
             moves_per_direction = len(moves) + int(water) + 3 * max(0, self._ladder_max_y - self._ladder_min_y + 1)
 
@@ -2150,7 +2269,7 @@ class _StandingGraph:
                 elif entering:
                     candidates = entry_steps
                 else:
-                    yield from graph._moves_toward(cell, dx, dz, direction_moves(graph, cell, dx, dz), up, down)
+                    yield from graph._moves_toward(cell, dx, dz, direction_moves(graph, cell, dx, dz), up, down, walk)
                     return
                 x, y, z = cell
                 for dy, stride, cost in candidates:
@@ -2179,7 +2298,7 @@ class _StandingGraph:
                     return NavigationPlan(*args, "budget", expanded=expanded)
                 expanded += 1
                 cell, edits, origin = state if using_states else (state, _NO_EDITS, self.origin)
-                window = self if origin == self.origin else self._with_origin(origin)
+                window = search_graph if origin == self.origin else search_graph._with_origin(origin)
                 graph = window._with_edits(edits, support) if using_states else window
                 is_start = state == initial
                 entering = is_start and entry_edge is not None
@@ -2236,6 +2355,11 @@ class _StandingGraph:
                         if dy == 1 and (cell, neighbor) in used_ascents:
                             continue
                         next_state = (neighbor, edits, origin) if using_states else neighbor
+                        if (graph.allow_parkour and stride == 1 and dy in _PARKOUR_VERTICAL_COST
+                                and not graph.uses_tread(cell, neighbor)
+                                and not is_stair_ascent(cell, neighbor) and not is_stair_ascent(neighbor, cell)):
+                            # Compare the ordinary lip / rise and settling time with a proved level chain.
+                            cost *= _PARKOUR_VERTICAL_COST[dy]
                         candidate = rank.cost + cost
                         can_edit_step = (not entering and not (dx and dz) and allow_edits and can_edit and stride == 1
                                          and (dy in (0, 1) or (dy == -1 and dig_enabled)))
@@ -2314,6 +2438,45 @@ class _StandingGraph:
                         previous[next_state] = state
                         ranks[next_state] = next_rank
                         heappush(queue, (candidate + lower_bound(neighbor), next_rank, next_state))
+                if not entering and not allow_edits and graph._parkour_chains is not None:
+                    target_chain = {}
+                    best_cost = None
+                    short_floor = rank.cost + lower_bound(cell) + walk
+                    adaptive_floor = short_floor + walk
+                    if isinstance(destination, FootGoal):
+                        target_state = (destination.position, edits, origin) if using_states else destination.position
+                        incumbent = ranks.get(target_state)
+                        best_cost = None if incumbent is None else incumbent.cost
+                        if best_cost is None or best_cost > short_floor:
+                            target_chain = graph.parkour_chains(cell, expired, adaptive=False,
+                                                                destination=destination.position)
+                        if not target_chain and (best_cost is None or best_cost > adaptive_floor):
+                            target_chain = graph.parkour_chains(cell, expired, destination=destination.position)
+                        if target_chain:
+                            nx, _, nz = destination.position
+                            drive = target_chain[destination.position].second_drive_limit
+                            direct_cost = rank.cost + (abs(nx - x) + abs(nz - z) + (1 if drive == 1 else 2)) * walk
+                            best_cost = direct_cost if best_cost is None else min(best_cost, direct_cost)
+                    if best_cost is None or best_cost > adaptive_floor:
+                        chains = graph.parkour_chains(cell, expired)
+                    elif best_cost >= short_floor:
+                        chains = graph.parkour_chains(cell, expired, adaptive=False)
+                    else:
+                        chains = {}
+                    if expired is not None and expired():
+                        return NavigationPlan(*args, "budget", expanded=expanded)
+                    if target_chain and destination.position not in chains:
+                        chains = chains | target_chain
+                    for i, (neighbor, chain) in enumerate(chains.items()):
+                        steps_to_landing = abs(neighbor[0] - x) + abs(neighbor[2] - z)
+                        candidate = rank.cost + (steps_to_landing + (1 if chain.second_drive_limit == 1 else 2)) * walk
+                        next_state = (neighbor, edits, origin) if using_states else neighbor
+                        next_rank = _RouteRank(candidate, rank, len(_ENTRY_STEPS) * moves_per_direction + i, rank.openings)
+                        if next_state not in ranks or next_rank < ranks[next_state]:
+                            edits_by_arrival.pop(next_state, None)
+                            previous[next_state] = state
+                            ranks[next_state] = next_rank
+                            heappush(queue, (candidate + lower_bound(neighbor), next_rank, next_state))
             if prove_across_windows:
                 return NavigationPlan(*args, "unknown" if uncertain else "unreachable", expanded=expanded)
             if window_origins is None or foot_unmatched or partial is not None or (allow_edits and not optimistic):
@@ -2345,7 +2508,7 @@ class _StandingGraph:
                     continue
                 y = cell[1]
                 distance = distance_to_goal(cell)
-                graph = self._with_edits(edits, support) if using_states else self
+                graph = search_graph._with_edits(edits, support) if using_states else search_graph
                 first = state == initial
                 entering = entry_edge is not None and first
                 for dx, dz in _ENTRY_STEPS if entering else directions:

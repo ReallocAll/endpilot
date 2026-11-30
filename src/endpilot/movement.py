@@ -6,7 +6,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import ExitStack, asynccontextmanager, closing, nullcontext
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import lru_cache, partial
 from itertools import islice, pairwise
 from struct import pack, unpack
 from time import perf_counter_ns
@@ -29,12 +29,12 @@ from .stair_motion import (
 from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, Cell, EntityNearGoal, EntityVisibilityGoal, FootGoal, NavigationEvent, NavigationGoal,
     NavigationEdit, NavigationPassage, NavigationPlan, NavigationResult, NavigationRules, Point,
-    _GoalState, _LADDER_APPROACH, _LADDER_STRIDE, _STANDING_HEAD_HEIGHT,
+    _GoalState, _LADDER_APPROACH, _LADDER_STRIDE, _ParkourChain, _STANDING_HEAD_HEIGHT,
     _StandingGraph, _TerrainFrontier,
     _VisibilityBudgetExhausted, _VisibilityScanBudget, _WATER_SHORT_SPAN, _aim_point,
     _block_face_cells, _is_gap_jump, _is_lower_slab_lane, _is_stone_ledge_drop,
     _ladder_descent_geometry, _ladder_platform_geometry, _ladder_platform_jump,
-    _placement_blocked, _require_goal, _resolve_goal, _runout, _water_crossing_span,
+    _parkour_lane, _placement_blocked, _require_goal, _resolve_goal, _runout, _water_crossing_span,
 )
 from .passages import (
     _PassageClickUnavailable, _PassageObservation, _PassageState, _PressurePassageObservation,
@@ -100,6 +100,9 @@ _SPRINT_FORWARD_THRESHOLD = 0.8
 _SPRINT_RESET_TIMEOUT = 4 * TICK_PERIOD_NS / 1e9
 # A due timer and its waiter can need several turns before the next client tick.
 _NAVIGATION_SEARCH_SLICE_NS = TICK_PERIOD_NS // 4
+_PARKOUR_FLIGHT_LIMIT = 14
+_PARKOUR_RUNUP_LIMIT = 8
+_PARKOUR_BRAKES = (0., -.25, -.5, -.75, -1.)
 _DROP_PICKUP_RADIUS = 1.2
 _DROP_DIRECT_PROBE_RADIUS = NavigationRules().search_radius
 _FLIGHT_HORIZONTAL_ACCELERATION = 0.049
@@ -161,6 +164,394 @@ _PlayerCorrection = tuple[int, bool, tuple[float, float, float], tuple[float, fl
 
 def _block_column(x: float, z: float) -> tuple[int, int]:
     return math.floor(x), math.floor(z)
+
+
+def _parkour_top_support(blocks: "Blocks", platform: Cell, x: float, z: float) -> bool | None:
+    """Require a positive overlap with the platform's dry full-block top."""
+    px, py, pz = platform
+    width = _PLAYER_HALF_WIDTH
+    if not (px - width < x < px + 1 + width and pz - width < z < pz + 1 + width):
+        return False
+    return blocks._parkour_support((px, py - 1, pz))
+
+
+def _parkour_touchdown(
+    blocks: "Blocks", platform: Cell, start: Point, proposal: Point,
+) -> Point | Literal[False] | None:
+    """Clip a descending feet sweep at a verified top, keeping its horizontal endpoint."""
+    x, y, z = start
+    nx, ny, nz = proposal
+    level = platform[1]
+    if not ny <= level < y:
+        return False
+    fraction = (y - level) / (y - ny)
+    contact = (x + fraction * (nx - x), float(level), z + fraction * (nz - z))
+    end = nx, float(level), nz
+    support = (
+        _parkour_top_support(blocks, platform, contact[0], contact[2]),
+        _parkour_top_support(blocks, platform, nx, nz),
+    )
+    if False in support:
+        return False
+    checks = (*support,
+        blocks._flight_clearance(start, contact),
+        blocks._flight_clearance(contact, end),
+    )
+    if False in checks:
+        return False
+    return end if all(checks) else None
+
+
+def _parkour_goal_stop(blocks: "Blocks", goal: Cell, feet: Point, velocity: Point) -> bool | None:
+    """Check one possible settled pose against the exact goal cell."""
+    x, y, z = feet
+    if (_block_column(x, z) != (goal[0], goal[2]) or abs(y - goal[1]) > .001
+            or max(map(abs, velocity)) >= _REST_SPEED):
+        return False
+    support = _parkour_top_support(blocks, goal, x, z)
+    if support is not True:
+        return support
+    return blocks._flight_clearance(feet, feet)
+
+
+def _parkour_predict_contact(blocks, start: Point, velocity: Point, yaw: float, landing: Cell,
+                             drive_frames: int, launch_speed: float) -> tuple[Point, Point] | None:
+    position = start
+    vx, _, vz = velocity
+    rise = _JUMP_TAKEOFF_SPEED
+    flight = [start]
+    for frame in range(_PARKOUR_FLIGHT_LIMIT):
+        grounded = frame == 0
+        acceleration = _manual_acceleration(launch_speed, grounded, True) if frame < drive_frames else 0.
+        if grounded:
+            acceleration += .2
+        dx, dz = _horizontal_delta(0., 1., yaw, acceleration, 1.)
+        dx, dz = dx + vx, dz + vz
+        x, y, z = position
+        proposal = (x + dx, y + rise, z + dz)
+        vx, vz = _horizontal_velocity(dx, dz, grounded)
+        if proposal[1] <= landing[1]:
+            contact = _parkour_touchdown(blocks, landing, position, proposal)
+            if contact is False or contact is None:
+                return None
+            if any(blocks._flight_clearance(a, b) is not True for a, b in pairwise(flight)):
+                return None
+            return contact, (vx, 0., vz)
+        flight.append(proposal)
+        position = proposal
+        _, rise = _jump_step(y, float(landing[1]), rise)
+    return None
+
+
+def _parkour_predict_stop(blocks, landing: Cell, position: Point, velocity: Point,
+                          yaw: float, speed: float, brake: float = 0.) -> Point | None:
+    vx, _, vz = velocity
+    ax, az = _horizontal_delta(0., brake, yaw, _manual_acceleration(speed, True, False), 1.)
+    vx, vz = vx + ax, vz + az
+    while vx or vz:
+        x, y, z = position
+        next_position = (x + vx, y, z + vz)
+        if (_parkour_top_support(blocks, landing, next_position[0], next_position[2]) is not True
+                or blocks._flight_clearance(position, next_position) is not True):
+            return None
+        position = next_position
+        vx, vz = _horizontal_velocity(vx, vz, True)
+    return position if _parkour_goal_stop(blocks, landing, position, (vx, 0., vz)) is True else None
+
+
+def _parkour_predict_jump(blocks, start: Point, velocity: Point, yaw: float,
+                          landing: Cell, drive_frames: int, launch_speed: float) -> Point | None:
+    contact = _parkour_predict_contact(blocks, start, velocity, yaw, landing, drive_frames, launch_speed)
+    if contact is None:
+        return None
+    return _parkour_predict_stop(blocks, landing, *contact, yaw, launch_speed)
+
+
+def _parkour_chain_finish(
+    blocks, middle: Cell, landing: Cell, launches: tuple[tuple[Point, Point], ...], nominal: Point,
+    *, drive_frames: int = 1, require_supported_footprint: bool = False, yaw: float | None = None,
+) -> tuple[float, float] | None:
+    """Choose a common heading and grounded brake across verified second-launch branches."""
+    if not launches:
+        return None
+    if yaw is None:
+        yaw = math.atan2(nominal[0] - landing[0] - .5, landing[2] + .5 - nominal[2])
+    contacts = []
+    for position, velocity in launches:
+        if (abs(position[1] - middle[1]) > .001
+                or _parkour_top_support(blocks, middle, position[0], position[2]) is not True):
+            return None
+        for speed in (.10, .13):
+            for drive in (drive_frames, drive_frames + 1):
+                contact = _parkour_predict_contact(blocks, position, velocity, yaw, landing, drive, speed)
+                if contact is None:
+                    return None
+                contacts.append(contact)
+    for brake in _PARKOUR_BRAKES:
+        if all((stop := _parkour_predict_stop(blocks, landing, *contact, yaw, speed, brake)) is not None
+               and (not require_supported_footprint or _parkour_supported_footprint(blocks, landing, stop))
+               for contact in contacts for speed in (.10, .13)):
+            return yaw, brake
+    return None
+
+
+def _parkour_supported_footprint(blocks, landing, point):
+    return all(blocks._parkour_support(cell) is True for cell in
+               _walking_footprint(landing[1] - 1, point[0], point[2]))
+
+
+def _parkour_launch_yaws(point, pad):
+    x, _, z = point
+    px, _, pz = pad
+    yield math.atan2(x - px - .5, pz + .5 - z)
+    # Try alternate headings within the observed top; the motion proof checks the actual footprint.
+    for u, v in ((.1, .1), (.1, .9), (.9, .1), (.9, .9)):
+        yield math.atan2(x - px - u, pz + v - z)
+
+
+def _parkour_second_launch(blocks, middle, landing, point, velocity, drive_limit, *, full_support):
+    headings = _parkour_launch_yaws(point, landing) if drive_limit > 2 else (None,)
+    for yaw in headings:
+        for drive in range(1, drive_limit + 1):
+            finish = _parkour_chain_finish(blocks, middle, landing, ((point, velocity),), point,
+                                           drive_frames=drive, require_supported_footprint=full_support, yaw=yaw)
+            if finish is not None:
+                return finish[0], drive
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _ParkourChainPose:
+    feet: Point
+    velocity: Point
+    platform: Cell | None = None
+    launch_tick: int | None = None
+    rise: float = 0.
+
+
+@dataclass(frozen=True, slots=True)
+class _ParkourChainInput:
+    yaw: float
+    direction: float
+    speed: float
+    launch_to: Cell | None = None
+
+    def advance(self, blocks, runway, level, tick: int, pose: _ParkourChainPose) -> _ParkourChainPose | None:
+        """Predict the checked ordinary move-vector frame, including a swept top contact."""
+        platform = pose.platform
+        launch_tick, rise = pose.launch_tick, pose.rise
+        grounded = launch_tick is None
+        start = pose.feet
+        supports = runway if platform is None else (platform,)
+
+        def supported(point):
+            return any(_parkour_top_support(blocks, cell, point[0], point[2]) is True for cell in supports)
+
+        sprinting = self.direction >= _SPRINT_FORWARD_THRESHOLD
+        acceleration = _manual_acceleration(self.speed, grounded, sprinting)
+        dx, dz = _horizontal_delta(0., self.direction, self.yaw, acceleration, 1.)
+        if self.launch_to is not None:
+            if not grounded or not sprinting or not supported(start):
+                return None
+            platform, launch_tick, rise = self.launch_to, tick, _JUMP_TAKEOFF_SPEED
+            boost_x, boost_z = _horizontal_delta(0., 1., self.yaw, .2, 1.)
+            dx, dz = dx + boost_x, dz + boost_z
+        dx, dz = dx + pose.velocity[0], dz + pose.velocity[2]
+        x, y, z = start
+        end = (x + dx, y + rise, z + dz)
+        if launch_tick is not None:
+            assert platform is not None
+            if end[1] <= platform[1]:
+                contact = _parkour_touchdown(blocks, platform, start, end)
+                if contact is False or contact is None:
+                    return None
+                end = (contact[0], level, contact[2])
+                launch_tick, rise = None, 0.
+            else:
+                if blocks._flight_clearance(start, end) is not True:
+                    return None
+                _, rise = _jump_step(y, level, rise)
+        elif not _parkour_ground_sweep(blocks, supports, start, end):
+            return None
+        vx, vz = _horizontal_velocity(dx, dz, grounded)
+        return _ParkourChainPose(end, (vx, end[1] - y, vz), platform, launch_tick, rise)
+
+
+def _parkour_first_contacts(blocks, pose, yaw, middle):
+    contacts = tuple(_parkour_predict_contact(
+        blocks, pose.feet, pose.velocity, yaw, middle, _PARKOUR_FLIGHT_LIMIT, speed,
+    ) for speed in (.10, .13))
+    return () if None in contacts else contacts
+
+
+def _parkour_ground_sweep(blocks, supports, start, end):
+    """Require positive top overlap throughout the movement, including coasting."""
+    if blocks._flight_clearance(start, end) is not True:
+        return False
+    intervals = []
+    for cell in supports:
+        lower, upper = -math.inf, math.inf
+        for axis in (0, 2):
+            side = cell[axis] - _PLAYER_HALF_WIDTH
+            far = cell[axis] + 1 + _PLAYER_HALF_WIDTH
+            distance = end[axis] - start[axis]
+            if distance:
+                first, last = sorted(((side - start[axis]) / distance, (far - start[axis]) / distance))
+                lower, upper = max(lower, first), min(upper, last)
+            elif not side < start[axis] < far:
+                break
+        else:
+            if (lower < upper and lower < 1 and upper > 0
+                    and blocks._parkour_support((cell[0], cell[1] - 1, cell[2])) is True):
+                intervals.append((lower, upper))
+    covered = 0.
+    for lower, upper in sorted(intervals):
+        if lower >= covered:
+            return False
+        covered = max(covered, upper)
+        if covered > 1:
+            return True
+    return False
+
+
+def _parkour_runway_coast(blocks, runway, pose):
+    x, y, z = pose.feet
+    vx, _, vz = pose.velocity
+    stop = (x + vx / (1 - _GROUND_FRICTION), y, z + vz / (1 - _GROUND_FRICTION))
+    return _parkour_ground_sweep(blocks, runway, pose.feet, stop)
+
+
+class _ParkourPlanningTerrain:
+    """Memoized facts for a synchronous proof against one observed terrain revision."""
+
+    def __init__(self, blocks):
+        self._parkour_support = lru_cache(maxsize=4096)(blocks._parkour_support)
+        self._flight_clearance = lru_cache(maxsize=8192)(blocks._flight_clearance)
+
+        @lru_cache(maxsize=4096)
+        def floor_is_air(cell):
+            return all(blocks._stance_air(blocks.observed_block(cell, layer=layer)) is True for layer in (0, 1))
+
+        @lru_cache(maxsize=4096)
+        def has_gap(first, last):
+            fx, y, fz = first[0] + .5, first[1], first[2] + .5
+            dx, dz = last[0] - first[0], last[2] - first[2]
+            samples = 4 * max(abs(dx), abs(dz))
+            for index in range(1, samples):
+                x, z = fx + dx * index / samples, fz + dz * index / samples
+                # An overlapping edge may support the foot while its center passes over air.
+                if floor_is_air((math.floor(x), y - 1, math.floor(z))):
+                    return True
+            return False
+
+        self.has_gap = has_gap
+
+
+def _parkour_candidate_search(blocks):
+    revision = terrain = None
+
+    def generate(view, source, in_bounds, expired, adaptive, destination):
+        nonlocal revision, terrain
+        if view is not blocks:
+            return _parkour_chain_candidates(view, source, in_bounds, expired, adaptive, destination)
+        current = blocks.dimension_id, blocks._navigation_revision
+        if revision != current:
+            revision, terrain = current, _ParkourPlanningTerrain(blocks)
+        return _parkour_chain_candidates(terrain, source, in_bounds, expired, adaptive, destination)
+
+    return generate
+
+
+def _parkour_chain_candidates(blocks, source, in_bounds, expired=None, adaptive=True, destination=None):
+    """Prove a level two-jump edge from observed supports and a stock input model."""
+    if not isinstance(blocks, _ParkourPlanningTerrain):
+        blocks = _ParkourPlanningTerrain(blocks)
+    sx, y, sz = source
+    if blocks._parkour_support((sx, y - 1, sz)) is not True:
+        return {}
+
+    def center(cell):
+        return cell[0] + .5, float(y), cell[2] + .5
+
+    def clear_pad(cell):
+        x, _, z = cell
+        return (in_bounds(cell) and blocks._parkour_support((x, y - 1, z)) is True
+                and blocks._flight_clearance(center(cell), center(cell)) is True)
+
+    if destination is not None and (destination[1] != y or not clear_pad(destination)):
+        return {}
+
+    # The maximum sprint stride bounds both runway and launch carry. The air
+    # acceleration and drag bound the subsequent stride regardless of heading.
+    ground_stride = _manual_acceleration(.13, True, True) / (1 - _GROUND_FRICTION)
+    runway_length = _PARKOUR_RUNUP_LIMIT * ground_stride
+    air_stride = max(ground_stride + .2, _manual_acceleration(.13, False, True) / (1 - _AIR_FRICTION))
+    first_reach = runway_length + _PARKOUR_FLIGHT_LIMIT * air_stride + 1.15
+    second_reach = _PARKOUR_FLIGHT_LIMIT * (air_stride + .2) + 1.15
+    radius = math.ceil(first_reach if destination is not None else first_reach + second_reach)
+    pads = tuple((x, y, z) for x in range(sx - radius, sx + radius + 1)
+                 for z in range(sz - radius, sz + radius + 1) if clear_pad((x, y, z)))
+    runway = tuple(cell for cell in pads if math.hypot(cell[0] - sx, cell[2] - sz) <= runway_length + 1.15)
+    landings = pads if destination is None else (destination,)
+
+    def launch_profiles(middle, yaw):
+        # Sprint speed observations can arrive after either of the first two inputs.
+        profiles = []
+        for walk_frames in (1, 2):
+            pose = _ParkourChainPose(center(source), (0., 0., 0.))
+            launches = []
+            for tick in range(_PARKOUR_RUNUP_LIMIT):
+                outside_source = _block_column(pose.feet[0], pose.feet[2]) != (sx, sz)
+                if (tick >= walk_frames and (adaptive or outside_source)
+                        and (contacts := _parkour_first_contacts(blocks, pose, yaw, middle))):
+                    launches.append((outside_source, contacts))
+                speed = .10 if tick < walk_frames else .13
+                pose = _ParkourChainInput(yaw, 1., speed).advance(blocks, runway, y, tick, pose)
+                if pose is None or not _parkour_runway_coast(blocks, runway, pose):
+                    break
+            profiles.append(launches)
+        return profiles
+
+    found = {}
+    for middle in pads:
+        if expired is not None and expired():
+            return {}
+        mx, _, mz = middle
+        if not 1 < math.hypot(mx - sx, mz - sz) <= first_reach or not blocks.has_gap(source, middle):
+            continue
+        destinations = tuple(
+            landing for landing in landings if abs(landing[0] - sx) + abs(landing[2] - sz) > 1
+            and 1 < math.hypot(landing[0] - mx, landing[2] - mz) <= second_reach and blocks.has_gap(middle, landing)
+        )
+        for heading, yaw in enumerate(_parkour_launch_yaws(center(source), middle)):
+            if heading and not adaptive:
+                break
+            possible = [landing for landing in destinations if landing not in found
+                        or (heading == 0 and found[landing].second_drive_limit > 1)]
+            if not possible:
+                break
+            profiles = launch_profiles(middle, yaw)
+            if not all(profiles):
+                continue
+            for landing in possible:
+                if expired is not None and expired():
+                    return {}
+                limits = [] if heading else [1]
+                if adaptive and landing not in found:
+                    limits.append(_PARKOUR_FLIGHT_LIMIT)
+                for limit in limits:
+                    if all(any((outside_source or limit > 1)
+                               and all(_parkour_second_launch(blocks, middle, landing, *contact, limit,
+                                                              full_support=limit > 1) is not None for contact in contacts)
+                               for outside_source, contacts in launches) for launches in profiles):
+                        found[landing] = _ParkourChain(runway, middle, landing, limit, yaw if heading else None)
+                        break
+    return found
+
+
+def _ground_release_confirmed(grounding: _PlayerCorrection, release_tick: int) -> bool:
+    tick, on_ground, _, (vx, _, vz) = grounding
+    return tick >= release_tick and on_ground and abs(vx) < _REST_SPEED and abs(vz) < _REST_SPEED
 
 
 def _matches_landing(landing: _Landing, tick: int, pos) -> bool:
@@ -694,6 +1085,7 @@ class Movement:
         self._stop_requested = False
         self._active_done: asyncio.Event | None = None
         self._navigation_pose: asyncio.Task | None = None
+        self._parkour_control: asyncio.Timeout | None = None
         self._navigation_wake: asyncio.Event | None = None
         self._navigation_edit: asyncio.Task | None = None
         self._follow_target_id: int | None = None
@@ -1103,13 +1495,12 @@ class Movement:
             on_ground = bool(packet.on_ground)
             self._observed_ground = on_ground
             self._velocity = (float(packet.pos_delta.x), float(packet.pos_delta.y), float(packet.pos_delta.z))
-            release_tick = self._unconfirmed_ground_release_tick
-            if (release_tick is not None and tick >= release_tick and on_ground
-                    and abs(self._velocity[0]) < _REST_SPEED and abs(self._velocity[2]) < _REST_SPEED):
-                self._unconfirmed_ground_release_tick = None
             self._fall_velocity = self._velocity[1] if not on_ground and self._velocity[1] < 0 else None
             corrected = (float(packet.pos.x), float(packet.pos.y), float(packet.pos.z))
             self._server_grounding = (tick, on_ground, corrected, self._velocity)
+            release_tick = self._unconfirmed_ground_release_tick
+            if release_tick is not None and _ground_release_confirmed(self._server_grounding, release_tick):
+                self._unconfirmed_ground_release_tick = None
             if self._observe_travel_position is not None:
                 self._observe_travel_position(tick, on_ground, corrected, self._velocity[1])
             if on_ground:
@@ -1566,6 +1957,7 @@ class Movement:
                           manual_input: bool = False, control_update: _ManualControlUpdate | None = None,
                           track_stationary_jump: bool = False, _flight_toggle: bool = False,
                           predict_grounded: bool = False, _ascent_takeoff_speed: float | None = None,
+                          track_controls: bool = False, on_transport_send: Callable[[int], None] | None = None,
                           descent_blocks: "Blocks | None" = None, descent_footing: _PredictedDescent | None = None,
                           collision_motion: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
                           ordinary_step: PlayerSimulationState | None = None, hold_position: bool = False):
@@ -1808,7 +2200,7 @@ class Movement:
             flags.append(b.PlayerAuthInputPacket.InputData.SPRINTING)
         if sprint_key and boat is None:
             flags.append(b.PlayerAuthInputPacket.InputData.SPRINT_DOWN)
-        if sprint_changed:
+        if sprint_changed or (release_sprint and not sprinting):
             flags.append(
                 b.PlayerAuthInputPacket.InputData.START_SPRINTING
                 if sprinting else b.PlayerAuthInputPacket.InputData.STOP_SPRINTING
@@ -1944,8 +2336,18 @@ class Movement:
                     descent_blocks, descent_blocks.dimension_id, pose,
                 )
         self._sending_rotation = rotation
+        may_have_sent = False
         try:
-            await self.packets.send(packet)
+            if track_controls or on_transport_send is not None:
+                def mark_input_submission():
+                    nonlocal may_have_sent
+                    may_have_sent = track_controls
+                    if on_transport_send is not None:
+                        on_transport_send(tick)
+
+                await self.packets.send(packet, _before_send=mark_input_submission)
+            else:
+                await self.packets.send(packet)
             if generation == self._pose_generation and self._teleport_pending == teleport_pending:
                 self._last_submitted_rotation = rotation
                 if look is not None:
@@ -1956,6 +2358,14 @@ class Movement:
                         self._finish_look(tick)
             landing = self._landing_candidate
         except (Exception, asyncio.CancelledError):
+            if (may_have_sent and generation == self._pose_generation and not self._changing_dimension
+                    and self._teleport_pending == teleport_pending):
+                # A supplied transport can accept a packet and still be awaiting when interrupted.
+                # Keep its release and grounding obligations without committing a predicted move.
+                self._sprint_release_pending |= sprinting
+                self._jump_was_pressed |= jump_down
+                if landing_target is not None:
+                    self._pending_landing = self._landing_candidate
             self._discard_predicted_jump()
             if self._predicted_descent is descent_candidate:
                 self._predicted_descent = None
@@ -2862,6 +3272,8 @@ class Movement:
         done = self._active_done
         if done is not None:
             self._stop_requested = True
+            if self._parkour_control is not None and not self._parkour_control.expired():
+                self._parkour_control.reschedule(asyncio.get_running_loop().time())
             if self._navigation_pose is not None:
                 self._navigation_pose.cancel()
             self._cancel_navigation_edit()
@@ -3791,6 +4203,22 @@ class Movement:
         x, eye_y, z = self._input_position
         return (x, eye_y - 1.62, z), (self._velocity[0], self._velocity[2])
 
+    def _parkour_motion(self, blocks, sprint_start=None) -> bool:
+        marker = self._observed_sprint_speed_at
+        speed = math.isclose(self._movement_speed, .10, abs_tol=1e-6) or (
+            sprint_start is not None and marker is not None and marker[1] == self._pose_generation
+            and marker[2] > sprint_start and math.isclose(self._movement_speed, .13, abs_tol=1e-6)
+        )
+        hunger = None if self._navigation_hunger is None else self._navigation_hunger()
+        flags = self.packets.protocol.binding.ActorFlags
+        return (blocks._protocol == 2225 and blocks._player_game_type in ("ADVENTURE", "SURVIVAL") and speed
+                and hunger is not None and math.isfinite(hunger) and hunger > 6
+                and self._gap_jump_allowed is not None and self._gap_jump_allowed()
+                and self._input_source is None and not self._sneaking
+                and not (self._swimming or self._incompatible_pose() or self._gliding_or_crawling())
+                and not (self._actor_flag(flags.SNEAKING) or self._actor_flag(flags.USINGITEM))
+                and (sprint_start is not None or not (self._sprint_key or self._sprinting)))
+
     def _navigation_graph(self, blocks, start, rules, *, legacy=False, ordinary_land=True) -> _StandingGraph:
         calibrated = not legacy and self._standard_ground_motion(blocks)
         surface_walking = ordinary_land and not legacy
@@ -3803,6 +4231,9 @@ class Movement:
             grass_path_walking=partial(self._standard_ground_motion, blocks) if surface_walking else None,
             carpet_walking=calibrated and surface_walking,
             ascent_jump_boost=self._navigation_ascent_boost(blocks),
+            allow_parkour=(not legacy and rules.allow_parkour and rules.allow_sprinting
+                           and self._parkour_motion(blocks)),
+            parkour_chains=_parkour_candidate_search(blocks),
         )
 
     def plan_navigation(self, blocks, goal: NavigationGoal, rules: NavigationRules, *,
@@ -4216,6 +4647,9 @@ class Movement:
         )
         rolling = False
         corner_corridor = last_cruise_corridor = recenter_corridor = None
+        parkour_ground_cells = ()
+        parkour_landing_stamp = None
+        unsettled_walkoff = None
         skipped_corner = None
         recovered_sprint = None
         sprint_start = sprint_corridor = None
@@ -4535,6 +4969,21 @@ class Movement:
             self._set_facing(self._rotation[0], math.degrees(yaw))
             return self._ground_target_directions(dx, dz, yaw)
 
+        def check_parkour_ground_step(origin, proposal):
+            x, y, z = origin
+            nx, ny, nz = proposal
+            level = parkour_ground_cells[0][1]
+            stop_x = x + (nx - x) / (1 - _GROUND_FRICTION)
+            stop_z = z + (nz - z) / (1 - _GROUND_FRICTION)
+            if (abs(y - (level + 1.62)) > .001 or ny != y
+                    or not _parkour_ground_sweep(blocks, parkour_ground_cells, (x, float(level), z),
+                                                  (stop_x, float(level), stop_z))):
+                raise _StraightWalkUnsafe
+
+        def parkour_pose_stamp():
+            return (self._pose_generation, self._position_sequence, self._correction_count,
+                    self._prediction_pose_revision)
+
         def carpet_leg(source, destination):
             return (graph.carpet_walking and source[1] == destination[1]
                     and (blocks._walking_carpet(source) or blocks._walking_carpet(destination)))
@@ -4787,6 +5236,9 @@ class Movement:
             finally:
                 self._navigation_wake = previous_wake
 
+        def route_allows_parkour():
+            return graph.allow_parkour and (active_plan is None or not active_plan.edits)
+
         ordinary_departure = partial(self._navigation_ordinary_start, blocks)
 
         def walk_leg(source, destination, *, live_departure=False):
@@ -4800,7 +5252,20 @@ class Movement:
             if (graph.ascent_jump_boost and destination[1] > source[1]
                     and self._foot_cell(self._input_position) == source):
                 return graph.edge(source, destination, ascent_start=self._navigation_ascent_start(graph.ascent_jump_boost))
-            return graph.edge(source, destination, ordinary_start=ordinary_departure if live_departure else None)
+            ordinary = graph.edge(
+                source, destination, ordinary_start=ordinary_departure if live_departure else None,
+                allow_parkour=route_allows_parkour(),
+            )
+            if ordinary is not True and parkour_chain(source, destination) is not None:
+                return True
+            return ordinary
+
+        def parkour_chain(source, destination):
+            if (not route_allows_parkour() or source[1] != destination[1]
+                    or abs(source[0] - destination[0]) + abs(source[2] - destination[2]) <= 1):
+                return None
+            return (graph.parkour_chains(source, expired, adaptive=False, destination=destination).get(destination)
+                    or graph.parkour_chains(source, expired, destination=destination).get(destination))
 
         def check_door_step(origin, proposal, source, destination):
             if (self._observed_ground is False or not self._standard_ground_motion(blocks)
@@ -5195,6 +5660,11 @@ class Movement:
                 tread_motion_pose, tread_motion_position = stamp, supported
             return tick
 
+        def mark_walkoff_submission(tick):
+            nonlocal release_input, unsettled_walkoff
+            release_input = True
+            unsettled_walkoff = (tick, self._pose_generation, self._teleport_pending)
+
         async def send_ground_frame(directions, walk_args, validate, slot_ns):
             nonlocal pressure_contact
             proposal_ground = None
@@ -5233,7 +5703,7 @@ class Movement:
             active_sprint, checked_strip = sprint_start, sprint_corridor
             if active_sprint is not None:
                 self._sprint_key = False
-                self._sprint_release_pending = self._sprinting
+                self._sprint_release_pending |= self._sprinting
                 sprint_start = sprint_corridor = None
 
             def check_sprint_coast(origin, proposal):
@@ -5251,7 +5721,8 @@ class Movement:
                                     and self._unconfirmed_ground_release_tick is None) else None)
             release_tick, generation = self._tick, self._pose_generation
             checked_ground = not sneak_changed and (passage_hold or neutral is not None and (
-                checked_strip is not None or release_walk_height is not None or release_ground_step is not None
+                checked_strip is not None or release_walk_height is not None
+                or release_ground_step is not None or parkour_ground_cells
             ))
 
             def coasting():
@@ -5299,6 +5770,8 @@ class Movement:
                         validate = release_ground_step
                         if validate is None and release_walk_height is not None:
                             validate = partial(check_surface_coast, release_walk_height)
+                        if parkour_ground_cells:
+                            validate = check_parkour_ground_step
                         try:
                             coast_check = validate
                             if rules.pressure_passages:
@@ -5308,7 +5781,8 @@ class Movement:
                                     check_pressure_step(origin, proposal, acquire=False)
 
                                 coast_check = check_pressure_release
-                            if validate is not None and water_has_footing(self._foot_cell(self._input_position)[1]):
+                            if parkour_ground_cells or (validate is not None
+                                    and water_has_footing(self._foot_cell(self._input_position)[1])):
                                 await self._send_input(False, move_vector=neutral, walk_height=release_walk_height,
                                                        predict_grounded=True, validate_step=coast_check)
                             else:
@@ -5347,11 +5821,18 @@ class Movement:
                 release_direct_coast = False
                 return True
             finally:
-                if (not finished and checked_ground and self._unconfirmed_ground_release_tick is None
-                        and self._pose_generation == generation and can_release_input()
-                        and horizontal_speed() >= _REST_SPEED):
-                    # An interrupted release leaves idle input in charge before coasting was settled.
-                    self._unconfirmed_ground_release_tick = release_tick
+                if (not finished and not sneak_changed and self._unconfirmed_ground_release_tick is None
+                        and self._pose_generation == generation and can_release_input()):
+                    if unsettled_walkoff is not None and unsettled_walkoff[1:] == (generation, self._teleport_pending):
+                        # The transport could have accepted the direction before local velocity was committed.
+                        tick = unsettled_walkoff[0]
+                        grounding = self._server_grounding
+                        if (grounding is None or grounding[2] is not self.position
+                                or not _ground_release_confirmed(grounding, tick)):
+                            self._unconfirmed_ground_release_tick = tick
+                    elif checked_ground and horizontal_speed() >= _REST_SPEED:
+                        # An interrupted release leaves idle input in charge before coasting was settled.
+                        self._unconfirmed_ground_release_tick = release_tick
 
         async def brake_sprint():
             if remaining <= 0 or not await release(budgeted=True):
@@ -8933,6 +9414,539 @@ class Movement:
                 self._observe_travel_position = None
                 release_input = False
 
+        # Preserve scheduling slack and the established two neutral release frames.
+        parkour_control_deadline = None if deadline is None else deadline - 3 * TICK_PERIOD_NS / 1e9
+
+        def check_control_budget(until):
+            if until is not None and loop.time() >= until:
+                raise _WalkInterrupted(outcome("budget"))
+
+        @asynccontextmanager
+        async def control_window(until):
+            if self._stop_requested:
+                raise _WalkInterrupted(outcome("stopped"))
+            check_control_budget(until)
+            budget = asyncio.timeout_at(until)
+            operation_error = None
+            try:
+                async with budget:
+                    self._parkour_control = budget
+                    try:
+                        yield
+                    except TimeoutError as error:
+                        operation_error = error
+                        raise
+                    finally:
+                        self._parkour_control = None
+            except TimeoutError as error:
+                if error is operation_error or not budget.expired():
+                    raise
+                status = "stopped" if self._stop_requested else "budget"
+                raise _WalkInterrupted(outcome(status)) from error
+
+        async def cross_parkour(source, landing):
+            nonlocal remaining, submitted, release_input, use_ground_velocity
+
+            lane = _parkour_lane(source, landing)
+            assert lane is not None
+            runway = lane[:3]
+            landing_columns = frozenset({(landing[0], landing[2])})
+            dx, dz = lane[1][0] - source[0], lane[1][2] - source[2]
+            yaw = math.atan2(-dx, dz)
+            heading = math.degrees(yaw)
+            level = source[1]
+            position = self._input_position
+            if (self._teleport_pending is not None or self._jump_was_pressed
+                    or not self._at_standing_height(level, tolerance=.001)
+                    or self._observed_ground is False or self._pending_landing is not None
+                    or self._position_sequence == self._external_motion_position_sequence
+                    or not at_center(source, position[0], position[2]) or horizontal_speed() >= _REST_SPEED):
+                return abandon("unknown", "position_changed")
+            # Reserve the full run-up, flight, and coast before driving toward the lip.
+            reserved = 34
+            if remaining < reserved or (deadline is not None and loop.time() + reserved * .05 > deadline):
+                return outcome("budget")
+
+            sent_tick = sprint_tick = self._tick
+            pose = self._pose_generation, self._last_correction_tick, self.position
+            prediction_revision = self._prediction_pose_revision
+            airborne = touched = settled = False
+            drive_frames = None
+            air_frame = 0
+            previous_drive = False
+            send_deadline = None
+            self._sprint_key = True
+            use_ground_velocity = True
+
+            def feet(point):
+                return point[0], point[1] - 1.62, point[2]
+
+            def runway_support(point):
+                return any(_parkour_top_support(blocks, cell, point[0], point[2]) is True for cell in runway)
+
+            def validate(origin, proposal):
+                nonlocal touched
+                start, end = feet(origin), feet(proposal)
+                lateral = (end[0] - source[0] - .5) * dz - (end[2] - source[2] - .5) * dx
+                if abs(lateral) > .18:
+                    raise _StraightWalkUnsafe
+                if airborne and not touched and self._jump_velocity < 0 and end[1] <= level + .001:
+                    end = end[0], start[1] + self._jump_velocity, end[2]
+                    contact = _parkour_touchdown(blocks, landing, start, end)
+                    if contact is False or contact is None:
+                        raise _StraightWalkUnsafe
+                    touched = True
+                elif blocks._flight_clearance(start, end) is not True:
+                    raise _StraightWalkUnsafe
+                if touched:
+                    if _parkour_top_support(blocks, landing, end[0], end[2]) is not True:
+                        raise _StraightWalkUnsafe
+                elif not airborne:
+                    if not runway_support(end):
+                        raise _StraightWalkUnsafe
+                    # Keep sufficient runway to release safely if the jump is declined.
+                    stop = (start[0] + (end[0] - start[0]) / (1 - _GROUND_FRICTION), level,
+                            start[2] + (end[2] - start[2]) / (1 - _GROUND_FRICTION))
+                    if not runway_support(stop):
+                        raise _StraightWalkUnsafe
+                check_control_budget(send_deadline)
+
+            try:
+                while True:
+                    if (result := interrupted()) is not None:
+                        return result
+                    self._require_follow_reader()
+                    if (pose != (self._pose_generation, self._last_correction_tick, self.position)
+                            or prediction_revision != self._prediction_pose_revision
+                            or self._teleport_pending is not None or self._tick != sent_tick):
+                        return abandon("unknown", "position_changed")
+                    if remaining <= 0:
+                        return outcome("budget")
+                    if (graph.parkour_edge(source, landing) is not True
+                            or not self._parkour_motion(blocks, sprint_tick)):
+                        return abandon("unknown", "edge_unavailable")
+                    x, y, z = self._input_position
+                    if touched and _parkour_goal_stop(blocks, landing, feet(self._input_position), self._velocity) is True:
+                        if self._sprint_key or self._sprinting or self._jump_was_pressed:
+                            return abandon("unknown", "edge_unavailable")
+                        settled = True
+                        release_input = False
+                        self._pending_landing = None
+                        return None
+                    jump = False
+                    if not airborne:
+                        progress = (x - source[0] - .5) * dx + (z - source[2] - .5) * dz
+                        if progress >= 1.90:
+                            if (progress > 2.24 or horizontal_speed() < .14 or self._observed_ground is False
+                                    or not math.isclose(self._movement_speed, .13, abs_tol=1e-6)
+                                    or not runway_support(self._input_position)):
+                                return abandon("unknown", "edge_unavailable")
+                            launch = (x, float(level), z)
+                            for frames in (10, 9, 8, 11, 7):
+                                predictions = (
+                                    _parkour_predict_jump(blocks, launch, self._velocity, yaw, landing, count, speed)
+                                    for count in (frames, frames + 1) for speed in (.10, .13)
+                                )
+                                if all(point is not None for point in predictions):
+                                    drive_frames = frames
+                                    break
+                            if drive_frames is None:
+                                return abandon("unknown", "edge_unavailable")
+                            jump = airborne = True
+                    drive = not airborne or air_frame < drive_frames
+                    if not drive and self._sprint_key:
+                        self._sprint_key = False
+                        self._sprint_release_pending = self._sprinting
+                    if drive and remaining < 3:
+                        return outcome("budget")
+                    send_deadline = (parkour_control_deadline
+                                     if drive or previous_drive or self._sprinting or self._jump_was_pressed else None)
+                    self._set_facing(0., heading)
+                    release_input = True
+                    async with control_window(send_deadline):
+                        submitted_tick = await send_input(
+                            False, move_vector=(0., float(drive)), jump_pressed=jump, validate_step=validate,
+                            landing_target=(level, landing_columns) if jump else None, track_controls=True,
+                        )
+                    previous_drive = drive
+                    sent_tick = submitted_tick + 1
+                    remaining -= 1
+                    submitted += int(drive)
+                    air_frame += int(airborne)
+                    wait_deadline = parkour_control_deadline if drive or self._sprinting or self._jump_was_pressed else None
+                    async with control_window(wait_deadline):
+                        await asyncio.sleep(.05)
+            except _StraightWalkUnsafe:
+                return abandon("unknown", "edge_unavailable")
+            finally:
+                if not settled:
+                    self._sprint_key = False
+                    self._sprint_release_pending |= self._sprinting
+                    if airborne:
+                        use_ground_velocity = False
+
+        async def cross_parkour_chain(source, landing, chain):
+            nonlocal remaining, submitted, release_input, use_ground_velocity
+
+            position = self._input_position
+            prediction_pose = self._ordinary_prediction_pose()
+            supported_arrival = (source in parkour_ground_cells and parkour_pose_stamp() == parkour_landing_stamp
+                                 and self._jump_floor_y is None and abs(position[1] - source[1] - 1.62) <= .001)
+            standing = (supported_arrival or (self._observed_ground is True
+                                              and self._at_standing_height(source[1], tolerance=.001)))
+            if (self._teleport_pending is not None or self._jump_was_pressed
+                    or self._jump_start_tick is not None or self._pending_landing is not None
+                    or prediction_pose is None or self._position_sequence == self._external_motion_position_sequence
+                    or not standing
+                    or not at_center(source, position[0], position[2]) or horizontal_speed() >= _REST_SPEED):
+                return abandon("unknown", "position_changed")
+            # Two stock flights plus the runway, the handoff and a grounded coast.
+            reserved = 2 * _PARKOUR_FLIGHT_LIMIT + 14
+            if remaining < reserved or (deadline is not None and loop.time() + reserved * .05 > deadline):
+                return outcome("budget")
+            def feet(eye):
+                return eye[0], eye[1] - 1.62, eye[2]
+
+            level = feet(position)[1]
+            yaw = chain.first_yaw
+            if yaw is None:
+                yaw = math.atan2(source[0] - chain.middle[0], chain.middle[2] - source[2])
+            pose = _ParkourChainPose(feet(position), self._velocity)
+            generation, correction, observed = self._pose_generation, self._last_correction_tick, self.position
+            correction_count = self._correction_count
+            position_sequence = self._position_sequence
+            sent_tick = sprint_tick = self._tick
+            history: dict[int, tuple[_ParkourChainInput, _ParkourChainPose]] = {}
+            slot = perf_counter_ns()
+            settled = False
+            second_yaw = yaw
+            second_drive_frames = 1
+            second_launch_tick = confirmed_after = None
+            middle_touched = final_touched = False
+            middle_hold_sent = False
+            silent = True
+            silent_rebased = False
+            last_submitted_direction = False
+            rest_frames = 0
+            landing_columns = frozenset({(landing[0], landing[2])})
+
+            def controls_pending():
+                return last_submitted_direction or self._sprinting or self._jump_was_pressed
+
+            def neutral_stop(start, *, finish_driving=False):
+                for tick in range(sent_tick, sent_tick + _PARKOUR_FLIGHT_LIMIT):
+                    drive = float(finish_driving and tick - second_launch_tick < second_drive_frames)
+                    frame = _ParkourChainInput(second_yaw, drive, self._movement_speed)
+                    start = frame.advance(blocks, chain.runway, level, tick, start)
+                    if start is None:
+                        return None
+                    if start.launch_tick is None:
+                        return _parkour_predict_stop(blocks, landing, start.feet, start.velocity, frame.yaw, frame.speed)
+                return None
+
+            def preserves_landing_margin(committed, point, velocity, replayed):
+                sustained = second_drive_frames > 2
+                reference = neutral_stop(pose, finish_driving=sustained)
+                if reference is None:
+                    return False
+                corrected_stop = neutral_stop(replayed, finish_driving=sustained)
+                if corrected_stop is None:
+                    return False
+                if sustained:
+                    # Recheck the remaining drive and require full support even between the two stops.
+                    x, _, z = reference
+                    nx, _, nz = corrected_stop
+                    return (blocks._flight_clearance(reference, corrected_stop) is True
+                            and all(blocks._parkour_support(cell) is True for cell in
+                                    _walking_sweep(landing[1] - 1, x, z, nx - x, nz - z)))
+                for axis in (0, 2):
+                    drift = abs(point[axis] - committed.feet[axis])
+                    drift += (abs(velocity[axis] - committed.velocity[axis]) + _REST_SPEED) / (1 - _AIR_FRICTION)
+                    inset = _PLAYER_HALF_WIDTH + drift
+                    if not landing[axis] + inset < reference[axis] < landing[axis] + 1 - inset:
+                        return False
+                return _walking_footprint(landing[1], corrected_stop[0], corrected_stop[2]) == {landing}
+
+            def replay_correction():
+                nonlocal pose, correction, correction_count, observed, position_sequence, silent, silent_rebased
+                nonlocal confirmed_after, final_touched, rest_frames
+                current_pose = self._ordinary_prediction_pose()
+                if (generation != self._pose_generation or self._teleport_pending is not None
+                        or current_pose is None or current_pose[:2] != prediction_pose[:2]):
+                    return False
+                new_corrections = self._correction_count - correction_count
+                if (second_launch_tick is not None
+                        and (new_corrections > 1 or (new_corrections and self._last_correction_tick == correction))):
+                    # The ordinary observer exposes only the latest accepted correction.
+                    silent = False
+                correction_count = self._correction_count
+                latest_sequence = self._position_sequence
+                if self._last_correction_tick == correction:
+                    if new_corrections:
+                        final_touched = False
+                        rest_frames = 0
+                    return self.position is observed and latest_sequence == position_sequence
+                feedback = self._server_grounding
+                if (feedback is None or feedback[0] != self._last_correction_tick or self.position is not feedback[2]
+                        or not correction < feedback[0] < sent_tick or feedback[0] not in history):
+                    return False
+                if latest_sequence != position_sequence + 1:
+                    # The correction replaced another position that this action did not consume.
+                    silent = False
+                tick, grounded, corrected, velocity = feedback
+                _, committed = history[tick]
+                point = feet(corrected)
+                if (grounded != (committed.launch_tick is None) or not all(map(math.isfinite, (*point, *velocity)))
+                        or blocks._flight_clearance(point, point) is not True):
+                    return False
+                confirms_landing = (grounded and second_launch_tick is not None and tick > second_launch_tick
+                                    and committed.platform == landing)
+                if grounded:
+                    supports = chain.runway if committed.platform is None else (committed.platform,)
+                    if (abs(point[1] - level) > .001
+                            or (confirms_landing and _block_column(point[0], point[2]) != (landing[0], landing[2]))
+                            or not any(_parkour_top_support(blocks, cell, point[0], point[2]) is True
+                                       for cell in supports)):
+                        return False
+                    # Vanilla can report idle gravity on a grounded correction.
+                    velocity = (velocity[0], 0., velocity[2])
+                elif not level < point[1] <= level + 1.30:
+                    return False
+                replayed = replace(committed, feet=point, velocity=velocity, rise=velocity[1])
+                rebuilt = {}
+                for index in range(tick + 1, sent_tick):
+                    if index not in history:
+                        return False
+                    frame, _ = history[index]
+                    replayed = frame.advance(blocks, chain.runway, level, index, replayed)
+                    if replayed is None:
+                        return False
+                    rebuilt[index] = frame, replayed
+                if second_launch_tick is not None and tick >= second_launch_tick and not grounded:
+                    confirmed_after = None
+                    # Require a new descending submission after the unique compatible airborne rebase.
+                    if (silent and not silent_rebased and new_corrections == 1 and not final_touched
+                            and committed.platform == replayed.platform == landing
+                            and committed.launch_tick == replayed.launch_tick == second_launch_tick
+                            and committed.rise > 0 and velocity[1] > 0
+                            and abs(point[1] - committed.feet[1]) <= _POSE_TOLERANCE
+                            and abs(velocity[1] - committed.rise) <= _POSE_TOLERANCE
+                            and not any(frame.launch_to is not None or frame.direction and (
+                                second_drive_frames <= 2 or frame.direction != 1. or frame.yaw != second_yaw
+                                or index - second_launch_tick >= second_drive_frames
+                            ) for index, (frame, _) in rebuilt.items())
+                            and preserves_landing_margin(committed, point, velocity, replayed)):
+                        silent_rebased = True
+                    else:
+                        silent = False
+                history.clear()
+                history.update(rebuilt)
+                pose, correction, observed = replayed, tick, corrected
+                position_sequence = latest_sequence
+                if confirms_landing:
+                    confirmed_after = sent_tick
+                else:
+                    # History replay can reconstruct contact, but cannot submit it again.
+                    final_touched = False
+                rest_frames = 0
+                x, y, z = pose.feet
+                self._input_position = (x, y + 1.62, z)
+                self._velocity = pose.velocity
+                self._jump_start_tick = pose.launch_tick
+                self._jump_floor_y = level + 1.62 if pose.launch_tick is not None else None
+                self._jump_velocity = pose.rise
+                return True
+
+            def finish_from(point, velocity):
+                return _parkour_second_launch(blocks, chain.middle, landing, point, velocity,
+                                               chain.second_drive_limit, full_support=chain.second_drive_limit > 1)
+
+            def finish_after_hold(pose):
+                return _parkour_second_launch(blocks, chain.middle, landing, pose.feet, pose.velocity,
+                                               max(2, chain.second_drive_limit), full_support=True)
+
+            def first_jump_is_safe():
+                contacts = _parkour_first_contacts(blocks, pose, yaw, chain.middle)
+                return bool(contacts) and all(finish_from(*contact) is not None for contact in contacts)
+
+            def checked_middle_hold(speed):
+                # Keep the second flight, settle checks and release within the original budget.
+                reserve = _PARKOUR_FLIGHT_LIMIT + 2 * _GAP_SETTLE_FRAMES + 4
+                if (middle_hold_sent or remaining < reserve or (deadline is not None
+                        and loop.time() + reserve * TICK_PERIOD_NS / 1e9 > deadline)):
+                    return None
+                def second_after(hold):
+                    after = hold.advance(blocks, chain.runway, level, sent_tick, pose)
+                    if after is not None and _parkour_runway_coast(blocks, (chain.middle,), after):
+                        return finish_after_hold(after)
+                    return None
+
+                neutral = _ParkourChainInput(yaw, 0., speed)
+                if (finish := second_after(neutral)) is None:
+                    return None
+                if finish[1] > 2:
+                    # For a sustained second jump, keep sprint through the grounded handoff
+                    # when both observed speeds admit a shorter flight input and a safe stop.
+                    forward = _ParkourChainInput(yaw, _SPRINT_FORWARD_THRESHOLD, speed)
+                    if all((next_finish := second_after(replace(forward, speed=value))) is not None
+                           and next_finish[1] < finish[1] for value in (.10, .13)):
+                        return forward
+                return neutral
+
+            self._sprint_key = True
+            use_ground_velocity = True
+            try:
+                while True:
+                    wait_deadline = parkour_control_deadline if controls_pending() else None
+                    async with control_window(wait_deadline):
+                        slot = await wait_walk_slot(slot)
+                        check_control_budget(wait_deadline)
+                    if (result := interrupted()) is not None:
+                        return result
+                    self._require_follow_reader()
+                    if self._tick != sent_tick or not replay_correction():
+                        return abandon("unknown", "position_changed")
+                    if (not self._parkour_motion(blocks, sprint_tick)
+                            or _parkour_top_support(blocks, chain.middle, chain.middle[0] + .5,
+                                                    chain.middle[2] + .5) is not True
+                            or _parkour_top_support(blocks, landing, landing[0] + .5, landing[2] + .5) is not True):
+                        return abandon("unknown", "edge_unavailable")
+
+                    point = pose.feet
+                    grounded = pose.launch_tick is None
+                    resting = (pose.platform == landing and grounded
+                               and _parkour_goal_stop(blocks, landing, point, pose.velocity) is True
+                               and not (self._sprint_key or controls_pending()))
+                    if not resting:
+                        rest_frames = 0
+                    pending = (second_launch_tick, landing[1], landing_columns)
+                    confirmed = confirmed_after is not None and sent_tick > confirmed_after
+                    silent_arrival = (silent and final_touched and rest_frames >= _GAP_SETTLE_FRAMES
+                                      and self._pending_landing == pending
+                                      and _parkour_supported_footprint(blocks, landing, point))
+                    if resting and (confirmed or silent_arrival):
+                        settled = True
+                        release_input = False
+                        if self._pending_landing == pending:
+                            self._pending_landing = None
+                        self._velocity = (0., 0., 0.)
+                        return None
+                    if rest_frames >= 2 * _GAP_SETTLE_FRAMES:
+                        return abandon("unknown", "landing_unconfirmed")
+                    if remaining <= 0:
+                        return outcome("budget")
+                    speed = self._movement_speed
+                    holding_middle = False
+                    if pose.platform is None:
+                        frame = _ParkourChainInput(yaw, 1., speed)
+                        if sent_tick - sprint_tick >= _PARKOUR_RUNUP_LIMIT:
+                            return abandon("unknown", "edge_unavailable")
+                        if ((chain.second_drive_limit > 1 or _block_column(point[0], point[2]) != (source[0], source[2]))
+                                and math.isclose(speed, .13, abs_tol=1e-6) and first_jump_is_safe()):
+                            frame = replace(frame, launch_to=chain.middle)
+                    elif pose.platform == chain.middle:
+                        frame = _ParkourChainInput(yaw, 1., speed)
+                        if grounded:
+                            if not middle_touched:
+                                return abandon("unknown", "landing_unconfirmed")
+                            if middle_hold_sent:
+                                finish = finish_after_hold(pose)
+                                if finish is None:
+                                    return abandon("unknown", "edge_unavailable")
+                                second_yaw, second_drive_frames = finish
+                                frame = _ParkourChainInput(second_yaw, 1., speed, landing)
+                            elif (finish := finish_from(point, pose.velocity)) is not None:
+                                second_yaw, second_drive_frames = finish
+                                hold = checked_middle_hold(speed)
+                                holding_middle = hold is not None
+                                frame = hold or _ParkourChainInput(second_yaw, 1., speed, landing)
+                            else:
+                                next_pose = frame.advance(blocks, chain.runway, level, sent_tick, pose)
+                                if next_pose is None or finish_from(next_pose.feet, next_pose.velocity) is None:
+                                    return abandon("unknown", "edge_unavailable")
+                    elif not grounded and second_launch_tick is not None and sent_tick - second_launch_tick < second_drive_frames:
+                        frame = _ParkourChainInput(second_yaw, 1., speed)
+                    else:
+                        self._sprint_key = False
+                        self._sprint_release_pending = self._sprinting
+                        frame = _ParkourChainInput(second_yaw, 0., speed)
+                        if grounded and not (silent and silent_rebased and confirmed_after is None):
+                            coast = _parkour_predict_stop(blocks, landing, point, pose.velocity, second_yaw, speed)
+                            full_support = middle_hold_sent or chain.second_drive_limit > 1
+                            if (coast is None or pose.velocity[1] < 0 or (full_support
+                                    and not _parkour_supported_footprint(blocks, landing, coast))):
+                                # At touchdown, prefer a verified stop farther inside the exact cell.
+                                stops = [(brake, stop) for brake in _PARKOUR_BRAKES
+                                         if (stop := _parkour_predict_stop(
+                                             blocks, landing, point, pose.velocity, second_yaw, speed, brake,
+                                         )) is not None and (not full_support
+                                                              or _parkour_supported_footprint(blocks, landing, stop))]
+                                if not stops:
+                                    return abandon("unknown", "edge_unavailable")
+                                center = (landing[0] + .5, level, landing[2] + .5)
+                                brake, _ = min(stops, key=lambda candidate: math.dist(candidate[1], center))
+                                frame = replace(frame, direction=brake)
+
+                    if frame.direction and remaining < 3:
+                        return outcome("budget")
+                    proposal = frame.advance(blocks, chain.runway, level, sent_tick, pose)
+                    if proposal is None:
+                        return abandon("unknown", "edge_unavailable")
+                    if proposal.platform is None and not _parkour_runway_coast(blocks, chain.runway, proposal):
+                        return abandon("unknown", "edge_unavailable")
+
+                    target = frame.launch_to
+                    # The first neutral frame still releases controls from the prior input.
+                    send_deadline = (parkour_control_deadline
+                                     if frame.direction or target is not None or controls_pending() else None)
+
+                    def validate(origin, end):
+                        if not (math.dist(feet(origin), point) <= .001
+                                and math.dist(feet(end), proposal.feet) <= .001):
+                            raise _StraightWalkUnsafe
+                        check_control_budget(send_deadline)
+
+                    if target is not None and (self._jump_start_tick is not None or self._jump_was_pressed):
+                        return abandon("unknown", "position_changed")
+                    landing_target = None if target is None else (target[1], frozenset({(target[0], target[2])}))
+                    self._set_facing(0., math.degrees(frame.yaw))
+                    release_input = True
+                    async with control_window(send_deadline):
+                        tick = await send_input(
+                            False, move_vector=(0., frame.direction), jump_pressed=target is not None,
+                            predict_grounded=grounded, validate_step=validate, landing_target=landing_target,
+                            track_controls=True,
+                        )
+                    assert tick == sent_tick
+                    last_submitted_direction = bool(frame.direction)
+                    history[tick] = frame, proposal
+                    if target == landing:
+                        second_launch_tick = tick
+                    elif holding_middle:
+                        middle_hold_sent = True
+                    if pose.launch_tick is not None and proposal.launch_tick is None:
+                        if proposal.platform == chain.middle:
+                            middle_touched = True
+                        elif proposal.platform == landing:
+                            final_touched = True
+                    if resting and frame.direction == 0.:
+                        rest_frames += 1
+                    pose = proposal
+                    sent_tick, remaining = tick + 1, remaining - 1
+                    submitted += int(bool(frame.direction))
+                    slot = _next_input_slot(slot, perf_counter_ns())
+            except _WalkInterrupted as stop:
+                return stop.result
+            except _StraightWalkUnsafe:
+                return abandon("unknown", "edge_unavailable")
+            finally:
+                if not settled:
+                    self._sprint_key = False
+                    self._sprint_release_pending |= self._sprinting
+                    use_ground_velocity = False
+                    if generation == self._pose_generation and not replay_correction():
+                        self._finish_jump()
+
         def gap_prediction_stamp():
             observation = self.position_observation
             if (self._observed_ground is not True or observation is None
@@ -9291,6 +10305,10 @@ class Movement:
                         x, y, z = self._input_position
                         current = self._foot_cell(self._input_position)
                         current_y = current[1]
+                        if parkour_ground_cells and (current not in parkour_ground_cells
+                                or parkour_pose_stamp() != parkour_landing_stamp
+                                or self._teleport_pending is not None):
+                            return abandon("unknown", "position_changed")
                         if water_footing is not None:
                             generation, sequence, _ = water_footing
                             correction = self._server_grounding
@@ -9379,7 +10397,15 @@ class Movement:
                                     continue
                         # Position-only updates cannot turn an airborne correction into a stance.
                         tread_standing = False
-                        if deck_walk or descent_walk or water_walk or mixed_footing:
+                        if parkour_ground_cells:
+                            # A compatible old airborne correction remains a server observation.
+                            # The committed contact and coast permit supported movement from this pose.
+                            try:
+                                check_parkour_ground_step(self._input_position, self._input_position)
+                            except _StraightWalkUnsafe:
+                                return abandon("unknown", "stance_unavailable")
+                            standing = True
+                        elif deck_walk or descent_walk or water_walk or mixed_footing:
                             standing = True
                         elif route and carpet_leg(anchor, route[0]):
                             try:
@@ -9877,9 +10903,9 @@ class Movement:
                                             route.popleft()
                                         continue
 
-                        extra = cruise_target(anchor, route)
+                        extra = None if parkour_ground_cells else cruise_target(anchor, route)
                         corner = None
-                        if corner_corridor is None or current == route[0]:
+                        if not parkour_ground_cells and (corner_corridor is None or current == route[0]):
                             # An active turn's exit can be the next pivot. Keep its corridor
                             # until the next pivot and exit alone can contain the full coast.
                             allow_wide = corner_corridor is None and skipped_corner != (anchor, route[0])
@@ -9948,6 +10974,17 @@ class Movement:
                                     remaining -= 1
                                 await release_at_arrival(anchor)
                                 continue
+                            if parkour_ground_cells and self._observed_ground is False:
+                                next_cell = route[0]
+                                if (next_cell[1] == anchor[1]
+                                        and abs(next_cell[0] - anchor[0]) + abs(next_cell[2] - anchor[2]) == 1
+                                        and blocks._parkour_support((next_cell[0], next_cell[1] - 1, next_cell[2])) is True):
+                                    parkour_ground_cells = (anchor, next_cell)
+                                elif (graph.edge(anchor, next_cell) is True
+                                      or parkour_chain(anchor, next_cell) is None):
+                                    return abandon("unknown", "landing_unconfirmed")
+                            else:
+                                parkour_ground_cells = ()
                             if walk_leg(anchor, route[0], live_departure=current == anchor) is not True:
                                 invalidate("edge_unavailable")
                                 continue
@@ -10019,10 +11056,15 @@ class Movement:
                             transition = descend_stair
                         elif tread_align or graph.uses_tread(anchor, route[0]):
                             transition = cross_tread
+                        elif (route_allows_parkour() and graph.edge(anchor, route[0]) is not True
+                              and (chain := parkour_chain(anchor, route[0])) is not None):
+                            transition = cross_parkour_chain
                         elif _is_gap_jump(anchor, route[0]):
                             transition = cross_gap
                         elif _is_stone_ledge_drop(anchor, route[0]):
                             transition = descend_stone_ledge
+                        elif route_allows_parkour() and graph.parkour_edge(anchor, route[0]) is True:
+                            transition = cross_parkour
                         elif ((water_span := _water_crossing_span(anchor, route[0])) is not None
                               and (not _is_lower_slab_lane(anchor, route[0])
                                    or isinstance(graph._water_shore(anchor, route[0], water_span),
@@ -10078,6 +11120,8 @@ class Movement:
                                                           descent_footing=descent_walk)
                             elif transition is ascend:
                                 result = await transition(anchor, route[0], descent_footing=descent_walk)
+                            elif transition is cross_parkour_chain:
+                                result = await transition(anchor, route[0], chain)
                             else:
                                 result = await transition(anchor, route[0])
                             water_window_approach = None
@@ -10087,33 +11131,41 @@ class Movement:
                                 if stair_release_unconfirmed and result.reason is None:
                                     return replace(result, reason="input_release_unconfirmed")
                                 return result
-                            elif active_plan is not None:
-                                grounding = self._server_grounding
-                                if (transition is ascend and graph.ascent_jump_boost == 0 and grounding is not None
-                                        and grounding[0] >= transition_tick and grounding[1]
-                                        and self._input_position is grounding[2]):
-                                    ascent_grounding = grounding
-                                if emit_event is not None:
-                                    emit_event(NavigationEvent("transition_completed", original_goal, plan=active_plan))
-                                    # A synchronous observer may cancel before the next input can suspend.
-                                    await asyncio.sleep(0)
-                                if transition is cross_tread:
-                                    for _ in range(len(treads) - 1):
-                                        route.popleft()
+                            else:
+                                if transition in (cross_parkour, cross_parkour_chain):
+                                    # The flight settled on this platform. Continue through the ordinary arrival checks.
                                     anchor = route[0]
-                                    continue
-                                if active_plan.status == "partial":
-                                    if (transition is cross_water and len(route) > 1
-                                            and planned_edit is None and planned_passage is None):
-                                        # The dry coast can have reached the next node already. Keep
-                                        # the checked suffix through the normal window handoff.
-                                        anchor = route.popleft()
-                                        continue
-                                    if route[0] == active_plan.endpoint:
+                                    parkour_ground_cells = (anchor,)
+                                    parkour_landing_stamp = parkour_pose_stamp()
+                                if active_plan is not None:
+                                    grounding = self._server_grounding
+                                    if (transition is ascend and graph.ascent_jump_boost == 0 and grounding is not None
+                                            and grounding[0] >= transition_tick and grounding[1]
+                                            and self._input_position is grounding[2]):
+                                        ascent_grounding = grounding
+                                    if emit_event is not None:
+                                        emit_event(NavigationEvent("transition_completed", original_goal, plan=active_plan))
+                                        # A synchronous observer may cancel before the next input can suspend.
+                                        await asyncio.sleep(0)
+                                    if transition is cross_tread:
+                                        for _ in range(len(treads) - 1):
+                                            route.popleft()
                                         anchor = route[0]
                                         continue
-                                    resume_handoffs = proof_handoffs
-                                active_plan = None
+                                    if active_plan.status == "partial":
+                                        if (transition is cross_water and len(route) > 1
+                                                and planned_edit is None and planned_passage is None):
+                                            # The dry coast can have reached the next node already. Keep
+                                            # the checked suffix through the normal window handoff.
+                                            anchor = route.popleft()
+                                            continue
+                                        if route[0] == active_plan.endpoint:
+                                            anchor = route[0]
+                                            continue
+                                        resume_handoffs = proof_handoffs
+                                    active_plan = None
+                                if parkour_ground_cells:
+                                    continue
                             route = aimed_cell = corner_corridor = None
                             continue
                         if remaining <= 0:
@@ -10182,7 +11234,12 @@ class Movement:
                             rolling |= extra is not None
                             validate = corridor = None
                             chained_proposal = None
-                            if deck_walk:
+                            if parkour_ground_cells:
+                                if remaining < 3:
+                                    return outcome("budget")
+                                validate = check_parkour_ground_step
+                                walk_args["predict_grounded"] = True
+                            elif deck_walk:
                                 corridor = ladder_deck[1]
                                 validate = partial(check_cruise_step, corridor=corridor)
                                 walk_args["predict_grounded"] = True
@@ -10237,6 +11294,7 @@ class Movement:
                                 sprint_corridor = sprint_strip
                                 corridor = sprint_strip
                                 validate = partial(check_cruise_step, corridor=corridor, sprinting=True)
+                                walk_args["track_controls"] = True
                             elif sprint_start is not None:
                                 result = await brake_sprint()
                                 if result is not None:
@@ -10249,7 +11307,7 @@ class Movement:
                                 if await finish_walk_segment():
                                     continue
                                 try:
-                                    await release_sprint(corridor, walk_args)
+                                    await release_sprint(corridor, walk_args, last_walk_tick=self._tick - 1)
                                 except _StraightWalkUnsafe:
                                     return abandon("unknown", "edge_unavailable")
                                 continue
@@ -10258,7 +11316,14 @@ class Movement:
                                 send_slot_ns = perf_counter_ns() if walk_slot_ns is None else walk_slot_ns
                                 walk_pose = self._last_correction_tick, self._pose_generation
                             try:
-                                send_slot_ns = await send_ground_frame(directions, walk_args, validate, send_slot_ns)
+                                if not parkour_ground_cells:
+                                    send_slot_ns = await send_ground_frame(directions, walk_args, validate, send_slot_ns)
+                                else:
+                                    if max(map(abs, directions)) > .01:
+                                        walk_args["on_transport_send"] = mark_walkoff_submission
+                                    async with control_window(parkour_control_deadline):
+                                        send_slot_ns = await send_ground_frame(directions, walk_args, validate, send_slot_ns)
+                                    unsettled_walkoff = None
                             except _StraightWalkUnsafe:
                                 if deck_walk or descent_walk or water_walk:
                                     return abandon("unknown", "edge_unavailable")

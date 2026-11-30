@@ -547,6 +547,23 @@ effective movement speed reported by the server when it agrees with the
 observed Speed effect and base walk speed. Support, clearance and the
 stopping path are checked as the route or terrain changes.
 
+On protocol 2225, set both `allow_parkour=True` and `allow_sprinting=True`
+to enable parkour in ordinary Adventure or Survival. Both options default to
+`False`. The planner considers parkour while looking for a route that needs
+no digging or placement. Parkour uses the original goal's timeout and frame
+budget.
+
+The calibrated straight single jump crosses a level three-block gap from an
+observed, dry three-column run-up to a two-column landing platform, with
+clearance for the jump. For two consecutive level jumps, navigation checks
+whether the observed run-up, intermediate contact, final landing, and swept
+space support the movement.
+
+A `FootGoal` on the final landing uses the ordinary arrival checks, including
+a settled stance within 0.12 blocks horizontally of the target block's center.
+When the landing is along the route, navigation continues toward the original
+goal.
+
 On protocol 2225, ordinary same-level walking can pass through observed vanilla
 `minecraft:dandelion`, `minecraft:short_grass`, and `minecraft:wildflowers`
 in the primary feet layer.

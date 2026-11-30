@@ -24,6 +24,11 @@ _EPSILON = 1e-8
 _CAPTURE_WIDTH = 5
 _CAPTURE_HEIGHT = 7
 _COLLISION_ROUNDING = 0.000008
+# Stock full-block surfaces measured with the ordinary ground friction.
+_DRY_CRUISE_FLOORS = frozenset({
+    "minecraft:grass_block", "minecraft:stone", "minecraft:cobblestone",
+    "minecraft:stone_bricks", "minecraft:oak_planks", "minecraft:deepslate", "minecraft:gold_block",
+})
 _ORDINARY_SUPPORT = frozenset({
     "minecraft:stone", "minecraft:grass_block", "minecraft:cobblestone", "minecraft:stone_bricks",
     "minecraft:oak_planks", "minecraft:deepslate", "minecraft:smooth_stone_slab", "minecraft:oak_stairs",
