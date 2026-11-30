@@ -25,7 +25,7 @@ from endpilot.containers import Containers
 from endpilot.dimension_transition import _DimensionTransitions
 from endpilot.entities import Entities
 from endpilot.inventory import Inventory
-from endpilot.movement import Movement, _NavigationEditResources
+from endpilot.movement import Movement, _NavigationEditResources, _walking_segment_cells
 from endpilot.navigation import _StandingGraph
 from endpilot.player_state import PlayerState
 from endpilot.protocol import Protocol, RawPacket
@@ -1180,6 +1180,186 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             self.assert_released()
         self.assertEqual(runs, [runs[0]] * len(runs))
         self.assertLessEqual(len(self.stream.sent), 43)
+
+    def prepare_diagonal_floor(self, blocked):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        for x in range(-2, 9):
+            for z in range(-2, 7):
+                for y in range(219, 222):
+                    cell = (x, y, z)
+                    self.set_block(cell, blocked.get(cell, self.STONE if y == 219 else self.AIR))
+                    self.set_block(cell, self.AIR, layer=1)
+        self.set_position(.20, .70, y=221.62, on_ground=True)
+
+    def check_direct_diagonal(self, moving, x0, z0, x1, z1):
+        self.assertGreater(len(moving), 3)
+        previous_x, previous_z = x0, z0
+        dx, dz = x1 - x0, z1 - z0
+        for packet in moving:
+            x, z = packet.pos.x, packet.pos.z
+            self.assertGreater(x, previous_x)
+            self.assertGreater(z, previous_z)
+            self.assertLess(abs((x - x0) * dz - (z - z0) * dx) / math.hypot(dx, dz), .015)
+            previous_x, previous_z = x, z
+
+    async def test_foot_goal_walks_directly_at_an_unequal_angle_from_the_actual_feet(self):
+        # The obstacle is inside the broad bounding rectangle, but outside the swept footprint.
+        self.prepare_diagonal_floor(blocked={(1, 220, 3): self.STONE})
+        goal = FootGoal((6, 220, 3))
+        with patch("endpilot.movement._walking_segment_cells", wraps=_walking_segment_cells) as sweep:
+            result = await self.bot.navigate(goal)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.check_direct_diagonal(self.moving_input(), .20, .70, 6.5, 3.5)
+        distant_sweeps = [call for call in sweep.call_args_list if math.hypot(*call.args[-2:]) > 1]
+        self.assertEqual(len(distant_sweeps), 1)
+        self.assert_released()
+
+    async def test_direct_diagonal_rechecks_a_removed_block_face_goal(self):
+        face = (6, 220, 4)
+        self.prepare_diagonal_floor(blocked={face: self.STONE})
+        events = []
+
+        def remove_after_first_frame():
+            self.stream.on_send = None
+            self.set_block(face, self.AIR)
+
+        self.stream.on_send = remove_after_first_frame
+        result = await self.bot.navigate(BlockFaceGoal(face), on_event=events.append)
+        self.assertEqual((result.status, result.frames), ("unreachable", 1))
+        self.assertGreater(self.moving_input()[0].pos.z, .70)
+        self.assertEqual(len(self.moving_input()), 1)
+        self.assertEqual([event.reason for event in events if event.kind == "invalidated"], ["goal_unmatched"])
+        self.assert_released()
+
+    async def test_direct_diagonal_settles_within_budget_after_eighth_frame_goal_loss(self):
+        face = (6, 220, 4)
+        self.prepare_diagonal_floor(blocked={face: self.STONE})
+        for ticks in (160, 10):
+            with self.subTest(ticks=ticks):
+                self.set_block(face, self.STONE)
+                self.set_position(.20, .70, y=221.62, on_ground=True)
+                self.stream.sent.clear()
+
+                def remove_after_eight_frames():
+                    if len(self.moving_input()) == 8:
+                        self.stream.on_send = None
+                        self.set_block(face, self.AIR)
+
+                self.stream.on_send = remove_after_eight_frames
+                events = []
+                result = await self.bot.navigate(BlockFaceGoal(face), ticks=ticks, on_event=events.append)
+                self.assertEqual(result.frames, 8)
+                self.assertEqual(len(self.moving_input()), 8)
+                self.assertEqual([event.reason for event in events if event.kind == "invalidated"], ["goal_unmatched"])
+                self.assert_released()
+                release = self.stream.sent[8:]
+                self.assertTrue(all(packet.move.x == 0 and packet.move.y == 0 for packet in release))
+                self.assertGreater(release[-1].pos.x, self.stream.sent[7].pos.x)
+                pose = self.bot.movement_state
+                if ticks == 160:
+                    self.assertEqual(result.status, "unreachable")
+                    self.assertGreater(len(release), 2)
+                    self.assertFalse(pose.moving)
+                    self.assertEqual(pose.velocity, (0, 0, 0))
+                    retry = await self.bot.navigate(FootGoal((6, 220, 3)))
+                    self.assertEqual((retry.status, retry.stand_position), ("reached", (6, 220, 3)))
+                else:
+                    self.assertEqual(result.status, "budget")
+                    self.assertEqual(len(release), 2)
+                    self.assertTrue(pose.moving)
+                    self.assertGreater(pose.velocity[0], .003)
+
+    def assert_avoids_diagonal_pillar(self):
+        for packet in self.stream.sent:
+            x, z = packet.pos.x, packet.pos.z
+            self.assertFalse(1.7001 < x < 3.2999 and 1.7001 < z < 3.2999, (x, z))
+
+    async def test_direct_diagonal_detours_around_a_pillar_touching_its_footprint(self):
+        self.prepare_diagonal_floor(blocked={(2, 220, 2): self.STONE, (2, 221, 2): self.STONE})
+        goal = FootGoal((6, 220, 3))
+        result = await self.bot.navigate(goal)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assert_avoids_diagonal_pillar()
+        self.assertLess(self.moving_input()[0].pos.z, .70)
+        self.assert_released()
+
+    async def test_direct_diagonal_checks_both_axis_orders_at_a_wall_corner(self):
+        self.prepare_diagonal_floor(blocked={(0, 220, 1): self.STONE})
+        # On either straight line z is below .70 by x=1.30. With X first,
+        # the footprint hits the corner during the frame or its next coast.
+        for x, z in ((1.38, .718), (1.41, .726)):
+            with self.subTest(x=x, z=z):
+                self.set_position(x, z, y=221.62, on_ground=True)
+                self.stream.sent.clear()
+                result = await self.bot.navigate(FootGoal((0, 220, 0)))
+                self.assertEqual((result.status, result.stand_position), ("reached", (0, 220, 0)))
+                self.assertGreater(self.moving_input()[0].pos.x, x)
+                self.assert_released()
+
+    async def test_direct_diagonal_does_not_cut_across_a_closed_gate(self):
+        self.prepare_diagonal_floor(blocked={(0, 220, 1): 0x61370A13})
+        self.set_position(1.10, .7815, y=221.62, on_ground=True)
+        result = await self.bot.navigate(FootGoal((0, 220, 0)))
+        self.assertEqual((result.status, result.stand_position), ("reached", (0, 220, 0)))
+        self.assertGreater(self.moving_input()[0].pos.x, 1.10)
+        self.assert_released()
+
+    async def test_direct_diagonal_replans_when_the_swept_route_changes(self):
+        self.prepare_diagonal_floor(blocked={})
+        events = []
+
+        def block_after_first_frame():
+            self.stream.on_send = None
+            self.set_block((2, 220, 2), self.STONE)
+            self.set_block((2, 221, 2), self.STONE)
+
+        self.stream.on_send = block_after_first_frame
+        goal = FootGoal((6, 220, 3))
+        result = await self.bot.navigate(goal, on_event=events.append)
+        self.assertGreater(self.moving_input()[0].pos.z, .70)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertIn(("invalidated", "edge_unavailable"), [(event.kind, event.reason) for event in events])
+        self.assertGreaterEqual(sum(event.kind == "plan" and event.adopted for event in events), 2)
+        self.assert_avoids_diagonal_pillar()
+        self.assert_released()
+
+    async def test_direct_diagonal_rechecks_from_the_corrected_feet(self):
+        self.prepare_diagonal_floor(blocked={})
+
+        def correct_first_frame():
+            self.stream.on_send = None
+            tick = self.stream.sent[-1].client_tick
+            self.correct_position(1.0, 221.62, -.10, on_ground=True, tick=tick)
+
+        self.stream.on_send = correct_first_frame
+        goal = FootGoal((6, 220, 3))
+        result = await self.bot.navigate(goal)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertEqual(self.bot.movement_state.correction_count, 1)
+        self.check_direct_diagonal(self.moving_input()[1:], 1.0, -.10, 6.5, 3.5)
+        self.assert_released()
+
+    async def test_cancel_during_first_direct_diagonal_send_releases_input(self):
+        self.prepare_diagonal_floor(blocked={})
+        first = asyncio.Event()
+        send = self.stream.send
+
+        async def pause_first_send(packet, **kwargs):
+            await send(packet, **kwargs)
+            if not first.is_set():
+                first.set()
+                await asyncio.Future()
+
+        self.stream.send = pause_first_send
+        task = asyncio.create_task(self.bot.navigate(FootGoal((6, 220, 3))))
+        await first.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(len(self.moving_input()), 1)
+        self.assertGreater(self.moving_input()[0].pos.z, .70)
+        self.assert_released()
 
     async def test_crosses_adjacent_dry_path_and_carpet_at_footprint_height(self):
         self.blocks._player_game_type = "SURVIVAL"
@@ -9290,6 +9470,33 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([event.plan.status for event in events if event.plan], ["unknown", "found"])
         self.assertEqual(result.expanded, sum(event.plan.expanded for event in events if event.plan))
         self.assertEqual(self.blocks.column_coverage((1, 0)).received_section_ys, (13,))
+        self.assert_released()
+
+    async def test_navigation_obtains_the_missing_section_then_walks_directly_on_a_diagonal(self):
+        self.blocks.start()
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.chunk_navigation_section(0)
+        self.chunk_navigation_announcement(1, 0)
+        self.set_position(14.20, 8.70, y=221.62, on_ground=True)
+        b = self.binding
+        goal = FootGoal((17, 220, 10))
+        self.assertEqual(self.bot.plan_navigation(goal).status, "unknown")
+        self.assertFalse(self.stream.sent)
+
+        def receive():
+            if isinstance(self.stream.sent[-1], b.SubChunkRequestPacket):
+                self.assertEqual(len(self.stream.sent), 1)
+                asyncio.get_running_loop().call_soon(self.chunk_navigation_section, 1)
+
+        self.stream.on_send = receive
+        events = []
+        result = await self.bot.navigate(goal, on_event=events.append)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertIsInstance(self.stream.sent[0], b.SubChunkRequestPacket)
+        self.assertEqual([event.plan.status for event in events if event.plan], ["unknown", "found"])
+        frames = [packet for packet in self.stream.sent[1:] if self.up in packet.input_data]
+        self.check_direct_diagonal(frames, 14.20, 8.70, 17.5, 10.5)
         self.assert_released()
 
     async def test_navigation_approaches_the_unannounced_boundary_using_the_known_prefix(self):

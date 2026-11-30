@@ -367,6 +367,32 @@ def _walking_footprint(y: int, x: float, z: float) -> set[Cell]:
     return set(_walking_sweep(y, x, z, 0.0, 0.0))
 
 
+def _walking_segment_cells(y: int, x: float, z: float, dx: float, dz: float) -> Iterator[Cell]:
+    def interval(column, start, delta):
+        low, high = column - _PLAYER_HALF_WIDTH, column + 1 + _PLAYER_HALF_WIDTH
+        if delta == 0:
+            return (0.0, 1.0) if low < start < high else (1.0, 0.0)
+        a, b = (low - start) / delta, (high - start) / delta
+        return max(0.0, min(a, b)), min(1.0, max(a, b))
+
+    # A column is swept only while both axes overlap it at the same time.
+    x_end = x + dx
+    for column in range(math.floor(min(x, x_end) - _PLAYER_HALF_WIDTH),
+                        math.ceil(max(x, x_end) + _PLAYER_HALF_WIDTH)):
+        enter, leave = interval(column, x, dx)
+        if enter >= leave:
+            continue
+        a, b = z + dz * enter, z + dz * leave
+        # Limit the candidate rows to this column's swept band. Include one
+        # extra row at each end for rounding before the exact interval test.
+        row_min = math.floor(min(a, b) - _PLAYER_HALF_WIDTH) - 1
+        row_max = math.ceil(max(a, b) + _PLAYER_HALF_WIDTH) + 1
+        for row in range(row_min, row_max):
+            row_enter, row_leave = interval(row, z, dz)
+            if max(enter, row_enter) < min(leave, row_leave):
+                yield column, y, row
+
+
 @dataclass(frozen=True, slots=True)
 class MovementState:
     """Predicted feet position and velocity in blocks per client tick.
@@ -3967,10 +3993,10 @@ class Movement:
         release_input = False
         release_sneak = False
         release_walk_height = None
-        release_edge_walk = False
         edge_entry = None
         stair_release_unconfirmed = False
-        release_ground_corridor = None
+        release_ground_step = None
+        release_direct_coast = False
         ladder_deck = None
         water_runout = None
         use_ground_velocity = not legacy and (
@@ -4003,6 +4029,7 @@ class Movement:
         walk_slot_ns = None
         walk_completed_ns = 0
         gap_walk_origin = None
+        direct_walk_failed = False
 
         async def wait_walk_slot(slot_ns):
             while True:
@@ -4458,7 +4485,7 @@ class Movement:
             return reset is not None and reset[1] == generation and recovered_sprint[0] < reset[0] < tick
 
         async def release_sprint(corridor, walk_args, *, mixed_surface=False):
-            nonlocal recovered_sprint, remaining, release_input, release_ground_corridor, release_walk_height
+            nonlocal recovered_sprint, remaining, release_input, release_ground_step, release_walk_height
             marker = self._observed_sprint_speed_at
             previous_wake = self._navigation_wake
             wake = self._navigation_wake = previous_wake or asyncio.Event()
@@ -4479,7 +4506,7 @@ class Movement:
                 recovered_sprint = marker
                 remaining -= 1
                 release_input = True
-                release_ground_corridor = corridor
+                release_ground_step = partial(check_cruise_coast, corridor=corridor)
                 if mixed_surface:
                     release_walk_height = partial(mixed_surface_height, corridor)
                 try:
@@ -4726,7 +4753,8 @@ class Movement:
                     and (self._entities is None or self._entities.vehicle() is None))
 
         async def release(*, budgeted=False, sneak_changed=False, guard=None) -> bool:
-            nonlocal remaining, release_walk_height, release_ground_corridor, sprint_start, sprint_corridor
+            nonlocal remaining, release_walk_height, release_ground_step, release_direct_coast
+            nonlocal sprint_start, sprint_corridor
             active_sprint, checked_strip = sprint_start, sprint_corridor
             if active_sprint is not None:
                 self._sprint_key = False
@@ -4740,7 +4768,13 @@ class Movement:
                 check_cruise_coast(origin, proposal, checked_strip)
 
             neutral = (0.0, 0.0) if use_ground_velocity else None
-            for frame in range(2):
+
+            def coasting():
+                return (release_direct_coast and not sneak_changed and neutral is not None
+                        and remaining > 0 and horizontal_speed() >= _REST_SPEED)
+
+            frame = 0
+            while frame < 2 or coasting():
                 if not can_release_input():
                     break
                 if (expired() and not sneak_changed) or (budgeted and remaining <= 0):
@@ -4764,32 +4798,31 @@ class Movement:
                     else:
                         await self._send_input(False, sneak_changed=sneak_changed and frame == 0)
                 elif neutral is not None and not sneak_changed:
-                    validate = None
-                    if release_walk_height is not None:
-                        validate = partial(check_surface_coast, release_walk_height)
-                    elif release_edge_walk:
-                        validate = check_entry_coast
-                    elif release_ground_corridor is not None:
-                        validate = partial(check_cruise_coast, corridor=release_ground_corridor)
+                    validate = (release_ground_step if release_walk_height is None else
+                                partial(check_surface_coast, release_walk_height))
                     try:
                         await self._send_input(False, move_vector=neutral, walk_height=release_walk_height,
                                                validate_step=validate)
                     except _StraightWalkUnsafe:
                         # Release direction from the last input pose when new terrain invalidates the coast.
                         neutral = None
-                        release_walk_height = release_ground_corridor = None
+                        release_walk_height = None
+                        if release_ground_step is not check_entry_coast:
+                            release_ground_step = None
                         await self._send_input(False)
                 else:
                     await self._send_input(False, move_vector=neutral, sneak_changed=sneak_changed and frame == 0)
                 # A release counts against ticks if navigation subsequently continues.
                 if not legacy:
                     remaining -= 1
-                if frame == 0 or active_sprint is not None:
+                frame += 1
+                if frame == 1 or active_sprint is not None or coasting():
                     await asyncio.sleep(0.05)
             if (active_sprint is not None and self._observed_sprint_speed_at is not None
                     and can_release_input() and not expired()):
                 # The verified sprint modifier can arrive after the forward release.
                 await asyncio.sleep(.05)
+            release_direct_coast = False
             return True
 
         async def brake_sprint():
@@ -4808,6 +4841,131 @@ class Movement:
                 release_input = False
             aimed_cell = cell
             route = None
+
+        def direct_grounded(level):
+            return (self._teleport_pending is None and self._pending_landing is None
+                    and self._jump_floor_y is None and self._fall_velocity is None
+                    and self._observed_ground is not False
+                    and self._at_standing_height(level, tolerance=.001) and cruise_has_footing(level)
+                    and self._standard_ground_motion(blocks))
+
+        def direct_clear(level, x, z, dx, dz, checked):
+            for cell in _walking_segment_cells(level, x, z, dx, dz):
+                if cell not in checked:
+                    if not graph.in_bounds(cell) or not dry_cruise_stance(cell):
+                        return False
+                    checked.add(cell)
+            return True
+
+        def check_direct_step(origin, proposal, level, checked=None):
+            if proposal[1] != origin[1] or not direct_grounded(level):
+                raise _StraightWalkUnsafe
+            checked = set() if checked is None else checked
+            x, _, z = origin
+            dx, dz = proposal[0] - x, proposal[2] - z
+            drag_loss = 1 - _GROUND_FRICTION
+            if not direct_clear(level, x, z, dx / drag_loss, dz / drag_loss, checked):
+                raise _StraightWalkUnsafe
+            # Bedrock can resolve either horizontal axis first, including while coasting.
+            while dx or dz:
+                tail = max(abs(dx), abs(dz)) < _REST_SPEED
+                if tail:
+                    dx, dz = dx / drag_loss, dz / drag_loss
+                if not (direct_clear(level, x, z, dx, 0, checked)
+                        and direct_clear(level, x + dx, z, 0, dz, checked)
+                        and direct_clear(level, x, z, 0, dz, checked)
+                        and direct_clear(level, x, z + dz, dx, 0, checked)):
+                    raise _StraightWalkUnsafe
+                if tail:
+                    break
+                x, z = x + dx, z + dz
+                dx, dz = dx * _GROUND_FRICTION, dz * _GROUND_FRICTION
+
+        def outside_direct_line(line, x, z):
+            ox, oz, dx, dz = line
+            sx, sz = x - ox, z - oz
+            along = sx * dx + sz * dz
+            # Ignore arithmetic noise at an unchanged heading. The proposed
+            # frame still uses an exact sweep from the actual feet.
+            return (not 0 <= along <= dx * dx + dz * dz
+                    or abs(sx * dz - sz * dx) > 1e-6 * math.hypot(dx, dz))
+
+        async def walk_direct(cell):
+            nonlocal remaining, submitted, release_input, release_ground_step, release_walk_height
+            nonlocal walk_slot_ns, walk_completed_ns, direct_walk_failed
+            level = cell[1]
+            x, _, z = self._input_position
+            if min(abs(cell[0] + .5 - x), abs(cell[2] + .5 - z)) <= 1e-8:
+                return False
+            coast_guard = partial(check_direct_step, level=level)
+            sent = False
+            reason = "edge_unavailable"
+            verified_line = verified_revision = verified_pose = None
+            while direct_grounded(level):
+                if (result := interrupted()) is not None:
+                    return result
+                revision = blocks._navigation_revision
+                if revision != verified_revision:
+                    current_goal = self._navigation_goal(blocks, goal, instances, visibility_budget=visibility_budget)
+                    if graph.check_goal(current_goal, cell)[0] is not True:
+                        reason = "goal_unmatched"
+                        break
+                x, _, z = self._input_position
+                if reached_cell(cell, x, z):
+                    if await finish_walk_segment():
+                        continue
+                    await release_at_arrival(cell)
+                    return True
+                if remaining <= 0:
+                    return outcome("budget")
+                dx, dz = cell[0] + .5 - x, cell[2] + .5 - z
+                checked = set()
+                pose = self._pose_generation, self._last_correction_tick
+                if (revision != verified_revision or pose != verified_pose
+                        or outside_direct_line(verified_line, x, z)):
+                    if not direct_clear(level, x, z, dx, dz, checked):
+                        break
+                    verified_revision, verified_pose = revision, pose
+                    verified_line = x, z, dx, dz
+                previous_rotation = self._rotation
+                directions = ground_directions(dx, dz)
+                if directions is None:
+                    self._rotation = previous_rotation
+                    break
+                def validate(origin, proposal):
+                    nonlocal release_input, release_ground_step, release_walk_height, release_direct_coast
+                    check_direct_step(origin, proposal, level, checked)
+                    # A cancellation can interrupt transport after the frame has been sent.
+                    release_input = True
+                    release_walk_height = None
+                    release_ground_step = coast_guard
+                    release_direct_coast = True
+
+                slot = perf_counter_ns() if walk_slot_ns is None else walk_slot_ns
+                try:
+                    slot = await send_ground_frame(directions, {}, validate, slot)
+                except _StraightWalkUnsafe:
+                    self._rotation = previous_rotation
+                    break
+                sent = True
+                submitted += int(max(map(abs, directions)) > .01)
+                remaining -= 1
+                walk_completed_ns = perf_counter_ns()
+                walk_slot_ns = await wait_walk_slot(_next_input_slot(slot, walk_completed_ns))
+            if not sent and reason != "goal_unmatched":
+                return False
+            invalidate(reason)
+            if sent:
+                await finish_walk_segment()
+                if remaining < 2 or not await release(budgeted=True):
+                    return outcome("budget")
+                release_input = False
+                release_ground_step = None
+                if remaining <= 0 and horizontal_speed() >= _REST_SPEED:
+                    return outcome("budget")
+                # Replan orthogonally if the shortcut or its braking path became unsafe.
+                direct_walk_failed = reason == "edge_unavailable"
+            return True
 
         async def execute_edit(edit):
             nonlocal remaining, edit_submitted
@@ -6768,8 +6926,9 @@ class Movement:
                                 finally:
                                     # A reserved frame may reach the transport before cancellation unwinds the send.
                                     if self._tick != frame_tick:
-                                        release_input = release_edge_walk = True
-                                        release_walk_height = release_ground_corridor = None
+                                        release_input = True
+                                        release_walk_height = None
+                                        release_ground_step = check_entry_coast
                                 submitted += int(max(map(abs, directions)) > .01)
                                 remaining -= 1
                                 await asyncio.sleep(.05)
@@ -7116,10 +7275,23 @@ class Movement:
                                     else:
                                         invalidate("edge_unavailable")
                                 else:
-                                    release_edge_walk = True
-                                    release_walk_height = release_ground_corridor = None
+                                    release_walk_height = None
+                                    release_ground_step = check_entry_coast
                                     await release_at_arrival(current)
                                 continue
+
+                            if (ordinary_land and use_ground_velocity and not direct_walk_failed
+                                    and plan.status == "found" and not plan.edits and not proof_handoffs
+                                    and not rules.allow_sprinting and follow_wake is None and near_anchor is None
+                                    and not current_goal.moving_anchors() and len(prefix) > 1
+                                    and all(a[1] == b[1] and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
+                                            for a, b in pairwise(prefix))
+                                    and all(map(dry_cruise_stance, prefix))):
+                                direct = await walk_direct(prefix[-1])
+                                if isinstance(direct, NavigationResult):
+                                    return direct
+                                if direct:
+                                    continue
 
                         extra = cruise_target(anchor, route)
                         corner = None
@@ -7157,7 +7329,10 @@ class Movement:
                                 continue
                             if stopped_here:
                                 rolling = False
-                                release_walk_height = release_ground_corridor = None
+                                release_walk_height = None
+                                # An edge entry keeps its coast check until ordinary movement takes over.
+                                if release_ground_step is not check_entry_coast:
+                                    release_ground_step = None
                             corner_corridor = corner = recenter_corridor = None
                             wide_corner = False
                             anchor = route.popleft()
@@ -7402,8 +7577,8 @@ class Movement:
                             if turning:
                                 corner_corridor = corner
                                 anchor = route.popleft()
-                            release_ground_corridor = (corridor if corner_corridor is not None
-                                                       and len(corner_corridor) == 2 else None)
+                            release_ground_step = (partial(check_cruise_coast, corridor=corridor)
+                                                   if corner_corridor is not None and len(corner_corridor) == 2 else None)
                             submitted += int(max(map(abs, directions)) > 0.01)
                         else:
                             previous_yaw = self._rotation[1]
@@ -7418,10 +7593,9 @@ class Movement:
                                 await send_input(True, **walk_args)
                             except _StraightWalkUnsafe:
                                 return abandon("unknown", "edge_unavailable")
-                            release_ground_corridor = None
+                            release_ground_step = None
                             submitted += 1
                         release_walk_height = walk_height if not (door_entry or door_exit) else None
-                        release_edge_walk = False
                         release_input = True
                         remaining -= 1
                         aimed_cell = None
