@@ -1,4 +1,4 @@
-"""Observed collision for a bounded straight stair ascent."""
+"""Observed support and clearance for walking over stair treads."""
 
 from functools import cache
 from itertools import product
@@ -10,6 +10,137 @@ _MAX_RISE = .5625
 _EPSILON = 1e-8
 _DOOR_PANEL_THICKNESS = 3 / 16
 _GRASS_PATH_DROP = 1 / 16
+_LEVEL_TOLERANCE = .005
+# A grounded correction beside a wall can round slightly into its contact plane.
+_TREAD_CONTACT_EPSILON = .0001
+
+
+def tread_kind(blocks, cell):
+    x, y, z = cell
+    for position in (cell, (x, y - 1, z)):
+        block = blocks.observed_block(position)
+        state = None if block is None or block.is_air else blocks._vanilla_state(block.runtime_id)
+        if state is not None and state.name.endswith("_stairs"):
+            return "stair"
+        if state is not None and state.name.endswith("_slab") and not state.unit_cube:
+            return "slab"
+    return None
+
+
+def _tread_shapes(blocks):
+    @cache
+    def shapes(cell):
+        block = blocks.observed_block(cell)
+        state = None if block is None or block.is_air else blocks._vanilla_state(block.runtime_id)
+        overlay = blocks._stance_air(blocks.observed_block(cell, layer=1))
+        if overlay is False or (state is not None and (state.unsafe_support or state.name.endswith("_door"))):
+            return False
+        boxes = blocks.observed_block_collision_boxes(cell)
+        if boxes is None:
+            return None
+        world = tuple(tuple(bound + cell[i % 3] for i, bound in enumerate(box)) for box in boxes)
+        return (*world, None) if overlay is None else world
+
+    return shapes
+
+
+def _footprint(coordinate):
+    return range(floor(coordinate - _HALF_WIDTH + _TREAD_CONTACT_EPSILON),
+                 floor(coordinate + _HALF_WIDTH - _TREAD_CONTACT_EPSILON) + 1)
+
+
+def _tread_level(shapes, x, z, low, high, *, previous=None):
+    columns = tuple(product(_footprint(x), _footprint(z)))
+
+    def overlapping(bottom, top):
+        for bx, bz in columns:
+            for by in range(bottom, top):
+                boxes = shapes((bx, by, bz))
+                if boxes is None or boxes is False:
+                    yield boxes
+                    continue
+                yield from (box for box in boxes
+                            if box is None or (box[0] < x + _HALF_WIDTH - _TREAD_CONTACT_EPSILON
+                            and box[3] > x - _HALF_WIDTH + _TREAD_CONTACT_EPSILON
+                            and box[2] < z + _HALF_WIDTH - _TREAD_CONTACT_EPSILON
+                            and box[5] > z - _HALF_WIDTH + _TREAD_CONTACT_EPSILON))
+
+    support = tuple(overlapping(floor(low - _EPSILON), ceil(high)))
+    if False in support:
+        return False
+    if None in support:
+        return None
+    level = max((box[4] for box in support if low - _EPSILON <= box[4] <= high + _EPSILON), default=None)
+    if level is None:
+        return False
+    # The collision export reaches half a block above and 1/16 below its cell.
+    head = max(level, previous) + _HEIGHT if previous is not None else level + _HEIGHT
+    body = tuple(overlapping(floor(level - .5 + _EPSILON), ceil(head + 1 / 16)))
+    if False in body or any(box is not None and box[1] < head - _EPSILON and box[4] > level + _EPSILON
+                            for box in body):
+        return False
+    return None if None in body else level
+
+
+def tread_stance(blocks, cell):
+    """Return the supported feet height, False for obstruction or None for missing observations."""
+    x, y, z = cell
+    level = _tread_level(_tread_shapes(blocks), x + .5, z + .5, y - .5, y + .5)
+    return level if level is None or level is False or round(level) == y else False
+
+
+def tread_footing(blocks, feet, *, falling_to=None):
+    x, height, z = feet
+    if falling_to is not None:
+        return _tread_level(_tread_shapes(blocks), x, z, falling_to - _MAX_RISE, height, previous=height)
+    return _tread_level(_tread_shapes(blocks), x, z, height - _LEVEL_TOLERANCE, height + _LEVEL_TOLERANCE)
+
+
+def tread_sweep(blocks, origin, destination, *, end_height=None):
+    """Walk a segment in contact with known surfaces, resolving each support change along the way."""
+    x, height, z = origin
+    end_x, end_z = destination
+    dx, dz = end_x - x, end_z - z
+    shapes = _tread_shapes(blocks)
+    end_height = height if end_height is None else end_height
+    heights = range(floor(min(height, end_height) - 1.5), ceil(max(height, end_height) + 1.5 + _HEIGHT + 1 / 16))
+    samples = {0., 1.}
+    for bx, bz in product(
+        range(floor(min(x, end_x) - _HALF_WIDTH), floor(max(x, end_x) + _HALF_WIDTH) + 1),
+        range(floor(min(z, end_z) - _HALF_WIDTH), floor(max(z, end_z) + _HALF_WIDTH) + 1),
+    ):
+        faces = ({bx, bx + 1}, {bz, bz + 1})
+        for by in heights:
+            for box in shapes((bx, by, bz)) or ():
+                if box is None:
+                    continue
+                faces[0].update((box[0], box[3]))
+                faces[1].update((box[2], box[5]))
+        for start, delta, bounds in zip((x, z), (dx, dz), faces, strict=True):
+            if delta:
+                for face in bounds:
+                    for offset in (-_HALF_WIDTH, _HALF_WIDTH):
+                        fraction = (face + offset - start) / delta
+                        if 0 < fraction < 1:
+                            samples.add(fraction)
+    events = sorted(samples)
+    samples.update((a + b) / 2 for a, b in zip(events, events[1:]))
+    for t in sorted(samples):
+        step = 0. if t == 0. else _MAX_RISE
+        height = _tread_level(shapes, x + t * dx, z + t * dz, height - step, height + step, previous=height)
+        if height is None or height is False:
+            return height
+    return height
+
+
+def tread_direct(blocks, origin, cell):
+    """Verify that a swept path can finish at the center of this feet cell."""
+    target = tread_stance(blocks, cell)
+    if target is None or target is False:
+        return target
+    x, _, z = cell
+    level = tread_sweep(blocks, origin, (x + .5, z + .5), end_height=target)
+    return None if level is None else level is not False and level == target
 
 
 def is_stair_ascent(source, bank):

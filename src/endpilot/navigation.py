@@ -12,7 +12,7 @@ import math
 import re
 from typing import Literal
 
-from .stair_motion import is_stair_ascent, stair_edge
+from .stair_motion import is_stair_ascent, stair_edge, tread_direct, tread_footing, tread_kind, tread_stance
 from .simulation import _JUMP_BOOST_PER_LEVEL, _JUMP_TAKEOFF_SPEED
 from .block_raycast import (
     BlockRaycastResult, OutlineObservation, _UNIT_BOX, _block_interaction_probe, _trace_blocks, _validate_distance,
@@ -473,7 +473,11 @@ class _GoalState:
             return next((cell for child in self.children if (cell := child.required_foot()) is not None), None)
         return None
 
-    def permits_height(self, low: int, high: int) -> bool:
+    def has_near_goal(self) -> bool:
+        return (isinstance(self.goal, (NearGoal, EntityNearGoal))
+                or any(child.has_near_goal() for child in self.children))
+
+    def permits_height(self, low: int, high: int, *, fractional_feet: bool = False) -> bool:
         goal = self.goal
         if isinstance(goal, (FootGoal, BlockFaceGoal)):
             return low <= goal.position[1] <= high
@@ -481,12 +485,16 @@ class _GoalState:
             return low <= goal.y <= high
         if isinstance(goal, (NearGoal, EntityNearGoal)) and self.point is not None:
             height, radius = Fraction(self.point[1]), Fraction(goal.radius)
-            return low <= height + radius and height - radius <= high
+            # Tread and slab heights can belong to a rounded feet cell at either half-block boundary.
+            half = Fraction(1, 2) if fractional_feet else 0
+            return low - half <= height + radius and height - radius <= high + half
         if isinstance(goal, EntityVisibilityGoal) and self.point is not None and low == high:
             head_y = Fraction(low + _STANDING_HEAD_HEIGHT)
             return abs(Fraction(self.point[1]) - head_y) <= Fraction(goal.max_distance)
         if isinstance(goal, (AnyGoal, AllGoal)):
-            return (any if isinstance(goal, AnyGoal) else all)(child.permits_height(low, high) for child in self.children)
+            return (any if isinstance(goal, AnyGoal) else all)(
+                child.permits_height(low, high, fractional_feet=fractional_feet) for child in self.children
+            )
         return True
 
     def progress_distance(self, cell: Cell) -> int | Fraction | None:
@@ -523,6 +531,7 @@ class _GoalState:
         edited_blocks: "_EditedBlocks | None" = None,
         interaction_stance: Callable[[Cell], bool | None] | None = None,
         edge_pose: bool = False,
+        feet: Point | None = None,
     ) -> tuple[bool | None, tuple[BlockFaceMatch, ...]]:
         goal = self.goal
         if edge_pose:
@@ -544,8 +553,8 @@ class _GoalState:
         if isinstance(goal, (NearGoal, EntityNearGoal)):
             if self.point is None:
                 return None, ()
-            feet = (eye[0], eye[1] - 1.62, eye[2]) if edge_pose else (cell[0] + 0.5, cell[1], cell[2] + 0.5)
-            return math.dist(feet, self.point) <= goal.radius, ()
+            center = feet if feet is not None else (cell[0] + 0.5, cell[1], cell[2] + 0.5)
+            return math.dist(center, self.point) <= goal.radius, ()
         if isinstance(goal, BlockFaceGoal):
             delta = tuple(a - b for a, b in zip(cell, goal.position))
             face = _HORIZONTAL_FACES.get(delta)
@@ -591,7 +600,7 @@ class _GoalState:
 
         values = tuple(child.check(cell, eye=eye, visibility_standing=visibility_standing,
                                    edited_blocks=edited_blocks, interaction_stance=interaction_stance,
-                                   edge_pose=edge_pose)
+                                   edge_pose=edge_pose, feet=feet)
                        for child in self.children)
         if isinstance(goal, AllGoal):
             if any(value is False for value, _ in values):
@@ -919,6 +928,18 @@ class _StandingGraph:
     def is_door(self, cell: Cell) -> bool:
         return self.allow_door and self.blocks._door(cell)
 
+    def tread_kind(self, cell: Cell) -> str | None:
+        if self.allow_gap and self.allow_vertical and self.grass_path_walking is not None:
+            return tread_kind(self.blocks, cell)
+        return None
+
+    def uses_tread(self, source: Cell, destination: Cell) -> bool:
+        if source == destination:
+            return self.tread_kind(source) is not None
+        return (abs(source[1] - destination[1]) <= 1
+                and abs(source[0] - destination[0]) + abs(source[2] - destination[2]) == 1
+                and (self.tread_kind(source) is not None or self.tread_kind(destination) is not None))
+
     def walk_stance(self, cell: Cell) -> bool | None:
         if self.is_door(cell):
             panel = self.blocks._open_door_panel(cell)
@@ -928,6 +949,12 @@ class _StandingGraph:
             return None if panel is None else support
         if self.carpet_walking and self.blocks._walking_carpet(cell):
             return self.blocks._carpet_walk_stance(cell)
+        if self.tread_kind(cell) is not None:
+            level = tread_stance(self.blocks, cell)
+            return None if level is None else level is not False
+        return self._level_stance(cell)
+
+    def _level_stance(self, cell: Cell) -> bool | None:
         stance = self.blocks._flat_stance(cell, allow_vegetation=True)
         if stance is False and self.grass_path_walking is not None and self.grass_path_walking():
             return self.blocks._dry_grass_path_stance(cell)
@@ -940,10 +967,18 @@ class _StandingGraph:
     ) -> tuple[bool | None, tuple[BlockFaceMatch, ...]]:
         # Traversal over partial-height surfaces does not establish a block interaction stance.
         edited_blocks = self.blocks if isinstance(self.blocks, _EditedBlocks) else None
+        tread = not edge_pose and self.tread_kind(cell) is not None
+        feet = None
+        if eye is not None and (edge_pose or tread):
+            feet = eye[0], eye[1] - 1.62, eye[2]
+        elif tread:
+            height = tread_stance(self.blocks, cell)
+            if height is not None and height is not False:
+                feet = cell[0] + .5, height, cell[2] + .5
         return goal.check(cell, eye=eye, visibility_standing=visibility_standing,
                           edited_blocks=edited_blocks,
                           interaction_stance=self._interaction_stance if self.grass_path_walking else None,
-                          edge_pose=edge_pose)
+                          edge_pose=edge_pose, feet=feet)
 
     def _interaction_stance(self, cell: Cell) -> bool | None:
         return self.blocks._flat_stance(cell, allow_vegetation=True)
@@ -957,7 +992,8 @@ class _StandingGraph:
 
     def _window_metric(self, goal: _GoalState, *, start: Cell | None = None) -> Callable[[Cell], int | Fraction] | None:
         low, high = (self._min_y, self._max_y) if self.allow_vertical else (self.origin[1], self.origin[1])
-        if not goal.permits_height(low, high):
+        fractional_feet = self.allow_gap and self.allow_vertical and self.grass_path_walking is not None
+        if not goal.permits_height(low, high, fractional_feet=fractional_feet):
             return None
         foot = goal.required_foot()
         if foot is not None and self.walk_stance(foot) is False:
@@ -983,7 +1019,8 @@ class _StandingGraph:
         return goal.progress_distance if goal.progress_distance(self.origin) is not None else None
 
     def edge(self, source: Cell, destination: Cell, *, check_descent_source: bool = True,
-             bounded: bool = True, ascent_start: tuple[Point, tuple[float, float]] | None = None) -> bool | None:
+             bounded: bool = True, ascent_start: tuple[Point, tuple[float, float]] | None = None,
+             tread_origin: Point | None = None) -> bool | None:
         if not self._min_y <= destination[1] <= self._max_y or (bounded and not self._in_horizontal_bounds(destination)):
             return False
         if is_stair_ascent(source, destination):
@@ -1009,6 +1046,19 @@ class _StandingGraph:
             stances = tuple(self.blocks._carpet_walk_stance(cell, allow_path=allow_path)
                             for cell in (source, destination))
             return False if False in stances else True if all(stances) else None
+        if self.uses_tread(source, destination):
+            direct = False if tread_origin is None else tread_direct(self.blocks, tread_origin, destination)
+            if direct is True:
+                return True
+            entry = True if tread_origin is None else tread_direct(self.blocks, tread_origin, source)
+            if entry is not True:
+                return None if direct is None or entry is None else False
+            first = tread_stance(self.blocks, source)
+            if first is None or first is False:
+                return first
+            x, _, z = source
+            centered = tread_direct(self.blocks, (x + .5, first, z + .5), destination)
+            return None if direct is None and centered is False else centered
         if (span := _water_crossing_span(source, destination)) is not None:
             x, y, z = destination
             dx, dz = (x - source[0]) // span, (z - source[2]) // span
@@ -1026,7 +1076,7 @@ class _StandingGraph:
         if _is_gap_jump(source, destination):
             return self.blocks._gap_jump(source, destination) if self.allow_gap else False
         if source[1] == destination[1]:
-            return self.walk_stance(destination)
+            return self._level_stance(destination)
         if not self.allow_vertical:
             return False
         if destination[1] > source[1]:
@@ -1181,6 +1231,8 @@ class _StandingGraph:
             return False
         if not self.in_bounds(destination):
             return True
+        if self.uses_tread(source, destination):
+            return False
         x, y, z = destination
         if _water_crossing_span(source, destination) is not None:
             extra = _WATER_DECK_LENGTH - 1
@@ -1337,14 +1389,24 @@ class _StandingGraph:
              can_dig: Callable[[Cell], bool] | None = None, place_count: int = 0,
              placement_boxes: Iterable[Box] = (),
              handoffs: list[_WindowHandoff] | None = None, preferred_handoffs: tuple[Cell, ...] = (),
-              require_edit: bool = True, accept_terrain: Callable[[_TerrainFrontier], bool] | None = None,
+             require_edit: bool = True, accept_terrain: Callable[[_TerrainFrontier], bool] | None = None,
              ) -> NavigationPlan:
         expanded = 0
         args = goal.goal, self.rules, self.blocks.dimension_id, start
         if not self.in_bounds(start):
             return NavigationPlan(*args, "unreachable")
+        tread_start = self.tread_kind(start) is not None
+        actual_feet = None
+        if start_eye is not None and (entry_edge is not None or tread_start):
+            actual_feet = start_eye[0], start_eye[1] - 1.62, start_eye[2]
+
         def start_stance():
-            return entry_edge(start) if entry_edge is not None else self.walk_stance(start)
+            if entry_edge is not None:
+                return entry_edge(start)
+            if actual_feet is not None and tread_start:
+                height = tread_footing(self.blocks, actual_feet)
+                return None if height is None else height is not False
+            return self.walk_stance(start)
 
         stance = start_stance()
         if stance is False:
@@ -1353,10 +1415,21 @@ class _StandingGraph:
         if terrain_goal is None:
             accept_terrain = None
 
-        def walk_edge(graph, source, destination, *, entry, bounded=True, ascent_start=None):
-            if entry:
-                return entry_edge(destination) if not bounded or graph.in_bounds(destination) else False
-            return graph.edge(source, destination, bounded=bounded, ascent_start=ascent_start)
+        def walk_edge(graph, source, destination, *, first, bounded=True):
+            tread_origin = None
+            if first and bounded and not graph.in_bounds(destination):
+                return False
+            if first and actual_feet is not None and graph.uses_tread(source, destination):
+                height = tread_footing(graph.blocks, actual_feet)
+                if height is None or height is False:
+                    return height
+                tread_origin = actual_feet[0], height, actual_feet[2]
+            elif first and entry_edge is not None:
+                if source[1] != destination[1]:
+                    return False
+                return entry_edge(destination)
+            return graph.edge(source, destination, bounded=bounded, ascent_start=ascent_start if first else None,
+                              tread_origin=tread_origin)
 
         def route_to(state, previous, *, allow_edits=False, edits_by_arrival=None, ranks=None):
             path = []
@@ -1390,8 +1463,7 @@ class _StandingGraph:
             steps = nodes if exit_to is None else (*nodes, exit_to)
             for index, (source, destination) in enumerate(pairwise(steps)):
                 with self.blocks._track_missing_sections() as missing:
-                    edge = walk_edge(self, source, destination, entry=index == 0 and entry_edge is not None,
-                                     bounded=index < len(nodes) - 1, ascent_start=ascent_start if index == 0 else None)
+                    edge = walk_edge(self, source, destination, first=index == 0, bounded=index < len(nodes) - 1)
                 if edge is not True:
                     return bool(edge is None and missing and accept_terrain(
                         _TerrainFrontier(nodes[:index + 1], costs[index], frozenset(missing))))
@@ -1408,6 +1480,7 @@ class _StandingGraph:
         up = Fraction(self.rules.costs.up)
         walk = Fraction(self.rules.costs.walk)
         steps = [(0, 1, walk), (1, 1, up), (-1, 1, down)]
+        entry_steps = tuple(steps)
         if self.allow_gap:
             steps.append((0, 2, 2 * walk))
         if self.allow_lower_slab_lane:
@@ -1551,7 +1624,12 @@ class _StandingGraph:
                 can_handoff = (distance is not None and cell not in window_origins
                                and distance < min(proof_start_distance, proof_metric(origin)))
                 for i, (dx, dz) in enumerate(_ENTRY_STEPS if entering else _HORIZONTAL_STEPS):
-                    strides = [(0, 1, walk * (abs(dx) + abs(dz)))] if entering else moves
+                    if not entering:
+                        strides = moves
+                    elif dx and dz:
+                        strides = ((0, 1, 2 * walk),)
+                    else:
+                        strides = entry_steps
                     for j, (dy, stride, cost) in enumerate(strides):
                         neighbor = (x + stride * dx, y + dy, z + stride * dz)
                         if dy == 1 and (cell, neighbor) in used_ascents:
@@ -1569,18 +1647,17 @@ class _StandingGraph:
                         ranked = old_rank is None or next_rank < old_rank
                         if not (ranked or can_edit_step or can_take_exit):
                             continue
-                        edge = walk_edge(graph, cell, neighbor, entry=entering, ascent_start=edge_start)
+                        edge = walk_edge(graph, cell, neighbor, first=is_start)
                         uncertain |= edge is None
                         actions = ()
                         if edge is False and can_take_exit:
-                            exit_edge = walk_edge(graph, cell, neighbor, entry=entering, bounded=False,
-                                                  ascent_start=edge_start)
+                            exit_edge = walk_edge(graph, cell, neighbor, first=is_start, bounded=False)
                             uncertain |= exit_edge is None
                             if exit_edge is True:
                                 if recentered is None:
                                     recentered = graph._with_origin(cell)
                                 # The same exit must also fit the new window.
-                                if recentered.edge(cell, neighbor, ascent_start=edge_start) is True:
+                                if walk_edge(recentered, cell, neighbor, first=is_start) is True:
                                     edge = True
                                     next_state = neighbor, edits, cell
                                     old_rank = ranks.get(next_state)
@@ -1647,17 +1724,16 @@ class _StandingGraph:
                     continue
                 x, y, z = cell
                 distance = distance_to_goal(cell)
-                edge_start = ascent_start if cell == start else None
-                entering = entry_edge is not None and cell == start
+                first = state == initial
+                entering = entry_edge is not None and first
                 for dx, dz in _ENTRY_STEPS if entering else _HORIZONTAL_STEPS:
-                    for dy, stride, _ in ((0, 1, walk),) if entering else moves:
+                    for dy, stride, _ in (entry_steps[:1] if dx and dz else entry_steps) if entering else moves:
                         neighbor = (x + dx * stride, y + dy, z + dz * stride)
                         if (dy == 1 and (cell, neighbor) in used_ascents
                                 or not self._window_clips_edge(cell, neighbor, dx, dz)
-                                or walk_edge(self, cell, neighbor, entry=entering) is not False):
+                                or walk_edge(self, cell, neighbor, first=first) is not False):
                             continue
-                        exit_edge = walk_edge(self, cell, neighbor, entry=entering, bounded=False,
-                                              ascent_start=edge_start)
+                        exit_edge = walk_edge(self, cell, neighbor, first=first, bounded=False)
                         if exit_edge is False:
                             continue
                         if optimistic or exit_edge is None:
