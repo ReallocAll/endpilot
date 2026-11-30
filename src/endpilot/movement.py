@@ -317,6 +317,10 @@ class _StraightWalkUnsafe(Exception):
     pass
 
 
+class _WalkSlotExpired(Exception):
+    pass
+
+
 @dataclass(frozen=True, slots=True)
 class ForwardInput:
     """Facing in degrees and forward distance in blocks for one flat-ground frame."""
@@ -3507,14 +3511,13 @@ class Movement:
         walk_slot_ns = None
         walk_completed_ns = 0
 
-        async def wait_walk_slot():
-            nonlocal walk_slot_ns
+        async def wait_walk_slot(slot_ns):
             while True:
                 now_ns = perf_counter_ns()
-                walk_slot_ns = _skip_expired_input_slots(walk_slot_ns, now_ns)
-                delay_ns = walk_slot_ns - now_ns
+                slot_ns = _skip_expired_input_slots(slot_ns, now_ns)
+                delay_ns = slot_ns - now_ns
                 if delay_ns <= 0:
-                    return
+                    return slot_ns
                 await asyncio.sleep(delay_ns / 1e9)
 
         def target_ids(target):
@@ -3532,7 +3535,7 @@ class Movement:
             return (blocks._navigation_revision, self._input_position, self._velocity, self._observed_ground,
                     self._last_correction_tick, self._pose_generation, self._teleport_pending, self._rotation,
                     self._ordinary_prediction_pose(), self._standard_ground_motion(blocks),
-                    self._observed_sprint_speed_at, hunger, targets, self._stop_requested, self._closing,
+                    self._movement_speed, self._observed_sprint_speed_at, hunger, targets, self._stop_requested, self._closing,
                     self._can_send_input, self._awaiting_dismount_pose, dimension_is_current(), expired())
 
         async def finish_walk_segment(*, recheck=False):
@@ -4101,6 +4104,29 @@ class Movement:
                 raise _FollowTargetLost
 
         send_input = self._send_input if near_anchor is None else partial(self._send_input, before_send=check_near_anchor)
+
+        async def send_ground_frame(directions, walk_args, validate, slot_ns):
+            if slot_ns is None:
+                await send_input(False, move_vector=directions, **walk_args, validate_step=validate)
+                return None
+
+            def check_step(origin, proposal):
+                if validate is not None:
+                    validate(origin, proposal)
+                if _skip_expired_input_slots(slot_ns, perf_counter_ns()) != slot_ns:
+                    raise _WalkSlotExpired
+
+            while True:
+                try:
+                    await send_input(False, move_vector=directions, **walk_args, validate_step=check_step)
+                except _WalkSlotExpired:
+                    observed = boundary_observations()
+                    slot_ns = await wait_walk_slot(slot_ns)
+                    # A new observation can invalidate the directions and goal check.
+                    if observed != boundary_observations():
+                        return None
+                else:
+                    return slot_ns
 
         def can_release_input() -> bool:
             return (self._can_send_input and dimension_is_current() and not self._awaiting_dismount_pose
@@ -6323,11 +6349,12 @@ class Movement:
                                 except _StraightWalkUnsafe:
                                     return abandon("unknown", "edge_unavailable")
                                 continue
+                            send_slot_ns = None
                             if paced_walk:
                                 send_slot_ns = perf_counter_ns() if walk_slot_ns is None else walk_slot_ns
                                 walk_pose = self._last_correction_tick, self._pose_generation
                             try:
-                                await send_input(False, move_vector=directions, **walk_args, validate_step=validate)
+                                send_slot_ns = await send_ground_frame(directions, walk_args, validate, send_slot_ns)
                             except _StraightWalkUnsafe:
                                 if deck_walk:
                                     return abandon("unknown", "edge_unavailable")
@@ -6342,10 +6369,13 @@ class Movement:
                                 corridor = corner_corridor or (anchor, pivot)
                                 directions = ground_directions(pivot[0] + .5 - x, pivot[2] + .5 - z)
                                 try:
-                                    await send_input(False, move_vector=directions,
-                                                     validate_step=partial(check_cruise_step, corridor=corridor))
+                                    validate = partial(check_cruise_step, corridor=corridor)
+                                    send_slot_ns = await send_ground_frame(directions, {}, validate, send_slot_ns)
                                 except _StraightWalkUnsafe:
                                     return abandon("unknown", "edge_unavailable")
+                            if paced_walk and send_slot_ns is None:
+                                await finish_walk_segment()
+                                continue
                             if chained_proposal is not None and self._input_position is not chained_proposal:
                                 # A synchronized pose superseded the proposed turn during its send.
                                 turning = False
@@ -6386,7 +6416,7 @@ class Movement:
                             if ending_walk:
                                 await finish_walk_segment()
                             else:
-                                await wait_walk_slot()
+                                walk_slot_ns = await wait_walk_slot(walk_slot_ns)
                                 if (walk_pose != (self._last_correction_tick, self._pose_generation)
                                         or self._teleport_pending is not None):
                                     await finish_walk_segment()
