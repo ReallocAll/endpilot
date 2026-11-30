@@ -1046,14 +1046,31 @@ class _StandingGraph:
             first = (b[0] - a[0], b[2] - a[2])
             second = (c[0] - b[0], c[2] - b[2])
             if (sum(map(abs, first)) != 1 or sum(map(abs, second)) != 1
-                    or first[0] * second[0] + first[1] * second[1]
-                    or first != (d[0] - c[0], d[2] - c[2]) or second != (e[0] - d[0], e[2] - d[2])):
+                    or first[0] * second[0] + first[1] * second[1]):
                 continue
-            # XYXY and XXYY have the same four walk edges, but the latter can cruise.
-            elbow = (b[0] + first[0], b[1], b[2] + first[1])
-            if (self.in_bounds(elbow) and all(map(dry, (a, b, c, d, e, elbow)))
-                    and self.edge(b, elbow) is True and self.edge(elbow, d) is True):
-                return nodes[:i + 2] + (elbow,) + nodes[i + 3:]
+            third = (d[0] - c[0], d[2] - c[2])
+            fourth = (e[0] - d[0], e[2] - d[2])
+            if third == first and fourth == second:
+                # XYXY and XXYY have the same four walk edges, but the latter can cruise.
+                elbow = (b[0] + first[0], b[1], b[2] + first[1])
+                if (self.in_bounds(elbow) and all(map(dry, (a, b, c, d, e, elbow)))
+                        and self.edge(b, elbow) is True and self.edge(elbow, d) is True):
+                    return nodes[:i + 2] + (elbow,) + nodes[i + 3:]
+            elif (fourth == first and _is_lower_slab_lane(c, d)
+                  and third[0] * first[0] + third[1] * first[1] > 0):
+                if i + 5 < len(nodes):
+                    f = nodes[i + 5]
+                    following = (f[0] - e[0], f[2] - e[2])
+                    if following[0] * first[0] + following[1] * first[1] > 0 and not (
+                            following[0] * second[0] + following[1] * second[1]):
+                        continue  # Moving the turn would only add it back at the join.
+                # Keep the slab span and its straight runout, but move the sideways step after them.
+                bank = (d[0] - second[0], d[1], d[2] - second[1])
+                runout = (e[0] - second[0], e[1], e[2] - second[1])
+                if (all(self.in_bounds(cell) and dry(cell) for cell in (b, bank, runout, e))
+                        and self.edge(b, bank) is True and self.edge(bank, runout) is True
+                        and self.edge(runout, e) is True):
+                    return nodes[:i + 2] + (bank, runout) + nodes[i + 4:]
         return nodes
 
     def _window_clips_edge(self, source: Cell, destination: Cell, dx: int, dz: int) -> bool:

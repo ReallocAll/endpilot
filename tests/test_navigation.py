@@ -3758,6 +3758,47 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.bot.navigate(goal, rules=rules)).status, "unreachable")
         self.assertEqual(self.stream.sent, [])
 
+    def test_lower_slab_dogleg_moves_its_turn_only_to_a_verified_equal_cost_lane(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        approach = ((0, 0), (1, 0), (2, 0))
+        side_route = approach + ((2, -1), (6, -1), (7, -1), (7, -2))
+        straightened = approach + ((6, 0), (7, 0), (7, -1), (7, -2))
+        banks = set(side_route + straightened)
+        rules = NavigationRules(8, 0, costs=NavigationCosts(walk=2.5))
+
+        for dx, dz in ((1, 0), (0, 1), (0, -1)):
+            def cell(along, across, y=220):
+                return 5 + along * dx - across * dz, y, 7 + along * dz + across * dx
+
+            for along in range(-1, 10):
+                for across in range(-4, 3):
+                    for y in range(218, 223):
+                        material = self.AIR
+                        if y == 219 and (along, across) in banks:
+                            material = 0x73C709FB if (along, across) == (1, 0) else self.STONE
+                        elif y == 219 and across in (0, -1) and 3 <= along <= 5:
+                            material = 0x5ACCB052  # Lower stone-brick slab.
+                        self.set_block(cell(along, across, y), material)
+                        self.set_block(cell(along, across, y), self.AIR, layer=1)
+            x, _, z = cell(0, 0)
+            self.set_position(x + .5, z + .5, y=221.62, on_ground=True)
+            goal = FootGoal(cell(7, -2))
+            head = cell(4, 0, 221)
+            for case, block, extra, expected in (
+                ("clear", self.AIR, self.AIR, straightened),
+                ("blocked", self.STONE, self.AIR, side_route),
+                ("unknown", self.AIR, 0xFFFFFFFE, side_route),
+            ):
+                with self.subTest(direction=(dx, dz), clearance=case):
+                    self.set_block(head, block)
+                    self.set_block(head, extra, layer=1)
+                    plan = self.bot.plan_navigation(goal, rules=rules)
+                    self.assertEqual((plan.status, plan.cost, plan.endpoint, plan.edits),
+                                     ("found", Fraction(45, 2), goal.position, ()))
+                    self.assertEqual(plan.nodes, tuple(cell(*point) for point in expected))
+        self.assertEqual(self.stream.sent, [])
+
     async def run_lower_slab_lane(self, correction, *, early_overlap=False, span=4, follow=None, turn_after_first=False):
         self.prepare_lower_slab_lane(span=span)
         self.stream.sent.clear()
