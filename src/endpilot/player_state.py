@@ -244,6 +244,12 @@ class PlayerState:
             return None
         return boost.amplifier + 1
 
+    def _ascent_jump_boost(self) -> int | None:
+        """Return the observed level, or None for an unqualified boosted ascent."""
+        if _JUMP_BOOST_EFFECT not in self._effects:
+            return 0
+        return 2 if len(self._effects) == 1 and self._jump_boost_level() == 2 else None
+
     def _local_respawn(self, raw):
         packet = self.packets.protocol.decode(raw)
         # Vanilla uses runtime ID 0 for the recipient in clientbound respawn packets.

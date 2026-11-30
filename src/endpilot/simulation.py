@@ -14,6 +14,8 @@ _GROUND_ACCELERATION = 0.16277136 / _GROUND_FRICTION**3
 _REST_SPEED = 0.003
 _PLAYER_HALF_WIDTH = 0.30
 _JUMP_TAKEOFF_SPEED = 0.42
+_JUMP_BOOST_PER_LEVEL = 0.10
+_AIR_FRICTION = 0.91
 _JUMP_GRAVITY = 0.08
 _JUMP_VERTICAL_DRAG = 0.98
 _STEP_HEIGHT = 0.5
@@ -42,7 +44,7 @@ def _horizontal_delta(strafe: float, forward: float, yaw: float, step: float, sc
 
 
 def _horizontal_velocity(dx: float, dz: float, grounded: bool) -> tuple[float, float]:
-    drag = _GROUND_FRICTION if grounded else 0.91
+    drag = _GROUND_FRICTION if grounded else _AIR_FRICTION
     vx, vz = dx * drag, dz * drag
     return (0.0 if abs(vx) < _REST_SPEED else vx, 0.0 if abs(vz) < _REST_SPEED else vz)
 

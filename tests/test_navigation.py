@@ -25,7 +25,7 @@ from endpilot.containers import Containers
 from endpilot.dimension_transition import _DimensionTransitions
 from endpilot.entities import Entities
 from endpilot.inventory import Inventory
-from endpilot.movement import Movement
+from endpilot.movement import Movement, _NavigationEditResources
 from endpilot.navigation import _StandingGraph
 from endpilot.player_state import PlayerState
 from endpilot.protocol import Protocol, RawPacket
@@ -4865,6 +4865,196 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.set_block(pos, self.STONE if pos in solids else self.AIR)
                     self.set_block(pos, self.AIR, layer=1)
         return target
+
+    async def prepare_boosted_ascent(self, *, roof=None, missing=None):
+        self.blocks = self.bot._blocks = Blocks(self.stream, self.movement, None, hashed_runtime_ids=True,
+                                                player_game_type="SURVIVAL")
+        state = self.bot._player_state = PlayerState(self.stream, 1, unique_id=-21)
+        self.movement._gap_jump_allowed = state._gap_jump_allowed
+        self.movement._ascent_jump_boost = state._ascent_jump_boost
+        b = self.binding
+        abilities = b.SerializedAbilitiesData
+        state._on_packet(self.stream.protocol.encode(b.UpdateAbilitiesPacket(data=abilities(
+            target_player=-21, layers=[abilities.SerializedLayer(
+                serialized_layer=abilities.SerializedAbilitiesLayer.BASE,
+                abilities_set=1 << int(b.AbilitiesIndex.FLYING), ability_values=0,
+            )],
+        ))))
+        self.observe_swimming(0, False, crawling=False)
+        self.stream.on_send = None
+        self.set_position(.5, .5, teleport=True, on_ground=True)
+        await self.movement._send_input(False)
+        self.stream.sent.clear()
+        solids = {(0, 99, 0), (1, 100, 0), roof}
+        for x in range(-2, 3):
+            for z in range(-2, 3):
+                for y in range(97, 106):
+                    cell = (x, y, z)
+                    for layer in (0, 1):
+                        if missing != (cell, layer):
+                            self.set_block(cell, self.STONE if layer == 0 and cell in solids else self.AIR, layer=layer)
+        return FootGoal((1, 101, 0)), NavigationRules(search_radius=1, vertical_radius=1)
+
+    def report_ascent_effect(self, event, *, effect=8, amplifier=1, runtime_id=1):
+        self.bot._player_state._on_packet(self.stream.protocol.encode(self.binding.MobEffectPacket(
+            runtime_id=runtime_id, event_id=getattr(self.binding.MobEffectPacket.Event, event), effect_id=effect,
+            effect_amplifier=amplifier, effect_duration_ticks=100,
+        )))
+
+    def observe_ascent_contact(self):
+        frame = self.stream.sent[-1]
+        if frame.pos.x > 1.0 and frame.pos_delta.y < 0 and abs(frame.pos.y - 102.62) < .001:
+            self.correct_position(frame.pos.x, 102.62, frame.pos.z, on_ground=True, tick=frame.client_tick,
+                                  delta=(frame.pos_delta.x * .91, 0, 0))
+
+    async def test_boosted_ascent_times_entry_from_observed_geometry(self):
+        starts = []
+        for roof in (None, (1, 104, 0)):
+            with self.subTest(roof=roof):
+                goal, rules = await self.prepare_boosted_ascent(roof=roof)
+                self.report_ascent_effect("ADD")
+                plan = self.bot.plan_navigation(goal, rules=rules)
+                self.assertEqual((plan.status, plan.nodes), ("found", ((0, 100, 0), goal.position)))
+                self.assertEqual(self.stream.sent, [])
+                self.stream.on_send = self.observe_ascent_contact
+                result = await self.bot.navigate(goal, rules=rules, ticks=40)
+                self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                launch, = self.jump_input()
+                self.assertAlmostEqual(launch.pos_delta.y, .62, places=5)
+                self.assertNotIn(self.up, launch.input_data)
+                self.assertAlmostEqual(self.stream.sent[-1].pos.x, 1.5, delta=.12)
+                starts.append(self.moving_input()[0].client_tick - launch.client_tick)
+                if roof:
+                    entry = next(i for i, frame in enumerate(self.stream.sent) if frame.pos.x > .7)
+                    before, after = self.stream.sent[entry - 1:entry + 1]
+                    self.assertLess(after.pos.y, before.pos.y)
+                    self.assertLessEqual(max(before.pos.y, after.pos.y) - 1.62 + 1.8, roof[1])
+                self.assert_released()
+                self.stream.sent.clear()
+        self.assertGreater(starts[1], starts[0])
+
+    async def test_boosted_ascent_requires_known_clear_sweep_and_supported_effect(self):
+        for roof, missing, amplifier, other, status in (
+            ((0, 104, 0), None, 1, None, "unreachable"),
+            ((1, 103, 0), None, 1, None, "unreachable"),
+            (None, ((0, 104, 0), 0), 1, None, "unknown"),
+            (None, ((0, 104, 0), 1), 1, None, "unknown"),
+            (None, ((1, 103, 0), 1), 1, None, "unknown"),
+            (None, None, 0, None, "unreachable"),
+            (None, None, 2, None, "unreachable"),
+            (None, None, 1, 16, "unreachable"),
+        ):
+            with self.subTest(roof=roof, missing=missing, amplifier=amplifier, other=other):
+                goal, rules = await self.prepare_boosted_ascent(roof=roof, missing=missing)
+                self.report_ascent_effect("ADD", amplifier=amplifier)
+                if other is not None:
+                    self.report_ascent_effect("ADD", effect=other)
+                self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, status)
+                result = await self.bot.navigate(goal, rules=rules, ticks=40)
+                self.assertEqual((result.status, result.frames), (status, 0))
+                self.assertEqual(self.stream.sent, [])
+
+    async def test_boosted_ascent_search_checks_virtual_terrain_edits(self):
+        goal, _ = await self.prepare_boosted_ascent()
+        self.report_ascent_effect("ADD")
+        self.set_block(goal.position, self.STONE)
+        rules = NavigationRules(search_radius=1, vertical_radius=1, max_digs=1, dig_blocks=("minecraft:stone",))
+        resources = _NavigationEditResources(can_dig=lambda position: position == goal.position)
+        with patch.object(self.bot, "_navigation_edit_resources", return_value=resources):
+            plan = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((plan.status, plan.nodes), ("found", ((0, 100, 0), goal.position)))
+        self.assertEqual([edit.position for edit in plan.edits], [goal.position])
+        self.assertFalse(self.blocks.observed_block(goal.position).is_air)
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_boosted_ascent_rechecks_launch_column_before_sending(self):
+        goal, rules = await self.prepare_boosted_ascent()
+        self.report_ascent_effect("ADD")
+
+        def add_roof(_):
+            self.set_block((0, 104, 0), self.STONE)
+
+        result = await self.bot.navigate(goal, rules=rules, ticks=40, on_plan=add_roof)
+        self.assertEqual((result.status, result.frames), ("unreachable", 0))
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_ascent_replans_for_effect_changes_before_launch(self):
+        for event, speed in (("ADD", .62), ("REMOVE", .42)):
+            with self.subTest(event=event):
+                goal, rules = await self.prepare_boosted_ascent()
+                self.report_ascent_effect("ADD", amplifier=2, runtime_id=2)
+                if event == "REMOVE":
+                    self.report_ascent_effect("ADD")
+                self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "found")
+                plans = []
+
+                def change_effect(plan):
+                    plans.append(plan)
+                    if len(plans) == 1:
+                        self.report_ascent_effect(event)
+
+                self.stream.on_send = self.observe_ascent_contact
+                result = await self.bot.navigate(goal, rules=rules, ticks=40, on_plan=change_effect)
+                self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                launch, = self.jump_input()
+                self.assertAlmostEqual(launch.pos_delta.y, speed, places=5)
+                self.assertGreaterEqual(len(plans), 2)
+                if event == "REMOVE":
+                    self.assertEqual(self.moving_input()[0].client_tick - launch.client_tick, 3)
+                self.stream.sent.clear()
+
+    async def test_boosted_ascent_effect_removal_keeps_the_committed_jump(self):
+        goal, rules = await self.prepare_boosted_ascent()
+        self.report_ascent_effect("ADD")
+
+        def remove_effect():
+            if len(self.stream.sent) == 1:
+                self.report_ascent_effect("REMOVE")
+            self.observe_ascent_contact()
+
+        self.stream.on_send = remove_effect
+        result = await self.bot.navigate(goal, rules=rules, ticks=40)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertEqual(len(self.jump_input()), 1)
+        self.assertGreater(max(frame.pos.y for frame in self.stream.sent), 103.9)
+        self.assertEqual(self.bot.status_effects, ())
+        self.assert_released()
+
+    async def test_boosted_ascent_releases_after_pose_change_correction_or_cancellation(self):
+        for change in ("crawl", "motion", "correction", "cancel"):
+            with self.subTest(change=change):
+                goal, rules = await self.prepare_boosted_ascent()
+                self.report_ascent_effect("ADD")
+
+                def disturb():
+                    if len(self.stream.sent) != 2:
+                        return
+                    frame = self.stream.sent[-1]
+                    if change == "crawl":
+                        self.observe_swimming(1, False, crawling=True)
+                    elif change == "motion":
+                        b = self.binding
+                        self.movement._on_packet(self.stream.protocol.encode(b.SetActorMotionPacket(
+                            runtime_id=1, motion=b.Vec3(x=.2),
+                        )))
+                    elif change == "correction":
+                        self.correct_position(frame.pos.x, frame.pos.y + .4, frame.pos.z,
+                                              on_ground=False, tick=frame.client_tick)
+                    else:
+                        asyncio.current_task().cancel()
+
+                self.stream.on_send = disturb
+                if change == "cancel":
+                    task = asyncio.create_task(self.bot.navigate(goal, rules=rules, ticks=40))
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                else:
+                    result = await self.bot.navigate(goal, rules=rules, ticks=40)
+                    self.assertIn(result.status, ("unknown", "unreachable"))
+                    self.assertIsNone(result.stand_position)
+                self.assertEqual(len(self.jump_input()), 1)
+                self.assert_released()
+                self.stream.sent.clear()
 
     def prepare_gap(self, *, blocked=None, landing=True):
         self.blocks._player_game_type = "SURVIVAL"

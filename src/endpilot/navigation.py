@@ -10,6 +10,7 @@ import re
 from typing import Literal
 
 from .stair_motion import is_stair_ascent, stair_edge
+from .simulation import _JUMP_BOOST_PER_LEVEL, _JUMP_TAKEOFF_SPEED
 from .block_raycast import (
     BlockRaycastResult, OutlineObservation, _UNIT_BOX, _block_interaction_probe, _trace_blocks, _validate_distance,
     trace_mining_face,
@@ -814,7 +815,8 @@ class _StandingGraph:
                  allow_gap: bool = False, allow_stone_ledge_drop: bool = False, allow_ladder: bool = False,
                  allow_water: bool = False, allow_lower_slab_lane: bool = False,
                   allow_short_descent: bool = False, allow_door: bool = False,
-                  grass_path_walking: Callable[[], bool] | None = None, carpet_walking: bool = False):
+                  grass_path_walking: Callable[[], bool] | None = None, carpet_walking: bool = False,
+                  ascent_jump_boost: int | None = 0):
         self.blocks = blocks
         self.origin = start
         self._min_y = start[1] - rules.vertical_radius
@@ -830,6 +832,7 @@ class _StandingGraph:
         self.allow_lower_slab_lane = allow_lower_slab_lane
         self.grass_path_walking = grass_path_walking
         self.carpet_walking = carpet_walking
+        self.ascent_jump_boost = ascent_jump_boost
 
     def is_door(self, cell: Cell) -> bool:
         return self.allow_door and self.blocks._door(cell)
@@ -945,7 +948,14 @@ class _StandingGraph:
         if destination[1] > source[1]:
             if _is_ladder_climb(source, destination):
                 return self._ladder_climb(source, destination) if self.allow_ladder else False
-            return destination[1] - source[1] == 1 and self.blocks._ascent_step(source, destination)
+            if self.ascent_jump_boost == 0:
+                return destination[1] - source[1] == 1 and self.blocks._ascent_step(source, destination)
+            if (self.ascent_jump_boost is None or destination[1] - source[1] != 1
+                    or abs(destination[0] - source[0]) + abs(destination[2] - source[2]) != 1):
+                return False
+            speed = _JUMP_TAKEOFF_SPEED + _JUMP_BOOST_PER_LEVEL * self.ascent_jump_boost
+            frames = self.blocks._boosted_ascent_frames(source, destination, speed)
+            return None if frames is None else bool(frames)
         if self.allow_ladder and (ladder := _ladder_descent_geometry(source, destination)) is not None:
             return self._ladder_descent(ladder, source[1], destination[1])
         buffer = _runout(source, destination)

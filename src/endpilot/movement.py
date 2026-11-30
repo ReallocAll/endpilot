@@ -28,7 +28,8 @@ from .navigation import (
 )
 from .player_state import PlayerState, movement_speed_attribute, swimming_metadata
 from .simulation import (
-    PlayerSimulationState, _GROUND_ACCELERATION, _GROUND_FRICTION, _JUMP_TAKEOFF_SPEED, _PLAYER_HALF_WIDTH,
+    PlayerSimulationState, _GROUND_ACCELERATION, _GROUND_FRICTION, _JUMP_BOOST_PER_LEVEL, _JUMP_TAKEOFF_SPEED,
+    _PLAYER_HALF_WIDTH,
     _REST_SPEED, _capture_simulation_pose, _horizontal_delta, _horizontal_velocity, _jump_step, _manual_acceleration,
 )
 
@@ -317,6 +318,10 @@ class _StraightWalkUnsafe(Exception):
     pass
 
 
+class _AscentQualificationChanged(Exception):
+    pass
+
+
 class _WalkInterrupted(Exception):
     def __init__(self, result):
         self.result = result
@@ -459,6 +464,7 @@ class Movement:
                  entities: Entities | None = None, _dimensions=None,
                  _gap_jump_allowed: Callable[[], bool] | None = None,
                  _jump_boost_level: Callable[[], int | None] | None = None,
+                 _ascent_jump_boost: Callable[[], int | None] | None = None,
                  _navigation_air_supply: Callable[[], int | None] | None = None,
                  _navigation_hunger: Callable[[], float | None] | None = None,
                  _prediction_flying: Callable[[], bool] | None = None):
@@ -471,6 +477,7 @@ class Movement:
         self._on_input_sent = on_input_sent
         self._gap_jump_allowed = _gap_jump_allowed
         self._jump_boost_level = _jump_boost_level
+        self._ascent_jump_boost = _ascent_jump_boost
         self._navigation_air_supply = _navigation_air_supply
         self._navigation_hunger = _navigation_hunger
         self._prediction_flying = _prediction_flying
@@ -1390,7 +1397,7 @@ class Movement:
                           walk_height: Callable[[float, float], float] | None = None,
                           manual_input: bool = False, control_update: _ManualControlUpdate | None = None,
                           track_stationary_jump: bool = False, _flight_toggle: bool = False,
-                          predict_grounded: bool = False):
+                          predict_grounded: bool = False, _ascent_takeoff_speed: float | None = None):
         """Submit one predicted frame; only a later server observation proves acceptance."""
         self._require_input()
         sneaking, sprint_key, release_sprint = self._sneaking, self._sprint_key, self._sprint_release_pending
@@ -1487,14 +1494,16 @@ class Movement:
                 jump_tick = tick
                 active_surface = jump_surface
                 jump_velocity = _JUMP_TAKEOFF_SPEED
-                if ((manual_input or control_update is not None)
+                if _ascent_takeoff_speed is not None:
+                    jump_velocity = _ascent_takeoff_speed
+                elif ((manual_input or control_update is not None)
                         and self._observed_ground is True and self._teleport_pending is None
                         and self.observed_feet_position is not None and not self._swimming
                         and not self._incompatible_pose() and not self._gliding_or_crawling()
                         and self._jump_boost_level is not None):
                     level = self._jump_boost_level()
                     if level is not None:
-                        jump_velocity += 0.10 * level
+                        jump_velocity += _JUMP_BOOST_PER_LEVEL * level
                 if sprinting:
                     # Sprint-jump takeoff adds a forward impulse of 0.2.
                     jump_dx, jump_dz = -math.sin(y_rad) * 0.2, math.cos(y_rad) * 0.2
@@ -3278,6 +3287,13 @@ class Movement:
         air = None if self._navigation_air_supply is None else self._navigation_air_supply()
         return air is not None and air >= _WATER_MIN_AIR
 
+    def _navigation_ascent_boost(self, blocks) -> int | None:
+        boost = 0 if self._ascent_jump_boost is None else self._ascent_jump_boost()
+        if boost and (blocks._player_game_type != "SURVIVAL" or self._input_source is not None
+                      or not math.isclose(self._movement_speed, .1, rel_tol=0, abs_tol=1e-6)):
+            return None
+        return boost
+
     def _navigation_graph(self, blocks, start, rules, *, legacy=False, ordinary_land=True) -> _StandingGraph:
         calibrated = not legacy and self._standard_ground_motion(blocks)
         surface_walking = ordinary_land and not legacy
@@ -3289,6 +3305,7 @@ class Movement:
             allow_water=calibrated and rules.allow_swimming and self._water_ready(),
             grass_path_walking=partial(self._standard_ground_motion, blocks) if surface_walking else None,
             carpet_walking=calibrated and surface_walking,
+            ascent_jump_boost=self._navigation_ascent_boost(blocks),
         )
 
     def plan_navigation(self, blocks, goal: NavigationGoal, rules: NavigationRules, *,
@@ -4046,12 +4063,13 @@ class Movement:
 
         def edit_observations(resource_snapshot):
             targets = tuple(self._navigation_entity_feet(entity_id, instances) for entity_id in edit_target_ids)
-            return blocks._navigation_revision, targets, resource_snapshot
+            return blocks._navigation_revision, targets, resource_snapshot, self._navigation_ascent_boost(blocks)
 
         def search(current, current_goal, start_eye, bounds, resources, *, ignore_permissions=False):
             nonlocal expanded
             can_dig, place_count = resources.plan_inputs(ignore_permissions=ignore_permissions)
             stamp = edit_observations(resources.snapshot) if edits_enabled else None
+            graph.ascent_jump_boost = self._navigation_ascent_boost(blocks)
             graph.rules = bounds
             try:
                 plan = graph.plan(
@@ -4517,8 +4535,160 @@ class Movement:
                         release_input = False
                 await asyncio.sleep(0.05)
 
+        async def ascend_boosted(source, landing, boost):
+            nonlocal remaining, submitted, release_input, accepted_level, use_ground_velocity
+            sx, sy, sz = source
+            lx, ly, lz = landing
+            yaw = math.degrees(math.atan2(sx - lx, lz - sz))
+            upper_eye = ly + 1.62
+            speed = _JUMP_TAKEOFF_SPEED + _JUMP_BOOST_PER_LEVEL * boost
+            stop_at = loop.time() + 2.0
+            columns = frozenset({(lx, lz)})
+            corridor = {(lx, ly, lz), (sx, ly, sz)}
+            flags = self.packets.protocol.binding.ActorFlags
+
+            def observable_pose():
+                pose = self._ordinary_prediction_pose()
+                if (pose is None or self._teleport_pending is not None
+                        or self._position_sequence == self._external_motion_position_sequence
+                        or self._sneaking or self._sprint_key or self._sprinting
+                        or self._swimming or self._gliding_or_crawling()
+                        or any(self._actor_flag(flag) is not False for flag in
+                               (flags.RIDING, flags.SWIMMING, flags.SLEEPING,
+                                flags.GLIDING, flags.CRAWLING, flags.SNEAKING))):
+                    return None
+                return self._pose_generation, pose
+
+            def raised_surface(x, z):
+                if (lx - _PLAYER_HALF_WIDTH < x < lx + 1 + _PLAYER_HALF_WIDTH
+                        and lz - _PLAYER_HALF_WIDTH < z < lz + 1 + _PLAYER_HALF_WIDTH):
+                    return upper_eye
+                return None
+
+            def feet(eye):
+                return eye[0], eye[1] - 1.62, eye[2]
+
+            await asyncio.sleep(0)
+            if self._navigation_ascent_boost(blocks) != boost:
+                return "edge_unavailable"
+            pose = observable_pose()
+            if pose is None:
+                return abandon("unknown", "position_changed")
+            result = interrupted()
+            if result is not None:
+                return result
+            origin = self._input_position
+            if (not at_center(source, origin[0], origin[2]) or self._foot_cell(origin) != source
+                    or self._observed_ground is not True or not self._at_standing_height(sy, tolerance=.005)
+                    or horizontal_speed() >= _REST_SPEED or self._jump_was_pressed or self._fall_velocity is not None):
+                return abandon("unknown", "position_changed")
+            frames = blocks._boosted_ascent_frames(source, landing, speed, feet=feet(origin),
+                                                 velocity=(self._velocity[0], self._velocity[2]))
+            if not frames:
+                return abandon("unknown" if frames is None else "unreachable", "edge_unavailable")
+            if remaining < len(frames):
+                return outcome("budget")
+
+            revision = blocks._navigation_revision
+            launch_tick = contact_tick = None
+            sequence = self._position_sequence
+            proposal = origin
+            landed = False
+            completed = False
+            frame = 0
+
+            def check_step(start_eye, end_eye):
+                nonlocal proposal
+                current_boost = self._navigation_ascent_boost(blocks)
+                if launch_tick is None and current_boost != boost:
+                    raise _AscentQualificationChanged
+                if (observable_pose() != pose or (launch_tick is None and
+                        (self._position_sequence != sequence or start_eye != origin
+                         or blocks._navigation_revision != revision))):
+                    raise _StraightWalkUnsafe("unknown")
+                if current_boost != boost and (current_boost != 0 or self._gap_jump_allowed is None
+                                              or not self._gap_jump_allowed()):
+                    raise _StraightWalkUnsafe("unknown")
+                support = blocks._flat_stance(landing)
+                extra = blocks._stance_air(blocks.observed_block((lx, ly - 1, lz), layer=1))
+                sweep = blocks._flight_clearance(feet(start_eye), feet(end_eye), swept_bounds=True)
+                if False in (support, extra, sweep):
+                    raise _StraightWalkUnsafe("unreachable")
+                if None in (support, extra, sweep):
+                    raise _StraightWalkUnsafe("unknown")
+                if (not _walking_footprint(ly, end_eye[0], end_eye[2]).issubset(corridor)
+                        or frame >= len(frames) and raised_surface(end_eye[0], end_eye[2]) is None):
+                    raise _StraightWalkUnsafe("unreachable")
+                proposal = end_eye
+
+            try:
+                while True:
+                    if observable_pose() != pose:
+                        return abandon("unknown", "position_changed")
+                    if (result := interrupted()) is not None:
+                        return result
+                    if self._position_sequence != sequence:
+                        grounding = self._server_grounding
+                        if (grounding is None or self._position_observation.source != "CorrectPlayerMovePrediction"
+                                or grounding[2] != self._input_position):
+                            return abandon("unknown", "position_changed")
+                        tick, on_ground, (x, y, z), velocity = grounding
+                        if on_ground:
+                            if (contact_tick is None or tick < contact_tick or abs(y - upper_eye) > .005
+                                    or raised_surface(x, z) is None or math.hypot(x - proposal[0], z - proposal[2]) > .15):
+                                return abandon("unreachable", "position_changed")
+                            landed = True
+                        elif (landed or tick != self._tick - 1 or math.dist(grounding[2], proposal) > .05
+                              or math.hypot(velocity[0], velocity[2]) > .16):
+                            return abandon("unreachable", "position_changed")
+                        sequence = self._position_sequence
+                    if landed and self._foot_cell(self._input_position) == landing:
+                        accepted_level = ly
+                        use_ground_velocity = True
+                        completed = True
+                        return None
+                    if remaining <= 0 or loop.time() >= stop_at:
+                        return outcome("budget")
+
+                    jump = launch_tick is None
+                    forward = not landed and frame < len(frames) and frames[frame]
+                    descending = self._jump_velocity < 0
+                    self._set_facing(self._rotation[0], yaw)
+                    tick = await send_input(
+                        False, move_vector=(0., float(forward)), jump_pressed=jump,
+                        jump_surface=raised_surface if jump else None,
+                        landing_target=(ly, columns) if jump else None,
+                        _ascent_takeoff_speed=speed if jump else None, validate_step=check_step,
+                    )
+                    remaining -= 1
+                    frame += 1
+                    if jump:
+                        launch_tick = tick
+                        used_ascents.add((source, landing))
+                        release_input = True
+                    elif forward:
+                        submitted += 1
+                    if (contact_tick is None and descending and abs(proposal[1] - upper_eye) <= .15
+                            and raised_surface(proposal[0], proposal[2]) is not None):
+                        contact_tick = tick
+                    await asyncio.sleep(0.05)
+            except _AscentQualificationChanged:
+                return "edge_unavailable"
+            except _StraightWalkUnsafe as error:
+                return abandon(str(error), "edge_unavailable")
+            finally:
+                if launch_tick is not None and not completed:
+                    if self._jump_start_tick == launch_tick:
+                        self._finish_jump()
+                    use_ground_velocity = False
+
         async def ascend(source, landing):
             nonlocal remaining, submitted, release_input, accepted_level, use_ground_velocity
+            boost = self._navigation_ascent_boost(blocks)
+            if boost is None or boost != graph.ascent_jump_boost:
+                return "edge_unavailable"
+            if boost:
+                return await ascend_boosted(source, landing, boost)
             sx, sy, sz = source
             lx, ly, lz = landing
             dx, dz = lx - sx, lz - sz
@@ -4574,6 +4744,8 @@ class Movement:
                     if not at_center(source, x, z):
                         return "position_changed"
                     await self.look_at((lx + 0.5, y, lz + 0.5))
+                    if self._navigation_ascent_boost(blocks) != 0:
+                        return "edge_unavailable"
                 # Under a qualified low roof, brake once the whole body clears the lip.
                 brake_progress = (0.5 + _PLAYER_HALF_WIDTH
                                   if blocks._ascent_low_roof((lx, ly + 2, lz)) is True else 0.7)
@@ -6127,6 +6299,9 @@ class Movement:
                                 emit_event(NavigationEvent("plan", original_goal, plan=plan, adopted=adopted))
                             if search_expired:
                                 return outcome("budget")
+                            if self._navigation_ascent_boost(blocks) != graph.ascent_jump_boost:
+                                invalidate("edge_unavailable")
+                                continue
                             if preferred_goal is not None:
                                 # Choose once from the synchronized pose while this action owns movement.
                                 preferred_goal = None

@@ -25,6 +25,9 @@ from .block_raycast import (
 from .compression import PacketConnection
 from .protocol import RawPacket
 from .recoverable_error import RecoverableError
+from .simulation import (
+    _AIR_FRICTION, _GROUND_FRICTION, _PLAYER_HALF_WIDTH, _horizontal_velocity, _jump_step, _manual_acceleration,
+)
 from .subchunks import SubChunk, _PalettedStorage, parse_biome_sections, parse_sub_chunk_prefix
 from .terrain_storage import TerrainSectionData, _TerrainEncoder, _TerrainWriter, _cell_key, _state_bytes
 
@@ -2094,12 +2097,18 @@ class Blocks:
         return ((0.375, 0, 0, 0.625, 1.5, 1),)
 
     def _flight_clearance(
-        self, start: tuple[float, float, float], end: tuple[float, float, float],
+        self, start: tuple[float, float, float], end: tuple[float, float, float], *, swept_bounds: bool = False,
     ) -> bool | None:
         """Check a swept 0.6 by 1.8 standing body against observed terrain."""
         low = (-0.3, 0.0, -0.3)
         high = (0.3, 1.8, 0.3)
         delta = tuple(b - a for a, b in zip(start, end))
+        if swept_bounds:
+            # Include both possible orders of vertical and horizontal motion.
+            low = tuple(bound + min(0., shift) for bound, shift in zip(low, delta))
+            high = tuple(bound + max(0., shift) for bound, shift in zip(high, delta))
+            end = start
+            delta = (0., 0., 0.)
         # Ignore surface contact and float32 round-off at the feet.
         epsilon = 0.0001
 
@@ -2423,6 +2432,80 @@ class Blocks:
         if False in clearance:
             return False
         return True if all(clearance) else None
+
+    def _boosted_ascent_frames(
+        self, source: tuple[int, int, int], landing: tuple[int, int, int], speed: float, *,
+        feet: tuple[float, float, float] | None = None, velocity: tuple[float, float] = (0., 0.),
+    ) -> tuple[bool, ...] | Literal[False] | None:
+        """Find a grounded launch and a clear, bounded approach to the upper surface."""
+        sx, sy, sz = source
+        lx, ly, lz = landing
+        dx, dz = lx - sx, lz - sz
+        if feet is None:
+            feet = (sx + .5, float(sy), sz + .5)
+
+        clearance = (
+            self._flat_stance(source), self._flat_stance(landing),
+            self._stance_air(self.observed_block((sx, sy - 1, sz), layer=1)),
+            self._stance_air(self.observed_block((lx, ly - 1, lz), layer=1)),
+        )
+        if False in clearance:
+            return False
+
+        heights = []
+        y, rise = feet[1], speed
+        while True:
+            height, next_rise = _jump_step(y, feet[1], rise)
+            heights.append(max(ly, height) if rise < 0 else height)
+            if rise < 0 and height <= ly:
+                break
+            y, rise = height, next_rise
+
+        launch_clear = self._flight_clearance(feet, (feet[0], max(heights), feet[2]), swept_bounds=True)
+        if launch_clear is False:
+            return False
+        if launch_clear is None or None in clearance:
+            return None
+
+        def progress(x, z):
+            return (x - sx - .5) * dx + (z - sz - .5) * dz
+
+        acceleration = _manual_acceleration(.1, False, False)
+        # Reserve the width of the body in both columns, including the coast after contact.
+        limit = 1.5 - _PLAYER_HALF_WIDTH
+        uncertain = False
+        for first in range(1, len(heights)):
+            x, y, z = feet
+            vx, vz = velocity
+            braking = False
+            safe = True
+            frames = []
+            for frame, height in enumerate(heights):
+                forward = frame >= first and not braking
+                if forward:
+                    coast = (1 - _AIR_FRICTION ** (len(heights) - frame)) / (1 - _AIR_FRICTION)
+                    if progress(x, z) + (vx * dx + vz * dz + acceleration) * coast > 1.:
+                        forward, braking = False, True
+                mx, mz = vx + acceleration * dx * forward, vz + acceleration * dz * forward
+                new = (x + mx, height, z + mz)
+                lateral = new[0] - sx - .5 if dz else new[2] - sz - .5
+                if (abs(lateral) > .5 - _PLAYER_HALF_WIDTH
+                        or not _PLAYER_HALF_WIDTH - .5 <= progress(new[0], new[2]) <= limit):
+                    break
+                clear = self._flight_clearance((x, y, z), new, swept_bounds=True)
+                if clear is False:
+                    break
+                safe &= clear is True
+                x, y, z = new
+                vx, vz = _horizontal_velocity(mx, mz, frame == 0)
+                frames.append(forward)
+            else:
+                if (progress(x, z) > .5
+                        and progress(x + vx / (1 - _GROUND_FRICTION), z + vz / (1 - _GROUND_FRICTION)) <= limit):
+                    if safe:
+                        return tuple(frames)
+                    uncertain = True
+        return None if uncertain else False
 
     def _ordinary_stone_support(self, position: tuple[int, int, int]) -> bool | None:
         return self._dry_full_support(position, ("minecraft:stone",))
