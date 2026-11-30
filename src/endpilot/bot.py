@@ -1981,10 +1981,11 @@ class Bot:
         """Plan from the actual start, then move while rechecking terrain and the goal.
 
         After settling at a partial plan's waypoint, advance the horizontal
-        search window. The starting vertical bounds, expansion limit, frame
-        budget and timeout apply throughout the action. Reached means the
-        latest stance satisfies the goal. A later interaction has its own
-        server response.
+        search window. When a route needs missing announced terrain, request
+        it and replan once observed. The starting vertical bounds, expansion
+        limit, frame budget and timeout apply throughout the action. Reached
+        means the latest stance satisfies the goal. A later interaction has
+        its own server response.
 
         With terrain edits enabled, navigation can move a confirmed carried
         stack into the hotbar and select it. It replans after an observed break

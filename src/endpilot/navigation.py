@@ -1,10 +1,13 @@
 """Immutable goals and bounded planning over observed standing positions."""
 
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
+from functools import cache
 from heapq import heappop, heappush
+from itertools import pairwise
 import math
 import re
 from typing import Literal
@@ -441,10 +444,26 @@ class _GoalState:
     interaction_probe: Callable[[Point], BlockRaycastResult] | None = None
     visibility_probe: Callable[[Point, _OutlineAt | None], bool | None] | None = None
 
-    def moving_anchors(self) -> tuple[Cell | None, ...]:
+    def moving_points(self) -> tuple[Point | None, ...]:
         if isinstance(self.goal, (EntityNearGoal, EntityVisibilityGoal)):
-            return (None if self.point is None else tuple(map(math.floor, self.point)),)
-        return tuple(anchor for child in self.children for anchor in child.moving_anchors())
+            return (self.point,)
+        return tuple(point for child in self.children for point in child.moving_points())
+
+    def moving_anchors(self) -> tuple[Cell | None, ...]:
+        return tuple(None if point is None else tuple(map(math.floor, point)) for point in self.moving_points())
+
+    def terrain_goal(self) -> "_GoalState | None":
+        """Keep alternatives that can be matched by observing terrain."""
+        if not self.children:
+            if isinstance(self.goal, (EntityNearGoal, EntityVisibilityGoal)) and self.point is None:
+                return None
+            return self
+        children = tuple(available for child in self.children if (available := child.terrain_goal()) is not None)
+        if children == self.children:
+            return self
+        if not children or (isinstance(self.goal, AllGoal) and len(children) != len(self.children)):
+            return None
+        return replace(self, children=children)
 
     def required_foot(self) -> Cell | None:
         if isinstance(self.goal, FootGoal):
@@ -585,11 +604,37 @@ def _placement_blocked(position: Cell, boxes: Iterable[Box]) -> bool:
     )
 
 
-def _block_placement_probe(goal: BlockPlacementGoal, blocks) -> Callable[[Point], BlockRaycastResult] | None:
+def _interaction_face_probe(blocks, position, max_distance, outline_at, *, face=None, track_terrain=False):
+    def prepare():
+        return _block_interaction_probe(position, dimension_id=blocks.dimension_id, max_distance=max_distance,
+                                        outline_at=outline_at, required_face=face)
+
+    if not track_terrain:
+        return prepare()
+    with blocks._track_missing_sections() as target_missing:
+        probe = prepare()
+
+    @cache
+    def sample(eye):
+        with blocks._track_missing_sections() as ray_missing:
+            hit = probe(eye)
+        return hit, target_missing | ray_missing if hit.status == "unknown" else ()
+
+    def trace(eye):
+        hit, missing = sample(eye)
+        if missing:
+            blocks._record_missing_sections(missing)
+        return hit
+
+    return trace
+
+
+def _block_placement_probe(goal: BlockPlacementGoal, blocks, *, track_terrain=False) -> Callable[[Point], BlockRaycastResult] | None:
     dimension = blocks.dimension_id
     miss = BlockRaycastResult("miss", dimension)
     unknown = BlockRaycastResult("unknown", dimension)
-    layers = tuple(blocks.observed_block(goal.destination, layer=layer) for layer in (0, 1))
+    with blocks._track_missing_sections() if track_terrain else nullcontext(frozenset()) as destination_missing:
+        layers = tuple(blocks.observed_block(goal.destination, layer=layer) for layer in (0, 1))
     if any(block is not None and block.is_air is False for block in layers):
         return None
     destination_known = all(block is not None and block.is_air is True for block in layers)
@@ -598,7 +643,8 @@ def _block_placement_probe(goal: BlockPlacementGoal, blocks) -> Callable[[Point]
     x, y, z = goal.destination
     for face, (dx, dy, dz) in FACE_OFFSETS.items():
         support = (x - dx, y - dy, z - dz)
-        supported = blocks._placement_support(support)
+        with blocks._track_missing_sections() if track_terrain else nullcontext(frozenset()) as support_missing:
+            supported = blocks._placement_support(support)
         if supported is False:
             continue
         confirmed = destination_known and supported is True
@@ -611,19 +657,21 @@ def _block_placement_probe(goal: BlockPlacementGoal, blocks) -> Callable[[Point]
                 if position == support and supported is None:
                     return _UNIT_BOX, False
                 return blocks._outline_at(position)
-        probe = _block_interaction_probe(support, dimension_id=dimension, max_distance=goal.max_distance,
-                                         outline_at=outline_at, required_face=face)
-        candidates.append((confirmed, probe))
+        probe = _interaction_face_probe(blocks, support, goal.max_distance, outline_at, face=face,
+                                        track_terrain=track_terrain)
+        candidates.append((confirmed, probe, destination_missing | support_missing))
 
     if not candidates:
         return None
 
     def trace(eye):
         unresolved = False
-        for confirmed, probe in candidates:
+        for confirmed, probe, missing in candidates:
             hit = probe(eye)
             if hit.status == "hit" and confirmed:
                 return hit
+            if missing and hit.status != "miss":
+                blocks._record_missing_sections(missing)
             unresolved |= hit.status != "miss"
         return unknown if unresolved else miss
 
@@ -658,21 +706,22 @@ def _block_exists(blocks, position: Cell) -> bool | None:
     return None if block is None or block.is_air is None else not block.is_air
 
 
-def _interaction_probe(goal: BlockInteractionGoal | BlockPlacementGoal, blocks) -> Callable[[Point], BlockRaycastResult] | None:
+def _interaction_probe(goal: BlockInteractionGoal | BlockPlacementGoal, blocks, *, track_terrain=False
+                       ) -> Callable[[Point], BlockRaycastResult] | None:
     if isinstance(goal, BlockPlacementGoal):
-        return _block_placement_probe(goal, blocks)
-    return _block_interaction_probe(goal.position, dimension_id=blocks.dimension_id,
-                                    max_distance=goal.max_distance, outline_at=blocks._outline_at)
+        return _block_placement_probe(goal, blocks, track_terrain=track_terrain)
+    return _interaction_face_probe(blocks, goal.position, goal.max_distance, blocks._outline_at,
+                                   track_terrain=track_terrain)
 
 
 def _resolve_goal(
     goal: NavigationGoal, blocks, entity_feet: Callable[[int], Point | None],
-    visibility_budget: _VisibilityScanBudget | None,
+    visibility_budget: _VisibilityScanBudget | None, *, track_terrain=False,
 ) -> _GoalState:
     if isinstance(goal, BlockFaceGoal):
         return _GoalState(goal, block_exists=_block_exists(blocks, goal.position))
     if isinstance(goal, (BlockInteractionGoal, BlockPlacementGoal)):
-        return _GoalState(goal, interaction_probe=_interaction_probe(goal, blocks))
+        return _GoalState(goal, interaction_probe=_interaction_probe(goal, blocks, track_terrain=track_terrain))
     if isinstance(goal, NearGoal):
         return _GoalState(goal, point=goal.position)
     if isinstance(goal, EntityNearGoal):
@@ -686,7 +735,8 @@ def _resolve_goal(
                 return _GoalState(goal, point=point,
                                   visibility_probe=_entity_visibility_probe(goal, point, blocks, visibility_budget))
     if isinstance(goal, (AnyGoal, AllGoal)):
-        children = tuple(_resolve_goal(child, blocks, entity_feet, visibility_budget) for child in goal.goals)
+        children = tuple(_resolve_goal(child, blocks, entity_feet, visibility_budget, track_terrain=track_terrain)
+                         for child in goal.goals)
         return _GoalState(goal, children=children)
     return _GoalState(goal)
 
@@ -794,6 +844,13 @@ class _WindowHandoff:
     remaining_nodes: int
     prefix_cost: Fraction
     before_edit: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _TerrainFrontier:
+    nodes: tuple[Cell, ...]
+    cost: Fraction
+    sections: frozenset[tuple[int, int, int]]
 
 
 class _EditedBlocks(Blocks):
@@ -1270,7 +1327,7 @@ class _StandingGraph:
              can_dig: Callable[[Cell], bool] | None = None, place_count: int = 0,
              placement_boxes: Iterable[Box] = (),
              handoffs: list[_WindowHandoff] | None = None, preferred_handoffs: tuple[Cell, ...] = (),
-             require_edit: bool = True,
+              require_edit: bool = True, accept_terrain: Callable[[_TerrainFrontier], bool] | None = None,
              ) -> NavigationPlan:
         expanded = 0
         args = goal.goal, self.rules, self.blocks.dimension_id, start
@@ -1279,6 +1336,9 @@ class _StandingGraph:
         stance = self.walk_stance(start)
         if stance is False:
             return NavigationPlan(*args, "unreachable")
+        terrain_goal = goal.terrain_goal() if accept_terrain is not None else None
+        if terrain_goal is None:
+            accept_terrain = None
 
         def route_to(state, previous, *, allow_edits=False, edits_by_arrival=None, ranks=None):
             path = []
@@ -1298,6 +1358,33 @@ class _StandingGraph:
             if not actions and not handoffs and dry_flat_stance is not None and len(nodes) >= 5:
                 nodes = self._straighten_flat_dogleg(nodes, dry_flat_stance, expired)
             return nodes, tuple(reversed(actions))
+
+        def capture_frontier(state, previous, ranks, *, allow_edits=False, exit_to=None, goal_missing=()):
+            if stance is None:
+                with self.blocks._track_missing_sections() as missing:
+                    self.walk_stance(start)
+                return bool(missing and accept_terrain(_TerrainFrontier((start,), Fraction(0), frozenset(missing))))
+            path = []
+            while state is not None:
+                path.append((state[0] if allow_edits else state, ranks[state].cost))
+                state = previous[state]
+            nodes, costs = zip(*reversed(path))
+            steps = nodes if exit_to is None else (*nodes, exit_to)
+            for index, (source, destination) in enumerate(pairwise(steps)):
+                with self.blocks._track_missing_sections() as missing:
+                    edge = self.edge(source, destination, bounded=index < len(nodes) - 1,
+                                     ascent_start=ascent_start if index == 0 else None)
+                if edge is not True:
+                    return bool(edge is None and missing and accept_terrain(
+                        _TerrainFrontier(nodes[:index + 1], costs[index], frozenset(missing))))
+            return bool(goal_missing and accept_terrain(_TerrainFrontier(nodes, costs[-1], frozenset(goal_missing))))
+
+        def read_face_targets(state, cell):
+            if (isinstance(state.goal, BlockFaceGoal) and state.block_exists is None
+                    and cell in _block_face_cells(state.goal.position)):
+                self.blocks.observed_block(state.goal.position)
+            for child in state.children:
+                read_face_targets(child, cell)
 
         down = Fraction(self.rules.costs.down)
         up = Fraction(self.rules.costs.up)
@@ -1358,7 +1445,7 @@ class _StandingGraph:
             searches = [(False, self.allow_water, True)]
         origin_distance = distance_to_goal = None
         partial = None
-        clipped = unresolved_exit = foot_unmatched = False
+        clipped = unresolved_exit = foot_unmatched = optimistic_match = False
         confirmed = frozenset()
         # Dry routes take priority over observed water routes. Both take priority
         # over editing the terrain or depending on missing information.
@@ -1370,6 +1457,7 @@ class _StandingGraph:
             if allow_edits and support is not None:
                 placement_boxes = tuple(placement_boxes)
             moves = water_steps if water else steps
+            search_goal = terrain_goal if optimistic and terrain_goal is not None else goal
             # Each edge covers its horizontal stride along one axis. The
             # cheapest cost per block is a lower bound even for longer moves
             # and custom costs; ignoring elevation cannot overestimate.
@@ -1399,10 +1487,21 @@ class _StandingGraph:
                 is_start = state == initial
                 edge_start = ascent_start if is_start else None
                 try:
-                    matches, faces = graph.check_goal(
-                        goal, cell, eye=start_eye if is_start else None,
-                        visibility_standing=start_visibility_standing if is_start else None,
-                    )
+                    track_goal = optimistic and accept_terrain is not None and edits == _NO_EDITS
+                    with self.blocks._track_missing_sections() if track_goal else nullcontext(()) as goal_missing:
+                        matches, faces = graph.check_goal(
+                            search_goal, cell, eye=start_eye if is_start else None,
+                            visibility_standing=start_visibility_standing if is_start else None,
+                        )
+                        if track_goal and matches is None:
+                            # Block-face goals resolve their target before testing the stance.
+                            read_face_targets(search_goal, cell)
+                    terrain_match = matches is not False
+                    if (search_goal is not goal and not terrain_match
+                            and (not optimistic_match or cell == required_foot)):
+                        # An unobserved entity can keep the outcome unknown without justifying a request.
+                        matches, _ = graph.check_goal(goal, cell, eye=start_eye if is_start else None,
+                                                      visibility_standing=start_visibility_standing if is_start else None)
                 except _VisibilityBudgetExhausted:
                     return NavigationPlan(*args, "budget", expanded=expanded)
                 if edits == _NO_EDITS and cell == required_foot and matches is False:
@@ -1411,9 +1510,13 @@ class _StandingGraph:
                     partial = None
                     clipped = unresolved_exit = False
                 if optimistic and matches is not False:
-                    return NavigationPlan(*args, "unknown", expanded=expanded)
+                    if accept_terrain is None or (terrain_match and capture_frontier(
+                            state, previous, ranks, allow_edits=allow_edits, goal_missing=goal_missing,
+                    )):
+                        return NavigationPlan(*args, "unknown", expanded=expanded)
+                    optimistic_match = True
                 uncertain |= matches is None
-                if matches is True and (not prove_across_windows or not require_edit or edits != _NO_EDITS):
+                if not optimistic and matches is True and (not prove_across_windows or not require_edit or edits != _NO_EDITS):
                     nodes, actions = route_to(state, previous, allow_edits=allow_edits, edits_by_arrival=edits_by_arrival,
                                               ranks=ranks)
                     return NavigationPlan(*args, "found", nodes, faces, rank.cost, expanded, actions)
@@ -1499,8 +1602,10 @@ class _StandingGraph:
             if expired is not None and expired():
                 return NavigationPlan(*args, "budget", expanded=expanded)
             if distance_to_goal is None:
-                origin_distance = self._window_metric(goal)
-                distance_to_goal = origin_distance if start == self.origin else self._window_metric(goal, start=start)
+                metric_goal = terrain_goal or goal
+                origin_distance = self._window_metric(metric_goal)
+                distance_to_goal = (origin_distance if start == self.origin
+                                    else self._window_metric(metric_goal, start=start))
             if distance_to_goal is None or origin_distance is None:
                 continue
             origin_limit = origin_distance(self.origin)
@@ -1508,6 +1613,7 @@ class _StandingGraph:
             # A bounded search may stop at an otherwise usable edge. Check its
             # observed geometry without adding the edge to the route.
             best = None
+            unknown_exits = []
             for state, rank in ranks.items():
                 if expired is not None and expired():
                     return NavigationPlan(*args, "budget", expanded=expanded)
@@ -1532,6 +1638,9 @@ class _StandingGraph:
                         if optimistic or exit_edge is None:
                             if self.rules.search_radius > 0:
                                 unresolved_exit |= not optimistic or distance_to_goal(neighbor) < progress_limit
+                                if (accept_terrain is not None and not optimistic and not allow_edits
+                                        and distance_to_goal(neighbor) < progress_limit):
+                                    unknown_exits.append((distance_to_goal(neighbor), rank.cost, cell, neighbor))
                         else:
                             clipped = True
                             # Mid-window replans must also pass the origin-only execution recheck.
@@ -1544,10 +1653,14 @@ class _StandingGraph:
                 _, cost, cell = best
                 nodes, _ = route_to(cell, previous)
                 partial = nodes, cost
+            else:
+                for _, _, cell, neighbor in sorted(unknown_exits):
+                    if capture_frontier(cell, previous, ranks, exit_to=neighbor):
+                        break
             if not optimistic:
                 confirmed = ranks.keys()
         if partial is not None:
             nodes, cost = partial
             return NavigationPlan(*args, "partial", nodes, cost=cost, expanded=expanded)
-        status = "unknown" if unresolved_exit else "range_limited" if clipped else "unreachable"
+        status = "unknown" if optimistic_match or unresolved_exit else "range_limited" if clipped else "unreachable"
         return NavigationPlan(*args, status, expanded=expanded)

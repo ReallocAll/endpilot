@@ -9030,6 +9030,325 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(event.plan.status, event.adopted, event.plan.expanded) for event in events if event.plan],
                          [("partial", True, limited.max_expansions), ("budget", False, 0)])
 
+    def chunk_navigation_announcement(self, x, z, *, limit=-1):
+        b = self.binding
+        self.stream.observe(self.stream.protocol.encode(b.LevelChunkPacket(
+            pos=b.ChunkPos(x=x, z=z), dimension_id=0, client_request_sub_chunk_limit=limit,
+        )))
+
+    def chunk_navigation_section(self, x, *, z=0, fail=False, stones=(), carpets=()):
+        b = self.binding
+        words = [0] * 128
+        words = [0] * 256
+        for positions, state in (([(bx, 219, bz) for bx in range(16) for bz in range(16)], 1),
+                                 (stones, 1), (carpets, 2)):
+            for bx, by, bz in positions:
+                index = ((bx & 15) << 8) | ((bz & 15) << 4) | (by & 15)
+                words[index // 16] |= state << (2 * (index % 16))
+        palette = b"".join(signed_varint(value - (1 << 32) if value >= (1 << 31) else value)
+                           for value in (self.AIR, self.STONE, 1037929218))
+        data = bytes((9, 1, 13, 5)) + struct.pack("<256I", *words) + signed_varint(3) + palette
+        result = b.SubChunkPacket.SubChunkRequestResult
+        self.stream.observe(self.stream.protocol.encode(b.SubChunkPacket(
+            dimension_type=0, center_pos=b.SubChunkPos(x=x, y=13, z=z),
+            sub_chunk_data=[b.SubChunkPacket.SubChunkPacketData(
+                sub_chunk_pos_offset=b.SubChunkPacket.SubChunkPosOffset(x=0, y=0, z=0),
+                result=result.LEVEL_CHUNK_DOESNT_EXIST if fail else result.SUCCESS,
+                serialized_sub_chunk=None if fail else data,
+            )],
+        )))
+
+    async def test_navigation_obtains_the_missing_route_section_in_the_same_action(self):
+        self.blocks.start()
+        self.chunk_navigation_section(0)
+        self.chunk_navigation_announcement(1, 0)
+        self.chunk_navigation_announcement(0, 1)
+        self.set_position(14.5, 8.5, y=221.62, on_ground=True)
+        b = self.binding
+        goal = FootGoal((17, 220, 8))
+        self.assertIsNone(self.blocks.observed_block(goal.position))
+        self.assertEqual(self.bot.plan_navigation(goal).status, "unknown")
+        self.assertFalse(self.stream.sent)
+
+        def receive():
+            if isinstance(self.stream.sent[-1], b.SubChunkRequestPacket):
+                self.assertFalse(any(isinstance(packet, b.PlayerAuthInputPacket) for packet in self.stream.sent))
+                asyncio.get_running_loop().call_soon(self.chunk_navigation_section, 1)
+
+        self.stream.on_send = receive
+        events = []
+        result = await self.bot.navigate(goal, on_event=events.append)
+        request, = [packet for packet in self.stream.sent if isinstance(packet, b.SubChunkRequestPacket)]
+        offset, = request.sub_chunk_pos_offsets
+        self.assertEqual((request.dimension_type, request.center_pos.x, request.center_pos.z,
+                          int(request.center_pos.y) + int(offset.y)), (0, 1, 0, 13))
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertEqual([event.plan.status for event in events if event.plan], ["unknown", "found"])
+        self.assertEqual(result.expanded, sum(event.plan.expanded for event in events if event.plan))
+        self.assertEqual(self.blocks.column_coverage((1, 0)).received_section_ys, (13,))
+        self.assert_released()
+
+    async def test_navigation_approaches_the_unannounced_boundary_using_the_known_prefix(self):
+        self.blocks.start()
+        self.chunk_navigation_section(0)
+        self.set_position(14.5, 8.5, y=221.62, on_ground=True)
+        b = self.binding
+        goal = FootGoal((17, 220, 8))
+        plans = []
+
+        def receive():
+            packet = self.stream.sent[-1]
+            if isinstance(packet, b.SubChunkRequestPacket):
+                self.assertTrue(any(isinstance(frame, b.PlayerAuthInputPacket) and self.up in frame.input_data
+                                    for frame in self.stream.sent))
+                self.chunk_navigation_section(1)
+            elif not self.blocks.column_coverage((1, 0)).received_section_ys:
+                self.assertLess(packet.pos.x + 0.3, 16)
+
+        def observe_search(event):
+            if event.kind == "plan" and event.plan.status == "unknown":
+                self.assertEqual(event.plan.start, (15, 220, 8))
+                self.assertFalse(self.blocks.column_coverage((1, 0)).announced)
+                asyncio.get_running_loop().call_soon(self.chunk_navigation_announcement, 1, 0)
+
+        self.stream.on_send = receive
+        result = await self.bot.navigate(goal, on_plan=plans.append, on_event=observe_search)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertEqual([(p.status, p.endpoint) for p in plans], [("partial", (15, 220, 8)), ("found", goal.position)])
+        self.assertEqual(sum(isinstance(packet, b.SubChunkRequestPacket) for packet in self.stream.sent), 1)
+        self.assert_released()
+
+    async def test_navigation_observes_missing_start_support_before_sending_movement(self):
+        self.blocks.start()
+        self.chunk_navigation_announcement(0, 0)
+        self.chunk_navigation_announcement(1, 0)
+        self.set_position(14.5, 8.5, y=221.62, on_ground=True)
+        b = self.binding
+        requests = []
+
+        def receive():
+            packet = self.stream.sent[-1]
+            if isinstance(packet, b.SubChunkRequestPacket):
+                requests.append(packet.center_pos.x)
+                self.chunk_navigation_section(packet.center_pos.x)
+            else:
+                self.assertEqual(requests, [0, 1])
+
+        self.stream.on_send = receive
+        goal = FootGoal((17, 220, 8))
+        result = await self.bot.navigate(goal)
+        self.assertEqual(requests, [0, 1])
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assert_released()
+
+    async def test_navigation_releases_a_pending_missing_section_on_failure_stop_or_cancel(self):
+        self.blocks.start()
+        self.addCleanup(self.stream.subscribe_raw(self.movement._on_packet))
+        self.chunk_navigation_section(0)
+        self.chunk_navigation_announcement(1, 0)
+        b = self.binding
+        goal = FootGoal((17, 220, 8))
+        for ending, status in (("refused", "unknown"), ("timeout", "budget"), ("stop", "stopped"), ("cancel", None),
+                               ("dimension", "unknown")):
+            with self.subTest(ending=ending):
+                self.set_position(14.5, 8.5, y=221.62, on_ground=True)
+                self.stream.sent.clear()
+                requested = asyncio.Event()
+                self.stream.on_send = requested.set
+                events = []
+                task = asyncio.create_task(self.bot.navigate(goal, timeout=0.75 if ending == "timeout" else 4,
+                                                             on_event=events.append))
+                await asyncio.wait_for(requested.wait(), 2)
+                if ending == "refused":
+                    self.chunk_navigation_section(1, fail=True)
+                elif ending == "stop":
+                    await asyncio.wait_for(self.bot.stop_moving(), 1)
+                elif ending == "cancel":
+                    task.cancel()
+                elif ending == "dimension":
+                    self.stream.observe(self.stream.protocol.encode(b.ChangeDimensionPacket(dimension_id=1)))
+                if status is None:
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                    self.assertEqual(events[-1].reason, "cancelled")
+                else:
+                    result = await task
+                    self.assertEqual((result.status, result.frames), (status, 0))
+                self.assertEqual([type(packet) for packet in self.stream.sent], [b.SubChunkRequestPacket])
+                self.assertIsNone(self.blocks.observed_block(goal.position))
+                self.assertFalse(self.blocks._sub_chunk_failures)
+                self.assertEqual(len(self.stream._subscribers), 2)
+                self.assertFalse(self.movement._action_lock.locked())
+
+    async def test_navigation_does_not_submit_an_old_world_request_after_dimension_change(self):
+        self.blocks.start()
+        self.addCleanup(self.stream.subscribe_raw(self.movement._on_packet))
+        self.chunk_navigation_section(0)
+        self.chunk_navigation_announcement(1, 0)
+        self.set_position(14.5, 8.5, y=221.62, on_ground=True)
+        change = self.stream.protocol.encode(self.binding.ChangeDimensionPacket(dimension_id=1))
+
+        def observe_search(event):
+            if event.kind == "plan" and event.plan.status == "unknown":
+                asyncio.get_running_loop().call_soon(self.stream.observe, change)
+
+        result = await self.bot.navigate(FootGoal((17, 220, 8)), on_event=observe_search)
+        self.assertEqual((result.status, result.frames, self.blocks.dimension_id), ("unknown", 0, 1))
+        self.assertEqual(self.stream.sent, [])
+        self.assertFalse(self.movement._action_lock.locked())
+
+    async def test_navigation_observes_the_requestable_alternative_of_an_any_goal(self):
+        await self.assert_navigation_prefers_requestable_alternative(east_limit=1)
+
+    async def test_navigation_prefers_an_announced_alternative_to_waiting_for_an_any_goal(self):
+        await self.assert_navigation_prefers_requestable_alternative()
+
+    async def assert_navigation_prefers_requestable_alternative(self, *, east_limit=None):
+        self.blocks.start()
+        self.chunk_navigation_section(0)
+        if east_limit is not None:
+            self.chunk_navigation_announcement(1, 0, limit=east_limit)
+        self.chunk_navigation_announcement(0, 1)
+        self.set_position(15.5, 14.5, y=221.62, on_ground=True)
+        requests = []
+
+        def receive():
+            packet = self.stream.sent[-1]
+            if isinstance(packet, self.binding.SubChunkRequestPacket):
+                requests.append((packet.center_pos.x, packet.center_pos.z))
+                self.chunk_navigation_section(0, z=1)
+
+        self.stream.on_send = receive
+        alternate = FootGoal((15, 220, 16))
+        goal = AnyGoal((FootGoal((16, 220, 14)), alternate))
+        result = await self.bot.navigate(goal, rules=NavigationRules(2, 0), timeout=4)
+        self.assertEqual(requests, [(0, 1)])
+        self.assertEqual((result.status, result.stand_position), ("reached", alternate.position))
+
+    async def test_navigation_does_not_request_terrain_for_an_unobserved_entity(self):
+        self.blocks.start()
+        self.chunk_navigation_section(0)
+        self.chunk_navigation_announcement(1, 0)
+        self.set_position(15.5, 8.5, y=221.62, on_ground=True)
+        missing = EntityNearGoal(-21, 0.5)
+        visibility = EntityVisibilityGoal(-21, aim_offset=(0, 1, 0), max_distance=4)
+        positioned = FootGoal((16, 220, 8))
+        for goal in (missing, visibility, AllGoal((missing, positioned))):
+            with self.subTest(goal=goal):
+                self.stream.sent.clear()
+                result = await self.bot.navigate(goal, rules=NavigationRules(2, 0), timeout=1)
+                self.assertEqual((result.status, result.frames), ("unknown", 0))
+                self.assertEqual(self.stream.sent, [])
+                self.assertFalse(self.movement._action_lock.locked())
+
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.set_position(16.5, 8.5, y=221.62 + 1 / 16, on_ground=True)
+        result = await self.bot.navigate(missing, rules=NavigationRules(2, 0), timeout=1)
+        self.assertEqual((result.status, result.frames), ("unknown", 0))
+        self.assertEqual(self.stream.sent, [])
+        self.assertFalse(self.movement._action_lock.locked())
+
+    async def test_navigation_uses_the_positioned_alternative_of_an_unobserved_entity(self):
+        self.blocks.start()
+        self.chunk_navigation_section(0)
+        self.chunk_navigation_announcement(1, 0)
+        self.chunk_navigation_announcement(0, 1)
+        self.set_position(15.5, 14.5, y=221.62, on_ground=True)
+        alternate = FootGoal((15, 220, 16))
+        goal = AnyGoal((EntityNearGoal(-21, 0.5), alternate))
+        requests = []
+
+        def receive():
+            packet = self.stream.sent[-1]
+            if isinstance(packet, self.binding.SubChunkRequestPacket):
+                pos = packet.center_pos
+                requests.append((pos.x, pos.z))
+                self.chunk_navigation_section(pos.x, z=pos.z)
+
+        self.stream.on_send = receive
+        result = await self.bot.navigate(goal, rules=NavigationRules(2, 0), timeout=4)
+        self.assertEqual(requests, [(0, 1)])
+        self.assertEqual((result.status, result.stand_position), ("reached", alternate.position))
+        self.assert_released()
+
+    async def assert_navigation_observes_interaction_dependency(self, *, sparse_target=False, placement=False):
+        self.blocks.start()
+        self.chunk_navigation_section(0)
+        self.chunk_navigation_announcement(1, 0)
+        self.set_position(15.5, 8.5, y=221.62, on_ground=True)
+        target = (17, 221, 8)
+        if sparse_target:
+            self.set_block(target, self.STONE)
+            self.set_block(target, self.AIR, layer=1)
+        goal = BlockPlacementGoal((16, 221, 8)) if placement else BlockInteractionGoal(target)
+        rules = NavigationRules(0, 0)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unknown")
+        requests = []
+
+        def receive():
+            packet = self.stream.sent[-1]
+            if isinstance(packet, self.binding.SubChunkRequestPacket):
+                requests.append((packet.center_pos.x, packet.center_pos.z))
+                self.chunk_navigation_section(1, stones=(target,))
+
+        self.stream.on_send = receive
+        result = await self.bot.navigate(goal, rules=rules, timeout=4)
+        self.assertEqual(requests, [(1, 0)])
+        self.assertEqual((result.status, result.stand_position), ("reached", (15, 220, 8)))
+        self.assertEqual(result.matches[0].position, target)
+
+    async def test_navigation_observes_an_interaction_targets_missing_outline(self):
+        await self.assert_navigation_observes_interaction_dependency()
+
+    async def test_navigation_observes_the_missing_terrain_of_a_cached_interaction_ray(self):
+        await self.assert_navigation_observes_interaction_dependency(sparse_target=True)
+
+    async def test_navigation_observes_the_missing_destination_and_support_of_a_placement(self):
+        await self.assert_navigation_observes_interaction_dependency(placement=True)
+
+    async def test_navigation_rechecks_exact_entity_position_while_waiting_for_terrain(self):
+        self.blocks.start()
+        self.chunk_navigation_section(0)
+        self.chunk_navigation_announcement(1, 0)
+        self.set_position(15.5, 8.5, y=221.62, on_ground=True)
+        entity, runtime = self.spawn_navigation_actor(x=16.45, z=8.5)
+        self.move_villager(runtime, y=220)
+        requests = []
+
+        def move_target():
+            packet = self.stream.sent[-1]
+            if isinstance(packet, self.binding.SubChunkRequestPacket):
+                requests.append(packet)
+                self.move_villager(runtime, x=16.05)
+
+        self.stream.on_send = move_target
+        result = await self.bot.navigate(EntityNearGoal(entity, 0.65), rules=NavigationRules(1, 0), timeout=0.75)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual((result.status, result.stand_position, result.frames), ("reached", (15, 220, 8), 0))
+
+    async def test_navigation_observes_a_grounded_carpet_start_before_classifying_it(self):
+        self.blocks.start()
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.chunk_navigation_announcement(0, 0)
+        self.set_position(14.5, 8.5, y=221.62 + 1 / 16, on_ground=True)
+        start = (14, 220, 8)
+        requests = []
+
+        def receive():
+            packet = self.stream.sent[-1]
+            if isinstance(packet, self.binding.SubChunkRequestPacket):
+                requests.append(packet)
+                self.chunk_navigation_section(0, carpets=(start,))
+
+        self.stream.on_send = receive
+        goal = FootGoal(start)
+        self.assertEqual(self.bot.plan_navigation(goal).status, "unknown")
+        result = await self.bot.navigate(goal, timeout=4)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual((result.status, result.stand_position, result.frames), ("reached", start, 0))
+
     async def test_navigation_can_revisit_an_earlier_window_after_the_same_entity_reverses(self):
         self.prepare_window_corridor({(x, 0) for x in range(11)})
         entity_id, runtime_id = self.spawn_navigation_actor(x=10.5, z=0.5)

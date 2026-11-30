@@ -3,6 +3,7 @@
 import asyncio
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cache
 from heapq import nsmallest
@@ -486,6 +487,8 @@ class Blocks:
         self._unsubscribe_end = None
         self._request_column: Callable[[tuple[int, int], range], None] | None = None
         self._coverage: dict[tuple[int, int], _ColumnCoverage] = {}
+        self._missing_sections: set[tuple[int, int, int]] | None = None
+        self._sub_chunk_failures: list[Callable[[tuple[int, int, int]], None]] = []
         self._column_waiters: dict[tuple[int, int], list[_CoverageWaiter]] = {}
         self._column_observers: list[Callable[[ColumnCoverageEvent], None]] = []
         self._section_replacement_observers: list[Callable[[int, tuple[int, int, int]], None]] = []
@@ -552,6 +555,7 @@ class Blocks:
 
         self._invalidate_columns(self.dimension_id, failure, lambda column: True)
         self._column_observers.clear()
+        self._sub_chunk_failures.clear()
         self._block_observers.clear()
         self._section_replacement_observers.clear()
         self._stationary_jump_section_observer = None
@@ -637,12 +641,14 @@ class Blocks:
                     data = entry.serialized_sub_chunk
                     if data is None:
                         self._set_section_block_entities(key, {})
+                        self._notify_observers(self._sub_chunk_failures, key)
                         continue
                     diagnostic = None
                     try:
                         chunk, offset = parse_sub_chunk_prefix(data)
                     except ValueError as error:
                         self._set_section_block_entities(key, {})
+                        self._notify_observers(self._sub_chunk_failures, key)
                         diagnostic = RecoverableError("blocks", raw.packet_id, type(error).__name__, str(error))
                     else:
                         try:
@@ -656,6 +662,8 @@ class Blocks:
                         self._set_sub_chunk(key, chunk, roots)
                     if diagnostic is not None and self._publish_error is not None:
                         self._publish_error(diagnostic)
+                elif self._sub_chunk_failures:
+                    self._notify_observers(self._sub_chunk_failures, key)
         elif raw.packet_id == b.NetworkChunkPublisherUpdatePacket.ID:
             bounds = _publisher_bounds(self.packets.protocol.decode(raw))
             if bounds != self._published_bounds:
@@ -1111,6 +1119,8 @@ class Blocks:
         if runtime_id is None:
             key = (x >> 4, y >> 4, z >> 4)
             if key not in self._sub_chunks:
+                if self._missing_sections is not None:
+                    self._missing_sections.add(key)
                 return None
             chunk = self._sub_chunks[key]
             if chunk is not None:
@@ -2678,6 +2688,25 @@ class Blocks:
         x, y, z = position
         state = self._coverage.get((x >> 4, z >> 4))
         return state if state is not None and y >> 4 in state.requestable_sections else None
+
+    @contextmanager
+    def _track_missing_sections(self) -> Iterator[set[tuple[int, int, int]]]:
+        """Collect missing section keys during synchronous terrain checks."""
+        previous = self._missing_sections
+        self._missing_sections = missing = set()
+        try:
+            yield missing
+        finally:
+            self._missing_sections = previous
+
+    def _record_missing_sections(self, sections):
+        if self._missing_sections is not None:
+            self._missing_sections.update(sections)
+
+    def _subscribe_sub_chunk_failures(self, callback):
+        if self._closed:
+            raise ConnectionError("world observation ended")
+        return PacketConnection._subscribe(self._sub_chunk_failures, callback)
 
     async def request_sub_chunk(self, position: tuple[int, int, int]) -> None:
         """Request the 16³ section containing position; submission is not a response."""

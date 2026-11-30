@@ -4,7 +4,7 @@ import asyncio
 import math
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import islice, pairwise
@@ -26,7 +26,7 @@ from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, Cell, EntityNearGoal, EntityVisibilityGoal, NavigationEvent, NavigationGoal,
     NavigationEdit, NavigationPlan, NavigationResult, NavigationRules, Point,
     _GoalState, _LADDER_APPROACH, _LADDER_DECK_LENGTH, _LADDER_STRIDE, _STANDING_HEAD_HEIGHT,
-    _StandingGraph,
+    _StandingGraph, _TerrainFrontier,
     _VisibilityBudgetExhausted, _VisibilityScanBudget, _WATER_DECK_LENGTH, _WATER_SHORT_SPAN, _aim_point,
     _block_face_cells, _is_gap_jump, _is_ladder_climb, _is_lower_slab_lane, _is_stone_ledge_drop,
     _ladder_descent_geometry, _placement_blocked, _require_goal, _resolve_goal, _runout, _water_crossing_span,
@@ -3322,6 +3322,14 @@ class Movement:
             return None
         if self._pending_landing is None and self._carpet_overlap(graph, cell) is not None:
             return None
+        if (graph.carpet_walking and self._observed_ground is True
+                and self._at_standing_height(cell[1] + 1 / 16, tolerance=.001)):
+            x, _, z = self._input_position
+            for support in _walking_footprint(cell[1], x, z):
+                block = blocks.observed_block(support)
+                if (block is None or block.is_air is None or blocks._walking_carpet(support)
+                        and blocks._carpet_walk_stance(support) is None):
+                    return "unknown"
         if (grass_path_walking is not None and grass_path_walking()
                 and self._at_standing_height(cell[1] - 1 / 16, tolerance=.001)
                 and blocks._dry_grass_path_stance(cell) is None):
@@ -3443,10 +3451,10 @@ class Movement:
 
     def _navigation_goal(
         self, blocks, goal: NavigationGoal, instances: dict[int, object] | None = None, *,
-        visibility_budget: _VisibilityScanBudget | None = None,
+        visibility_budget: _VisibilityScanBudget | None = None, track_terrain=False,
     ):
         return _resolve_goal(goal, blocks, lambda entity_id: self._navigation_entity_feet(entity_id, instances),
-                             visibility_budget)
+                             visibility_budget, track_terrain=track_terrain)
 
     def _require_follow_reader(self, failure: Exception | None = None) -> None:
         ended, cause = self.packets._reader_end_result()
@@ -3610,6 +3618,73 @@ class Movement:
         face = result.matches[0].face if result.matches else None
         return BlockApproach(status, result.frames, result.stand_position, face)
 
+    async def _observe_navigation_terrain(self, blocks, sections, current, *, await_announcement=False) -> bool:
+        """Wait for satisfied coverage or a change that warrants a new search."""
+        bounds = blocks._section_range(blocks.dimension_id)
+        if bounds is None:
+            return False
+        positions = {key: tuple(axis << 4 for axis in key) for key in sorted(sections)
+                     if bounds[0] <= key[1] < bounds[1]}
+        previous_wake = self._navigation_wake
+        wake = previous_wake or asyncio.Event()
+        refused = False
+        requested = None
+        pending = None
+
+        def reject(key):
+            nonlocal refused
+            if requested is not None and key == requested[0]:
+                refused = True
+                wake.set()
+
+        async def submit(key, position, column):
+            if (current() and key not in blocks._sub_chunks
+                    and blocks._requestable_column(position) is column):
+                await blocks.request_sub_chunk(position)
+
+        with ExitStack() as observers:
+            self._navigation_wake = wake
+            observers.callback(setattr, self, "_navigation_wake", previous_wake)
+            if previous_wake is None:
+                observers.callback(self.packets.subscribe_raw(lambda _: wake.set()))
+                observers.callback(self.packets.subscribe_reader_end(lambda _: wake.set()))
+            observers.callback(blocks._subscribe_sub_chunk_failures(reject))
+            try:
+                while True:
+                    wake.clear()
+                    if not current():
+                        return True
+                    if blocks._closed:
+                        raise ConnectionError("world observation ended during navigation")
+                    if pending is not None and pending.done():
+                        pending.result()
+                        pending = None
+                    if requested is not None:
+                        key, column = requested
+                        if key in blocks._sub_chunks:
+                            return True
+                        if refused or blocks._requestable_column(positions[key]) is not column:
+                            return False
+                    else:
+                        if any(key in blocks._sub_chunks for key in positions):
+                            return True
+                        for key, position in positions.items():
+                            column = blocks._requestable_column(position)
+                            if column is not None:
+                                requested = (key, column)
+                                pending = asyncio.create_task(submit(key, position, column))
+                                pending.add_done_callback(lambda _: wake.set())
+                                break
+                        else:
+                            if not await_announcement or all(blocks.column_coverage((key[0], key[2])).announced
+                                                             for key in positions):
+                                return False
+                    await wake.wait()
+            finally:
+                if pending is not None:
+                    pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
+
     async def _navigate_goal(self, blocks, goal, rules, ticks, *, deadline=None, legacy=False, preferred_goal=None,
                              follow: bool = False, local_windows: bool = False,
                              on_plan: Callable[[NavigationPlan], None] | None = None,
@@ -3733,18 +3808,50 @@ class Movement:
                     return NavigationResult("unknown", 0)
                 if not legacy and not self._ray_pose_current:
                     return NavigationResult("unknown", 0)
-                start = self._foot_cell(self._input_position)
-                graph = self._navigation_graph(blocks, start, rules, legacy=legacy, ordinary_land=near_anchor is None)
-                start_status = self._navigation_start_status(graph, start)
-                if start_status is not None:
-                    return NavigationResult(start_status, 0)
-                self._pending_landing = None
                 if wake is not None:
                     def wake_navigation(_):
                         wake.set()
 
                     cleanup.callback(self.packets.subscribe_raw(wake_navigation))
                     cleanup.callback(self.packets.subscribe_reader_end(wake_navigation))
+                while True:
+                    start = self._foot_cell(self._input_position)
+                    graph = self._navigation_graph(blocks, start, rules, legacy=legacy, ordinary_land=near_anchor is None)
+                    with blocks._track_missing_sections() if local_windows and ticks else nullcontext(()) as missing:
+                        start_status = self._navigation_start_status(graph, start)
+                    if start_status is None:
+                        break
+                    if start_status != "unknown" or not missing:
+                        return NavigationResult(start_status, 0)
+                    start_goal = self._navigation_goal(blocks, goal, instances,
+                                                       visibility_budget=_VisibilityScanBudget(rules.max_expansions))
+                    if start_goal.terrain_goal() is None:
+                        return NavigationResult("unknown", 0)
+                    pose = self._pose_generation
+
+                    def current_start():
+                        return (not (self._stop_requested or self._changing_dimension or self._server_disconnected)
+                                and blocks.dimension_id == dimension and self._dimension_epoch == epoch
+                                and (not follow or instances[goal.entity_id] is not None)
+                                and self._pose_generation == pose and self._input_position is not None
+                                and self._foot_cell(self._input_position) == start)
+
+                    terrain_timeout = asyncio.timeout_at(deadline)
+                    try:
+                        async with terrain_timeout:
+                            observed = await self._observe_navigation_terrain(blocks, missing, current_start)
+                    except TimeoutError:
+                        if not terrain_timeout.expired():
+                            raise
+                        return NavigationResult("budget", 0)
+                    if self._server_disconnected:
+                        raise ConnectionError("server disconnected during movement")
+                    if (self._changing_dimension or blocks.dimension_id != dimension or self._dimension_epoch != epoch
+                            or not self._ray_pose_current or not observed or (follow and instances[goal.entity_id] is None)):
+                        return NavigationResult("unknown", 0)
+                    if self._stop_requested:
+                        return NavigationResult("stopped", 0)
+                self._pending_landing = None
                 return await self._navigate_from(
                     blocks, goal, rules, ticks, start, dimension, epoch, deadline, legacy,
                     instances=instances, preferred_goal=preferred_goal, on_plan=on_plan, emit_event=emit_event,
@@ -3802,6 +3909,7 @@ class Movement:
         route = None
         original_goal = goal
         active_plan = None
+        terrain_prefix = False
         pending_error = None
         window_origins = {start} if local_windows else None
         moving_anchors = ()
@@ -3904,6 +4012,7 @@ class Movement:
 
         def invalidate(reason, *, preserve_cruise=False):
             nonlocal route, active_plan, corner_corridor, last_cruise_corridor, recenter_corridor, planned_edit
+            nonlocal terrain_prefix
             # A new target can replace the path while the current footprint still
             # straddles a cell from the previous, already checked cruise.
             if route is not None and (preserve_cruise or (follow_wake is not None and reason == "goal_unmatched")):
@@ -3914,6 +4023,7 @@ class Movement:
                 recenter_corridor = None
             route = corner_corridor = last_cruise_corridor = None
             planned_edit = None
+            terrain_prefix = False
             plan, active_plan = active_plan, None
             if emit_event is not None and plan is not None:
                 emit_event(NavigationEvent("invalidated", original_goal, plan=plan, reason=reason))
@@ -4363,7 +4473,8 @@ class Movement:
             boxes = tuple(self._navigation_placement_boxes(blocks)) if rules.max_placements > placements else ()
             return blocks._navigation_revision, targets, resource_snapshot, boost, self._navigation_ascent_start(boost), boxes
 
-        def search(current, current_goal, start_eye, bounds, resources, *, ignore_permissions=False, resume=()):
+        def search(current, current_goal, start_eye, bounds, resources, *, ignore_permissions=False, resume=(),
+                   accept_terrain=None):
             before = expanded
             can_dig, place_count = resources.plan_inputs(ignore_permissions=ignore_permissions)
             can_edit = can_dig is not None or place_count > 0
@@ -4383,6 +4494,7 @@ class Movement:
                     place_count=place_count if allow_edits else 0,
                     placement_boxes=stamp[-1] if allow_edits and place_count else (),
                     handoffs=handoffs, preferred_handoffs=preferred_handoffs, require_edit=require_edit,
+                    accept_terrain=accept_terrain if handoffs is None else None,
                 )
                 expanded += plan.expanded
                 return plan
@@ -4423,6 +4535,16 @@ class Movement:
             finally:
                 graph.rules = rules
             return replace(plan, rules=rules, expanded=expanded - before), stamp, expected_eye, tuple(handoffs)
+
+        def terrain_coverage(frontier):
+            fx, fy, fz = (axis >> 4 for axis in frontier.nodes[-1])
+            announced = any(blocks._requestable_column(tuple(axis << 4 for axis in section)) is not None
+                            for section in frontier.sections)
+            approach = (fx, fy, fz) in blocks._sub_chunks and any(
+                (sx, sz) != (fx, fz) and not blocks.column_coverage((sx, sz)).announced
+                for sx, _, sz in frontier.sections
+            )
+            return announced, approach
 
         def interrupted(*, check_deadline=True):
             if self._server_disconnected:
@@ -6562,11 +6684,13 @@ class Movement:
                         requested_goal = goal if preferred_goal is None else preferred_goal
                         if near_anchor is None:
                             current_goal = self._navigation_goal(blocks, requested_goal, instances,
-                                                                 visibility_budget=visibility_budget)
+                                                                  visibility_budget=visibility_budget)
                         else:
                             current_goal = _StandingNearState(requested_goal, point=near_anchor(),
                                                               clearance=near_clearance)
                         if window_origins is not None and (anchors := current_goal.moving_anchors()) != moving_anchors:
+                            if terrain_prefix:
+                                invalidate("goal_unmatched", preserve_cruise=True)
                             moving_anchors = anchors
                             window_origins.clear()
                             window_origins.add(graph.origin)
@@ -6604,7 +6728,7 @@ class Movement:
                                 planned_edit = active_plan = aimed_cell = None
                                 continue
                             if active_plan is not None and active_plan.status == "partial":
-                                if partial_advances(current_goal, current):
+                                if terrain_prefix or partial_advances(current_goal, current):
                                     if proof_handoffs:
                                         if not handoff_open(proof_handoffs[0]):
                                             invalidate("edge_unavailable")
@@ -6613,6 +6737,7 @@ class Movement:
                                     window_origins.add(current)
                                     graph.origin = current
                                     active_plan = aimed_cell = None
+                                    terrain_prefix = False
                                 else:
                                     invalidate("goal_unmatched")
                             else:
@@ -6661,7 +6786,7 @@ class Movement:
                             elif blocked_flat_suffix():
                                 invalidate("edge_unavailable", preserve_cruise=True)
                             elif active_plan is not None and active_plan.status == "partial":
-                                if not partial_advances(current_goal, route[-1]):
+                                if not terrain_prefix and not partial_advances(current_goal, route[-1]):
                                     invalidate("goal_unmatched")
                             elif planned_edit is None and graph.check_goal(current_goal, route[-1])[0] is not True:
                                 invalidate("goal_unmatched")
@@ -6679,21 +6804,50 @@ class Movement:
                             start_eye = (x, y, z) if reached_cell(current, x, z) else None
                             bounds = search_rules()
                             resources = edit_resources(bounds, None) if edits_enabled else _NO_EDIT_RESOURCES
+                            terrain = None
+                            waiting_terrain = None
+
+                            def accept_terrain(frontier: _TerrainFrontier):
+                                nonlocal terrain, waiting_terrain
+                                requestable, approach = terrain_coverage(frontier)
+                                if requestable:
+                                    terrain = frontier
+                                    return True
+                                if approach and waiting_terrain is None:
+                                    waiting_terrain = frontier
+                                return False
+
+                            can_observe_terrain = local_windows and (blocks._sub_chunks or any(
+                                state.requestable_sections for state in blocks._coverage.values()
+                            ))
+                            if can_observe_terrain:
+                                current_goal = self._navigation_goal(blocks, requested_goal, instances,
+                                                                      visibility_budget=visibility_budget,
+                                                                      track_terrain=True)
                             if (replacement_plan is not None and replacement_plan[0].start == current
                                     and replacement_plan[1] == edit_observations(resources.snapshot)):
                                 plan, edit_stamp, proof_eye, proof_handoffs = replacement_plan
                             else:
                                 plan, edit_stamp, proof_eye, proof_handoffs = search(
                                     current, current_goal, start_eye, bounds, resources, resume=resume_handoffs,
+                                    accept_terrain=accept_terrain if can_observe_terrain else None,
                                 )
                             resume_handoffs = ()
                             replacement_plan = None
                             search_expired = expired()
+                            frontier = (terrain or waiting_terrain) if plan.status == "unknown" else None
+                            wait_for_announcement = announced = False
+                            if frontier is not None:
+                                announced, wait_for_announcement = terrain_coverage(frontier)
+                                if (wait_for_announcement and not announced and len(frontier.nodes) > 1
+                                        and frontier.nodes[-1] not in window_origins):
+                                    plan = replace(plan, status="partial", nodes=frontier.nodes, cost=frontier.cost)
                             has_route = plan.status in ("found", "partial")
                             adopted = (not search_expired and has_route and (legacy or remaining >= 0)
                                        and (remaining > 0 or (start_eye is not None and len(plan.nodes) == 1)))
                             if adopted:
                                 active_plan = plan
+                                terrain_prefix = frontier is not None
                             if emit_event is not None:
                                 emit_event(NavigationEvent("plan", original_goal, plan=plan, adopted=adopted))
                             if search_expired:
@@ -6722,6 +6876,33 @@ class Movement:
                                             reason = resources.rejection(edit)
                                             if reason is not None:
                                                 return outcome("rejected", reason=reason)
+                                if frontier is not None and (announced or wait_for_announcement):
+                                    if remaining <= 0 or expanded >= rules.max_expansions:
+                                        return outcome("budget")
+                                    if release_input or horizontal_speed() >= _REST_SPEED:
+                                        await release_at_arrival(current)
+                                        if remaining <= 0:
+                                            return outcome("budget")
+                                    pose = self._pose_generation
+                                    target_points = current_goal.moving_points()
+
+                                    def current_frontier():
+                                        if interrupted() is not None:
+                                            return False
+                                        if (self._pose_generation != pose or self._input_position is None
+                                                or self._foot_cell(self._input_position) != current):
+                                            return False
+                                        if target_points:
+                                            return self._navigation_goal(blocks, requested_goal, instances,
+                                                                         visibility_budget=visibility_budget
+                                                                         ).moving_points() == target_points
+                                        return True
+
+                                    if await self._observe_navigation_terrain(
+                                            blocks, frontier.sections, current_frontier,
+                                            await_announcement=wait_for_announcement,
+                                    ):
+                                        continue
                                 return outcome(plan.status)
                             if not legacy and remaining < 0:
                                 return outcome("budget")
