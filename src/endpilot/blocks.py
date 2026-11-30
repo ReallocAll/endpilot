@@ -39,6 +39,23 @@ HASHED_AIR_RUNTIME_ID = 0xDBF44120
 # Reserved network ID for the minecraft:unknown placeholder.
 HASHED_UNKNOWN_RUNTIME_ID = 0xFFFFFFFE
 _SOURCE_WATER_HASH = 0x483B8B2A
+_UNSTABLE_WATER_FOOTING = ("minecraft:ice", "minecraft:packed_ice", "minecraft:blue_ice",
+                          "minecraft:frosted_ice", "minecraft:slime")
+
+
+@dataclass(frozen=True, slots=True)
+class _WadingShore:
+    depths: tuple[int, ...]
+    deep: int
+    shoal: int
+    length: int = 2
+
+
+@dataclass(frozen=True, slots=True)
+class _RoofedWaterShore:
+    depth: int
+    headroom: int
+
 # Exact initial states verified to break into primary-layer source water on 2225.
 _SOURCE_WATER_MINING_TARGETS = frozenset({
     3657091594,  # Kelp, kelp_age=0.
@@ -2748,14 +2765,18 @@ class Blocks:
     def _ordinary_stone_support(self, position: tuple[int, int, int]) -> bool | None:
         return self._dry_full_support(position, ("minecraft:stone",))
 
-    def _dry_full_support(self, position: tuple[int, int, int], surfaces: tuple[str, ...]) -> bool | None:
+    def _dry_full_support(
+        self, position: tuple[int, int, int], surfaces: tuple[str, ...] | None = None, *,
+        excluded: tuple[str, ...] = (),
+    ) -> bool | None:
         floor = self.observed_block(position)
         state = None if floor is None else self._vanilla_state(floor.runtime_id)
         if floor is not None and floor.is_air is True:
             return False
         extra = self._stance_air(self.observed_block(position, layer=1))
         if extra is False or (state is not None and
-                              (state.name not in surfaces or not state.unit_cube or state.unsafe_support)):
+                              (not state.unit_cube or state.unsafe_support or state.name in excluded
+                               or (surfaces is not None and state.name not in surfaces))):
             return False
         return True if state is not None and extra is True else None
 
@@ -2800,37 +2821,158 @@ class Blocks:
             return False
         return True if block is not None and block.runtime_id == _SOURCE_WATER_HASH and extra is True else None
 
-    def _still_water_crossing(self, source, dx, dz, stride, deck_length) -> bool | None:
-        """Check the calibrated pool and the complete dry runout."""
+    def _water_surface_extent(self, source, dx, dz, limit):
+        x, y, z = source
+        first = 1
+        surface = self._still_water((x + dx, y - 1, z + dz))
+        if surface is False:
+            first = 2
+            surface = self._still_water((x + 2 * dx, y - 1, z + 2 * dz))
+        if surface is not True:
+            return None
+        for n in range(first + 1, limit + 1):
+            surface = self._still_water((x + n * dx, y - 1, z + n * dz))
+            if surface is not True:
+                return n if surface is False else -1
+        return -1
+
+    def _wading_water_crossing(self, source, dx, dz, stride) -> _WadingShore | bool | None:
         if self._protocol != 2225 or not self.hashed_runtime_ids:
             return False
         x, y, z = source
 
-        def at(column, level, lateral=0):
-            return x + column * dx - lateral * dz, level, z + column * dz + lateral * dx
+        def at(n, height):
+            return x + n * dx, height, z + n * dz
+
+        def dry(n):
+            return (self._dry_full_support(at(n, y - 1), excluded=_UNSTABLE_WATER_FOOTING),
+                    self._stance_clearance(at(n, y)), self._stance_clearance(at(n, y + 1)))
+
+        first = self._still_water(at(1, y - 1))
+        if first is False:
+            first = self._still_water(at(2, y - 1))
+            if first is False:
+                return False
+            entry = 2
+        else:
+            entry = 1
+        checks = [first, *(ok for n in range(entry) for ok in dry(n))]
+        depths = [0] * entry
+        for n in range(entry, stride):
+            surface = self._still_water(at(n, y - 1))
+            if surface is False:
+                return False
+            checks.append(surface)
+            depth = 1
+            for level in (y - 2, y - 3):
+                water = self._still_water(at(n, level))
+                if water is True:
+                    depth += 1
+                else:
+                    checks.append(self._dry_full_support(at(n, level), excluded=_UNSTABLE_WATER_FOOTING)
+                                  if water is False else None)
+                    break
+            depths.append(depth)
+            checks.extend(self._stance_clearance(at(n, level)) for level in range(y, y + 3))
+        checks.extend(dry(stride))
+        checks.extend(dry(stride + 1))
+        checks.extend(self._stance_clearance(at(n, y + 2)) for n in (stride, stride + 1))
+        if False in checks:
+            return False
+        if not all(checks):
+            return None
+        if depths[-1] != 1 or 3 not in depths:
+            return False
+        deep, last_deep = depths.index(3), len(depths) - 1 - depths[::-1].index(3)
+        shoal = last_deep + 1
+        if (any(d != 3 for d in depths[deep:shoal])
+                or any(b < a for a, b in zip(depths[:deep], depths[1:deep]))
+                or any(a - b not in (0, 1) for a, b in zip(depths[shoal - 1:], depths[shoal:]))):
+            return False
+        return _WadingShore(tuple(depths), deep, shoal)
+
+    def _roofed_water_crossing(self, source, dx, dz, stride) -> _RoofedWaterShore | bool | None:
+        if self._protocol != 2225 or not self.hashed_runtime_ids or stride != 4:
+            return False
+        x, y, z = source
+        depth, headroom = 4, 2
+
+        def at(column, level):
+            return x + column * dx, level, z + column * dz
+
+        # The backed banks and roof enclose the centered sweep. Neighbouring
+        # shapes outside its width need no inferred collision data.
+        checks = [self._stance_clearance(at(n, level)) for n in range(stride + 1)
+                  for level in range(y, y + headroom)]
+        checks.extend(self._dry_full_support(at(n, y + headroom)) for n in range(stride + 1))
+        checks.extend(self._still_water(at(n, level)) for n in range(1, stride)
+                      for level in range(y - depth, y))
+        checks.extend(self._dry_full_support(at(n, level), excluded=_UNSTABLE_WATER_FOOTING)
+                      for n in (0, stride) for level in range(y - depth, y))
+        checks.extend(self._dry_full_support(at(stride + 1, level))
+                      for level in range(y, y + headroom))
+        if False in checks:
+            return False
+        return _RoofedWaterShore(depth, headroom) if all(checks) else None
+
+    def _still_water_crossing(
+        self, source: tuple[int, int, int], dx: int, dz: int, stride: int,
+    ) -> tuple[int, bool, bool] | bool | None:
+        """Return the dry length, a solid step at its end, and a shallow entry."""
+        if self._protocol != 2225 or not self.hashed_runtime_ids:
+            return False
+        x, y, z = source
+
+        def at(column, level):
+            return x + column * dx, level, z + column * dz
 
         first = self._still_water(at(2, y - 1))
         if first is False:
             return False
-        required = [first]
+        entry_floor = at(2, y - 3)
+        entry_water = self._still_water(entry_floor)
+        shallow_entry = entry_water is False
+        required = [first, self._dry_full_support(entry_floor) if shallow_entry else entry_water]
+        # A centered lane contains the full player width. The entry may be
+        # shallower before the player submerges, and only the swept depth matters.
         for column in range(2, stride):
-            for lane in range(-3, 4):
-                required.append(self._ordinary_stone_support(at(column, y - 4, lane)))
-                required.extend(self._still_water(at(column, level, lane)) for level in range(y - 3, y))
-                required.extend(self._stance_clearance(at(column, level, lane)) for level in range(y, y + 3))
-            for side in (-4, 4):
-                required.extend(self._ordinary_stone_support(at(column, level, side)) for level in range(y - 3, y))
-        for column in (0, 1, *range(stride, stride + deck_length)):
-            for lane in (-1, 0, 1):
-                required.append(self._ordinary_stone_support(at(column, y - 1, lane)))
-                required.extend(self._stance_clearance(at(column, level, lane)) for level in range(y, y + 3))
-        # The two vertical faces contain the whole source-water volume.
+            if column == 2:
+                required.append(self._still_water(at(column, y - 2)))
+            else:
+                required.extend(self._still_water(at(column, level)) for level in range(y - 3, y))
+            required.extend(self._stance_clearance(at(column, level)) for level in range(y, y + 3))
+        def dry_column(column):
+            checks = (self._dry_full_support(at(column, y - 1), excluded=_UNSTABLE_WATER_FOOTING),
+                      *(self._stance_clearance(at(column, level)) for level in range(y, y + 3)))
+            return False if False in checks else True if all(checks) else None
+
+        required.extend(dry_column(column) for column in (0, 1, stride))
         for column in (1, stride):
-            for lane in range(-3, 4):
-                required.extend(self._ordinary_stone_support(at(column, level, lane)) for level in range(y - 3, y))
+            required.extend(self._dry_full_support(at(column, level)) for level in range(y - 3, y - 1))
         if False in required:
             return False
-        return True if all(required) else None
+        if not all(required):
+            return None
+
+        # An observed full step contains the landing on a short bank. An
+        # open bank needs enough supported ground for the airborne coast.
+        for length in range(1, 5):
+            column = stride + length
+            dry = dry_column(column)
+            if dry is True:
+                continue
+            if length >= 3:
+                return length, False, shallow_entry
+            step = (
+                self._dry_full_support(at(column, y), excluded=_UNSTABLE_WATER_FOOTING),
+                self._dry_full_support(at(column, y - 1)),
+                self._stance_clearance(at(column, y + 1)),
+                self._stance_clearance(at(column, y + 2)),
+            )
+            if all(step):
+                return length, True, shallow_entry
+            return False if dry is False and False in step else None
+        return 5, False, shallow_entry
 
     def _ladder_rung(self, position: tuple[int, int, int], facing: int) -> bool | None:
         rung = self.observed_block(position)

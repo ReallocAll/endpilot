@@ -13,6 +13,7 @@ from time import perf_counter_ns
 from typing import Literal, TYPE_CHECKING
 
 from .block_raycast import _UNIT_BOX, _float32
+from .blocks import _RoofedWaterShore, _UNSTABLE_WATER_FOOTING, _WadingShore
 from .client_clock import ClientClock, TICK_PERIOD_NS, _next_input_slot, _skip_expired_input_slots
 from .compression import PacketConnection
 from .entities import (
@@ -30,7 +31,7 @@ from .navigation import (
     NavigationEdit, NavigationPassage, NavigationPlan, NavigationResult, NavigationRules, Point,
     _GoalState, _LADDER_APPROACH, _LADDER_STRIDE, _STANDING_HEAD_HEIGHT,
     _StandingGraph, _TerrainFrontier,
-    _VisibilityBudgetExhausted, _VisibilityScanBudget, _WATER_DECK_LENGTH, _WATER_SHORT_SPAN, _aim_point,
+    _VisibilityBudgetExhausted, _VisibilityScanBudget, _WATER_SHORT_SPAN, _aim_point,
     _block_face_cells, _is_gap_jump, _is_lower_slab_lane, _is_stone_ledge_drop,
     _ladder_descent_geometry, _placement_blocked, _require_goal, _resolve_goal, _runout, _water_crossing_span,
 )
@@ -127,10 +128,10 @@ _LADDER_SETTLE_DISTANCE = 0.035
 _LADDER_DESCENT_PHASE_FRAMES = {"align": 20, "approach": 59, "hold": 37, "exit": 24, "settle": 12}
 _LADDER_DESCENT_HOLD_FRAMES = 24
 _WATER_PHASE_TICKS = {
-    "enter": 36, "submerge": 15, "prime": 1, "start": 12, "wall": 25,
-    "rise": 25, "lip": 8, "brake": 20, "settle": 12,
+    "enter": 36, "submerge": 15, "stand": 1, "prime": 1, "start": 12,
+    "wall": 34, "step_lift": 38, "rise": 38, "brake": 20, "settle": 12,
 }
-_WATER_MIN_TICKS = sum(_WATER_PHASE_TICKS.values()) + 3
+_WATER_MIN_TICKS = 157
 _WATER_MIN_AIR = _WATER_MIN_TICKS + 30
 _ACTOR_FLAGS = 0
 _ACTOR_FLAGS_EXTENDED = 92
@@ -663,6 +664,7 @@ class Movement:
         self._tick = 1
         self._teleport_pending: int | None = None
         self._sneaking = False
+        self._sneak_release_pending = False
         self._sprint_key = False
         self._sprinting = False
         self._sprint_release_pending = False
@@ -748,6 +750,7 @@ class Movement:
         self._pose_intents.clear()
         self._pose_candidate = None
         self._pose_generation += 1
+        self._sneak_release_pending = False
         self._last_submitted_rotation = None
         self._sending_rotation = None
 
@@ -1558,6 +1561,7 @@ class Movement:
                           validate_step: Callable[
                               [tuple[float, float, float], tuple[float, float, float]], None
                           ] | None = None,
+                          constrain_horizontal: Callable[[Point, Point], tuple[float, float]] | None = None,
                           walk_height: Callable[[float, float], float] | None = None,
                           manual_input: bool = False, control_update: _ManualControlUpdate | None = None,
                           track_stationary_jump: bool = False, _flight_toggle: bool = False,
@@ -1573,6 +1577,7 @@ class Movement:
             release_sprint = control_update.release_sprint
             held = control_update.held
             sneak_changed = sneaking != self._sneaking
+        sneak_changed |= self._sneak_release_pending and not sneaking
         if manual_input or control_update is not None:
             move_vector = self._manual_directions(control_update)
             if "jump" in held:
@@ -1739,6 +1744,9 @@ class Movement:
             if walk_height is not None:
                 next_y = walk_height(x + dx, z + dz)
             dy = next_y - y
+            if constrain_horizontal is not None:
+                next_x, next_z = constrain_horizontal(origin, (x + dx, next_y, z + dz))
+                dx, dz = next_x - x, next_z - z
             # The launch frame uses ground friction; airborne frames use air friction.
             friction = 0.546 if jump_floor is None or y == jump_floor else 0.91
             sprint_jump_extra = tuple(v * friction for v in sprint_jump_extra)
@@ -1954,6 +1962,7 @@ class Movement:
             if self._last_correction_tick == correction_tick:
                 self._velocity = next_velocity
         self._sprinting = sprinting
+        self._sneak_release_pending = False
         self._sprint_release_pending = False
         if self._jump_was_pressed and not jump_down:
             self._jump_release_clock_tick = self._clock.tick
@@ -2207,9 +2216,11 @@ class Movement:
 
             return await self._submit_swim(swimming, manual_input=True)
 
-    async def _submit_swim(self, swimming, directions=None, *, manual_input=False):
+    async def _submit_swim(self, swimming, directions=None, *, manual_input=False, constrain_horizontal=None,
+                           before_send=None):
         epoch = self._swim_epoch
-        tick = await self._send_input(False, swim_change=swimming, move_vector=directions, manual_input=manual_input)
+        tick = await self._send_input(False, swim_change=swimming, move_vector=directions, manual_input=manual_input,
+                                      constrain_horizontal=constrain_horizontal, before_send=before_send)
         if epoch == self._swim_epoch:
             self._swim_submitted = (tick, swimming)
         return tick
@@ -3418,7 +3429,8 @@ class Movement:
         return None
 
     def _navigation_start_status(self, graph: _StandingGraph, cell: Cell) -> Literal["unknown", "unreachable"] | None:
-        if self._unconfirmed_ground_release_tick is not None:
+        if (self._unconfirmed_ground_release_tick is not None
+                or (graph.allow_water and self._position_sequence == self._external_motion_position_sequence)):
             return "unknown"
         blocks = graph.blocks
         carpet = graph.carpet_walking and blocks._walking_carpet(cell)
@@ -4142,6 +4154,8 @@ class Movement:
         release_direct_coast = False
         ladder_deck = None
         water_runout = None
+        water_footing = None
+        water_window_approach = None
         use_ground_velocity = not legacy and (
             self._observed_ground is not False or self._descent_has_footing(blocks, start[1])
         )
@@ -4269,7 +4283,7 @@ class Movement:
 
         def invalidate(reason, *, preserve_cruise=False):
             nonlocal route, active_plan, corner_corridor, last_cruise_corridor, recenter_corridor, planned_edit
-            nonlocal terrain_prefix, edge_entry
+            nonlocal terrain_prefix, edge_entry, water_window_approach
             nonlocal planned_passage, passage_pause
             # A new target can replace the path while the current footprint still
             # straddles a cell from the previous, already checked cruise.
@@ -4280,6 +4294,7 @@ class Movement:
                       and self._foot_cell(self._input_position) in recenter_corridor):
                 recenter_corridor = None
             route = corner_corridor = last_cruise_corridor = None
+            water_window_approach = None
             edge_entry = None
             planned_edit = None
             terrain_prefix = False
@@ -4345,10 +4360,27 @@ class Movement:
                 return lambda cell: blocks._dry_grass_path_stance(cell) is True
             return dry_cruise_stance
 
+        def water_has_footing(level):
+            if (water_footing is None or self._teleport_pending is not None or self._jump_floor_y is not None
+                    or self._swimming is not False):
+                return False
+            generation, sequence, deck = water_footing
+            if (self._pose_generation != generation or self._position_sequence != sequence
+                    or sequence == self._external_motion_position_sequence):
+                return False
+            x, y, z = self._input_position
+            return (abs(y - (level + 1.62)) <= .001
+                    and all(blocks._flat_stance(cell) is True
+                            and blocks._dry_full_support((cell[0], cell[1] - 1, cell[2]),
+                                                         excluded=_UNSTABLE_WATER_FOOTING) is True
+                            for cell in deck | _walking_footprint(level, x, z)))
+
         def cruise_has_footing(level):
             if ladder_deck is not None and level == ladder_deck[0] and ladder_has_footing(self._input_position):
                 return True
             if self._descent_has_footing(blocks, level):
+                return True
+            if water_has_footing(level):
                 return True
             if self._observed_ground is not None:
                 return self._observed_ground
@@ -4459,28 +4491,33 @@ class Movement:
                     and footprint.issubset(deck) and all(map(dry_cruise_stance, footprint))
                     and (validate is None or validate()))
 
-        def walked_flat_to(source, observed, *, mixed_surfaces=False):
-            if (observed is None or flat_walk_origin is None or source == plan.nodes[0]
-                    or self._teleport_pending is not None):
-                return False
-            start_tick, generation, start_position = flat_walk_origin
+        def verified_flat_approach(source, observed, *, mixed_surfaces=False, carried=None):
+            origin, prefix = carried if carried is not None else (flat_walk_origin, ())
+            if (observed is None or origin is None or self._teleport_pending is not None
+                    or source not in plan.nodes
+                    or (prefix and prefix[-1] != plan.nodes[0]) or (not prefix and source == plan.nodes[0])):
+                return ()
+            start_tick, generation, start_position = origin
             if self._pose_generation != generation:
-                return False
+                return ()
             # Flat walking may leave the last observed pose at the start, or
             # receive a newer ground correction within the verified approach.
-            approach = plan.nodes[:plan.nodes.index(source) + 1]
+            approach = prefix[:-1] + plan.nodes[:plan.nodes.index(source) + 1]
             ground = self._server_grounding
             confirmed = (ground is not None and ground[1] and observed is ground[2]
                          and self._ground_correction_tick == ground[0] >= start_tick
                          and _walking_footprint(source[1], observed[0], observed[2]).issubset(approach))
             if observed is not start_position and not confirmed:
-                return False
+                return ()
             legs = tuple(zip(approach, approach[1:]))
             if not all(a[1] == b[1] and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1 for a, b in legs):
-                return False
+                return ()
             if mixed_surfaces:
-                return all(walk_leg(a, b) is True for a, b in legs)
-            return all(map(dry_cruise_stance, approach))
+                return approach if all(walk_leg(a, b) is True for a, b in legs) else ()
+            return approach if all(map(dry_cruise_stance, approach)) else ()
+
+        def walked_flat_to(source, observed, *, mixed_surfaces=False):
+            return bool(verified_flat_approach(source, observed, mixed_surfaces=mixed_surfaces))
 
         def flat_walk_start(cell):
             if dry_cruise_stance(cell) and self._at_standing_height(cell[1], tolerance=.001):
@@ -4756,6 +4793,13 @@ class Movement:
             return (replace(rules, max_digs=rules.max_digs - digs, max_placements=rules.max_placements - placements)
                     if digs or placements else rules)
 
+        def water_entry_fits(shore):
+            reserve = _WATER_MIN_TICKS
+            if isinstance(shore, _WadingShore):
+                shallow = shore.depths.count(1) + shore.depths.count(2)
+                reserve = 80 + 9 * shallow + 5 * shore.depths.count(3)
+            return remaining >= reserve and (deadline is None or loop.time() + reserve * .05 <= deadline)
+
         def resolve_search_goal(target, *, track_terrain=False):
             if near_anchor is not None:
                 return _StandingNearState(target, point=near_anchor(), clearance=near_clearance)
@@ -4808,30 +4852,57 @@ class Movement:
 
             def plan_from_current(*, handoffs=None, preferred_handoffs=(), allow_edits=True, require_edit=True):
                 nonlocal expanded
-                already_expanded = expanded
-                steps = planning_graph._plan_steps(
-                    current, current_goal, limit=None if legacy else rules.max_expansions - expanded,
-                    used_ascents=used_ascents, expired=None if legacy else expired, start_eye=start_eye,
-                    entry_edge=entry_edge,
-                    ascent_start=ascent_start, start_visibility_standing=visibility_standing,
-                    dry_flat_stance=dry_cruise_stance if planning_graph.allow_gap else None,
-                    window_origins=origins, can_dig=can_dig if allow_edits else None,
-                    place_count=place_count if allow_edits else 0,
-                    placement_boxes=observations[-1] if allow_edits and place_count else (),
-                    handoffs=handoffs, preferred_handoffs=preferred_handoffs, require_edit=require_edit,
-                    accept_terrain=accept_terrain if handoffs is None else None,
-                    should_pause=should_pause,
-                )
-                with closing(steps):
-                    while True:
-                        try:
-                            progress = next(steps)
-                        except StopIteration as done:
-                            plan = done.value
-                            expanded = already_expanded + plan.expanded
-                            return plan
-                        expanded = already_expanded + progress
-                        yield expanded
+                skipped_water = False
+
+                def filter_water(shore):
+                    nonlocal skipped_water
+                    fits = water_entry_fits(shore)
+                    skipped_water |= not fits
+                    return fits
+
+                def run_plan(out_handoffs):
+                    nonlocal expanded
+                    already_expanded = expanded
+                    steps = planning_graph._plan_steps(
+                        current, current_goal, limit=None if legacy else rules.max_expansions - expanded,
+                        used_ascents=used_ascents, expired=None if legacy else expired, start_eye=start_eye,
+                        entry_edge=entry_edge,
+                        ascent_start=ascent_start, start_visibility_standing=visibility_standing,
+                        dry_flat_stance=dry_cruise_stance if planning_graph.allow_gap else None,
+                        window_origins=origins, can_dig=can_dig if allow_edits else None,
+                        place_count=place_count if allow_edits else 0,
+                        placement_boxes=observations[-1] if allow_edits and place_count else (),
+                        handoffs=out_handoffs, preferred_handoffs=preferred_handoffs, require_edit=require_edit,
+                        accept_terrain=accept_terrain if out_handoffs is None else None,
+                        should_pause=should_pause,
+                    )
+                    with closing(steps):
+                        while True:
+                            try:
+                                progress = next(steps)
+                            except StopIteration as done:
+                                plan = done.value
+                                expanded = already_expanded + plan.expanded
+                                return plan
+                            expanded = already_expanded + progress
+                            yield expanded
+
+                previous_filter = planning_graph._water_entry_filter
+                planning_graph._water_entry_filter = filter_water if planning_graph.allow_water else None
+                try:
+                    plan = yield from run_plan(handoffs)
+                finally:
+                    planning_graph._water_entry_filter = previous_filter
+                if skipped_water and plan.status not in ("found", "partial", "budget"):
+                    # Prove that the missing route was a budget issue using the
+                    # same expansion and time allowance as the filtered search.
+                    available = yield from run_plan(None if handoffs is None else [])
+                    if available.status == "found":
+                        return replace(available, status="budget", nodes=(), matches=(), cost=None,
+                                       edits=(), passages=())
+                    if available.status in ("budget", "unknown"):
+                        return available
+                return plan
 
             expected_eye = None
             handoffs = []
@@ -5155,9 +5226,13 @@ class Movement:
                         if validate is None and release_walk_height is not None:
                             validate = partial(check_surface_coast, release_walk_height)
                         try:
-                            await send_contact_input(self._send_input, neutral, walk_height=release_walk_height,
-                                                     validate_step=validate, tread=release_walk_height is not None
-                                                     and release_walk_height is tread_walk_height)
+                            if validate is not None and water_has_footing(self._foot_cell(self._input_position)[1]):
+                                await self._send_input(False, move_vector=neutral, walk_height=release_walk_height,
+                                                       predict_grounded=True, validate_step=validate)
+                            else:
+                                await send_contact_input(self._send_input, neutral, walk_height=release_walk_height,
+                                                         validate_step=validate, tread=release_walk_height is not None
+                                                         and release_walk_height is tread_walk_height)
                         except _StraightWalkUnsafe:
                             neutral = None
                             release_walk_height = None
@@ -6981,7 +7056,7 @@ class Movement:
                     release_sneak = True
 
         async def cross_water(source, landing):
-            nonlocal remaining, submitted, release_input, use_ground_velocity, water_runout
+            nonlocal remaining, submitted, release_input, use_ground_velocity, water_runout, water_footing
             sx, sy, sz = source
             lx, _, lz = landing
             span = abs(lx - sx) + abs(lz - sz)
@@ -6991,19 +7066,37 @@ class Movement:
             wire_eye = float(self.packets.protocol.binding.Vec3(y=eye_y).y)
             height_step = math.ldexp(1.0, math.frexp(wire_eye)[1] - 24)
             lip_distance = span - 0.5
-            early_ascent = span > _WATER_SHORT_SPAN
-            needs_level_input = span == 8
+            shore = graph._water_shore(source, landing, span)
+            if isinstance(shore, _WadingShore):
+                return await cross_wading_water(source, landing, shore)
+            roofed = isinstance(shore, _RoofedWaterShore)
+            if roofed:
+                length, backstop, shallow_entry = 1, True, False
+            elif isinstance(shore, tuple):
+                length, backstop, shallow_entry = shore
+            else:
+                return abandon(stance_failure(shore), "edge_unavailable")
+            active_entry = shallow_entry or backstop
+            early_ascent = not backstop and span > _WATER_SHORT_SPAN
+            needs_level_input = early_ascent and span == 8
             aim_distance = 3.25 if needs_level_input else 3.0 if early_ascent else 0.35
-            runout_end = lip_distance + _WATER_DECK_LENGTH - _PLAYER_HALF_WIDTH
-            deck = frozenset((lx + dx * n, lz + dz * n) for n in range(_WATER_DECK_LENGTH))
+            entry_face = (0.5 if roofed else 1.5) + _PLAYER_HALF_WIDTH
+            minimum_eye = eye_y - (shore.depth if roofed else 3) - .001
+            maximum_eye = eye_y + (shore.headroom - 1.8 if roofed else .70)
+            runout_end = lip_distance + length - _PLAYER_HALF_WIDTH
+            deck = frozenset((lx + dx * n, lz + dz * n) for n in range(length))
             entry_tick = self._tick
-            first_tick = last_sent = swim_tick = tilt_tick = rise_tick = rim_tick = brake_tick = None
+            entry_generation = self._pose_generation
+            first_tick = last_sent = swim_tick = wall_contact_tick = tilt_tick = rise_tick = rim_tick = None
             confirmed_swim_tick = None
             settle_ground_tick = None
             air_at_entry = 0
+            roofed_rise_speed = 0.
+            roofed_cutover = None
+            cleared_submerged_step = False
             observation = grounded = None
             departed = False
-            owns_sprint = False
+            owns_sprint = owns_sneak = False
             phase, frames = "enter", 0
 
             def stage(name):
@@ -7016,14 +7109,59 @@ class Movement:
             def in_lane(position):
                 return abs((position[0] - sx - 0.5) * dz - (position[2] - sz - 0.5) * dx) <= 0.20
 
+            def submerged_step_face(position):
+                # A small dip can expose a one-block rise under the last wet
+                # column. At this depth only the preceding source column is clear.
+                if roofed or not backstop or not eye_y - 4.001 <= position[1] < minimum_eye:
+                    return None
+                column = span - 2
+                face = column + .5 - _PLAYER_HALF_WIDTH
+                if not column - .5 + _PLAYER_HALF_WIDTH <= progress(position) <= face + .001:
+                    return None
+                water = (sx + column * dx, sy - 4, sz + column * dz)
+                step = (water[0] + dx, water[1], water[2] + dz)
+                if blocks._still_water(water) is True and blocks._dry_full_support(step) is True:
+                    return face
+                return None
+
+            def constrain_step(origin, proposal):
+                if not in_lane(origin) or not in_lane(proposal):
+                    raise _StraightWalkUnsafe
+                start, end = progress(origin), progress(proposal)
+                low = -0.20
+                high = runout_end
+                face = backstop
+                if roofed and not minimum_eye <= proposal[1] <= maximum_eye:
+                    raise _StraightWalkUnsafe
+                if proposal[1] < eye_y - 0.001:
+                    low = entry_face
+                    high = lip_distance - _PLAYER_HALF_WIDTH
+                    face = True
+                    if proposal[1] < minimum_eye:
+                        face_at_depth = submerged_step_face(origin)
+                        if face_at_depth is None:
+                            raise _StraightWalkUnsafe
+                        high = face_at_depth
+                if start < low - 0.001 or start > high + 0.001 or end < low - 0.001:
+                    raise _StraightWalkUnsafe
+                if end > high:
+                    if not face:
+                        raise _StraightWalkUnsafe
+                    # Keep thrust at the known solid face while reporting the
+                    # contact pose and removing velocity into the wall.
+                    adjustment = high - 0.0001 - end
+                    return proposal[0] + dx * adjustment, proposal[2] + dz * adjustment
+                return proposal[0], proposal[2]
+
             def on_deck(position):
                 return (position is not None and in_lane(position)
                         and abs(position[1] - eye_y) <= 0.05
-                        and lip_distance + _PLAYER_HALF_WIDTH <= progress(position) <= runout_end)
+                        and lip_distance + _PLAYER_HALF_WIDTH <= progress(position) <= runout_end + 0.001)
 
             def observed_water(position):
                 x, y, z = position
-                return (1.60 <= progress(position) <= lip_distance - 0.29
+                minimum_progress = entry_face if roofed else 2.50 if active_entry else 1.60
+                return (minimum_progress <= progress(position) <= lip_distance - 0.29
                         and blocks._still_water((math.floor(x), math.floor(y - 1.62), math.floor(z))) is True)
 
             def exited_swimming():
@@ -7031,12 +7169,12 @@ class Movement:
                         and self._swim_metadata_tick > confirmed_swim_tick)
 
             def observe(tick, on_ground, position, dy):
-                nonlocal observation, departed, rise_tick, rim_tick, grounded
+                nonlocal observation, departed, rise_tick, rim_tick, grounded, roofed_rise_speed
                 if first_tick is None or (tick is not None and tick < first_tick):
                     return
                 along, y = progress(position), position[1]
-                if (not in_lane(position) or not -0.20 <= along <= runout_end
-                        or not eye_y - 3.05 <= y <= eye_y + 0.70
+                if (not in_lane(position) or not -0.20 <= along <= runout_end + 0.001
+                        or y > maximum_eye or (y < minimum_eye and submerged_step_face(position) is None)
                         or (along > lip_distance - _PLAYER_HALF_WIDTH + 0.03 and y < eye_y - 0.05)):
                     departed = True
                     return
@@ -7050,16 +7188,29 @@ class Movement:
                     return
                 observation = (tick, on_ground, position)
                 if tilt_tick is not None and tick >= tilt_tick and not on_ground:
+                    if roofed:
+                        roofed_rise_speed = dy if 0. < dy <= .300001 else 0.
                     if (dy > 0.05 and y < eye_y - 0.05
                             and (observed_water(position) if early_ascent
                                  else lip_distance - 0.36 <= along < lip_distance)):
                         rise_tick = tick
                     if (rise_tick is not None and tick > rise_tick and y >= eye_y - 0.05
-                            and lip_distance - 0.21 <= along <= lip_distance + 1.5):
+                             and lip_distance - 0.32 <= along <= lip_distance + 1.5):
                         rim_tick = tick if rim_tick is None else rim_tick
-                if (brake_tick is not None and rim_tick is not None and tick >= brake_tick
-                        and on_ground and on_deck(position) and grounded is None):
+                if ((roofed or cleared_submerged_step) and rise_tick is not None and tick > rise_tick
+                        and on_ground and on_deck(position)):
+                    rim_tick = tick if rim_tick is None else rim_tick
+                if rim_tick is not None and tick >= rim_tick and on_ground and on_deck(position) and grounded is None:
                     grounded = (tick, position)
+
+            def roofed_rise_height(x, z):
+                y = self._input_position[1]
+                if (phase == "rise" and rise_tick is not None
+                        and self._tick <= rise_tick + 6 and y < eye_y):
+                    # Carry the measured climb towards the lip between sparse
+                    # corrections. The roof leaves room for the standing pose.
+                    return min(eye_y, y + roofed_rise_speed)
+                return y
 
             self._observe_travel_position = observe
             try:
@@ -7067,26 +7218,34 @@ class Movement:
                     result = interrupted()
                     if result is not None:
                         return result
-                    if self._teleport_pending is not None and self._tick > entry_tick:
+                    if (self._pose_generation != entry_generation
+                            or self._position_sequence == self._external_motion_position_sequence
+                            or self._teleport_pending is not None and self._tick > entry_tick):
                         return abandon("unknown", "position_changed")
                     if departed:
-                        return abandon("unreachable", "position_changed")
+                        return abandon("unknown", "position_changed")
                     air = self._navigation_air_supply()
-                    status = stance_failure(graph.edge(source, landing), self._standard_motion(blocks, owns_sprint=owns_sprint))
+                    current_shore = graph._water_shore(source, landing, span)
+                    clear = (current_shore == shore if isinstance(current_shore, (tuple, _RoofedWaterShore))
+                             else current_shore)
+                    status = stance_failure(clear, self._standard_motion(blocks, owns_sprint=owns_sprint,
+                                                                          owns_sneak=owns_sneak))
                     if status is not None:
                         return abandon(status, "edge_unavailable")
                     if air is None or air < 80:
                         return abandon("unknown", "edge_unavailable")
                     if first_tick is None:
-                        reserved = _WATER_MIN_TICKS
-                        if remaining < reserved or (deadline is not None and loop.time() + reserved * 0.05 > deadline):
+                        if not water_entry_fits(shore):
                             return outcome("budget")
                         observed = self.position
                         x, y, z = self._input_position
+                        at_source = observed is not None and (
+                            at_center(source, observed[0], observed[2])
+                            or verified_flat_approach(source, observed, carried=water_window_approach)
+                        )
                         if (not self._standard_ground_motion(blocks) or not self._water_ready()
                                 or not self._at_standing_height(sy) or self._observed_ground is False
-                                or observed is None or not at_center(source, x, z)
-                                or (not at_center(source, observed[0], observed[2]) and not walked_flat_to(source, observed))
+                                or not at_source or not at_center(source, x, z)
                                 or max(abs(self._velocity[0]), abs(self._velocity[2])) >= _REST_SPEED
                                 or y != observed[1]
                                 or (self._ground_correction_tick is None and abs(y - wire_eye) > height_step)):
@@ -7105,11 +7264,12 @@ class Movement:
                     if (phase == "enter" and current is not None and not current[1] and observed_water(current[2])):
                         air_at_entry = air
                         stage("submerge")
-                    if (phase == "submerge" and current is not None and not current[1] and air < air_at_entry
-                            and current[2][1] < sy - 0.03 and observed_water(current[2])
+                    if phase == "submerge" and active_entry and owns_sneak and air < air_at_entry:
+                        stage("stand")
+                    if (phase == "submerge" and not active_entry and current is not None and not current[1]
+                            and air < air_at_entry and current[2][1] < sy - 0.03 and observed_water(current[2])
                             and max(abs(self._velocity[0]), abs(self._velocity[2])) <= 0.035):
                         stage("prime")
-                        self._sprint_key = owns_sprint = True
                     if (phase == "start" and swim_tick is not None and self._swimming is True
                             and self._swim_metadata_tick >= swim_tick):
                         confirmed_swim_tick = self._swim_metadata_tick
@@ -7117,40 +7277,76 @@ class Movement:
                     # Longer crossings start rising from a correction after swim input
                     # and confirmed by the current pose. A six-column crossing first
                     # commits a level input from that correction.
-                    if (phase == "wall" and self._swimming is True and current is not None and not current[1]
-                            and observed_water(current[2]) and progress(current[2]) >= lip_distance - aim_distance
-                            and (not early_ascent or (current[0] > swim_tick and current[0] >= confirmed_swim_tick
-                                                      and current[2] is self.position
-                                                      and self._observed_ground is False))
-                            and (not needs_level_input or (self._tick >= current[0] + 2
-                                                           and self._input_position is not current[2]))):
-                        stage("rise")
-                        tilt_tick = self._tick
-                    if phase == "rise" and rim_tick is not None and rim_tick <= last_sent:
-                        stage("lip")
-                        frames = last_sent - rim_tick
-                    if phase == "lip" and frames >= 6:
+                    if (phase == "step_lift" and current is not None and not current[1]
+                            and current[2] is self.position and current[2][1] >= minimum_eye):
+                        # Clear the submerged step before entering the ordinary
+                        # wall approach. Holding the same rise through both
+                        # contacts otherwise changes the dry bank takeoff.
+                        cleared_submerged_step = True
+                        stage("wall")
+                        wall_contact_tick = None
+                    if phase == "wall" and self._swimming is True and current is not None and not current[1]:
+                        step_face = submerged_step_face(current[2])
+                        touching_step = (step_face is not None and abs(progress(current[2]) - step_face) <= .001
+                                         and current[2] is self.position)
+                        close = (progress(self._input_position) >= lip_distance - .80 if roofed else
+                                 progress(current[2]) >= lip_distance - aim_distance
+                                 or (wall_contact_tick is not None and self._swim_metadata_tick >= wall_contact_tick))
+                        if touching_step:
+                            stage("step_lift")
+                        elif (observed_water(current[2]) and close
+                                and (not early_ascent or (current[0] > swim_tick and current[0] >= confirmed_swim_tick
+                                                          and current[2] is self.position
+                                                          and self._observed_ground is False))
+                                and (not needs_level_input or (self._tick >= current[0] + 2
+                                                               and self._input_position is not current[2]))):
+                            stage("rise")
+                            tilt_tick = self._tick
+                    # Once clear of the lip, an open bank allows a coast.
+                    # A short bank holds forward against the step until ground is observed.
+                    coast_start = lip_distance + (0.30 if length <= 3 else 0.55)
+                    along = progress(self._input_position)
+                    vx, _, vz = self._velocity
+                    air_thrust = _manual_acceleration(self._movement_speed, grounded=False, sprinting=True)
+                    one_more_coast = along + (vx * dx + vz * dz + air_thrust) / (1 - _AIR_FRICTION)
+                    if (roofed and phase == "rise" and roofed_cutover is None and rise_tick is not None
+                            and roofed_rise_speed > 0. and self._tick <= rise_tick + 7
+                            and observation is not None and observation[2] is self.position
+                            and along > lip_distance - _PLAYER_HALF_WIDTH
+                            and abs(self._input_position[1] - eye_y) <= .001):
+                        # A submitted frame carried the measured rise over the
+                        # support. The single backed bank contains the rest of the sweep.
+                        roofed_cutover = self._position_sequence
+                    modeled_deck = (roofed_cutover is not None and self._position_sequence == roofed_cutover
+                                    and self._pose_generation == entry_generation and exited_swimming()
+                                    and on_deck(self._input_position))
+                    if phase == "rise" and modeled_deck:
                         stage("brake")
-                        brake_tick = self._tick
                         self._sprint_key = False
-                    if (phase == "brake" and grounded is not None and grounded[0] <= last_sent
-                            and self._observed_ground is True and exited_swimming()
-                            and on_deck(self.position)):
-                        settle_ground_tick = grounded[0]
+                    if (phase == "rise" and rim_tick is not None and rim_tick <= last_sent
+                            and (grounded is not None
+                                 or (not backstop and (along >= coast_start or one_more_coast > runout_end)))):
+                        stage("brake")
+                        self._sprint_key = False
+                    actual_deck = (grounded is not None and grounded[0] <= last_sent
+                                   and self._observed_ground is True and exited_swimming() and on_deck(self.position))
+                    if phase == "brake" and (actual_deck or modeled_deck):
+                        settle_ground_tick = grounded[0] if actual_deck else None
                         stage("settle")
                     if phase == "settle":
-                        if (grounded is None or self._observed_ground is not True or not on_deck(self.position)
-                                or not exited_swimming()):
+                        if not (actual_deck or modeled_deck):
                             return abandon("unknown", "edge_unavailable")
-                        if grounded[0] != settle_ground_tick:
+                        if actual_deck and grounded[0] != settle_ground_tick:
                             settle_ground_tick = grounded[0]
                             frames = 0
                         if (frames >= 6 and math.isclose(self._movement_speed, 0.1, rel_tol=0, abs_tol=1e-6)
                                 and max(abs(self._velocity[0]), abs(self._velocity[2])) < _REST_SPEED):
                             correction = self._server_grounding
-                            if correction is not None and correction[1] and correction[2] is self.position:
-                                cells = frozenset((x, sy, z) for x, z in deck)
+                            cells = frozenset((x, sy, z) for x, z in deck)
+                            if actual_deck and correction is not None and correction[1] and correction[2] is self.position:
                                 water_runout = (self._pose_generation, self.position, cells)
+                            elif modeled_deck:
+                                water_footing = entry_generation, roofed_cutover, cells
                             self._pending_landing = None
                             self._set_facing(0.0, heading)
                             release_input = False
@@ -7160,25 +7356,63 @@ class Movement:
                         return outcome("budget")
                     if frames >= _WATER_PHASE_TICKS[phase]:
                         return abandon("unknown", "edge_unavailable")
-                    forward = (0.45 if phase == "enter" else 1.0 if phase in ("start", "wall", "rise", "lip") else 0.0)
-                    self._set_facing(-60.0 if phase in ("rise", "lip", "brake", "settle") else 0.0, heading)
+                    if roofed and phase in ("enter", "submerge", "stand"):
+                        forward = .70 if phase == "enter" else .38
+                    elif phase == "enter":
+                        forward = 1.0 if active_entry else 0.45
+                    else:
+                        forward = float(phase in ("start", "wall", "step_lift", "rise")
+                                        or (active_entry and phase in ("submerge", "stand", "prime")))
+                    self._set_facing(-60.0 if phase in ("step_lift", "rise", "brake", "settle") else 0.0, heading)
+                    sneak_changed = active_entry and frames == 0 and phase in ("submerge", "stand")
+                    if sneak_changed:
+                        self._sneaking = phase == "submerge"
+                        owns_sneak = True
+                    if phase == "prime":
+                        self._sprint_key = owns_sprint = True
+                    # The writer can accept a directional frame before its
+                    # await returns. Own the release through that interval.
+                    release_input = True
                     if phase == "start" and swim_tick is None:
                         self._water_swim_tick = self._tick
-                        swim_tick = last_sent = await self._submit_swim(True, (0.0, forward))
+                        swim_tick = last_sent = await self._submit_swim(True, (0.0, forward),
+                                                                       constrain_horizontal=constrain_step,
+                                                                       before_send=check_follow_target)
                     else:
-                        last_sent = await send_input(False, move_vector=(0.0, forward),
-                                                          landing_target=(sy, deck) if last_sent is None else None)
+                        last_sent = await send_input(False, move_vector=(0.0, forward), sneak_changed=sneak_changed,
+                                                     constrain_horizontal=constrain_step,
+                                                     walk_height=roofed_rise_height if roofed else None,
+                                                     landing_target=(sy, deck) if last_sent is None else None)
                     remaining -= 1
                     submitted += int(forward > 0)
                     frames += 1
-                    release_input = True
-                    if phase == "prime":
+                    if (backstop and phase == "wall" and wall_contact_tick is None
+                            and self._input_position[1] < eye_y - 0.001
+                            and progress(self._input_position) >= lip_distance - _PLAYER_HALF_WIDTH - 0.001):
+                        # A correct contact prediction can suppress redundant position
+                        # corrections. Wait for swim metadata covering this frame.
+                        wall_contact_tick = last_sent
+                    if phase == "stand":
+                        owns_sneak = False
+                        stage("prime")
+                    elif phase == "prime":
                         stage("start")
-                    else:
-                        await asyncio.sleep(0.05)
+                        if not active_entry:
+                            continue
+                    await asyncio.sleep(0.05)
+            except _StraightWalkUnsafe:
+                return abandon("unknown", "position_changed")
             finally:
                 self._observe_travel_position = None
                 self._water_swim_tick = None
+                if release_input:
+                    # A neutral abort is safe at the current pose. Its
+                    # remaining drift has not necessarily passed the sweep.
+                    use_ground_velocity = False
+                if owns_sneak:
+                    self._sneaking = False
+                    if self._pose_generation == entry_generation:
+                        self._sneak_release_pending = True
                 if owns_sprint:
                     self._sprint_key = False
                     # The deadline may end before a neutral frame can be submitted.
@@ -7352,6 +7586,230 @@ class Movement:
                 remaining -= 1
                 submitted += moving
                 await asyncio.sleep(.05)
+
+        async def cross_wading_water(source, landing, shore):
+            nonlocal remaining, submitted, release_input, use_ground_velocity, water_footing
+            sx, sy, sz = source
+            lx, _, lz = landing
+            span = len(shore.depths)
+            dx, dz = (lx - sx) // span, (lz - sz) // span
+            yaw = math.degrees(math.atan2(-dx, dz))
+            lip = span - .5
+            eye_y = sy + 1.62
+            shelf_start = shore.depths.index(1, shore.shoal)
+            deck = frozenset((lx + dx * n, sy, lz + dz * n) for n in range(shore.length))
+            finish = lip + shore.length - _PLAYER_HALF_WIDTH
+            deep = shore.depths.count(3)
+            air = self._navigation_air_supply()
+            if not water_entry_fits(shore):
+                return outcome("budget")
+            x, y, z = self._input_position
+            if (not self._standard_ground_motion(blocks) or not at_center(source, x, z)
+                    or not self._at_standing_height(sy) or self._observed_ground is False
+                    or self._teleport_pending is not None or self._jump_was_pressed
+                    or horizontal_speed() >= _REST_SPEED or air is None or air < 80 + 8 * deep):
+                return abandon("unknown", "edge_unavailable")
+            first_tick = self._tick
+            generation = self._pose_generation
+            source_air = None
+            swim_tick = swim_confirmed = jump_tick = None
+            jump_sequence = None
+            phase, held_sneak, held_sprint = "wade", False, False
+            wet_ticks = settled = waiting_for_shelf = 0
+
+            def along(pos):
+                return (pos[0] - sx - .5) * dx + (pos[2] - sz - .5) * dz
+
+            def clear_lane(pos):
+                x, y, z = pos
+                return (abs((x - sx - .5) * dz - (z - sz - .5) * dx) <= .20
+                        and -.20 <= along(pos) <= finish + .001 and eye_y - 3.001 <= y <= eye_y + .70)
+
+            def below_bed(column, y):
+                depth = shore.depths[column] if column < span else 0
+                return depth < 3 and y < eye_y - depth - .001
+
+            def bed_face(column):
+                return column - .5 - _PLAYER_HALF_WIDTH
+
+            def constrain(origin, proposal):
+                if not clear_lane(origin) or not clear_lane(proposal):
+                    raise _StraightWalkUnsafe
+                start, end = along(origin), along(proposal)
+                if end < start - .001:
+                    raise _StraightWalkUnsafe
+                # The known bed tops can clip motion into either a submerged
+                # ledge or the last dry rise. Vertical proposal comes first.
+                first = max(1, math.floor(start + .5 - _PLAYER_HALF_WIDTH))
+                last = min(span, math.floor(end + .5 + _PLAYER_HALF_WIDTH))
+                for column in range(first, last + 1):
+                    if not below_bed(column, proposal[1]):
+                        continue
+                    wall = bed_face(column)
+                    if start > wall + .001:
+                        raise _StraightWalkUnsafe
+                    offset = min(0., wall - .0001 - end)
+                    return proposal[0] + dx * offset, proposal[2] + dz * offset
+                return proposal[0], proposal[2]
+
+            def dry_surface(x, z):
+                cells = _walking_footprint(sy, x, z)
+                return eye_y if cells & deck else None
+
+            def on_wet_shelf(position):
+                return (abs(position[1] - (eye_y - 1)) <= .001
+                        and shelf_start - .5 + _PLAYER_HALF_WIDTH <= along(position) <= bed_face(span) + .001)
+
+            def upper_footing(position):
+                x, y, z = position
+                if abs(y - eye_y) > .001:
+                    return False
+                vx, _, vz = self._velocity
+                return deck.issuperset(_walking_sweep(sy, x, z, vx / (1 - _GROUND_FRICTION),
+                                                     vz / (1 - _GROUND_FRICTION)))
+
+            use_ground_velocity = True
+            try:
+                while True:
+                    result = interrupted()
+                    if result is not None:
+                        return result
+                    if (self._pose_generation != generation or self._teleport_pending is not None
+                            or self._position_sequence == self._external_motion_position_sequence
+                            or not clear_lane(self._input_position)):
+                        return abandon("unknown", "position_changed")
+                    current = graph._water_shore(source, landing, span)
+                    status = stance_failure(current == shore if isinstance(current, _WadingShore) else current,
+                                            self._standard_motion(blocks, owns_sprint=held_sprint,
+                                                                  owns_sneak=held_sneak))
+                    if status is not None:
+                        return abandon(status, "edge_unavailable")
+                    air = self._navigation_air_supply()
+                    if air is None or air < 80:
+                        return abandon("unknown", "edge_unavailable")
+                    ground = self._server_grounding
+                    confirmed = (ground is not None and ground[0] >= first_tick and ground[2] is self.position)
+                    if (phase == "wade" and confirmed and not ground[1]
+                            and along(ground[2]) >= shore.deep - .5 and ground[2][1] < eye_y - .25):
+                        phase, source_air = "submerge", air
+                    if phase == "submerge" and held_sneak and air < source_air:
+                        phase = "stand"
+                    if phase == "swim_start" and swim_tick is not None and (
+                            self._swimming is True and self._swim_metadata_tick >= swim_tick):
+                        phase, swim_confirmed = "swim", self._swim_metadata_tick
+                    # The clipped approach can reach a bed face without a new
+                    # position packet. A native swim report is required to
+                    # command upward swim; shelf contact is a separate receipt.
+                    if (phase == "swim" and self._swimming is True
+                            and any(below_bed(column, self._input_position[1])
+                                    and abs(along(self._input_position) - bed_face(column)) <= .001
+                                    for column in range(shore.shoal, span))):
+                        phase = "rise"
+                    if (phase in ("rise", "await_shelf") and self._swimming is False
+                            and self._swim_metadata_tick > swim_confirmed):
+                        if (confirmed and ground[0] >= swim_tick and ground[1] and self._observed_ground is True
+                                and on_wet_shelf(ground[2])):
+                            self._input_position, self._velocity = ground[2], ground[3]
+                            jump_sequence = self._position_sequence
+                            self._sprint_key = False
+                            phase = "shelf_approach"
+                        elif (abs(self._input_position[1] - (eye_y - 1)) <= .05
+                              and along(self._input_position) >= bed_face(span) - .001):
+                            if waiting_for_shelf >= 12:
+                                return abandon("unknown", "edge_unavailable")
+                            self._sprint_key = False
+                            phase = "await_shelf"
+                    if phase in ("shelf_approach", "shelf"):
+                        if self._swimming is not False or not on_wet_shelf(self._input_position):
+                            return abandon("unknown", "position_changed")
+                        if self._position_sequence != jump_sequence:
+                            if (not confirmed or not ground[1] or not on_wet_shelf(ground[2])):
+                                return abandon("unknown", "position_changed")
+                            self._input_position, self._velocity = ground[2], ground[3]
+                            jump_sequence, wet_ticks = self._position_sequence, 0
+                        if (phase == "shelf_approach"
+                                and along(self._input_position) >= bed_face(span) - .10):
+                            phase = "shelf"
+                    if phase == "shelf":
+                        if (wet_ticks >= 6 and horizontal_speed() < _REST_SPEED
+                                and math.isclose(self._movement_speed, .1, abs_tol=1e-6)):
+                            # The grounded approach does not license a leap
+                            # from a different contact that BDS has never confirmed.
+                            if (not confirmed or not ground[1]
+                                    or along(ground[2]) < bed_face(span) - .10):
+                                return abandon("unknown", "edge_unavailable")
+                            phase = "jump"
+                    if phase == "air" and self._position_sequence != jump_sequence:
+                        if (not confirmed or not ground[1] or ground[0] < jump_tick
+                                or not upper_footing(self._input_position)):
+                            return abandon("unknown", "position_changed")
+                        jump_sequence = self._position_sequence
+                        phase = "stop"
+                    if phase == "air" and self._jump_floor_y is None and upper_footing(self._input_position):
+                        phase = "stop"
+                    if phase == "stop":
+                        if self._position_sequence != jump_sequence or not upper_footing(self._input_position):
+                            return abandon("unknown", "position_changed")
+                        if settled >= 2 and horizontal_speed() < _REST_SPEED:
+                            if not (confirmed and ground[1] and ground[0] >= jump_tick and upper_footing(ground[2])):
+                                water_footing = generation, jump_sequence, deck
+                            release_input = False
+                            return None
+                    if remaining <= 2:
+                        return outcome("budget")
+                    forward = 1.0
+                    if phase in ("await_shelf", "shelf", "stop"):
+                        forward = 0.0
+                    elif phase in ("shelf_approach", "jump", "air"):
+                        forward = .65
+                    self._set_facing(-60.0 if phase == "rise" else 0.0, yaw)
+                    sneak_changed = (phase == "submerge" and not held_sneak) or phase == "stand"
+                    if sneak_changed:
+                        self._sneaking = phase == "submerge"
+                        held_sneak = True
+                    if phase == "prime":
+                        self._sprint_key = held_sprint = True
+                    release_input = True
+                    if phase == "swim_start" and swim_tick is None:
+                        self._water_swim_tick = self._tick
+                        swim_tick = await self._submit_swim(True, (0.0, forward), constrain_horizontal=constrain,
+                                                           before_send=check_follow_target)
+                    else:
+                        tick = await send_input(False, move_vector=(0.0, forward), sneak_changed=sneak_changed,
+                                                jump_pressed=phase == "jump", jump_surface=dry_surface,
+                                                constrain_horizontal=constrain)
+                        if phase == "jump":
+                            jump_tick, phase = tick, "air"
+                    remaining -= 1
+                    submitted += int(forward > 0)
+                    if phase == "stand":
+                        held_sneak, phase = False, "prime"
+                    elif phase == "prime":
+                        phase = "swim_start"
+                    elif phase == "await_shelf":
+                        waiting_for_shelf += 1
+                    elif phase == "shelf":
+                        wet_ticks += 1
+                    elif phase == "stop":
+                        settled += 1
+                    await asyncio.sleep(.05)
+            except _StraightWalkUnsafe:
+                return abandon("unknown", "position_changed")
+            finally:
+                self._water_swim_tick = None
+                if release_input:
+                    # A contradicted or cancelled leap cannot drive the release
+                    # frames with the old predicted vertical impulse.
+                    if jump_tick is not None and self._pose_generation == generation:
+                        self._finish_jump()
+                    use_ground_velocity = False
+                if held_sneak:
+                    self._sneaking = False
+                    if self._pose_generation == generation:
+                        self._sneak_release_pending = True
+                if held_sprint:
+                    self._sprint_key = False
+                    self._sprint_release_pending = self._sprinting
 
         async def descend_stair(source, landing):
             nonlocal accepted_level, remaining, submitted, release_input, use_ground_velocity
@@ -7998,6 +8456,19 @@ class Movement:
                         x, y, z = self._input_position
                         current = self._foot_cell(self._input_position)
                         current_y = current[1]
+                        if water_footing is not None:
+                            generation, sequence, _ = water_footing
+                            correction = self._server_grounding
+                            if (self._pose_generation != generation or self._teleport_pending is not None
+                                    or sequence == self._external_motion_position_sequence):
+                                return abandon("unknown", "position_changed")
+                            if self._position_sequence != sequence:
+                                if (correction is None or not correction[1] or correction[2] is not self.position
+                                        or not self._at_standing_height(current_y)):
+                                    return abandon("unknown", "position_changed")
+                                water_footing = None
+                            elif not water_has_footing(current_y):
+                                return abandon("unknown", "edge_unavailable")
                         if edge_entry is not None:
                             destination = route[0]
                             ty = destination[1]
@@ -8057,6 +8528,7 @@ class Movement:
                             ladder_deck = None
                         deck_walk = ladder_has_footing(self._input_position)
                         descent_walk = ordinary_land and self._descent_has_footing(blocks, current_y)
+                        water_walk = water_footing is not None and self._observed_ground is not True
                         mixed_footing = False
                         if route and last_cruise_corridor is not None and release_walk_height is not None:
                             try:
@@ -8072,7 +8544,7 @@ class Movement:
                                     continue
                         # Position-only updates cannot turn an airborne correction into a stance.
                         tread_standing = False
-                        if deck_walk or descent_walk or mixed_footing:
+                        if deck_walk or descent_walk or water_walk or mixed_footing:
                             standing = True
                         elif route and carpet_leg(anchor, route[0]):
                             try:
@@ -8208,6 +8680,12 @@ class Movement:
                                             invalidate("edge_unavailable")
                                             continue
                                         resume_handoffs = proof_handoffs[1:]
+                                    if graph.allow_water:
+                                        approach = verified_flat_approach(current, self.position,
+                                                                          carried=water_window_approach)
+                                        origin = (flat_walk_origin if water_window_approach is None
+                                                  else water_window_approach[0])
+                                        water_window_approach = (origin, approach) if approach else None
                                     window_origins.add(current)
                                     graph.origin = current
                                     active_plan = aimed_cell = None
@@ -8641,7 +9119,8 @@ class Movement:
                                 if continued:
                                     continue
 
-                        sprint_strip = None if deck_walk or descent_walk else sprint_runout(anchor, route, extra)
+                        sprint_strip = (None if deck_walk or descent_walk or water_footing is not None
+                                        else sprint_runout(anchor, route, extra))
                         if sprint_start is not None and sprint_strip is None:
                             result = await brake_sprint()
                             if result is not None:
@@ -8665,7 +9144,10 @@ class Movement:
                             transition = cross_gap
                         elif _is_stone_ledge_drop(anchor, route[0]):
                             transition = descend_stone_ledge
-                        elif _water_crossing_span(anchor, route[0]) is not None:
+                        elif ((water_span := _water_crossing_span(anchor, route[0])) is not None
+                              and (not _is_lower_slab_lane(anchor, route[0])
+                                   or isinstance(graph._water_shore(anchor, route[0], water_span),
+                                                 (tuple, _RoofedWaterShore, _WadingShore)))):
                             transition = cross_water
                         elif _is_lower_slab_lane(anchor, route[0]):
                             transition = cross_lower_slab_lane
@@ -8680,8 +9162,14 @@ class Movement:
                             if await finish_walk_segment():
                                 continue
                             water_runout = None
-                            if deck_walk or (descent_walk and (transition is not ascend or graph.ascent_jump_boost != 0)):
+                            if (deck_walk or water_footing is not None
+                                    or (descent_walk and (transition is not ascend or graph.ascent_jump_boost != 0))):
                                 return abandon("unknown", "edge_unavailable")
+                            if transition is cross_water:
+                                shore = graph._water_shore(anchor, route[0], water_span)
+                                if isinstance(shore, (tuple, _RoofedWaterShore, _WadingShore)) and not water_entry_fits(shore):
+                                    invalidate("edge_unavailable")
+                                    continue
                             if transition is cross_tread:
                                 if treads is None:
                                     treads, platforms = tread_run(anchor, route)
@@ -8699,6 +9187,7 @@ class Movement:
                                 result = await transition(anchor, route[0], descent_footing=descent_walk)
                             else:
                                 result = await transition(anchor, route[0])
+                            water_window_approach = None
                             if isinstance(result, str):
                                 invalidate(result)
                             elif result is not None:
@@ -8721,6 +9210,12 @@ class Movement:
                                     anchor = route[0]
                                     continue
                                 if active_plan.status == "partial":
+                                    if (transition is cross_water and len(route) > 1
+                                            and planned_edit is None and planned_passage is None):
+                                        # The dry coast can have reached the next node already. Keep
+                                        # the checked suffix through the normal window handoff.
+                                        anchor = route.popleft()
+                                        continue
                                     if route[0] == active_plan.endpoint:
                                         anchor = route[0]
                                         continue
@@ -8798,6 +9293,9 @@ class Movement:
                                 corridor = ladder_deck[1]
                                 validate = partial(check_cruise_step, corridor=corridor)
                                 walk_args["predict_grounded"] = True
+                            elif water_walk:
+                                corridor = (anchor, route[0], aim)
+                                walk_args["predict_grounded"] = True
                             elif door_entry or door_exit:
                                 door_step = partial(check_door_step, source=anchor, destination=route[0])
 
@@ -8869,7 +9367,7 @@ class Movement:
                             try:
                                 send_slot_ns = await send_ground_frame(directions, walk_args, validate, send_slot_ns)
                             except _StraightWalkUnsafe:
-                                if deck_walk or descent_walk:
+                                if deck_walk or descent_walk or water_walk:
                                     return abandon("unknown", "edge_unavailable")
                                 if wide_corner:
                                     skipped_corner = (anchor, route[0])

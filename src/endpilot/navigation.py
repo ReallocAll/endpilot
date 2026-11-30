@@ -19,7 +19,8 @@ from .block_raycast import (
     trace_mining_face,
 )
 from .blocks import (
-    FACE_OFFSETS, BlockObservation, Blocks, BlockState, BlockStateObservation, _is_falling_block,
+    FACE_OFFSETS, BlockObservation, Blocks, BlockState, BlockStateObservation, _RoofedWaterShore, _WadingShore,
+    _is_falling_block,
     _ORDINARY_MINING_REACH,
     vanilla_block_state_from_properties,
 )
@@ -40,7 +41,6 @@ _LADDER_STRIDE = _LADDER_APPROACH + 1
 _LOWER_SLAB_STRIDES = (4, 3, 5)
 _WATER_SHORT_SPAN = 6
 _WATER_SPANS = (_WATER_SHORT_SPAN, 7, 8)
-_WATER_DECK_LENGTH = 5
 
 
 def _finish_navigation_search[T](steps: Generator[int, None, T]) -> T:
@@ -287,9 +287,9 @@ class NavigationRules:
     Goal navigation can advance its horizontal search window after confirmed progress.
     The vertical bounds remain relative to the initial feet height.
     max_expansions also sets a separate limit on entity visibility ray cells.
-    Fully observed dry routes take priority. Swimming supports calibrated
-    orthogonal crossings of still-water pools four to six columns across and
-    three blocks deep.
+    Fully observed dry routes and permitted water crossings use the same costs.
+    Swimming supports calibrated orthogonal crossings with supported banks,
+    including gradual submerged approaches to a dry rise.
     An observed route without edits takes priority over an edited route.
     Digging requires an allowed block name, usable mining equipment, and
     observed clearance from adjacent fluid and falling blocks directly above.
@@ -898,7 +898,7 @@ def _is_lower_slab_lane(source: Cell, destination: Cell) -> bool:
 def _water_crossing_span(source: Cell, landing: Cell) -> int | None:
     dx, dz = abs(landing[0] - source[0]), abs(landing[2] - source[2])
     span = dx + dz
-    if landing[1] == source[1] and (dx == 0 or dz == 0) and span in _WATER_SPANS:
+    if landing[1] == source[1] and (dx == 0 or dz == 0) and span >= 4:
         return span
     return None
 
@@ -1054,6 +1054,7 @@ class _StandingGraph:
         self.allow_short_descent = allow_short_descent
         self.allow_door = allow_door
         self.allow_water = allow_water
+        self._water_entry_filter = None
         self.allow_lower_slab_lane = allow_lower_slab_lane
         self.grass_path_walking = grass_path_walking
         self.carpet_walking = carpet_walking
@@ -1139,6 +1140,40 @@ class _StandingGraph:
         return (abs(cell[0] - self.origin[0]) <= self.rules.search_radius
                 and abs(cell[2] - self.origin[2]) <= self.rules.search_radius)
 
+    def _water_shore(self, source: Cell, landing: Cell, span: int, *, bounded: bool = True):
+        if not self.allow_water:
+            return False
+        x, y, z = landing
+        dx, dz = (x - source[0]) // span, (z - source[2]) // span
+        shore = self.blocks._still_water_crossing(source, dx, dz, span) if span in _WATER_SPANS else False
+        if shore is False:
+            roofed = self.blocks._roofed_water_crossing(source, dx, dz, span)
+            if isinstance(roofed, _RoofedWaterShore):
+                return roofed if not bounded or self.in_bounds(landing) else False
+            shore = self.blocks._wading_water_crossing(source, dx, dz, span)
+            if roofed is None and shore is False:
+                return None
+        if isinstance(shore, _WadingShore):
+            # The last submerged rise must deliver contact at the lip. A
+            # flat wade before it has not supplied the required launch pose.
+            if shore.depths[-2] == 1:
+                return None
+            return shore if not bounded or (self.in_bounds(landing)
+                                             and self.in_bounds((x + dx, y, z + dz))) else False
+        if not bounded or not isinstance(shore, tuple):
+            return shore
+        length, backstop, shallow_entry = shore
+        available = 0
+        for offset in range(length):
+            if not self.in_bounds((x + dx * offset, y, z + dz * offset)):
+                break
+            available += 1
+        # An open landing spans the lip and the next supported cell. A
+        # blocked landing must keep its actual stopping face in the model.
+        if available < (length if backstop else 2):
+            return False
+        return available, backstop, shallow_entry
+
     def _window_metric(self, goal: _GoalState, *, start: Cell | None = None) -> Callable[[Cell], int | Fraction] | None:
         low, high = (self._min_y, self._max_y) if self.allow_vertical else (self.origin[1], self.origin[1])
         if not goal.permits_height(low, high, fractional_feet=self._fractional_feet):
@@ -1213,13 +1248,13 @@ class _StandingGraph:
             centered = tread_direct(self.blocks, (x + .5, first, z + .5), destination)
             return None if direct is None and centered is False else centered
         if (span := _water_crossing_span(source, destination)) is not None:
-            x, y, z = destination
-            dx, dz = (x - source[0]) // span, (z - source[2]) // span
-            tail = _WATER_DECK_LENGTH - 1
-            last = (x + dx * tail, y, z + dz * tail)
-            return self.blocks._still_water_crossing(source, dx, dz, span, _WATER_DECK_LENGTH) if (
-                self.allow_water and (not bounded or self.in_bounds(last))
-            ) else False
+            shore = self._water_shore(source, destination, span, bounded=bounded)
+            if isinstance(shore, (tuple, _RoofedWaterShore, _WadingShore)):
+                if self._water_entry_filter is None or self._water_entry_filter(shore):
+                    return True
+                shore = False
+            if not _is_lower_slab_lane(source, destination):
+                return shore
         if _is_lower_slab_lane(source, destination):
             if not self.allow_lower_slab_lane or (bounded and not self.in_bounds(source)):
                 return False
@@ -1441,9 +1476,12 @@ class _StandingGraph:
         if (descent is not None and not self.in_bounds(descent.at(-_LADDER_STRIDE, y))
                 and self.ladder_edge(source, destination, bounded=False) is not False):
             return True
-        if _water_crossing_span(source, destination) is not None:
-            extra = _WATER_DECK_LENGTH - 1
-        elif _is_stone_ledge_drop(source, destination):
+        if (span := _water_crossing_span(source, destination)) is not None:
+            if (self._water_shore(source, destination, span) is False
+                    and isinstance(self._water_shore(source, destination, span, bounded=False),
+                                   (tuple, _RoofedWaterShore, _WadingShore))):
+                return True
+        if _is_stone_ledge_drop(source, destination):
             extra = 2
         elif source[1] - y == 1:
             extra = 1
@@ -1773,6 +1811,19 @@ class _StandingGraph:
             steps.append((-1, 2, max(2 * walk, walk + down)))
         uncertain = stance is None
         water_steps = steps + [(0, span, span * walk) for span in _WATER_SPANS]
+
+        def direction_moves(graph, cell, dx, dz):
+            nonlocal unresolved_exit
+            if not water:
+                return moves
+            axis, sign = (0, dx) if dx else (2, dz)
+            limit = graph.rules.search_radius + sign * (graph.origin[axis] - cell[axis])
+            span = graph.blocks._water_surface_extent(cell, dx, dz, limit + 1)
+            if span == -1:
+                unresolved_exit = True
+            if span is not None and span >= 4 and span not in _WATER_SPANS:
+                return [*moves, (0, span, span * walk)]
+            return moves
         destination = _singleton_goal(goal.goal)
         if isinstance(destination, FootGoal):
             goal_xz = (destination.position[0], destination.position[2])
@@ -1793,9 +1844,7 @@ class _StandingGraph:
         can_edit = goal_in_window and (support is not None or dig_enabled)
         passage_positions = frozenset(self.rules.open_passages) if self.allow_door else frozenset()
         edit_costs = {"dig": Fraction(self.rules.costs.dig), "place": Fraction(self.rules.costs.place)} if can_edit else {}
-        searches = [(False, False, False)]
-        if self.allow_water:
-            searches.append((False, True, False))
+        searches = [(False, self.allow_water, False)]
         if can_edit:
             searches.append((False, self.allow_water, True))
         searches.append((True, self.allow_water, can_edit))
@@ -1815,8 +1864,8 @@ class _StandingGraph:
         partial = None
         clipped = unresolved_exit = foot_unmatched = optimistic_match = False
         confirmed = frozenset()
-        # Dry routes take priority over observed water routes. Both take priority
-        # over editing the terrain or depending on missing information.
+        # Search verified dry and water edges together before considering edits
+        # or routes that need more terrain observations.
         for optimistic, water, allow_edits in searches:
             if not optimistic and stance is None:
                 continue
@@ -1833,12 +1882,12 @@ class _StandingGraph:
             cost_per_block = min(cost / stride for _, stride, cost in moves) if goal_xz is not None else 0
             if self.allow_ladder:
                 cost_per_block = min(cost_per_block, up / _LADDER_STRIDE, down / _LADDER_STRIDE)
-            moves_per_direction = len(moves) + max(0, self._ladder_max_y - self._ladder_min_y)
+            moves_per_direction = len(moves) + int(water) + max(0, self._ladder_max_y - self._ladder_min_y)
 
             def neighbor_moves(graph, cell, dx, dz, entering):
                 if entering:
                     return ((0, 1, 2 * walk),) if dx and dz else entry_steps
-                return (*moves, *graph._ladder_moves(cell, dx, dz, up, down))
+                return (*direction_moves(graph, cell, dx, dz), *graph._ladder_moves(cell, dx, dz, up, down))
 
             def lower_bound(cell):
                 if goal_xz is None:

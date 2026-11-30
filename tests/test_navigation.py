@@ -3,6 +3,7 @@ import asyncio
 from contextlib import contextmanager
 from dataclasses import FrozenInstanceError
 from fractions import Fraction
+from itertools import pairwise
 import math
 import struct
 from types import SimpleNamespace
@@ -3805,7 +3806,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.set_block(at(0, 99 + height, 4), self.STONE)
         return at, pose
 
-    def prepare_water(self, dx=0, dz=1, *, columns=4):
+    def prepare_water(self, dx=0, dz=1, *, columns=4, shore=None, natural=False, single_lane=False):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
         self.air = 300
@@ -3819,21 +3820,30 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             return dx * z + dz * x, y, dz * z - dx * x
 
         far_edge = columns + 2
+        near = lookup_vanilla_block_state(vanilla_state_tag("minecraft:dirt", {}))[1] if natural else self.STONE
+        bed = lookup_vanilla_block_state(vanilla_state_tag("minecraft:gravel", {}))[1] if natural else self.STONE
+        far = self.STONE if shore is None else lookup_vanilla_block_state(vanilla_state_tag(shore, {}))[1]
         for z in (0, 1, *range(far_edge, far_edge + 5)):
             for x in (-1, 0, 1):
-                self.set_block(at(x, 99, z), self.STONE)
+                self.set_block(at(x, 99, z), near if z < 2 else far)
+        if single_lane:
+            for z in (0, 1):
+                for x in (-1, 1):
+                    self.set_block(at(x, 100, z), self.STONE)
         for z in (1, far_edge):
-            for x in range(-3, 4):
+            for x in (range(-1, 2) if natural else range(-3, 4)):
                 for y in (97, 98, 99):
-                    self.set_block(at(x, y, z), self.STONE)
+                    self.set_block(at(x, y, z), (near if z == 1 else far) if y == 99 else bed)
         for z in range(2, far_edge):
-            for x in range(-3, 4):
-                self.set_block(at(x, 96, z), self.STONE)
+            lanes = range(-2, 2) if z % 2 else range(-1, 3)
+            for x in (lanes if natural else range(-3, 4)):
+                self.set_block(at(x, 96, z), bed)
                 for y in (97, 98, 99):
                     self.set_block(at(x, y, z), 0x483B8B2A)
-            for side in (-4, 4):
-                for y in (97, 98, 99):
-                    self.set_block(at(side, y, z), self.STONE)
+            if not natural:
+                for side in (-4, 4):
+                    for y in (97, 98, 99):
+                        self.set_block(at(side, y, z), self.STONE)
 
     def observe_swimming(self, tick, swimming, player=1, *, crawling=None):
         b = self.binding
@@ -3847,7 +3857,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         packet = b.SetActorDataPacket(id=player, tick=tick, packed_items=b.SynchedActorData.CopyableDataList(data=entries))
         self.movement._on_packet(self.stream.protocol.encode(packet))
 
-    async def test_water_plan_is_opt_in_exact_and_preserves_longer_dry_routes(self):
+    async def test_water_plan_compares_known_dry_and_water_routes_when_allowed(self):
         self.prepare_water()
         goal = FootGoal((0, 100, 6))
         rules = NavigationRules(search_radius=10, vertical_radius=0, allow_swimming=True)
@@ -3856,24 +3866,40 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                          ("found", ((0, 100, 0), (0, 100, 6)), Fraction(6)))
         dry = NavigationRules(search_radius=10, vertical_radius=0)
         self.assertEqual(self.bot.plan_navigation(goal, rules=dry).status, "unreachable")
-        short = NavigationRules(search_radius=9, vertical_radius=0, allow_swimming=True)
+        short = NavigationRules(search_radius=5, vertical_radius=0, allow_swimming=True)
         self.assertEqual(self.bot.plan_navigation(goal, rules=short).status, "range_limited")
         for z in (1, 6):
             self.set_block((4, 99, z), self.STONE)
+        preferred = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual(preferred.nodes, plan.nodes)
+        self.air = 186
         detour = self.bot.plan_navigation(goal, rules=rules)
         self.assertEqual((detour.status, detour.cost), ("found", Fraction(14)))
         self.assertIn((4, 100, 4), detour.nodes)
+        self.air = 300
+        for z in range(2, 6):
+            self.set_block((0, 99, z), self.STONE)
+        self.assertIsInstance(self.blocks._still_water_crossing((1, 100, 0), 0, 1, 6), tuple)
+        shorter = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((shorter.status, shorter.cost), ("found", Fraction(6)))
+        self.assertEqual(shorter.nodes, tuple((0, 100, z) for z in range(7)))
         self.assertEqual(self.stream.sent, [])
 
     async def test_water_plan_rejects_unknown_or_unsafe_shape_and_insufficient_air(self):
-        self.prepare_water()
+        self.prepare_water(single_lane=True)
         goal = FootGoal((0, 100, 6))
         rules = NavigationRules(search_radius=10, vertical_radius=0, allow_swimming=True)
         for cell, layer, replacement, restore, status in (
-            ((1, 98, 4), 0, self.AIR, 0x483B8B2A, "unreachable"),
+            ((0, 98, 4), 0, self.AIR, 0x483B8B2A, "unreachable"),
             ((0, 99, 4), 1, self.STONE, self.AIR, "unreachable"),
+            ((0, 99, 6), 1, 0x483B8B2A, self.AIR, "unreachable"),
+            ((0, 99, 6), 1, 0xFFFFFFFE, self.AIR, "unknown"),
             ((0, 102, 8), 0, self.STONE, self.AIR, "unreachable"),
-            ((0, 99, 10), 0, self.AIR, self.STONE, "unreachable"),
+            ((0, 99, 8), 0, self.AIR, self.STONE, "unreachable"),
+            ((0, 99, 6), 0, lookup_vanilla_block_state(vanilla_state_tag("minecraft:magma", {}))[1],
+             self.STONE, "unreachable"),
+            ((0, 99, 7), 0, lookup_vanilla_block_state(vanilla_state_tag("minecraft:packed_ice", {}))[1],
+             self.STONE, "unreachable"),
             ((0, 98, 4), 1, 0xFFFFFFFE, self.AIR, "unknown"),
         ):
             with self.subTest(cell=cell):
@@ -3906,15 +3932,15 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.prepare_water(columns=7)
         self.assertEqual(self.bot.plan_navigation(FootGoal((0, 100, 9)), rules=rules).status, "unreachable")
         self.blocks._updates.clear()
-        self.prepare_water(columns=6)
+        self.prepare_water(columns=6, single_lane=True)
         goal = FootGoal((0, 100, 8))
         dry = NavigationRules(search_radius=13, vertical_radius=0)
         result = await self.bot.navigate(goal, rules=dry, ticks=220)
         self.assertEqual((result.status, result.frames), ("unreachable", 0))
         for cell, layer, replacement, restore, status in (
-            ((3, 97, 7), 0, self.AIR, 0x483B8B2A, "unreachable"),
+            ((0, 97, 7), 0, self.AIR, 0x483B8B2A, "unreachable"),
             ((0, 99, 7), 1, 0xFFFFFFFE, self.AIR, "unknown"),
-            ((0, 99, 12), 0, self.AIR, self.STONE, "unreachable"),
+            ((0, 99, 10), 0, self.AIR, self.STONE, "unreachable"),
         ):
             with self.subTest(cell=cell, layer=layer):
                 self.set_block(cell, replacement, layer=layer)
@@ -3929,12 +3955,250 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
         def change_pool():
             if len(self.stream.sent) == 1:
-                self.set_block((3, 98, 7), self.STONE, layer=1)
+                self.set_block((0, 98, 7), self.STONE, layer=1)
 
         self.stream.on_send = change_pool
         result = await self.bot.navigate(FootGoal((0, 100, 8)), rules=rules, ticks=220)
         self.assertEqual((result.status, result.frames), ("unreachable", 1))
         self.assertTrue(all(not frame.move.y for frame in self.stream.sent[1:]))
+
+    async def test_water_stops_before_lateral_carry_leaves_the_observed_lane(self):
+        self.prepare_water(single_lane=True)
+        self.set_block((1, 98, 2), self.STONE)
+
+        def report():
+            if len(self.stream.sent) == 1:
+                frame = self.stream.sent[0]
+                self.correct_position(.69, 100.49, 2.7, on_ground=False,
+                                      tick=frame.client_tick, delta=(.12, 0, 0))
+
+        self.stream.on_send = report
+        rules = NavigationRules(vertical_radius=0, allow_swimming=True)
+        result = await self.bot.navigate(FootGoal((0, 100, 6)), rules=rules)
+        self.assertEqual((result.status, result.frames), ("unknown", 1))
+        self.assertTrue(all(frame.pos.x <= .70 for frame in self.stream.sent))
+        self.assertTrue(all(not frame.move.y for frame in self.stream.sent[1:]))
+
+    async def test_open_water_landing_includes_the_coast_in_the_search_window(self):
+        self.prepare_water(columns=5, single_lane=True)
+        goal = FootGoal((0, 100, 7))
+        tight = NavigationRules(search_radius=7, vertical_radius=0, allow_swimming=True)
+        adequate = NavigationRules(search_radius=8, vertical_radius=0, allow_swimming=True)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=tight).status, "range_limited")
+        result = await self.bot.navigate(goal, rules=tight)
+        self.assertEqual((result.status, result.frames), ("range_limited", 0))
+        self.assertEqual(self.stream.sent, [])
+        self.assertEqual(self.bot.plan_navigation(goal, rules=adequate).status, "found")
+
+    def prepare_wading_shelf(self, *, flat_exit=False):
+        self.prepare_water(columns=16, single_lane=True)
+        for x in (-1, 0):
+            self.blocks._sub_chunks[x, 6, 1] = None
+        far = 18
+        for z, depth in enumerate((1, 1, 1, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 1), start=2):
+            if depth < 3:
+                self.set_block((0, 99 - depth, z), self.STONE)
+        if flat_exit:
+            self.set_block((0, 97, far - 3), self.STONE)
+            self.set_block((0, 98, far - 2), self.STONE)
+        goal = FootGoal((0, 100, far + 1))
+        allowed = NavigationRules(22, 0, allow_swimming=True)
+        return goal, allowed, far
+
+    async def replay_wading_shelf(self, *, confirm_lip=True, contradict_jump=False, dry_step=False, confirm_dry=True):
+        goal, allowed, far = self.prepare_wading_shelf()
+        denied = NavigationRules(22, 0)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=denied).status, "unreachable")
+        self.assertEqual(self.bot.plan_navigation(goal, rules=allowed).nodes,
+                         ((0, 100, 0), (0, 100, far), goal.position))
+        if dry_step:
+            for z in (far + 3, far + 4):
+                self.set_block((0, 100, z), self.STONE)
+            goal = FootGoal((0, 101, far + 3))
+            allowed = NavigationRules(22, 1, allow_swimming=True)
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        shelf = contact = launch = None
+        dry_landing = dry_jump = None
+
+        def report():
+            nonlocal shelf, contact, launch, dry_landing, dry_jump
+            frame = self.stream.sent[-1]
+            tick = frame.client_tick
+            if tick == 1:
+                self.correct_position(.5, 100.5, 7.7, on_ground=False, tick=tick)
+            elif flags.START_SNEAKING in frame.input_data:
+                self.air = 299
+            elif flags.START_SWIMMING in frame.input_data:
+                self.observe_swimming(tick, True)
+                self.correct_position(.5, 99.9, 15.7, on_ground=False, tick=tick)
+            elif frame.rot.x == -60 and shelf is None:
+                shelf = tick
+                self.observe_swimming(tick, False)
+                self.correct_position(.5, 100.62, 17.35, on_ground=True, tick=tick)
+            elif confirm_lip and shelf is not None and contact is None and frame.pos.z >= 17.60:
+                contact = tick
+                self.correct_position(.5, 100.62, 17.7, on_ground=True, tick=tick)
+            elif flags.START_JUMPING in frame.input_data:
+                if dry_step and dry_landing is not None:
+                    self.assertIsNone(dry_jump)
+                    self.assertGreaterEqual(frame.pos.z, far + 2.3)
+                    dry_jump = tick
+                    return
+                self.assertIsNone(launch)
+                launch = tick
+                self.assertIsNotNone(contact)
+                self.assertGreaterEqual(launch - contact, 7)
+                self.assertGreater(frame.pos.z, 17.5)
+                self.assertLessEqual(frame.pos.z, 17.7001)
+            elif contradict_jump and launch is not None and tick == launch + 2:
+                self.correct_position(.5, 100.7054, 17.7, on_ground=False, tick=tick)
+            elif dry_step and confirm_dry and launch is not None and dry_landing is None:
+                if frame.pos.z >= far + .3 and abs(frame.pos.y - 101.62) < .001:
+                    dry_landing = tick
+                    self.correct_position(.5, 101.62, frame.pos.z, on_ground=True, tick=tick)
+            elif dry_jump is not None and frame.pos.z >= far + 3 and abs(frame.pos.y - 102.62) < .05:
+                self.correct_position(.5, 102.62, far + 3.5, on_ground=True, tick=tick)
+
+        self.stream.on_send = report
+        result = await self.bot.navigate(goal, rules=allowed, ticks=350)
+        self.assertEqual(launch is not None, confirm_lip)
+        self.assert_released()
+        return result, goal, contact, launch
+
+    async def test_water_wades_across_a_wide_route_and_jumps_from_a_confirmed_shelf(self):
+        result, goal, shelf, _ = await self.replay_wading_shelf()
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertEqual(self.movement._server_grounding[0], shelf)
+        self.assertAlmostEqual(self.movement.position[2], 17.7, delta=.001)
+        self.assertAlmostEqual(self.movement.state.feet_position[2], 19.5, delta=.12)
+
+    async def test_water_refuses_to_jump_from_a_lip_seen_only_by_local_prediction(self):
+        result, _, _, launch = await self.replay_wading_shelf(confirm_lip=False)
+        self.assertEqual((result.status, result.stand_position, launch), ("unknown", None, None))
+        self.assertAlmostEqual(self.movement.position[2], 17.35, delta=.001)
+
+    async def test_water_hands_a_confirmed_dry_landing_to_the_next_normal_step(self):
+        result, goal, _, wet_jump = await self.replay_wading_shelf(dry_step=True)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        jumps = self.jump_input()
+        self.assertEqual(len(jumps), 2)
+        self.assertEqual(jumps[0].client_tick, wet_jump)
+        self.assertGreater(jumps[1].pos.z - jumps[0].pos.z, 2)
+        self.assertEqual(self.movement.state.on_ground, True)
+
+    async def test_water_does_not_reuse_the_wet_shelf_receipt_for_the_next_step(self):
+        result, _, _, wet_jump = await self.replay_wading_shelf(dry_step=True, confirm_dry=False)
+        self.assertEqual((result.status, result.stand_position), ("unknown", None))
+        self.assertEqual([frame.client_tick for frame in self.jump_input()], [wet_jump])
+        self.assertAlmostEqual(self.movement.position[2], 17.7, delta=.001)
+
+    async def test_water_releases_without_retaining_an_impulse_from_a_contradicted_shelf_jump(self):
+        result, _, _, launch = await self.replay_wading_shelf(contradict_jump=True)
+        self.assertEqual((result.status, result.stand_position), ("unknown", None))
+        self.assertFalse(self.movement.state.on_ground)
+        following = [frame for frame in self.stream.sent if frame.client_tick > launch + 2]
+        self.assertTrue(following)
+        self.assertTrue(all(frame.move.y == 0 and frame.pos_delta.y == 0 for frame in following))
+
+    async def test_water_requires_a_verified_shallow_exit_before_entering(self):
+        goal, allowed, _ = self.prepare_wading_shelf(flat_exit=True)
+        plan = self.bot.plan_navigation(goal, rules=allowed)
+        self.assertEqual(plan.status, "unknown")
+        result = await self.bot.navigate(goal, rules=allowed, ticks=350)
+        self.assertEqual((result.status, result.frames), ("unknown", 0))
+        self.assertEqual(self.stream.sent, [])
+
+    def prepare_roofed_water(self):
+        self.prepare_water()
+        self.blocks._updates.clear()
+        for z in (0, 4):
+            for y in range(96, 100):
+                self.set_block((0, y, z), self.STONE)
+        for z in range(1, 4):
+            for y in range(96, 100):
+                self.set_block((0, y, z), 0x483B8B2A)
+        for z in range(5):
+            self.set_block((0, 102, z), self.STONE)
+        for y in (100, 101):
+            self.set_block((0, y, 5), self.STONE)
+        self.set_block((1, 100, 2), 0xFFFFFFFE)
+        return FootGoal((0, 100, 4)), NavigationRules(8, 0, allow_swimming=True)
+
+    async def test_water_plans_a_backed_roofed_channel_with_only_two_clear_body_cells(self):
+        goal, allowed = self.prepare_roofed_water()
+        self.assertEqual(self.bot.plan_navigation(goal, rules=allowed).nodes, ((0, 100, 0), goal.position))
+        self.set_block((0, 100, 2), self.STONE)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=allowed).nodes, ())
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_water_preserves_an_affordable_dry_detour_when_the_shorter_crossing_cannot_start(self):
+        goal, allowed, far = self.prepare_wading_shelf()
+        self.set_block((1, 100, 0), self.AIR)
+        for z in range(far + 2):
+            self.set_block((2, 99, z), self.STONE)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=allowed).nodes,
+                         ((0, 100, 0), (0, 100, far), goal.position))
+        plans = []
+        result = await self.bot.navigate(goal, rules=allowed, ticks=160, on_plan=plans.append)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertIn((2, 100, 10), plans[0].nodes)
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        self.assertFalse(any(flags.START_SWIMMING in f.input_data for f in self.stream.sent))
+        self.assert_released()
+
+    async def test_water_releases_after_the_first_direction_is_accepted_during_cancellation(self):
+        def legacy_water():
+            self.prepare_water()
+            return FootGoal((0, 100, 6)), NavigationRules(10, 0, allow_swimming=True)
+
+        send = self.stream.send
+        for prepare in (legacy_water, self.prepare_roofed_water, self.prepare_wading_shelf):
+            with self.subTest(crossing=prepare.__name__):
+                self.blocks._updates.clear()
+                self.stream.sent.clear()
+                goal, allowed, *_ = prepare()
+                accepted = asyncio.Event()
+
+                async def accept_then_pause(packet):
+                    await send(packet)
+                    if len(self.stream.sent) == 1:
+                        accepted.set()
+                        await asyncio.Future()
+
+                self.stream.send = accept_then_pause
+                action = asyncio.create_task(self.bot.navigate(goal, rules=allowed, ticks=360))
+                try:
+                    await asyncio.wait_for(accepted.wait(), 2)
+                    action.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(action, 1)
+                    self.assertTrue(self.stream.sent[0].move.y)
+                    self.assertGreater(len(self.stream.sent), 1)
+                    self.assertTrue(all(f.move.y == 0 for f in self.stream.sent[1:]))
+                    self.assert_released()
+                finally:
+                    self.stream.send = send
+                    if not action.done():
+                        action.cancel()
+                        await asyncio.gather(action, return_exceptions=True)
+
+    async def test_roofed_water_releases_and_waits_for_a_fresh_pose_after_own_external_motion(self):
+        goal, allowed = self.prepare_roofed_water()
+        b = self.binding
+        impulse = self.stream.protocol.encode(b.SetActorMotionPacket(runtime_id=1, motion=b.Vec3(x=.12)))
+
+        def report():
+            if len(self.stream.sent) == 1:
+                self.movement._on_packet(impulse)
+
+        self.stream.on_send = report
+        result = await self.bot.navigate(goal, rules=allowed, ticks=220)
+        self.assertEqual((result.status, result.frames), ("unknown", 1))
+        self.assertEqual(sum(bool(frame.move.y) for frame in self.stream.sent), 1)
+        self.assert_released()
+        count = len(self.stream.sent)
+        result = await self.bot.navigate(goal, rules=allowed, ticks=220)
+        self.assertEqual((result.status, result.frames, len(self.stream.sent)), ("unknown", 0, count))
 
     async def test_water_enforces_a_single_budget_before_the_first_moving_input(self):
         self.prepare_water()
@@ -3947,15 +4211,22 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
     async def replay_water(self, *, columns=4, dx=0, dz=1, dry_approach=False, approach_report=None, aim="fresh",
                            stale_start=False, stale_exit=False, swim_again=False, confirm_ground=True,
-                           runout_report=None):
-        self.prepare_water(dx, dz, columns=columns)
+                           runout_report=None, shore=None, natural=False, window_radius=None, on_plan=None,
+                           retarget_at_shore=False):
+        self.prepare_water(dx, dz, columns=columns, shore=shore, natural=natural)
         far_edge = columns + 2
         approach = 2 if dry_approach else 0
-        rules = NavigationRules(search_radius=far_edge + 4 + approach, vertical_radius=0, allow_swimming=True)
+        rules = NavigationRules(search_radius=window_radius or far_edge + 4 + approach,
+                                vertical_radius=0, allow_swimming=True)
         if dry_approach:
             for shift in range(-approach, 0):
                 self.set_block((dx * shift, 99, dz * shift), self.STONE)
             self.set_position(0.5 - dx * approach, 0.5 - dz * approach, teleport=True)
+        target = far_edge + (2 if runout_report is None else 3)
+        goal = FootGoal((target * dx, 100, target * dz))
+        if retarget_at_shore:
+            entity_id, runtime_id = self.spawn_navigation_actor(x=goal.position[0] + .5, z=goal.position[2] + .5)
+            goal = EntityNearGoal(entity_id, .1)
         start_flag = self.binding.PlayerAuthInputPacket.InputData.START_SWIMMING
         entry = submerged = swim = wall = rise = rim = landed = None
         reported_approach = False
@@ -4022,18 +4293,187 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     offset = 1.5 if runout_report is None else 1.68109
                     correct(far_edge + offset, 101.62, tick, on_ground=True)
                 speed(0.1)
+                if retarget_at_shore:
+                    self.move_villager(runtime_id, x=(far_edge + 1) * dx + .5, z=(far_edge + 1) * dz + .5)
             elif swim_again and landed is not None and tick == landed + 2:
                 self.observe_swimming(tick, True)
             elif runout_report is not None and landed is not None:
                 runout_report(frame)
 
         self.stream.on_send = report
-        target = far_edge + (2 if runout_report is None else 3)
-        goal = FootGoal((target * dx, 100, target * dz))
-        result = await self.bot.navigate(goal, rules=rules, ticks=220, timeout=15)
+        result = await self.bot.navigate(goal, rules=rules, ticks=220, timeout=15, on_plan=on_plan)
         if approach_report is not None:
             self.assertTrue(reported_approach)
         return result, swim, rim, landed
+
+    async def test_water_crossing_continues_after_birch_shore(self):
+        await self.assert_water_crossing_after_shore(0, 1, "minecraft:birch_planks", natural=False)
+
+    async def test_water_crossing_continues_after_irregular_natural_shore(self):
+        await self.assert_water_crossing_after_shore(-1, 0, "minecraft:tuff", natural=True)
+
+    def prepare_short_water_bank(self):
+        self.prepare_water(columns=5, natural=True, single_lane=True)
+        self.set_block((0, 97, 2), self.STONE)
+        self.set_block((1, 99, 2), self.STONE)
+        self.set_block((0, 100, 8), self.STONE)
+
+    async def test_water_only_uses_a_confirmed_submerged_face_to_start_rising(self):
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        for observed in (True, False):
+            with self.subTest(observed=observed):
+                self.blocks._updates.clear()
+                self.stream.sent.clear()
+                self.prepare_short_water_bank()
+                self.set_block((0, 96, 5), 0x483B8B2A if observed else 0xFFFFFFFE)
+                starting_tick = self.movement._tick
+                if not observed:
+                    self.observe_swimming(starting_tick - 1, False)
+                    self.correct_position(.5, 101.62, .5, on_ground=True, tick=starting_tick - 1)
+                swim = corrected = looked = None
+                stop_task = None
+
+                def report():
+                    nonlocal swim, corrected, looked, stop_task
+                    frame = self.stream.sent[-1]
+                    tick = frame.client_tick
+                    if tick == starting_tick:
+                        self.correct_position(.5, 100.5, 3.2, on_ground=False, tick=tick)
+                    elif flags.START_SNEAKING in frame.input_data:
+                        self.air = 299
+                    elif flags.START_SWIMMING in frame.input_data:
+                        swim = tick
+                        self.observe_swimming(tick, True)
+                    elif swim is not None and tick == swim + 2:
+                        self.correct_position(.5, 98.93346, 4.594, on_ground=False, tick=tick - 1,
+                                              delta=(0, -.102, .108))
+                    elif swim is not None and tick == swim + 12:
+                        corrected = tick
+                        self.correct_position(.5, 98.609, 5.7, on_ground=False, tick=tick,
+                                              delta=(0, .0045, 0))
+                    elif frame.rot.x == -60 and frame.move.y and looked is None:
+                        looked = tick
+                        self.assertLessEqual(frame.pos.z, 5.7001)
+                        stop_task = asyncio.create_task(self.bot.stop_moving())
+
+                self.stream.on_send = report
+                result = await self.bot.navigate(FootGoal((0, 100, 7)),
+                                                 rules=NavigationRules(7, 0, allow_swimming=True))
+                if stop_task is not None:
+                    await asyncio.wait_for(stop_task, 1)
+                self.assertIsNotNone(corrected)
+                self.assertEqual((result.status, looked is not None), ("stopped" if observed else "unknown", observed))
+                self.assertTrue(all(not frame.move.y for frame in self.stream.sent[-2:]))
+                self.assertFalse(self.movement.state.sprint_key_down)
+
+    async def test_short_water_bank_holds_forward_until_ground_then_recenters(self):
+        self.prepare_short_water_bank()
+        goal = FootGoal((0, 100, 7))
+        rules = NavigationRules(search_radius=7, vertical_radius=0, allow_swimming=True)
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        swim = contact = lift = rim = land = None
+
+        def report():
+            nonlocal swim, contact, lift, rim, land
+            frame = self.stream.sent[-1]
+            tick = int(frame.client_tick)
+            if tick == 1:
+                self.correct_position(.5, 100.5, 3.2, on_ground=False, tick=tick)
+            elif flags.START_SNEAKING in frame.input_data:
+                self.air = 299
+            elif flags.START_SWIMMING in frame.input_data:
+                swim = tick
+                self.observe_swimming(tick, True)
+                self.correct_position(.5, 99.7, 5.45, on_ground=False, tick=tick)
+            elif swim is not None and contact is None and frame.pos.z >= 6.699:
+                self.assertEqual(frame.rot.x, 0)
+                contact = tick
+                self.observe_swimming(tick, True)
+            elif swim is not None and frame.rot.x == -60 and lift is None:
+                self.assertIsNotNone(contact)
+                self.assertGreater(tick, contact)
+                lift = tick
+                self.correct_position(.5, 100.4, 6.7, on_ground=False, tick=tick, delta=(0, 0.14, 0))
+            elif lift is not None and rim is None:
+                rim = tick
+                self.correct_position(.5, 102.1, 6.8, on_ground=False, tick=tick)
+                self.observe_swimming(tick, False)
+            elif rim is not None and land is None:
+                self.assertGreater(frame.move.y, 0)
+                if tick == rim + 10:
+                    land = tick
+                    self.correct_position(.5, 101.62, 7.69, on_ground=True, tick=tick)
+
+        self.stream.on_send = report
+        result = await self.bot.navigate(goal, rules=rules)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertIsNotNone(land)
+        release = next(frame for frame in self.stream.sent if frame.client_tick == land + 1)
+        self.assertEqual(release.move.y, 0)
+        self.assertIn(flags.STOP_SPRINTING, release.input_data)
+        before_rim = [frame for frame in self.stream.sent if swim < frame.client_tick <= rim]
+        self.assertTrue(all(frame.pos.z <= 6.7001 for frame in before_rim))
+        above_bank = [frame for frame in self.stream.sent if rim < frame.client_tick <= land]
+        self.assertTrue(all(frame.pos.z <= 7.7001 for frame in above_bank))
+        self.assertTrue(any(frame.move.y > 0 and abs(frame.pos.z - 7.7) < .001 for frame in above_bank))
+        self.assertFalse(self.movement.state.sneaking)
+        self.assertAlmostEqual(self.movement.state.feet_position[2], 7.5, delta=.12)
+        self.assert_released()
+
+    async def test_water_releases_sneak_on_the_next_frame_if_its_stop_times_out(self):
+        self.prepare_short_water_bank()
+        goal = FootGoal((0, 100, 7))
+        rules = NavigationRules(vertical_radius=0, allow_swimming=True)
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        blocking_stop = asyncio.Event()
+        timeout_at = asyncio.timeout_at
+        action_timeouts = []
+        send = self.stream.send
+
+        async def block_stop(frame):
+            if flags.STOP_SNEAKING in frame.input_data:
+                blocking_stop.set()
+                await asyncio.Future()
+            await send(frame)
+            if len(self.stream.sent) == 1:
+                self.correct_position(.5, 100.5, 3.2, on_ground=False, tick=frame.client_tick)
+            elif flags.START_SNEAKING in frame.input_data:
+                self.air = 299
+
+        def record_timeout(at):
+            timeout = timeout_at(at)
+            action_timeouts.append(timeout)
+            return timeout
+
+        self.stream.send = block_stop
+        try:
+            with patch("endpilot.movement.asyncio.timeout_at", record_timeout):
+                action = asyncio.create_task(self.bot.navigate(goal, rules=rules))
+                try:
+                    await asyncio.wait_for(blocking_stop.wait(), 1)
+                    action_timeouts[-1].reschedule(asyncio.get_running_loop().time())
+                    result = await asyncio.wait_for(action, 1)
+                finally:
+                    if not action.done():
+                        action.cancel()
+                        await asyncio.gather(action, return_exceptions=True)
+        finally:
+            self.stream.send = send
+        self.assertEqual(result.status, "budget")
+        self.assertFalse(self.movement.state.sneaking)
+        self.assertFalse(self.movement._action_lock.locked())
+        self.assertIn(flags.START_SNEAKING, self.stream.sent[-1].input_data)
+        await self.bot.set_sprinting(False)
+        self.assertIn(flags.STOP_SNEAKING, self.stream.sent[-1].input_data)
+        await self.bot.set_sprinting(False)
+        self.assertNotIn(flags.STOP_SNEAKING, self.stream.sent[-1].input_data)
+
+    async def assert_water_crossing_after_shore(self, dx, dz, shore, *, natural):
+        result, swim, rim, landed = await self.replay_water(columns=5, dx=dx, dz=dz, shore=shore, natural=natural)
+        self.assertEqual((result.status, result.stand_position), ("reached", (9 * dx, 100, 9 * dz)))
+        self.assertLess(swim, rim)
+        self.assertLess(rim, landed)
+        self.assert_released()
 
     async def test_water_uses_real_swimming_ascent_and_ground_before_continuing(self):
         result, swim, rim, landed = await self.replay_water(stale_start=True)
@@ -4104,6 +4544,39 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(landed, rim + 7)
         self.assertEqual(next(frame.client_tick for frame in self.stream.sent
                               if frame.client_tick > landed and frame.move.y), landed + 7)
+
+    async def test_water_crosses_after_the_dry_search_window_moves(self):
+        plans = []
+        result, swim, _, landed = await self.replay_water(columns=5, dry_approach=True, window_radius=8,
+                                                         on_plan=plans.append)
+        self.assertEqual((result.status, result.stand_position), ("reached", (0, 100, 9)))
+        self.assertIsNotNone(swim)
+        self.assertIsNotNone(landed)
+        self.assertEqual(plans[0].status, "partial")
+        self.assertGreater(plans[0].endpoint[2], plans[0].start[2])
+        self.assertTrue(any(((0, 100, 0), (0, 100, 7)) in tuple(pairwise(plan.nodes)) for plan in plans[1:]))
+        self.assertEqual(result.expanded, sum(plan.expanded for plan in plans))
+        self.assert_released()
+
+    async def test_water_rechecks_the_dry_approach_carried_to_the_next_window(self):
+        def drop_support(plan):
+            if plan.start == (0, 100, 0):
+                self.set_block((0, 99, -1), self.AIR)
+
+        result, swim, _, landed = await self.replay_water(columns=5, dry_approach=True, window_radius=8,
+                                                         on_plan=drop_support)
+        self.assertEqual((result.status, result.stand_position, swim, landed), ("unknown", None, None, None))
+        self.assertTrue(all(frame.pos.z <= .62 for frame in self.stream.sent))
+        self.assert_released()
+
+    async def test_water_rechecks_a_moving_target_before_walking_on_the_dry_shore(self):
+        plans = []
+        result, swim, _, landed = await self.replay_water(columns=5, retarget_at_shore=True, on_plan=plans.append)
+        self.assertEqual((result.status, result.stand_position), ("reached", (0, 100, 8)))
+        self.assertIsNotNone(swim)
+        self.assertEqual(plans[0].endpoint, (0, 100, 9))
+        self.assertTrue(all(frame.pos.z < 9 for frame in self.stream.sent if frame.client_tick > landed))
+        self.assert_released()
 
     async def test_water_accepts_a_ground_correction_on_its_dry_approach(self):
         result, swim, _, _ = await self.replay_water(columns=5, dry_approach=True, approach_report="correction")
