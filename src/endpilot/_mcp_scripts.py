@@ -80,15 +80,16 @@ _MEMBERS = {
             movement_state manual_move_vector movement_prediction_enabled
             rotation is_swimming dimension_bounds is_sleeping sleeping_bed player_respawn_point
             held_item inventory_slots armor_slots offhand_item last_cursor_observation open_window container_slots
+            crafting_slots enchant_options enchanting_slots
             furnace_progress brewing_progress mining_target health hunger experience_level vitals abilities
             status_effects is_dead observed_entities observed_drops vehicle vehicle_links commands_enabled trade_offers
         """,
         "sync": """
             get_tick get_control_state get_pending_form plan_navigation observed_block observed_block_state block_light sky_light observed_biome
-            find_blocks find_block find_block_vein raycast_block raycast_player_view raycast_block_towards
-            can_see_block column_coverage observed_bed inventory_count mining_face best_harvest_tool
+            find_blocks find_block find_block_vein raycast_block raycast_player_view raycast_entity_view raycast_block_towards
+            can_see_block column_coverage observed_bed inventory_count mining_face best_harvest_tool estimate_mining_ticks
             observed_player_equipment entity_at_cursor nearest_player nearest_entity switch_follow_target
-            complete_command_name complete_command recipes_all recipes_for plan_recipe_delta
+            complete_command_name complete_command recipes_all recipes_for get_recipe plan_recipe_delta preview_anvil
         """,
         "async": """
             wait_ticks wait_for_prediction_steps wait_for_dimension_change wait_for_world_time_update wait_for_weather_update
@@ -112,6 +113,8 @@ _MEMBERS = {
             wait_for_container_slots wait_for_furnace_progress wait_for_brewing_progress take_from_container
             put_into_container swap_container_items open_inventory_screen refresh_personal_inventory close_container open_container
             open_entity_container craft_recipe_auto open_trade trade_many
+            stage_crafting_ingredient return_crafting_ingredient craft_recipe_grid craft_recipe_grid_to_cursor
+            apply_anvil wait_for_enchant_options wait_for_enchant_choices stage_enchanting_item enchant take_enchanting_item
             use_item_on place_block place_against place_entity place_oak_boat
             start_mining continue_mining stop_mining finish_mining
             mine_block collect_block collect_targets collect_by_count collect_vein_by_count equip_harvest_tool
@@ -137,6 +140,7 @@ _MEMBERS = {
 } | dict.fromkeys((*_RANGE_TRANSFERS, *_CURSOR_TRANSFERS), "async")
 
 _RECORDS = {
+    "anvil": "AnvilPreview",
     "beds": "BedObservation PlayerRespawnPoint",
     "block_raycast": "BlockRaycastResult MiningFaceResult",
     "blocks": "BlockUpdate BlockObservation BlockStateObservation DimensionBounds ColumnCoverage "
@@ -148,6 +152,7 @@ _RECORDS = {
     "compression": "SubmittedMovementInput",
     "containers": "ContainerWindow ContainerSlotChange FurnaceProgress BrewingProgress",
     "dimension_transition": "DimensionTransition",
+    "enchanting": "EnchantOption Enchantment",
     "entities": "EntityState PaintingSnapshot EntityAttribute EntityAttributeModifier EntityMovementUpdate "
                 "EntityMovement EntityLifecycleEvent EntityCursorResult EntitySpawn ItemPickup "
                 "PlayerEquipmentSnapshot VehicleLink VehicleLinkChange",
@@ -175,7 +180,10 @@ _UNSUPPORTED_PARAMETERS = frozenset({"predicate", "match", "on_plan", "on_event"
 _FILTER_PARAMETERS = dict.fromkeys(("find_block", "find_blocks"), "predicate") | {
     "nearest_entity": "match", "nearest_player": "match",
 }
-_SLOT_MAPS = frozenset({"inventory_slots", "armor_slots", "container_slots", "wait_for_container_slots"})
+_NATIVE_SLOT_MAPS = frozenset({
+    "inventory_slots", "armor_slots", "container_slots", "wait_for_container_slots", "enchanting_slots",
+})
+_SLOT_MAPS = _NATIVE_SLOT_MAPS | {"crafting_slots"}
 _ITEM_VERDICTS = frozenset({
     "move_inventory_item", "swap_inventory_items", "swap_cursor_with_inventory", "swap_cursor_with_container",
     "click_window_slot", "drop_cursor_item",
@@ -183,7 +191,9 @@ _ITEM_VERDICTS = frozenset({
     "equip_creative_armor_by_name",
     "drop_inventory_item",
     "take_from_container", "put_into_container", "swap_container_items",
-    "craft_recipe_auto",
+    "craft_recipe_auto", "stage_crafting_ingredient", "return_crafting_ingredient",
+    "craft_recipe_grid", "craft_recipe_grid_to_cursor", "apply_anvil",
+    "stage_enchanting_item", "enchant", "take_enchanting_item",
 })
 _ERROR_FIELDS = {SleepRejected: "translation_key", ColumnCoverageInvalidated: "reason", MiningFaceUnavailable: "status"}
 _ERROR_PROGRESS = {"collection_progress": (BlockCollectionBatch, CountedBlockCollection, MixedCollectionBatch),
@@ -335,7 +345,7 @@ def _project(value, registry=None):
 
 
 def _snapshot(name, value, registry):
-    if name in _SLOT_MAPS and value is not None:
+    if name in _NATIVE_SLOT_MAPS and value is not None:
         value = {slot: _stack_snapshot(item) for slot, item in value.items()}
     elif name == "offhand_item":
         value = _stack_snapshot(value)

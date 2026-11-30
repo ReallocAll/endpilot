@@ -682,7 +682,9 @@ workbench, and check the returned server verdict before continuing to craft.
 In a script started with `run_script`, call `bot.recipes_all(output, grid_size=2)`
 for catalog matches and `bot.recipes_for(output, grid_size=2)` for recipes
 with observed materials and crafting access. Both queries return lists of
-recipe snapshots. Call `bot.plan_recipe_delta(recipe.net_id, times=1)` to
+recipe snapshots. Use `bot.get_recipe(recipe_id)` to look up a snapshot by
+its recipe string or numeric network ID. A missing recipe returns `None`.
+Call `bot.plan_recipe_delta(recipe.net_id, times=1)` to
 inspect the grouped `materials` and signed `delta`, or receive `None` when
 the catalog and inventory cannot establish a plan. These queries send no
 packets. A recipe's ingredients, results and shape are available by
@@ -691,6 +693,14 @@ session registry's `item_name`.
 
 With the personal inventory screen open, call
 `await bot.craft_recipe_auto(recipe.net_id, destination_slot, times=1)`.
+To craft manually, use `stage_crafting_ingredient` and
+`return_crafting_ingredient` in the open personal inventory or workbench.
+`bot.crafting_slots` maps integer input slots to item snapshots and is
+`None` when there are no observed input slots for the active window.
+Call `await bot.craft_recipe_grid(recipe.net_id, destination_slot)` for a
+result in the inventory or `await bot.craft_recipe_grid_to_cursor(recipe.net_id)`
+for a single result on the cursor.
+
 For multiple results on protocol 2225, pass `additional_destination_slots`
 as described above.
 The response carries `reply.result.name` and
@@ -734,6 +744,14 @@ The SDK rechecks the observed mode, window, choices, and required inputs
 before sending. Use the verdict and subsequent item observations to
 confirm the result. The verdict can omit item metadata.
 
+In a script started with `run_script`, use the same staging, choice, and
+selection calls, followed by `await bot.take_enchanting_item(14, destination_slot)`.
+The worker projects choices and enchantment groups as lists of snapshots.
+Use `bot.enchanting_slots[14]` for an observed input and
+`bot.enchanting_slots[15]` for observed lapis. Action replies expose
+`result.name` and `client_request_id.raw_id`. Read the slots again for
+updated counts and metadata reported by the server.
+
 ## Preview anvil costs
 
 Open an anvil in Survival on protocol 2225. Stage the item in slot `1` and
@@ -771,6 +789,12 @@ if preview is not None and preview.material_count > 0:
 BDS determines whether the operation succeeds, what it costs, and what items
 remain. Use its verdict and subsequent inventory observations to confirm the
 result.
+
+Scripts started with `run_script` can use `preview_anvil` and `apply_anvil`
+as shown above. In the worker, the preview is an attribute snapshot or
+`None`. The apply reply exposes `result.name` and
+`client_request_id.raw_id`. Read `inventory_slots[destination_slot]` for
+the resulting item observation.
 
 ## Read, edit and sign books
 

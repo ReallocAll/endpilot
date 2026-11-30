@@ -63,6 +63,8 @@ from local receipt, the estimate returns `None` until a supporting update or
 removal is observed.
 Missing observations, unsupported equipment or effects, and unknown harvest
 eligibility yield `None`.
+Scripts started with `run_script` can call the same query on the resident
+bot and receive a tick count or `None`.
 After the server reports nonzero motion for the local player, estimates resume with
 a fresh grounded correction that reports zero movement and matches the
 current observed position.

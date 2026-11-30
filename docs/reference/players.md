@@ -437,6 +437,8 @@ The immutable `BlockRaycastResult` uses the SDK's cached selection outlines.
 A `hit` provides the first block surface, face, local point and distance.
 A `miss` means the cached geometry clears the full segment. An unsupported
 or unobserved entity pose, or insufficient terrain data, yields `unknown`.
+Scripts started with `run_script` can call the same query and read the
+result fields on an attribute snapshot.
 Bedrock's Script API can return no block along an oblique ray that reaches
 a surface within the same Euclidean distance.
 
