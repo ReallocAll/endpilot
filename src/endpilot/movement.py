@@ -3663,6 +3663,25 @@ class Movement:
             return (graph.carpet_walking and source[1] == destination[1]
                     and (blocks._walking_carpet(source) or blocks._walking_carpet(destination)))
 
+        def walked_flat_to(source, observed):
+            if (observed is None or flat_walk_origin is None or source == plan.nodes[0]
+                    or self._teleport_pending is not None):
+                return False
+            start_tick, generation, start_position = flat_walk_origin
+            if self._pose_generation != generation:
+                return False
+            # Flat walking may leave the last observed pose at the start, or
+            # receive a newer ground correction within the verified approach.
+            approach = plan.nodes[:plan.nodes.index(source) + 1]
+            ground = self._server_grounding
+            confirmed = (ground is not None and ground[1] and observed is ground[2]
+                         and self._ground_correction_tick == ground[0] >= start_tick
+                         and _walking_footprint(source[1], observed[0], observed[2]).issubset(approach))
+            return ((observed is start_position or confirmed)
+                    and all(map(dry_cruise_stance, approach))
+                    and all(a[1] == b[1] and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
+                            for a, b in zip(approach, approach[1:])))
+
         def carpet_height(cells, x, z):
             # The feet stay raised while any of the body footprint overlaps carpet.
             footprint = _walking_footprint(cells[0][1], x, z)
@@ -4539,7 +4558,8 @@ class Movement:
                             return outcome("budget")
                         observed = self.position
                         if (not self._at_standing_height(sy) or self._observed_ground is False or observed is None
-                                or not at_center(source, x, z) or not at_center(source, observed[0], observed[2])
+                                or not at_center(source, x, z)
+                                or (not at_center(source, observed[0], observed[2]) and not walked_flat_to(source, observed))
                                 or max(abs(self._velocity[0]), abs(self._velocity[2])) >= _REST_SPEED
                                 or y != observed[1]
                                 or (self._ground_correction_tick is None and abs(y - wire_eye) > wire_step)):
@@ -4863,25 +4883,10 @@ class Movement:
                             return outcome("budget")
                         observed = self.position
                         x, y, z = self._input_position
-                        walked_here = False
-                        if (observed is not None and water_walk_origin is not None and source != plan.nodes[0]
-                                and self._teleport_pending is None and self._pose_generation == water_walk_origin[1]):
-                            # Stock may leave the observed pose at the start of a dry approach
-                            # or confirm a later step with a grounded correction on that approach.
-                            approach = plan.nodes[:plan.nodes.index(source) + 1]
-                            ground = self._server_grounding
-                            confirmed = (ground is not None and ground[1] and observed is ground[2]
-                                         and self._ground_correction_tick == ground[0] >= water_walk_origin[0]
-                                         and walking_footprint(sy, observed[0], observed[2]).issubset(approach))
-                            walked_here = ((observed is water_walk_origin[2] or confirmed)
-                                           and all(map(dry_cruise_stance, approach))
-                                           and all(a[1] == b[1]
-                                                   and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
-                                                   for a, b in zip(approach, approach[1:])))
                         if (not self._standard_ground_motion(blocks) or not self._water_ready()
                                 or not self._at_standing_height(sy) or self._observed_ground is False
                                 or observed is None or not at_center(source, x, z)
-                                or (not walked_here and not at_center(source, observed[0], observed[2]))
+                                or (not at_center(source, observed[0], observed[2]) and not walked_flat_to(source, observed))
                                 or max(abs(self._velocity[0]), abs(self._velocity[2])) >= _REST_SPEED
                                 or y != observed[1]
                                 or (self._ground_correction_tick is None and abs(y - wire_eye) > height_step)):
@@ -5651,9 +5656,9 @@ class Movement:
                             anchor = current
                             walk_origin = (self.position if self._observed_ground is True
                                            and start_eye == self.position else None)
-                            water_walk_origin = (
+                            flat_walk_origin = (
                                 (self._tick, self._pose_generation, self.position)
-                                if graph.allow_water and start_eye == self.position
+                                if (graph.allow_ladder or graph.allow_water) and start_eye == self.position
                                 and self._observed_ground is not False and self._pending_landing is None
                                 and self._fall_velocity is None and self._at_standing_height(current_y, tolerance=.001)
                                 and dry_cruise_stance(current) else None

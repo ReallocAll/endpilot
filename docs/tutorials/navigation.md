@@ -344,8 +344,11 @@ the descent and grounded landing, then settles before walking on. It returns
 minimum for the drop.
 
 Ladder descents support four to six rungs in the observed stone-backed layout.
-Set `vertical_radius` high enough to include the landing. For a direct six-rung
-descent, use `NavigationRules(vertical_radius=6)`.
+Set `vertical_radius` high enough to include the landing. A six-rung descent
+uses `NavigationRules(vertical_radius=6)` and requires 154 ticks and 7.7 seconds
+remaining when the bot reaches the descent. Include the preceding and following
+walks when setting `ticks` and `timeout`.
+
 Use `NavigationRules(allow_sprinting=True)` to sprint on verified straight
 stretches of dry, full-height ground in ordinary Survival. The bot walks when
 its observed food level is six or less, when the level is unknown, or when

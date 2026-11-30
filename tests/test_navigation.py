@@ -2568,6 +2568,65 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(continued[0].client_tick, landing_tick + 7)
         self.assertAlmostEqual(continued[0].pos.x, 4.862, delta=0.01)
 
+    async def check_ladder_climb_after_walking(self, height, *, approach_report=None):
+        landing, _ = self.prepare_ladder(height=height)
+        goal = FootGoal((5, landing[1], 0))
+        self.set_block((-1, 99, 0), self.STONE)
+        self.set_position(-.5, .5, on_ground=True)
+        first_climb = brake = ground = None
+        reported = False
+
+        def report():
+            nonlocal first_climb, brake, ground, reported
+            frame = self.stream.sent[-1]
+            tick = int(frame.client_tick)
+            if approach_report is not None and not reported and -.30 <= frame.pos.x <= -.05:
+                reported = True
+                if approach_report == "correction":
+                    self.correct_position(frame.pos.x, frame.pos.y, frame.pos.z, on_ground=True, tick=tick)
+                else:
+                    self.set_position(frame.pos.x, frame.pos.z, y=frame.pos.y, on_ground=True)
+            if first_climb is None and frame.pos.x > .5 and self.up in frame.input_data:
+                first_climb = tick
+            if first_climb is None:
+                return
+            if tick == first_climb + 12:
+                self.correct_position(2.5125, 102.818, .5, on_ground=False, tick=tick - 5, delta=(0, .2, 0))
+                self.correct_position(2.575, landing[1] + 1.938, .5, on_ground=False, tick=tick)
+            if brake is None and self.up not in frame.input_data:
+                brake = tick
+            if brake is not None and ground is None and tick == brake + 1:
+                ground = tick
+                self.correct_position(4.96, landing[1] + 1.62, .5, on_ground=True, tick=tick)
+
+        sleep = asyncio.sleep
+
+        async def yield_frame(_delay):
+            await sleep(0)
+
+        self.stream.on_send = report
+        with patch("endpilot.movement.asyncio.sleep", yield_frame):
+            result = await self.bot.navigate(goal, rules=NavigationRules(search_radius=8, vertical_radius=6))
+        if approach_report is not None:
+            self.assertTrue(reported)
+        if approach_report == "position":
+            self.assertEqual((result.status, result.stand_position), ("unknown", None))
+            self.assertIsNone(first_climb)
+        else:
+            self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+            self.assertTrue(any(frame.client_tick < first_climb and frame.move.y > 0 for frame in self.stream.sent))
+            self.assertTrue(any(frame.client_tick >= ground + 7 and frame.move.y > 0 for frame in self.stream.sent))
+            self.assertEqual(self.jump_input(), [])
+
+    async def test_four_rung_ladder_climbs_after_a_silent_dry_approach(self):
+        await self.check_ladder_climb_after_walking(4)
+
+    async def test_six_rung_ladder_climbs_after_a_grounded_dry_approach_correction(self):
+        await self.check_ladder_climb_after_walking(6, approach_report="correction")
+
+    async def test_ladder_does_not_use_an_ordinary_position_report_as_an_approach_correction(self):
+        await self.check_ladder_climb_after_walking(4, approach_report="position")
+
     async def test_ladder_needs_real_crest_and_ground_after_release_with_full_footprint(self):
         landing, _ = self.prepare_ladder()
         goal = FootGoal(landing)
@@ -2756,15 +2815,33 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result.status, result.frames), ("budget", 0))
         self.assertEqual(self.stream.sent, [])
 
-    async def test_six_rung_ladder_descent_waits_for_late_grounded_correction(self):
+    async def check_six_rung_ladder_descent_waits_for_late_grounded_correction(self, *, approach=False):
         at, pose = self.prepare_ladder_descent(face=4, height=6)
         goal = FootGoal(at(0, 100, -1))
         flags = self.binding.PlayerAuthInputPacket.InputData
         hold_tick = release_tick = ground_tick = None
         sleep = asyncio.sleep
+        rules = NavigationRules(search_radius=8, vertical_radius=6)
 
         async def yield_frame(_delay):
             await sleep(0)
+
+        def start_approach():
+            self.set_block(at(0, 105, 5), self.STONE)
+            x, y, z = pose(.5, 107.62, 5.5)
+            self.set_position(x, z, y=y, teleport=True, on_ground=True)
+
+        if approach:
+            start_approach()
+            with patch("endpilot.movement.asyncio.sleep", yield_frame):
+                result = await self.bot.navigate(goal, rules=rules)
+            self.assertEqual((result.status, result.stand_position), ("budget", None))
+            self.assertGreater(result.frames, 0)
+            self.assertTrue(all(flags.START_SNEAKING not in frame.input_data for frame in self.stream.sent))
+            self.assertTrue(all(frame.pos.x >= at(0, 105, 3)[0] + .30 for frame in self.stream.sent))
+            self.stream.sent.clear()
+            at, pose = self.prepare_ladder_descent(face=4, height=6)
+            start_approach()
 
         def report():
             nonlocal hold_tick, release_tick, ground_tick
@@ -2789,7 +2866,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
         self.stream.on_send = report
         with patch("endpilot.movement.asyncio.sleep", yield_frame):
-            result = await self.bot.navigate(goal, rules=NavigationRules(vertical_radius=6))
+            result = await self.bot.navigate(goal, rules=rules, **({"ticks": 180} if approach else {}))
 
         self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
         self.assertEqual(ground_tick, release_tick + 46)
@@ -2798,6 +2875,12 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(bottom_moves[0].client_tick, ground_tick)
         self.assertAlmostEqual(bottom_moves[0].move.y, -0.65)
         self.assertEqual(bottom_moves[0].rot.y, -90)
+
+    async def test_six_rung_ladder_descent_waits_for_late_grounded_correction(self):
+        await self.check_six_rung_ladder_descent_waits_for_late_grounded_correction()
+
+    async def test_six_rung_ladder_descent_counts_the_dry_approach_against_its_budget(self):
+        await self.check_six_rung_ladder_descent_waits_for_late_grounded_correction(approach=True)
 
     async def test_ladder_descent_requires_ordered_hold_lowering_and_ground_corrections(self):
         for face in self.LADDER_DESCENT_FIXTURES:
