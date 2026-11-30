@@ -29,32 +29,38 @@ snapshot includes the runtime ID when known, and `is_air` is `True` for
 confirmed air. This query sends no packets.
 
 `bot.observed_block_state((x, y, z), layer=0)` resolves a cached layer against
-the protocol 2225 vanilla palette. The immutable `BlockStateObservation`
+the joined session's vanilla palette. The immutable `BlockStateObservation`
 holds `position`, `runtime_id`, `layer`, `name` and a read-only `properties`
 mapping. Byte and Int properties are Python integers. String properties are
 Python strings. Later world updates leave the snapshot unchanged.
 
 Known air has the name `minecraft:air` and an empty property mapping. The
 `runtime_id` can be `None` for a server-confirmed empty layer. The query
-returns `None` for negative layers, missing observations, unresolved IDs,
-unverified sequential IDs and unsupported protocol versions. It sends no packets.
+returns `None` for negative layers, missing observations and unresolved IDs.
+It sends no packets.
 
 Use `bot.block_state_by_id(runtime_id)` to resolve a saved network ID during
 the same joined session. It returns an immutable `BlockState` with
-`runtime_id`, `name` and read-only `properties`. It reads the session's local
-protocol 2225 palette and sends no packets. The ID need not be in the current
-terrain cache. Hash mode accepts signed 32-bit and unsigned 32-bit IDs and
-returns the unsigned ID used on the wire. An unknown ID, an unverified
-sequential palette, an unsupported protocol or an inactive session yields
-`None`.
+`runtime_id`, `name` and read-only `properties`. The query sends no packets
+and can resolve IDs outside the current terrain cache. Hash mode accepts
+signed 32-bit and unsigned 32-bit IDs and returns the unsigned ID used on the
+wire. An unknown ID or an inactive session yields `None`.
+
+Both queries use the protocol 2225 palette. In that protocol, sequential IDs
+require a verified registry. They also resolve names and exact properties in
+protocol 2193 sessions when the server's registry checksum and block
+declarations match stock BDS 1.26.52.3. This requirement covers both hashed
+and sequential IDs on 2193. A nonmatching 2193 registry or an unsupported
+protocol yields `None`.
 
 Both state snapshots include optional `light_emission` and `light_filter`.
 They give the exact state's emitted light level and its palette `light`
 value, respectively, as integers from `0` to `15` from the verified protocol
 2225 vanilla palette. A server-confirmed empty layer has `0` for both. An
-explicit ID on an unverified palette has `None` for both even when the name
-and properties are available. These are static state values. Ambient light,
-sky light and propagation through the current world are separate.
+explicit ID on an unverified palette or a 2193 palette has `None` for both
+even when its name and properties are available. These are static state
+values. Ambient light, sky light and propagation through the current world
+are separate.
 
 ## Resolve a vanilla block state offline
 

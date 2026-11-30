@@ -90,7 +90,8 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
             ),
         })
 
-    async def join_dimension_session(self, dimension, *terrain, retain=False, hashed_runtime_ids=False):
+    async def join_dimension_session(self, dimension, *terrain, retain=False, hashed_runtime_ids=False,
+                                     registry_checksum=0, block_properties=()):
         b = self.b
         self.transport = Transport()
         for packet in (
@@ -98,6 +99,8 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
             b.ResourcePacksInfoPacket(), b.ResourcePackStackPacket(),
             b.StartGamePacket(runtime_id=4, entity_id=17,
                               block_network_ids_are_hashes=hashed_runtime_ids,
+                              server_block_type_registry_checksum=registry_checksum,
+                              block_properties=list(block_properties),
                               settings=b.LevelSettings(spawn_settings=b.SpawnSettings(dimension=dimension))),
             *terrain, b.PlayStatusPacket(status=b.PlayStatus.PLAYER_SPAWN),
         ):
@@ -233,6 +236,50 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
         snapshot = BlockStateObservation((3, 64, 7), 1838280610, 0, "minecraft:piston", properties)
         properties["facing_direction"] = 4
         self.assertEqual(snapshot.properties, {"facing_direction": 2})
+
+    async def test_2193_block_state_uses_the_verified_session_registry(self):
+        stock_checksum = 0xE21C8F23F7AC6CD2
+        declaration_digest = sha256(b"\x0dminecraft:air\x0a\x00\x00").hexdigest()
+        states = (
+            (3317, 2150698529, "minecraft:stone", {}),
+            (1900, 4065577688, "minecraft:oak_log", {"pillar_axis": "x"}),
+            (1901, 1881223534, "minecraft:oak_log", {"pillar_axis": "z"}),
+            (7453, 3994633841, "minecraft:redstone_wire", {"redstone_signal": 0}),
+            (17025, 3690217760, "minecraft:air", {}),
+        )
+        position = (3, 64, 7)
+        for hashed in (False, True):
+            for checksum, declaration_name in ((stock_checksum, "minecraft:air"),
+                                               (0x449B4D8291A8C9A2, "minecraft:air"),
+                                               (stock_checksum, "custom:air")):
+                with self.subTest(hashed=hashed, checksum=checksum, declaration=declaration_name):
+                    self.bot = Bot(protocol=2193)
+                    self.addAsyncCleanup(self.bot.close)
+                    self.b = self.bot.protocol.binding
+                    declaration = self.b.ServerBlockProperty(name=declaration_name, tag=nbt.CompoundTag())
+                    with patch("endpilot.block_data._VANILLA_BLOCK_PROPERTIES_SHA256", declaration_digest):
+                        await self.join_dimension_session(0, hashed_runtime_ids=hashed, registry_checksum=checksum,
+                                                          block_properties=(declaration,))
+                    verified = checksum == stock_checksum and declaration_name == "minecraft:air"
+                    pos = self.b.BlockPos(x=3, y=64, z=7)
+                    for sequential_id, network_hash, name, properties in states:
+                        runtime_id = network_hash if hashed else sequential_id
+                        update = self.b.UpdateBlockPacket(pos=pos, runtime_id=runtime_id)
+                        self.transport.incoming.put_nowait(write_batch((self.bot.protocol.encode(update),)))
+                        await asyncio.sleep(0)
+                        observed = self.bot.observed_block_state(position)
+                        direct = self.bot.block_state_by_id(runtime_id)
+                        if verified:
+                            self.assertEqual(observed, BlockStateObservation(position, runtime_id, 0, name, properties))
+                            self.assertEqual(direct, BlockState(runtime_id, name, properties))
+                            self.assertIsNone(direct.light_emission)
+                            self.assertIsNone(direct.light_filter)
+                        else:
+                            self.assertIsNone(observed)
+                            self.assertIsNone(direct)
+                    self.assertIsNone(self.bot.block_state_by_id(0xFFFFFFFE if hashed else 9938))
+                    self.assertIsNone(self.bot.block_state_by_id(3445030839 if hashed else 22091))
+                    await self.bot.close()
 
     async def test_block_state_light_uses_prewarmed_vanilla_state_in_both_id_modes(self):
         cases = (
@@ -413,8 +460,8 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.observed_block_collision_boxes(position, layer=1), ())
         self.assertEqual(len(self.transport.sent), sent_at_join)
 
-    async def test_observed_block_state_requires_protocol_2225_even_for_known_air(self):
-        await self.connect(hashed_runtime_ids=True, protocol=2193)
+    async def test_observed_block_state_requires_verified_2193_registry_even_for_known_air(self):
+        await self.connect(hashed_runtime_ids=True, protocol=2193, custom_blocks=True)
         b = self.b
         position = (3, 64, 7)
         pos = b.BlockPos(x=3, y=64, z=7)

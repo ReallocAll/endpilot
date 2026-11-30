@@ -987,6 +987,7 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
         def decode(raw):
             if raw.packet_id == binding.StartGamePacket.ID:
                 return SimpleNamespace(runtime_id=42, entity_id=7, block_network_ids_are_hashes=False,
+                                       server_block_type_registry_checksum=0,
                                        block_properties=[object()], settings=SimpleNamespace(
                                            spawn_settings=binding.SpawnSettings(dimension=1),
                                        ))
@@ -1037,6 +1038,7 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
         def decode(raw):
             if raw.packet_id == binding.StartGamePacket.ID:
                 return SimpleNamespace(runtime_id=42, entity_id=7, block_network_ids_are_hashes=False,
+                                       server_block_type_registry_checksum=0,
                                        block_properties=[], settings=binding.StartGamePacket().settings)
             return SimpleNamespace(status=3)
 
@@ -1078,6 +1080,7 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
         def decode(raw):
             if raw.packet_id == binding.StartGamePacket.ID:
                 return SimpleNamespace(runtime_id=42, entity_id=7, block_network_ids_are_hashes=False,
+                                       server_block_type_registry_checksum=0,
                                        block_properties=[], settings=binding.StartGamePacket().settings)
             if raw.packet_id == binding.SetActorDataPacket.ID:
                 return binding.decode(binding.SetActorDataPacket, raw.body)

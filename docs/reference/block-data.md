@@ -65,3 +65,17 @@ python scripts/generate_biome_data.py ../bedrock-data
 
 Use `--check` on a generator command to compare the output to the
 packaged table without rewriting it.
+
+## Regenerate the protocol 2193 block identities
+
+The session lookup table uses a native registry export from stock Windows
+BDS 1.26.52.3, build 51798905, with Endstone 0.11.14. Open `/devtools` and
+choose **File → Export All** to capture `block_palette.nbt` and
+`block_states.json`. The generator verifies the exported identities and the
+bundled 2225 table against their pinned digests. It writes sequential index
+ranges for identical states and the remaining 2193 identities.
+[Endstone DevTools exporter](https://github.com/EndstoneMC/endstone/blob/v0.11.14/src/endstone/core/devtools/vanilla_data.cpp)
+
+```sh
+python scripts/generate_block_states.py /path/to/bds/data
+```

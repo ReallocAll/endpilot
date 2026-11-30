@@ -25,7 +25,7 @@ from .authentication import (
 )
 from .beds import invalidates_bed_respawn
 from .biome_data import BiomeDefinition, _read_biome_definitions
-from .block_data import matches_vanilla_palette
+from .block_data import _block_identities_2193, matches_vanilla_palette
 from .blocks import _prepare_block_palette
 from .client_clock import ClientClock
 from .compression import PacketConnection, _SuppliedTransport
@@ -779,11 +779,13 @@ class JoinSession:
                     and not packs.index.builtin_packs
                     and _experiments_allow_vanilla_recipe_tags(game.settings.experiments)
                 )
-                if protocol.number == 2225:
+                if protocol.number in (2193, 2225):
                     # Vanilla announces data-driven blocks in both ID modes.
                     self.has_custom_blocks = not matches_vanilla_palette(
-                        game.server_block_type_registry_checksum, game.block_properties,
+                        game.server_block_type_registry_checksum, game.block_properties, protocol=protocol.number,
                     )
+                    if protocol.number == 2193 and not self.has_custom_blocks:
+                        await asyncio.to_thread(_block_identities_2193)
                 else:
                     self.has_custom_blocks = bool(game.block_properties)
                 self.environment_packets.append(game)

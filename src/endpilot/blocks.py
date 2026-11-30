@@ -16,7 +16,7 @@ from bedrock_protocol import DecodeError, nbt
 from .block_catalog import _blocks_2225, _check_protocol, vanilla_blocks
 from .block_data import (
     BlockCollisionBoxes, VanillaBlockState, _catalog, _lookup_state_ids, _state_lookup, _vanilla_state_light,
-    _vanilla_state_properties, _vanilla_state_survival_break_observed, vanilla_block_state,
+    _vanilla_block_identity_2193, _vanilla_state_properties, _vanilla_state_survival_break_observed, vanilla_block_state,
 )
 from .block_raycast import (
     BlockRaycastResult, MiningFaceResult, OutlineObservation, _UNIT_BOX, _plant_raycast_outline,
@@ -1138,7 +1138,7 @@ class Blocks:
     def observed_block_state(
         self, position: tuple[int, int, int], *, layer: int = 0,
     ) -> BlockStateObservation | None:
-        if self._protocol != 2225 or layer < 0:
+        if layer < 0 or self._protocol not in (2193, 2225) or (self._protocol == 2193 and self._custom_blocks):
             return None
         observation = self.observed_block(position, layer=layer)
         if observation is None:
@@ -1179,11 +1179,13 @@ class Blocks:
         return BlockState(runtime_id, *state, light_emission=emission, light_filter=light_filter)
 
     def _state_light(self, runtime_id: int) -> tuple[int | None, int | None]:
-        if self._custom_blocks:
+        if self._protocol != 2225 or self._custom_blocks:
             return None, None
         return _vanilla_state_light(runtime_id, hashed=self.hashed_runtime_ids)
 
     def _block_state_details(self, runtime_id: int) -> tuple[str, dict[str, int | str]] | None:
+        if self._protocol == 2193 and not self._custom_blocks:
+            return _vanilla_block_identity_2193(runtime_id, hashed=self.hashed_runtime_ids)
         state = self._vanilla_state(runtime_id)
         if state is None:
             return None

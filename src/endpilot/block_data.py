@@ -10,8 +10,8 @@ from importlib.resources import files
 from bedrock_protocol import _core, nbt
 
 
-# StartGame on vanilla BDS 1.26.66.1 (53696234), whose state order matches the packaged palette.
-_VANILLA_REGISTRY_CHECKSUM = 0x449B4D8291A8C9A2
+# StartGame fingerprints from stock BDS 1.26.52.3 (51798905) and 1.26.66.1 (53696234).
+_VANILLA_REGISTRY_CHECKSUMS = {2193: 0xE21C8F23F7AC6CD2, 2225: 0x449B4D8291A8C9A2}
 _VANILLA_BLOCK_PROPERTIES_SHA256 = "2e888799d080b9a4048b99c90601ea5e0e03b19959639dda940777f5f6afa31a"
 _LADDER_FACINGS = {0x547A1F1A: 2, 0x50D01713: 3, 0x4D260F0C: 4, 0x497C0705: 5}
 # Base-state hashes and SDK faces observed for both vanilla pistons in BDS 1.26.66.1.
@@ -25,14 +25,15 @@ _STATE_PROPERTY_TYPES = {"byte": (bool, int), "int": (int,), "string": (str,)}
 type BlockCollisionBoxes = tuple[tuple[float, float, float, float, float, float], ...]
 
 
-def matches_vanilla_palette(registry_checksum: int, block_properties) -> bool:
-    """Verify the sequential registry and exact built-in block declarations for 2225."""
-    if registry_checksum != _VANILLA_REGISTRY_CHECKSUM:
+def matches_vanilla_palette(registry_checksum: int, block_properties, *, protocol: int = 2225) -> bool:
+    """Verify the stock registry checksum and built-in block declarations."""
+    expected_checksum = _VANILLA_REGISTRY_CHECKSUMS.get(protocol)
+    if expected_checksum is None or registry_checksum != expected_checksum:
         return False
     declaration = hashlib.sha256()
     for entry in sorted(block_properties, key=lambda item: item.name):
         # StartGame block declarations use the structural codec.
-        declaration.update(_core.encode(2225, entry, mode=_core.SerializationMode.DEFAULT))
+        declaration.update(_core.encode(protocol, entry, mode=_core.SerializationMode.DEFAULT))
     return declaration.hexdigest() == _VANILLA_BLOCK_PROPERTIES_SHA256
 
 
@@ -146,6 +147,43 @@ def _vanilla_state_properties(name: str, runtime_id: int, *, hashed: bool) -> di
         offset, ordinal = divmod(offset, len(values))
         properties[key] = values[ordinal]
     return properties
+
+
+@cache
+def _block_identities_2193():
+    table = files("endpilot").joinpath("data", "block-states-2193.json")
+    data = json.loads(table.read_bytes())
+    by_index, by_hash = {}, {}
+    for index, (name, properties, _, block_hash) in data["states"]:
+        state = name, {key: value for key, (_, value) in properties}
+        by_index[index] = by_hash[block_hash] = state
+    _catalog()
+    _state_lookup()
+    return data["ranges"], by_index, by_hash
+
+
+def _vanilla_block_identity_2193(runtime_id: int, *, hashed: bool) -> tuple[str, dict[str, int | str]] | None:
+    ranges, by_index, by_hash = _block_identities_2193()
+    other_states = by_hash if hashed else by_index
+    if runtime_id in other_states:
+        return other_states[runtime_id]
+
+    palette, base_by_hash = _catalog()
+    if hashed:
+        index = base_by_hash.get(runtime_id, -1)
+        if not any(first <= index < first + count for _, first, count in ranges):
+            return None
+    else:
+        for target, first, count in ranges:
+            if target <= runtime_id < target + count:
+                index = first + runtime_id - target
+                break
+        else:
+            return None
+    state = palette[index]
+    if state is None:
+        return None
+    return state.name, _vanilla_state_properties(state.name, index, hashed=False)
 
 
 def _vanilla_state_light(runtime_id: int, *, hashed: bool) -> tuple[int | None, int | None]:
