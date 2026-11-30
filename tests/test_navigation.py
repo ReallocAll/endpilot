@@ -3806,6 +3806,174 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.set_block(at(0, 99 + height, 4), self.STONE)
         return at, pose
 
+    def prepare_side_ladder_platform(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        for x in (-1, 0):
+            for z in (-1, 0):
+                self.blocks._sub_chunks[x, 6, z] = None
+
+        def block(name, **properties):
+            return vanilla_block_state_from_properties(f"minecraft:{name}", properties, hashed=True).runtime_id
+
+        planks = block("oak_planks")
+        support = block("spruce_log", pillar_axis="y")
+        for z in (-2, -1, 0):
+            self.set_block((0, 99, z), planks)
+        for y in range(100, 104):
+            self.set_block((0, y, -2), self.LADDER_FACINGS[0, -1])
+            self.set_block((0, y, -3), support)
+        for x, z in ((-1, -2), (0, -3), (0, -1), (1, -2)):
+            self.set_block((x, 104, z), planks)
+        roof = block("oak_stairs", weirdo_direction=1, upside_down_bit=0, **{"minecraft:corner": "none"})
+        for x in (-1, 0):
+            self.set_block((x, 107, -2), roof)
+        hatch = (0, 104, -2)
+        self.set_block(hatch, block("trapdoor", direction=2, open_bit=1, upside_down_bit=1))
+        return (0, 100, 0), (-1, 105, -2), hatch, block
+
+    async def test_ladder_platform_plans_on_known_collision_and_rejects_closed_unknown_or_low_opening(self):
+        lower, upper, hatch, block = self.prepare_side_ladder_platform()
+        rules = NavigationRules(vertical_radius=8)
+        for start, end in ((lower, upper), (upper, lower)):
+            self.set_position(start[0] + .5, start[2] + .5, y=start[1] + 1.62, teleport=True, on_ground=True)
+            result = self.bot.plan_navigation(FootGoal(end), rules=rules)
+            self.assertEqual((result.status, result.nodes, result.cost), ("found", (start, end), 5))
+        graph = self.movement._navigation_graph(self.blocks, lower, rules)
+        for shape, expected in ((block("trapdoor", direction=2, open_bit=0, upside_down_bit=1), False),
+                                (block("trapdoor", direction=0, open_bit=1, upside_down_bit=1), False),
+                                (0xFFFFFFFE, None)):
+            with self.subTest(shape=shape):
+                self.set_block(hatch, shape)
+                self.assertIs(graph.ladder_platform_edge(lower, upper), expected)
+                self.assertIs(graph.ladder_platform_edge(upper, lower), expected)
+        self.set_block(hatch, block("trapdoor", direction=2, open_bit=1, upside_down_bit=1))
+        self.set_block((0, 106, -2), self.STONE)
+        self.assertIs(graph.ladder_platform_edge(lower, upper), False)
+
+    async def test_ladder_platform_uses_clipped_jump_after_confirmed_rise_without_ground_ack(self):
+        for disturbance in (None, "support", "external", "position", "cancel", "jump_velocity", "compatible_velocity"):
+            with self.subTest(disturbance=disturbance):
+                lower, upper, hatch, _ = self.prepare_side_ladder_platform()
+                self.set_position(.5, .5, teleport=True, on_ground=True)
+                first = None
+                first_clipped = False
+                rise_sample = None
+                corrected_jump = None
+                flags = self.binding.PlayerAuthInputPacket.InputData
+                self.stream.sent.clear()
+
+                def report():
+                    nonlocal first, first_clipped, rise_sample, corrected_jump
+                    frame = self.stream.sent[-1]
+                    if first is None and frame.move.y > .01:
+                        first = frame.client_tick
+                    if first is None:
+                        return
+                    delta = frame.client_tick - first
+                    samples = {14: (100.785, .2), 20: (101.98498, .2), 26: (103.18497, .2),
+                               32: (104.30255, .036848)}
+                    if delta in samples:
+                        y, velocity = samples[delta]
+                        z = -1.517487 if y > 104 else -1.512497
+                        self.correct_position(.5, y + 1.62, z, on_ground=False, tick=frame.client_tick,
+                                              delta=(0., velocity, 0.))
+                        rise_sample = self.movement.position_observation
+                    if (not first_clipped and delta > 32 and not frame.move.y and abs(frame.pos.y - 105.62) < .001):
+                        first_clipped = True
+                        if disturbance == "support":
+                            self.set_block((hatch[0], hatch[1] - 1, hatch[2]), 0xFFFFFFFE)
+                        elif disturbance == "external":
+                            b = self.binding
+                            self.movement._on_packet(self.stream.protocol.encode(b.SetActorMotionPacket(
+                                runtime_id=1, motion=b.Vec3(x=.2),
+                            )))
+                        elif disturbance == "position":
+                            self.correct_position(.5, 105.42, -1.512497, on_ground=False, tick=frame.client_tick,
+                                                  delta=(0., -.2, 0.))
+                        elif disturbance == "cancel":
+                            asyncio.current_task().cancel()
+                    if disturbance in ("jump_velocity", "compatible_velocity") and flags.START_JUMPING in frame.input_data:
+                        corrected_jump = frame.client_tick
+                        velocity = (0., -.25, 0.) if disturbance == "jump_velocity" else (-.045, .30, 0.)
+                        self.correct_position(frame.pos.x, frame.pos.y, frame.pos.z, on_ground=False,
+                                              tick=corrected_jump, delta=velocity)
+
+                sleep = asyncio.sleep
+
+                async def yield_frame(_delay):
+                    await sleep(0)
+
+                self.stream.on_send = report
+                with patch("endpilot.movement.asyncio.sleep", yield_frame):
+                    navigation = self.bot.navigate(FootGoal(upper), rules=NavigationRules(vertical_radius=8))
+                    if disturbance == "cancel":
+                        task = asyncio.create_task(navigation)
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    else:
+                        result = await navigation
+                self.assertTrue(first_clipped)
+                jumps = [p for p in self.stream.sent if flags.START_JUMPING in p.input_data]
+                if disturbance is None:
+                    self.assertEqual((result.status, result.stand_position), ("reached", upper))
+                    self.assertEqual(len(jumps), 1)
+                    self.assertAlmostEqual(max(p.pos.y - 1.62 for p in self.stream.sent), 105.2, places=4)
+                    self.assertIs(self.movement.position_observation, rise_sample)
+                    self.assertIs(self.movement.state.on_ground, False)
+                elif disturbance == "jump_velocity":
+                    self.assertIsNotNone(corrected_jump)
+                    after = [p for p in self.stream.sent if p.client_tick > corrected_jump]
+                    self.assertTrue(after)
+                    self.assertEqual([(p.move.x, p.move.y, p.pos_delta.y) for p in after], [(0., 0., 0.)] * len(after))
+                    self.assertEqual((result.status, result.stand_position), ("unknown", None))
+                    self.assertIs(self.movement.state.on_ground, False)
+                elif disturbance == "compatible_velocity":
+                    self.assertIsNotNone(corrected_jump)
+                    following = next(p for p in self.stream.sent if p.client_tick == corrected_jump + 1)
+                    self.assertAlmostEqual(following.pos_delta.y, .30, places=6)
+                    self.assertAlmostEqual(following.pos_delta.x, -.058, places=6)
+                    self.assertEqual((result.status, result.stand_position), ("reached", upper))
+                    self.assertIs(self.movement.state.on_ground, False)
+                elif disturbance != "cancel":
+                    self.assertEqual((result.status, result.stand_position), ("unknown", None))
+                    self.assertFalse(jumps)
+                else:
+                    self.assertFalse(jumps)
+                    self.assert_released()
+                self.assertFalse(self.stream.sent[-1].move.y)
+
+    async def test_ladder_platform_descent_entry_rejects_unsafe_corrected_pose_and_coast(self):
+        for z, velocity in ((-1.75, 0.), (-4.5, 0.), (-1.69, -.07)):
+            with self.subTest(z=z, velocity=velocity):
+                lower, upper, _, _ = self.prepare_side_ladder_platform()
+                self.set_position(upper[0] + .5, upper[2] + .5, y=upper[1] + 1.62, teleport=True, on_ground=True)
+                self.stream.sent.clear()
+                entry_tick = None
+
+                def report():
+                    nonlocal entry_tick
+                    frame = self.stream.sent[-1]
+                    if entry_tick is None and frame.move.y > .01:
+                        entry_tick = frame.client_tick
+                        self.correct_position(frame.pos.x, upper[1] + 1.62, z, on_ground=True, tick=entry_tick,
+                                              delta=(0., 0., velocity))
+
+                sleep = asyncio.sleep
+
+                async def yield_frame(_delay):
+                    await sleep(0)
+
+                self.stream.on_send = report
+                rules = NavigationRules(search_radius=2, vertical_radius=8)
+                with patch("endpilot.movement.asyncio.sleep", yield_frame):
+                    result = await self.bot.navigate(FootGoal(lower), rules=rules)
+                self.assertIsNotNone(entry_tick)
+                after = [p for p in self.stream.sent if p.client_tick > entry_tick]
+                self.assertEqual([(p.move.x, p.move.y) for p in after], [(0., 0.), (0., 0.)])
+                self.assertEqual((result.status, result.stand_position), ("unknown", None))
+                self.assertIs(self.movement.state.on_ground, True)
+
     def prepare_water(self, dx=0, dz=1, *, columns=4, shore=None, natural=False, single_lane=False):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
@@ -4004,6 +4172,32 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         goal = FootGoal((0, 100, far + 1))
         allowed = NavigationRules(22, 0, allow_swimming=True)
         return goal, allowed, far
+
+    async def test_water_and_side_ladder_platform_share_one_search(self):
+        _, _, far = self.prepare_wading_shelf()
+        lower = (0, 100, far + 4)
+        rung_z = lower[2] + 2
+        upper = (-1, 105, rung_z)
+        for z in range(lower[2], rung_z + 1):
+            self.set_block((0, 99, z), self.STONE)
+        for y in range(100, 104):
+            self.set_block((0, y, rung_z), self.LADDER_FACINGS[0, 1])
+            self.set_block((0, y, rung_z + 1), self.STONE)
+        hatch = vanilla_block_state_from_properties(
+            "minecraft:trapdoor", {"direction": 3, "open_bit": 1, "upside_down_bit": 1}, hashed=True,
+        )
+        self.set_block((0, 104, rung_z), hatch.runtime_id)
+        self.set_block((-1, 104, rung_z), self.STONE)
+
+        goal = FootGoal(upper)
+        allowed = NavigationRules(search_radius=26, vertical_radius=8, allow_swimming=True)
+        plan = self.bot.plan_navigation(goal, rules=allowed)
+        expected_dry = tuple((0, 100, z) for z in range(far, lower[2] + 1))
+        self.assertEqual((plan.status, plan.nodes, plan.cost),
+                         ("found", ((0, 100, 0), *expected_dry, upper), far + 9))
+        denied = NavigationRules(search_radius=26, vertical_radius=8)
+        self.assertNotEqual(self.bot.plan_navigation(goal, rules=denied).status, "found")
+        self.assertEqual(self.stream.sent, [])
 
     async def replay_wading_shelf(self, *, confirm_lip=True, contradict_jump=False, dry_step=False, confirm_dry=True):
         goal, allowed, far = self.prepare_wading_shelf()

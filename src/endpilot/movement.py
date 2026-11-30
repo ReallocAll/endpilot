@@ -33,14 +33,16 @@ from .navigation import (
     _StandingGraph, _TerrainFrontier,
     _VisibilityBudgetExhausted, _VisibilityScanBudget, _WATER_SHORT_SPAN, _aim_point,
     _block_face_cells, _is_gap_jump, _is_lower_slab_lane, _is_stone_ledge_drop,
-    _ladder_descent_geometry, _placement_blocked, _require_goal, _resolve_goal, _runout, _water_crossing_span,
+    _ladder_descent_geometry, _ladder_platform_geometry, _ladder_platform_jump,
+    _placement_blocked, _require_goal, _resolve_goal, _runout, _water_crossing_span,
 )
 from .passages import _PassageClickUnavailable, _PassageObservation, _PassageState, _passage_hit, _read_passage
 from .player_state import PlayerState, movement_speed_attribute, swimming_metadata
 from .simulation import (
-    PlayerSimulationState, _AIR_FRICTION, _GROUND_ACCELERATION, _GROUND_FRICTION, _JUMP_BOOST_PER_LEVEL,
-    _JUMP_TAKEOFF_SPEED, _PLAYER_HALF_WIDTH, _POSE_TOLERANCE,
-    _REST_SPEED, _capture_simulation_pose, _horizontal_delta, _horizontal_velocity, _jump_step, _manual_acceleration,
+    PlayerSimulationControls, PlayerSimulationState, _AIR_FRICTION, _GROUND_ACCELERATION, _GROUND_FRICTION,
+    _JUMP_BOOST_PER_LEVEL, _JUMP_TAKEOFF_SPEED, _PLAYER_HALF_WIDTH, _POSE_TOLERANCE, _REST_SPEED,
+    _capture_simulation_pose, _capture_terrain, _clip_ladder_step, _collision_pose, _feet_support,
+    _horizontal_delta, _horizontal_velocity, _jump_step, _manual_acceleration, simulate_player_step,
 )
 
 if TYPE_CHECKING:
@@ -1566,7 +1568,8 @@ class Movement:
                           manual_input: bool = False, control_update: _ManualControlUpdate | None = None,
                           track_stationary_jump: bool = False, _flight_toggle: bool = False,
                           predict_grounded: bool = False, _ascent_takeoff_speed: float | None = None,
-                          descent_blocks: "Blocks | None" = None, descent_footing: _PredictedDescent | None = None):
+                          descent_blocks: "Blocks | None" = None, descent_footing: _PredictedDescent | None = None,
+                          collision_motion: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None):
         """Submit one predicted frame; only a later server observation proves acceptance."""
         self._require_input()
         sneaking, sprint_key, release_sprint = self._sneaking, self._sprint_key, self._sprint_release_pending
@@ -1618,7 +1621,7 @@ class Movement:
             boat is not None or flight is not None or flight_switch is not None or _flight_toggle
             or self._horse_input is not None or supplied is not None or jump_pressed or pose_action is not None
             or swim_change is not None or sneaking or sprint_key or sneak_changed or walk_height is not None
-            or block_actions or item_use_transaction is not None
+            or block_actions or item_use_transaction is not None or collision_motion is not None
             or not (neutral or descent_footing is descent
                     or (descent_blocks is descent.blocks and descent.position is None))
         ):
@@ -1772,6 +1775,9 @@ class Movement:
             scale = 1.0
             strafe, direction = horse_directions
             forward, backward = direction > 0, direction < 0
+        if collision_motion is not None:
+            next_pos, next_velocity = collision_motion
+            dx, dy, dz = (b - a for a, b in zip(origin, next_pos))
         movement = b.Vec2(x=scale * strafe, y=scale * direction)
         flags = ([b.PlayerAuthInputPacket.InputData.UP] if forward else
                  [b.PlayerAuthInputPacket.InputData.DOWN] if backward else [])
@@ -7055,6 +7061,245 @@ class Movement:
                     self._sneaking = False
                     release_sneak = True
 
+        async def cross_ladder_platform(source, landing):
+            nonlocal remaining, submitted, release_input, accepted_level, use_ground_velocity, ladder_deck
+            platform = _ladder_platform_geometry(source, landing)
+            ladder = platform.ladder
+            rx, top, rz = platform.hatch
+            low = platform.lower[1]
+            ascending = source == platform.lower
+            entry_cells = (source, (rx, source[1], rz))
+            rise_yaw = math.degrees(math.atan2(-ladder.dx, ladder.dz))
+            side_yaw = platform.exit_yaw
+            phase = "climb" if ascending else "entry"
+            frames = 38 + 6 * (top - low) + 32
+            if remaining < frames or deadline is not None and loop.time() + frames * .05 > deadline:
+                return outcome("budget")
+            if (self._observed_ground is False or not self._at_standing_height(source[1], tolerance=.001)
+                    or not at_center(source, *self._input_position[::2])
+                    or self._position_sequence == self._external_motion_position_sequence):
+                return abandon("unknown", "position_changed")
+            flags = self.packets.protocol.binding.ActorFlags
+            generation = self._pose_generation
+            pose_revision = self._prediction_pose_revision
+            terrain_revision = blocks._navigation_revision
+            source_position = self.position
+            first_tick = self._tick
+            observed = rising = None
+            downward_rate = 0.
+            falling = 0.
+            stable = 0
+            platform_neutral = 0
+            motion = None
+            launched = completed = False
+
+            def in_shaft(feet):
+                return abs(feet[0] - rx - .5) <= .20 and abs(feet[2] - rz - .5) <= .20
+
+            def entry_sweep(x, z, dx=0., dz=0.):
+                return all(cell in entry_cells and graph.in_bounds(cell)
+                           for cell in _walking_sweep(source[1], x, z, dx, dz))
+
+            def supports(terrain, feet, level):
+                body = terrain.body(feet)
+                boxes = terrain.boxes(body)
+                x0, y0, z0, x1, y1, z1 = body
+                inset = (x0 + .00003, y0, z0 + .00003, x1 - .00003, y1, z1 - .00003)
+                return boxes is not None and _feet_support(inset, boxes, .00003) == level
+
+            def exit_directions(feet, yaw):
+                return self._ground_target_directions(landing[0] + .5 - feet[0], landing[2] + .5 - feet[2],
+                                                      math.radians(yaw))
+
+            try:
+                for _ in range(frames):
+                    result = interrupted()
+                    if result is not None:
+                        return result
+                    if (self._pose_generation != generation or self._prediction_pose_revision != pose_revision
+                            or not self._standard_ground_motion(blocks)
+                            or self._actor_flag(flags.SNEAKING) or self._actor_flag(flags.USINGITEM)
+                            or self._teleport_pending is not None and self._tick != first_tick):
+                        return abandon("unknown", "position_changed")
+                    terrain_changed = terrain_revision != blocks._navigation_revision
+                    if terrain_changed:
+                        if graph.ladder_platform_edge(source, landing) is not True:
+                            return abandon("unknown", "edge_unavailable")
+                        terrain_revision = blocks._navigation_revision
+
+                    x, eye, z = self._input_position
+                    feet = (x, eye - 1.62, z)
+                    terrain = _capture_terrain(blocks, feet, ladder=True)
+                    if (feet := _collision_pose(terrain, feet)) is None:
+                        return abandon("unknown", "edge_unavailable")
+                    x, y, z = feet
+                    if phase == "climb":
+                        lateral, forward = ladder.offsets(x, z)
+                        if (abs(lateral) > .20 or not .5 - _LADDER_APPROACH - .20 <= forward <= .65
+                                or not low - .001 <= y <= top + .40
+                                or y > low + .05 and not in_shaft(feet)):
+                            return abandon("unknown", "position_changed")
+                    if terrain_changed and motion is not None:
+                        motion = replace(motion, _terrain=terrain)
+                    new_report = self.position is not source_position
+                    if new_report:
+                        report = self._server_grounding
+                        if report is None or report[2] is not self.position or report[0] < first_tick:
+                            return abandon("unknown", "position_changed")
+                        source_position = self.position
+                        if phase in ("climb", "crest") and in_shaft(feet):
+                            if (rising is not None and observed is not None
+                                    and y < min(top, observed[2][1] - 1.62) - .05):
+                                return abandon("unknown", "position_changed")
+                            if not report[1] and low + .02 < y < top and report[3][1] > .10:
+                                if rising is None:
+                                    rising = y
+                            if rising is not None and top - .001 <= y <= top + .40:
+                                phase, falling = "crest", report[3][1]
+                                stable = 0
+                            elif phase == "crest":
+                                return abandon("unknown", "position_changed")
+                        elif phase in ("entry", "lower") and y < source[1] - .05:
+                            if not in_shaft(feet) or y < low - .001:
+                                return abandon("unknown", "position_changed")
+                            if observed is not None and observed[2][1] - report[2][1] > .05:
+                                downward_rate = (report[2][1] - observed[2][1]) / (report[0] - observed[0])
+                            elif phase == "lower" and observed is not None and y > observed[2][1] - 1.62 + .05:
+                                return abandon("unknown", "position_changed")
+                            phase = "lower"
+                            stable = 0
+                        elif phase in ("jump", "exit"):
+                            if motion is None or math.dist(feet, motion.feet_position) > .30:
+                                return abandon("unknown", "position_changed")
+                            if report[1] and (abs(y - landing[1]) > .05 or not supports(terrain, feet, landing[1])):
+                                return abandon("unknown", "position_changed")
+                        elif phase in ("crest", "lower"):
+                            return abandon("unknown", "position_changed")
+                        observed = report
+                    if phase == "entry" and (abs(y - source[1]) > .05 or not entry_sweep(x, z)):
+                        return abandon("unknown", "position_changed")
+
+                    # The top of the ladder has only a narrow overlap with the feet.
+                    # Release and finish the real crest's fall before using it as a launch.
+                    if phase in ("crest", "lower"):
+                        level = top if phase == "crest" else low
+                        vx, _, vz = observed[3]
+                        coast_x, coast_z = (v / (1 - _AIR_FRICTION) for v in (vx, vz))
+                        final = (abs(y - level) <= .00003 and in_shaft(feet)
+                                 and all(supports(terrain, (a, y, b), level)
+                                         for a in (x, x + coast_x) for b in (z, z + coast_z)))
+                        stable = stable + 1 if final and horizontal_speed() < _REST_SPEED else 0
+                        if stable >= 3 and observed is self._server_grounding and observed[2] is self.position:
+                            if phase == "crest":
+                                phase = "jump"
+                            elif observed[1] or downward_rate < 0:
+                                phase = "exit"
+                            motion = PlayerSimulationState((x, float(level), z), (0., 0., 0.), True,
+                                                           side_yaw if ascending else rise_yaw, terrain)
+
+                    directions = (0., 0.)
+                    jumping = False
+                    if phase in ("jump", "exit"):
+                        yaw = side_yaw if ascending else rise_yaw
+                        jumping = ascending and not launched
+                        if new_report and (launched or phase == "exit"):
+                            _, report_floor, _, (vx, vy, vz) = observed
+                            contact = landing[1] if report_floor else y
+                            motion = PlayerSimulationState((x, contact, z), (vx, 0. if report_floor else vy, vz),
+                                                           report_floor, yaw, terrain)
+                            if phase == "jump" and not report_floor and _ladder_platform_jump(
+                                motion, landing, launch=False,
+                            ) is not True:
+                                return abandon("unknown", "position_changed")
+                        at_landing = (motion.on_ground and abs(y - landing[1]) <= .00003
+                                      and horizontal_speed() < _REST_SPEED and at_center(landing, x, z) and not jumping)
+                        if at_landing and platform_neutral >= 2:
+                            footprint = _walking_footprint(landing[1], x, z)
+                            if footprint != {landing} or not dry_cruise_stance(landing):
+                                return abandon("unknown", "edge_unavailable")
+                            if self._observed_ground is not True:
+                                if observed is None or observed is not self._server_grounding or observed[2] is not self.position:
+                                    return abandon("unknown", "position_changed")
+                                deck = [landing]
+                                for cell in islice(route, 1, None):
+                                    if (cell[1] != landing[1] or not dry_cruise_stance(cell)
+                                            or sum(abs(a - b) for a, b in zip(cell, deck[-1])) != 1):
+                                        break
+                                    deck.append(cell)
+                                floor = blocks.observed_block((landing[0], landing[1] - 1, landing[2]))
+
+                                def still_supported():
+                                    return (self._prediction_pose_revision == pose_revision
+                                            and blocks.observed_block((landing[0], landing[1] - 1, landing[2])) == floor)
+
+                                ladder_deck = (landing[1], deck, observed, generation, still_supported)
+                            accepted_level = landing[1]
+                            release_input = False
+                            use_ground_velocity = completed = True
+                            return None
+                        if at_landing:
+                            platform_neutral += 1
+                        else:
+                            platform_neutral = 0
+                        if not motion.on_ground or jumping:
+                            directions = (0., .65)
+                        elif not at_landing:
+                            directions = exit_directions(feet, yaw)
+                        if directions is None:
+                            return abandon("unknown", "edge_unavailable")
+                        motion = simulate_player_step(motion, PlayerSimulationControls(*directions, jump=jumping, yaw=yaw))
+                        if motion is None or motion.feet_position[1] < (top if ascending else low) - .001:
+                            return abandon("unknown", "edge_unavailable")
+                        end = motion.feet_position
+                        velocity = motion.velocity
+                    else:
+                        yaw, dy = rise_yaw, 0.
+                        if phase == "climb":
+                            directions = (0., 1.)
+                        elif phase == "entry":
+                            yaw = side_yaw + 180.
+                            along = (rx + .5 - x) * (rx - source[0]) + (rz + .5 - z) * (rz - source[2])
+                            coast = (self._velocity[0] * (rx - source[0]) + self._velocity[2] * (rz - source[2]))
+                            if along - coast / (1 - _GROUND_FRICTION) > .07:
+                                directions = (0., .4)
+                        elif phase == "crest" and y > top:
+                            height, falling = _jump_step(y, top, falling)
+                            dy = min(top + .40, height) - y
+                        elif phase == "lower" and low < y < low + 1 and downward_rate < 0:
+                            dy = max(low, y + downward_rate) - y
+                        grounded = self._observed_ground is not False
+                        accel = _manual_acceleration(self._movement_speed, grounded, False)
+                        dx, dz = _horizontal_delta(*directions, math.radians(yaw), accel, 1.)
+                        dx += self._velocity[0]
+                        dz += self._velocity[2]
+                        end = _clip_ladder_step(terrain, feet, (dx, dy, dz))
+                        if end is None:
+                            return abandon("unknown", "edge_unavailable")
+                        if phase == "entry":
+                            drag = _GROUND_FRICTION if grounded else _AIR_FRICTION
+                            if not entry_sweep(x, z, (end[0] - x) / (1 - drag), (end[2] - z) / (1 - drag)):
+                                return abandon("unknown", "position_changed")
+                        vx, vz = _horizontal_velocity(dx if abs(end[0] - x - dx) < 1e-8 else 0.,
+                                                      dz if abs(end[2] - z - dz) < 1e-8 else 0., grounded)
+                        velocity = vx, end[1] - y, vz
+
+                    if remaining <= 0:
+                        return outcome("budget")
+                    release_input |= jumping or any(directions)
+                    self._set_facing(0., yaw)
+                    await send_input(False, move_vector=directions, jump_pressed=jumping,
+                                     collision_motion=((end[0], end[1] + 1.62, end[2]), velocity))
+                    remaining -= 1
+                    submitted += int(bool(any(directions)))
+                    launched |= jumping
+                    await asyncio.sleep(.05)
+                return abandon("unknown", "edge_unavailable")
+            finally:
+                self._finish_jump()
+                if not completed:
+                    # Cancel or release without a coast from a stale shaft pose.
+                    use_ground_velocity = False
+
         async def cross_water(source, landing):
             nonlocal remaining, submitted, release_input, use_ground_velocity, water_runout, water_footing
             sx, sy, sz = source
@@ -9128,7 +9373,9 @@ class Movement:
                             continue
 
                         treads = None
-                        if graph.ladder_edge(anchor, route[0]) is True:
+                        if graph.ladder_platform_edge(anchor, route[0]) is True:
+                            transition = cross_ladder_platform
+                        elif graph.ladder_edge(anchor, route[0]) is True:
                             transition = climb_ladder if route[0][1] > anchor[1] else descend_ladder
                         elif is_stair_ascent(anchor, route[0]):
                             transition = cross_stair

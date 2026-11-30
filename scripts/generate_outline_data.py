@@ -46,9 +46,10 @@ _SOLID_FAMILIES = (
     "_planks", "_log", "_wood", "_hyphae", "_wool", "_concrete", "_concrete_powder",
     "_terracotta", "_stained_glass", "_ore",
 )
-_COLLISION_FAMILIES = ("_button", "_slab", "_fence", "_fence_gate", "_wall", "_stairs")
+_COLLISION_FAMILIES = ("_button", "_slab", "_fence", "_fence_gate", "_wall", "_stairs", "_trapdoor")
 _COLLISION_BLOCKS = frozenset({
-    "air", "anvil", "bed", "brewing_stand", "chipped_anvil", "damaged_anvil", "deprecated_anvil", "fence_gate", "straw_bed",
+    "air", "anvil", "bed", "brewing_stand", "chipped_anvil", "damaged_anvil", "deprecated_anvil", "fence_gate", "ladder",
+    "straw_bed", "trapdoor",
 })
 _COLLISION_COMPONENT = "minecraft:collision_box"
 _TRANSFORMATION = "minecraft:transformation"

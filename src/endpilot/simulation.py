@@ -23,6 +23,7 @@ _POSE_TOLERANCE = 0.00003
 _EPSILON = 1e-8
 _CAPTURE_WIDTH = 5
 _CAPTURE_HEIGHT = 7
+_COLLISION_ROUNDING = 0.000008
 _ORDINARY_SUPPORT = frozenset({
     "minecraft:stone", "minecraft:grass_block", "minecraft:cobblestone", "minecraft:stone_bricks",
     "minecraft:oak_planks", "minecraft:deepslate", "minecraft:smooth_stone_slab", "minecraft:oak_stairs",
@@ -160,6 +161,50 @@ def _feet_support(
     return contact
 
 
+def _collision_pose(terrain: _Terrain, feet: tuple[float, float, float]) -> tuple[float, float, float] | None:
+    body = terrain.body(feet)
+    boxes = terrain.boxes(body)
+    if boxes is None:
+        return None
+    for box, _ in boxes:
+        if not all(_overlap(body, box, axis) for axis in range(3)):
+            continue
+        for axis in range(3):
+            below = box[axis + 3] - body[axis]
+            above = body[axis + 3] - box[axis]
+            if 0 < below <= _POSE_TOLERANCE:
+                shift = below + _COLLISION_ROUNDING
+            elif 0 < above <= _POSE_TOLERANCE:
+                shift = -above - _COLLISION_ROUNDING
+            else:
+                continue
+            # A float32 correction can cross a contact face by less than a wire step.
+            feet = tuple(value + (shift if i == axis else 0.) for i, value in enumerate(feet))
+            body = terrain.body(feet)
+            break
+    boxes = terrain.boxes(body)
+    if boxes is None or any(all(_overlap(body, box, a) for a in range(3)) for box, _ in boxes):
+        return None
+    return feet
+
+
+def _clip_ladder_step(terrain: _Terrain, feet: tuple[float, float, float],
+                      delta: tuple[float, float, float]) -> tuple[float, float, float] | None:
+    feet = _collision_pose(terrain, feet)
+    if feet is None:
+        return None
+    body = terrain.body(feet)
+    boxes = terrain.boxes(body, delta)
+    if boxes is None:
+        return None
+    dx, dy, dz = delta
+    dy = _clip(body, boxes, 1, dy)
+    slide = _slide(_offset(body, 1, dy), boxes, dx, dz)
+    if slide is None:
+        return None
+    return feet[0] + slide[0], feet[1] + dy, feet[2] + slide[1]
+
+
 @dataclass(frozen=True, slots=True)
 class PlayerSimulationState:
     """A forkable dry movement snapshot from Bot.capture_simulation_state.
@@ -182,6 +227,23 @@ def _capture_simulation_pose(
     x, y, z = feet
     if not all(map(math.isfinite, feet)):
         return None
+    terrain = _capture_terrain(blocks, feet, body_size)
+    body = terrain.body(feet)
+    boxes = terrain.boxes(body)
+    if boxes is None:
+        return None
+    support = _feet_support(body, boxes, _POSE_TOLERANCE)
+    if support is None or support is False:
+        return None
+    feet = (x, support, z)
+    body = terrain.body(feet)
+    if any(all(_overlap(body, box, axis) for axis in range(3)) for box, _ in boxes):
+        return None
+    return PlayerSimulationState(feet, (0.0, 0.0, 0.0), True, yaw, terrain)
+
+
+def _capture_terrain(blocks: "Blocks", feet, body_size=(.60, 1.80), *, ladder=False) -> _Terrain:
+    x, y, z = feet
     ox, oy, oz = origin = (math.floor(x) - 2, math.floor(y + _POSE_TOLERANCE) - 2, math.floor(z) - 2)
     cells = []
     for cell in product(range(ox, ox + _CAPTURE_WIDTH), range(oy, oy + _CAPTURE_HEIGHT),
@@ -196,7 +258,7 @@ def _capture_simulation_pose(
             continue
         state = blocks._vanilla_state(primary.runtime_id)
         if (state is None or state.unsafe_support or state.unresolved_overhang
-                or not (state.unit_cube or state.name in _ORDINARY_SUPPORT)):
+                or not (ladder or state.unit_cube or state.name in _ORDINARY_SUPPORT)):
             cells.append(None)
             continue
         boxes = blocks.observed_block_collision_boxes(cell)
@@ -204,21 +266,11 @@ def _capture_simulation_pose(
             cells.append(None)
             continue
         world_boxes = tuple(tuple(value + cell[i % 3] for i, value in enumerate(box)) for box in boxes)
-        cells.append((world_boxes, state.name in _ORDINARY_SUPPORT))
+        ordinary = state.name in _ORDINARY_SUPPORT or (ladder and (
+            state.name.endswith("_planks") or state.ladder_facing in (2, 3, 4, 5)))
+        cells.append((world_boxes, ordinary))
     width, height = body_size
-    terrain = _Terrain(origin, max(_PLAYER_HALF_WIDTH, width / 2), max(1.8, height), tuple(cells))
-    body = terrain.body(feet)
-    boxes = terrain.boxes(body)
-    if boxes is None:
-        return None
-    support = _feet_support(body, boxes, _POSE_TOLERANCE)
-    if support is None or support is False:
-        return None
-    feet = (x, support, z)
-    body = terrain.body(feet)
-    if any(all(_overlap(body, box, axis) for axis in range(3)) for box, _ in boxes):
-        return None
-    return PlayerSimulationState(feet, (0.0, 0.0, 0.0), True, yaw, terrain)
+    return _Terrain(origin, max(_PLAYER_HALF_WIDTH, width / 2), max(1.8, height), tuple(cells))
 
 
 def simulate_player_step(

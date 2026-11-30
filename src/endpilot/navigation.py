@@ -13,7 +13,10 @@ import re
 from typing import Literal
 
 from .stair_motion import is_stair_ascent, stair_edge, tread_direct, tread_footing, tread_kind, tread_stance
-from .simulation import _JUMP_BOOST_PER_LEVEL, _JUMP_TAKEOFF_SPEED
+from .simulation import (
+    PlayerSimulationControls, PlayerSimulationState, _JUMP_BOOST_PER_LEVEL, _JUMP_TAKEOFF_SPEED,
+    _PLAYER_HALF_WIDTH, _capture_terrain, _collision_pose, _feet_support, simulate_player_step,
+)
 from .block_raycast import (
     BlockRaycastResult, OutlineObservation, _UNIT_BOX, _block_interaction_probe, _trace_blocks, _validate_distance,
     trace_mining_face,
@@ -934,6 +937,45 @@ def _ladder_descent_geometry(source: Cell, landing: Cell) -> _LadderDescent | No
     return _LadderDescent(source[0] - dx, source[2] - dz, dx, dz)
 
 
+@dataclass(frozen=True, slots=True)
+class _LadderPlatform:
+    lower: Cell
+    upper: Cell
+    ladder: _LadderDescent
+
+    @property
+    def hatch(self) -> Cell:
+        return self.ladder.at(0, self.upper[1] - 1)
+
+    @property
+    def exit_yaw(self) -> float:
+        x, _, z = self.hatch
+        return math.degrees(math.atan2(x - self.upper[0], self.upper[2] - z))
+
+
+def _ladder_platform_geometry(source: Cell, destination: Cell) -> _LadderPlatform | None:
+    lower, upper = (source, destination) if source[1] < destination[1] else (destination, source)
+    dx, dz = upper[0] - lower[0], upper[2] - lower[2]
+    if upper[1] - lower[1] < 2 or sorted((abs(dx), abs(dz))) != [1, _LADDER_APPROACH]:
+        return None
+    dx, dz = (dx if abs(dx) == _LADDER_APPROACH else 0), (dz if abs(dz) == _LADDER_APPROACH else 0)
+    return _LadderPlatform(lower, upper, _LadderDescent(lower[0] + dx, lower[2] + dz,
+                                                       dx // _LADDER_APPROACH, dz // _LADDER_APPROACH))
+
+
+def _ladder_platform_jump(model: PlayerSimulationState, landing: Cell, *, launch: bool) -> bool | None:
+    for frame in range(14):
+        model = simulate_player_step(model, PlayerSimulationControls(forward=.65, jump=launch and frame == 0))
+        if model is None:
+            return None
+        if model.on_ground:
+            if tuple(map(math.floor, model.feet_position)) == landing:
+                return True
+            if model.feet_position[1] < landing[1]:
+                return False
+    return False
+
+
 def _block_face_cells(position: Cell):
     x, y, z = position
     for dx, dz in _HORIZONTAL_STEPS:
@@ -1206,6 +1248,9 @@ class _StandingGraph:
              tread_origin: Point | None = None) -> bool | None:
         if not self._min_y <= destination[1] <= self._max_y or (bounded and not self._in_horizontal_bounds(destination)):
             return False
+        platform = self.ladder_platform_edge(source, destination)
+        if platform is not False:
+            return platform
         ladder = self.ladder_edge(source, destination, bounded=bounded)
         if ladder is True:
             return True
@@ -1364,6 +1409,78 @@ class _StandingGraph:
         if False in required:
             return False
         return True if all(required) else None
+
+    def ladder_platform_edge(self, source: Cell, destination: Cell) -> bool | None:
+        if not self.allow_ladder or not self.allow_vertical or self.ascent_jump_boost != 0:
+            return False
+        platform = _ladder_platform_geometry(source, destination)
+        if platform is None:
+            return False
+        ladder, (x, y, z) = platform.ladder, platform.hatch
+        low = platform.lower[1]
+        column = self._ladder_column(ladder.at(0, low), ladder.dx, ladder.dz, y)
+        hatch = self.blocks.observed_block(platform.hatch)
+        if column is False or hatch is not None and hatch.is_air is True:
+            return False
+        state = None if hatch is None else self.blocks._vanilla_state(hatch.runtime_id)
+        if state is None:
+            return None
+        if (not (state.name == "minecraft:trapdoor" or state.name.endswith("_trapdoor"))
+                or not state.collision_boxes or len(state.collision_boxes) != 1):
+            return False
+        panel, = state.collision_boxes
+        axis, sign = (0, ladder.dx) if ladder.dx else (2, ladder.dz)
+        if panel[1] != 0 or panel[4] != 1 or panel[axis + 3] - panel[axis] >= .5:
+            return False
+        required = [column, self.walk_stance(platform.lower), self.walk_stance(platform.upper),
+                    self._ladder_backing(ladder.at(0, low - 1)),
+                    self._ladder_backing(ladder.at(-1, low - 1)),
+                    self._ladder_backing((platform.upper[0], y, platform.upper[2])),
+                    self.blocks._stance_clearance(ladder.at(-1, low)),
+                    self.blocks._stance_clearance(ladder.at(-1, low + 1)),
+                    self.blocks._stance_air(self.blocks.observed_block(platform.hatch, layer=1))]
+        if False in required:
+            return False
+        if not all(required):
+            return None
+        face = panel[axis] if sign > 0 else panel[axis + 3]
+        corner = (x, y, z)
+        feet = [x + .5, float(y), z + .5]
+        feet[axis] = corner[axis] + face - sign * _PLAYER_HALF_WIDTH
+        feet = tuple(feet)
+        terrain = _capture_terrain(self.blocks, feet, ladder=True)
+        if (feet := _collision_pose(terrain, feet)) is None:
+            return None
+        body = terrain.body(feet)
+        boxes = terrain.boxes(body)
+        if _feet_support(body, boxes, .00003) != y:
+            return False
+        model = PlayerSimulationState(feet, (0., 0., 0.), True, platform.exit_yaw, terrain)
+        return _ladder_platform_jump(model, platform.upper, launch=True)
+
+    def _moves_toward(self, source: Cell, dx: int, dz: int, moves, up: Fraction, down: Fraction):
+        x, y, z = source
+        for dy, stride, cost in (*moves, *self._ladder_moves(source, dx, dz, up, down)):
+            yield (x + stride * dx, y + dy, z + stride * dz), stride, cost
+        if not self.allow_ladder or not self.allow_vertical or self.ascent_jump_boost != 0:
+            return
+        rx, rz = x + _LADDER_APPROACH * dx, z + _LADDER_APPROACH * dz
+        if self.blocks._ladder_rung((rx, y, rz), _HORIZONTAL_FACES[-dx, 0, -dz]) is True:
+            for rung_y in range(y, self._ladder_max_y):
+                if self.blocks._ladder_rung((rx, rung_y, rz), _HORIZONTAL_FACES[-dx, 0, -dz]) is False:
+                    break
+                top = rung_y + 2
+                for side in (-1, 1):
+                    yield (rx + dz * side, top, rz - dx * side), _LADDER_STRIDE, up * (top - y)
+        facing = _HORIZONTAL_FACES[dx, 0, dz]
+        for side in (-1, 1):
+            rx, rz = x + dz * side, z - dx * side
+            if self.blocks._ladder_rung((rx, y - 2, rz), facing) is not True:
+                continue
+            for rung_y in range(y - 2, self._ladder_min_y - 1, -1):
+                if self.blocks._ladder_rung((rx, rung_y, rz), facing) is False:
+                    break
+                yield (rx + _LADDER_APPROACH * dx, rung_y, rz + _LADDER_APPROACH * dz), _LADDER_STRIDE, down * (y - rung_y)
 
     def _ladder_deck_cell(self, cell: Cell) -> bool | None:
         x, y, z = cell
@@ -1882,12 +1999,16 @@ class _StandingGraph:
             cost_per_block = min(cost / stride for _, stride, cost in moves) if goal_xz is not None else 0
             if self.allow_ladder:
                 cost_per_block = min(cost_per_block, up / _LADDER_STRIDE, down / _LADDER_STRIDE)
-            moves_per_direction = len(moves) + int(water) + max(0, self._ladder_max_y - self._ladder_min_y)
+            moves_per_direction = len(moves) + int(water) + 3 * max(0, self._ladder_max_y - self._ladder_min_y + 1)
 
             def neighbor_moves(graph, cell, dx, dz, entering):
                 if entering:
-                    return ((0, 1, 2 * walk),) if dx and dz else entry_steps
-                return (*direction_moves(graph, cell, dx, dz), *graph._ladder_moves(cell, dx, dz, up, down))
+                    x, y, z = cell
+                    candidates = ((0, 1, 2 * walk),) if dx and dz else entry_steps
+                    for dy, stride, cost in candidates:
+                        yield (x + stride * dx, y + dy, z + stride * dz), stride, cost
+                else:
+                    yield from graph._moves_toward(cell, dx, dz, direction_moves(graph, cell, dx, dz), up, down)
 
             def lower_bound(cell):
                 if goal_xz is None:
@@ -1964,8 +2085,8 @@ class _StandingGraph:
                 can_handoff = (distance is not None and cell not in window_origins
                                and distance < min(proof_start_distance, proof_metric(origin)))
                 for i, (dx, dz) in enumerate(_ENTRY_STEPS if entering else _HORIZONTAL_STEPS):
-                    for j, (dy, stride, cost) in enumerate(neighbor_moves(graph, cell, dx, dz, entering)):
-                        neighbor = (x + stride * dx, y + dy, z + stride * dz)
+                    for j, (neighbor, stride, cost) in enumerate(neighbor_moves(graph, cell, dx, dz, entering)):
+                        dy = neighbor[1] - y
                         if dy == 1 and (cell, neighbor) in used_ascents:
                             continue
                         next_state = (neighbor, edits, origin) if using_states else neighbor
@@ -2074,14 +2195,14 @@ class _StandingGraph:
                     continue
                 if optimistic and not edits.opened and cell in confirmed:
                     continue
-                x, y, z = cell
+                y = cell[1]
                 distance = distance_to_goal(cell)
                 graph = self._with_edits(edits, support) if using_states else self
                 first = state == initial
                 entering = entry_edge is not None and first
                 for dx, dz in _ENTRY_STEPS if entering else _HORIZONTAL_STEPS:
-                    for dy, stride, _ in neighbor_moves(graph, cell, dx, dz, entering):
-                        neighbor = (x + dx * stride, y + dy, z + dz * stride)
+                    for neighbor, _, _ in neighbor_moves(graph, cell, dx, dz, entering):
+                        dy = neighbor[1] - y
                         if (dy == 1 and (cell, neighbor) in used_ascents
                                 or not graph._window_clips_edge(cell, neighbor, dx, dz)
                                 or walk_edge(graph, cell, neighbor, first=first) is not False):
