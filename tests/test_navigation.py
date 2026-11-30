@@ -5230,14 +5230,14 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         start_only = NavigationRules(search_radius=0, vertical_radius=0)
         interaction = BlockInteractionGoal(support)
         self.assertEqual(self.bot.plan_navigation(interaction, rules=start_only).status, "unknown")
-        self.assertEqual(self.bot.plan_navigation(goal, rules=start_only).status, "unreachable")
+        self.assertEqual(self.bot.plan_navigation(goal, rules=start_only).status, "range_limited")
 
         self.set_block(missing, self.AIR)
         hit, = self.bot.plan_navigation(interaction, rules=start_only).matches
         self.assertEqual(hit.face, 4)
-        self.assertEqual(self.bot.plan_navigation(goal, rules=start_only).status, "unreachable")
+        self.assertEqual(self.bot.plan_navigation(goal, rules=start_only).status, "range_limited")
         result = await self.bot.navigate(goal, rules=start_only)
-        self.assertEqual((result.status, result.frames, result.matches), ("unreachable", 0, ()))
+        self.assertEqual((result.status, result.frames, result.matches), ("range_limited", 0, ()))
 
         rules = NavigationRules(search_radius=2, vertical_radius=0)
         pose = self.bot.rotation
@@ -5268,12 +5268,12 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((result.status, result.frames, result.matches), (status, 0, ()))
 
         await expect_status("unknown")  # The ray would work if the destination were air.
-        self.assertEqual(self.bot.plan_navigation(too_far, rules=rules).status, "unreachable")
+        self.assertEqual(self.bot.plan_navigation(too_far, rules=rules).status, "range_limited")
         self.set_block(support, self.AIR)
         await expect_status("unreachable")  # No support even if the missing destination were air.
         self.set_block(support, self.STONE)
         self.set_block(missing, self.STONE)
-        await expect_status("unreachable")  # A known blocker screens the desired face.
+        await expect_status("range_limited")  # A known blocker screens the view from the start.
 
         self.set_block(destination, self.STONE)
         self.set_block(missing, self.AIR)
@@ -5291,7 +5291,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
         self.set_block(support, 0xFFFFFFFE)
         await expect_status("unknown")
-        self.assertEqual(self.bot.plan_navigation(too_far, rules=rules).status, "unreachable")
+        self.assertEqual(self.bot.plan_navigation(too_far, rules=rules).status, "range_limited")
         self.set_block(support, self.AIR)
         await expect_status("unreachable")
         self.assertEqual(self.bot.plan_navigation(goal, rules=NavigationRules(max_expansions=0)).status, "budget")
@@ -5346,9 +5346,12 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 hit = self.bot.raycast_block_towards(point)
                 self.assertEqual((hit.status, hit.position, hit.face), ("hit", support, face))
                 goal = BlockPlacementGoal(destination)
-                self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
+                self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "range_limited")
                 result = await self.bot.navigate(goal, rules=rules, ticks=0)
-                self.assertEqual((result.status, result.frames, result.matches), ("unreachable", 0, ()))
+                self.assertEqual((result.status, result.frames, result.matches), ("range_limited", 0, ()))
+                wider = self.bot.plan_navigation(goal, rules=NavigationRules(search_radius=1, vertical_radius=0))
+                self.assertEqual(wider.status, "found")
+                self.assertNotEqual(wider.endpoint, (0, 100, 0))
         self.assertEqual(self.stream.sent, [])
 
     async def test_placement_goal_rechecks_a_corrected_eye_after_movement(self):
@@ -5378,9 +5381,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.prepare_interaction_terrain(target, blocked=(wall,))
         goal = BlockInteractionGoal(target)
         start_only = NavigationRules(search_radius=0, vertical_radius=0)
-        self.assertEqual(self.bot.plan_navigation(goal, rules=start_only).status, "unreachable")
+        self.assertEqual(self.bot.plan_navigation(goal, rules=start_only).status, "range_limited")
         result = await self.bot.navigate(goal, rules=start_only)
-        self.assertEqual((result.status, result.frames), ("unreachable", 0))
+        self.assertEqual((result.status, result.frames), ("range_limited", 0))
         self.assertEqual(self.stream.sent, [])
 
         rules = NavigationRules(search_radius=2, vertical_radius=0)
@@ -5413,11 +5416,11 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
         # The west plane is exactly 1.5 away, and every supported sample is farther.
         out_of_range = BlockInteractionGoal(target, max_distance=1.5)
-        self.assertEqual(self.bot.plan_navigation(out_of_range, rules=rules).status, "unreachable")
+        self.assertEqual(self.bot.plan_navigation(out_of_range, rules=rules).status, "range_limited")
         either = AnyGoal((goal, FootGoal((0, 100, 0))))
         self.assertEqual(self.bot.plan_navigation(either, rules=rules).matches, ())
         self.set_block(missing, self.STONE)
-        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "range_limited")
         self.set_block(missing, self.AIR)
         self.set_block(target, 0xFFFFFFFE)
         self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unknown")
@@ -5525,9 +5528,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.set_block(target, 0xFFFFFFFE)
         goal = BlockInteractionGoal(target)
         rules = NavigationRules(search_radius=0, vertical_radius=0)
-        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "range_limited")
         result = await self.bot.navigate(goal, rules=rules)
-        self.assertEqual((result.status, result.frames), ("unreachable", 0))
+        self.assertEqual((result.status, result.frames), ("range_limited", 0))
 
         self.set_block(screen, self.AIR)
         self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unknown")
@@ -5557,11 +5560,11 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             result = await self.bot.navigate(goal, rules=rules)
             self.assertEqual((result.status, result.frames, result.matches), (status, 0, ()))
 
-        await expect_status("unreachable")
+        await expect_status("range_limited")
         self.set_block(slab, 0xE782783B)  # Upper smooth stone slab.
         center_ray = self.bot.raycast_block_towards((8.5, 101.5, 0.5), max_distance=8)
         self.assertEqual((center_ray.status, center_ray.position), ("hit", slab))
-        await expect_status("unreachable")
+        await expect_status("range_limited")
 
         self.set_block(screen, self.AIR)
         await expect_status("unknown")
@@ -5918,7 +5921,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
         goal = EntityVisibilityGoal(unique_id, aim_offset=(-1, 1.5, 0.25), max_distance=1.1)
         self.move_villager(runtime_id, x=3.5)
-        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "range_limited")
         b = self.binding
         self.observe_entity(b.MoveActorAbsolutePacket(move_data=b.MoveActorAbsoluteData(
             runtime_id=runtime_id, pos=b.Vec3(x=2.5, y=100, z=0.5),
@@ -5953,9 +5956,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.set_block(stone, self.STONE)
                 self.set_block(unresolved, 0xFFFFFFFE)
                 self.assertEqual(self.bot.raycast_block_towards((3.5, 101.5, 0.5)).status, "unknown")
-                self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
+                self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "range_limited")
                 result = await self.bot.navigate(goal, rules=rules)
-                self.assertEqual((result.status, result.frames), ("unreachable", 0))
+                self.assertEqual((result.status, result.frames), ("range_limited", 0))
         self.assertEqual(self.stream.sent, [])
 
     async def test_entity_visibility_ray_stops_at_the_aim_point(self):
@@ -5966,10 +5969,10 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         rules = NavigationRules(search_radius=0, vertical_radius=0)
         self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unknown")
         out_of_range = EntityVisibilityGoal(unique_id, aim_offset=(0, 1.5, 0), max_distance=2)
-        self.assertEqual(self.bot.plan_navigation(out_of_range, rules=rules).status, "unreachable")
+        self.assertEqual(self.bot.plan_navigation(out_of_range, rules=rules).status, "range_limited")
 
         self.set_block(missing, self.STONE)
-        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "range_limited")
         self.set_block(missing, self.AIR)
         beyond = (3, 101, 0)
         for runtime_id in (self.STONE, 1211861802):  # Stone and a confined, unresolved water outline.
@@ -5980,13 +5983,15 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.set_block(far, self.AIR)
         on_face = EntityVisibilityGoal(unique_id, aim_offset=(0.5, 1.5, 0), max_distance=5)
         self.assertEqual(self.bot.plan_navigation(on_face, rules=rules).status, "unreachable")
+        self.assertEqual(self.bot.plan_navigation(on_face, rules=NavigationRules(search_radius=1, vertical_radius=0)).status,
+                         "unreachable")
         self.assertEqual(self.stream.sent, [])
 
     async def test_entity_visibility_uses_an_inclusive_euclidean_range(self):
         self.prepare_visibility_terrain()
         unique_id, runtime_id = self.spawn_navigation_actor(x=3.5)
         rules = NavigationRules(search_radius=0, vertical_radius=0)
-        for distance, expected in ((5, "found"), (math.nextafter(5, 0), "unreachable")):
+        for distance, expected in ((5, "found"), (math.nextafter(5, 0), "range_limited")):
             goal = EntityVisibilityGoal(unique_id, aim_offset=(0, 5.52, 0), max_distance=distance)
             self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, expected)
         self.move_villager(runtime_id, x=0.5)
@@ -6101,7 +6106,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         start_only = NavigationRules(search_radius=0, vertical_radius=0)
         start = (0, 100, 0)
         self.assertEqual(self.bot.plan_navigation(EntityNearGoal(unique_id, 2.2), rules=rules).nodes, (start,))
-        self.assertEqual(self.bot.plan_navigation(goal, rules=start_only).status, "unreachable")
+        self.assertEqual(self.bot.plan_navigation(goal, rules=start_only).status, "range_limited")
 
         self.set_block(wall_top, 1211861802)  # Confined, unresolved water outline.
         self.assertEqual(self.bot.plan_navigation(goal, rules=start_only).status, "unknown")
@@ -7047,9 +7052,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, NavigationResult("reached", 0, plan.expanded, goal.position))
         self.assertEqual(self.stream.sent, [])
 
-        unreachable = await self.bot.navigate(FootGoal((3, 100, 0)), rules=NavigationRules(search_radius=0),
-                                              on_plan=plans.append)
-        self.assertEqual(unreachable.status, "unreachable")
+        limited = await self.bot.navigate(FootGoal((3, 100, 0)), rules=NavigationRules(search_radius=0),
+                                          on_plan=plans.append)
+        self.assertEqual(limited.status, "range_limited")
         self.assertEqual(plans, [plan])
 
     async def test_navigate_does_not_observe_a_moving_route_with_no_frames_left(self):

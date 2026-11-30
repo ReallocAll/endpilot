@@ -1962,8 +1962,9 @@ class Bot:
         )
 
     def plan_navigation(self, goal: NavigationGoal, *, rules: NavigationRules = NavigationRules()) -> NavigationPlan:
-        """Plan from the current feet block and observations without sending packets.
+        """Plan one search window from the current feet block without sending packets.
 
+        A partial plan ends at an observed waypoint for a later search.
         Conditional terrain edits use the allowed counts and observed survival hotbar resources.
         """
         if self._movement is None or self._blocks is None:
@@ -1976,9 +1977,11 @@ class Bot:
                        on_event: Callable[[NavigationEvent], None] | None = None) -> NavigationResult:
         """Plan from the actual start, then move while rechecking terrain and the goal.
 
-        The starting search bounds, expansion limit, frame budget and timeout
-        apply throughout the action. Reached means the latest stance satisfies
-        the goal. A later interaction has its own server response.
+        After settling at a partial plan's waypoint, advance the horizontal
+        search window. The starting vertical bounds, expansion limit, frame
+        budget and timeout apply throughout the action. Reached means the
+        latest stance satisfies the goal. A later interaction has its own
+        server response.
 
         With terrain edits enabled, navigation selects observed hotbar items as
         needed. It replans after an observed break or a placement confirmed by
@@ -1986,8 +1989,8 @@ class Bot:
 
         With a top-level EntityNearGoal, follow=True keeps the action active after arrival.
         It holds the movement lock and sends no inputs while the route remains
-        settled in range. It can replan for the same observed actor within the
-        original limits. At the deadline, reached requires a confirmed arrival
+        settled in range. It can replan for the same observed actor with the
+        remaining budget. At the deadline, reached requires a confirmed arrival
         and a current stance that still matches the goal.
 
         If supplied, on_plan runs synchronously each time this call adopts a
@@ -2154,16 +2157,20 @@ class Bot:
                 return "unreachable"
             goal = BlockPlacementGoal(edit.position)
             eye = movement.input_position
-            hit = _block_placement_probe(goal, blocks)(eye)
+            probe = _block_placement_probe(goal, blocks)
+            if probe is None:
+                return "unreachable"
+            hit = probe(eye)
             if hit.status != "hit":
                 return "unknown" if hit.status == "unknown" else "unreachable"
             assert hit.position is not None and hit.face is not None and hit.click_pos is not None
             await movement.look_at(tuple(cell + local for cell, local in zip(hit.position, hit.click_pos, strict=True)))
 
             def validate_click():
-                if not held() or movement.input_position != eye or _block_placement_probe(goal, blocks)(eye) != hit:
+                if not held() or movement.input_position != eye:
                     return False
-                return mark()
+                latest_probe = _block_placement_probe(goal, blocks)
+                return latest_probe is not None and latest_probe(eye) == hit and mark()
 
             result = await observe_placement(
                 self._containers, blocks, creative, hit.position, face=hit.face, click_pos=hit.click_pos,

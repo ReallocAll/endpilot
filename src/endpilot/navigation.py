@@ -454,6 +454,9 @@ class _GoalState:
         if isinstance(goal, (NearGoal, EntityNearGoal)) and self.point is not None:
             height, radius = Fraction(self.point[1]), Fraction(goal.radius)
             return low <= height + radius and height - radius <= high
+        if isinstance(goal, EntityVisibilityGoal) and self.point is not None and low == high:
+            head_y = Fraction(low + _STANDING_HEAD_HEIGHT)
+            return abs(Fraction(self.point[1]) - head_y) <= Fraction(goal.max_distance)
         if isinstance(goal, (AnyGoal, AllGoal)):
             return (any if isinstance(goal, AnyGoal) else all)(child.permits_height(low, high) for child in self.children)
         return True
@@ -481,6 +484,8 @@ class _GoalState:
             return min(sum((a - b) ** 2 for a, b in zip(cell, target, strict=True))
                        for target in _block_face_cells(goal.position))
         if isinstance(goal, (FootGoal, BlockInteractionGoal, BlockPlacementGoal)):
+            if isinstance(goal, BlockPlacementGoal) and self.interaction_probe is None:
+                return None
             target = goal.destination if isinstance(goal, BlockPlacementGoal) else goal.position
             return sum((a - b) ** 2 for a, b in zip(cell, target, strict=True))
         return None
@@ -530,7 +535,10 @@ class _GoalState:
                 x, y, z = eye
                 head = (x, y - 1.62 + _STANDING_HEAD_HEIGHT, z)
             return self.visibility_probe(head, None if edited_blocks is None else edited_blocks._outline_at), ()
-        if self.interaction_probe is not None:
+        if isinstance(goal, (BlockInteractionGoal, BlockPlacementGoal)):
+            probe = self.interaction_probe if edited_blocks is None else _interaction_probe(goal, edited_blocks)
+            if probe is None:
+                return False, ()
             x, y, z = cell
             if isinstance(goal, BlockPlacementGoal) and goal.destination in (cell, (x, y + 1, z)):
                 return False, ()
@@ -538,7 +546,6 @@ class _GoalState:
                       if isinstance(goal, BlockInteractionGoal) and interaction_stance is not None else True)
             if stance is False:
                 return False, ()
-            probe = self.interaction_probe if edited_blocks is None else _interaction_probe(goal, edited_blocks)
             hit = probe(eye if eye is not None else (x + 0.5, y + 1.62, z + 0.5))
             if hit.status == "hit":
                 if stance is None:
@@ -563,13 +570,13 @@ class _GoalState:
         return (None if any(value is None for value, _ in values) else False), ()
 
 
-def _block_placement_probe(goal: BlockPlacementGoal, blocks) -> Callable[[Point], BlockRaycastResult]:
+def _block_placement_probe(goal: BlockPlacementGoal, blocks) -> Callable[[Point], BlockRaycastResult] | None:
     dimension = blocks.dimension_id
     miss = BlockRaycastResult("miss", dimension)
     unknown = BlockRaycastResult("unknown", dimension)
     layers = tuple(blocks.observed_block(goal.destination, layer=layer) for layer in (0, 1))
     if any(block is not None and block.is_air is False for block in layers):
-        return lambda _eye: miss
+        return None
     destination_known = all(block is not None and block.is_air is True for block in layers)
 
     candidates = []
@@ -592,6 +599,9 @@ def _block_placement_probe(goal: BlockPlacementGoal, blocks) -> Callable[[Point]
         probe = _block_interaction_probe(support, dimension_id=dimension, max_distance=goal.max_distance,
                                          outline_at=outline_at, required_face=face)
         candidates.append((confirmed, probe))
+
+    if not candidates:
+        return None
 
     def trace(eye):
         unresolved = False
@@ -633,7 +643,7 @@ def _block_exists(blocks, position: Cell) -> bool | None:
     return None if block is None or block.is_air is None else not block.is_air
 
 
-def _interaction_probe(goal: BlockInteractionGoal | BlockPlacementGoal, blocks) -> Callable[[Point], BlockRaycastResult]:
+def _interaction_probe(goal: BlockInteractionGoal | BlockPlacementGoal, blocks) -> Callable[[Point], BlockRaycastResult] | None:
     if isinstance(goal, BlockPlacementGoal):
         return _block_placement_probe(goal, blocks)
     return _block_interaction_probe(goal.position, dimension_id=blocks.dimension_id,
@@ -861,6 +871,12 @@ class _StandingGraph:
         foot = goal.required_foot()
         if foot is not None and self.walk_stance(foot) is False:
             return None
+        if isinstance(goal.goal, EntityVisibilityGoal) and goal.point is not None:
+            cell = tuple(map(math.floor, goal.point))
+            outline, _ = self.blocks._outline_at(cell)
+            # A ray from another standing position must hit a full cube that contains its aim point.
+            if outline == _UNIT_BOX and self.blocks._stance_clearance(cell) is False:
+                return None
         if goal.children:
             metrics = tuple(metric for child in goal.children if (metric := self._window_metric(child)) is not None)
             if not metrics:
@@ -1149,7 +1165,10 @@ class _StandingGraph:
             blocks = self._with_edits(edits, support).blocks
         if place:
             assert support is not None
-            hit = _block_placement_probe(BlockPlacementGoal(floor), blocks)(eye)
+            probe = _block_placement_probe(BlockPlacementGoal(floor), blocks)
+            if probe is None:
+                return None
+            hit = probe(eye)
             if hit.status == "miss":
                 return None
             confirmed &= hit.status == "hit"
@@ -1234,10 +1253,9 @@ class _StandingGraph:
         if can_edit:
             searches.append((False, self.allow_water, True))
         searches.append((True, self.allow_water, can_edit))
-        distance_to_goal = None if window_origins is None else self._window_metric(goal)
-        progress_limit = None if distance_to_goal is None else min(distance_to_goal(self.origin), distance_to_goal(start))
+        distance_to_goal = None
         partial = None
-        clipped = unresolved_exit = False
+        clipped = unresolved_exit = foot_unmatched = False
         confirmed = frozenset()
         # Dry routes take priority over observed water routes. Both take priority
         # over editing the terrain or depending on missing information.
@@ -1282,7 +1300,8 @@ class _StandingGraph:
                     return NavigationPlan(*args, "budget", expanded=expanded)
                 if edits == _NO_EDITS and cell == required_foot and matches is False:
                     # A different search window cannot give a conjunction a different required stance.
-                    progress_limit = partial = None
+                    foot_unmatched = True
+                    partial = None
                     clipped = unresolved_exit = False
                 if optimistic and matches is not False:
                     return NavigationPlan(*args, "unknown", expanded=expanded)
@@ -1335,8 +1354,14 @@ class _StandingGraph:
                         previous[next_state] = state
                         ranks[next_state] = next_rank
                         heappush(queue, (candidate + lower_bound(neighbor), next_rank, next_state))
-            if progress_limit is None or partial is not None or (allow_edits and not optimistic):
+            if window_origins is None or foot_unmatched or partial is not None or (allow_edits and not optimistic):
                 continue
+            if expired is not None and expired():
+                return NavigationPlan(*args, "budget", expanded=expanded)
+            distance_to_goal = distance_to_goal or self._window_metric(goal)
+            if distance_to_goal is None:
+                continue
+            progress_limit = min(distance_to_goal(self.origin), distance_to_goal(start))
             # A bounded search may stop at an otherwise usable edge. Check its
             # observed geometry without adding the edge to the route.
             best = None
