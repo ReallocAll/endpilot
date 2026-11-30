@@ -477,6 +477,8 @@ The standing route uses observed support and clearance. At an edge, the
 bot's actual footprint can overlap support from a neighboring block.
 Navigation checks the support at the current feet height and the space
 around the body, then checks a path from that pose to a supported stance.
+An ordinary short jump or one-block descent can use an off-center start
+when navigation verifies support, the swept path, and the landing.
 
 Navigation can walk over connected stair treads and supported slab
 landings. It checks the swept footprint as the surface height changes and
@@ -564,16 +566,24 @@ The crossing requires grounded server corrections at slab height and then bank
 height, each matched to a submitted input. The bot releases movement input and
 settles on the far bank before resuming ordinary walking.
 
-`NavigationRules(allow_swimming=True)` permits straight crossings of verified
-source-water pools on protocol 2225. The pool must be four to six water columns
-long in the direction of travel, seven blocks wide, and three blocks deep.
-It needs a stone bottom and sides, level stone banks, clear space above the
-water, and a five-block dry runout on the far bank. The SDK checks for source
-water in the primary layer and air in the extra layer.
-Set `search_radius` to include that runout. Fully observed dry routes take
-priority. On five- and six-column crossings, the bot begins rising after a
-server correction confirms its swimming position near the far bank. On six
-columns it sends a level swimming input from that correction before rising.
-Dry walking resumes after a server correction confirms landing and newer
-swimming metadata confirms the bot has left swimming. The bot settles on the
-bank before taking another step.
+Set `NavigationRules(allow_swimming=True)` to let `Bot.navigate()` consider
+straight source-water crossings on protocol 2225. Swimming is off by
+default. The planner compares verified dry and permitted water routes in
+the same search. A crossing costs the configured walking cost times the
+horizontal distance between its endpoints. Block edits and passage openings
+still require their own authorization.
+
+Navigation checks for source water in the primary layer and air in the
+extra layer along the crossing. It also checks body clearance, the shape
+of the submerged approach, dry support on both banks, and room to land
+and stop.
+A low ceiling or a short bank can be usable when those checks pass. Some
+routes approach the dry bank over a gradual submerged rise. Set
+`search_radius` to include the landing and any dry ground needed to stop.
+
+Before entering, `navigate()` checks the observed air supply, movement
+state, and remaining frame and time budgets. It uses swimming and position
+observations to guide the exit and resumes walking once dry footing is
+verified. If a crossing fails its checks, navigation can use a verified
+dry detour. Missing observations can yield `unknown` and insufficient
+budget can yield `budget`.
