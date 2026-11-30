@@ -4996,6 +4996,76 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.jump_input()), 1)
         self.assertTrue(all(self.up not in frame.input_data for frame in self.stream.sent[12:]))
 
+    async def test_gap_settles_on_the_far_bank_without_replacing_the_last_position_observation(self):
+        goal = self.prepare_gap()
+        observation = self.bot.position_observation
+        transitions = []
+
+        def record_transition(event):
+            if event.kind == "transition_completed":
+                transitions.append((len(self.stream.sent), self.bot.movement_state))
+
+        result = await self.bot.navigate(goal, rules=NavigationRules(2, 0), ticks=32, on_event=record_transition)
+
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        (frame_count, landed), = transitions
+        self.assertEqual(frame_count, 25)
+        self.assertGreater(landed.feet_position[0], 2.30)
+        self.assertEqual(landed.velocity, (0.0, 0.0, 0.0))
+        self.assertIs(self.bot.position_observation, observation)
+        self.assertIs(self.bot.position, observation.position)
+
+    async def test_gap_last_silent_settle_frame_cannot_ignore_a_correction(self):
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        for stale, status in ((False, "unreachable"), (True, "budget")):
+            with self.subTest(stale=stale):
+                self.set_position(0.5, 0.5, teleport=True, on_ground=True)
+                goal = self.prepare_gap()
+                corrections = self.bot.movement_state.correction_count
+                observation = self.bot.position_observation
+                launch = None
+
+                def report_correction():
+                    nonlocal launch
+                    frame = self.stream.sent[-1]
+                    tick = int(frame.client_tick)
+                    if flags.START_JUMPING in frame.input_data:
+                        launch = tick
+                    if launch is not None and tick == launch + 24:
+                        self.correct_position(1.98, 101.62, 0.5, on_ground=True, tick=0 if stale else tick)
+
+                self.stream.on_send = report_correction
+                result = await self.bot.navigate(goal, rules=NavigationRules(2, 0), ticks=33)
+
+                self.assertEqual((result.status, result.frames, result.stand_position), (status, 12, None))
+                self.assertEqual(self.bot.movement_state.correction_count, corrections + 1)
+                if stale:
+                    self.assertIs(self.bot.position_observation, observation)
+                else:
+                    self.assertIsNot(self.bot.position_observation, observation)
+
+    async def test_gap_silent_landing_requires_no_external_motion_of_the_local_player(self):
+        b = self.binding
+        for actor, impulse, status in ((1, -0.20, "budget"), (2, -0.20, "reached"), (1, 0.0, "reached")):
+            with self.subTest(actor=actor, impulse=impulse):
+                self.set_position(0.5, 0.5, teleport=True, on_ground=True)
+                goal = self.prepare_gap()
+                observation = self.bot.position_observation
+                report = self.stream.protocol.encode(b.SetActorMotionPacket(
+                    runtime_id=actor, motion=b.Vec3(x=impulse), tick=5000,
+                ))
+
+                def report_impulse():
+                    if b.PlayerAuthInputPacket.InputData.START_JUMPING in self.stream.sent[-1].input_data:
+                        self.stream.observe(report)
+
+                self.stream.on_send = report_impulse
+                result = await self.bot.navigate(goal, rules=NavigationRules(2, 0), ticks=33)
+
+                self.assertEqual(result.status, status)
+                self.assertEqual(result.stand_position, goal.position if status == "reached" else None)
+                self.assertIs(self.bot.position_observation, observation)
+
     async def test_gap_repeated_grounding_at_the_same_pose_preserves_braking_progress(self):
         goal = self.prepare_gap()
         rules = NavigationRules(search_radius=2, vertical_radius=0)
@@ -5037,8 +5107,16 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
         self.stream.send = rotate_after_launch
         result = await self.bot.navigate(goal, rules=rules, ticks=21)
-        for frame in self.moving_input():
-            self.assertAlmostEqual(frame.pos_delta.x, 0.09, places=5)
+        forward, neutral = self.stream.sent[:12], self.stream.sent[12:]
+        self.assertEqual([int(frame.client_tick) for frame in forward], list(range(launch, launch + 12)))
+        for frame in forward:
+            self.assertEqual((frame.move.x, frame.move.y), (0.0, 1.0))
+            self.assertGreater(frame.pos_delta.x, 0.0)
+            self.assertAlmostEqual(frame.pos_delta.z, 0.0, places=5)
+        self.assertGreater(neutral[0].pos_delta.x, 0.0)
+        for frame in neutral:
+            self.assertEqual((frame.move.x, frame.move.y), (0.0, 0.0))
+            self.assertGreaterEqual(frame.pos_delta.x, 0.0)
             self.assertAlmostEqual(frame.pos_delta.z, 0.0, places=5)
         self.assertEqual((result.status, result.frames, result.stand_position), ("reached", 12, goal.position))
 

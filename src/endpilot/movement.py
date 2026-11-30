@@ -5738,13 +5738,17 @@ class Movement:
             yaw = math.atan2(-dx, dz)
             heading = math.degrees(yaw)
             eye_y = sy + 1.62
-            wire_eye_y = float(self.packets.protocol.binding.Vec3(y=eye_y).y)
+            protocol = self.packets.protocol
+            wire_eye_y = float(protocol.binding.Vec3(y=eye_y).y)
             wire_height_step = math.ldexp(1.0, math.frexp(wire_eye_y)[1] - 24)
             entry_tick = self._tick
             jump_tick = None
             forward_frames = settled_frames = 0
             settled_at = None
             before_alignment = None
+            launch_observation = descent_floor = None
+            silent_contact = False
+            silent_settled_frames = 0
             landing_columns = frozenset({(lx, lz)})
 
             def in_corridor(x, z):
@@ -5757,97 +5761,145 @@ class Movement:
                 return (position is not None and abs(position[1] - eye_y) <= 0.05
                         and self._foot_cell(position) == landing and in_corridor(position[0], position[2]))
 
-            while True:
-                result = interrupted()
-                if result is not None:
-                    return result
-                if self._teleport_pending is not None and self._tick > entry_tick:
-                    use_ground_velocity = True
-                    return "position_changed"
-                status = stance_failure(graph.edge(source, landing), self._standard_ground_motion(blocks))
-                if status is not None:
-                    return abandon(status, "edge_unavailable")
-                x, y, z = self._input_position
-                from_center_x, from_center_z = x - sx - 0.5, z - sz - 0.5
-                if jump_tick is None:
-                    if (remaining < _GAP_MIN_TICKS
-                            or (deadline is not None and loop.time() + _GAP_MIN_TICKS * 0.05 > deadline)):
-                        return outcome("budget")
-                    if (self._foot_cell(self._input_position) != source or not self._at_standing_height(sy)
-                            or self._observed_ground is False):
-                        return abandon("unreachable", "position_changed")
-                    self._set_facing(self._rotation[0], heading)
-                    still = (math.hypot(from_center_x, from_center_z) <= 0.05
-                             and max(abs(self._velocity[0]), abs(self._velocity[2])) < _REST_SPEED)
-                    if not still or self._teleport_pending is not None or self._jump_was_pressed:
-                        directions = (0.0, 0.0) if self._teleport_pending is not None or self._jump_was_pressed else (
-                            self._ground_target_directions(-from_center_x, -from_center_z, yaw)
+            def observe_impulse(raw):
+                nonlocal launch_observation
+                if launch_observation is None or raw.packet_id != protocol.binding.SetActorMotionPacket.ID:
+                    return
+                report = protocol.decode(raw)
+                if int(report.runtime_id) == self.player_id and any((report.motion.x, report.motion.y, report.motion.z)):
+                    launch_observation = None
+
+            with ExitStack() as subscriptions:
+                while True:
+                    result = interrupted()
+                    if result is not None:
+                        return result
+                    if self._teleport_pending is not None and self._tick > entry_tick:
+                        use_ground_velocity = True
+                        return "position_changed"
+                    status = stance_failure(graph.edge(source, landing), self._standard_ground_motion(blocks))
+                    if status is not None:
+                        return abandon(status, "edge_unavailable")
+                    x, y, z = self._input_position
+                    from_center_x, from_center_z = x - sx - 0.5, z - sz - 0.5
+                    if jump_tick is None:
+                        if (remaining < _GAP_MIN_TICKS
+                                or (deadline is not None and loop.time() + _GAP_MIN_TICKS * 0.05 > deadline)):
+                            return outcome("budget")
+                        if (self._foot_cell(self._input_position) != source or not self._at_standing_height(sy)
+                                or self._observed_ground is False):
+                            return abandon("unreachable", "position_changed")
+                        self._set_facing(self._rotation[0], heading)
+                        still = (math.hypot(from_center_x, from_center_z) <= 0.05
+                                 and max(abs(self._velocity[0]), abs(self._velocity[2])) < _REST_SPEED)
+                        if not still or self._teleport_pending is not None or self._jump_was_pressed:
+                            directions = (0.0, 0.0) if self._teleport_pending is not None or self._jump_was_pressed else (
+                                self._ground_target_directions(-from_center_x, -from_center_z, yaw)
+                            )
+                            if directions is None:
+                                return abandon("unreachable", "edge_unavailable")
+                            if any(directions) or self._velocity[0] or self._velocity[2]:
+                                before_alignment = self.position
+                            await send_input(False, move_vector=directions)
+                            remaining -= 1
+                            moving = max(map(abs, directions)) > 0.01
+                            submitted += int(moving)
+                            release_input |= moving
+                            await asyncio.sleep(0.05)
+                            continue
+                        # A predicted alignment can settle before BDS corrects the player.
+                        observed = self.position
+                        if observed is None or observed is before_alignment:
+                            return abandon("unknown", "edge_unavailable")
+                        if (abs(observed[1] - eye_y) > 0.05
+                                or math.hypot(observed[0] - sx - 0.5, observed[2] - sz - 0.5) > 0.05):
+                            return abandon("unknown", "position_changed")
+                        # Vanilla can report the adjacent float32 value for the stone surface.
+                        if y != observed[1] or (self._ground_correction_tick is None
+                                               and abs(y - wire_eye_y) > wire_height_step):
+                            return abandon("unknown", "edge_unavailable")
+                        if (self._observed_ground is True and self._input_position == observed
+                                and horizontal_speed() == 0.0):
+                            launch_observation = self.position_observation
+                            launch_generation = self._pose_generation
+                            launch_corrections = self._correction_count
+                            launch_pose = self._ordinary_prediction_pose()
+                            if launch_pose is not None:
+                                subscriptions.callback(self.packets.subscribe_raw(observe_impulse))
+                        jump_tick = await send_input(
+                            False, jump_pressed=True, landing_target=(sy, landing_columns), move_vector=(0.0, 1.0),
                         )
-                        if directions is None:
-                            return abandon("unreachable", "edge_unavailable")
-                        if any(directions) or self._velocity[0] or self._velocity[2]:
-                            before_alignment = self.position
-                        await send_input(False, move_vector=directions)
+                        use_ground_velocity = True
+                        release_input = True
+                        forward_frames = 1
                         remaining -= 1
-                        moving = max(map(abs, directions)) > 0.01
-                        submitted += int(moving)
-                        release_input |= moving
+                        submitted += 1
                         await asyncio.sleep(0.05)
                         continue
-                    # A predicted alignment can settle before BDS corrects the player.
-                    observed = self.position
-                    if observed is None or observed is before_alignment:
-                        return abandon("unknown", "edge_unavailable")
-                    if (abs(observed[1] - eye_y) > 0.05
-                            or math.hypot(observed[0] - sx - 0.5, observed[2] - sz - 0.5) > 0.05):
-                        return abandon("unknown", "position_changed")
-                    # Vanilla can report the adjacent float32 value for the stone surface.
-                    if y != observed[1] or (self._ground_correction_tick is None
-                                           and abs(y - wire_eye_y) > wire_height_step):
-                        return abandon("unknown", "edge_unavailable")
-                    jump_tick = await send_input(
-                        True, jump_pressed=True, landing_target=(sy, landing_columns),
-                    )
-                    use_ground_velocity = False
-                    release_input = True
-                    forward_frames = 1
-                    remaining -= 1
-                    submitted += 1
-                    await asyncio.sleep(0.05)
-                    continue
 
-                if not in_corridor(x, z) or not eye_y - 0.05 <= y <= eye_y + 1.30:
-                    return abandon("unreachable", "position_changed")
-
-                grounding = self._server_grounding
-                if grounding is not None and grounding[1] and jump_tick + _GAP_FORWARD_FRAMES <= grounding[0] < self._tick:
-                    if not on_landing(grounding[2]):
+                    if not in_corridor(x, z) or not eye_y - 0.05 <= y <= eye_y + 1.30:
                         return abandon("unreachable", "position_changed")
-                    if self._observed_ground is True and on_landing(self.position) and self._input_position == self.position:
-                        if self.position != settled_at:
-                            settled_at, settled_frames = self.position, 0
-                        if settled_frames >= _GAP_SETTLE_FRAMES:
-                            release_input = False
-                            use_ground_velocity = True
-                            return None
+
+                    grounding = self._server_grounding
+                    if grounding is not None and grounding[1] and jump_tick + _GAP_FORWARD_FRAMES <= grounding[0] < self._tick:
+                        if not on_landing(grounding[2]):
+                            return abandon("unreachable", "position_changed")
+                        if self._observed_ground is True and on_landing(self.position) and self._input_position == self.position:
+                            if self.position != settled_at:
+                                settled_at, settled_frames = self.position, 0
+                            if settled_frames >= _GAP_SETTLE_FRAMES:
+                                release_input = False
+                                use_ground_velocity = True
+                                return None
+                        else:
+                            settled_at, settled_frames = None, 0
                     else:
                         settled_at, settled_frames = None, 0
-                else:
-                    settled_at, settled_frames = None, 0
 
-                if remaining <= 0:
-                    return outcome("budget")
-                forward = forward_frames < _GAP_FORWARD_FRAMES
-                if forward:
-                    self._set_facing(self._rotation[0], heading)
-                await send_input(forward)
-                remaining -= 1
-                if forward:
-                    forward_frames += 1
-                    submitted += 1
-                elif settled_at is not None:
-                    settled_frames += 1
-                await asyncio.sleep(0.05)
+                    if launch_observation is not None and (
+                        self.position_observation is not launch_observation
+                        or self._correction_count != launch_corrections
+                        or self._pose_generation != launch_generation
+                        or self._observed_ground is not True
+                        or launch_pose is None or self._ordinary_prediction_pose() != launch_pose
+                    ):
+                        launch_observation = None
+
+                    if launch_observation is not None and descent_floor is not None and self._jump_floor_y is None:
+                        # The model clamps to the takeoff height even over the gap. The descending
+                        # frame must have reached the far support before the clamp counts as contact.
+                        along = (x - lx - 0.5) * dx + (z - lz - 0.5) * dz
+                        silent_contact = (y == descent_floor and along > -0.5 - _PLAYER_HALF_WIDTH
+                                          and landing in _walking_footprint(sy, x, z))
+                    silent_resting = (launch_observation is not None and silent_contact and self._jump_floor_y is None
+                                      and horizontal_speed() < _REST_SPEED and _walking_footprint(sy, x, z) == {landing})
+                    if silent_resting:
+                        if silent_settled_frames >= _GAP_SETTLE_FRAMES:
+                            if self._pending_landing is not None and self._pending_landing[0] == jump_tick:
+                                self._pending_landing = None
+                            release_input = False
+                            return None
+                    else:
+                        silent_settled_frames = 0
+
+                    if remaining <= 0:
+                        return outcome("budget")
+                    forward = forward_frames < _GAP_FORWARD_FRAMES
+                    if forward:
+                        self._set_facing(self._rotation[0], heading)
+                    floor = self._jump_floor_y
+                    descent_floor = (floor if launch_observation is not None and floor is not None and y > floor
+                                     and self._jump_start_tick == jump_tick and self._jump_velocity < 0 else None)
+                    await send_input(False, move_vector=(0.0, float(forward)))
+                    remaining -= 1
+                    if forward:
+                        forward_frames += 1
+                        submitted += 1
+                    elif settled_at is not None:
+                        settled_frames += 1
+                    if not forward and silent_resting:
+                        silent_settled_frames += 1
+                    await asyncio.sleep(0.05)
 
         # A held sneak release must still be sent after the action deadline.
         async with release_on_exit(sneak_changed=True):
