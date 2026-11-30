@@ -815,11 +815,34 @@ class _StandingGraph:
             return False
         return True if all(required) else None
 
+    def _straighten_flat_dogleg(
+        self, nodes: tuple[Cell, ...], dry: Callable[[Cell], bool],
+        expired: Callable[[], bool] | None,
+    ) -> tuple[Cell, ...]:
+        for i, (a, b, c, d, e) in enumerate(zip(nodes, nodes[1:], nodes[2:], nodes[3:], nodes[4:])):
+            if expired is not None and expired():
+                break
+            if not a[1] == b[1] == c[1] == d[1] == e[1]:
+                continue
+            first = (b[0] - a[0], b[2] - a[2])
+            second = (c[0] - b[0], c[2] - b[2])
+            if (sum(map(abs, first)) != 1 or sum(map(abs, second)) != 1
+                    or first[0] * second[0] + first[1] * second[1]
+                    or first != (d[0] - c[0], d[2] - c[2]) or second != (e[0] - d[0], e[2] - d[2])):
+                continue
+            # XYXY and XXYY have the same four walk edges, but the latter can cruise.
+            elbow = (b[0] + first[0], b[1], b[2] + first[1])
+            if (self.in_bounds(elbow) and all(map(dry, (a, b, c, d, e, elbow)))
+                    and self.edge(b, elbow) is True and self.edge(elbow, d) is True):
+                return nodes[:i + 2] + (elbow,) + nodes[i + 3:]
+        return nodes
+
     def plan(self, start: Cell, goal: _GoalState, *, limit: int | None,
              used_ascents: set[tuple[Cell, Cell]] | frozenset[tuple[Cell, Cell]] = frozenset(),
              expired: Callable[[], bool] | None = None,
              start_eye: Point | None = None,
              start_visibility_standing: Callable[[], bool] | None = None,
+             dry_flat_stance: Callable[[Cell], bool] | None = None,
              ) -> NavigationPlan:
         expanded = 0
         args = goal.goal, self.rules, self.blocks.dimension_id, start
@@ -903,7 +926,10 @@ class _StandingGraph:
                     while cell is not None:
                         path.append(cell)
                         cell = previous[cell]
-                    return NavigationPlan(*args, "found", tuple(reversed(path)), faces, rank.cost, expanded)
+                    nodes = tuple(reversed(path))
+                    if isinstance(goal.goal, FootGoal) and dry_flat_stance is not None and len(nodes) >= 5:
+                        nodes = self._straighten_flat_dogleg(nodes, dry_flat_stance, expired)
+                    return NavigationPlan(*args, "found", nodes, faces, rank.cost, expanded)
                 x, y, z = cell
                 for i, (dx, dz) in enumerate(_HORIZONTAL_STEPS):
                     for j, (dy, stride, cost) in enumerate(moves):

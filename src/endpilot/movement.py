@@ -298,6 +298,21 @@ class ForwardInput:
             raise ValueError("forward input requires a finite yaw and a finite nonnegative distance")
 
 
+def _dry_cruise_stance(blocks, cell):
+    x, y, z = cell
+    floor = (x, y - 1, z)
+    block = blocks.observed_block(floor)
+    state = None if block is None else blocks._vanilla_state(block.runtime_id)
+    feet = blocks.observed_block(cell)
+    cover = None if feet is None else blocks._vanilla_state(feet.runtime_id)
+    # These full-height surfaces use the calibrated ordinary ground friction.
+    return (state is not None and state.name in _DRY_CRUISE_FLOORS
+            and state.unit_cube and not state.unsafe_support
+            and blocks._stance_air(blocks.observed_block(floor, layer=1)) is True
+            and blocks._flat_stance(cell, allow_vegetation=(
+                cover is not None and cover.name in ("minecraft:fern", "minecraft:short_grass"))) is True)
+
+
 @dataclass(frozen=True, slots=True)
 class MovementState:
     """Predicted feet position and velocity in blocks per client tick.
@@ -3204,7 +3219,8 @@ class Movement:
                                grass_path_walking=grass_path_walking, carpet_walking=carpets)
         current_goal = self._navigation_goal(blocks, goal, visibility_budget=_VisibilityScanBudget(rules.max_expansions))
         return graph.plan(start, current_goal, limit=rules.max_expansions,
-                          start_visibility_standing=self._navigation_visibility_standing)
+                          start_visibility_standing=self._navigation_visibility_standing,
+                          dry_flat_stance=partial(_dry_cruise_stance, blocks) if calibrated else None)
 
     async def navigate(self, blocks, goal: NavigationGoal, rules: NavigationRules, *,
                        ticks: int, timeout: float, follow: bool = False,
@@ -3479,19 +3495,7 @@ class Movement:
         def reached_cell(cell, x, z):
             return at_center(cell, x, z) and (not use_ground_velocity or horizontal_speed() < _REST_SPEED)
 
-        def dry_cruise_stance(cell):
-            x, y, z = cell
-            floor = (x, y - 1, z)
-            block = blocks.observed_block(floor)
-            state = None if block is None else blocks._vanilla_state(block.runtime_id)
-            feet = blocks.observed_block(cell)
-            cover = None if feet is None else blocks._vanilla_state(feet.runtime_id)
-            # These full-height surfaces use the calibrated ordinary ground friction.
-            return (state is not None and state.name in _DRY_CRUISE_FLOORS
-                    and state.unit_cube and not state.unsafe_support
-                    and blocks._stance_air(blocks.observed_block(floor, layer=1)) is True
-                    and blocks._flat_stance(cell, allow_vegetation=(
-                        cover is not None and cover.name in ("minecraft:fern", "minecraft:short_grass"))) is True)
+        dry_cruise_stance = partial(_dry_cruise_stance, blocks)
 
         def lowered_path_plane(y, eye_y):
             return grass_path_walking is not None and abs(eye_y - (y + 1.62 - 1 / 16)) <= .001
@@ -5260,7 +5264,8 @@ class Movement:
                             start_eye = (x, y, z) if reached_cell(current, x, z) else None
                             plan = graph.plan(current, current_goal, limit=limit, used_ascents=used_ascents,
                                               expired=None if legacy else expired, start_eye=start_eye,
-                                              start_visibility_standing=visibility_standing)
+                                              start_visibility_standing=visibility_standing,
+                                              dry_flat_stance=dry_cruise_stance if calibrated else None)
                             expanded += plan.expanded
                             search_expired = expired()
                             adopted = (not search_expired and plan.status == "found" and (legacy or remaining >= 0)

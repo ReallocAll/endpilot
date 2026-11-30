@@ -1082,6 +1082,42 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.set_block(blocked, self.AIR)
         self.assertEqual((await self.bot.navigate(goal, rules=rules)).status, "reached")
 
+    async def test_flat_foot_goal_straightens_an_equal_cost_dogleg_only_on_proven_ground(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        lane = ({(x, 7) for x in range(8, 17)}
+                | {(15, z) for z in range(7, 14)}
+                | {(16, z) for z in (8, 9)} | {(14, 8)})
+        for x in range(7, 18):
+            for z in range(6, 15):
+                for y in (99, 100, 101):
+                    self.set_block((x, y, z), self.STONE if y == 99 or (x, z) not in lane else self.AIR)
+                    self.set_block((x, y, z), self.AIR, layer=1)
+        self.set_position(9.5, 7.5, on_ground=True)
+        goal = FootGoal((15, 100, 12))
+        elbow = (15, 100, 7)
+        dogleg = (14, 100, 8)
+        rules = NavigationRules(8, 0)
+        self.set_block(elbow, self.STONE)
+        blocked = self.bot.plan_navigation(goal, rules=rules)
+        self.set_block(elbow, self.AIR)
+        del self.blocks._updates[(*elbow, 1)]
+        missing = self.bot.plan_navigation(goal, rules=rules)
+        self.set_block(elbow, self.AIR, layer=1)
+        clear = self.bot.plan_navigation(goal, rules=rules)
+
+        self.assertEqual((blocked.status, missing.status, clear.status), ("found",) * 3)
+        self.assertEqual(blocked.cost, clear.cost)
+        self.assertEqual(missing.nodes, blocked.nodes)
+        self.assertEqual(clear.nodes, tuple(elbow if p == dogleg else p for p in blocked.nodes))
+        self.assertIn(elbow, clear.nodes)
+
+        plans = []
+        result = await self.bot.navigate(goal, rules=rules, on_plan=plans.append)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertEqual([plan.nodes for plan in plans], [clear.nodes])
+        self.assert_released()
+
     async def test_dry_foot_goal_keeps_moving_around_an_observed_wide_corner(self):
         await self.assert_dry_goal_keeps_moving_around_an_observed_wide_corner(interaction=False)
 
