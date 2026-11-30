@@ -2869,6 +2869,74 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
     async def test_ladder_does_not_continue_from_a_recorded_ascent_stall(self):
         await self.check_ladder_forward_replay(stalls=True)
 
+    async def check_four_rung_ladder_deck_fall(self, *, supported=True, confirm_ground=False):
+        landing, _ = self.prepare_ladder()
+        target = (5, landing[1], 0)
+        self.set_block((-1, 99, 0), self.STONE)
+        self.set_position(-.5, .5, on_ground=True)
+        # Four-rung stock trace after a one-cell dry approach. The last two
+        # corrections have no grounded bit despite being above the top deck.
+        corrections = {
+            13: (2.5124998, 102.2147522, 0.0, .2),
+            19: (2.5124998, 103.4147339, 0.0, .2),
+            25: (2.5124998, 104.6147156, 0.0, .2),
+            31: (2.5320997, 105.8146973, .017836, .1176),
+            48: (4.6635895 if supported else 3.2, 105.8146973, .01500764, -.0784),
+            64: (4.761549 if supported else 3.2, 105.8146973, .00201308, -.0784),
+        }
+        first = None
+        sleep = asyncio.sleep
+
+        async def yield_frame(_delay):
+            await sleep(0)
+
+        def report():
+            nonlocal first
+            frame = self.stream.sent[-1]
+            tick = int(frame.client_tick)
+            if first is None and frame.pos.x > .5 and self.up in frame.input_data:
+                first = tick
+            if first is None:
+                return
+            relative_tick = tick - first
+            correction = corrections.get(relative_tick)
+            if correction is not None and (relative_tick < 64 or not confirm_ground):
+                x, y, vx, vy = correction
+                self.correct_position(x, y, .5, on_ground=False, tick=tick, delta=(vx, vy, 0.0))
+            if relative_tick == 51 and confirm_ground:
+                self.correct_position(4.706, 105.62, .5, on_ground=True, tick=tick)
+
+        self.stream.on_send = report
+        rules = NavigationRules(search_radius=8, vertical_radius=6)
+        with patch("endpilot.movement.asyncio.sleep", yield_frame):
+            result = await self.bot.navigate(FootGoal(target), rules=rules)
+
+        frames = {frame.client_tick - first: frame for frame in self.stream.sent if frame.client_tick >= first}
+        neutral_since_correction = [frames[tick] for tick in (49, 50, 51)]
+        self.assertTrue(all(not frame.move.y for frame in neutral_since_correction))
+        if supported:
+            self.assertAlmostEqual(frames[49].pos_delta.y, -.0784, places=6)
+            self.assertAlmostEqual(frames[50].pos.y, 105.62, places=4)
+            self.assertEqual(frames[51].pos_delta.y, 0)
+        else:
+            self.assertTrue(all(frame.pos_delta.y == 0 for frame in neutral_since_correction))
+        forward_after_brake = [tick for tick, frame in frames.items() if tick > 48 and frame.move.y > .01]
+        if confirm_ground:
+            self.assertEqual((result.status, result.stand_position), ("reached", target))
+            self.assertGreaterEqual(forward_after_brake[0], 58)
+        else:
+            self.assertEqual((result.status, result.stand_position), ("unknown", None))
+            self.assertEqual(forward_after_brake, [])
+
+    async def test_ladder_finishes_the_observed_deck_fall_and_waits_for_ground(self):
+        await self.check_four_rung_ladder_deck_fall(confirm_ground=True)
+
+    async def test_ladder_projected_deck_landing_does_not_confirm_ground(self):
+        await self.check_four_rung_ladder_deck_fall()
+
+    async def test_ladder_does_not_project_onto_a_deck_without_full_footing(self):
+        await self.check_four_rung_ladder_deck_fall(supported=False)
+
     async def test_ladder_needs_real_crest_and_ground_after_release_with_full_footprint(self):
         landing, _ = self.prepare_ladder()
         goal = FootGoal(landing)

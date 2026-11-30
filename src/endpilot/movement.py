@@ -4530,6 +4530,7 @@ class Movement:
             deck = frozenset((lx + i * dx, lz + i * dz) for i in range(_LADDER_DECK_LENGTH))
             first_tick = brake_tick = rise_tick = crest_tick = None
             grounded_at = None
+            fall_sample = fall_velocity = None
             departed = False
             forward_frames = neutral_frames = settled_frames = 0
             settled_at = None
@@ -4542,9 +4543,11 @@ class Movement:
                 return (abs(lateral) <= 0.20 and -_LADDER_APPROACH - 0.20 <= progress(position)
                         <= _LADDER_DECK_LENGTH + 0.5 - _PLAYER_HALF_WIDTH)
 
+            def over_deck(position):
+                return position is not None and in_lane(position) and progress(position) >= 0.5 + _PLAYER_HALF_WIDTH
+
             def on_deck(position):
-                return (position is not None and in_lane(position) and progress(position) >= 0.5 + _PLAYER_HALF_WIDTH
-                        and abs(position[1] - top_eye) <= 0.05)
+                return over_deck(position) and abs(position[1] - top_eye) <= 0.05
 
             def in_travel(position):
                 return in_lane(position) and bottom_eye - 0.05 <= position[1] <= top_eye + 0.35
@@ -4552,6 +4555,11 @@ class Movement:
             def check_step(_origin, proposal):
                 if not in_travel(proposal):
                     raise _StraightWalkUnsafe
+
+            def deck_height(height, x, z):
+                if not over_deck((x, height, z)):
+                    raise _StraightWalkUnsafe
+                return height
 
             def forget_ground():
                 nonlocal grounded_at, settled_at, settled_frames
@@ -4660,10 +4668,24 @@ class Movement:
                         self._set_facing(0.0, heading)
                     elif brake_tick is None:
                         brake_tick = self._tick
+                    walk_height = None
+                    ground = self._server_grounding
+                    if (not forward and crest_tick is not None and ground is not None
+                            and ground[0] >= brake_tick and ground[0] > crest_tick
+                            and not ground[1] and self._observed_ground is False
+                            and ground[2] is self.position and ground[2][1] > top_eye
+                            and ground[3][1] < 0 and over_deck(self.position)
+                            and y > top_eye and over_deck(predicted)):
+                        if fall_sample is not ground:
+                            fall_sample, fall_velocity = ground, ground[3][1]
+                        # Finish the observed fall onto the checked deck. The
+                        # proposal does not replace the grounded correction.
+                        height, fall_velocity = _jump_step(y, top_eye, fall_velocity)
+                        walk_height = partial(deck_height, height)
                     # Ordinary forward input uses the corrected horizontal velocity.
-                    # Keep the observed height until the server reports the next climb step.
                     try:
                         await send_input(False, move_vector=(0.0, float(forward)), validate_step=check_step,
+                                         walk_height=walk_height,
                                          landing_target=(ly, deck) if forward_frames == 0 else None)
                     except _StraightWalkUnsafe:
                         return abandon("unreachable", "position_changed")
