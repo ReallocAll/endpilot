@@ -808,6 +808,64 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((resumed.status, resumed.stand_position), ("reached", (0, 100, 0)))
         self.assertAlmostEqual(self.stream.sent[-1].pos.y, 101.62 - 1 / 16, places=4)
 
+    async def test_mixed_cruise_checks_support_height_and_stops_before_a_changed_suffix(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        levels = (0, -1, 0, 1, 1, 0)
+        goal = FootGoal((5, 100, 0))
+        rules = NavigationRules(5, 0)
+        sleep = asyncio.sleep
+
+        async def yield_frame(delay):
+            await sleep(0 if delay == .05 else delay)
+
+        for case, position, layer, block, expected in (
+            ("dry", None, 0, None, "reached"),
+            ("wet", (3, 99, 0), 1, 0x483B8B2A, "unreachable"),
+            ("unknown", (3, 99, 0), 1, 0xFFFFFFFE, "unknown"),
+            ("new ceiling", (3, 101, 0), 0, self.STONE, "unreachable"),
+        ):
+            with self.subTest(case=case):
+                for x in range(-6, 12):
+                    for z in range(-6, 7):
+                        for y in range(98, 104):
+                            material = self.AIR
+                            if z == 0 and 0 <= x < len(levels):
+                                if y == 99:
+                                    material = 0x73C709FB if levels[x] == -1 else self.STONE
+                                elif y == 100 and levels[x] == 1:
+                                    material = 1037929218
+                            self.set_block((x, y, z), material)
+                            self.set_block((x, y, z), self.AIR, layer=1)
+                self.set_position(.5, .5, on_ground=True)
+                self.stream.sent.clear()
+                if case == "new ceiling":
+                    def obstruct():
+                        if len(self.stream.sent) == 1:
+                            self.set_block(position, block, layer=layer)
+
+                    self.stream.on_send = obstruct
+                elif position is not None:
+                    self.set_block(position, block, layer=layer)
+                try:
+                    with patch("endpilot.movement.asyncio.sleep", yield_frame):
+                        result = await self.bot.navigate(goal, rules=rules)
+                finally:
+                    self.stream.on_send = None
+                self.assertEqual(result.status, expected)
+                if case != "dry":
+                    self.assertTrue(all(frame.pos.x < 2.7 for frame in self.stream.sent))
+                    self.assertEqual(bool(self.stream.sent), case == "new ceiling")
+                    continue
+
+                for x in range(1, 5):
+                    crossing = next(frame for frame in self.stream.sent if frame.pos.x >= x + .5)
+                    self.assertGreater(crossing.pos_delta.x, .12)
+                for frame in self.stream.sent:
+                    lo, hi = math.floor(frame.pos.x - .3), math.floor(frame.pos.x + .3)
+                    self.assertAlmostEqual(frame.pos.y, 101.62 + max(levels[lo:hi + 1]) / 16, places=4)
+                self.assert_released()
+
     async def test_recenters_from_carpet_side_of_path_seam_before_walking_either_way(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
@@ -1131,7 +1189,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_released()
         self.stream.on_send = None
 
-    async def test_foot_goal_cruises_only_on_the_lowered_grass_path_plane(self):
+    async def test_foot_goal_cruises_from_the_lowered_grass_path_plane_across_the_dry_seam(self):
         self.prepare_vegetation_corridor(hashed=True)
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
@@ -1153,7 +1211,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     seam = next(f for f in self.stream.sent if f.pos.y > 101.6)
                     self.assertGreaterEqual(seam.pos.x, 3 - 0.30)
                     previous = self.stream.sent[:self.stream.sent.index(seam)]
-                    self.assertTrue(any(2.38 <= f.pos.x <= 2.62 and abs(f.pos_delta.x) < .01 for f in previous))
+                    self.assertTrue(any(2.38 <= f.pos.x <= 2.62 and f.pos_delta.x > .12 for f in previous))
                 self.assertAlmostEqual(self.stream.sent[-1].pos.y, 101.62, places=4)
                 self.assert_released()
 
@@ -3562,21 +3620,23 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.bot.navigate(goal, rules=rules)).status, "unreachable")
         self.assertEqual(self.stream.sent, [])
 
-    async def run_lower_slab_lane(self, correction, *, early_overlap=False, span=4, follow=None):
+    async def run_lower_slab_lane(self, correction, *, early_overlap=False, span=4, follow=None, turn_after_first=False):
         self.prepare_lower_slab_lane(span=span)
         self.stream.sent.clear()
         bank = 5 + span
         goal = FootGoal((bank, 220, 7))
         if follow is not None:
             dx, dz = follow
-            for step in (1, 2):
-                x, z = bank + dx * step, 7 + dz * step
+            bend_x, bend_z = (-dz, dx) if turn_after_first else (dx, dz)
+            first = bank + dx, 7 + dz
+            second = first[0] + bend_x, first[1] + bend_z
+            for x, z in (first, second):
                 self.set_block((x, 219, z), self.STONE)
                 for y in (219, 220, 221):
                     self.set_block((x, y, z), self.AIR, layer=1)
                     if y > 219:
                         self.set_block((x, y, z), self.AIR)
-            goal = FootGoal((bank + 2 * dx, 220, 7 + 2 * dz))
+            goal = FootGoal((second[0], 220, second[1]))
         rules = NavigationRules(search_radius=span + (2 if follow else 0), vertical_radius=2)
         half_tick = exit_tick = None
         overlap_reported = False
@@ -3658,10 +3718,12 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(low, high)
         self.assertEqual((result.status, result.stand_position), ("unknown", None))
 
-    async def test_lower_slab_exit_omits_extra_settle_only_for_confirmed_straight_runout(self):
-        for follow, first_drive_delay in (((1, 0), 1), ((0, 1), 7)):
-            with self.subTest(follow=follow):
-                result, _, proof = await self.run_lower_slab_lane("matched", span=5, follow=follow)
+    async def test_lower_slab_exit_omits_extra_settle_only_for_confirmed_forward_runout(self):
+        for follow, turn_after_first, first_drive_delay in (((1, 0), False, 1), ((1, 0), True, 1), ((0, 1), False, 7)):
+            with self.subTest(follow=follow, turn_after_first=turn_after_first):
+                result, _, proof = await self.run_lower_slab_lane(
+                    "matched", span=5, follow=follow, turn_after_first=turn_after_first,
+                )
                 self.assertEqual(result.status, "reached")
                 self.assertIsNotNone(proof)
                 direction = next(f.client_tick for f in self.stream.sent

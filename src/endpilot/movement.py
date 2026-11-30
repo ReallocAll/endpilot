@@ -3650,7 +3650,8 @@ class Movement:
             if (abs(dx) + abs(dz) == 1 and anchor[1] == first[1] == second[1]
                     and second == (first[0] + dx, first[1], first[2] + dz)
                     and graph.edge(first, second) is True
-                    and all(map(cruise_stance(anchor[1], eye_y), (anchor, first, second)))):
+                    and (all(map(cruise_stance(anchor[1], eye_y), (anchor, first, second)))
+                         or mixed_cruise((anchor, first, second)))):
                 return second
             return None
 
@@ -3661,6 +3662,8 @@ class Movement:
                     or self._teleport_pending is not None or not self._at_standing_height(anchor[1], tolerance=.001)):
                 return None
             first = route[0]
+            if not all(map(dry_cruise_stance, (anchor, first, extra))):
+                return None
             runout = tuple(islice(route, length))
             for step, cell in enumerate(runout[2:], start=2):
                 if cell != tuple(a + step * (b - a) for a, b in zip(first, extra)) or not dry_cruise_stance(cell):
@@ -3678,9 +3681,6 @@ class Movement:
                     or len(route) < 2):
                 return None
             eye_y = self._input_position[1]
-            if not (self._at_standing_height(anchor[1], tolerance=.001)
-                    or lowered_path_plane(anchor[1], eye_y)):
-                return None
             pivot, exit_cell = route[0], route[1]
             ax, ay, az = (b - a for a, b in zip(anchor, pivot))
             bx, by, bz = (b - a for a, b in zip(pivot, exit_cell))
@@ -3688,15 +3688,17 @@ class Movement:
                     or ax * bx + az * bz or graph.edge(pivot, exit_cell) is not True):
                 return None
             stance = cruise_stance(anchor[1], eye_y)
-            if not all(graph.in_bounds(cell) and stance(cell) for cell in (pivot, exit_cell)):
-                return None
+            flat_turn = ((self._at_standing_height(anchor[1], tolerance=.001) or lowered_path_plane(anchor[1], eye_y))
+                         and all(graph.in_bounds(cell) and stance(cell) for cell in (pivot, exit_cell)))
             # The outside of the turn can be touched by the body as momentum
             # changes direction. It is clearance, not a new planned waypoint.
             outer = (pivot[0] + ax, pivot[1], pivot[2] + az)
             outer_exit = (exit_cell[0] + ax, exit_cell[1], exit_cell[2] + az)
-            if allow_wide and all(graph.in_bounds(cell) and stance(cell) for cell in (anchor, outer, outer_exit)):
-                return pivot, anchor, exit_cell, outer, outer_exit
-            return pivot, exit_cell
+            wide = (pivot, anchor, exit_cell, outer, outer_exit)
+            if allow_wide and (flat_turn and all(graph.in_bounds(cell) and stance(cell)
+                                                 for cell in (anchor, outer, outer_exit)) or mixed_cruise(wide)):
+                return wide
+            return (pivot, exit_cell) if flat_turn else None
 
         def ground_directions(dx, dz):
             yaw = math.atan2(-dx, dz)
@@ -3774,10 +3776,56 @@ class Movement:
             # Ordinary support wins until the whole footprint is on the lower path.
             return path[1] + 1.62 - (0 if full in footprint else 1 / 16)
 
+        def dry_surface_level(cell):
+            if graph.carpet_walking and blocks._walking_carpet(cell):
+                return 1 if blocks._carpet_walk_stance(cell) is True else None
+            if grass_path_walking is not None and blocks._dry_grass_path_stance(cell) is True:
+                return -1
+            return 0 if dry_cruise_stance(cell) else None
+
+        def mixed_surface_height(corridor, x, z):
+            level = corridor[0][1]
+            if (self._observed_ground is not True or self._teleport_pending is not None
+                    or self._jump_floor_y is not None or not self._standard_ground_motion(blocks)):
+                raise _StraightWalkUnsafe
+
+            def height(px, pz):
+                footprint = _walking_footprint(level, px, pz)
+                if not footprint.issubset(corridor):
+                    raise _StraightWalkUnsafe
+                surfaces = tuple(map(dry_surface_level, footprint))
+                if None in surfaces:
+                    raise _StraightWalkUnsafe
+                return level + 1.62 + max(surfaces) / 16
+
+            ox, oy, oz = self._input_position
+            origin_height = height(ox, oz)
+            if abs(oy - origin_height) > .001:
+                raise _StraightWalkUnsafe
+            return origin_height if (x, z) == (ox, oz) else height(x, z)
+
+        def mixed_cruise(corridor):
+            if self._observed_ground is not True or not all(map(graph.in_bounds, corridor)):
+                return False
+            levels = tuple(map(dry_surface_level, corridor))
+            if None in levels or not any(levels):
+                return False
+            x, _, z = self._input_position
+            try:
+                mixed_surface_height(corridor, x, z)
+            except _StraightWalkUnsafe:
+                return False
+            return True
+
         def check_surface_coast(walk_height, origin, proposal):
-            walk_height(origin[0], origin[2])
-            x, z = (origin[i] + (proposal[i] - origin[i]) / (1 - _GROUND_FRICTION) for i in (0, 2))
-            walk_height(x, z)
+            dx, dz = ((proposal[i] - origin[i]) / (1 - _GROUND_FRICTION) for i in (0, 2))
+            if max(abs(dx), abs(dz)) >= 1:
+                raise _StraightWalkUnsafe
+            # With less than one column of travel per axis, the corner footprints
+            # cover every cell that can be touched before the neutral coast ends.
+            for x in (origin[0], origin[0] + dx):
+                for z in (origin[2], origin[2] + dz):
+                    walk_height(x, z)
 
         def check_cruise_step(origin, proposal, corridor, *, neutral_sprint=False, sprinting=False):
             # Bound one proposed frame plus all subsequent neutral coasting,
@@ -5314,7 +5362,7 @@ class Movement:
                             await self._send_input(False)
                         remaining -= 1
 
-        async def cross_lower_slab_lane(source, landing, *, follow=()):
+        async def cross_lower_slab_lane(source, landing, *, continuation=None):
             nonlocal remaining, submitted, release_input, use_ground_velocity
             sx, sy, sz = source
             lx, _, lz = landing
@@ -5355,11 +5403,13 @@ class Movement:
                 return (span == 3 and progress(position) >= exit_column - _PLAYER_HALF_WIDTH / 2
                         and abs(position[1] - bank_eye) <= 0.05)
 
-            def has_straight_runout():
+            def confirmed_runout():
                 first = (lx + dx, sy, lz + dz)
-                second = (first[0] + dx, sy, first[2] + dz)
-                return (ordinary_land and follow == (first, second)
-                        and walk_leg(landing, first) is True and walk_leg(first, second) is True)
+                ground = self._server_grounding
+                return (ordinary_land and continuation == first and walk_leg(landing, first) is True
+                        and dry_surface_level(first) is not None and ground is not None and ground[1]
+                        and ground[0] >= exit_tick and self.position is ground[2]
+                        and at_center(landing, ground[2][0], ground[2][2]))
 
             def observe(tick, on_ground, position, _vertical_delta):
                 nonlocal low_tick, exit_tick, short_bank_overlap, departed
@@ -5461,7 +5511,7 @@ class Movement:
                         if resting_on_exit:
                             if settled_at is None or math.dist(position, settled_at) > 0.025:
                                 settled_at, settled_frames = position, 0
-                            if has_straight_runout() or settled_frames >= _LOWER_SLAB_SETTLE_FRAMES:
+                            if confirmed_runout() or settled_frames >= _LOWER_SLAB_SETTLE_FRAMES:
                                 self._pending_landing = None
                                 return None
                         else:
@@ -5638,8 +5688,14 @@ class Movement:
                         if self._observed_ground is True:
                             ladder_deck = None
                         deck_walk = ladder_has_footing(self._input_position)
+                        mixed_footing = False
+                        if route and last_cruise_corridor is not None and release_walk_height is not None:
+                            try:
+                                mixed_footing = abs(y - release_walk_height(x, z)) <= .001
+                            except _StraightWalkUnsafe:
+                                pass
                         # Position-only updates cannot turn an airborne correction into a stance.
-                        if deck_walk:
+                        if deck_walk or mixed_footing:
                             standing = True
                         elif route and carpet_leg(anchor, route[0]):
                             try:
@@ -5949,7 +6005,8 @@ class Movement:
                             if deck_walk:
                                 return abandon("unknown", "edge_unavailable")
                             if transition is cross_lower_slab_lane:
-                                result = await transition(anchor, route[0], follow=tuple(islice(route, 1, 3)))
+                                continuation = route[1] if len(route) > 1 else None
+                                result = await transition(anchor, route[0], continuation=continuation)
                             elif transition is descend:
                                 result = await transition(anchor, route[0], terminal=len(route) == 1)
                             else:
@@ -6029,20 +6086,27 @@ class Movement:
                                 corridor = corner if wide_corner or turning else corner_corridor
                                 if extra is not None:
                                     corridor += (extra,)
-                                if turning and corner_corridor is not None:
-                                    def validate(origin, proposal):
-                                        nonlocal chained_proposal
-                                        check_cruise_step(origin, proposal, corridor)
-                                        chained_proposal = proposal
-                                else:
-                                    validate = lambda a, b: check_cruise_step(a, b, corridor)
                             elif rolling:
                                 corridor = (anchor, route[0], aim)
                                 if anchor == route[0] and recenter_corridor is not None:
                                     corridor += recenter_corridor
-                                validate = lambda a, b: check_cruise_step(a, b, corridor)
                             elif walk_height is not None:
                                 validate = partial(check_surface_coast, walk_height)
+                            if corridor is not None and not deck_walk:
+                                if (not all(map(cruise_stance(anchor[1], y), corridor))
+                                        and mixed_cruise(corridor)):
+                                    walk_height = partial(mixed_surface_height, corridor)
+                                    walk_args["walk_height"] = walk_height
+                                    step_check = partial(check_surface_coast, walk_height)
+                                else:
+                                    step_check = partial(check_cruise_step, corridor=corridor)
+                                if turning and corner_corridor is not None:
+                                    def validate(origin, proposal):
+                                        nonlocal chained_proposal
+                                        step_check(origin, proposal)
+                                        chained_proposal = proposal
+                                else:
+                                    validate = step_check
                             if sprint_strip is not None and directions[1] >= _SPRINT_FORWARD_THRESHOLD:
                                 if sprint_start is None:
                                     sprint_start = self._tick, self._pose_generation
