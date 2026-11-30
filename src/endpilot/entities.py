@@ -7,7 +7,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from struct import pack, unpack
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, NamedTuple
 from uuid import UUID
 
 from bedrock_protocol import (
@@ -84,6 +84,9 @@ class EntityAttribute:
 @dataclass(frozen=True, slots=True)
 class EntityState:
     """Immutable actor state, with details from item and painting packets.
+
+    ``position`` preserves the latest packet coordinate reference. Query an
+    ``EntityGeometry`` snapshot for verified feet and bounds.
 
     ``last_observed_offhand`` records the last offhand stack received for this
     visible remote player instance. It is ``None`` until an offhand packet
@@ -399,6 +402,24 @@ class EntityCursorResult:
     distance: float | None = None
 
 
+_PositionReference = Literal["feet", "standing_eye_offset", "box_bottom"]
+_EntityPose = Literal["standing", "sneaking", "sitting", "lying", "swimming", "gliding", "sleeping", "crawling", "riding"]
+
+
+@dataclass(frozen=True, slots=True)
+class EntityGeometry:
+    """One remote actor's position reference, reported pose and supported world-space geometry."""
+
+    entity: EntityState
+    position_reference: _PositionReference | None
+    feet_position: tuple[float, float, float] | None
+    pose: _EntityPose | None
+    reported_width: float | None
+    reported_height: float | None
+    reported_scale: float | None
+    bounding_box: Box | None
+
+
 @dataclass(frozen=True, slots=True)
 class PlayerEquipmentSnapshot:
     """Visible equipment sent for one remote player; None denotes an unobserved field."""
@@ -498,7 +519,14 @@ class VehicleLinkChange:
 
 
 _Ride = tuple[int, Literal["RIDING", "PASSENGER"]]
-_PlayerFeet = tuple[tuple[float, float, float], int]  # Position and unresolved ride epoch.
+
+
+class _PlayerFeet(NamedTuple):
+    position: tuple[float, float, float]
+    ride_epoch: int
+    reference: Literal["feet", "standing_eye_offset"]
+
+
 _PlayerFlagWords = tuple[int | None, int | None]
 _PlayerRotation = tuple[float, float]
 _PLAYER = "minecraft:player"
@@ -545,6 +573,7 @@ class _LlamaInventory:
 @dataclass(eq=False, slots=True)
 class _ActorInstance:
     feet_known: bool
+    riding_block: bool = False
     unlisted_game_mode: tuple[int, GameType] | None = None
     equipment: ActorEquipmentSnapshot | None = None
     cow_view_feet_known: bool = False
@@ -561,6 +590,7 @@ class _PlayerView:
     flags: _PlayerFlagWords
     ordinary_move: bool = True
     riding_block: bool = False
+    riding_move: bool = False
     game_mode: GameType | None = None
 
 
@@ -603,6 +633,15 @@ def _cursor_body(metadata, binding, previous: _CursorBody = _CursorBody()) -> _C
             height = value
     return replace(previous, size=(width, height), scale=scale,
                    flags=_player_flag_words(metadata, binding, previous.flags))
+
+
+def _reported_dimension(metadata: Mapping[int, EntityMetadataValue], key: int) -> float | None:
+    report = metadata.get(key)
+    if report is not None and report.type_id == 3:
+        value = report.value
+        if math.isfinite(value) and value > 0:
+            return value
+    return None
 
 
 def _upright_box(feet, width: float | None, height: float | None) -> Box:
@@ -718,15 +757,19 @@ def _unsupported_view_pose(words: _PlayerFlagWords, binding) -> bool:
                for flag in (flags.RIDING, flags.GLIDING, flags.SWIMMING, flags.SLEEPING, flags.CRAWLING))
 
 
+def _unsupported_player_geometry(words: _PlayerFlagWords, sleeping: bool | None, binding) -> bool:
+    flags = binding.ActorFlags
+    return (sleeping is True or _player_flag(words, flags.SITTING) or _player_flag(words, flags.LAYING_DOWN))
+
+
 def _cursor_pose(body: _CursorBody, binding, *, standing: bool, allow_baby: bool = False) -> bool:
     flags = binding.ActorFlags
     words = body.flags
-    if None in words or (not allow_baby and _player_flag(words, flags.BABY)) or _unsupported_view_pose(words, binding):
+    if (None in words or body.riding_block or (not allow_baby and _player_flag(words, flags.BABY))
+            or _unsupported_view_pose(words, binding)
+            or _player_flag(words, flags.SITTING) or _player_flag(words, flags.LAYING_DOWN)):
         return False
-    if not standing:
-        return True
-    return not body.riding_block and not any(_player_flag(words, flag)
-                                             for flag in (flags.SNEAKING, flags.SITTING, flags.LAYING_DOWN))
+    return not standing or not _player_flag(words, flags.SNEAKING)
 
 
 def _is_standing_villager_body(body: _CursorBody, binding) -> bool:
@@ -953,7 +996,7 @@ class Entities:
         feet = self._player_feet_by_runtime.get(runtime_id)
         changes = self._unresolved_ride_changes
         if feet is not None and not state.entity_id and changes:
-            _, observed_epoch = feet
+            observed_epoch = feet.ride_epoch
             # A late identity can expose a ride after the foot observation.
             # If older changes have expired, that interval is unverified.
             if (observed_epoch + 1 < changes[0][0] or any(
@@ -1709,13 +1752,60 @@ class Entities:
             return None
         feet = self._player_feet_by_runtime.get(state.runtime_id)
         if feet is not None:
-            return instance, feet[0]
+            return instance, feet.position
         if state.actor_type == _VILLAGER:
             return instance, self._non_player_feet(state)
         return instance, None
 
     def _is_local_actor(self, state: EntityState) -> bool:
         return state.runtime_id == self._own_runtime_id or state.entity_id == self._own_entity_id
+
+    def observed_entity_geometry(self, runtime_id: int, blocks) -> EntityGeometry | None:
+        self._sync_reader_end()
+        if self._closed or self.packets.protocol.number != 2225:
+            return None
+        instance = self._metadata_instance(runtime_id)
+        state = self._by_runtime.get(runtime_id)
+        if instance is None or state is None:
+            return None
+        binding = self.packets.protocol.binding
+        body = self._cursor_bodies.get(runtime_id)
+        feet, box, _ = self._cursor_geometry(state, body, binding, blocks)
+        reference = None
+        if state.actor_type == "minecraft:item":
+            if body is not None and state.entity_id not in self._rides and self._non_player_feet(state) is not None:
+                reference = "box_bottom"
+        elif feet is not None:
+            reference = (self._player_feet_by_runtime[runtime_id].reference if state.actor_type == _PLAYER else "feet")
+        return EntityGeometry(
+            state, reference, feet, self._reported_geometry_pose(state, instance, binding),
+            _reported_dimension(instance.metadata, 53), _reported_dimension(instance.metadata, 54),
+            _reported_dimension(instance.metadata, 38), box,
+        )
+
+    def _reported_geometry_pose(
+        self, state: EntityState, instance: _ActorInstance, binding,
+    ) -> _EntityPose | None:
+        flags = binding.ActorFlags
+        runtime_id = state.runtime_id
+        view = self._player_views.get(runtime_id)
+        if (instance.riding_block or self._animation_entity_id(runtime_id) in self._rides
+                or (view is not None and (view.riding_block or view.riding_move))):
+            return "riding"
+        metadata = instance.metadata
+        low, high = metadata.get(0), metadata.get(92)
+        words = tuple(report.value if report is not None and report.type_id == 7 else None for report in (low, high))
+        if _player_flag(words, flags.RIDING):
+            return "riding"
+        if state.sleeping is True or _player_flag(words, flags.SLEEPING):
+            return "sleeping"
+        for flag, pose in ((flags.GLIDING, "gliding"), (flags.SWIMMING, "swimming"), (flags.CRAWLING, "crawling"),
+                           (flags.LAYING_DOWN, "lying"), (flags.SITTING, "sitting"), (flags.SNEAKING, "sneaking")):
+            if _player_flag(words, flag):
+                return pose
+        if None not in words and (state.actor_type == _PLAYER or state.actor_type in _ACTOR_SPAWN_FEET_TYPES):
+            return "standing"
+        return None
 
     def entity_at_cursor(self, pose, blocks, max_distance: float) -> EntityCursorResult:
         self._sync_reader_end()
@@ -1728,49 +1818,53 @@ class Entities:
                 if self._is_local_actor(state):
                     continue
                 body = self._cursor_bodies.get(state.runtime_id)
-                width, height = (None, None) if body is None else body.size
-                baby_pig = (state.actor_type == _PIG and body is not None
-                            and _player_flag(body.flags, binding.ActorFlags.BABY))
-                if baby_pig:
-                    feet = self._baby_pig_cursor_feet(state, body, binding, blocks)
-                    supported = feet is not None
-                    if supported:
-                        assert width is not None and height is not None
-                        width, height = width * 0.5, height * 0.5
-                elif (state.actor_type == "minecraft:item" and width is not None and height is not None
-                        and state.entity_id not in self._rides):
-                    # Item coordinates anchor the box bottom; bound uncertainty without selecting the item.
-                    feet, supported = state.position, False
-                else:
-                    feet, supported = self._cursor_feet(state, binding)
-                if feet is None or not all(map(math.isfinite, feet)):
-                    unresolved.append(_UNBOUNDED_BOX)
-                    continue
-                if state.actor_type in _GROUND_CURSOR_TYPES and not baby_pig:
-                    assert body is not None
-                    if body.scale != 1.0:
-                        width, height = None, None
-                    # Spawn reports establish the feet; an explicit airborne update limits selection.
-                    if state.actor_type in _HOSTILE_CURSOR_TYPES:
-                        grounded = body.on_ground is True
-                        if not grounded:
-                            width, height = None, None
-                    else:
-                        grounded = body.on_ground is True if state.actor_type == _CHICKEN else body.on_ground is not False
-                    supported = (supported and grounded
-                                 and body.size == _STANDING_CURSOR_SIZES[state.actor_type] and body.scale == 1.0)
-                box = _upright_box(feet, width, height)
-                if supported and width is not None and height is not None:
+                _, box, envelope = self._cursor_geometry(state, body, binding, blocks)
+                if box is not None:
                     candidates.append((state, box))
                 else:
-                    # Keep independently observed planes. Unobserved planes
-                    # stay open, since an anchor is not a surface bound.
-                    unresolved.append(expanded_box(box))
+                    assert envelope is not None
+                    unresolved.append(envelope)
         status, entity, distance = trace_entities(
             pose, candidates, unresolved, max_distance=max_distance,
             trace_blocks=lambda reach: blocks._raycast_public_view(pose, reach, include_plant_outlines=False),
         )
         return EntityCursorResult(status, blocks.dimension_id, entity, distance)
+
+    def _cursor_geometry(
+        self, state: EntityState, body: _CursorBody | None, binding, blocks,
+    ) -> tuple[tuple[float, float, float] | None, Box | None, Box | None]:
+        width, height = (None, None) if body is None else body.size
+        actor_type = state.actor_type
+        if actor_type == _PIG and body is not None and _player_flag(body.flags, binding.ActorFlags.BABY):
+            feet = self._baby_pig_cursor_feet(state, body, binding, blocks)
+            if feet is None:
+                return None, None, _UNBOUNDED_BOX
+            assert width is not None and height is not None
+            return feet, _upright_box(feet, width * 0.5, height * 0.5), None
+        if actor_type == "minecraft:item" and width is not None and height is not None and state.entity_id not in self._rides:
+            # Bound uncertainty without selecting the item.
+            anchor = self._non_player_feet(state)
+            return None, None, _UNBOUNDED_BOX if anchor is None else expanded_box(_upright_box(anchor, width, height))
+        feet, trusted = self._cursor_feet(state, binding)
+        if feet is None:
+            return None, None, _UNBOUNDED_BOX
+        supported = trusted
+        if actor_type in _GROUND_CURSOR_TYPES:
+            assert body is not None
+            if body.scale != 1.0 or (actor_type in _HOSTILE_CURSOR_TYPES and body.on_ground is not True):
+                width, height = None, None
+            grounded = (body.on_ground is True if actor_type in _HOSTILE_CURSOR_TYPES or actor_type == _CHICKEN
+                        else body.on_ground is not False)
+            supported = supported and grounded and body.size == _STANDING_CURSOR_SIZES[actor_type] and body.scale == 1.0
+        elif body is not None and body.scale != 1.0 and (
+            body.scale is not None or 38 in self._actor_instances[state.runtime_id].metadata
+        ):
+            width, height = None, None
+        box = _upright_box(feet, width, height)
+        if supported and width is not None and height is not None:
+            return feet, box, None
+        # Preserve independently observed planes in the ray's uncertainty envelope.
+        return feet if trusted else None, None, expanded_box(box)
 
     def _baby_pig_cursor_feet(self, state: EntityState, body: _CursorBody, binding, blocks):
         instance = self._actor_instances[state.runtime_id]
@@ -1792,13 +1886,11 @@ class Entities:
             return None, False
         stable_identity = entity_id and self._runtime_by_id.get(entity_id) == runtime_id
         if state.actor_type == _PLAYER:
-            observed = self._player_feet_by_runtime.get(runtime_id)
-            if observed is None:
-                return None, False
             view = self._player_views.get(runtime_id)
-            upright = (view is not None and view.ordinary_move and None not in view.flags
-                       and not _unsupported_view_pose(view.flags, binding))
-            return (observed[0], bool(stable_identity)) if upright else (None, False)
+            feet = self._upright_player_feet(state, view, binding)
+            if feet is not None and view.ordinary_move:
+                return feet.position, bool(stable_identity)
+            return None, False
         if state.actor_type == _VILLAGER:
             body = self._cursor_bodies.get(runtime_id)
             if stable_identity and body is not None and body.on_ground is True:
@@ -1813,18 +1905,26 @@ class Entities:
                 return feet, bool(stable_identity)
         return None, False
 
+    def _upright_player_feet(self, state: EntityState, view: _PlayerView | None, binding) -> _PlayerFeet | None:
+        if (view is None or None in view.flags or view.riding_block or view.spawn_entity_id in self._rides
+                or _unsupported_player_geometry(view.flags, state.sleeping, binding) or _unsupported_view_pose(view.flags, binding)):
+            return None
+        feet = self._player_feet_by_runtime.get(state.runtime_id)
+        return feet if feet is not None and all(map(math.isfinite, feet.position)) else None
+
     def player_view_pose(self, runtime_id: int) -> tuple[tuple[float, float, float], _PlayerRotation] | None:
         """Return a visible remote player's observed eye position and (pitch, yaw)."""
         self._sync_reader_end()
         view = self._player_views.get(runtime_id)
-        observed = self._player_feet_by_runtime.get(runtime_id)
-        if view is None or view.rotation is None or observed is None or runtime_id in self._unidentified_equipment_since:
+        state = self._by_runtime.get(runtime_id)
+        if view is None or view.rotation is None or state is None or runtime_id in self._unidentified_equipment_since:
             return None
-        feet, _ = observed
-        low, high = view.flags
-        if low is None or high is None or not all(map(math.isfinite, feet)):
+        binding = self.packets.protocol.binding
+        observed = self._upright_player_feet(state, view, binding)
+        if observed is None:
             return None
-        sneaking = self.packets.protocol.binding.ActorFlags.SNEAKING
+        feet = observed.position
+        sneaking = binding.ActorFlags.SNEAKING
         height = 1.17 if _player_flag(view.flags, sneaking) else 1.52
         return (feet[0], feet[1] + height, feet[2]), view.rotation
 
@@ -1906,7 +2006,7 @@ class Entities:
                 feet = self._player_feet_by_runtime.get(runtime_id)
                 if feet is None:
                     continue
-                position, _ = feet
+                position = feet.position
             elif players_only:
                 continue
             else:
@@ -2328,7 +2428,7 @@ class Entities:
             feet = None
             riding_block = getattr(player, "passenger_of_block_data", None) is not None
             if not riding_block and not _unsupported_view_pose(words, b):
-                feet = position, self._unresolved_ride_epoch
+                feet = _PlayerFeet(position, self._unresolved_ride_epoch, "feet")
             pitch, yaw, head_yaw = map(_last_angle, _float_angles(player, "y_head_rot")) if identity_matches else (
                 None, None, None,
             )
@@ -2355,11 +2455,12 @@ class Entities:
                     main_hand=_stack_snapshot(getattr(player, "carried_item", None)),
                 )
                 rotation = None
-                if spawn_entity_id not in self._rides and feet is not None:
+                geometry_anchor = feet is not None and not _unsupported_player_geometry(words, sleeping, b)
+                if spawn_entity_id not in self._rides and geometry_anchor:
                     rotation = _player_rotation(player)
                 self._player_views[runtime_id] = _PlayerView(
                     spawn_entity_id, rotation, words,
-                    ordinary_move=feet is not None and mode != b.GameType.SPECTATOR,
+                    ordinary_move=geometry_anchor and mode != b.GameType.SPECTATOR,
                     riding_block=riding_block,
                     game_mode=mode,
                 )
@@ -2444,22 +2545,23 @@ class Entities:
             view = self._player_views.get(runtime_id)
             if view is not None:
                 words = _player_flag_words(metadata, b, view.flags)
+                previous = self._by_runtime[runtime_id]
+                sleeping = _player_sleeping(metadata, b)
+                if sleeping is None:
+                    sleeping = previous.sleeping
                 # Pose metadata invalidates the anchor but cannot establish a new one.
                 unsupported = _unsupported_view_pose(words, b)
                 if unsupported:
                     self._player_feet_by_runtime.pop(runtime_id, None)
+                unsupported_geometry = unsupported or _unsupported_player_geometry(words, sleeping, b)
                 self._player_views[runtime_id] = replace(
-                    view, rotation=None if unsupported else view.rotation, flags=words,
-                    ordinary_move=view.ordinary_move and not unsupported,
+                    view, rotation=None if unsupported_geometry else view.rotation, flags=words,
+                    ordinary_move=view.ordinary_move and not unsupported_geometry,
                 )
                 gliding, sneaking = _player_posture(words, b)
-                sleeping = _player_sleeping(metadata, b)
                 using_item = _player_using_item(words, b)
-                previous = self._by_runtime[runtime_id]
                 if gliding is None:
                     gliding, sneaking = previous.gliding, previous.sneaking
-                if sleeping is None:
-                    sleeping = previous.sleeping
                 if using_item is None:
                     using_item = previous.using_item
                 if (gliding != previous.gliding or sneaking != previous.sneaking
@@ -2598,6 +2700,7 @@ class Entities:
                     and self.packets.protocol.number == 2225):
                 self._actor_instances[runtime_id].llama_inventory = _llama_inventory(metadata, b)
             riding_block = getattr(actor, "passenger_of_block_data", None) is not None
+            self._actor_instances[runtime_id].riding_block = riding_block
             if actor.actor_type in _ACTOR_SPAWN_FEET_TYPES and riding_block:
                 self._actor_instances[runtime_id].feet_known = False
             if actor.actor_type in _CURSOR_BODY_TYPES and getattr(self.packets.protocol, "number", None) == 2225:
@@ -2635,22 +2738,28 @@ class Entities:
             if runtime_id is None:
                 runtime_id = self._unlisted_player_runtime_by_id.get(entity_id)
             riding_block = packet.passenger_of_block_data is not None
+            instance = self._actor_instances.get(runtime_id)
             view = self._player_views.get(runtime_id)
             if view is not None:
                 self._player_views[runtime_id] = replace(view, riding_block=riding_block)
                 if riding_block:
                     self._player_feet_by_runtime.pop(runtime_id, None)
-            elif riding_block and (state := self._by_runtime.get(runtime_id)) is not None and state.actor_type == _VILLAGER:
+            elif instance is not None:
+                instance.riding_block = riding_block
+            state = self._by_runtime.get(runtime_id)
+            if riding_block and state is not None and state.actor_type in ("minecraft:item", _VILLAGER):
                 self._cursor_bodies.pop(runtime_id, None)
-            elif ((body := self._cursor_bodies.get(runtime_id)) is not None
-                  and self._by_runtime[runtime_id].actor_type in _BLOCK_RIDER_CURSOR_TYPES):
+                if state.actor_type == "minecraft:item":
+                    assert instance is not None
+                    instance.feet_known = False
+            elif (state is not None and state.actor_type in _BLOCK_RIDER_CURSOR_TYPES
+                  and (body := self._cursor_bodies.get(runtime_id)) is not None):
                 self._cursor_bodies[runtime_id] = replace(body, riding_block=riding_block)
                 if riding_block:
-                    instance = self._actor_instances[runtime_id]
-                    if self._by_runtime[runtime_id].actor_type == _COW:
+                    assert instance is not None
+                    if state.actor_type == _COW:
                         instance.cow_view_feet_known = False
-                    else:
-                        instance.feet_known = False
+                    instance.feet_known = False
                     instance.pig_spawn_feet_known = False
         elif packet_id == b.AddItemActorPacket.ID:
             packet = self.packets.protocol.decode(raw)
@@ -2754,15 +2863,18 @@ class Entities:
                     self._player_feet_by_runtime.pop(runtime_id, None)
                 else:
                     # Ordinary MovePlayer retains its standing-height reference while sneaking.
-                    self._player_feet_by_runtime[runtime_id] = ((x, y - 1.62, z), self._unresolved_ride_epoch)
+                    self._player_feet_by_runtime[runtime_id] = _PlayerFeet(
+                        (x, y - 1.62, z), self._unresolved_ride_epoch, "standing_eye_offset",
+                    )
                 if view is not None:
                     rotation = None
                     ordinary_move = (move.on_ground and int(move.reset_position) == 0 and not move.riding_id
-                                     and view.spawn_entity_id not in self._rides and not unsupported)
+                                     and view.spawn_entity_id not in self._rides and not unsupported
+                                     and not _unsupported_player_geometry(view.flags, state.sleeping, b))
                     if ordinary_move:
                         rotation = _player_rotation(move)
                     self._player_views[runtime_id] = replace(
-                        view, rotation=rotation, ordinary_move=ordinary_move,
+                        view, rotation=rotation, ordinary_move=ordinary_move, riding_move=bool(move.riding_id),
                     )
                 self._observe_movement(state, angles, bool(move.on_ground))
         elif packet_id == b.TakeItemActorPacket.ID:
@@ -2949,8 +3061,8 @@ class Entities:
         """Use an ItemUseOnActor transaction with the selected item and position."""
         self._require_live()
         actor = self.get(runtime_id)
+        instance = self._actor_instances.get(runtime_id)
         if hit_pos is not None:
-            instance = self._actor_instance(runtime_id)
             if instance is None:
                 raise LookupError("entity is not currently observed")
             target_entity_id = self._animation_entity_id(runtime_id)
@@ -2990,6 +3102,8 @@ class Entities:
                 raise RuntimeError("vehicle target changed while waiting to mount")
         elif _before_send is not None:
             actor = self.get(runtime_id)
+        elif instance is not None and self._actor_instances.get(runtime_id) is instance:
+            actor = self.get(runtime_id)
         # Position sync waits for a server pose. Flat walking can then advance the
         # input origin through committed frames before the server sends another pose.
         x, y, z = movement._actor_interaction_origin()
@@ -2997,6 +3111,12 @@ class Entities:
         if hit_pos is None:
             # Use the player's position when the target actor is outside the tracking cache.
             target = actor.position if actor is not None else (x, y, z)
+            if (actor is not None and actor.actor_type == _PLAYER and self._by_runtime.get(runtime_id) is actor
+                    and self.packets.protocol.number == 2225):
+                feet, trusted = self._cursor_feet(actor, b)
+                if trusted:
+                    assert feet is not None
+                    target = feet
             hit_pos = b.Vec3(x=target[0], y=target[1] + hit_height, z=target[2])
         action = b.ItemUseOnActorInventoryTransaction(
             transaction=b.InventoryTransaction(actions=[]),

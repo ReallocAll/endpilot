@@ -53,7 +53,8 @@ from .enchanting import Enchanting, EnchantOption
 from .entity_registry import EntityRegistrySnapshot
 from .entities import (
     ActorEquipmentSnapshot, Entities, EntityActorEvent, EntityAttributeUpdate, EntityCriticalEffect,
-    EntityCriticalEffectKind, EntityCursorResult, EntityEffectUpdate, EntityHealthEvent, EntityHealthEventKind, EntityLifecycleEvent,
+    EntityCriticalEffectKind, EntityCursorResult, EntityEffectUpdate, EntityGeometry, EntityHealthEvent,
+    EntityHealthEventKind, EntityLifecycleEvent,
     EntityMetadataUpdate, EntityMetadataValue, EntityMovement, EntityMovementUpdate, EntitySpawn, EntityState,
     EntitySwing, EntityVisibleEffectUpdate, ItemPickup,
     PlayerEquipmentSnapshot, PlayerListChange, PlayerListEntry, PlayerMembershipEvent, ShieldBlockEvent,
@@ -4589,6 +4590,12 @@ class Bot:
     def observed_entity_metadata(self, runtime_id: int) -> Mapping[int, EntityMetadataValue] | None:
         """Return the current remote actor's immutable metadata, or None if it is unconfirmed."""
         return None if self._entities is None else self._entities.observed_entity_metadata(runtime_id)
+
+    def observed_entity_geometry(self, runtime_id: int) -> EntityGeometry | None:
+        """Read a current remote entity's pose, reported dimensions, feet and supported box without sending packets."""
+        if self._entities is None or self._blocks is None:
+            return None
+        return self._entities.observed_entity_geometry(runtime_id, self._blocks)
 
     def subscribe_entity_metadata_updates(
         self, callback: Callable[[EntityMetadataUpdate], None], *, runtime_id: int | None = None,

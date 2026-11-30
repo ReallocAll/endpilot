@@ -35,7 +35,7 @@ from .dimension_transition import DimensionTransition
 from .enchanting import EnchantOption, Enchantment
 from .entities import (
     ActorEquipmentSnapshot, EntityActorEvent, EntityAttribute, EntityAttributeModifier, EntityAttributeUpdate,
-    EntityCriticalEffect, EntityCursorResult, EntityEffectUpdate, EntityHealthEvent, EntityLifecycleEvent,
+    EntityCriticalEffect, EntityCursorResult, EntityEffectUpdate, EntityGeometry, EntityHealthEvent, EntityLifecycleEvent,
     EntityMetadataUpdate, EntityMetadataValue, EntityMovementUpdate, EntitySwing, EntityVisibleEffectUpdate, ItemPickup,
     PaintingSnapshot, PlayerEquipmentSnapshot,
     PlayerListChange, PlayerListEntry, PlayerMembershipEvent, ShieldBlockEvent, VehicleLink, VehicleLinkChange,
@@ -159,6 +159,7 @@ __all__ = [
     "EntityCriticalEffect",
     "EntityCursorResult",
     "EntityEffectUpdate",
+    "EntityGeometry",
     "EntityHealthEvent",
     "EntityLifecycleEvent",
     "EntityMetadataUpdate",

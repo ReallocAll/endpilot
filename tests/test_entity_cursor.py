@@ -5,11 +5,12 @@ from dataclasses import FrozenInstanceError
 from unittest.mock import patch
 from uuid import UUID
 
-from endpilot import Bot, EntityCursorResult
+from endpilot import Bot, EntityCursorResult, EntityGeometry
 from endpilot.block_raycast import BlockRaycastResult
 from endpilot.blocks import Blocks
 from endpilot.entities import Entities, EntityState
 from endpilot.entity_cursor import trace_entities
+from endpilot.inventory import Inventory
 from endpilot.movement import Movement
 from endpilot.protocol import Protocol, write_batch
 
@@ -246,6 +247,127 @@ class EntityCursorPacketTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(after.distance, 2.4, places=5)
         self.assertAlmostEqual(before.distance, 2.6)
 
+    async def test_geometry_uses_packet_references_and_current_player_hit_point(self):
+        await self.view()
+        b = self.b
+        self.bot._inventory = inventory = Inventory(self.stream, 7)
+        self.addCleanup(inventory.close)
+        self.player(8, 108)
+        sent = len(self.stream.sent)
+        spawned = self.bot.observed_entity_geometry(8)
+        self.assertIsInstance(spawned, EntityGeometry)
+        self.assertEqual((spawned.position_reference, spawned.pose), ("feet", "standing"))
+        self.assertEqual(spawned.feet_position, (7.5, 220, 8.5))
+        with self.assertRaises(FrozenInstanceError):
+            spawned.pose = None
+
+        sneaking = 1 << int(b.ActorFlags.SNEAKING)
+        self.deliver(b.MovePlayerPacket(player_id=8, pos=self.vec(7.25, 221.62, 8.25), on_ground=True,
+                                        rot=b.Vec2(x=0, y=90), y_head_rot=90))
+        self.deliver(b.SetActorDataPacket(id=8, packed_items=self.metadata(height=1.49, low=sneaking, high=None)))
+        moved = self.bot.observed_entity_geometry(8)
+        self.assertEqual((moved.position_reference, moved.pose), ("standing_eye_offset", "sneaking"))
+        self.assertAlmostEqual(moved.entity.position[1], 221.62, places=4)
+        self.assertEqual(moved.entity.yaw, 90)
+        self.assertAlmostEqual(moved.feet_position[1], 220, places=4)
+        self.assertAlmostEqual(moved.bounding_box[1][1], 221.49, places=4)
+        self.assertAlmostEqual(moved.bounding_box[0][0], 6.95, places=4)
+        self.assertAlmostEqual(moved.reported_width, 0.6)
+        self.assertAlmostEqual(moved.reported_height, 1.49)
+        self.assertEqual(self.query().status, "miss")
+        self.assertEqual(len(self.stream.sent), sent)
+
+        for action, kind in ((self.bot.attack_entity, "ATTACK"), (self.bot.interact_entity, "INTERACT")):
+            await action(8, hit_height=0.75)
+            raw = self.bot.protocol.encode(self.stream.sent[-1])
+            tx = self.bot.protocol.decode(raw).variant_transaction
+            self.assertEqual(tx.action_type.name, kind)
+            self.assertEqual((tx.hit_pos.x, tx.hit_pos.z), (7.25, 8.25))
+            self.assertAlmostEqual(tx.hit_pos.y, 220.75, places=4)
+        self.assertEqual(spawned.feet_position, (7.5, 220, 8.5))
+
+    async def test_sleep_byte_clears_geometry_until_a_fresh_ordinary_move(self):
+        await self.view()
+        self.player(8, 108)
+        b = self.b
+
+        def report_sleep(value):
+            self.deliver(b.SetActorDataPacket(id=8, packed_items=b.SynchedActorData.CopyableDataList(data=[
+                b.DataItemEntry(id=b.ActorDataIDs.PLAYER_FLAGS, payload=b.DataItemBytePayload(value=value)),
+            ])))
+
+        report_sleep(2)
+        sleeping = self.bot.observed_entity_geometry(8)
+        self.assertEqual(sleeping.pose, "sleeping")
+        self.assertIsNone(sleeping.position_reference)
+        self.assertIsNone(sleeping.feet_position)
+        self.assertIsNone(sleeping.bounding_box)
+        self.assertEqual(self.bot.raycast_player_view(8).status, "unknown")
+        self.assertEqual(self.query().status, "unknown")
+        self.assertEqual(self.entities._navigation_target(108)[1], (7.5, 220, 8.5))
+        report_sleep(0)
+        self.assertIsNone(self.bot.observed_entity_geometry(8).feet_position)
+        self.deliver(b.MovePlayerPacket(player_id=8, pos=self.vec(7.5, 221.62, 8.5), on_ground=True))
+        awake = self.bot.observed_entity_geometry(8)
+        self.assertEqual(awake.pose, "standing")
+        self.assertAlmostEqual(awake.feet_position[1], 220, places=4)
+        self.assertEqual(self.query().status, "hit")
+
+    async def test_unconfirmed_player_interaction_uses_packet_position_fallback(self):
+        await self.view()
+        self.bot._inventory = inventory = Inventory(self.stream, 7)
+        self.addCleanup(inventory.close)
+        self.player(8, 108, listed=False)
+        self.deliver(self.b.MovePlayerPacket(player_id=8, pos=self.vec(7.5, 221.62, 8.5), on_ground=True))
+        geometry = self.bot.observed_entity_geometry(8)
+        self.assertIsNone(geometry.position_reference)
+        self.assertIsNone(geometry.feet_position)
+        await self.bot.interact_entity(8, hit_height=0.75)
+        raw = self.bot.protocol.encode(self.stream.sent[-1])
+        tx = self.bot.protocol.decode(raw).variant_transaction
+        self.assertAlmostEqual(tx.hit_pos.y, geometry.entity.position[1] + 0.75, places=4)
+
+    async def test_villager_block_riding_pose_survives_loss_of_its_box(self):
+        await self.view()
+        b = self.b
+        self.spawn_actor(actor_type="minecraft:villager_v2", width=0.6, height=1.9, scale=1.0)
+        self.delta(rot_y_head=1)
+        self.assertIsNotNone(self.bot.observed_entity_geometry(8).bounding_box)
+        riding = b.PassengerOfBlockArguments(block_pos=b.BlockPos(x=7, y=220, z=8))
+        self.deliver(b.SetPassengerOfBlockPacket(passenger=108, passenger_of_block_data=riding))
+        mounted = self.bot.observed_entity_geometry(8)
+        self.assertEqual(mounted.pose, "riding")
+        self.assertIsNone(mounted.feet_position)
+        self.assertIsNone(mounted.bounding_box)
+        self.deliver(b.SetPassengerOfBlockPacket(passenger=108))
+        dismounted = self.bot.observed_entity_geometry(8)
+        self.assertEqual(dismounted.pose, "standing")
+        self.assertIsNone(dismounted.bounding_box)
+
+    async def test_unmodeled_geometry_keeps_reports_without_inventing_bounds(self):
+        await self.view()
+        b = self.b
+        self.spawn_actor(actor_type="minecraft:spider", width=1.4, height=0.9, scale=1.0)
+        observed = self.bot.observed_entity_geometry(8)
+        self.assertAlmostEqual(observed.reported_width, 1.4)
+        self.assertAlmostEqual(observed.reported_height, 0.9)
+        self.assertEqual(observed.reported_scale, 1.0)
+        self.assertIsNone(observed.position_reference)
+        self.assertIsNone(observed.feet_position)
+        self.assertIsNone(observed.bounding_box)
+        self.deliver(b.SetActorDataPacket(id=8, packed_items=self.metadata(height=math.nan, low=None, high=None)))
+        invalid = self.bot.observed_entity_geometry(8)
+        self.assertEqual(invalid.reported_width, observed.reported_width)
+        self.assertIsNone(invalid.reported_height)
+        self.assertEqual(self.query().status, "unknown")
+        self.spawn_actor(entity_id=109, width=None, height=None)
+        replaced = self.bot.observed_entity_geometry(8)
+        self.assertEqual(replaced.entity.entity_id, 109)
+        self.assertIsNone(replaced.reported_width)
+        self.assertIsNone(replaced.bounding_box)
+        self.deliver(b.ChangeDimensionPacket(dimension_id=1, pos=self.vec(4.5, 221.62, 8.5)))
+        self.assertIsNone(self.bot.observed_entity_geometry(8))
+
     async def test_remote_feet_require_a_fresh_move_after_an_unverified_pose(self):
         await self.view()
         b = self.b
@@ -435,6 +557,12 @@ class EntityCursorPacketTests(unittest.IsolatedAsyncioTestCase):
         center = self.query(max_distance=8)
         self.assertEqual(center.entity.entity_id, 108)
         self.assertAlmostEqual(center.distance, 2.675 / math.cos(math.radians(8)))
+        geometry = self.bot.observed_entity_geometry(8)
+        self.assertEqual((geometry.position_reference, geometry.pose), ("feet", "standing"))
+        self.assertEqual(geometry.feet_position, (7.5, 221, 8.5))
+        self.assertAlmostEqual(geometry.reported_width, 0.9)
+        self.assertEqual(geometry.reported_scale, 0.5)
+        self.assertAlmostEqual(geometry.bounding_box[1][1] - geometry.bounding_box[0][1], 0.45)
         self.assertIsNone(self.entities.entity_view_pose(8))
         await self.view(air=False, z=8.875, pitch=8)
         self.assertEqual(self.query(max_distance=8).entity.entity_id, 109)
@@ -558,8 +686,12 @@ class EntityCursorPacketTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(before.distance, 2.2)
         self.delta(x=8.5)
         self.assertAlmostEqual(self.query(max_distance=8).distance, 3.2)
+        moved = self.bot.observed_entity_geometry(8)
+        self.assertEqual(moved.feet_position, (8.5, 221, 8.5))
+        self.assertAlmostEqual(moved.bounding_box[0][0], 7.8)
         self.delta(x=8.75, force_move=True)
         self.assertEqual(self.query(max_distance=8), unknown)
+        self.assertIsNone(self.bot.observed_entity_geometry(8).feet_position)
         self.delta(x=8.0, y=221, z=8.5)
         self.assertEqual(self.query(max_distance=8), unknown)
         self.delta(x=8.0, y=221, z=8.5, force_move=True)
@@ -576,6 +708,9 @@ class EntityCursorPacketTests(unittest.IsolatedAsyncioTestCase):
         self.deliver(b.SetPassengerOfBlockPacket(passenger=108, passenger_of_block_data=riding))
         self.delta(x=8.0, y=221, z=8.5, force_move=True)
         self.assertEqual(self.query(max_distance=8), unknown)
+        ridden = self.bot.observed_entity_geometry(8)
+        self.assertEqual(ridden.pose, "riding")
+        self.assertIsNone(ridden.bounding_box)
         self.deliver(b.SetPassengerOfBlockPacket(passenger=108))
         self.assertEqual(self.query(max_distance=8), unknown)
         self.delta(x=8.0, y=221, z=8.5, force_move=True)
@@ -623,6 +758,38 @@ class EntityCursorPacketTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.query(), cow)
         drop(width=0.25)
         self.assertEqual(self.query(), EntityCursorResult("unknown", 0))
+
+    async def test_block_attached_drop_loses_its_anchor_until_a_fresh_spawn(self):
+        await self.view()
+        self.spawn_actor()
+        cow = self.query()
+        self.assertEqual(cow.status, "hit")
+        b = self.b
+        spawn = b.AddItemActorPacket(
+            id=109, runtime_id=9, pos=self.vec(6, 221.4, 13.5),
+            data=self.metadata(width=0.25, height=0.25),
+        )
+        self.deliver(spawn)
+        self.assertEqual(self.bot.observed_entity_geometry(9).position_reference, "box_bottom")
+        self.assertEqual(self.query(), cow)
+
+        riding = b.PassengerOfBlockArguments(block_pos=b.BlockPos(x=6, y=221, z=13))
+        self.deliver(b.SetPassengerOfBlockPacket(passenger=109, passenger_of_block_data=riding))
+        attached = self.bot.observed_entity_geometry(9)
+        self.assertEqual(attached.pose, "riding")
+        self.assertIsNone(attached.position_reference)
+        self.assertEqual(self.query(), EntityCursorResult("unknown", 0))
+
+        self.deliver(b.SetPassengerOfBlockPacket(passenger=109))
+        self.assertIsNone(self.bot.observed_entity_geometry(9).position_reference)
+        self.deliver(b.SetActorDataPacket(id=9, packed_items=self.metadata(width=0.25, height=0.25)))
+        self.delta(9, x=6, y=221.4, z=13.5)
+        self.assertIsNone(self.bot.observed_entity_geometry(9).position_reference)
+        self.assertEqual(self.query(), EntityCursorResult("unknown", 0))
+
+        self.deliver(spawn)
+        self.assertEqual(self.bot.observed_entity_geometry(9).position_reference, "box_bottom")
+        self.assertEqual(self.query(), cow)
 
     async def test_riding_metadata_invalidates_drop_bounds_until_a_fresh_spawn(self):
         await self.view()

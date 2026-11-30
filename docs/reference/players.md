@@ -700,6 +700,25 @@ For an ordinary standing spawn, `AddPlayer` reports the feet; ordinary
 `MovePlayer` uses the standing-height offset. The snapshot does not normalize
 the value.
 
+On protocol 2225, `bot.observed_entity_geometry(runtime_id)` returns an
+immutable snapshot whose `entity` holds the current `EntityState`. The
+`position_reference` describes that snapshot's position. `"feet"` indicates
+an observed feet anchor, `"standing_eye_offset"` indicates the ordinary
+`MovePlayer` reference 1.62 blocks above the feet even when sneaking, and
+`"box_bottom"` indicates a supported dropped-item anchor. Read
+`feet_position` for normalized feet, `pose` for the reported posture, and
+`bounding_box` for the supported nominal world box as `(min_xyz, max_xyz)`.
+`"standing"` describes an upright posture and can be reported without ground
+confirmation.
+
+`reported_width`, `reported_height`, and `reported_scale` read the latest
+values of their individual metadata fields when valid, including for entities
+whose box is unsupported. For example, an observed baby pig may report its
+adult width and height and a scale of `0.5`. Its supported box uses half of
+those dimensions. A missing reference, pose, measurement, or box is `None`.
+The entire query returns `None` for an unobserved entity or unsupported
+protocol and sends no packets.
+
 `EntityState.reported_velocity` holds the last velocity vector reported for
 the current visible instance. It reads the vector from its spawn packet
 when available and updates it from `SetActorMotion`. Reports received during
@@ -758,7 +777,9 @@ position using the door outline from `bot.raycast_block()`. Incomplete door
 state can leave the result unknown.
 
 `await bot.interact_entity(runtime_id, hit_height=0.5)` submits a right-click
-at a height above the tracked actor position. To supply a specific point, use
+at a height above the target's verified player feet or its packet position
+when no verified feet are available. `attack_entity` uses the same point
+calculation. To supply a specific point, use
 `await bot.interact_entity_at(runtime_id, (x, y, z))`. This sends one main-hand
 interaction using those three finite world coordinates at protocol precision.
 It uses the current input origin after position synchronization, and raises
