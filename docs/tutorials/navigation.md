@@ -428,8 +428,8 @@ the descent and grounded landing, then settles before walking on. It returns
 `budget` before stepping off if the remaining frames or time fall below the
 minimum for the drop.
 
-Ladder ascents support four rungs in all four horizontal directions, or six
-rungs when climbing toward positive X, in the observed stone-backed layout.
+Ladder ascents support four to six rungs in all four horizontal directions
+in the observed stone-backed layout.
 An ascent needs a verified five-block dry stone deck beyond the top rung, with
 enough clearance and search range for the approach and deck. Ladder descents
 support four to six rungs in the observed stone-backed layout.

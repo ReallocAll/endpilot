@@ -310,6 +310,8 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
     STONE = 0x80310E21
     DANDELION = 0x8E0BE318
     TARGET = (4, 100, 0)
+    LADDER_FACINGS = {(0, 1): 0x547A1F1A, (0, -1): 0x50D01713,
+                      (1, 0): 0x4D260F0C, (-1, 0): 0x497C0705}
     LADDER_DESCENT_FIXTURES = {
         2: ((0, 0), 0, 1, 0, 0x547A1F1A),
         3: ((-16, -14), 0, -1, 180, 0x50D01713),
@@ -2785,8 +2787,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         for x in (-1, 0):
             for z in (-1, 0):
                 self.blocks._sub_chunks[x, 6, z] = None
-        facing = {(0, 1): 0x547A1F1A, (0, -1): 0x50D01713,
-                  (1, 0): 0x4D260F0C, (-1, 0): 0x497C0705}[dx, dz]
+        facing = self.LADDER_FACINGS[dx, dz]
         for step in range(3):
             self.set_block((step * dx, 99, step * dz), self.STONE)
         for y in range(100, 100 + height):
@@ -3369,48 +3370,51 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         await self.check_water_stale_swim_with_crawling(split=True)
 
     async def test_ladder_plan_is_directed_bounded_and_costs_one_up_per_rung(self):
-        for dx, dz, height in ((0, 1, 4), (0, -1, 4), (1, 0, 4), (-1, 0, 4), (1, 0, 6), (-1, 0, 6)):
-            with self.subTest(dx=dx, dz=dz, height=height):
-                self.blocks._updates.clear()
-                self.set_position(0.5, 0.5, teleport=True, on_ground=True)
-                landing, _ = self.prepare_ladder(dx, dz, height)
-                goal = FootGoal(landing)
-                costs = NavigationCosts(up=2.5)
-                rules = NavigationRules(search_radius=7, vertical_radius=height, costs=costs)
-                plan = self.bot.plan_navigation(goal, rules=rules)
-                if height == 6 and dx == -1:
-                    self.assertEqual(plan.status, "unreachable")
-                    continue
-                self.assertEqual((plan.status, plan.nodes, plan.cost),
-                                 ("found", ((0, 100, 0), landing), Fraction(height * 5, 2)))
-                short = NavigationRules(search_radius=6, vertical_radius=height)
-                self.assertEqual(self.bot.plan_navigation(goal, rules=short).status, "unreachable")
-                reverse = FootGoal((0, 100, 0))
-                self.set_position(landing[0] + 0.5, landing[2] + 0.5, y=landing[1] + 1.62,
-                                  teleport=True, on_ground=True)
-                self.assertEqual(self.bot.plan_navigation(reverse, rules=rules).status, "unreachable")
+        for dx, dz in self.LADDER_FACINGS:
+            for height in (4, 5, 6):
+                with self.subTest(dx=dx, dz=dz, height=height):
+                    self.blocks._updates.clear()
+                    self.set_position(0.5, 0.5, teleport=True, on_ground=True)
+                    landing, _ = self.prepare_ladder(dx, dz, height)
+                    goal = FootGoal(landing)
+                    rules = NavigationRules(search_radius=7, vertical_radius=height, costs=NavigationCosts(up=2.5))
+                    plan = self.bot.plan_navigation(goal, rules=rules)
+                    self.assertEqual((plan.status, plan.nodes, plan.cost),
+                                     ("found", ((0, 100, 0), landing), Fraction(height * 5, 2)))
+                    short = NavigationRules(search_radius=6, vertical_radius=height)
+                    self.assertEqual(self.bot.plan_navigation(goal, rules=short).status, "unreachable")
+                    reverse = FootGoal((0, 100, 0))
+                    self.set_position(landing[0] + 0.5, landing[2] + 0.5, y=landing[1] + 1.62,
+                                      teleport=True, on_ground=True)
+                    self.assertEqual(self.bot.plan_navigation(reverse, rules=rules).status, "unreachable")
         self.assertEqual(self.stream.sent, [])
 
     async def test_ladder_requires_rungs_backing_two_layers_and_the_braking_deck(self):
-        landing, _ = self.prepare_ladder()
-        goal = FootGoal(landing)
-        rules = NavigationRules(search_radius=7, vertical_radius=4)
-        for cell, layer, bad, good, status in (
-            ((2, 102, 0), 0, 0x497C0705, 0x4D260F0C, "unreachable"),
-            ((2, 103, 0), 0, self.AIR, 0x4D260F0C, "unreachable"),
-            ((2, 101, 0), 1, self.STONE, self.AIR, "unreachable"),
-            ((3, 102, 0), 0, self.AIR, self.STONE, "unreachable"),
-            ((3, 106, 0), 1, self.STONE, self.AIR, "unreachable"),
-            ((7, 103, 0), 0, self.AIR, self.STONE, "unreachable"),
-            ((7, 106, 0), 0, 0xFFFFFFFE, self.AIR, "unknown"),
-        ):
-            with self.subTest(cell=cell, layer=layer, bad=bad):
-                self.set_block(cell, bad, layer=layer)
-                self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, status)
-                result = await self.bot.navigate(goal, rules=rules, ticks=140, timeout=8)
-                self.assertEqual((result.status, result.frames), (status, 0))
-                self.assertEqual(self.stream.sent, [])
-                self.set_block(cell, good, layer=layer)
+        for (dx, dz), facing in self.LADDER_FACINGS.items():
+            self.blocks._updates.clear()
+            self.set_position(0.5, 0.5, teleport=True, on_ground=True)
+            landing, _ = self.prepare_ladder(dx, dz, height=5)
+            goal = FootGoal(landing)
+            rules = NavigationRules(search_radius=7, vertical_radius=5)
+            self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "found")
+            for step, y, layer, bad, good, status in (
+                (1, 103, 0, self.STONE, self.AIR, "unreachable"),
+                (2, 102, 0, self.LADDER_FACINGS[-dx, -dz], facing, "unreachable"),
+                (2, 104, 0, self.AIR, facing, "unreachable"),
+                (2, 101, 1, self.STONE, self.AIR, "unreachable"),
+                (3, 102, 0, self.AIR, self.STONE, "unreachable"),
+                (3, 107, 1, self.STONE, self.AIR, "unreachable"),
+                (7, 104, 0, self.AIR, self.STONE, "unreachable"),
+                (7, 107, 0, 0xFFFFFFFE, self.AIR, "unknown"),
+            ):
+                cell = (step * dx, y, step * dz)
+                with self.subTest(dx=dx, dz=dz, cell=cell, layer=layer, bad=bad):
+                    self.set_block(cell, bad, layer=layer)
+                    self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, status)
+                    result = await self.bot.navigate(goal, rules=rules, ticks=140, timeout=8)
+                    self.assertEqual((result.status, result.frames), (status, 0))
+                    self.assertEqual(self.stream.sent, [])
+                    self.set_block(cell, good, layer=layer)
 
     async def test_ladder_needs_time_and_frame_budget_before_entering(self):
         landing, _ = self.prepare_ladder()

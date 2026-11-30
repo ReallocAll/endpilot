@@ -31,7 +31,7 @@ _STONE_DROP_HEIGHTS = (2, 3)
 _LADDER_APPROACH = 2
 _LADDER_STRIDE = _LADDER_APPROACH + 1
 _LADDER_DECK_LENGTH = 5
-_LADDER_DESCENT_HEIGHTS = range(4, 7)
+_LADDER_HEIGHTS = range(4, 7)
 _LOWER_SLAB_STRIDES = (4, 3, 5)
 _WATER_SHORT_SPAN = 6
 _WATER_SPANS = (_WATER_SHORT_SPAN, 7, 8)
@@ -711,8 +711,7 @@ def _water_crossing_span(source: Cell, landing: Cell) -> int | None:
 def _is_ladder_climb(source: Cell, landing: Cell) -> bool:
     dx, dz = landing[0] - source[0], landing[2] - source[2]
     height = landing[1] - source[1]
-    return ((abs(dx), abs(dz)) in ((_LADDER_STRIDE, 0), (0, _LADDER_STRIDE)) and height == 4
-            or (dx, dz, height) == (_LADDER_STRIDE, 0, 6))
+    return height in _LADDER_HEIGHTS and (abs(dx), abs(dz)) in ((_LADDER_STRIDE, 0), (0, _LADDER_STRIDE))
 
 
 @dataclass(frozen=True, slots=True)
@@ -734,7 +733,7 @@ class _LadderDescent:
 
 def _ladder_descent_geometry(source: Cell, landing: Cell) -> _LadderDescent | None:
     dx, dz = source[0] - landing[0], source[2] - landing[2]
-    if (source[1] - landing[1] not in _LADDER_DESCENT_HEIGHTS
+    if (source[1] - landing[1] not in _LADDER_HEIGHTS
             or (abs(dx), abs(dz)) not in ((_LADDER_STRIDE, 0), (0, _LADDER_STRIDE))):
         return None
     dx, dz = dx // _LADDER_STRIDE, dz // _LADDER_STRIDE
@@ -1261,8 +1260,8 @@ class _StandingGraph:
         if self.allow_stone_ledge_drop:
             steps.extend((-height, 1, height * down) for height in _STONE_DROP_HEIGHTS)
         if self.allow_ladder:
-            steps.extend(((4, _LADDER_STRIDE, 4 * up), (6, _LADDER_STRIDE, 6 * up)))
-            steps.extend((-height, _LADDER_STRIDE, height * down) for height in _LADDER_DESCENT_HEIGHTS)
+            steps.extend((height, _LADDER_STRIDE, height * up) for height in _LADDER_HEIGHTS)
+            steps.extend((-height, _LADDER_STRIDE, height * down) for height in _LADDER_HEIGHTS)
         if self.allow_gap and self.allow_vertical:
             steps.append((1, 2, max(2 * walk, walk + up)))
             steps.append((2, 3, max(3 * walk, walk + 2 * up)))
