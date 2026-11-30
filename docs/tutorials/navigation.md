@@ -404,7 +404,15 @@ and `expanded` counts all search work for the action.
 
 The standing route uses observed support and clearance. It supports ordinary
 walking, one-block height changes, and specific observed layouts for
-one-block gaps, platform drops, and ladders. A two- or three-block drop needs
+one-block gaps, platform drops, and ladders.
+
+`plan_navigation()` can find a route across a one-block gap. To continue past
+the gap, `navigate()` requires a server-confirmed landing on the far side
+after takeoff in that attempt. In one tested layout on stock BDS 1.26.66.1,
+the bot jumped from rest at the center of the takeoff block and fell into the
+gap. The call returned `unreachable` within its budget.
+
+A two- or three-block drop needs
 observed dry ordinary stone at the ledge and under the first three columns of
 the lower platform along the route, with clearance in both block layers.
 Navigation waits for server corrections matching submitted inputs to confirm
