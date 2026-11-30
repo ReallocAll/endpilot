@@ -100,7 +100,7 @@ _LOWER_SLAB_SETTLE_FRAMES = 6
 # The calibrated walk used 35 moving frames, then three to receive the exit correction and one to stop.
 _LOWER_SLAB_MIN_TICKS = 35 + 4 + _LOWER_SLAB_SETTLE_FRAMES
 _LOWER_SLAB_NEUTRAL_LIMIT = 24
-_LADDER_RELEASE_PROGRESS = 2.0
+_LADDER_RELEASE_PROGRESS = 1.5
 _LADDER_NEUTRAL_FRAMES = 24
 _LADDER_SETTLE_FRAMES = 6
 _LADDER_SETTLE_DISTANCE = 0.035
@@ -4536,6 +4536,10 @@ class Movement:
             def in_travel(position):
                 return in_lane(position) and bottom_eye - 0.05 <= position[1] <= top_eye + 0.35
 
+            def check_step(_origin, proposal):
+                if not in_travel(proposal):
+                    raise _StraightWalkUnsafe
+
             def forget_ground():
                 nonlocal grounded_at, settled_at, settled_frames
                 grounded_at = settled_at = None
@@ -4622,10 +4626,10 @@ class Movement:
                         return abandon("unreachable", "position_changed")
 
                     if (grounded_at is not None and self._observed_ground is True
-                            and on_deck(self.position) and predicted == self.position):
+                            and on_deck(self.position) and on_deck(predicted)):
                         if settled_at is None:
                             settled_at, settled_frames = self.position, 0
-                        if settled_frames >= _LADDER_SETTLE_FRAMES:
+                        if settled_frames >= _LADDER_SETTLE_FRAMES and horizontal_speed() < _REST_SPEED:
                             accepted_level = ly
                             release_input = False
                             use_ground_velocity = True
@@ -4643,7 +4647,13 @@ class Movement:
                         self._set_facing(0.0, heading)
                     elif brake_tick is None:
                         brake_tick = self._tick
-                    await send_input(forward, landing_target=(ly, deck) if forward_frames == 0 else None)
+                    # Ordinary forward input uses the corrected horizontal velocity.
+                    # Keep the observed height until the server reports the next climb step.
+                    try:
+                        await send_input(False, move_vector=(0.0, float(forward)), validate_step=check_step,
+                                         landing_target=(ly, deck) if forward_frames == 0 else None)
+                    except _StraightWalkUnsafe:
+                        return abandon("unreachable", "position_changed")
                     remaining -= 1
                     if forward:
                         forward_frames += 1

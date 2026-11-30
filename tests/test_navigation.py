@@ -2799,6 +2799,76 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
     async def test_ladder_does_not_use_an_ordinary_position_report_as_an_approach_correction(self):
         await self.check_ladder_climb_after_walking(4, approach_report="position")
 
+    async def check_ladder_forward_replay(self, *, stalls):
+        _, target = self.prepare_ladder(height=6)
+        if stalls:
+            corrections = {
+                9: (2.18295, 101.62, True, 0.1117, -0.0784),
+                17: (2.699998, 102.32230, False, 0.0, 0.2),
+                **{tick: (2.699998, 102.82001, False, 0.0, 0.2)
+                   for tick in (23, 31, 39, 47, 55, 63, 79)},
+            }
+        else:
+            # Translate the six-rung stock manual route to the fixture's origin.
+            corrections = {
+                12: (2.5124998, 102.017609, False, 0.0, 0.2),
+                18: (2.5124998, 103.217590, False, 0.0, 0.2),
+                24: (2.5124998, 104.417572, False, 0.0, 0.2),
+                30: (2.5124998, 105.617554, False, 0.0, 0.2),
+                36: (2.5124998, 106.817535, False, 0.0, 0.2),
+                42: (2.5695353, 107.935120, False, 0.034066763, 0.036848012),
+                58: (4.5569067, 107.62, True, 0.017965645, -0.0784),
+            }
+        first = brake = None
+        sleep = asyncio.sleep
+
+        async def yield_frame(_delay):
+            await sleep(0)
+
+        def report():
+            nonlocal first, brake
+            frame = self.stream.sent[-1]
+            tick = int(frame.client_tick)
+            if first is None and frame.move.y:
+                first = tick
+            if first is None:
+                return
+            if brake is None and not frame.move.y:
+                brake = tick
+            correction = corrections.get(tick - first)
+            if correction is not None:
+                x, y, ground, vx, vy = correction
+                self.correct_position(x, y, .5, on_ground=ground, tick=tick, delta=(vx, vy, 0.0))
+
+        self.stream.on_send = report
+        rules = NavigationRules(search_radius=7, vertical_radius=6)
+        with patch("endpilot.movement.asyncio.sleep", yield_frame):
+            result = await self.bot.navigate(FootGoal(target), rules=rules)
+
+        inputs = {frame.client_tick - first: frame for frame in self.stream.sent if frame.client_tick >= first}
+        for tick, delta in enumerate((.1, .1546, .1844116)):
+            frame = inputs[tick]
+            self.assertEqual((frame.move.x, frame.move.y, frame.rot.x, frame.rot.y), (0, 1, 0, -90))
+            self.assertAlmostEqual(frame.pos_delta.x, delta, places=6)
+        self.assertTrue(all(frame.pos_delta.y == 0 for frame in inputs.values()))
+        continued = [frame for frame in self.moving_input() if frame.client_tick > brake]
+        if stalls:
+            self.assertEqual((result.status, result.stand_position), ("unknown", None))
+            self.assertEqual(continued, [])
+        else:
+            self.assertAlmostEqual(inputs[13].pos.x - inputs[13].pos_delta.x, 2.5124998, places=6)
+            self.assertAlmostEqual(inputs[13].pos_delta.x, .02, places=6)
+            self.assertAlmostEqual(inputs[14].pos_delta.x, .0382, places=6)
+            self.assertEqual((result.status, result.stand_position), ("reached", target))
+            self.assertLessEqual(brake, first + 58)
+            self.assertGreaterEqual(continued[0].client_tick, first + 65)
+
+    async def test_ladder_replays_ordinary_forward_and_settles_after_grounded_coast(self):
+        await self.check_ladder_forward_replay(stalls=False)
+
+    async def test_ladder_does_not_continue_from_a_recorded_ascent_stall(self):
+        await self.check_ladder_forward_replay(stalls=True)
+
     async def test_ladder_needs_real_crest_and_ground_after_release_with_full_footprint(self):
         landing, _ = self.prepare_ladder()
         goal = FootGoal(landing)
