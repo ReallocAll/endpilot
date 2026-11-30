@@ -301,6 +301,25 @@ class NavigationEditExecutionTests(_PlacementHarness):
                          ("unknown", 0, 1, 1))
         self.assertEqual((frames[0].move.x, frames[0].move.y), (0, 0))
 
+    async def test_plan_callback_cancellation_prevents_the_first_edit_packet(self):
+        await self.corridor(gap=GAP, support=1)
+
+        def cancel_at_stance(plan):
+            edit, = plan.edits
+            self.assertEqual((edit.kind, edit.stance), ("place", START))
+            asyncio.current_task().cancel()
+
+        async def cancel_then_reuse():
+            with self.assertRaises(asyncio.CancelledError):
+                await self.bot.navigate(self.goal, rules=PLACE, on_plan=cancel_at_stance)
+            self.assertEqual(self.wire.sent, [])
+            self.assertFalse(self.movement._action_lock.locked())
+
+            result = await self.bot.navigate(self.goal, rules=PLACE, ticks=1)
+            self.assertEqual((result.status, len(self.placement_clicks())), ("unknown", 1))
+
+        await asyncio.wait_for(cancel_then_reuse(), 2)
+
     async def test_stop_and_cancel_drain_mining_release(self):
         for cancel in (False, True):
             with self.subTest(cancel=cancel):

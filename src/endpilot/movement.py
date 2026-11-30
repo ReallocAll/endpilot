@@ -4227,11 +4227,18 @@ class Movement:
 
         async def execute_edit(edit):
             nonlocal remaining, edit_submitted
+            owner = asyncio.current_task()
+            initial_cancellations = owner.cancelling()
+            # Deliver a synchronous observer's cancellation before scheduling the edit.
+            await asyncio.sleep(0)
+            if (result := interrupted()) is not None:
+                return result
             start_tick = self._tick
 
             def valid_stance():
                 position = self._input_position
-                return (dimension_is_current() and not self._stop_requested and not expired()
+                return (owner.cancelling() <= initial_cancellations
+                        and dimension_is_current() and not self._stop_requested and not expired()
                         and (follow_wake is None or self._navigation_entity_feet(goal.entity_id, instances) is not None)
                         and self._can_send_input and self._stationary_mining_pose() is not None
                         and self._teleport_pending is None and self._observed_ground is not False
