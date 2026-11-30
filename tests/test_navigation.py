@@ -5020,6 +5020,32 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(self.bot.movement_state.feet_position[0], self.bot.position[0])
         self.assertEqual(len(self.stream.sent), 26)
 
+    async def test_gap_external_motion_revokes_a_grounded_correction_during_settling(self):
+        goal = self.prepare_gap()
+        self.addCleanup(self.stream.subscribe_raw(self.movement._on_packet))
+        b = self.binding
+        impulse = self.stream.protocol.encode(b.SetActorMotionPacket(runtime_id=1, motion=b.Vec3(x=-0.2)))
+        launch = landing = None
+
+        def report_landing_then_motion():
+            nonlocal launch, landing
+            frame = self.stream.sent[-1]
+            tick = int(frame.client_tick)
+            if b.PlayerAuthInputPacket.InputData.START_JUMPING in frame.input_data:
+                launch = tick
+            if launch is not None and tick == launch + 14:
+                self.correct_position(2.5, 101.62, 0.5, on_ground=True, tick=tick)
+                landing = self.bot.position_observation
+            if launch is not None and tick == launch + 20:
+                self.stream.observe(impulse)
+
+        self.stream.on_send = report_landing_then_motion
+        result = await self.bot.navigate(goal, rules=NavigationRules(2, 0), ticks=23)
+
+        self.assertIsNotNone(landing)
+        self.assertIs(self.bot.position_observation, landing)
+        self.assertEqual((result.status, result.frames, result.stand_position), ("budget", 12, None))
+
     async def test_gap_settles_on_the_far_bank_without_replacing_the_last_position_observation(self):
         goal = self.prepare_gap()
         observation = self.bot.position_observation
@@ -5086,6 +5112,47 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     approach_frames = self.stream.sent.index(launch)
                     self.assertGreater(approach_frames, 0)
                     self.assertAlmostEqual(launch.pos.z - launch.pos_delta.z, 7.5, delta=0.05)
+
+    async def test_gap_replanning_cannot_reuse_a_position_report_after_external_motion(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.addCleanup(self.stream.subscribe_raw(self.movement._on_packet))
+        self.set_position(0.5, 0.5, on_ground=True)
+        observation = self.bot.position_observation
+        supported = {(0, 0), (0, 1), (2, 1), (1, 0), (1, 2), (2, 2)}
+        for x in range(-2, 5):
+            for z in range(-2, 5):
+                for y in range(99, 104):
+                    cell = x, y, z
+                    self.set_block(cell, self.STONE if y == 99 and (x, z) in supported else self.AIR)
+                    self.set_block(cell, self.AIR, layer=1)
+        b = self.binding
+        impulse = self.stream.protocol.encode(b.SetActorMotionPacket(runtime_id=1, motion=b.Vec3(x=-0.2)))
+        plans = []
+        invalidated = []
+
+        def change_first_edge(event):
+            if event.kind == "invalidated":
+                invalidated.append(event.reason)
+            if event.kind == "plan" and event.adopted:
+                plans.append(event.plan.nodes)
+                if len(plans) == 1:
+                    self.assertEqual(self.stream.sent, [])
+                    self.stream.observe(impulse)
+                    x, y, z = plans[0][1]
+                    self.set_block((x, y - 1, z), self.AIR)
+
+        goal = FootGoal((2, 100, 2))
+        result = await self.bot.navigate(goal, rules=NavigationRules(4, 0), ticks=80, on_event=change_first_edge)
+
+        self.assertGreaterEqual(len(plans), 2)
+        self.assertEqual((plans[0][0], plans[1][0]), ((0, 100, 0), (0, 100, 0)))
+        self.assertNotEqual(plans[0][1], plans[1][1])
+        self.assertEqual(plans[1][-1], goal.position)
+        self.assertEqual(invalidated[0], "edge_unavailable")
+        self.assertIs(self.bot.position_observation, observation)
+        self.assertEqual(len(self.jump_input()), 0)
+        self.assertEqual((result.status, result.stand_position), ("unknown", None))
 
     async def test_gap_last_silent_settle_frame_cannot_ignore_a_correction(self):
         flags = self.binding.PlayerAuthInputPacket.InputData

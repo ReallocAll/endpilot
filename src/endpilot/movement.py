@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
-from itertools import islice
+from itertools import islice, pairwise
 from struct import pack, unpack
 from time import perf_counter_ns
 from typing import Literal, TYPE_CHECKING
@@ -478,6 +478,7 @@ class Movement:
         self.position: tuple[float, float, float] | None = None
         self._position_observation: PositionObservation | None = None
         self._position_sequence = 0
+        self._external_motion_position_sequence: int | None = None
         self._input_position: tuple[float, float, float] | None = None
         self._ground_correction_tick: int | None = None
         self._server_grounding: _PlayerCorrection | None = None
@@ -958,6 +959,7 @@ class Movement:
         elif raw.packet_id == b.SetActorMotionPacket.ID:
             packet = self.packets.protocol.decode(raw)
             if int(packet.runtime_id) == self.player_id and any((packet.motion.x, packet.motion.y, packet.motion.z)):
+                self._external_motion_position_sequence = self._position_sequence
                 self._invalidate_prediction_pose()
             return
         elif raw.packet_id == b.UpdateAttributesPacket.ID:
@@ -5739,6 +5741,7 @@ class Movement:
         def gap_prediction_stamp():
             observation = self.position_observation
             if (self._observed_ground is not True or observation is None
+                    or observation.sequence == self._external_motion_position_sequence
                     or observation.source not in ("MovePlayer", "CorrectPlayerMovePrediction")):
                 return None
             pose = self._ordinary_prediction_pose()
@@ -5850,6 +5853,7 @@ class Movement:
 
                 grounding = self._server_grounding
                 if (grounding is not None and grounding[1] and self.position is grounding[2]
+                        and self._position_sequence != self._external_motion_position_sequence
                         and jump_tick + _GAP_FORWARD_FRAMES <= grounding[0] < self._tick):
                     if not on_landing(grounding[2]):
                         return abandon("unreachable", "position_changed")
@@ -6161,7 +6165,7 @@ class Movement:
                             route = deque(prefix)
                             gap_walk_origin = None
                             if adopted and flat_walk_origin is not None and walk_origin is not None and not any(self._velocity):
-                                gap_source = next((a for a, b in zip(prefix, prefix[1:]) if _is_gap_jump(a, b)), None)
+                                gap_source = next((a for a, b in pairwise(prefix) if _is_gap_jump(a, b)), None)
                                 if gap_source is not None and walked_flat_to(gap_source, walk_origin):
                                     gap_walk_origin = gap_prediction_stamp()
                             if ordinary_land:
