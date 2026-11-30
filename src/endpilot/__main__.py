@@ -9,13 +9,13 @@ from pathlib import Path
 import re
 import sys
 
-from . import JoinFailureDetails, LoginRefused, Skin
+from . import JoinFailureDetails, LoginRefused
 from ._cli_terminal import (
     _can_read_terminal, _device_terminal, _print_remember_notice, _print_status, _show_device_code, _write_notice,
 )
 from ._join_address import _parse_join_address
 from ._join_failure import _join_failure_code
-from .skin import _SkinModel
+from ._skin_source import _SkinSourceError, _load_skin_source
 
 
 class _Arguments(argparse.ArgumentParser):
@@ -167,8 +167,9 @@ def _parser() -> argparse.ArgumentParser:
                       help="host:port or a raknet://, https:// or http:// server URL")
     join.add_argument("--xbox", action="store_true", help="sign in with an Xbox account")
     _add_account_selector(join, requires_xbox=True)
-    join.add_argument("--skin", type=Path, metavar="PNG", help="use a custom skin PNG for this join")
-    join.add_argument("--skin-model", choices=("wide", "slim"), help="arm model for --skin (default: wide)")
+    join.add_argument("--skin", type=Path, metavar="PATH", help="use a PNG, .mcpack, or skin-pack directory")
+    join.add_argument("--skin-model", choices=("wide", "slim"), help="arm model for a PNG (default: wide)")
+    join.add_argument("--skin-entry", metavar="KEY", help="localization_name of the skin-pack entry to use")
     join.add_argument("--server-key-sha256", metavar="HEX", help="trusted NetherNet server key digest")
     join.add_argument("--hold", type=float, default=2, metavar="SECONDS",
                       help="time to stay connected after spawning (default: 2)")
@@ -182,25 +183,14 @@ def _parser() -> argparse.ArgumentParser:
     forget.add_argument("--xuid", metavar="XUID", help="select a remembered Xbox account")
     skin = accounts.add_parser("skin", help="manage a remembered Xbox account's skin")
     skin_commands = skin.add_subparsers(dest="skin_command", required=True)
-    set_skin = skin_commands.add_parser("set", help="bind a skin PNG to a remembered Xbox account")
-    set_skin.add_argument("skin", type=Path, metavar="PNG", help="path to a custom skin PNG")
-    set_skin.add_argument("--model", choices=("wide", "slim"), default="wide", help="arm model (default: wide)")
+    set_skin = skin_commands.add_parser("set", help="bind a skin to a remembered Xbox account")
+    set_skin.add_argument("skin", type=Path, metavar="PATH", help="path to a PNG, .mcpack, or skin-pack directory")
+    set_skin.add_argument("--model", choices=("wide", "slim"), help="arm model for a PNG (default: wide)")
+    set_skin.add_argument("--entry", metavar="KEY", help="localization_name of the skin-pack entry to save")
     clear_skin = skin_commands.add_parser("clear", help="clear a remembered Xbox account's skin")
     _add_account_selector(set_skin)
     _add_account_selector(clear_skin)
     return parser
-
-
-def _load_skin(path: str | Path, model: _SkinModel, *, saved: bool = False) -> Skin:
-    try:
-        return Skin.from_png(path, model=model)
-    except ImportError:
-        raise _CommandError("PNG skins require Pillow. Install endpilot[skin].") from None
-    except (OSError, ValueError):
-        if saved:
-            raise _CommandError("Could not load the saved Xbox skin. Use join --skin to override it, "
-                                "or run account skin set or account skin clear.") from None
-        raise _CommandError("Could not load the skin PNG. Use a readable 64x32, 64x64, or 128x128 static PNG.") from None
 
 
 async def _join(args, authorize_account=None, *, selected_account=None) -> None:
@@ -209,7 +199,7 @@ async def _join(args, authorize_account=None, *, selected_account=None) -> None:
     if args.skin is None:
         bot = Bot("EndPilot")
     else:
-        bot = Bot("EndPilot", skin=_load_skin(args.skin, args.skin_model or "wide"))
+        bot = Bot("EndPilot", skin=_load_skin_source(args.skin, args.skin_model, entry=args.skin_entry))
 
     hold_failure = None
     try:
@@ -223,7 +213,11 @@ async def _join(args, authorize_account=None, *, selected_account=None) -> None:
                     _write_notice("Xbox account was not remembered. Continuing with this sign-in only.", sys.stderr)
                 if binding is not None and xuid == selected_account.xuid:
                     # The fresh CLI bot reads _skin after acquiring identity and before opening the connection.
-                    bot._skin = _load_skin(binding.path, binding.model, saved=True)
+                    try:
+                        bot._skin = binding.load()
+                    except _SkinSourceError as error:
+                        raise _CommandError("Could not load the saved Xbox skin. Use join --skin to override it, "
+                                            f"or run account skin set or account skin clear. {error}") from None
                 return authorized
 
             credential_provider = credentials
@@ -339,12 +333,7 @@ async def _run_xbox(args) -> None:
             selected = _select_account(verified, args.xuid, name=args.name)
             binding = None
             if args.skin_command == "set":
-                try:
-                    skin_path = args.skin.resolve()
-                except (OSError, ValueError, RuntimeError):
-                    raise _CommandError("Could not resolve the skin PNG path. Check the path and try again.") from None
-                _load_skin(skin_path, args.model)
-                binding = _cache.SkinBinding(str(skin_path), args.model)
+                binding = _cache.SkinBinding.from_path(args.skin, args.model, entry=args.entry)
             async with xbox._locked_cache(path):
                 updated = xbox._cache_operation(
                     _cache.set_account_skin, path, selected.home_account_id, selected.xuid, binding,
@@ -392,6 +381,8 @@ def main(argv: list[str] | None = None) -> int:
                 parser.exit(2, "--name requires --xbox for a join.\n")
         if args.skin_model is not None and args.skin is None:
             parser.exit(2, "--skin-model requires --skin.\n")
+        if args.skin_entry is not None and args.skin is None:
+            parser.exit(2, "--skin-entry requires --skin.\n")
         if not isfinite(args.hold) or args.hold < 0:
             parser.exit(2, "--hold requires a finite, nonnegative duration.\n")
         if args.server_key_sha256 is not None:
@@ -408,7 +399,7 @@ def main(argv: list[str] | None = None) -> int:
     except LoginRefused as error:
         _print_status(_login_refusal_message(error), file=sys.stderr)
         return 1
-    except _CommandError as error:
+    except (_CommandError, _SkinSourceError) as error:
         _print_status(str(error), file=sys.stderr)
         return 1
     except (Exception, SystemExit) as error:

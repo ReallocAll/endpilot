@@ -142,7 +142,7 @@ A legacy record with no verified XUID can be selected from the interactive
 menu. The CLI can ask you to authorize the same account to verify its identity.
 If the upgrade succeeds, the next account list shows its XUID and gamertag.
 
-To use a PNG skin whenever you join with a verified account, see
+To use a custom skin whenever you join with a verified account, see
 [Save a skin for an Xbox account](skins.md#save-a-skin-for-an-xbox-account).
 
 The cache stores renewable credentials in plaintext. Anyone who can read the

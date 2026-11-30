@@ -25,13 +25,16 @@ def animation(
     return result
 
 
-def _serialized_skin(binding, skin_id: str, model: _SkinModel, width: int, height: int, rgba: bytes):
+def _serialized_skin(
+    binding, skin_id: str, model: _SkinModel, width: int, height: int, rgba: bytes, *,
+    geometry_name: str | None = None, geometry_data: str | None = None,
+):
     return binding.SerializedSkinRef(
         id=skin_id,
-        resource_patch=_resource_patch(model),
+        resource_patch=_resource_patch(model, geometry_name=geometry_name),
         skin_image=binding.SkinImage(width=width, height=height, image_bytes=rgba),
         cape_image=binding.SkinImage(width=0, height=0, image_bytes=b""),
-        geometry_data="null",
+        geometry_data="null" if geometry_data is None else geometry_data,
         geometry_data_min_engine_version="0.0.0",
         full_id=skin_id,
         arm_size_type=binding.ArmSizeType[model.upper()],
@@ -47,6 +50,7 @@ def skin_packet(binding, player_uuid: UUID, skin_id: str | Skin, rgba: Sequence[
             raise TypeError("RGBA color is only used with a string skin ID")
         skin = _serialized_skin(
             binding, skin_id._id_for(player_uuid), skin_id.model, skin_id.width, skin_id.height, skin_id.rgba,
+            geometry_name=skin_id.geometry_name, geometry_data=skin_id.geometry_data,
         )
     else:
         if not isinstance(skin_id, str):

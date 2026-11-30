@@ -106,11 +106,13 @@ class _ClientIdentity:
             width, height = _SKIN_WIDTH, _SOLID_SKIN_HEIGHT
             pixels = _BLACK_RGBA * (width * height)
             skin_id = f"endpilot.{self.uuid}"
+            geometry_name, geometry_data = None, ""
         else:
             model = skin.model
             width, height = skin.width, skin.height
             pixels = skin.rgba
             skin_id = skin._id_for(self.uuid)
+            geometry_name, geometry_data = skin.geometry_name, skin.geometry_data or ""
         client_data = {
             "AnimatedImageData": [], "ArmSize": model, "CapeData": "",
             "CapeId": "", "CapeImageHeight": 0, "CapeImageWidth": 0,
@@ -127,10 +129,10 @@ class _ClientIdentity:
             "PlayFabId": self.uuid.hex[:16], "PremiumSkin": False,
             "SelfSignedId": str(self.self_signed_id), "ServerAddress": address,
             "SkinAnimationData": "", "SkinColor": "#0", "SkinData": _b64(pixels),
-            "SkinGeometryData": "", "SkinGeometryDataEngineVersion": _b64(b"0.0.0"),
+            "SkinGeometryData": _b64(geometry_data.encode("utf-8")), "SkinGeometryDataEngineVersion": _b64(b"0.0.0"),
             "SkinId": skin_id,
             "SkinImageHeight": height, "SkinImageWidth": width,
-            "SkinResourcePatch": _b64(_resource_patch(model).encode("ascii")),
+            "SkinResourcePatch": _b64(_resource_patch(model, geometry_name=geometry_name).encode("utf-8")),
             "ThirdPartyName": self.name, "TrustedSkin": False, "UIProfile": 0,
         }
         parts = (json.dumps(auth, separators=(",", ":")).encode(), _sign(client_data, self.key).encode())

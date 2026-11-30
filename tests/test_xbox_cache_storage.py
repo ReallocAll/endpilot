@@ -193,6 +193,29 @@ class XboxCacheStorageTests(unittest.IsolatedAsyncioTestCase):
             _cache.upsert_account(self.path, first)
             self.assertIsNone(_cache.load_accounts(self.path)[1].skin)
 
+    async def test_pack_binding_uses_a_separate_v2_field_and_cannot_conflict_with_png(self):
+        pack = _cache.SkinBinding(str(self.root / "first.mcpack"), None, "ForestKnight")
+        png = _cache.SkinBinding(str(self.root / "other.png"), "slim")
+        async with _cache.locked_cache(self.path):
+            _cache._write_accounts(self.path, (
+                _cache.AccountRecord(_ACCOUNT, _SERIALIZED, _XUID, "First", pack),
+                _cache.AccountRecord(_OTHER_ACCOUNT, _SERIALIZED, _OTHER_XUID, "Other", png),
+            ))
+            data = json.loads(self.path.read_bytes())
+            self.assertEqual(data["version"], 2)
+            first, other = data["accounts"]
+            # The v2 reader only interprets the optional "skin" field.
+            self.assertNotIn("skin", first)
+            self.assertEqual(first["skin_pack"], {"path": pack.path, "entry": pack.entry})
+            self.assertEqual(other["skin"], {"path": png.path, "model": png.model})
+            self.assertNotIn("skin_pack", other)
+            self.assertEqual([account.skin for account in _cache.load_accounts(self.path)], [pack, png])
+
+            first["skin"] = other["skin"]
+            _cache._write_cache(self.path, data)
+            with self.assertRaisesRegex(ValueError, "Xbox cache file is invalid"):
+                _cache.load_accounts(self.path)
+
     async def test_failed_skin_replacement_keeps_the_previous_binding(self):
         account = _cache.AccountRecord(_ACCOUNT, json.dumps(_msal_state(_ACCOUNT)), _XUID, "First")
         previous = _cache.SkinBinding(str(self.root / "first.png"), "slim")

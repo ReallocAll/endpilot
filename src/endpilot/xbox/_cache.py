@@ -11,7 +11,11 @@ from pathlib import Path
 import re
 import stat
 import sys
+from typing import Self
 from uuid import UUID, uuid4
+
+from .._skin_source import _SkinSourceError, _is_skin_pack, _load_skin_source
+from ..skin import Skin, _SkinModel
 
 if os.name == "nt":
     import msvcrt
@@ -150,16 +154,41 @@ def _validate_profile(xuid: object, gamertag: object) -> None:
 
 @dataclass(frozen=True, slots=True)
 class SkinBinding:
-    """The absolute local PNG path and classic skin model saved for an account."""
+    """The local source saved for an account, with a PNG model or a pack entry selector."""
 
     path: str
-    model: str
+    model: _SkinModel | None
+    entry: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.path, str) or "\0" in self.path or not Path(self.path).is_absolute():
             raise ValueError("Xbox account skin requires an absolute path")
-        if not isinstance(self.model, str) or self.model not in ("wide", "slim"):
-            raise ValueError("Xbox account skin model must be 'wide' or 'slim'")
+        if self.model is not None:
+            if self.model not in ("wide", "slim"):
+                raise ValueError("Xbox account skin model must be 'wide' or 'slim'")
+            if self.entry is not None:
+                raise ValueError("Xbox account skin cannot specify a PNG model and a pack entry")
+        elif self.entry is not None and (not isinstance(self.entry, str) or not self.entry.strip()):
+            raise ValueError("Xbox account skin pack requires a valid entry selector")
+
+    @classmethod
+    def from_path(cls, path: str | Path, model: _SkinModel | None, *, entry: str | None = None) -> Self:
+        """Resolve and validate a host-local source before it can replace a saved binding."""
+        try:
+            path = Path(path)
+            pack = _is_skin_pack(path)
+            resolved = path.resolve()
+            if pack and not _is_skin_pack(resolved):
+                # A .mcpack link can point to an archive with a different suffix.
+                resolved = path.absolute()
+        except (OSError, ValueError, RuntimeError):
+            raise _SkinSourceError("Could not resolve the skin path. Check the path and try again.") from None
+        _load_skin_source(resolved, model, entry=entry, pack=pack)
+        return cls(str(resolved), None if pack else (model or "wide"), entry)
+
+    def load(self) -> Skin:
+        """Reload the saved source using the format established when it was bound."""
+        return _load_skin_source(self.path, self.model, entry=self.entry, pack=self.model is None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,9 +235,15 @@ def _read_cache(path: Path) -> tuple[int | None, dict[str, AccountRecord]]:
             skin = None
             if "skin" in entry:
                 binding = entry["skin"]
-                if not isinstance(binding, dict) or binding.keys() != {"path", "model"}:
+                if ("skin_pack" in entry or not isinstance(binding, dict) or binding.keys() != {"path", "model"}
+                        or binding["model"] not in ("wide", "slim")):
                     raise ValueError
                 skin = SkinBinding(binding["path"], binding["model"])
+            elif "skin_pack" in entry:
+                binding = entry["skin_pack"]
+                if not isinstance(binding, dict) or binding.keys() != {"path", "entry"}:
+                    raise ValueError
+                skin = SkinBinding(binding["path"], None, binding["entry"])
             account = AccountRecord(entry["home_account_id"], entry["serialized_cache"],
                                     entry["xuid"], entry["gamertag"], skin)
             if account.home_account_id in accounts or account.xuid in xuids:
@@ -306,6 +341,11 @@ def _write_accounts(path: Path, accounts: Iterable[AccountRecord]) -> None:
         entry = asdict(account)
         if account.skin is None:
             del entry["skin"]
+        elif account.skin.model is None:
+            entry["skin_pack"] = entry.pop("skin")
+            del entry["skin_pack"]["model"]
+        else:
+            del entry["skin"]["entry"]
         entries.append(entry)
     _write_cache(path, {"version": 2, "accounts": entries})
 

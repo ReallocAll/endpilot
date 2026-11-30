@@ -1,4 +1,4 @@
-# Use a classic PNG skin
+# Use custom skins and skin packs
 
 Complete the [SDK and NetherNet installation](../../README.md#install) for
 your platform. This example uses a local offline-mode NetherNet server.
@@ -20,27 +20,36 @@ to 8 bits per color sample. Choose `wide` for four-pixel arms (the default)
 or `slim` for three-pixel arms. Classic 64×32 Steve textures typically use
 `wide`.
 
-Pass `--skin` to use a PNG for one join, with `--skin-model` to choose the
-arm width. This works with both offline and Xbox login.
+Pass `--skin` to use a PNG, `.mcpack` file, or unpacked skin-pack directory for
+one join. `--skin-model` chooses the arm width for a standalone PNG. A pack
+entry supplies its texture and geometry. These options work with both offline
+and Xbox login.
 
 ```sh
 python -m endpilot join http://127.0.0.1:19132 --skin knight.png --skin-model slim
-python -m endpilot join raknet://bedrock.example:19132 --xbox --name Knight --skin alternate.png
+python -m endpilot join raknet://bedrock.example:19132 --xbox --name Knight --skin outfits.mcpack --skin-entry ForestKnight
+python -m endpilot join raknet://127.0.0.1:19132 --skin ./unpacked-outfits --skin-entry ForestKnight
 ```
 
-`Skin.from_png()` decodes the file into an immutable RGBA snapshot with its
-original dimensions. Pass that snapshot as `skin=` when you create the bot.
-Use `Skin.from_png("knight.png", model="slim")` to choose slim arms in Python.
-The constructor skin is used for each login, including RakNet and joins that
-use a credential provider.
+For a pack with multiple entries, use the exact `localization_name` from its
+`skins.json`. For a single-entry pack, the selector is optional. Pass the pack
+directory that contains `skins.json`, or use a `.mcpack` with `skins.json` at
+the root. Custom geometry is read from `geometry.json`.
+
+In Python, `Skin.from_png("knight.png", model="slim")` loads a standalone
+texture, and `Skin.from_pack("outfits.mcpack", entry="ForestKnight")` loads a
+pack entry. Both return immutable snapshots that you can pass as `skin=` when
+you create the bot. The constructor skin is used for each login, including
+RakNet and joins that use a credential provider.
 
 ## Save a skin for an Xbox account
 
-Use `account skin set` to attach a PNG to a saved Xbox account with a
-verified XUID. Use `account skin clear` to remove the binding.
+Use `account skin set` to attach a PNG or skin pack to a saved Xbox account
+with a verified XUID. Use `account skin clear` to remove the binding.
 
 ```sh
 python -m endpilot account skin set knight.png --name Knight --model slim
+python -m endpilot account skin set outfits.mcpack --name Knight --entry ForestKnight
 python -m endpilot join raknet://bedrock.example:19132 --xbox --name Knight
 python -m endpilot account skin clear --name Knight
 ```
@@ -52,14 +61,24 @@ use. A legacy account needs a verified XUID before you can bind a skin to it.
 See [Manage saved Xbox accounts](login.md#manage-saved-xbox-accounts) for
 gamertag matching and account verification.
 
-`account skin set` stores the absolute path and model locally under the
-account's XUID. The model defaults to `wide`. The PNG stays in its original
-location and is read at each join that uses the binding.
+`account skin set` validates the source before replacing the current binding.
+It saves the absolute path and the PNG arm model or the pack entry selector
+locally. The source stays in its original location and is read at each join
+that uses the binding.
+Older EndPilot versions can still read the saved account. They ignore its
+skin-pack binding and may drop that binding when they rewrite the cache.
 
-The CLI first uses the PNG passed with `--skin`, even when the bound file is
-missing or invalid. Otherwise, it uses the binding for the signed-in Xbox
-account if present, or the SDK default. A missing or invalid PNG selected for
-login fails the join.
+The CLI first uses the source passed with `--skin`, even when the bound source
+is missing or invalid. Otherwise, it uses the binding for the signed-in Xbox
+account if present, or the SDK default. A missing or invalid skin selected for
+login fails the join. Restore the source, update the binding, clear it, or
+use `--skin` for a one-time override.
+
+In MCP, use `account_skin_set` with a host-local `path`, an optional `entry`
+for a pack or `model` for a standalone PNG, and the account's `xuid` or
+`gamertag`. Use `account_skin_clear` to remove the saved binding. The CLI and
+MCP share the same account cache. The saved skin is applied on the next MCP
+join with that account, including `connect` and `switch_account`.
 
 ## Change the skin after joining
 
@@ -110,4 +129,6 @@ session. Watch from a second client on a server that relays skin updates to see
 the bot go from blue to orange and back to blue. Overwriting the PNG leaves the
 earlier in-memory snapshot intact, so the last update can reuse `original`.
 
+Pass a skin pack entry to the same method with
+`await bot.change_skin(Skin.from_pack("outfits.mcpack", entry="ForestKnight"))`.
 The `change_skin(skin_id, rgba)` form also submits a solid-color 64×32 skin.

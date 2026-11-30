@@ -1,12 +1,17 @@
-"""Bedrock skin snapshots and classic textures for submission."""
+"""Bedrock skin snapshots and local textures and geometry for submission."""
 
 import hashlib
+import json
 from dataclasses import dataclass, field
+from io import BytesIO
 from os import SEEK_CUR, PathLike
+from pathlib import Path
 from struct import error as StructError
 from struct import unpack
 from typing import BinaryIO, Literal, Self
 from uuid import UUID
+
+from ._skin_pack import _SLIM_GEOMETRY, _WIDE_GEOMETRY, _json_object, _load_pack
 
 
 _SKIN_WIDTH = 64
@@ -90,9 +95,10 @@ def _validate_model(model: _SkinModel) -> None:
         raise ValueError("skin model must be 'wide' or 'slim'")
 
 
-def _resource_patch(model: _SkinModel) -> str:
-    geometry = "geometry.humanoid.customSlim" if model == "slim" else "geometry.humanoid.custom"
-    return f'{{"geometry":{{"default":"{geometry}"}}}}'
+def _resource_patch(model: _SkinModel, geometry_name: str | None = None) -> str:
+    if geometry_name is None:
+        geometry_name = _SLIM_GEOMETRY if model == "slim" else _WIDE_GEOMETRY
+    return json.dumps({"geometry": {"default": geometry_name}}, separators=(",", ":"))
 
 
 def _verify_png_end(source: BinaryIO) -> None:
@@ -108,14 +114,54 @@ def _verify_png_end(source: BinaryIO) -> None:
         raise ValueError("skin PNG must contain a valid IEND chunk")
 
 
+def _pillow_image_module():
+    try:
+        from PIL import Image
+    except ModuleNotFoundError as error:
+        if error.name != "PIL":
+            raise
+        raise ImportError("PNG skins require Pillow. Install endpilot[skin].") from error
+    return Image
+
+
+def _decode_png(source: BinaryIO, Image) -> tuple[bytes, int, int]:
+    try:
+        with Image.open(source, formats=("PNG",)) as image:
+            if image.size not in _CLASSIC_PNG_SIZES:
+                raise ValueError("skin PNG must be 64×32, 64×64 or 128×128 pixels")
+            if image.get_format_mimetype() == "image/apng":
+                raise ValueError("skin PNG must be a static image")
+            image.verify()
+
+        _verify_png_end(source)
+        # The PNG IHDR bit depth is lost when Pillow reduces 16-bit pixels.
+        source.seek(24)
+        bit_depth, = source.read(1)
+        if bit_depth > 8:
+            raise ValueError("skin PNG must use at most 8 bits per color sample")
+        source.seek(0)
+        with Image.open(source, formats=("PNG",)) as image:
+            transparent = image.info.get("transparency")
+            if image.mode == "L" and bit_depth in (2, 4) and transparent is not None:
+                # Pillow expands grayscale pixels to a byte but may leave tRNS unscaled.
+                max_sample = (1 << bit_depth) - 1
+                if transparent <= max_sample:
+                    image.info["transparency"] = transparent * (255 // max_sample)
+            return image.convert("RGBA").tobytes(), image.width, image.height
+    except (Image.DecompressionBombError, IndexError, OSError, StructError, SyntaxError) as error:
+        raise ValueError("skin must be a valid PNG") from error
+
+
 @dataclass(frozen=True, slots=True)
 class Skin:
-    """An immutable classic skin with RGBA bytes in PNG row order."""
+    """An immutable skin with RGBA bytes in PNG row order and optional model geometry."""
 
     rgba: bytes = field(repr=False)
     model: _SkinModel = field(default="wide", kw_only=True)
     width: int = field(default=64, kw_only=True)
     height: int = field(default=64, kw_only=True)
+    geometry_name: str | None = field(default=None, kw_only=True)
+    geometry_data: str | None = field(default=None, repr=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _validate_model(self.model)
@@ -126,46 +172,42 @@ class Skin:
             raise TypeError("skin RGBA must be immutable bytes")
         if len(self.rgba) != self.width * self.height * 4:
             raise ValueError(f"skin RGBA must contain exactly {self.width}×{self.height} pixels")
+        if self.geometry_name is not None or self.geometry_data is not None:
+            if (
+                not isinstance(self.geometry_name, str) or not self.geometry_name.strip()
+                or not isinstance(self.geometry_data, str)
+            ):
+                raise ValueError("skin geometry requires a name and a JSON string")
+            try:
+                self.geometry_name.encode("utf-8")
+            except UnicodeError as error:
+                raise ValueError("skin geometry name must be valid UTF-8") from error
+            _json_object(self.geometry_data, "skin geometry data")
 
     @classmethod
     def from_png(cls, path: str | PathLike[str], *, model: _SkinModel = "wide") -> Self:
         """Read a 64×32, 64×64 or 128×128 static PNG with up to 8 bits per color sample."""
         _validate_model(model)
-        try:
-            from PIL import Image
-        except ModuleNotFoundError as error:
-            if error.name != "PIL":
-                raise
-            raise ImportError("PNG skins require Pillow. Install endpilot[skin].") from error
-
+        image_module = _pillow_image_module()
         with open(path, "rb") as source:
-            try:
-                with Image.open(source, formats=("PNG",)) as image:
-                    if image.size not in _CLASSIC_PNG_SIZES:
-                        raise ValueError("skin PNG must be 64×32, 64×64 or 128×128 pixels")
-                    if image.get_format_mimetype() == "image/apng":
-                        raise ValueError("skin PNG must be a static image")
-                    image.verify()
+            rgba, width, height = _decode_png(source, image_module)
+        return cls(rgba, model=model, width=width, height=height)
 
-                _verify_png_end(source)
-                # The PNG IHDR bit depth is lost when Pillow reduces 16-bit pixels.
-                source.seek(24)
-                bit_depth, = source.read(1)
-                if bit_depth > 8:
-                    raise ValueError("skin PNG must use at most 8 bits per color sample")
-                source.seek(0)
-                with Image.open(source, formats=("PNG",)) as image:
-                    transparent = image.info.get("transparency")
-                    if image.mode == "L" and bit_depth in (2, 4) and transparent is not None:
-                        # Pillow expands grayscale pixels to a byte but may leave tRNS unscaled.
-                        max_sample = (1 << bit_depth) - 1
-                        if transparent <= max_sample:
-                            image.info["transparency"] = transparent * (255 // max_sample)
-                    return cls(image.convert("RGBA").tobytes(), model=model, width=image.width, height=image.height)
-            except (Image.DecompressionBombError, IndexError, OSError, StructError, SyntaxError) as error:
-                raise ValueError("skin must be a valid PNG") from error
+    @classmethod
+    def from_pack(cls, path: str | PathLike[str], *, entry: str | None = None) -> Self:
+        """Load from an .mcpack archive or pack root. Multi-skin packs need a localization name."""
+        texture, name, data = _load_pack(Path(path), entry)
+        model = "slim" if name == _SLIM_GEOMETRY else "wide"
+        rgba, width, height = _decode_png(BytesIO(texture), _pillow_image_module())
+        return cls(
+            rgba, model=model, width=width, height=height,
+            geometry_name=name if data is not None else None, geometry_data=data,
+        )
 
     def _id_for(self, player_uuid: UUID) -> str:
         description = f"{self.model}:{self.width}x{self.height}:".encode("ascii")
-        digest = hashlib.sha256(description + self.rgba).hexdigest()
-        return f"endpilot.{player_uuid}.{digest}"
+        digest = hashlib.sha256(description + self.rgba)
+        if self.geometry_data is not None:
+            digest.update(_resource_patch(self.model, self.geometry_name).encode("utf-8"))
+            digest.update(self.geometry_data.encode("utf-8"))
+        return f"endpilot.{player_uuid}.{digest.hexdigest()}"

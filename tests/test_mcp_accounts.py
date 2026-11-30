@@ -1,6 +1,7 @@
 """Verify MCP account tooling with private temporary stores and synthetic issuance."""
 
 import asyncio
+import base64
 from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
 from importlib import import_module
 from importlib.util import find_spec
@@ -19,8 +20,8 @@ from unittest.mock import patch
 from endpilot import Bot, LoginRefused, xbox
 from endpilot._cli_terminal import _print_remember_notice
 from endpilot._mcp_accounts import AccountError, MCPAccounts
-from test_cli_skins_login import LoginCapture
-from test_skin import _png, _texture
+from test_cli_skins_login import LoginCapture, PACK_GEOMETRY, PACK_GEOMETRY_NAME, write_skin_pack
+from test_skin import WIDE, _png, _texture
 from test_xbox_device_flow import ACCESS_TOKEN, CODE, DEVICE, MACHINE_CODE, TOKEN, URI, _MsalTestCase, public_key
 from test_xbox_provider_join import HttpIssuers, RETAIL_ISSUER, wire
 
@@ -33,6 +34,12 @@ _REFRESH = "local-mcp-refresh-secret"
 _ACCESS = "local-msal-access"
 _SECRETS = (ACCESS_TOKEN, MACHINE_CODE, _REFRESH, _ACCESS)
 _getaddrinfo = socket.getaddrinfo
+
+
+def _resolve_loopback(host, port, *, type):
+    if host != "127.0.0.1":
+        raise AssertionError(f"unexpected host {host!r}")
+    return _getaddrinfo(host, port, type=type, flags=socket.AI_NUMERICHOST)
 
 
 @unittest.skipUnless(_HAS_XBOX, "requires the Xbox extra")
@@ -166,11 +173,7 @@ class MCPAccountTests(_MsalTestCase):
         services.issued.clear()
         capture = LoginCapture(services)
 
-        def resolve_loopback(host, port, *, type):
-            self.assertEqual(host, "127.0.0.1")
-            return _getaddrinfo(host, port, type=type, flags=socket.AI_NUMERICHOST)
-
-        with patch.object(socket, "getaddrinfo", new=resolve_loopback):
+        with patch.object(socket, "getaddrinfo", new=_resolve_loopback):
             async with wire.LocalServer(capture, "raknet", reject=True).listen() as peer:
                 bot = Bot("Local test")
                 try:
@@ -202,6 +205,53 @@ class MCPAccountTests(_MsalTestCase):
         self.assertEqual(await self.accounts.account_forget(), {"forgotten": True, **_ACCOUNT})
         self.assertEqual(await self.accounts.account_forget(), {"forgotten": False})
         self.assertEqual((await self.run_cli("list")).strip(), "No remembered Xbox accounts.")
+
+    @unittest.skipUnless(all(find_spec(name) for name in ("PIL", "mcp", "raknet")), "requires skin, MCP and RakNet")
+    async def test_registered_tools_bind_and_join_with_selected_pack_entry(self):
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        from endpilot.mcp_server import create_server
+        from endpilot.xbox import _cache
+
+        services = self.services()
+        self.authority(self.token())
+        started = await self.accounts.account_add()
+        self.assertEqual((await self.final_status(started["authorization_id"]))["account"], _ACCOUNT)
+        pack = Path(os.environ["HOME"]) / "account.mcpack"
+        custom = _texture(31)
+        write_skin_pack(pack, [("wide", _texture(19), WIDE), ("custom", custom, PACK_GEOMETRY_NAME)])
+
+        server = create_server()
+        saved = await server.call_tool("account_skin_set", {"path": str(pack), "entry": "custom", "xuid": wire.XUID})
+        self.assertEqual(saved.structured_content, _ACCOUNT)
+        account, = _cache.load_accounts(self.path)
+        self.assertEqual(account.skin, _cache.SkinBinding(str(pack.resolve()), None, "custom"))
+
+        previous = self.path.read_bytes()
+        with self.assertRaisesRegex(ToolError, "Could not load the skin pack.*entry"):
+            await server.call_tool("account_skin_set", {"path": str(pack), "entry": "missing", "xuid": wire.XUID})
+        self.assertEqual(self.path.read_bytes(), previous)
+
+        services.issued.clear()
+        capture = LoginCapture(services)
+        with patch.object(socket, "getaddrinfo", new=_resolve_loopback):
+            async with wire.LocalServer(capture, "raknet", reject=True).listen() as peer:
+                refused = await server.call_tool("connect", {"url": f"raknet://{peer.address}", "xuid": wire.XUID})
+                if peer.failure is not None:
+                    raise peer.failure
+                self.assertTrue(refused.is_error)
+                self.assertIn("Bedrock login was refused", refused.content[0].text)
+                self.assertTrue(peer.login_seen.is_set())
+        self.assertEqual(capture.identity, (wire.XUID, wire.PROFILE))
+        self.assertEqual(base64.b64decode(capture.client["SkinData"], validate=True), b"".join(custom))
+        self.assertEqual(json.loads(base64.b64decode(capture.client["SkinResourcePatch"], validate=True)),
+                         {"geometry": {"default": PACK_GEOMETRY_NAME}})
+        self.assertEqual(json.loads(base64.b64decode(capture.client["SkinGeometryData"], validate=True)), PACK_GEOMETRY)
+
+        pack.unlink()
+        with self.assertRaisesRegex(ToolError, "Could not load the saved Xbox skin.*account_skin_clear"):
+            await server.call_tool("connect", {"url": "raknet://127.0.0.1:1", "xuid": wire.XUID})
+        self.assertEqual(_cache.load_accounts(self.path)[0].skin, account.skin)
 
     async def test_legacy_account_can_be_listed_and_forgotten_without_a_verified_profile(self):
         from endpilot.xbox import _cache

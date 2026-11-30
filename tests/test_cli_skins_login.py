@@ -17,6 +17,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs
 from uuid import UUID
+from zipfile import ZipFile
 
 from cryptography.hazmat.primitives import serialization
 
@@ -30,6 +31,42 @@ from test_xbox_provider_join import HttpIssuers, OAUTH_ENDPOINT, RETAIL_ISSUER, 
 KNIGHT = ("knight.tenant", "9007199254740993", "Knight")
 OTHER = ("other.tenant", "9007199254740995", "Other Player")
 DEFAULT_SKIN = (64, 32, "wide", bytes((0, 0, 0, 255)) * 64 * 32)
+PACK_GEOMETRY_NAME = "geometry.endpilot.entry_fixture"
+PACK_GEOMETRY = {
+    "format_version": "1.12.0",
+    "minecraft:geometry": [{
+        "description": {"identifier": PACK_GEOMETRY_NAME, "texture_width": 64, "texture_height": 64},
+        "bones": [{"name": "head", "pivot": [0, 24, 0], "cubes": [
+            {"origin": [-4, 24, -4], "size": [8, 8, 8], "uv": [0, 0]},
+        ]}],
+    }],
+}
+
+
+def write_skin_pack(path, entries):
+    skins = []
+    manifest = {
+        "format_version": 1,
+        "header": {"name": "EndPilot fixture", "uuid": "6b70d9cf-4ae4-489f-ab41-aa61340a630c", "version": [1, 0, 0]},
+        "modules": [{"type": "skin_pack", "uuid": "474feb04-5018-46a8-9352-f1e2fded0bbd", "version": [1, 0, 0]}],
+    }
+    files = {"manifest.json": json.dumps(manifest), "geometry.json": json.dumps(PACK_GEOMETRY)}
+    for index, (key, rows, geometry) in enumerate(entries):
+        name = f"texture-{index}.png"
+        skins.append({"localization_name": key, "geometry": geometry, "texture": name, "type": "free"})
+        files[name] = _png(64, 64, rows)
+    files["skins.json"] = json.dumps({
+        "serialize_name": "EndPilotFixture", "localization_name": "EndPilotFixture", "skins": skins,
+    })
+
+    if path.suffix.lower() == ".mcpack":
+        with ZipFile(path, "w") as archive:
+            for name, data in files.items():
+                archive.writestr(name, data)
+    else:
+        path.mkdir(exist_ok=True)
+        for name, data in files.items():
+            (path / name).write_bytes(data.encode() if isinstance(data, str) else data)
 
 
 class LoginCapture:
@@ -95,7 +132,7 @@ class CliSkinLoginTests(unittest.IsolatedAsyncioTestCase):
         path.write_bytes(_png(width, height, rows))
         return path, (width, height, model, b"".join(rows))
 
-    async def assert_login(self, identity, expected_skin, *options, services=None, answer=None):
+    async def assert_login(self, identity, expected_skin, *options, services=None, answer=None, custom_geometry=False):
         capture = LoginCapture(services)
         # Refuse only after receiving the signed login so the CLI exits before spawn.
         async with wire.LocalServer(capture, "raknet", reject=True).listen() as peer:
@@ -112,10 +149,12 @@ class CliSkinLoginTests(unittest.IsolatedAsyncioTestCase):
         client = capture.client
         self.assertEqual((client["SkinImageWidth"], client["SkinImageHeight"]), (width, height))
         self.assertEqual(client["ArmSize"], model)
-        geometry = SLIM if model == "slim" else WIDE
+        geometry = PACK_GEOMETRY_NAME if custom_geometry else (SLIM if model == "slim" else WIDE)
         self.assertEqual(json.loads(base64.b64decode(client["SkinResourcePatch"], validate=True)),
                          {"geometry": {"default": geometry}})
         self.assertEqual(base64.b64decode(client["SkinData"], validate=True), rgba)
+        if custom_geometry:
+            self.assertEqual(json.loads(base64.b64decode(client["SkinGeometryData"], validate=True)), PACK_GEOMETRY)
         return terminal
 
     async def seed_account(self, account):
@@ -138,7 +177,7 @@ class CliSkinLoginTests(unittest.IsolatedAsyncioTestCase):
         status, out, err, _ = await self.run_cli("account", "skin", *arguments)
         self.assertEqual(status, 0, out + err)
 
-    async def assert_xbox_login(self, account, skin, *arguments, answer=None, expired=None):
+    async def assert_xbox_login(self, account, skin, *arguments, answer=None, expired=None, custom_geometry=False):
         import httpx
         from endpilot.xbox import _verify
 
@@ -174,7 +213,7 @@ class CliSkinLoginTests(unittest.IsolatedAsyncioTestCase):
                            ISSUER=RETAIL_ISSUER),
         ):
             terminal = await self.assert_login((xuid, name), skin, "--xbox", *arguments,
-                                               services=services, answer=answer)
+                                               services=services, answer=answer, custom_geometry=custom_geometry)
         self.assertEqual(refreshes, [f"refresh-{expired or home_id}"])
         self.assertEqual(services.calls.count("device-grant"), int(expired is not None))
         return terminal
@@ -183,6 +222,67 @@ class CliSkinLoginTests(unittest.IsolatedAsyncioTestCase):
         path, skin = self.make_skin(11, 128, 128, "slim")
         await self.assert_login((None, "EndPilot"), skin, "--skin", str(path), "--skin-model", "slim")
         await self.assert_login((None, "EndPilot"), DEFAULT_SKIN)
+
+    async def test_offline_join_uses_selected_mcpack_entry(self):
+        path = self.home / "skins.mcpack"
+        wide, custom = _texture(11), _texture(17)
+        write_skin_pack(path, [("wide", wide, WIDE), ("custom", custom, PACK_GEOMETRY_NAME)])
+        await self.assert_login((None, "EndPilot"), (64, 64, "wide", b"".join(custom)),
+                                "--skin", str(path), "--skin-entry", "custom", custom_geometry=True)
+
+        address = "raknet://127.0.0.1:1"
+        status, out, err, _ = await self.run_cli("join", address, "--skin", str(path))
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("Could not load the skin pack.", err)
+        self.assertIn("entry", err.lower())
+        status, _, err, _ = await self.run_cli("join", address, "--skin", str(path), "--skin-model", "wide")
+        self.assertEqual(status, 1)
+        self.assertIn("arm model for a skin pack", err)
+
+    @unittest.skipUnless(_HAS_STORAGE, "requires the Xbox extra")
+    async def test_saved_pack_loads_from_directory_and_keeps_binding_on_invalid_replacement(self):
+        from endpilot import xbox
+        from endpilot.xbox import _cache
+
+        directory = self.home / "unpacked skins"
+        slim = _texture(23)
+        write_skin_pack(directory, [("slim", slim, SLIM)])
+        await self.seed_account(KNIGHT)
+        await self.account_skin("set", str(directory))
+        cache = xbox.account_cache_path()
+        record, = _cache.load_accounts(cache)
+        self.assertEqual(record.skin, _cache.SkinBinding(str(directory.resolve()), None))
+        previous = cache.read_bytes()
+
+        status, _, err, _ = await self.run_cli("account", "skin", "set", str(directory), "--entry", "missing")
+        self.assertEqual(status, 1)
+        self.assertIn("Could not load the skin pack.", err)
+        self.assertIn("entry", err.lower())
+        self.assertEqual(cache.read_bytes(), previous)
+        await self.assert_xbox_login(KNIGHT, (64, 64, "slim", b"".join(slim)))
+
+    @unittest.skipUnless(_HAS_STORAGE, "requires the Xbox extra")
+    async def test_saved_mcpack_symlink_to_zip_reloads_on_login(self):
+        from endpilot import xbox
+        from endpilot.xbox import _cache
+
+        archive = self.home / "original.mcpack"
+        rows = _texture(27)
+        write_skin_pack(archive, [("wide", rows, WIDE)])
+        target = archive.rename(self.home / "original.zip")
+        alias = self.home / "selected.mcpack"
+        try:
+            alias.symlink_to(target)
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                self.skipTest("creating Windows symlinks requires developer mode or a privilege")
+            raise
+
+        await self.seed_account(KNIGHT)
+        await self.account_skin("set", str(alias))
+        record, = _cache.load_accounts(xbox.account_cache_path())
+        self.assertEqual(record.skin, _cache.SkinBinding(str(alias.absolute()), None))
+        await self.assert_xbox_login(KNIGHT, (64, 64, "wide", b"".join(rows)))
 
     @unittest.skipUnless(_HAS_STORAGE, "requires the Xbox extra")
     async def test_saved_selection_override_and_clear(self):

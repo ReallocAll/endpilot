@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 from functools import wraps
 import hmac
 import json
-from pathlib import Path
 from secrets import token_bytes
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 from uuid import uuid4
@@ -14,8 +13,9 @@ from uuid import uuid4
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from . import xbox
+from ._skin_source import _SkinSourceError
 from .authentication import BedrockCredentialProvider, _public_key_b64
-from .skin import Skin, _SkinModel
+from .skin import _SkinModel
 
 if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
@@ -75,6 +75,8 @@ def _account_errors():
         yield
     except AccountError:
         raise
+    except _SkinSourceError as error:
+        raise AccountError(str(error)) from None
     except xbox.XboxAccountIdentityUnverified:
         raise AccountError("Microsoft could not verify the account identifier during silent authorization.") from None
     except xbox.XboxMicrosoftAccountMismatch:
@@ -124,17 +126,6 @@ def _select_verified_account(
     if len(matches) != 1:
         raise AccountError("Multiple verified Xbox accounts match. Specify an XUID from account_list.")
     return matches[0]
-
-
-def _load_skin(path: str | Path, model: _SkinModel, *, saved: bool = False) -> Skin:
-    try:
-        return Skin.from_png(path, model=model)
-    except ImportError:
-        raise AccountError("PNG skins require Pillow. Install endpilot[skin].") from None
-    except (OSError, ValueError):
-        if saved:
-            raise AccountError("Could not load the saved Xbox skin. Use account_skin_set or account_skin_clear.") from None
-        raise AccountError("Use a readable 64x32, 64x64, or 128x128 static skin PNG.") from None
 
 
 class MCPAccounts:
@@ -209,18 +200,18 @@ class MCPAccounts:
                 return {"forgotten": forgotten, **self._account_summary(selected)}
 
     async def account_skin_set(
-        self, path: str, model: _SkinModel = "wide", xuid: str | None = None, gamertag: str | None = None,
+        self, path: str, model: _SkinModel | None = None, xuid: str | None = None, gamertag: str | None = None,
+        *, entry: str | None = None,
     ) -> _Account:
-        """Save a host-local skin PNG for a remembered Xbox account."""
+        """Save a host-local PNG, .mcpack, or skin-pack directory for a remembered Xbox account.
+
+        Use model for a PNG (default wide) or entry for a pack (the skin's localization_name).
+        """
         with _account_errors():
             from .xbox import _cache
 
-            try:
-                skin_path = Path(path).resolve()
-            except (OSError, ValueError, RuntimeError):
-                raise AccountError("Could not resolve the skin PNG path.") from None
-            _load_skin(skin_path, model)
-            return await self._set_skin(_cache.SkinBinding(str(skin_path), model), xuid, gamertag)
+            binding = _cache.SkinBinding.from_path(path, model, entry=entry)
+            return await self._set_skin(binding, xuid, gamertag)
 
     async def account_skin_clear(self, xuid: str | None = None, gamertag: str | None = None) -> _Account:
         """Clear the saved skin for a remembered Xbox account."""
@@ -256,7 +247,11 @@ class MCPAccounts:
                     raise AccountError("The signed-in Xbox profile differs from the selected account.")
                 if selected.skin is not None and bot._skin is None:
                     # The SDK reads the skin after receiving the session's credentials.
-                    bot._skin = _load_skin(selected.skin.path, selected.skin.model, saved=True)
+                    try:
+                        bot._skin = selected.skin.load()
+                    except _SkinSourceError as error:
+                        raise AccountError("Could not load the saved Xbox skin. Use account_skin_set or "
+                                           f"account_skin_clear. {error}") from None
                 return result
 
         return credentials

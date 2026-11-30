@@ -76,7 +76,7 @@ disconnects. For RakNet, Xbox sign-in, or a longer CLI session, see the
 ## Tutorials
 
 - [Connect to a server and sign in to Xbox](docs/tutorials/login.md)
-- [Use and change a custom PNG skin](docs/tutorials/skins.md)
+- [Use and change a custom skin](docs/tutorials/skins.md)
 - [Plan and execute a route](docs/tutorials/navigation.md)
 - [Open containers and transfer items](docs/tutorials/containers.md)
 
