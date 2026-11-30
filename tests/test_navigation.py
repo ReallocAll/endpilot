@@ -1833,11 +1833,78 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(neutrals), 2)
                 else:
                     self.assertEqual(result.status, "unknown")
-                    self.assertEqual(len(boosts), 1 if mode == "duplicate" else 2)
-                    after_boost = [p for p in self.stream.sent if p.client_tick > boosts[-1]]
-                    self.assertEqual(len(after_boost), 3 if mode == "duplicate" else 2)
+                    self.assertEqual(len(boosts), 1)
+                    after_boost = [p for p in self.stream.sent if p.client_tick > boosts[0]]
+                    self.assertEqual(len(after_boost), 3)
                     self.assertTrue(all(p.move.x == p.move.y == 0 for p in after_boost))
                 self.assert_released()
+        self.stream.on_send = None
+
+    async def test_navigation_waits_for_the_neutral_ticks_walk_reset(self):
+        goal = self.prepare_sprint_route()
+        loop = asyncio.get_running_loop()
+        for mode in ("late_reset", "persistent", "stop", "cancel", "geometry"):
+            with self.subTest(mode=mode):
+                self.set_position(.5, .5, on_ground=True, teleport=True)
+                self.set_block((1, 101, 0), self.AIR)
+                self.report_sprint_speed(self.movement._tick - 1, .10)
+                self.stream.sent.clear()
+                sent_release = asyncio.Event()
+                boosted = released = None
+                restored = False
+                restore = None
+
+                def report():
+                    nonlocal boosted, released, restore
+                    frame = self.stream.sent[-1]
+                    if boosted is None and frame.pos.x >= .9:
+                        boosted = frame.client_tick
+                        self.report_sprint_speed(boosted, .13, vanilla=True)
+                    elif boosted is not None and released is None:
+                        self.assertEqual((frame.move.x, frame.move.y), (0, 0))
+                        released = frame.client_tick
+                        sent_release.set()
+                        if mode in ("late_reset", "geometry"):
+                            def reset():
+                                nonlocal restored
+                                if mode == "geometry":
+                                    self.set_block((1, 101, 0), self.STONE)
+                                restored = True
+                                self.report_sprint_speed(released, .10)
+                            restore = loop.call_later(.110, reset)
+                    elif released is not None and not restored:
+                        self.assertEqual((frame.move.x, frame.move.y), (0, 0))
+
+                self.stream.on_send = report
+                action = asyncio.create_task(self.bot.navigate(goal, rules=NavigationRules(8, 0)))
+                try:
+                    await asyncio.wait_for(sent_release.wait(), 2)
+                    if mode == "stop":
+                        await asyncio.sleep(.075)
+                        await self.bot.stop_moving()
+                    elif mode == "cancel":
+                        await asyncio.sleep(.075)
+                        action.cancel()
+                    if mode == "cancel":
+                        with self.assertRaises(asyncio.CancelledError):
+                            await action
+                    else:
+                        result = await asyncio.wait_for(action, 4)
+                        expected = {"late_reset": "reached", "persistent": "unknown", "stop": "stopped",
+                                    "geometry": "unreachable"}
+                        self.assertEqual(result.status, expected[mode])
+                    if mode == "geometry":
+                        terminal = [p for p in self.stream.sent if p.client_tick > released]
+                        self.assertEqual(len(terminal), 2)
+                        self.assertTrue(all(p.pos_delta.x == p.pos_delta.z == 0 for p in terminal))
+                    self.assertIsNone(self.movement._navigation_wake)
+                    self.assert_released()
+                finally:
+                    if restore is not None:
+                        restore.cancel()
+                    if not action.done():
+                        action.cancel()
+                        await asyncio.gather(action, return_exceptions=True)
         self.stream.on_send = None
 
     async def test_navigation_sprint_uses_vanilla_speed_then_brakes_for_arrival_or_turn(self):

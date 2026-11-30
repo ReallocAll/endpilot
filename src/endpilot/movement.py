@@ -73,6 +73,7 @@ _DRY_CRUISE_FLOORS = frozenset({
 _HORIZONTAL_STEPS = ((0, 1), (1, 0), (0, -1), (-1, 0))
 _DOOR_PANEL_INSET = 3 / 16 + _PLAYER_HALF_WIDTH
 _SPRINT_FORWARD_THRESHOLD = 0.8
+_SPRINT_RESET_TIMEOUT = 4 * TICK_PERIOD_NS / 1e9
 _DROP_PICKUP_RADIUS = 1.2
 _DROP_DIRECT_PROBE_RADIUS = NavigationRules().search_radius
 _FLIGHT_HORIZONTAL_ACCELERATION = 0.049
@@ -968,6 +969,8 @@ class Movement:
                             previous = self._observed_walk_speed_at
                             if previous is None or previous[1] != stamp[1] or stamp[0] > previous[0]:
                                 self._observed_walk_speed_at = stamp
+                            if self._navigation_wake is not None:
+                                self._navigation_wake.set()
                         elif sprint_speed and len(mods) == 1:
                             mod = mods[0]
                             if (str(mod.id) == "d208fc00-42aa-4aad-9276-d5446530de43"
@@ -3483,7 +3486,7 @@ class Movement:
         release_input = False
         release_sneak = False
         release_walk_height = None
-        release_narrow_corridor = None
+        release_ground_corridor = None
         ladder_deck = None
         use_ground_velocity = not legacy and self._observed_ground is not False
         rolling = False
@@ -3877,17 +3880,37 @@ class Movement:
             return reset is not None and reset[1] == generation and recovered_sprint[0] < reset[0] < tick
 
         async def release_sprint(corridor, walk_args):
-            nonlocal recovered_sprint, remaining, release_input
+            nonlocal recovered_sprint, remaining, release_input, release_ground_corridor
             marker = self._observed_sprint_speed_at
-            await send_input(False, move_vector=(0., 0.), **walk_args,
-                             validate_step=lambda a, b: check_cruise_step(a, b, corridor, neutral_sprint=True))
-            recovered_sprint = marker
-            remaining -= 1
-            release_input = True
-            await asyncio.sleep(.05)
-            # Give the server the same bounded interval to remove the real boost.
-            if self._observed_sprint_speed_at is not None:
-                await asyncio.sleep(.05)
+            previous_wake = self._navigation_wake
+            wake = self._navigation_wake = previous_wake or asyncio.Event()
+
+            def can_wait():
+                return (not (self._stop_requested or self._server_disconnected)
+                        and self._pose_generation == marker[1] and dimension_is_current())
+
+            try:
+                tick = await send_input(False, move_vector=(0., 0.), **walk_args,
+                                        validate_step=lambda a, b: check_cruise_step(a, b, corridor, neutral_sprint=True))
+                recovered_sprint = marker
+                remaining -= 1
+                release_input = True
+                release_ground_corridor = corridor
+                try:
+                    async with asyncio.timeout(_SPRINT_RESET_TIMEOUT):
+                        # Keep the usual input cadence even if the reset arrives during send.
+                        await asyncio.sleep(TICK_PERIOD_NS / 1e9)
+                        while can_wait():
+                            wake.clear()
+                            if (self._observed_walk_speed_at == (tick, marker[1])
+                                    and self._standard_ground_motion(blocks)):
+                                return
+                            await wake.wait()
+                except TimeoutError:
+                    if can_wait():
+                        raise _StraightWalkUnsafe from None
+            finally:
+                self._navigation_wake = previous_wake
 
         def walk_leg(source, destination):
             if source == destination and graph.is_door(source):
@@ -4032,7 +4055,7 @@ class Movement:
                     and (self._entities is None or self._entities.vehicle() is None))
 
         async def release(*, budgeted=False, sneak_changed=False, guard=None) -> bool:
-            nonlocal remaining, release_walk_height, release_narrow_corridor, sprint_start, sprint_corridor
+            nonlocal remaining, release_walk_height, release_ground_corridor, sprint_start, sprint_corridor
             active_sprint, checked_strip = sprint_start, sprint_corridor
             if active_sprint is not None:
                 self._sprint_key = False
@@ -4073,15 +4096,15 @@ class Movement:
                     validate = None
                     if release_walk_height is not None:
                         validate = partial(check_surface_coast, release_walk_height)
-                    elif release_narrow_corridor is not None:
-                        validate = partial(check_cruise_coast, corridor=release_narrow_corridor)
+                    elif release_ground_corridor is not None:
+                        validate = partial(check_cruise_coast, corridor=release_ground_corridor)
                     try:
                         await self._send_input(False, move_vector=neutral, walk_height=release_walk_height,
                                                validate_step=validate)
                     except _StraightWalkUnsafe:
                         # Release direction from the last input pose when new terrain invalidates the coast.
                         neutral = None
-                        release_walk_height = release_narrow_corridor = None
+                        release_walk_height = release_ground_corridor = None
                         await self._send_input(False)
                 else:
                     await self._send_input(False, move_vector=neutral, sneak_changed=sneak_changed and frame == 0)
@@ -5945,7 +5968,7 @@ class Movement:
                         if route[0][1] == current_y and (stopped_here or through_center or ladder_top):
                             if stopped_here:
                                 rolling = False
-                                release_walk_height = release_narrow_corridor = None
+                                release_walk_height = release_ground_corridor = None
                             corner_corridor = corner = recenter_corridor = None
                             wide_corner = False
                             anchor = route.popleft()
@@ -6156,7 +6179,7 @@ class Movement:
                             if turning:
                                 corner_corridor = corner
                                 anchor = route.popleft()
-                            release_narrow_corridor = (corridor if corner_corridor is not None
+                            release_ground_corridor = (corridor if corner_corridor is not None
                                                        and len(corner_corridor) == 2 else None)
                             submitted += int(max(map(abs, directions)) > 0.01)
                         else:
@@ -6172,7 +6195,7 @@ class Movement:
                                 await send_input(True, **walk_args)
                             except _StraightWalkUnsafe:
                                 return abandon("unknown", "edge_unavailable")
-                            release_narrow_corridor = None
+                            release_ground_corridor = None
                             submitted += 1
                         release_walk_height = walk_height if not (door_entry or door_exit) else None
                         release_input = True
