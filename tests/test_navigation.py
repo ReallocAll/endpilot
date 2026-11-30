@@ -4229,6 +4229,22 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
         self.assertEqual(self.stream.sent, [])
 
+    def test_deepslate_brick_lower_slab_lane_requires_observed_dry_clearance(self):
+        middle = (7, 219, 7)
+        self.prepare_lower_slab_lane(missing_extra=middle, span=3)
+        for x in (6, 7):
+            self.set_block((x, 219, 7), 0x6A2BCA58)  # Lower deepslate-brick slab.
+        source, destination = (5, 220, 7), (8, 220, 7)
+        goal = FootGoal(destination)
+        rules = NavigationRules(3, 2)
+
+        with self.subTest(overlay="unobserved"):
+            self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unknown")
+        self.set_block(middle, self.AIR, layer=1)
+        with self.subTest(overlay="air"):
+            plan = self.bot.plan_navigation(goal, rules=rules)
+            self.assertEqual((plan.status, plan.nodes), ("found", (source, destination)))
+
     async def test_lower_slab_lane_uses_dry_grass_banks_without_weakening_support_checks(self):
         self.prepare_lower_slab_lane(span=3)
         source, destination = (5, 220, 7), (8, 220, 7)

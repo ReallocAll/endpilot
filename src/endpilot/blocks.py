@@ -2446,7 +2446,8 @@ class Blocks:
         state = None if floor is None else self._vanilla_state(floor.runtime_id)
         if state is None:
             return None
-        if (state.name not in ("minecraft:smooth_stone_slab", "minecraft:stone_brick_slab")
+        if (state.name not in ("minecraft:smooth_stone_slab", "minecraft:stone_brick_slab",
+                               "minecraft:deepslate_brick_slab")
                 or state.collision_boxes != ((0, 0, 0, 1, 0.5, 1),)):
             return False
         properties = _vanilla_state_properties(state.name, floor.runtime_id, hashed=self.hashed_runtime_ids)
