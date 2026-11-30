@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from endpilot import AllGoal, EntityNearGoal, FootGoal, ItemRegistrySnapshot, NavigationEdit, NavigationRules, PlayerAbilities, XZGoal
-from endpilot.blocks import HASHED_AIR_RUNTIME_ID
+from endpilot.blocks import HASHED_AIR_RUNTIME_ID, vanilla_block_state_from_properties
 from endpilot.entities import Entities
 from endpilot.movement import Movement
 from test_placement import STONE, _PlacementHarness
@@ -15,6 +15,9 @@ START = (0, 100, 0)
 DESTINATION = (4, 100, 0)
 OBSTACLE = (2, 100, 0)
 GAP = (1, 99, 0)
+DESCENT_START = (0, 101, 0)
+DESCENT_GOAL = FootGoal((2, 100, 0))
+DESCENT_OBSTACLE = (1, 101, 0)
 PICKAXE_ID = 100
 STONE_ID = 101
 OTHER_ITEM_ID = 102
@@ -57,6 +60,20 @@ class NavigationEditExecutionTests(_PlacementHarness):
         await self.deliver(*terrain, pose,
                            self.slot(int(tool), item_id=PICKAXE_ID, block_runtime_id=0),
                            self.slot(support, slot=1, item_id=STONE_ID, block_runtime_id=STONE))
+        self.wire.sent.clear()
+
+    async def descent(self, *, on_ground=True):
+        obsidian = vanilla_block_state_from_properties("minecraft:obsidian", {}, hashed=True).runtime_id
+        terrain = []
+        for cell in product(range(-1, 4), range(98, 104), range(-1, 2)):
+            x, y, z = cell
+            clear = z == 0 and (x == 0 and y in (101, 102) or x in (1, 2) and y in (100, 101, 102))
+            runtime_id = STONE if cell == DESCENT_OBSTACLE else HASHED_AIR_RUNTIME_ID if clear else obsidian
+            terrain.extend((self.block(cell, runtime_id), self.block(cell, layer=1)))
+        pose = self.b.MovePlayerPacket(
+            player_id=7, pos=self.b.Vec3(x=0.5, y=102.62, z=0.5), on_ground=on_ground, reset_position=0,
+        )
+        await self.deliver(*terrain, pose, self.slot(1, item_id=PICKAXE_ID, block_runtime_id=0))
         self.wire.sent.clear()
 
     @property
@@ -162,6 +179,64 @@ class NavigationEditExecutionTests(_PlacementHarness):
         self.assertEqual(plans[1].edits, ())
         self.assertEqual(result.expanded, sum(plan.expanded for plan in plans))
         self.assertIsNone(self.blocks.mining_target)
+
+    async def test_descent_dig_waits_for_air_then_landing_and_continues_to_goal(self):
+        await self.descent()
+        plans = []
+        mining = asyncio.Event()
+        airborne = False
+        neutral_frames = 0
+
+        def report_position(frame, *, x, y, on_ground):
+            self.wire.push(self.b.CorrectPlayerMovePredictionPacket(
+                pos=self.b.Vec3(x=x, y=y, z=0.5), pos_delta=self.b.Vec3(x=0, y=0, z=0),
+                on_ground=on_ground, tick=frame.client_tick,
+            ))
+
+        def observe(packet_id):
+            nonlocal airborne, neutral_frames
+            if packet_id != self.b.PlayerAuthInputPacket.ID:
+                return
+            frame = self.wire.sent[-1]
+            if frame.player_block_actions:
+                mining.set()
+            elif not airborne and frame.pos.x >= 1.0:
+                airborne = True
+                report_position(frame, x=1.6, y=102.38, on_ground=False)
+            elif airborne and not frame.move.y:
+                neutral_frames += 1
+                if neutral_frames in (1, 3):
+                    report_position(frame, x=1.5, y=101.62, on_ground=neutral_frames == 3)
+
+        unsubscribe = self.packets.subscribe_sent(observe)
+        self.addCleanup(unsubscribe)
+        pending = asyncio.create_task(self.bot.navigate(DESCENT_GOAL, rules=DIG, on_plan=plans.append))
+        self.addAsyncCleanup(self.stop_task, pending)
+        await asyncio.wait_for(mining.wait(), 3)
+        action, = self.mining_actions()
+        self.assertEqual(action.player_action_type.name, "START_DESTROY_BLOCK")
+        self.assertEqual((action.pos.x, action.pos.y, action.pos.z, action.facing), (*DESCENT_OBSTACLE, 4))
+        self.assertEqual(plans[0].edits, (NavigationEdit("dig", DESCENT_START, DESCENT_OBSTACLE, STONE_NAME),))
+        await self.deliver(self.block(DESCENT_OBSTACLE, STONE))
+        self.assertFalse(pending.done())
+        self.assertFalse(airborne)
+
+        await self.deliver(self.block(DESCENT_OBSTACLE))
+        result = await asyncio.wait_for(pending, 4)
+        self.assertGreaterEqual(neutral_frames, 3)
+        self.assertEqual((result.status, result.stand_position), ("reached", DESCENT_GOAL.position))
+        self.assertTrue(all(plan.goal == DESCENT_GOAL for plan in plans))
+        self.assertEqual((plans[1].start, plans[1].edits), (DESCENT_START, ()))
+        self.assertEqual(sum(action.player_action_type.name == "START_DESTROY_BLOCK" for action in self.mining_actions()), 1)
+
+    async def test_descent_does_not_dig_without_permission_or_grounded_stance(self):
+        for rules, on_ground in ((replace(DIG, max_digs=0), True), (DIG, False)):
+            with self.subTest(rules=rules, on_ground=on_ground):
+                await self.descent(on_ground=on_ground)
+                result = await self.bot.navigate(DESCENT_GOAL, rules=rules, timeout=0.5)
+                self.assertIn(result.status, ("unknown", "unreachable"))
+                self.assertEqual(self.wire.sent, [])
+                self.assertEqual(self.blocks.observed_block(DESCENT_OBSTACLE).runtime_id, STONE)
 
     async def test_dig_does_not_advance_after_the_air_receipt_matches(self):
         await self.corridor(obstacle=OBSTACLE, tool=False)

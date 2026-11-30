@@ -81,6 +81,64 @@ class NavigationEditPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.blocks.observed_block(obstacle).runtime_id, self.STONE)
         self.assertEqual(self.stream.sent, [])
 
+    def test_descent_digs_only_authorized_obstructions_in_landing_and_runout_clearance(self):
+        route = ((0, 101, 0), (1, 100, 0), (2, 100, 0))
+        goal = FootGoal(route[-1])
+        self.set_position(0.5, 0.5, y=102.62, on_ground=True)
+        overhead = ((1, 102, 0), (2, 102, 0))
+        self.terrain(route, gaps=overhead)
+        open_plan = self.plan(goal)
+        self.assertEqual((open_plan.status, open_plan.nodes, open_plan.edits), ("found", route, ()))
+
+        for obstacle in ((1, 101, 0), *overhead):
+            with self.subTest(obstacle=obstacle):
+                self.terrain(route, obstructions=(obstacle,), gaps=overhead)
+                forbidden = self.plan(goal, rules=replace(self.RULES, max_digs=0))
+                self.assertEqual((forbidden.status, forbidden.edits), ("unreachable", ()))
+                plan = self.plan(goal)
+                self.assertEqual((plan.status, plan.nodes, plan.cost), ("found", route, open_plan.cost + 8))
+                self.assertEqual(plan.edits, (NavigationEdit("dig", route[0], obstacle, "minecraft:stone"),))
+                self.assertEqual(self.blocks.observed_block(obstacle).runtime_id, self.STONE)
+        self.assertEqual(self.stream.sent, [])
+
+    def test_descent_dig_requires_observed_dry_clearance_and_supported_runout(self):
+        route = ((0, 101, 0), (1, 100, 0), (2, 100, 0))
+        obstacle = (1, 101, 0)
+        goal = FootGoal(route[-1])
+        overhead = ((1, 102, 0), (2, 102, 0))
+        self.set_position(0.5, 0.5, y=102.62, on_ground=True)
+        for unobserved in (obstacle, overhead[1], (2, 99, 0)):
+            with self.subTest(unobserved=unobserved):
+                self.terrain(route, obstructions=(obstacle,), gaps=overhead)
+                self.blocks._updates.pop((*unobserved, 1))
+                plan = self.plan(goal)
+                self.assertEqual((plan.status, plan.edits), ("unknown", ()))
+                self.set_block(unobserved, self.WATER, layer=1)
+                plan = self.plan(goal)
+                self.assertEqual((plan.status, plan.edits), ("unreachable", ()))
+
+        for unsupported in ((0, 100, 0), (1, 99, 0), (2, 99, 0)):
+            with self.subTest(unsupported=unsupported):
+                self.terrain(route, obstructions=(obstacle,), gaps=(*overhead, unsupported))
+                self.assertEqual(self.plan(goal).edits, ())
+        self.assertEqual(self.stream.sent, [])
+
+    def test_short_descent_dig_preserves_the_observed_runout_wall(self):
+        route = ((0, 101, 0), (1, 100, 0), (1, 100, 1))
+        obstacle = (1, 101, 0)
+        wall = tuple((2, y, 0) for y in range(99, 103))
+        grass = vanilla_block_state_from_properties("minecraft:grass_block", {}, hashed=True).runtime_id
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.set_position(0.5, 0.5, y=102.62, on_ground=True)
+        self.terrain(route, obstructions=(obstacle, *wall), gaps=((1, 102, 0),))
+        for floor in ((0, 100, 0), (1, 99, 0)):
+            self.set_block(floor, grass)
+        plan = self.plan(FootGoal(route[-1]))
+        self.assertEqual((plan.status, plan.nodes), ("found", route))
+        self.assertEqual(plan.edits, (NavigationEdit("dig", route[0], obstacle, "minecraft:stone"),))
+        self.assertEqual(self.stream.sent, [])
+
     def test_unknown_layers_remain_unknown_and_cannot_supply_an_edit(self):
         route = (self.START, (1, 100, 0), (2, 100, 0))
         gap, missing = (1, 99, 0), (1, 101, 0)

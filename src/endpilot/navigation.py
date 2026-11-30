@@ -1131,27 +1131,40 @@ class _StandingGraph:
     def _edit_step(
         self, graph: "_StandingGraph", source: Cell, destination: Cell, edits: _EditState,
         support: BlockState | None, eye: Point | None, can_dig: Callable[[Cell], bool] | None, place_count: int,
-        ascent_start: tuple[Point, tuple[float, float]] | None,
+        ascent_start: tuple[Point, tuple[float, float]] | None, *, clear_runout: bool = False,
     ) -> tuple[_EditState, tuple[NavigationEdit, ...], bool] | None:
         sx, sy, sz = source
         x, y, z = destination
         rising = y == sy + 1
-        if not graph.in_bounds(destination) or (rising and not graph.allow_vertical):
+        descending = y == sy - 1
+        if not graph.in_bounds(destination) or (y != sy and not graph.allow_vertical):
             return None
         blocks = graph.blocks
         floor = (x, y - 1, z)
         source_floor = (sx, sy - 1, sz)
-        stance_evidence = (
-            blocks._flat_stance(source),
+        stance_evidence = [
+            blocks._flat_stance(source, allow_vegetation=descending),
             blocks._stance_air(blocks.observed_block(source_floor, layer=1)),
             blocks._stance_air(blocks.observed_block(floor, layer=1)),
-        )
+        ]
+        clearance = [(destination, not rising and not descending), ((x, y + 1, z), False)]
+        if descending:
+            # The descent crosses the lower column at the upper standing height.
+            clearance.append(((x, y + 2, z), False))
+            buffer = _runout(source, destination)
+            bx, by, bz = buffer
+            stance_evidence.append(blocks._stance_air(blocks.observed_block((bx, by - 1, bz), layer=1)))
+            if clear_runout:
+                if not graph.in_bounds(buffer):
+                    return None
+                feet = blocks.observed_block_state(buffer)
+                fern = feet is not None and feet.name == "minecraft:fern"
+                clearance.extend(((buffer, fern), ((bx, by + 1, bz), False), ((bx, by + 2, bz), False)))
         if False in stance_evidence:
             return None
         confirmed = all(stance_evidence)
         if eye is None:
             eye = (sx + 0.5, sy + 1.62, sz + 0.5)
-        clearance = [(destination, not rising), ((x, y + 1, z), False)]
         if rising:
             clearance.extend((((sx, sy + 2, sz), False), ((sx, sy + 3, sz), False)))
             ceiling = (x, y + 2, z)
@@ -1175,7 +1188,7 @@ class _StandingGraph:
             confirmed &= extra is True
             digs.append(NavigationEdit("dig", source, position, material.name))
 
-        place = blocks._stance_support(floor) is False
+        place = not descending and blocks._stance_support(floor) is False
         if place:
             if (support is None or len(edits.placed) >= place_count or floor in edits.dug
                     or blocks._stance_air(blocks.observed_block(floor)) is not True):
@@ -1358,7 +1371,7 @@ class _StandingGraph:
                             continue
                         next_state = (neighbor, edits) if allow_edits else neighbor
                         candidate = rank.cost + cost
-                        can_edit_step = allow_edits and stride == 1 and dy in (0, 1)
+                        can_edit_step = allow_edits and stride == 1 and (dy in (0, 1) or (dy == -1 and dig_enabled))
                         old_rank = ranks.get(next_state)
                         move = i * len(moves) + j
                         if not can_edit_step and old_rank is not None and candidate > old_rank.cost:
@@ -1371,8 +1384,16 @@ class _StandingGraph:
                         uncertain |= edge is None
                         actions = ()
                         if edge is False and can_edit_step:
-                            edited = self._edit_step(graph, cell, neighbor, edits, support, start_eye if is_start else None,
-                                                     can_dig, place_count, edge_start)
+                            eye = start_eye if is_start else None
+                            edited = self._edit_step(graph, cell, neighbor, edits, support, eye, can_dig,
+                                                     place_count, edge_start,
+                                                     clear_runout=dy == -1 and not graph.allow_short_descent)
+                            if dy == -1 and graph.allow_short_descent and (edited is None or not edited[2]):
+                                # A bounded descent can keep an observed wall beyond the landing.
+                                extended = self._edit_step(graph, cell, neighbor, edits, support, eye, can_dig,
+                                                           place_count, edge_start, clear_runout=True)
+                                if extended is not None and (edited is None or extended[2]):
+                                    edited = extended
                             if edited is None:
                                 continue
                             updated, actions, edit_confirmed = edited
