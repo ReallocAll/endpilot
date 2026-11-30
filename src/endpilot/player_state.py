@@ -19,8 +19,10 @@ VITAL_ATTRIBUTES = {
     "minecraft:player.experience": "experience_progress",
 }
 _JUMP_BOOST_EFFECT = 8
+_SPEED_EFFECT = 1
+_AIR_CONTROL_EFFECTS = frozenset((24, 27))  # Levitation and slow falling.
 # Bedrock movement effects: speed, slowness, jump boost, levitation, slow falling.
-_JUMP_MOVEMENT_EFFECTS = frozenset((1, 2, _JUMP_BOOST_EFFECT, 24, 27))
+_JUMP_MOVEMENT_EFFECTS = frozenset((_SPEED_EFFECT, 2, _JUMP_BOOST_EFFECT)) | _AIR_CONTROL_EFFECTS
 _FLOAT32 = Struct("<f")
 _MAX_EXPERIENCE_LEVEL_2225 = 24791
 
@@ -231,9 +233,22 @@ class PlayerState:
 
     def _gap_jump_allowed(self) -> bool:
         """Check observed player state for the calibrated ground jump."""
+        return self._ordinary_ground_controls() and _JUMP_MOVEMENT_EFFECTS.isdisjoint(self._effects)
+
+    def _ordinary_ground_controls(self) -> bool:
         return (not self._closed and not self._disconnected and not self.is_dead
-                and self.abilities.flying is False and self.flight_target(require_permission=False)[0] is False
-                and _JUMP_MOVEMENT_EFFECTS.isdisjoint(self._effects))
+                and self.abilities.flying is False and self.flight_target(require_permission=False)[0] is False)
+
+    def _speed_effect_walk_allowed(self, movement_speed: float) -> bool:
+        effect = self._effects.get(_SPEED_EFFECT)
+        walk_speed = self.abilities.walk_speed
+        if (effect is None or effect.amplifier < 0 or walk_speed is None or walk_speed <= 0
+                or not self._ordinary_ground_controls() or 2 in self._effects
+                or not _AIR_CONTROL_EFFECTS.isdisjoint(self._effects)):
+            return False
+        # Use the effective movement attribute for motion. Verify that it matches the observed Speed effect.
+        expected = walk_speed * (1 + 0.2 * (effect.amplifier + 1))
+        return math.isfinite(movement_speed) and math.isclose(movement_speed, expected, rel_tol=0, abs_tol=1e-6)
 
     def _jump_boost_level(self) -> int | None:
         boost = self._effects.get(_JUMP_BOOST_EFFECT)

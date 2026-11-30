@@ -66,6 +66,7 @@ class VanillaBlockState:
     plain_masonry: bool = False
     collision_boxes: BlockCollisionBoxes | None = None
     dry_collision_boxes: BlockCollisionBoxes | None = None
+    friction: float = 0.6
 
 
 @cache
@@ -90,6 +91,7 @@ def _catalog() -> tuple[tuple[VanillaBlockState | None, ...], dict[int, int]]:
     cubes = set(terrain["unit_cubes"])
     unsafe = set(terrain["unsafe_support"])
     plain_masonry = set(terrain["plain_masonry"])
+    friction_overrides = dict(terrain["friction_overrides"])
     beds = {row[0]: BedBlockState(*row[1:]) for row in data["bed_states"]}
     names = []
     for last, name in data["block_names"]:
@@ -101,6 +103,7 @@ def _catalog() -> tuple[tuple[VanillaBlockState | None, ...], dict[int, int]]:
             _LADDER_FACINGS.get(hash_id), _PISTON_FACINGS.get(hash_id),
             plain_masonry=index in plain_masonry, collision_boxes=collision_shapes[collision_id],
             dry_collision_boxes=dry_collision_shapes.get(index),
+            friction=friction_overrides.get(index, 0.6),
         )
         for index, ((hash_id, rule_id), shape_id, collision_id) in enumerate(
             zip(data["palette"], outlines["shape_ids"], collision["shape_ids"], strict=True)

@@ -58,9 +58,15 @@ def terrain_indices(blocks, block_types):
     unit_cubes = []
     unsafe_support = []
     plain_masonry = []
+    friction_overrides = []
     stone_types = {entry["name"] for entry in block_types if "stone" in entry["tags"]}
     full_cell = [0, 0, 0, 1, 1, 1]
     for index, block in enumerate(blocks):
+        friction = block["friction"]
+        if not isfinite(friction) or friction <= 0:
+            raise ValueError(f"invalid ground friction for {block['name']}: {friction}")
+        if friction != 0.6:
+            friction_overrides.append((index, friction))
         if block["collision_shapes"] != [full_cell]:
             continue
         unit_cubes.append(index)
@@ -77,6 +83,7 @@ def terrain_indices(blocks, block_types):
         "unit_cubes": unit_cubes,
         "unsafe_support": unsafe_support,
         "plain_masonry": plain_masonry,
+        "friction_overrides": friction_overrides,
     }
 
 

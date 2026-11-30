@@ -1473,6 +1473,36 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(release), 2)
                     self.assertTrue(pose.moving)
                     self.assertGreater(pose.velocity[0], .003)
+                    await self.movement._send_input(False)
+                    self.assertTrue(self.bot.movement_state.moving)
+                    cell = (math.floor(pose.feet_position[0]), 220, math.floor(pose.feet_position[2]))
+                    self.assertEqual(self.bot.plan_navigation(FootGoal(cell)).status, "unknown")
+
+    async def test_direct_diagonal_on_thin_snow_does_not_predict_release_across_new_ice(self):
+        self.prepare_diagonal_floor(blocked={})
+        lamp = vanilla_block_state_from_properties("minecraft:sea_lantern", {}, hashed=True).runtime_id
+        ice = vanilla_block_state_from_properties("minecraft:packed_ice", {}, hashed=True).runtime_id
+        snow = vanilla_block_state_from_properties("minecraft:snow_layer", {"covered_bit": 0, "height": 0},
+                                                   hashed=True).runtime_id
+        for x in range(8):
+            for z in range(5):
+                self.set_block((x, 219, z), lamp)
+        self.set_block((1, 220, 0), snow)
+        self.set_position(.66, .66, y=221.62, on_ground=True)
+
+        def replace_floor_after_first_frame():
+            self.stream.on_send = None
+            self.set_block((1, 219, 0), ice)
+
+        self.stream.on_send = replace_floor_after_first_frame
+        result = await self.bot.navigate(FootGoal((6, 220, 3)))
+        self.assertEqual((result.status, result.frames), ("unknown", 1))
+        frame, = self.moving_input()
+        self.assertGreater(frame.pos.x, .66)
+        self.assertGreater(frame.pos.z, .66)
+        self.assert_released()
+        self.assertTrue(all(packet.pos_delta.x == packet.pos_delta.z == 0 for packet in self.stream.sent[1:]))
+        self.assertTrue(self.bot.movement_state.moving)
 
     def assert_avoids_diagonal_pillar(self):
         for packet in self.stream.sent:
@@ -2627,17 +2657,18 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         planks = ("oak_planks", "poplar_planks", "crimson_planks")
         surfaces = {
             name: lookup_vanilla_block_state(vanilla_state_tag(f"minecraft:{name}", {}))[1]
-            for name in (*planks, "gold_block", "packed_ice", "slime")
+            for name in (*planks, "gold_block", "sea_lantern", "packed_ice", "blue_ice", "slime", "soul_soil")
         }
         upper_slab = lookup_vanilla_block_state(vanilla_state_tag(
             "minecraft:oak_slab", {"minecraft:vertical_half": nbt.StringTag("top")},
         ))[1]
         ordinary = None
-        dry = ("stone", *planks, "gold_endpoint", "mixed")
-        fallback = ("packed_ice", "slime", "upper_slab")
+        dry = ("stone", *planks, "sea_lantern", "gold_endpoint", "mixed")
+        special_friction = ("packed_ice", "blue_ice", "slime", "soul_soil")
+        fallback = (*special_friction, "upper_slab")
         for mode in (*dry, *fallback, "wet", "missing"):
             with self.subTest(mode=mode):
-                floor = surfaces[mode] if mode in planks else self.STONE
+                floor = surfaces[mode] if mode in (*planks, "sea_lantern") else self.STONE
                 for x in range(9):
                     self.set_block((x, 99, 0), floor)
                 if mode == "gold_endpoint":
@@ -2646,7 +2677,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     # Cobblestone, poplar planks, stone bricks, and upright deepslate.
                     for x, block in zip(range(2, 6), (1741778478, surfaces["poplar_planks"], 1972208509, 994207970)):
                         self.set_block((x, 99, 0), block)
-                elif mode in ("packed_ice", "slime"):
+                elif mode in special_friction:
                     self.set_block((3, 99, 0), surfaces[mode])
                 elif mode == "upper_slab":
                     self.set_block((3, 99, 0), upper_slab)
@@ -2673,6 +2704,175 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(result.status, "reached")
                     self.assertTrue(result.status != "reached" or sent > ordinary)
                 self.assert_released()
+
+    def prepare_speed_effect_floor(self, *, walk_speed=.1, length=4):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.prepare_window_corridor({(x, 0) for x in range(length)})
+        lamp = vanilla_block_state_from_properties("minecraft:sea_lantern", {}, hashed=True)
+        for x in range(length):
+            self.set_block((x, 99, 0), lamp.runtime_id)
+        player = self.bot._player_state = PlayerState(self.stream, 1, unique_id=-21)
+        self.movement._gap_jump_allowed = player._gap_jump_allowed
+        self.movement._speed_effect_walk_allowed = player._speed_effect_walk_allowed
+        b = self.binding
+        abilities = b.SerializedAbilitiesData
+        player._on_packet(self.stream.protocol.encode(b.UpdateAbilitiesPacket(data=abilities(
+            target_player=-21, layers=[abilities.SerializedLayer(
+                serialized_layer=abilities.SerializedAbilitiesLayer.BASE,
+                abilities_set=(1 << int(b.AbilitiesIndex.FLYING)) | (1 << int(b.AbilitiesIndex.WALK_SPEED)),
+                ability_values=0, walk_speed=walk_speed,
+            )],
+        ))))
+        self.observe_swimming(0, False, crawling=False)
+
+    async def test_flat_cruise_uses_matching_observed_speed_effect(self):
+        self.prepare_speed_effect_floor()
+        self.report_ascent_effect("ADD", effect=1)
+        self.report_ascent_effect("ADD", effect=8)
+        goal = FootGoal((3, 100, 0))
+        rules = NavigationRules(4, 0)
+        for speed, levitating, continuous in ((.14, False, True), (.13, False, False), (.14, True, False)):
+            with self.subTest(speed=speed, levitating=levitating):
+                if levitating:
+                    self.report_ascent_effect("ADD", effect=24)
+                self.set_position(.5, .5, on_ground=True, teleport=True)
+                await self.movement._send_input(False)
+                self.report_sprint_speed(self.movement._tick - 1, speed)
+                self.stream.sent.clear()
+                with self.time_navigation():
+                    result = await self.bot.navigate(goal, rules=rules)
+                self.assertFalse(self.movement._standard_ground_motion(self.blocks))
+                self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                active = [i for i, frame in enumerate(self.stream.sent) if self.up in frame.input_data]
+                self.assertEqual(active[-1] - active[0] + 1 == len(active), continuous)
+                self.assertTrue(all(abs(frame.pos.y - 101.62) < .001 for frame in self.stream.sent))
+                self.assert_released()
+
+    async def test_flat_cruise_does_not_treat_default_as_an_observed_speed(self):
+        self.prepare_speed_effect_floor(walk_speed=.1 / 1.4)
+        self.report_ascent_effect("ADD", effect=1)
+        self.set_position(.5, .5, on_ground=True)
+        goal = FootGoal((3, 100, 0))
+        with self.time_navigation():
+            result = await self.bot.navigate(goal)
+        self.assertEqual(result.status, "reached")
+        active = [i for i, frame in enumerate(self.stream.sent) if self.up in frame.input_data]
+        self.assertGreater(active[-1] - active[0] + 1, len(active))
+
+    async def test_flat_cruise_rechecks_sprint_eligibility_after_plan_callback(self):
+        self.prepare_speed_effect_floor(length=8)
+        self.movement._navigation_hunger = lambda: 20
+        self.set_position(.5, .5, on_ground=True)
+        goal = FootGoal((7, 100, 0))
+
+        def speed_effect_after_plan(_plan):
+            self.report_ascent_effect("ADD", effect=1)
+            self.report_sprint_speed(self.movement._tick, .14)
+
+        with self.time_navigation():
+            result = await self.bot.navigate(goal, rules=NavigationRules(allow_sprinting=True),
+                                             on_plan=speed_effect_after_plan)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        self.assertTrue(self.moving_input())
+        self.assertTrue(all(flags.START_SPRINTING not in frame.input_data for frame in self.stream.sent))
+        self.assert_released()
+
+    async def test_speed_effect_cruise_release_checks_the_current_floor(self):
+        self.prepare_speed_effect_floor()
+        self.report_ascent_effect("ADD", effect=1)
+        self.report_sprint_speed(0, .14)
+        goal = FootGoal((3, 100, 0))
+        lamp = vanilla_block_state_from_properties("minecraft:sea_lantern", {}, hashed=True).runtime_id
+        ice = vanilla_block_state_from_properties("minecraft:packed_ice", {}, hashed=True).runtime_id
+        for observed_floor in (0xFFFFFFFE, ice):
+            with self.subTest(observed_floor=observed_floor):
+                self.set_block((1, 99, 0), lamp)
+                self.set_position(.5, .5, on_ground=True, teleport=True)
+                await self.movement._send_input(False)
+                self.stream.sent.clear()
+
+                def replace_floor():
+                    if len(self.stream.sent) == 1:
+                        self.set_block((1, 99, 0), observed_floor)
+
+                self.stream.on_send = replace_floor
+                with self.time_navigation():
+                    result = await self.bot.navigate(goal)
+                self.stream.on_send = None
+                self.assertEqual(result.status, "unknown")
+                self.assertEqual(len(self.moving_input()), 1)
+                self.assert_released()
+                self.assertTrue(all(frame.pos_delta.x == 0 for frame in self.stream.sent[1:]))
+                self.assertTrue(self.bot.movement_state.moving)
+
+                # A correction from before the neutral input cannot confirm a stop.
+                self.correct_position(.5, 101.62, .5, on_ground=True, tick=self.stream.sent[0].client_tick)
+                start = FootGoal((0, 100, 0))
+                self.assertEqual(self.bot.plan_navigation(start).status, "unknown")
+                sent = len(self.stream.sent)
+                with self.time_navigation():
+                    retry = await self.bot.navigate(start)
+                self.assertEqual((retry.status, retry.frames), ("unknown", 0))
+                self.assertEqual(len(self.stream.sent), sent)
+
+                self.correct_position(.5, 101.62, .5, on_ground=True, tick=self.movement._tick - 1,
+                                      delta=(.08, 0.0, 0.0))
+                await self.movement._send_input(False)
+                self.assertTrue(self.bot.movement_state.moving)
+                self.correct_position(.5, 101.62, .5, on_ground=True, tick=self.movement._tick - 1)
+                self.assertFalse(self.bot.movement_state.moving)
+                self.assertEqual(self.bot.plan_navigation(start).status, "found")
+
+    async def test_speed_effect_cruise_timeout_preserves_unconfirmed_ground_release(self):
+        for ticks, blocked_direction in ((160, True), (1, False)):
+            with self.subTest(ticks=ticks, blocked_direction=blocked_direction):
+                self.prepare_speed_effect_floor()
+                self.stream.sent.clear()
+                self.report_ascent_effect("ADD", effect=1)
+                self.report_sprint_speed(0, .14)
+                self.set_position(.5, .5, on_ground=True)
+                ice = vanilla_block_state_from_properties("minecraft:packed_ice", {}, hashed=True).runtime_id
+                goal = FootGoal((3, 100, 0))
+                current_cell = FootGoal((0, 100, 0))
+                resume = asyncio.Event()
+                attempts = []
+                send = self.stream.send
+
+                async def block_second_input(packet):
+                    attempts.append(packet)
+                    if len(attempts) == 2:
+                        self.set_block((1, 99, 0), ice)
+                        await resume.wait()
+                    await send(packet)
+
+                with patch.object(self.stream, "send", block_second_input):
+                    result = await asyncio.wait_for(self.bot.navigate(goal, ticks=ticks, timeout=.35), 1)
+
+                self.assertEqual((result.status, result.frames), ("budget", 1))
+                self.assertFalse(self.movement._action_lock.locked())
+                self.assertEqual(len(attempts), 2)
+                self.assertEqual([self.up in frame.input_data for frame in attempts], [True, blocked_direction])
+                resume.set()
+                await asyncio.sleep(0)
+                self.assertEqual(self.stream.sent, attempts[:1])
+
+                # The idle input acknowledges release without providing a server position or velocity.
+                await self.movement._send_input(False)
+                idle = self.stream.sent[-1]
+                self.assertNotIn(self.up, idle.input_data)
+                self.assertEqual(idle.pos_delta.x, 0)
+                retry = await self.bot.navigate(current_cell)
+                self.assertEqual((retry.status, retry.frames), ("unknown", 0))
+                self.assertTrue(self.bot.movement_state.moving)
+                self.assertEqual(self.bot.plan_navigation(current_cell).status, "unknown")
+                self.assertEqual(self.stream.sent, [attempts[0], idle])
+
+                self.correct_position(.5, 101.62, .5, on_ground=True, tick=attempts[0].client_tick)
+                self.assertTrue(self.bot.movement_state.moving)
+                self.correct_position(.5, 101.62, .5, on_ground=True, tick=idle.client_tick)
+                self.assertFalse(self.bot.movement_state.moving)
+                self.assertEqual(self.bot.plan_navigation(current_cell).status, "found")
 
     async def test_wide_corner_only_releases_for_a_fresh_sprint_boost(self):
         await self.assert_wide_corner_only_releases_for_a_fresh_sprint_boost(lowered=False)

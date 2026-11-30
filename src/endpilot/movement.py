@@ -74,11 +74,6 @@ _ApplyEdit = Callable[
 ]
 
 
-# Non-plank surfaces measured to share the ordinary full-height speed and coast.
-_MEASURED_CRUISE_FLOORS = frozenset({
-    "minecraft:grass_block", "minecraft:stone", "minecraft:cobblestone",
-    "minecraft:stone_bricks", "minecraft:deepslate", "minecraft:gold_block",
-})
 _HORIZONTAL_STEPS = ((0, 1), (1, 0), (0, -1), (-1, 0))
 _DOOR_PANEL_INSET = _DOOR_PANEL_THICKNESS + _PLAYER_HALF_WIDTH
 _SPRINT_FORWARD_THRESHOLD = 0.8
@@ -351,8 +346,9 @@ def _dry_cruise_stance(blocks, cell):
     feet = blocks.observed_block(cell)
     cover = None if feet is None else blocks._vanilla_state(feet.runtime_id)
     return (state is not None
-            and (state.name in _MEASURED_CRUISE_FLOORS or state.name.endswith("_planks"))
-            and state.unit_cube and not state.unsafe_support
+            and state.friction == 0.6 and state.unit_cube and not state.unsafe_support and not state.unresolved_overhang
+            # Soul Speed can change travel on soul soil despite its ordinary exported friction.
+            and state.name != "minecraft:soul_soil"
             and blocks._stance_air(blocks.observed_block(floor, layer=1)) is True
             and blocks._flat_stance(cell, allow_vegetation=(
                 cover is not None and cover.name in ("minecraft:fern", "minecraft:short_grass"))) is True)
@@ -402,8 +398,10 @@ class MovementState:
 
     Ground describes server observations, with an unknown state after an
     ungrounded teleport until the next travel observation. Corrections count
-    every received local-player correction. Sprint and sneak describe submitted
-    inputs. Glide and crawl reflect local-player metadata, with None until observed.
+    every received local-player correction. Moving also covers a ground release
+    whose remaining motion cannot be predicted until the server reports a stop.
+    Sprint and sneak describe submitted inputs. Glide and crawl reflect
+    local-player metadata, with None until observed.
     """
 
     feet_position: tuple[float, float, float] | None
@@ -548,6 +546,7 @@ class Movement:
                  prediction_enabled: bool = True, movement_speed: float | None = None,
                  entities: Entities | None = None, _dimensions=None,
                  _gap_jump_allowed: Callable[[], bool] | None = None,
+                 _speed_effect_walk_allowed: Callable[[float], bool] | None = None,
                  _jump_boost_level: Callable[[], int | None] | None = None,
                  _ascent_jump_boost: Callable[[], int | None] | None = None,
                  _navigation_air_supply: Callable[[], int | None] | None = None,
@@ -561,6 +560,7 @@ class Movement:
         self._prediction_enabled = prediction_enabled
         self._on_input_sent = on_input_sent
         self._gap_jump_allowed = _gap_jump_allowed
+        self._speed_effect_walk_allowed = _speed_effect_walk_allowed
         self._jump_boost_level = _jump_boost_level
         self._ascent_jump_boost = _ascent_jump_boost
         self._navigation_air_supply = _navigation_air_supply
@@ -585,12 +585,14 @@ class Movement:
         self._prediction_pose_revision = 0
         self._correction_count = 0
         self._last_correction_tick = -1
+        self._unconfirmed_ground_release_tick: int | None = None
         self._flight_start_tick: int | None = None
         self._velocity = (0.0, 0.0, 0.0)
         self._manual_vector: tuple[float, float] | None = None
         self._held_controls: set[_Control] = set()
         self._move_target: tuple[float, float, float] | None = None
         self._movement_speed = 0.1 if movement_speed is None else movement_speed
+        self._movement_speed_reported = movement_speed is not None
         self._observed_sprint_speed_at = None
         self._observed_walk_speed_at = None
         self._rotation = (0.0, 0.0)  # pitch, yaw in degrees
@@ -1003,6 +1005,7 @@ class Movement:
                 self._swim_submitted = None
                 self._water_swim_tick = None
                 self._last_correction_tick = self._tick - 1
+                self._unconfirmed_ground_release_tick = None
                 # A teleport supplies the new position before travel runs there.
                 if not packet.on_ground:
                     self._observed_ground = None
@@ -1038,6 +1041,10 @@ class Movement:
             on_ground = bool(packet.on_ground)
             self._observed_ground = on_ground
             self._velocity = (float(packet.pos_delta.x), float(packet.pos_delta.y), float(packet.pos_delta.z))
+            release_tick = self._unconfirmed_ground_release_tick
+            if (release_tick is not None and tick >= release_tick and on_ground
+                    and abs(self._velocity[0]) < _REST_SPEED and abs(self._velocity[2]) < _REST_SPEED):
+                self._unconfirmed_ground_release_tick = None
             self._fall_velocity = self._velocity[1] if not on_ground and self._velocity[1] < 0 else None
             corrected = (float(packet.pos.x), float(packet.pos.y), float(packet.pos.z))
             self._server_grounding = (tick, on_ground, corrected, self._velocity)
@@ -1066,6 +1073,7 @@ class Movement:
                 speed = movement_speed_attribute(packet)
                 if speed is not None:
                     self._movement_speed = speed
+                    self._movement_speed_reported = True
                     self._observed_sprint_speed_at = None
                     walk_speed = math.isclose(speed, .10, abs_tol=1e-6)
                     sprint_speed = math.isclose(speed, .13, abs_tol=1e-6)
@@ -1130,6 +1138,7 @@ class Movement:
             self._clear_swimming()
             self._teleport_pending = None
             self._last_correction_tick = self._tick - 1
+            self._unconfirmed_ground_release_tick = None
             self._server_grounding = None
             self._ground_correction_tick = None
             self._observed_ground = None
@@ -1159,6 +1168,7 @@ class Movement:
             self._ray_pose_current = False
             self._teleport_pending = None
             self._last_correction_tick = self._tick - 1
+            self._unconfirmed_ground_release_tick = None
             self._server_grounding = None
             self._ground_correction_tick = None
             self._observed_ground = None
@@ -1285,6 +1295,7 @@ class Movement:
             x, y, z = self._input_position
             feet = (x, y - 1.62, z)
         moving = (self._active_done is not None or self._move_target is not None
+                  or self._unconfirmed_ground_release_tick is not None
                   or any(self._manual_vector or ())
                   or any(abs(value) >= _REST_SPEED for value in self._velocity))
         flags = self.packets.protocol.binding.ActorFlags
@@ -1301,6 +1312,7 @@ class Movement:
         observation = self._position_observation
         if (observation is None or observation.source not in ("MovePlayer", "CorrectPlayerMovePrediction")
                 or observation.position != self._input_position or self._input_source is not None
+                or self._unconfirmed_ground_release_tick is not None
                 or self._action_lock.locked() or self._active_done is not None or self._sending_rotation is not None
                 or self._look_submission is not None or self._teleport_pending is not None
                 or self._jump_floor_y is not None or self._pending_landing is not None
@@ -1342,7 +1354,8 @@ class Movement:
 
     def _stationary_mining_pose(self):
         eye, rotation = self.raycast_pose
-        if eye is None or not all(map(math.isfinite, eye)) or self._jump_floor_y is not None:
+        if (eye is None or not all(map(math.isfinite, eye)) or self._jump_floor_y is not None
+                or self._unconfirmed_ground_release_tick is not None):
             return None
         directions = self._manual_directions()
         if directions is not None and (any(directions) or self._velocity[0] or self._velocity[2]):
@@ -3346,6 +3359,8 @@ class Movement:
         return None
 
     def _navigation_start_status(self, graph: _StandingGraph, cell: Cell) -> Literal["unknown", "unreachable"] | None:
+        if self._unconfirmed_ground_release_tick is not None:
+            return "unknown"
         blocks = graph.blocks
         carpet = graph.carpet_walking and blocks._walking_carpet(cell)
         if carpet and blocks._carpet_walk_stance(cell) is None:
@@ -3589,6 +3604,21 @@ class Movement:
     def _standard_ground_motion(self, blocks, *, owns_sneak: bool = False) -> bool:
         return (self._standard_motion(blocks, owns_sneak=owns_sneak)
                 and not (self._sprint_key or self._sprinting or self._swimming or self._incompatible_pose()))
+
+    def _flat_cruise_motion(self, blocks, level: int) -> bool:
+        if self._standard_ground_motion(blocks):
+            return True
+        flags = self.packets.protocol.binding.ActorFlags
+        return (self._movement_speed_reported and self._speed_effect_walk_allowed is not None and blocks._protocol == 2225
+                and blocks._player_game_type == "SURVIVAL" and self._input_source is None
+                and self._observed_ground is True and self._teleport_pending is None
+                and self._pending_landing is None and self._at_standing_height(level, tolerance=.001)
+                and not (self._sprint_key or self._sprinting or self._swimming or self._sneaking
+                         or self._gliding_or_crawling() or self._observed_sprint_speed_at is not None)
+                and all(self._actor_flag(flag) is False for flag in (
+                    flags.RIDING, flags.SWIMMING, flags.SLEEPING, flags.GLIDING, flags.CRAWLING,
+                    flags.SPRINTING, flags.SNEAKING, flags.USINGITEM,
+                )) and self._speed_effect_walk_allowed(self._movement_speed))
 
     def _water_ready(self):
         air = None if self._navigation_air_supply is None else self._navigation_air_supply()
@@ -4233,9 +4263,9 @@ class Movement:
                     and not (self._swimming or self._incompatible_pose()))
 
         def cruise_target(anchor, route):
-            if (not ordinary_land or not use_ground_velocity or not calibrated
+            if (not ordinary_land or not use_ground_velocity
                     or not cruise_has_footing(anchor[1])
-                    or not (sprint_motion() if sprint_start is not None else self._standard_ground_motion(blocks))
+                    or not (sprint_motion() if sprint_start is not None else self._flat_cruise_motion(blocks, anchor[1]))
                     or len(route) < 2):
                 return None
             x, eye_y, z = self._input_position
@@ -4249,14 +4279,16 @@ class Movement:
                     and second == (first[0] + dx, first[1], first[2] + dz)
                     and graph.edge(first, second) is True
                     and (all(map(cruise_stance(anchor[1], eye_y), (anchor, first, second)))
-                         or mixed_cruise((anchor, first, second)))):
+                         or (calibrated and mixed_cruise((anchor, first, second))))):
                 return second
             return None
 
         def sprint_runout(anchor, route, extra):
             # Reserve the last two cells of the straight leg for braking and walking.
             length = 4 if sprint_start is None else 3
-            if (not rules.allow_sprinting or extra is None or len(route) < length or self._navigation_hunger is None
+            if (not calibrated or not rules.allow_sprinting or extra is None or len(route) < length
+                    or self._navigation_hunger is None
+                    or (sprint_start is None and not self._standard_ground_motion(blocks))
                     or self._teleport_pending is not None or not self._at_standing_height(anchor[1], tolerance=.001)):
                 return None
             first = route[0]
@@ -4438,7 +4470,7 @@ class Movement:
             elif neutral_sprint:
                 eligible = neutral_sprint_motion()
             else:
-                eligible = self._standard_ground_motion(blocks)
+                eligible = self._flat_cruise_motion(blocks, corridor[0][1])
             if not eligible:
                 raise _StraightWalkUnsafe
             check_cruise_coast(origin, proposal, corridor)
@@ -4703,6 +4735,9 @@ class Movement:
                 return abandon("unknown", "dimension_changed")
             if self._stop_requested:
                 return outcome("stopped")
+            if self._unconfirmed_ground_release_tick is not None:
+                status = "budget" if remaining <= 0 or (check_deadline and expired()) else "unknown"
+                return abandon(status, "input_release_unconfirmed")
             if near_anchor is not None and near_anchor() is None:
                 return abandon("unknown", "goal_unmatched")
             if follow_wake is not None and self._navigation_entity_feet(goal.entity_id, instances) is None:
@@ -4795,63 +4830,80 @@ class Movement:
                     raise _StraightWalkUnsafe
                 check_cruise_coast(origin, proposal, checked_strip)
 
-            neutral = (0.0, 0.0) if use_ground_velocity else None
+            async def release_without_prediction():
+                # A neutral packet releases input, but unverified terrain can still carry momentum.
+                self._unconfirmed_ground_release_tick = self._tick
+                await self._send_input(False)
+
+            neutral = (0.0, 0.0) if use_ground_velocity and self._unconfirmed_ground_release_tick is None else None
+            release_tick, generation = self._tick, self._pose_generation
+            checked_ground = neutral is not None and not sneak_changed and (
+                checked_strip is not None or release_walk_height is not None or release_ground_step is not None
+            )
 
             def coasting():
                 return (release_direct_coast and not sneak_changed and neutral is not None
-                        and remaining > 0 and horizontal_speed() >= _REST_SPEED)
+                        and horizontal_speed() >= _REST_SPEED)
 
-            frame = 0
-            while frame < 2 or coasting():
-                if not can_release_input():
-                    break
-                if (expired() and not sneak_changed) or (budgeted and remaining <= 0):
-                    return False
-                if guard is not None and not guard():
-                    return False
-                if active_sprint is not None and neutral is not None:
-                    try:
-                        await self._send_input(False, move_vector=neutral, validate_step=check_sprint_coast)
-                    except _StraightWalkUnsafe:
-                        neutral = None
-                        await self._send_input(False)
-                elif ladder_deck is not None and self._observed_ground is not True:
-                    if neutral is not None and not sneak_changed and ladder_has_footing(self._input_position):
+            finished = False
+            try:
+                frame = 0
+                while frame < 2 or (remaining > 0 and coasting()):
+                    if not can_release_input():
+                        break
+                    if (expired() and not sneak_changed) or (budgeted and remaining <= 0):
+                        return False
+                    if guard is not None and not guard():
+                        return False
+                    if active_sprint is not None and neutral is not None:
                         try:
-                            await self._send_input(False, move_vector=neutral, predict_grounded=True,
-                                                   validate_step=partial(check_cruise_step, corridor=ladder_deck[1]))
+                            await self._send_input(False, move_vector=neutral, validate_step=check_sprint_coast)
                         except _StraightWalkUnsafe:
                             neutral = None
-                            await self._send_input(False)
+                            await release_without_prediction()
+                    elif ladder_deck is not None and self._observed_ground is not True:
+                        if neutral is not None and not sneak_changed and ladder_has_footing(self._input_position):
+                            try:
+                                await self._send_input(False, move_vector=neutral, predict_grounded=True,
+                                                       validate_step=partial(check_cruise_step, corridor=ladder_deck[1]))
+                            except _StraightWalkUnsafe:
+                                neutral = None
+                                await self._send_input(False)
+                        else:
+                            await self._send_input(False, sneak_changed=sneak_changed and frame == 0)
+                    elif neutral is not None and not sneak_changed:
+                        validate = (release_ground_step if release_walk_height is None else
+                                    partial(check_surface_coast, release_walk_height))
+                        try:
+                            await self._send_input(False, move_vector=neutral, walk_height=release_walk_height,
+                                                   validate_step=validate)
+                        except _StraightWalkUnsafe:
+                            neutral = None
+                            release_walk_height = None
+                            if release_ground_step is not check_entry_coast:
+                                release_ground_step = None
+                            await release_without_prediction()
                     else:
-                        await self._send_input(False, sneak_changed=sneak_changed and frame == 0)
-                elif neutral is not None and not sneak_changed:
-                    validate = (release_ground_step if release_walk_height is None else
-                                partial(check_surface_coast, release_walk_height))
-                    try:
-                        await self._send_input(False, move_vector=neutral, walk_height=release_walk_height,
-                                               validate_step=validate)
-                    except _StraightWalkUnsafe:
-                        # Release direction from the last input pose when new terrain invalidates the coast.
-                        neutral = None
-                        release_walk_height = None
-                        if release_ground_step is not check_entry_coast:
-                            release_ground_step = None
-                        await self._send_input(False)
-                else:
-                    await self._send_input(False, move_vector=neutral, sneak_changed=sneak_changed and frame == 0)
-                # A release counts against ticks if navigation subsequently continues.
-                if not legacy:
-                    remaining -= 1
-                frame += 1
-                if frame == 1 or active_sprint is not None or coasting():
-                    await asyncio.sleep(0.05)
-            if (active_sprint is not None and self._observed_sprint_speed_at is not None
-                    and can_release_input() and not expired()):
-                # The verified sprint modifier can arrive after the forward release.
-                await asyncio.sleep(.05)
-            release_direct_coast = False
-            return True
+                        await self._send_input(False, move_vector=neutral, sneak_changed=sneak_changed and frame == 0)
+                    # A release counts against ticks if navigation subsequently continues.
+                    if not legacy:
+                        remaining -= 1
+                    frame += 1
+                    if frame == 1 or active_sprint is not None or (remaining > 0 and coasting()):
+                        await asyncio.sleep(0.05)
+                if (active_sprint is not None and self._observed_sprint_speed_at is not None
+                        and can_release_input() and not expired()):
+                    # The verified sprint modifier can arrive after the forward release.
+                    await asyncio.sleep(.05)
+                finished = not coasting()
+                release_direct_coast = False
+                return True
+            finally:
+                if (not finished and checked_ground and self._unconfirmed_ground_release_tick is None
+                        and self._pose_generation == generation and can_release_input()
+                        and horizontal_speed() >= _REST_SPEED):
+                    # An interrupted release leaves idle input in charge before coasting was settled.
+                    self._unconfirmed_ground_release_tick = release_tick
 
         async def brake_sprint():
             if remaining <= 0 or not await release(budgeted=True):
@@ -7791,8 +7843,10 @@ class Movement:
                             if turning:
                                 corner_corridor = corner
                                 anchor = route.popleft()
-                            release_ground_step = (partial(check_cruise_coast, corridor=corridor)
-                                                   if corner_corridor is not None and len(corner_corridor) == 2 else None)
+                            release_ground_step = (
+                                partial(check_cruise_coast, corridor=corridor)
+                                if corridor is not None and walk_height is None and not deck_walk else None
+                            )
                             submitted += int(max(map(abs, directions)) > 0.01)
                         else:
                             previous_yaw = self._rotation[1]

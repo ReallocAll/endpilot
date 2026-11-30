@@ -864,6 +864,7 @@ class Bot:
             prediction_enabled=self._initial_movement_prediction_enabled,
             movement_speed=session.movement_speed, entities=self._entities, _dimensions=session._dimensions,
             _gap_jump_allowed=lambda: player_state is not None and player_state._gap_jump_allowed(),
+            _speed_effect_walk_allowed=lambda speed: player_state is not None and player_state._speed_effect_walk_allowed(speed),
             _jump_boost_level=lambda: None if player_state is None else player_state._jump_boost_level(),
             _ascent_jump_boost=lambda: 0 if player_state is None else player_state._ascent_jump_boost(),
             _navigation_air_supply=lambda: None if player_state is None else player_state.air_supply,
