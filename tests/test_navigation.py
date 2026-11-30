@@ -808,6 +808,53 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((resumed.status, resumed.stand_position), ("reached", (0, 100, 0)))
         self.assertAlmostEqual(self.stream.sent[-1].pos.y, 101.62 - 1 / 16, places=4)
 
+    async def test_recenters_from_carpet_side_of_path_seam_before_walking_either_way(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.prepare_vegetation_corridor(hashed=True)
+        self.set_block((0, 99, 0), 0x73C709FB)
+        self.set_block((1, 100, 0), 1037929218)
+        for x in (0, 2):
+            with self.subTest(destination=x):
+                self.set_position(1.10, .5, y=101.62 + 1 / 16, on_ground=True)
+                self.stream.sent.clear()
+                goal = XZGoal((x, 0))
+                self.assertEqual(self.bot.plan_navigation(goal).status, "found")
+                result = await self.bot.navigate(goal)
+                self.assertEqual((result.status, result.stand_position), ("reached", (x, 100, 0)))
+                self.assertGreater(self.stream.sent[0].pos.x, 1.10)
+                self.assertAlmostEqual(self.stream.sent[-1].pos.y, 101.62 - (1 / 16 if x == 0 else 0), places=4)
+                self.assert_released()
+
+    async def test_surface_release_rejects_corrected_origin_outside_checked_footprint(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.prepare_vegetation_corridor(hashed=True)
+        self.set_block((0, 99, 0), 0x73C709FB)
+        self.set_block((1, 100, 0), 1037929218)
+        self.set_position(.5, .5, y=101.62 - 1 / 16, on_ground=True)
+        first = asyncio.Event()
+
+        def correct():
+            if first.is_set():
+                return
+            frame = self.stream.sent[-1]
+            self.correct_position(.29, frame.pos.y, .5, on_ground=True, tick=frame.client_tick, delta=(.10, 0, 0))
+            self.assertAlmostEqual(self.movement._velocity[0], .10, places=5)
+            first.set()
+
+        self.stream.on_send = correct
+        async with asyncio.TaskGroup() as tasks:
+            action = tasks.create_task(self.bot.navigate(XZGoal((1, 0)), rules=NavigationRules(1, 0)))
+            await asyncio.wait_for(first.wait(), 2)
+            await self.bot.stop_moving()
+        self.assertEqual((action.result().status, action.result().frames), ("stopped", 1))
+        self.assertEqual(len(self.stream.sent), 3)
+        for frame in self.stream.sent[1:]:
+            self.assertAlmostEqual(frame.pos.x, .29, places=5)
+            self.assertEqual(frame.pos_delta.x, 0)
+        self.assert_released()
+
     async def test_same_shape_wool_carpets_keep_the_same_walking_profile(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
@@ -1331,12 +1378,14 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.set_block((x, y, 0), self.AIR, layer=1)
         rules = NavigationRules(8, 0)
         goal = FootGoal((7, 100, 0))
+        gold = lookup_vanilla_block_state(vanilla_state_tag("minecraft:gold_block", {}))[1]
         ordinary = None
-        for mode in ("stone", "mixed", "ice", "wet", "missing"):
+        for mode in ("stone", "gold_endpoint", "mixed", "ice", "wet", "missing"):
             with self.subTest(mode=mode):
                 # Cobblestone, stone bricks, oak planks, and upright deepslate.
                 for x, block in zip(range(2, 6), (1741778478, 1972208509, 1921718966, 994207970)):
-                    self.set_block((x, 99, 0), self.STONE if mode == "stone" else block)
+                    self.set_block((x, 99, 0), self.STONE if mode in ("stone", "gold_endpoint") else block)
+                self.set_block((7, 99, 0), gold if mode == "gold_endpoint" else self.STONE)
                 if mode == "ice":
                     self.set_block((3, 99, 0), 445316843)
                 self.set_block((3, 99, 0), 0x483B8B2A if mode == "wet" else self.AIR, layer=1)
@@ -1349,7 +1398,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 if mode == "stone":
                     self.assertEqual(result.status, "reached")
                     ordinary = sent
-                elif mode == "mixed":
+                elif mode in ("gold_endpoint", "mixed"):
                     self.assertEqual((result.status, sent), ("reached", ordinary))
                 elif mode == "ice":
                     self.assertEqual(result.status, "reached")
@@ -1485,6 +1534,211 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(result.status, "unknown")
                     self.assertFalse(any(f.move.x or f.move.y for f in self.stream.sent[started:]))
+
+    def prepare_sprint_route(self, *, turn=False):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.movement._navigation_hunger = lambda: 20
+        start_of_turn = 6
+        lane = {(x, 0) for x in range((start_of_turn if turn else 8) + 1)}
+        if turn:
+            lane.update((start_of_turn, z) for z in range(1, 4))
+        for x in range(-1, 10):
+            for z in range(-1, 5):
+                for y in (99, 100, 101):
+                    solid = y == 99 or (x, z) not in lane
+                    self.set_block((x, y, z), self.STONE if solid else self.AIR)
+                    self.set_block((x, y, z), self.AIR, layer=1)
+        return XZGoal((start_of_turn, 3) if turn else (8, 0))
+
+    def report_sprint_speed(self, tick, value, *, vanilla=False):
+        b = self.binding
+        modifiers = [b.AttributeModifier(
+            id="d208fc00-42aa-4aad-9276-d5446530de43", name="Sprinting speed boost", amount=.30,
+            operation=b.AttributeModifierOperation.OPERATION_MULTIPLY_TOTAL,
+            operand=b.AttributeOperands.OPERAND_CURRENT,
+        )] if vanilla else []
+        attr = b.AttributeData(name="minecraft:movement", current_value=value, default_value=.1, modifiers=modifiers)
+        packet = b.UpdateAttributesPacket(runtime_id=1, tick=tick, attribute_data=[attr])
+        self.movement._on_packet(self.stream.protocol.encode(packet))
+
+    async def test_navigation_sprint_uses_vanilla_speed_then_brakes_for_arrival_or_turn(self):
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        sleep = asyncio.sleep
+
+        async def yield_frame(delay):
+            await sleep(0 if delay == .05 else delay)
+
+        for turn in (False, True):
+            goal = self.prepare_sprint_route(turn=turn)
+            counts = []
+            for enabled in (False, True):
+                with self.subTest(turn=turn, enabled=enabled):
+                    self.set_position(.5, .5, on_ground=True, teleport=True)
+                    self.stream.sent.clear()
+                    start = stop = None
+
+                    def report():
+                        nonlocal start, stop
+                        frame = self.stream.sent[-1]
+                        if flags.START_SPRINTING in frame.input_data:
+                            self.assertIsNone(start)
+                            start = frame.client_tick
+                        if flags.STOP_SPRINTING in frame.input_data:
+                            self.assertIsNone(stop)
+                            stop = frame.client_tick
+                        if start is not None and frame.client_tick == start + 1:
+                            self.report_sprint_speed(start, .13, vanilla=True)
+                        if stop is not None and frame.client_tick == stop + 1:
+                            self.report_sprint_speed(stop, .10)
+
+                    self.stream.on_send = report
+                    rules = NavigationRules(8, 0, allow_sprinting=enabled)
+                    self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "found")
+                    self.assertEqual(self.stream.sent, [])
+                    with patch("endpilot.movement.asyncio.sleep", yield_frame):
+                        result = await self.bot.navigate(goal, rules=rules)
+                    self.assertEqual((result.status, result.stand_position),
+                                     ("reached", (goal.position[0], 100, goal.position[1])))
+                    self.assertEqual(result.frames, sum(max(abs(p.move.x), abs(p.move.y)) > .01
+                                                        for p in self.stream.sent))
+                    counts.append((len(self.stream.sent), result.frames))
+                    self.assert_released()
+                    self.assertFalse(self.movement.state.sprint_key_down)
+                    self.assertFalse(self.movement.state.sprinting)
+                    if enabled:
+                        sprint_frames = [p for p in self.stream.sent if flags.SPRINTING in p.input_data]
+                        self.assertGreater(len(sprint_frames), 8)
+                        self.assertTrue(all(flags.SPRINT_DOWN in p.input_data and p.move.y >= .8
+                                            for p in sprint_frames))
+                        self.assertAlmostEqual(max(p.pos_delta.x for p in sprint_frames), .13 / (1 - .546), places=3)
+                        stop_frame = next(p for p in self.stream.sent if p.client_tick == stop)
+                        self.assertEqual((stop_frame.move.x, stop_frame.move.y), (0, 0))
+                        self.assertLess(stop_frame.pos.x, goal.position[0] - 1)
+                        self.assertTrue(all(abs(p.pos.z - .5) < .001 for p in sprint_frames))
+                    else:
+                        self.assertEqual((start, stop), (None, None))
+            if not turn:
+                self.assertLess(counts[1], counts[0])
+
+    async def test_navigation_sprint_requires_observed_food_and_verified_runout(self):
+        goal = self.prepare_sprint_route()
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        sprint_flags = {flags.START_SPRINTING, flags.SPRINT_DOWN, flags.SPRINTING, flags.STOP_SPRINTING}
+        sleep = asyncio.sleep
+
+        async def yield_frame(delay):
+            await sleep(0 if delay == .05 else delay)
+
+        with self.assertRaisesRegex(TypeError, "allow_sprinting must be a bool"):
+            NavigationRules(allow_sprinting=1)
+        rules = NavigationRules(8, 0, allow_sprinting=True)
+        for mode in ("unreported", "low", "unverified", "using_item", "short"):
+            with self.subTest(mode=mode):
+                self.set_position(.5, .5, on_ground=True, teleport=True)
+                self.stream.sent.clear()
+                self.movement._navigation_hunger = lambda: {"unreported": None, "low": 6}.get(mode, 20)
+                if mode == "using_item":
+                    flag = int(self.binding.ActorFlags.USINGITEM)
+                    self.movement._actor_flag_words[0 if flag < 64 else 92] = 1 << (flag % 64)
+                for x in (1, 4, 7):
+                    self.set_block((x, 99, 0), 0xFFFFFFFE if mode == "unverified" else self.AIR, layer=1)
+                selected_goal = XZGoal((2, 0)) if mode == "short" else goal
+                with patch("endpilot.movement.asyncio.sleep", yield_frame):
+                    result = await self.bot.navigate(selected_goal, rules=rules)
+                self.assertEqual(result.status, "reached")
+                self.assertFalse(any(sprint_flags.intersection(p.input_data) for p in self.stream.sent))
+                self.assert_released()
+                self.movement._actor_flag_words.clear()
+
+    async def test_navigation_sprint_rechecks_food_and_unrecognized_speed(self):
+        goal = self.prepare_sprint_route()
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        sleep = asyncio.sleep
+
+        async def yield_frame(delay):
+            await sleep(0 if delay == .05 else delay)
+
+        for mode in ("food", "unmarked", "stale", "terrain"):
+            with self.subTest(mode=mode):
+                self.set_position(.5, .5, on_ground=True, teleport=True)
+                self.report_sprint_speed(0, .10)
+                self.movement._navigation_hunger = lambda: 20
+                self.set_block((2, 101, 0), self.AIR, layer=1)
+                self.stream.sent.clear()
+
+                def report():
+                    frame = self.stream.sent[-1]
+                    if flags.START_SPRINTING in frame.input_data:
+                        if mode == "food":
+                            self.movement._navigation_hunger = lambda: 6
+                        elif mode == "terrain":
+                            self.set_block((2, 101, 0), 0xFFFFFFFE, layer=1)
+                        else:
+                            self.report_sprint_speed(frame.client_tick - 1, .13, vanilla=mode == "stale")
+
+                self.stream.on_send = report
+                with patch("endpilot.movement.asyncio.sleep", yield_frame):
+                    result = await self.bot.navigate(goal, rules=NavigationRules(8, 0, allow_sprinting=True))
+                self.assertEqual(result.status, "reached" if mode == "food" else "unknown")
+                start, = [p for p in self.stream.sent if flags.START_SPRINTING in p.input_data]
+                stop, = [p for p in self.stream.sent if flags.STOP_SPRINTING in p.input_data]
+                self.assertEqual((stop.client_tick, stop.move.x, stop.move.y), (start.client_tick + 1, 0, 0))
+                if mode == "terrain":
+                    self.assertLess(max(p.pos.x for p in self.stream.sent), 2 - .30)
+                self.assertFalse(self.movement.state.sprint_key_down)
+                self.assertFalse(self.movement.state.sprinting)
+
+    async def test_navigation_sprint_releases_only_owned_input_on_stop_cancel_budget_and_close(self):
+        goal = self.prepare_sprint_route()
+        rules = NavigationRules(8, 0, allow_sprinting=True)
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        self.set_position(.5, .5, on_ground=True)
+        await self.bot.set_sprinting(True)
+        self.assertEqual((await self.bot.navigate(goal, rules=rules, ticks=2)).status, "budget")
+        self.assertTrue(self.movement.state.sprint_key_down)
+        await self.bot.set_sprinting(False)
+        for mode in ("stop", "cancel", "budget", "close"):
+            with self.subTest(mode=mode):
+                self.set_position(.5, .5, on_ground=True, teleport=True)
+                self.stream.sent.clear()
+                started = asyncio.Event()
+
+                def report():
+                    if flags.START_SPRINTING in self.stream.sent[-1].input_data:
+                        started.set()
+
+                self.stream.on_send = report
+                action = asyncio.create_task(self.bot.navigate(goal, rules=rules, ticks=8 if mode == "budget" else 160))
+                try:
+                    await asyncio.wait_for(started.wait(), 2)
+                    if mode == "stop":
+                        await self.bot.stop_moving()
+                        self.assertEqual((await action).status, "stopped")
+                    elif mode == "cancel":
+                        action.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await action
+                    elif mode == "budget":
+                        result = await action
+                        self.assertEqual((result.status, result.frames), ("budget", 8))
+                        self.assertLessEqual(len(self.stream.sent), 10)
+                    else:
+                        await self.bot.close()
+                        self.assertEqual((await action).status, "stopped")
+                finally:
+                    if not action.done():
+                        action.cancel()
+                        await asyncio.gather(action, return_exceptions=True)
+                self.assertFalse(self.movement.state.sprint_key_down)
+                if mode != "close":
+                    stop, = [p for p in self.stream.sent if flags.STOP_SPRINTING in p.input_data]
+                    self.assertEqual((stop.move.x, stop.move.y), (0, 0))
+                    self.assertFalse(self.movement.state.sprinting)
+                    self.assertFalse(self.movement._sprint_release_pending)
+                    self.stream.on_send = None
+                    await self.bot.walk_forward(1)
+                    self.assertFalse(any(flags.SPRINTING in p.input_data for p in self.stream.sent[-3:]))
 
     async def test_dry_straight_walk_recentres_after_a_fresh_stationary_ground_correction(self):
         self.blocks._player_game_type = "SURVIVAL"

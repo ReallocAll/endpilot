@@ -346,6 +346,11 @@ minimum for the drop.
 Ladder descents support four to six rungs in the observed stone-backed layout.
 Set `vertical_radius` high enough to include the landing. For a direct six-rung
 descent, use `NavigationRules(vertical_radius=6)`.
+Use `NavigationRules(allow_sprinting=True)` to sprint on verified straight
+stretches of dry, full-height ground in ordinary Survival. The bot walks when
+its observed food level is six or less, when the level is unknown, or when
+the route needs a slower approach. It releases sprint before the end of the
+straight stretch, then walks into the next turn or settles at the target.
 On protocol 2225, ordinary same-level walking can pass through observed vanilla
 `minecraft:dandelion`, `minecraft:short_grass`, and `minecraft:wildflowers`
 in the primary feet layer.

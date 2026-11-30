@@ -278,6 +278,7 @@ class NavigationRules:
     An observed route without edits takes priority over an edited route.
     Digging also requires an allowed block name and usable mining equipment.
     Placement requires an available, stable full-cube support with a known state.
+    Sprinting is an execution option for verified straight dry ground in Survival.
     """
 
     search_radius: int = 8
@@ -289,6 +290,7 @@ class NavigationRules:
     max_placements: int = 0
     dig_blocks: tuple[str, ...] = ()
     support_block: str = "minecraft:stone"
+    allow_sprinting: bool = False
 
     def __post_init__(self):
         for name in ("search_radius", "vertical_radius", "max_expansions"):
@@ -297,8 +299,9 @@ class NavigationRules:
                 raise ValueError(f"{name} must be a nonnegative integer")
         if not isinstance(self.costs, NavigationCosts):
             raise TypeError("expected NavigationCosts")
-        if not isinstance(self.allow_swimming, bool):
-            raise TypeError("allow_swimming must be a bool")
+        for name in ("allow_swimming", "allow_sprinting"):
+            if not isinstance(getattr(self, name), bool):
+                raise TypeError(f"{name} must be a bool")
         for name in ("max_digs", "max_placements"):
             value = getattr(self, name)
             if type(value) is not int or value < 0:

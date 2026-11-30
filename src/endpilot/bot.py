@@ -864,6 +864,7 @@ class Bot:
             _gap_jump_allowed=lambda: player_state is not None and player_state._gap_jump_allowed(),
             _jump_boost_level=lambda: None if player_state is None else player_state._jump_boost_level(),
             _navigation_air_supply=lambda: None if player_state is None else player_state.air_supply,
+            _navigation_hunger=lambda: None if player_state is None else player_state.hunger,
             _prediction_flying=lambda: player_state is not None and (
                 player_state._observed_flying is True or player_state._submitted_flying is True
             ),
