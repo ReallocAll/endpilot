@@ -159,10 +159,13 @@ class SkinBinding:
     path: str
     model: _SkinModel | None
     entry: str | None = None
+    preserve_geometry_version: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.path, str) or "\0" in self.path or not Path(self.path).is_absolute():
             raise ValueError("Xbox account skin requires an absolute path")
+        if type(self.preserve_geometry_version) is not bool or (self.preserve_geometry_version and self.model is not None):
+            raise ValueError("Xbox account geometry version preservation requires a skin pack and a boolean setting")
         if self.model is not None:
             if self.model not in ("wide", "slim"):
                 raise ValueError("Xbox account skin model must be 'wide' or 'slim'")
@@ -172,7 +175,10 @@ class SkinBinding:
             raise ValueError("Xbox account skin pack requires a valid entry selector")
 
     @classmethod
-    def from_path(cls, path: str | Path, model: _SkinModel | None, *, entry: str | None = None) -> Self:
+    def from_path(
+        cls, path: str | Path, model: _SkinModel | None, *, entry: str | None = None,
+        preserve_geometry_version: bool = False,
+    ) -> Self:
         """Resolve and validate a host-local source before it can replace a saved binding."""
         try:
             path = Path(path)
@@ -183,12 +189,14 @@ class SkinBinding:
                 resolved = path.absolute()
         except (OSError, ValueError, RuntimeError):
             raise _SkinSourceError("Could not resolve the skin path. Check the path and try again.") from None
-        _load_skin_source(resolved, model, entry=entry, pack=pack)
-        return cls(str(resolved), None if pack else (model or "wide"), entry)
+        _load_skin_source(resolved, model, entry=entry, pack=pack, preserve_geometry_version=preserve_geometry_version)
+        return cls(str(resolved), None if pack else (model or "wide"), entry,
+                   preserve_geometry_version=preserve_geometry_version)
 
     def load(self) -> Skin:
         """Reload the saved source using the format established when it was bound."""
-        return _load_skin_source(self.path, self.model, entry=self.entry, pack=self.model is None)
+        return _load_skin_source(self.path, self.model, entry=self.entry, pack=self.model is None,
+                                 preserve_geometry_version=self.preserve_geometry_version)
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +240,8 @@ def _read_cache(path: Path) -> tuple[int | None, dict[str, AccountRecord]]:
         for entry in data["accounts"]:
             if not isinstance(entry, dict):
                 raise ValueError
+            if "skin_pack_preserve_geometry_version" in entry and "skin_pack" not in entry:
+                raise ValueError
             skin = None
             if "skin" in entry:
                 binding = entry["skin"]
@@ -243,7 +253,8 @@ def _read_cache(path: Path) -> tuple[int | None, dict[str, AccountRecord]]:
                 binding = entry["skin_pack"]
                 if not isinstance(binding, dict) or binding.keys() != {"path", "entry"}:
                     raise ValueError
-                skin = SkinBinding(binding["path"], None, binding["entry"])
+                skin = SkinBinding(binding["path"], None, binding["entry"],
+                                   preserve_geometry_version=entry.get("skin_pack_preserve_geometry_version", False))
             account = AccountRecord(entry["home_account_id"], entry["serialized_cache"],
                                     entry["xuid"], entry["gamertag"], skin)
             if account.home_account_id in accounts or account.xuid in xuids:
@@ -344,8 +355,12 @@ def _write_accounts(path: Path, accounts: Iterable[AccountRecord]) -> None:
         elif account.skin.model is None:
             entry["skin_pack"] = entry.pop("skin")
             del entry["skin_pack"]["model"]
+            # Earlier readers require the exact {path, entry} shape for skin_pack.
+            if entry["skin_pack"].pop("preserve_geometry_version"):
+                entry["skin_pack_preserve_geometry_version"] = True
         else:
             del entry["skin"]["entry"]
+            del entry["skin"]["preserve_geometry_version"]
         entries.append(entry)
     _write_cache(path, {"version": 2, "accounts": entries})
 

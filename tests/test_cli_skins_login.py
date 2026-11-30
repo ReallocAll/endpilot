@@ -17,6 +17,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs
 from uuid import UUID
+import warnings
 from zipfile import ZipFile
 
 from cryptography.hazmat.primitives import serialization
@@ -43,14 +44,15 @@ PACK_GEOMETRY = {
 }
 
 
-def write_skin_pack(path, entries):
+def write_skin_pack(path, entries, *, geometry_version="1.12.0"):
     skins = []
     manifest = {
         "format_version": 1,
         "header": {"name": "EndPilot fixture", "uuid": "6b70d9cf-4ae4-489f-ab41-aa61340a630c", "version": [1, 0, 0]},
         "modules": [{"type": "skin_pack", "uuid": "474feb04-5018-46a8-9352-f1e2fded0bbd", "version": [1, 0, 0]}],
     }
-    files = {"manifest.json": json.dumps(manifest), "geometry.json": json.dumps(PACK_GEOMETRY)}
+    files = {"manifest.json": json.dumps(manifest),
+             "geometry.json": json.dumps({**PACK_GEOMETRY, "format_version": geometry_version})}
     for index, (key, rows, geometry) in enumerate(entries):
         name = f"texture-{index}.png"
         skins.append({"localization_name": key, "geometry": geometry, "texture": name, "type": "free"})
@@ -132,7 +134,8 @@ class CliSkinLoginTests(unittest.IsolatedAsyncioTestCase):
         path.write_bytes(_png(width, height, rows))
         return path, (width, height, model, b"".join(rows))
 
-    async def assert_login(self, identity, expected_skin, *options, services=None, answer=None, custom_geometry=False):
+    async def assert_login(self, identity, expected_skin, *options, services=None, answer=None, geometry_version=None,
+                           expect_compatibility_warning=False):
         capture = LoginCapture(services)
         # Refuse only after receiving the signed login so the CLI exits before spawn.
         async with wire.LocalServer(capture, "raknet", reject=True).listen() as peer:
@@ -141,7 +144,12 @@ class CliSkinLoginTests(unittest.IsolatedAsyncioTestCase):
             )
             if peer.failure is not None:
                 raise peer.failure
-            self.assertEqual((status, out, err.strip()), (1, "", "Login refused by the server."))
+            self.assertEqual((status, out), (1, ""))
+            if expect_compatibility_warning:
+                self.assertIn("UserWarning: Loaded skin geometry as 1.12.0 for Bedrock compatibility (declared 1.11.0)", err)
+                self.assertTrue(err.strip().endswith("Login refused by the server."))
+            else:
+                self.assertEqual(err.strip(), "Login refused by the server.")
             self.assertTrue(peer.login_seen.is_set())
             self.assertEqual(len(peer.login_keys), 1)
         self.assertEqual(capture.identity, identity)
@@ -149,12 +157,13 @@ class CliSkinLoginTests(unittest.IsolatedAsyncioTestCase):
         client = capture.client
         self.assertEqual((client["SkinImageWidth"], client["SkinImageHeight"]), (width, height))
         self.assertEqual(client["ArmSize"], model)
-        geometry = PACK_GEOMETRY_NAME if custom_geometry else (SLIM if model == "slim" else WIDE)
+        geometry = PACK_GEOMETRY_NAME if geometry_version else (SLIM if model == "slim" else WIDE)
         self.assertEqual(json.loads(base64.b64decode(client["SkinResourcePatch"], validate=True)),
                          {"geometry": {"default": geometry}})
         self.assertEqual(base64.b64decode(client["SkinData"], validate=True), rgba)
-        if custom_geometry:
-            self.assertEqual(json.loads(base64.b64decode(client["SkinGeometryData"], validate=True)), PACK_GEOMETRY)
+        if geometry_version:
+            self.assertEqual(json.loads(base64.b64decode(client["SkinGeometryData"], validate=True)),
+                             {**PACK_GEOMETRY, "format_version": geometry_version})
         return terminal
 
     async def seed_account(self, account):
@@ -177,7 +186,7 @@ class CliSkinLoginTests(unittest.IsolatedAsyncioTestCase):
         status, out, err, _ = await self.run_cli("account", "skin", *arguments)
         self.assertEqual(status, 0, out + err)
 
-    async def assert_xbox_login(self, account, skin, *arguments, answer=None, expired=None, custom_geometry=False):
+    async def assert_xbox_login(self, account, skin, *arguments, answer=None, expired=None, geometry_version=None):
         import httpx
         from endpilot.xbox import _verify
 
@@ -213,7 +222,7 @@ class CliSkinLoginTests(unittest.IsolatedAsyncioTestCase):
                            ISSUER=RETAIL_ISSUER),
         ):
             terminal = await self.assert_login((xuid, name), skin, "--xbox", *arguments,
-                                               services=services, answer=answer, custom_geometry=custom_geometry)
+                                               services=services, answer=answer, geometry_version=geometry_version)
         self.assertEqual(refreshes, [f"refresh-{expired or home_id}"])
         self.assertEqual(services.calls.count("device-grant"), int(expired is not None))
         return terminal
@@ -222,13 +231,23 @@ class CliSkinLoginTests(unittest.IsolatedAsyncioTestCase):
         path, skin = self.make_skin(11, 128, 128, "slim")
         await self.assert_login((None, "EndPilot"), skin, "--skin", str(path), "--skin-model", "slim")
         await self.assert_login((None, "EndPilot"), DEFAULT_SKIN)
+        status, _, err, _ = await self.run_cli("join", "raknet://127.0.0.1:1", "--skin", str(path),
+                                                "--preserve-geometry-version")
+        self.assertEqual(status, 1)
+        self.assertIn("Preserving the geometry version requires a .mcpack file or skin-pack directory.", err)
 
     async def test_offline_join_uses_selected_mcpack_entry(self):
         path = self.home / "skins.mcpack"
         wide, custom = _texture(11), _texture(17)
-        write_skin_pack(path, [("wide", wide, WIDE), ("custom", custom, PACK_GEOMETRY_NAME)])
-        await self.assert_login((None, "EndPilot"), (64, 64, "wide", b"".join(custom)),
-                                "--skin", str(path), "--skin-entry", "custom", custom_geometry=True)
+        write_skin_pack(path, [("wide", wide, WIDE), ("custom", custom, PACK_GEOMETRY_NAME)], geometry_version="1.11.0")
+        options = ("--skin", str(path), "--skin-entry", "custom")
+        expected = (64, 64, "wide", b"".join(custom))
+        with warnings.catch_warnings():
+            warnings.simplefilter("always")
+            await self.assert_login((None, "EndPilot"), expected, *options, geometry_version="1.12.0",
+                                    expect_compatibility_warning=True)
+            await self.assert_login((None, "EndPilot"), expected, *options, "--preserve-geometry-version",
+                                    geometry_version="1.11.0")
 
         address = "raknet://127.0.0.1:1"
         status, out, err, _ = await self.run_cli("join", address, "--skin", str(path))
@@ -260,6 +279,20 @@ class CliSkinLoginTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("entry", err.lower())
         self.assertEqual(cache.read_bytes(), previous)
         await self.assert_xbox_login(KNIGHT, (64, 64, "slim", b"".join(slim)))
+
+    @unittest.skipUnless(_HAS_STORAGE, "requires the Xbox extra")
+    async def test_saved_pack_preserves_geometry_version_on_later_login(self):
+        from endpilot import xbox
+        from endpilot.xbox import _cache
+
+        directory = self.home / "unpacked skins"
+        rows = _texture(25)
+        write_skin_pack(directory, [("custom", rows, PACK_GEOMETRY_NAME)], geometry_version="1.11.0")
+        await self.seed_account(KNIGHT)
+        await self.account_skin("set", str(directory), "--preserve-geometry-version")
+        record, = _cache.load_accounts(xbox.account_cache_path())
+        self.assertTrue(record.skin.preserve_geometry_version)
+        await self.assert_xbox_login(KNIGHT, (64, 64, "wide", b"".join(rows)), geometry_version="1.11.0")
 
     @unittest.skipUnless(_HAS_STORAGE, "requires the Xbox extra")
     async def test_saved_mcpack_symlink_to_zip_reloads_on_login(self):

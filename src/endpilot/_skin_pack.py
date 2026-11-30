@@ -160,7 +160,7 @@ def _geometry_names(identifier: str) -> tuple[str, tuple[str, ...]]:
     return name, tuple(f"geometry.{parent}" for parent in parents)
 
 
-def _select_geometry(document: dict, requested: str) -> tuple[str, str]:
+def _select_geometry(document: dict, requested: str) -> tuple[str, dict]:
     legacy = [(key, model, False) for key, model in document.items() if key.startswith("geometry.")]
     modern = document.get("minecraft:geometry", [])
     if not isinstance(modern, list):
@@ -202,10 +202,7 @@ def _select_geometry(document: dict, requested: str) -> tuple[str, str]:
                 selected.setdefault("minecraft:geometry", []).append(model)
             else:
                 selected[key] = model
-    try:
-        return name, json.dumps(selected, separators=(",", ":"), allow_nan=False)
-    except (ValueError, RecursionError) as error:
-        raise ValueError("geometry.json contains invalid geometry data") from error
+    return name, selected
 
 
 def _modern_identifier(model: object) -> str:
@@ -216,7 +213,7 @@ def _modern_identifier(model: object) -> str:
     return key
 
 
-def _load_entry(read: Callable[[str, int], bytes], entry: str | None) -> tuple[bytes, str, str | None]:
+def _load_entry(read: Callable[[str, int], bytes], entry: str | None) -> tuple[bytes, str, dict | None]:
     manifest = _json_object(read("manifest.json", _MAX_METADATA_BYTES), "manifest.json")
     modules = manifest.get("modules")
     if not isinstance(modules, list) or not any(
@@ -238,7 +235,7 @@ def _load_entry(read: Callable[[str, int], bytes], entry: str | None) -> tuple[b
     return pixels, geometry, data
 
 
-def _load_pack(path: Path, entry: str | None) -> tuple[bytes, str, str | None]:
+def _load_pack(path: Path, entry: str | None) -> tuple[bytes, str, dict | None]:
     if entry is not None and (not isinstance(entry, str) or not entry.strip()):
         raise ValueError("skin pack entry must be a localization_name")
     source_mode = path.stat().st_mode

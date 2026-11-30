@@ -219,13 +219,23 @@ class MCPAccountTests(_MsalTestCase):
         self.assertEqual((await self.final_status(started["authorization_id"]))["account"], _ACCOUNT)
         pack = Path(os.environ["HOME"]) / "account.mcpack"
         custom = _texture(31)
-        write_skin_pack(pack, [("wide", _texture(19), WIDE), ("custom", custom, PACK_GEOMETRY_NAME)])
+        geometry_version = "1.11.0"
+        write_skin_pack(pack, [("wide", _texture(19), WIDE), ("custom", custom, PACK_GEOMETRY_NAME)],
+                        geometry_version=geometry_version)
 
         server = create_server()
-        saved = await server.call_tool("account_skin_set", {"path": str(pack), "entry": "custom", "xuid": wire.XUID})
+        arguments = {"path": str(pack), "entry": "custom", "xuid": wire.XUID}
+        with self.assertWarnsRegex(UserWarning, r"Loaded skin geometry as 1\.12\.0 .*declared 1\.11\.0"):
+            saved = await server.call_tool("account_skin_set", arguments)
         self.assertEqual(saved.structured_content, _ACCOUNT)
         account, = _cache.load_accounts(self.path)
         self.assertEqual(account.skin, _cache.SkinBinding(str(pack.resolve()), None, "custom"))
+
+        saved = await server.call_tool("account_skin_set", {**arguments, "preserve_geometry_version": True})
+        self.assertEqual(saved.structured_content, _ACCOUNT)
+        account, = _cache.load_accounts(self.path)
+        self.assertEqual(account.skin, _cache.SkinBinding(str(pack.resolve()), None, "custom",
+                                                         preserve_geometry_version=True))
 
         previous = self.path.read_bytes()
         with self.assertRaisesRegex(ToolError, "Could not load the skin pack.*entry"):
@@ -246,7 +256,8 @@ class MCPAccountTests(_MsalTestCase):
         self.assertEqual(base64.b64decode(capture.client["SkinData"], validate=True), b"".join(custom))
         self.assertEqual(json.loads(base64.b64decode(capture.client["SkinResourcePatch"], validate=True)),
                          {"geometry": {"default": PACK_GEOMETRY_NAME}})
-        self.assertEqual(json.loads(base64.b64decode(capture.client["SkinGeometryData"], validate=True)), PACK_GEOMETRY)
+        self.assertEqual(json.loads(base64.b64decode(capture.client["SkinGeometryData"], validate=True)),
+                         {**PACK_GEOMETRY, "format_version": geometry_version})
 
         pack.unlink()
         with self.assertRaisesRegex(ToolError, "Could not load the saved Xbox skin.*account_skin_clear"):

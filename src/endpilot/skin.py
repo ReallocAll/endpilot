@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import warnings
 from dataclasses import dataclass, field
 from io import BytesIO
 from os import SEEK_CUR, PathLike
@@ -194,15 +195,43 @@ class Skin:
         return cls(rgba, model=model, width=width, height=height)
 
     @classmethod
-    def from_pack(cls, path: str | PathLike[str], *, entry: str | None = None) -> Self:
-        """Load from an .mcpack archive or pack root. Multi-skin packs need a localization name."""
-        texture, name, data = _load_pack(Path(path), entry)
+    def from_pack(
+        cls, path: str | PathLike[str], *, entry: str | None = None, preserve_geometry_version: bool = False,
+    ) -> Self:
+        """Load from an .mcpack archive or pack root. Multi-skin packs need a localization name.
+
+        Modern 1.11.0 geometry is loaded as 1.12.0 for compatibility when the
+        selected model has no legacy definitions. Set ``preserve_geometry_version``
+        to keep the pack's declared version in the snapshot.
+        """
+        texture, name, geometry = _load_pack(Path(path), entry)
+        data = None
+        upgraded = False
+        if geometry is not None:
+            upgraded = (
+                not preserve_geometry_version and geometry.get("format_version") == "1.11.0"
+                and bool(geometry.get("minecraft:geometry"))
+                and not any(key.startswith("geometry.") for key in geometry)
+            )
+            if upgraded:
+                geometry["format_version"] = "1.12.0"
+            try:
+                data = json.dumps(geometry, separators=(",", ":"), allow_nan=False)
+            except (ValueError, RecursionError) as error:
+                raise ValueError("geometry.json contains invalid geometry data") from error
         model = "slim" if name == _SLIM_GEOMETRY else "wide"
         rgba, width, height = _decode_png(BytesIO(texture), _pillow_image_module())
-        return cls(
+        skin = cls(
             rgba, model=model, width=width, height=height,
             geometry_name=name if data is not None else None, geometry_data=data,
         )
+        if upgraded:
+            warnings.warn(
+                "Loaded skin geometry as 1.12.0 for Bedrock compatibility (declared 1.11.0). "
+                "Set preserve_geometry_version=True to keep the declared version.",
+                stacklevel=2,
+            )
+        return skin
 
     def _id_for(self, player_uuid: UUID) -> str:
         description = f"{self.model}:{self.width}x{self.height}:".encode("ascii")

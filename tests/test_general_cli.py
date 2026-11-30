@@ -218,7 +218,8 @@ class GeneralCliTests(_CliTestCase):
     def test_invalid_join_options_fail_before_creating_a_bot(self):
         for options in (["--xuid", "123"], ["--name", "First Player"],
                         ["--xbox", "--xuid", "123", "--name", "First Player"],
-                        ["--skin-model", "slim"], ["--skin", "skin.png", "--skin-model", "other"],
+                        ["--skin-model", "slim"], ["--preserve-geometry-version"],
+                        ["--skin", "skin.png", "--skin-model", "other"],
                         ["--hold", "nan"], ["--hold", "-1"],
                         ["--server-key-sha256", "not-a-digest"]):
             with self.subTest(options=options), self.assertRaises(SystemExit) as exited:

@@ -42,6 +42,17 @@ pack entry. Both return immutable snapshots that you can pass as `skin=` when
 you create the bot. The constructor skin is used for each login, including
 RakNet and joins that use a credential provider.
 
+For Bedrock compatibility, EndPilot loads the selected geometry as `1.12.0`
+when it declares `1.11.0`, uses the modern `minecraft:geometry` array, and
+contains no selected legacy definitions. The adaptation changes only the
+version in the loaded snapshot and emits a Python `UserWarning`. The CLI
+shows the warning on standard error, and an MCP server emits it on the host's
+standard error. The source files and other declared geometry versions stay intact.
+
+Use `--preserve-geometry-version` with `join --skin` to keep the pack's
+declared version for one login. In Python, call
+`Skin.from_pack(path, entry="ForestKnight", preserve_geometry_version=True)`.
+
 ## Save a skin for an Xbox account
 
 Use `account skin set` to attach a PNG or skin pack to a saved Xbox account
@@ -64,9 +75,14 @@ gamertag matching and account verification.
 `account skin set` validates the source before replacing the current binding.
 It saves the absolute path and the PNG arm model or the pack entry selector
 locally. The source stays in its original location and is read at each join
-that uses the binding.
-Older EndPilot versions can still read the saved account. They ignore its
-skin-pack binding and may drop that binding when they rewrite the cache.
+that uses the binding. Add `--preserve-geometry-version` to `account skin set`
+to keep the pack's declared version on later joins. Saving the binding again
+with the flag omitted restores the default adaptation.
+
+Earlier versions with skin-pack support can still read the account and its
+pack binding. A cache rewrite in those versions drops the preservation setting.
+Versions from before skin-pack support can read the account and may drop the
+pack binding when they rewrite the cache.
 
 The CLI first uses the source passed with `--skin`, even when the bound source
 is missing or invalid. Otherwise, it uses the binding for the signed-in Xbox
@@ -76,7 +92,8 @@ use `--skin` for a one-time override.
 
 In MCP, use `account_skin_set` with a host-local `path`, an optional `entry`
 for a pack or `model` for a standalone PNG, and the account's `xuid` or
-`gamertag`. Use `account_skin_clear` to remove the saved binding. The CLI and
+`gamertag`. To keep the pack's declared version, set `preserve_geometry_version`
+to `true`. Use `account_skin_clear` to remove the saved binding. The CLI and
 MCP share the same account cache. The saved skin is applied on the next MCP
 join with that account, including `connect` and `switch_account`.
 

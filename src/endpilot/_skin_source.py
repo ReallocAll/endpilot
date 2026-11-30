@@ -15,6 +15,7 @@ def _is_skin_pack(path: Path) -> bool:
 
 def _load_skin_source(
     path: str | Path, model: _SkinModel | None = None, *, entry: str | None = None, pack: bool | None = None,
+    preserve_geometry_version: bool = False,
 ) -> Skin:
     if pack is None:
         try:
@@ -25,9 +26,11 @@ def _load_skin_source(
         raise _SkinSourceError("The arm model for a skin pack comes from its geometry.")
     if not pack and entry is not None:
         raise _SkinSourceError("A skin entry requires a .mcpack file or skin-pack directory.")
+    if not pack and preserve_geometry_version:
+        raise _SkinSourceError("Preserving the geometry version requires a .mcpack file or skin-pack directory.")
     try:
         if pack:
-            return Skin.from_pack(path, entry=entry)
+            return Skin.from_pack(path, entry=entry, preserve_geometry_version=preserve_geometry_version)
         return Skin.from_png(path, model="wide" if model is None else model)
     except ImportError:
         raise _SkinSourceError("PNG skins require Pillow. Install endpilot[skin].") from None

@@ -194,7 +194,7 @@ class XboxCacheStorageTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(_cache.load_accounts(self.path)[1].skin)
 
     async def test_pack_binding_uses_a_separate_v2_field_and_cannot_conflict_with_png(self):
-        pack = _cache.SkinBinding(str(self.root / "first.mcpack"), None, "ForestKnight")
+        pack = _cache.SkinBinding(str(self.root / "first.mcpack"), None, "ForestKnight", preserve_geometry_version=True)
         png = _cache.SkinBinding(str(self.root / "other.png"), "slim")
         async with _cache.locked_cache(self.path):
             _cache._write_accounts(self.path, (
@@ -204,12 +204,23 @@ class XboxCacheStorageTests(unittest.IsolatedAsyncioTestCase):
             data = json.loads(self.path.read_bytes())
             self.assertEqual(data["version"], 2)
             first, other = data["accounts"]
-            # The v2 reader only interprets the optional "skin" field.
+            # Earlier v2 readers expect exactly these keys in each binding.
             self.assertNotIn("skin", first)
             self.assertEqual(first["skin_pack"], {"path": pack.path, "entry": pack.entry})
+            self.assertIs(first["skin_pack_preserve_geometry_version"], True)
             self.assertEqual(other["skin"], {"path": png.path, "model": png.model})
             self.assertNotIn("skin_pack", other)
+            self.assertNotIn("skin_pack_preserve_geometry_version", other)
             self.assertEqual([account.skin for account in _cache.load_accounts(self.path)], [pack, png])
+
+            first["skin_pack_preserve_geometry_version"] = "true"
+            _cache._write_cache(self.path, data)
+            with self.assertRaisesRegex(ValueError, "Xbox cache file is invalid"):
+                _cache.load_accounts(self.path)
+
+            del first["skin_pack_preserve_geometry_version"]
+            _cache._write_cache(self.path, data)
+            self.assertFalse(_cache.load_accounts(self.path)[0].skin.preserve_geometry_version)
 
             first["skin"] = other["skin"]
             _cache._write_cache(self.path, data)

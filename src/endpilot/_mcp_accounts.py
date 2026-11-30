@@ -201,16 +201,18 @@ class MCPAccounts:
 
     async def account_skin_set(
         self, path: str, model: _SkinModel | None = None, xuid: str | None = None, gamertag: str | None = None,
-        *, entry: str | None = None,
+        *, entry: str | None = None, preserve_geometry_version: bool = False,
     ) -> _Account:
         """Save a host-local PNG, .mcpack, or skin-pack directory for a remembered Xbox account.
 
         Use model for a PNG (default wide) or entry for a pack (the skin's localization_name).
+        Set preserve_geometry_version to keep the pack's declared geometry format version.
         """
         with _account_errors():
             from .xbox import _cache
 
-            binding = _cache.SkinBinding.from_path(path, model, entry=entry)
+            binding = _cache.SkinBinding.from_path(path, model, entry=entry,
+                                                   preserve_geometry_version=preserve_geometry_version)
             return await self._set_skin(binding, xuid, gamertag)
 
     async def account_skin_clear(self, xuid: str | None = None, gamertag: str | None = None) -> _Account:

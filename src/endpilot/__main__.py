@@ -170,6 +170,8 @@ def _parser() -> argparse.ArgumentParser:
     join.add_argument("--skin", type=Path, metavar="PATH", help="use a PNG, .mcpack, or skin-pack directory")
     join.add_argument("--skin-model", choices=("wide", "slim"), help="arm model for a PNG (default: wide)")
     join.add_argument("--skin-entry", metavar="KEY", help="localization_name of the skin-pack entry to use")
+    join.add_argument("--preserve-geometry-version", action="store_true",
+                      help="preserve the declared geometry format version for --skin")
     join.add_argument("--server-key-sha256", metavar="HEX", help="trusted NetherNet server key digest")
     join.add_argument("--hold", type=float, default=2, metavar="SECONDS",
                       help="time to stay connected after spawning (default: 2)")
@@ -187,6 +189,8 @@ def _parser() -> argparse.ArgumentParser:
     set_skin.add_argument("skin", type=Path, metavar="PATH", help="path to a PNG, .mcpack, or skin-pack directory")
     set_skin.add_argument("--model", choices=("wide", "slim"), help="arm model for a PNG (default: wide)")
     set_skin.add_argument("--entry", metavar="KEY", help="localization_name of the skin-pack entry to save")
+    set_skin.add_argument("--preserve-geometry-version", action="store_true",
+                          help="preserve the declared geometry format version of the pack")
     clear_skin = skin_commands.add_parser("clear", help="clear a remembered Xbox account's skin")
     _add_account_selector(set_skin)
     _add_account_selector(clear_skin)
@@ -199,7 +203,9 @@ async def _join(args, authorize_account=None, *, selected_account=None) -> None:
     if args.skin is None:
         bot = Bot("EndPilot")
     else:
-        bot = Bot("EndPilot", skin=_load_skin_source(args.skin, args.skin_model, entry=args.skin_entry))
+        skin = _load_skin_source(args.skin, args.skin_model, entry=args.skin_entry,
+                                 preserve_geometry_version=args.preserve_geometry_version)
+        bot = Bot("EndPilot", skin=skin)
 
     hold_failure = None
     try:
@@ -333,7 +339,8 @@ async def _run_xbox(args) -> None:
             selected = _select_account(verified, args.xuid, name=args.name)
             binding = None
             if args.skin_command == "set":
-                binding = _cache.SkinBinding.from_path(args.skin, args.model, entry=args.entry)
+                binding = _cache.SkinBinding.from_path(args.skin, args.model, entry=args.entry,
+                                                       preserve_geometry_version=args.preserve_geometry_version)
             async with xbox._locked_cache(path):
                 updated = xbox._cache_operation(
                     _cache.set_account_skin, path, selected.home_account_id, selected.xuid, binding,
@@ -383,6 +390,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.exit(2, "--skin-model requires --skin.\n")
         if args.skin_entry is not None and args.skin is None:
             parser.exit(2, "--skin-entry requires --skin.\n")
+        if args.preserve_geometry_version and args.skin is None:
+            parser.exit(2, "--preserve-geometry-version requires --skin.\n")
         if not isfinite(args.hold) or args.hold < 0:
             parser.exit(2, "--hold requires a finite, nonnegative duration.\n")
         if args.server_key_sha256 is not None:

@@ -132,6 +132,116 @@ class SkinPackTests(unittest.TestCase):
                     **document, "minecraft:geometry": [selected],
                 })
 
+    def test_modern_1_11_upgrades_only_the_loaded_snapshot(self):
+        selected = {
+            "description": {"identifier": "geometry.selected", "texture_width": 32, "texture_height": 32},
+            "bones": [{"name": "body", "poly_mesh": {"positions": [[1, 2, 3]]}}],
+        }
+        unrelated = {"description": {"identifier": "geometry.unrelated"}}
+        document = {
+            "format_version": "1.11.0", "geometry.legacy": {}, "minecraft:geometry": [unrelated, selected],
+        }
+        original_geometry = {"format_version": "1.11.0", "minecraft:geometry": [selected]}
+        upgraded_geometry = {**original_geometry, "format_version": "1.12.0"}
+        entries = [_entry("selected", "geometry.selected"), _entry("unrelated", "geometry.unrelated")]
+        sources = self.pack(entries, document)
+        before = {path: path.read_bytes() for path in (self.archive, *self.root.iterdir())}
+        player = UUID(int=1)
+        ids = set()
+
+        for source in sources:
+            with self.subTest(source=source), warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                upgraded = Skin.from_pack(source, entry="selected")
+                preserved = Skin.from_pack(source, entry="selected", preserve_geometry_version=True)
+                self.assertEqual(len(caught), 1)
+                self.assertIs(caught[0].category, UserWarning)
+                self.assertIn("1.11.0", str(caught[0].message))
+                self.assertIn("1.12.0", str(caught[0].message))
+                self.assertIn("preserve_geometry_version=True", str(caught[0].message))
+                self.assertEqual(Path(caught[0].filename).resolve(), Path(__file__).resolve())
+                self.assertEqual(json.loads(upgraded.geometry_data), upgraded_geometry)
+                self.assertEqual(json.loads(preserved.geometry_data), original_geometry)
+                self.assertEqual(upgraded.geometry_name, preserved.geometry_name)
+                self.assertEqual(upgraded.rgba, b"".join(self.pixels))
+                self.assertEqual(upgraded.rgba, preserved.rgba)
+                pair = upgraded._id_for(player), preserved._id_for(player)
+                self.assertNotEqual(*pair)
+                ids.add(pair)
+
+        self.assertEqual(len(ids), 1)
+        for path, content in before.items():
+            self.assertEqual(path.read_bytes(), content)
+
+        # A source that already declares 1.12.0 produces the same effective skin and ID.
+        native_directory, _ = self.pack(entries, {**document, "format_version": "1.12.0"})
+        native = Skin.from_pack(native_directory, entry="selected")
+        self.assertEqual(native._id_for(player), upgraded._id_for(player))
+
+    def test_geometry_compatibility_preserves_other_versions_and_legacy_definitions(self):
+        name = "geometry.selected"
+        model = {"description": {"identifier": name}}
+        modern = {"minecraft:geometry": [model]}
+        legacy = {"format_version": "1.11.0", name: {"bones": []}}
+        mixed = {
+            "format_version": "1.11.0",
+            "geometry.base": {"bones": []},
+            "minecraft:geometry": [{"description": {"identifier": f"{name}:geometry.base"}}],
+        }
+        cases = [
+            (modern, modern),
+            (legacy, legacy),
+            ({**legacy, "minecraft:geometry": []}, legacy),
+            ({**legacy, "minecraft:geometry": [{"description": {"identifier": "geometry.unrelated"}}]}, legacy),
+            (mixed, mixed),
+        ]
+        for version in ("1.11.0 ", "1.11", [1, 11, 0], "1.8.0", "1.12.0", "1.16.0"):
+            document = {"format_version": version, **modern}
+            cases.append((document, document))
+
+        for document, expected in cases:
+            for source in self.pack([_entry("selected", name)], document):
+                with self.subTest(source=source, document=document), warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    result = Skin.from_pack(source)
+                    self.assertEqual(json.loads(result.geometry_data), expected)
+                    self.assertEqual(caught, [])
+
+    def test_classic_skins_do_not_use_geometry_compatibility(self):
+        document = {
+            "format_version": "1.11.0", "minecraft:geometry": [{"description": {"identifier": "geometry.modern"}}],
+        }
+        sources = self.pack([_entry("wide", WIDE), _entry("slim", SLIM)], document)
+        for model in ("wide", "slim"):
+            with self.subTest(model=model), warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                png = Skin.from_png(self.root / "skin.png", model=model)
+                for source in sources:
+                    self.assertEqual(Skin.from_pack(source, entry=model), png)
+                self.assertEqual(caught, [])
+
+    def test_geometry_compatibility_keeps_validation_and_warns_only_on_success(self):
+        selected = [_entry("selected", "geometry.selected")]
+        malformed = {"format_version": "1.11.0", "minecraft:geometry": {}}
+        for source in self.pack(selected, malformed):
+            for preserve in (False, True):
+                with self.subTest(source=source, preserve=preserve), warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    with self.assertRaisesRegex(ValueError, "minecraft:geometry must be an array"):
+                        Skin.from_pack(source, preserve_geometry_version=preserve)
+                    self.assertEqual(caught, [])
+
+        (self.root / "skin.png").write_bytes(b"invalid texture")
+        modern = {"format_version": "1.11.0", "minecraft:geometry": [{
+            "description": {"identifier": "geometry.selected"},
+        }]}
+        for source in self.pack(selected, modern):
+            with self.subTest(source=source), warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with self.assertRaisesRegex(ValueError, "valid PNG"):
+                    Skin.from_pack(source)
+                self.assertEqual(caught, [])
+
     def test_missing_ambiguous_and_cyclic_geometry_fail(self):
         for geometry, message in (
             ({"geometry.unrelated": {}}, "does not define skin geometry"),
