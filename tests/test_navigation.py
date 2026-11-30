@@ -2537,7 +2537,8 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.stream.sent, [])
 
     async def replay_water(self, *, columns=4, dx=0, dz=1, dry_approach=False, approach_report=None, aim="fresh",
-                           stale_start=False, stale_exit=False, swim_again=False, confirm_ground=True):
+                           stale_start=False, stale_exit=False, swim_again=False, confirm_ground=True,
+                           runout_report=None):
         self.prepare_water(dx, dz, columns=columns)
         far_edge = columns + 2
         approach = 2 if dry_approach else 0
@@ -2609,13 +2610,17 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.air = 300
                 self.observe_swimming(swim - 1 if stale_exit else tick, False)
                 if confirm_ground:
-                    correct(far_edge + 1.5, 101.62, tick, on_ground=True)
+                    offset = 1.5 if runout_report is None else 1.68109
+                    correct(far_edge + offset, 101.62, tick, on_ground=True)
                 speed(0.1)
             elif swim_again and landed is not None and tick == landed + 2:
                 self.observe_swimming(tick, True)
+            elif runout_report is not None and landed is not None:
+                runout_report(frame)
 
         self.stream.on_send = report
-        goal = FootGoal(((far_edge + 2) * dx, 100, (far_edge + 2) * dz))
+        target = far_edge + (2 if runout_report is None else 3)
+        goal = FootGoal((target * dx, 100, target * dz))
         result = await self.bot.navigate(goal, rules=rules, ticks=220, timeout=15)
         if approach_report is not None:
             self.assertTrue(reported_approach)
@@ -2631,6 +2636,53 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(frame.rot.y == 0 for frame in self.stream.sent
                             if swim <= frame.client_tick < landed and frame.move.y))
         self.assertFalse(self.movement.state.sprint_key_down)
+
+    async def check_water_runout_sprint_reset(self, mode):
+        forward = boost = neutral = reset = None
+
+        def report(frame):
+            nonlocal forward, boost, neutral, reset
+            tick = int(frame.client_tick)
+            if forward is None and frame.rot.y == 0 and frame.move.y > .01:
+                forward = tick
+            elif forward is not None and tick == forward + 2:
+                boost = tick
+                if mode == "new_pose":
+                    self.correct_position(frame.pos.x, frame.pos.y, frame.pos.z, on_ground=True, tick=tick,
+                                          delta=(0, 0, frame.pos_delta.z * .546))
+                self.report_sprint_speed(forward - int(mode == "stale"), .13, vanilla=True)
+            elif boost is not None and neutral is None and not (frame.move.x or frame.move.y):
+                neutral = tick
+                reset = tick - int(mode == "wrong_reset")
+                self.report_sprint_speed(reset, .10)
+
+        result, _, _, landed = await self.replay_water(runout_report=report)
+        self.assertGreater(forward, landed + 7)
+        self.assertEqual(neutral, boost + 1)
+        self.assertTrue(any(landed < frame.client_tick < forward and frame.rot.y == -180 and frame.move.y > .01
+                            for frame in self.stream.sent))
+        continued = [frame for frame in self.stream.sent if frame.client_tick > neutral and frame.move.y > .01]
+        if mode == "reset":
+            self.assertEqual((result.status, result.stand_position), ("reached", (0, 100, 9)))
+            self.assertEqual(neutral, reset)
+            self.assertTrue(continued)
+            self.assertTrue(all(not {self.binding.PlayerAuthInputPacket.InputData.SPRINTING,
+                                     self.binding.PlayerAuthInputPacket.InputData.SPRINT_DOWN}.intersection(frame.input_data)
+                                for frame in self.stream.sent if frame.client_tick >= boost))
+        else:
+            self.assertEqual((result.status, result.stand_position, continued), ("unknown", None, []))
+
+    async def test_water_runout_waits_for_the_reset_of_a_three_tick_late_sprint_report(self):
+        await self.check_water_runout_sprint_reset("reset")
+
+    async def test_water_runout_rejects_a_stale_sprint_report(self):
+        await self.check_water_runout_sprint_reset("stale")
+
+    async def test_water_runout_rejects_a_speed_reset_for_another_input_tick(self):
+        await self.check_water_runout_sprint_reset("wrong_reset")
+
+    async def test_water_runout_loses_the_late_sprint_allowance_after_a_new_pose(self):
+        await self.check_water_runout_sprint_reset("new_pose")
 
     async def test_five_column_water_keeps_the_dry_approach_and_grounded_continuation(self):
         result, swim, rim, landed = await self.replay_water(columns=5, dry_approach=True)

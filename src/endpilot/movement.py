@@ -3488,6 +3488,7 @@ class Movement:
         release_walk_height = None
         release_ground_corridor = None
         ladder_deck = None
+        water_runout = None
         use_ground_velocity = not legacy and self._observed_ground is not False
         rolling = False
         corner_corridor = last_cruise_corridor = recenter_corridor = None
@@ -3865,17 +3866,24 @@ class Movement:
                     if cell not in corridor or not stance(cell):
                         raise _StraightWalkUnsafe
 
-        def recoverable_sprint():
+        def recoverable_sprint(corridor=None):
             marker = self._observed_sprint_speed_at
             if (marker is None or marker[1] != self._pose_generation
                     or not math.isclose(self._movement_speed, .13, abs_tol=1e-6)):
                 return False
             tick, generation, received_tick = marker
             age = self._tick - tick
-            # A stock corner boost can arrive after two further inputs. Use
-            # that extra tick only on receipt and inside the checked turn.
-            delayed_corner = corner_corridor is not None and age == 3 and received_tick == self._tick
-            if not (0 < age <= 2 or delayed_corner):
+            # The stock boost can arrive after two further inputs during a
+            # checked turn or the dry runout of a confirmed water crossing.
+            delayed = False
+            if age == 3 and received_tick == self._tick:
+                delayed = corner_corridor is not None
+                if not delayed and water_runout is not None and corridor is not None:
+                    landed_generation, landed_position, cells = water_runout
+                    delayed = (landed_generation == generation and landed_position is self.position
+                               and self._observed_ground is True and self._teleport_pending is None
+                               and all(cell in cells for cell in corridor))
+            if not (0 < age <= 2 or delayed):
                 return False
             if recovered_sprint is None or recovered_sprint[1] != generation:
                 return True
@@ -5017,7 +5025,7 @@ class Movement:
                     release_sneak = True
 
         async def cross_water(source, landing):
-            nonlocal remaining, submitted, release_input, use_ground_velocity
+            nonlocal remaining, submitted, release_input, use_ground_velocity, water_runout
             sx, sy, sz = source
             lx, _, lz = landing
             span = abs(lx - sx) + abs(lz - sz)
@@ -5183,6 +5191,10 @@ class Movement:
                             frames = 0
                         if (frames >= 6 and math.isclose(self._movement_speed, 0.1, rel_tol=0, abs_tol=1e-6)
                                 and max(abs(self._velocity[0]), abs(self._velocity[2])) < _REST_SPEED):
+                            correction = self._server_grounding
+                            if correction is not None and correction[1] and correction[2] is self.position:
+                                cells = frozenset((x, sy, z) for x, z in deck)
+                                water_runout = (self._pose_generation, self.position, cells)
                             self._pending_landing = None
                             self._set_facing(0.0, heading)
                             release_input = False
@@ -5719,6 +5731,8 @@ class Movement:
                         x, y, z = self._input_position
                         current = self._foot_cell(self._input_position)
                         current_y = current[1]
+                        if water_runout is not None and current not in water_runout[2]:
+                            water_runout = None
                         carpet_overlap = self._carpet_overlap(graph, current) if not route or anchor == route[0] else None
                         if self._observed_ground is True:
                             ladder_deck = None
@@ -6042,6 +6056,7 @@ class Movement:
                         else:
                             transition = None
                         if transition is not None:
+                            water_runout = None
                             if deck_walk:
                                 return abandon("unknown", "edge_unavailable")
                             if transition is cross_lower_slab_lane:
@@ -6162,7 +6177,7 @@ class Movement:
                             # A server-side sprint burst can outlive local sprint state.
                             # Give it one geometry-checked release, never a boosted drive.
                             if (sprint_start is None and corridor is not None and not door_entry and not door_exit
-                                    and recoverable_sprint()):
+                                    and recoverable_sprint(corridor)):
                                 try:
                                     await release_sprint(corridor, walk_args)
                                 except _StraightWalkUnsafe:
