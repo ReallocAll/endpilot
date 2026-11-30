@@ -3,7 +3,7 @@
 import asyncio
 import math
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -12,9 +12,14 @@ from struct import pack, unpack
 from time import perf_counter_ns
 from typing import Literal, TYPE_CHECKING
 
+from .block_raycast import _float32
 from .client_clock import ClientClock, TICK_PERIOD_NS, _next_input_slot, _skip_expired_input_slots
 from .compression import PacketConnection
-from .entities import Entities, EntityLifecycleEvent, EntityState, VehicleLinkChange
+from .entities import (
+    Entities, EntityLifecycleEvent, EntityState, VehicleLinkChange, _VILLAGER, _VILLAGER_CURSOR_SIZE,
+    _player_flag, _upright_box,
+)
+from .entity_cursor import Box
 from .expression import animation
 from .stair_motion import _DOOR_PANEL_THICKNESS, _GRASS_PATH_DROP, is_stair_ascent, stair_height
 from .navigation import (
@@ -24,7 +29,7 @@ from .navigation import (
     _StandingGraph,
     _VisibilityBudgetExhausted, _VisibilityScanBudget, _WATER_DECK_LENGTH, _WATER_SHORT_SPAN, _aim_point,
     _block_face_cells, _is_gap_jump, _is_ladder_climb, _is_lower_slab_lane, _is_stone_ledge_drop,
-    _ladder_descent_geometry, _require_goal, _resolve_goal, _runout, _water_crossing_span,
+    _ladder_descent_geometry, _placement_blocked, _require_goal, _resolve_goal, _runout, _water_crossing_span,
 )
 from .player_state import PlayerState, movement_speed_attribute, swimming_metadata
 from .simulation import (
@@ -3333,7 +3338,39 @@ class Movement:
                           ascent_start=self._navigation_ascent_start(graph.ascent_jump_boost),
                           start_visibility_standing=self._navigation_visibility_standing,
                           dry_flat_stance=partial(_dry_cruise_stance, blocks) if graph.allow_gap else None,
-                          window_origins=frozenset({start}), can_dig=can_dig, place_count=place_count)
+                          window_origins=frozenset({start}), can_dig=can_dig, place_count=place_count,
+                          placement_boxes=self._navigation_placement_boxes(blocks) if place_count else ())
+
+    def _navigation_placement_boxes(self, blocks: "Blocks") -> Iterator[Box]:
+        entities = self._entities
+        if entities is None:
+            return
+        binding = self.packets.protocol.binding
+        for entity in entities.snapshot():
+            view = entities._player_views.get(entity.runtime_id)
+            if view is not None and view.game_mode == binding.GameType.SPECTATOR:
+                continue
+            geometry = entities.observed_entity_geometry(entity.runtime_id, blocks)
+            if geometry is None:
+                continue
+            box = geometry.bounding_box
+            if box is None and entity.actor_type == _VILLAGER:
+                size = geometry.reported_width, geometry.reported_height
+                if geometry.pose == "standing" and geometry.reported_scale == 1.0 and size == _VILLAGER_CURSOR_SIZE:
+                    # Movement can invalidate villager cursor geometry while its feet remain known to navigation.
+                    feet = self._navigation_entity_feet(entity.entity_id, None)
+                    metadata = entities.observed_entity_metadata(entity.runtime_id)
+                    if feet is not None and metadata is not None:
+                        words = metadata[0].value, metadata[92].value
+                        if not _player_flag(words, binding.ActorFlags.BABY):
+                            box = _upright_box(feet, *size)
+            if box is not None:
+                # Bedrock rounds the world-space AABB endpoints to float32 before the overlap test.
+                try:
+                    low, high = (tuple(map(_float32, corner)) for corner in box)
+                except OverflowError:
+                    continue
+                yield low, high
 
     async def navigate(self, blocks, goal: NavigationGoal, rules: NavigationRules, *,
                        ticks: int, timeout: float, follow: bool = False,
@@ -3533,6 +3570,7 @@ class Movement:
         moving_anchors = ()
         planned_edit = None
         edit_stamp = replacement_plan = None
+        placement_obstructed = False
         digs = placements = 0
         edit_submitted = False
         edits_enabled = apply_edit is not None and edit_resources is not None and (rules.max_digs or rules.max_placements)
@@ -4085,6 +4123,7 @@ class Movement:
                     ascent_start=self._navigation_ascent_start(graph.ascent_jump_boost),
                     start_visibility_standing=visibility_standing, dry_flat_stance=dry_cruise_stance if calibrated else None,
                     window_origins=window_origins, can_dig=can_dig, place_count=place_count,
+                    placement_boxes=self._navigation_placement_boxes(blocks) if place_count else (),
                 )
             finally:
                 graph.rules = rules
@@ -4274,8 +4313,12 @@ class Movement:
                         and blocks._flat_stance(edit.stance, allow_vegetation=True) is True)
 
             def validate_edit(owned_request):
-                nonlocal edit_stamp, replacement_plan
-                if replacement_plan is not None or not valid_stance():
+                nonlocal edit_stamp, placement_obstructed, replacement_plan
+                if replacement_plan is not None or placement_obstructed or not valid_stance():
+                    return False
+                if edit.kind == "place" and _placement_blocked(edit.position, self._navigation_placement_boxes(blocks)):
+                    # Search again once the edit returns, using the latest actor positions.
+                    placement_obstructed = True
                     return False
                 bounds = search_rules()
                 resources = edit_resources(bounds, owned_request)
@@ -6236,7 +6279,8 @@ class Movement:
                                 result = await execute_edit(planned_edit)
                                 if isinstance(result, NavigationResult):
                                     return result
-                                if replacement_plan is not None:
+                                if replacement_plan is not None or placement_obstructed:
+                                    placement_obstructed = False
                                     aimed_cell = None
                                     invalidate("edge_unavailable")
                                     continue

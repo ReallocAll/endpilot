@@ -1,6 +1,6 @@
 """Immutable goals and bounded planning over observed standing positions."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from copy import copy
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -20,6 +20,7 @@ from .blocks import (
     _ORDINARY_MINING_REACH,
     vanilla_block_state_from_properties,
 )
+from .entity_cursor import Box
 
 
 Cell = tuple[int, int, int]
@@ -577,6 +578,13 @@ class _GoalState:
         return (None if any(value is None for value, _ in values) else False), ()
 
 
+def _placement_blocked(position: Cell, boxes: Iterable[Box]) -> bool:
+    return any(
+        all(lo < cell + 1 and cell < hi for cell, lo, hi in zip(position, low, high, strict=True))
+        for low, high in boxes
+    )
+
+
 def _block_placement_probe(goal: BlockPlacementGoal, blocks) -> Callable[[Point], BlockRaycastResult] | None:
     dimension = blocks.dimension_id
     miss = BlockRaycastResult("miss", dimension)
@@ -1132,7 +1140,8 @@ class _StandingGraph:
     def _edit_step(
         self, graph: "_StandingGraph", source: Cell, destination: Cell, edits: _EditState,
         support: BlockState | None, eye: Point | None, can_dig: Callable[[Cell], bool] | None, place_count: int,
-        ascent_start: tuple[Point, tuple[float, float]] | None, *, clear_runout: bool = False,
+        ascent_start: tuple[Point, tuple[float, float]] | None, placement_boxes: Iterable[Box],
+        *, clear_runout: bool = False,
     ) -> tuple[_EditState, tuple[NavigationEdit, ...], bool] | None:
         sx, sy, sz = source
         x, y, z = destination
@@ -1192,7 +1201,8 @@ class _StandingGraph:
         place = not descending and blocks._stance_support(floor) is False
         if place:
             if (support is None or len(edits.placed) >= place_count or floor in edits.dug
-                    or blocks._stance_air(blocks.observed_block(floor)) is not True):
+                    or blocks._stance_air(blocks.observed_block(floor)) is not True
+                    or _placement_blocked(floor, placement_boxes)):
                 return None
         if not digs and not place:
             return None
@@ -1244,6 +1254,7 @@ class _StandingGraph:
              dry_flat_stance: Callable[[Cell], bool] | None = None,
              window_origins: set[Cell] | frozenset[Cell] | None = None,
              can_dig: Callable[[Cell], bool] | None = None, place_count: int = 0,
+             placement_boxes: Iterable[Box] = (),
              ) -> NavigationPlan:
         expanded = 0
         args = goal.goal, self.rules, self.blocks.dimension_id, start
@@ -1321,6 +1332,8 @@ class _StandingGraph:
                 continue
             if optimistic and not uncertain:
                 break
+            if allow_edits and support is not None:
+                placement_boxes = tuple(placement_boxes)
             moves = water_steps if water else steps
             # Each edge covers its horizontal stride along one axis. The
             # cheapest cost per block is a lower bound even for longer moves
@@ -1390,12 +1403,12 @@ class _StandingGraph:
                         if edge is False and can_edit_step:
                             eye = start_eye if is_start else None
                             edited = self._edit_step(graph, cell, neighbor, edits, support, eye, can_dig,
-                                                     place_count, edge_start,
+                                                     place_count, edge_start, placement_boxes,
                                                      clear_runout=dy == -1 and not graph.allow_short_descent)
                             if dy == -1 and graph.allow_short_descent and (edited is None or not edited[2]):
                                 # A bounded descent can keep an observed wall beyond the landing.
                                 extended = self._edit_step(graph, cell, neighbor, edits, support, eye, can_dig,
-                                                           place_count, edge_start, clear_runout=True)
+                                                           place_count, edge_start, placement_boxes, clear_runout=True)
                                 if extended is not None and (edited is None or extended[2]):
                                     edited = extended
                             if edited is None:

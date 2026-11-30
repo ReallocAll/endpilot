@@ -1,8 +1,10 @@
 import asyncio
 from dataclasses import replace
 from itertools import product
+from struct import pack, unpack
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from uuid import UUID
 
 from endpilot import AllGoal, EntityNearGoal, FootGoal, ItemRegistrySnapshot, NavigationEdit, NavigationRules, PlayerAbilities, XZGoal
 from endpilot.blocks import HASHED_AIR_RUNTIME_ID, vanilla_block_state_from_properties
@@ -90,6 +92,35 @@ class NavigationEditExecutionTests(_PlacementHarness):
 
     def equipment_packets(self):
         return [packet for packet in self.wire.sent if isinstance(packet, self.b.MobEquipmentPacket)]
+
+    def observe_entities(self):
+        self.bot._entities = self.movement._entities = Entities(self.packets, own_runtime_id=7)
+        self.bot._entities.start()
+
+    def placement_actor_metadata(self, height):
+        b = self.b
+        return b.SynchedActorData.CopyableDataList(data=[
+            b.DataItemEntry(id=index, payload=payload(value=value))
+            for index, payload, value in (
+                (0, b.DataItemInt64Payload, 0), (92, b.DataItemInt64Payload, 0),
+                (38, b.DataItemFloatPayload, 1.0), (53, b.DataItemFloatPayload, 0.6),
+                (54, b.DataItemFloatPayload, height),
+            )
+        ])
+
+    async def placement_villager(self, x):
+        b = self.b
+        self.observe_entities()
+        await self.deliver(b.AddActorPacket(
+            entity_id=41, runtime_id=42, actor_type="minecraft:villager_v2",
+            pos=b.Vec3(x=x, y=99, z=0.5), velocity=b.Vec3(y=-0.00001), data=self.placement_actor_metadata(1.9),
+        ), b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(runtime_id=42, is_on_ground=True, rot_y_head=1)))
+
+    def move_placement_villager(self, x):
+        b = self.b
+        return b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(
+            runtime_id=42, new_position_x=x, new_position_y=99, new_position_z=0.5, is_on_ground=True,
+        ))
 
     def reply_to_inventory_transfers(self, *, verdict="SUCCESS", partial=False, moved_count=None):
         b = self.b
@@ -398,6 +429,126 @@ class NavigationEditExecutionTests(_PlacementHarness):
         self.assertEqual((await asyncio.wait_for(pending, 1)).status, "unknown")
         self.assertEqual(len(self.placement_clicks()), 1)
         self.assertEqual(self.inventory._observed_stack(1).count, 1)
+
+    async def test_place_uses_entity_bounds_and_allows_placement_after_exit(self):
+        await self.corridor(gap=GAP, support=1)
+        goal = FootGoal((1, 100, 0))
+        await self.placement_villager(2.125)
+        geometry = self.bot.observed_entity_geometry(42)
+        self.assertIsNotNone(geometry.bounding_box)
+        self.assertLess(geometry.bounding_box[0][0], 2)
+        blocked = self.bot.plan_navigation(goal, rules=PLACE)
+        self.assertEqual(blocked.edits, ())
+        self.assertNotEqual(blocked.status, "found")
+        self.assertEqual(self.wire.sent, [])
+
+        await self.deliver(self.move_placement_villager(2.375))
+        plan = self.bot.plan_navigation(goal, rules=PLACE)
+        self.assertEqual([(edit.kind, edit.position) for edit in plan.edits], [("place", GAP)])
+        pending = await self.arm_click(self.bot.navigate(goal, rules=PLACE))
+        await self.deliver(self.block(GAP, STONE), self.slot(0, slot=1))
+        self.assertEqual((await asyncio.wait_for(pending, 3)).status, "reached")
+        self.assertEqual(len(self.placement_clicks()), 1)
+
+    async def test_place_uses_bedrock_float32_for_touching_entity_bounds(self):
+        await self.corridor(gap=GAP, support=1)
+        goal = FootGoal((1, 100, 0))
+        await self.placement_villager(2.3)
+        geometry = self.bot.observed_entity_geometry(42)
+        self.assertLess(geometry.bounding_box[0][0], 2)
+        self.assertEqual([edit.position for edit in self.bot.plan_navigation(goal, rules=PLACE).edits], [GAP])
+
+        next_gap, next_goal = (2, 99, 0), FootGoal((2, 100, 0))
+        await self.corridor(gap=next_gap, support=1)
+        # At x=3, the endpoint and the observed center share the same float32 spacing on both sides.
+        center_bits, = unpack("<I", pack("<f", 3.3))
+        for offset in (-1, 0, 1):
+            with self.subTest(endpoint_ulp_offset=offset):
+                center, = unpack("<f", pack("<I", center_bits + offset))
+                await self.deliver(self.move_placement_villager(center))
+                plan = self.bot.plan_navigation(next_goal, rules=PLACE)
+                self.assertEqual([edit.position for edit in plan.edits], [] if offset < 0 else [next_gap])
+        self.assertEqual(self.wire.sent, [])
+
+    async def test_place_ignores_a_spectator_with_retained_entity_bounds(self):
+        await self.corridor(gap=GAP, support=1)
+        self.observe_entities()
+        b = self.b
+        uuid = UUID(int=42)
+        await self.deliver(
+            b.PlayerListPacket(entries=[b.PlayerListPacket.AddEntry(
+                action=b.PlayerListPacketType.ADD, uuid=uuid, id=41, name="Target",
+            )]),
+            b.AddPlayerPacket(
+                runtime_id=42, uuid=uuid, name="Target", pos=b.Vec3(x=1.5, y=99, z=0.5),
+                unpack=self.placement_actor_metadata(1.8),
+                abilities_data=b.SerializedAbilitiesData(target_player=41), player_game_type=b.GameType.SURVIVAL,
+            ),
+        )
+        goal = FootGoal((1, 100, 0))
+        box = self.bot.observed_entity_geometry(42).bounding_box
+        self.assertIsNotNone(box)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=PLACE).edits, ())
+
+        await self.deliver(b.UpdatePlayerGameTypePacket(target_player=41, player_game_type=b.GameType.SPECTATOR))
+        self.assertEqual(self.bot.observed_entity_geometry(42).bounding_box, box)
+        self.assertEqual([edit.position for edit in self.bot.plan_navigation(goal, rules=PLACE).edits], [GAP])
+
+        await self.deliver(b.UpdatePlayerGameTypePacket(target_player=41, player_game_type=b.GameType.SURVIVAL))
+        self.assertEqual(self.bot.observed_entity_geometry(42).bounding_box, box)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=PLACE).edits, ())
+        self.assertEqual(self.wire.sent, [])
+
+    async def test_villager_entering_after_plan_stops_placement(self):
+        await self.corridor(gap=GAP, support=1)
+        await self.placement_villager(2.375)
+        plans = []
+
+        def occupy(plan):
+            plans.append(plan)
+            self.bot._entities._on_packet(self.bot.protocol.encode(self.move_placement_villager(2.125)))
+
+        result = await self.bot.navigate(self.goal, rules=PLACE, on_plan=occupy)
+        plan, = plans
+        self.assertEqual([edit.position for edit in plan.edits], [GAP])
+        self.assertNotEqual(result.status, "reached")
+        self.assertEqual((self.equipment_packets(), self.placement_clicks()), ([], []))
+
+    async def test_villager_entering_during_material_wait_stops_placement(self):
+        await self.corridor(gap=GAP)
+        await self.placement_villager(2.375)
+        await self.deliver(self.slot(1, slot=17, item_id=STONE_ID, net_id=75, block_runtime_id=STONE))
+        transfers = self.reply_to_inventory_transfers()
+        send = self.packets.send
+
+        async def occupy_after_request(packet, **kwargs):
+            await send(packet, **kwargs)
+            if isinstance(packet, self.b.ItemStackRequestPacket):
+                await self.deliver(self.move_placement_villager(2.125))
+
+        self.packets.send = occupy_after_request
+        result = await self.bot.navigate(self.goal, rules=PLACE)
+        self.assertNotEqual(result.status, "reached")
+        self.assertEqual(transfers, [(17, 1)])
+        self.assertEqual(self.inventory._observed_stack(1).count, 1)
+        self.assertEqual((self.equipment_packets(), self.placement_clicks()), ([], []))
+
+    async def test_villager_entering_after_slot_selection_stops_the_click(self):
+        await self.corridor(gap=GAP, support=1)
+        await self.placement_villager(2.375)
+        send = self.packets.send
+
+        async def occupy_after_selection(packet, **kwargs):
+            await send(packet, **kwargs)
+            if isinstance(packet, self.b.MobEquipmentPacket):
+                await self.deliver(self.move_placement_villager(2.125))
+
+        self.packets.send = occupy_after_selection
+        result = await self.bot.navigate(self.goal, rules=PLACE)
+        self.assertNotEqual(result.status, "reached")
+        self.assertEqual(len(self.equipment_packets()), 1)
+        self.assertEqual(self.placement_clicks(), [])
+        self.assertEqual(self.inventory.selected_slot, 1)
 
     async def test_place_accepts_both_receipts_during_successful_write(self):
         await self.corridor(gap=GAP, tool=False, support=1)
