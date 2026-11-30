@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock
 from uuid import UUID
 
-from endpilot import Bot
+from endpilot import Bot, HeldItemStack
 from endpilot.compression import PacketConnection
 from endpilot.entities import Entities, EntityMovement, EntitySpawn, EntityState, ItemPickup
 from endpilot.inventory import Inventory
@@ -269,7 +269,7 @@ class EntityTests(unittest.IsolatedAsyncioTestCase):
             ]),
             b"drop": SimpleNamespace(
                 id=101, runtime_id=202,
-                item=SimpleNamespace(id=42, stack_size=2),
+                item=b.SerializedNetworkItemStackDescriptor(id=42, stack_size=2),
                 pos=SimpleNamespace(x=3.5, y=100.5, z=0.5),
             ),
             b"move": SimpleNamespace(move_data=SimpleNamespace(
@@ -288,7 +288,8 @@ class EntityTests(unittest.IsolatedAsyncioTestCase):
         callbacks[0](RawPacket(b.AddItemActorPacket.ID, b"drop"))
         initial = entities.drops()[0]
         self.assertEqual(initial, EntityState(
-            101, 202, "minecraft:item", (3.5, 100.5, 0.5), "minecraft:beef", 2, 42
+            101, 202, "minecraft:item", (3.5, 100.5, 0.5), "minecraft:beef", 2, 42,
+            item_stack=HeldItemStack(42, 2, 0, None, 0, b""),
         ))
         callbacks[0](RawPacket(b.MoveActorDeltaPacket.ID, b"move"))
         self.assertEqual(entities.drops()[0].position, (4.5, 100.5, 0.5))
@@ -305,7 +306,7 @@ class EntityTests(unittest.IsolatedAsyncioTestCase):
         decoded = {
             b"drop": SimpleNamespace(
                 id=101, runtime_id=202,
-                item=SimpleNamespace(id=52, stack_size=1),
+                item=b.SerializedNetworkItemStackDescriptor(id=52, stack_size=1),
                 pos=SimpleNamespace(x=0.5, y=101, z=0.5),
             ),
             b"remove": SimpleNamespace(entity_id=101),
@@ -357,6 +358,7 @@ class EntityTests(unittest.IsolatedAsyncioTestCase):
         result = await waiting
         self.assertEqual(result, EntityState(
             30, 31, "minecraft:item", (1.0, 2.0, 3.0), "custom:early", 3, 4, reported_velocity=(0, 0, 0),
+            item_stack=HeldItemStack(4, 3, 0, None, 0, b""),
         ))
         self.assertEqual([(drop.runtime_id, drop.item_id) for drop in entities.drops()],
                          [(31, "custom:early"), (33, "custom:late")])
@@ -759,6 +761,7 @@ class ItemPickupTests(unittest.IsolatedAsyncioTestCase):
         pickup = await asyncio.wait_for(waiting, 1)
         self.assertEqual(pickup, ItemPickup(22, 7, 103, 1007, EntityState(
             103, 22, "minecraft:item", (2.0, 3.0, 4.0), "minecraft:diamond", 4, 5, reported_velocity=(0, 0, 0),
+            item_stack=HeldItemStack(5, 4, 0, None, 0, b""),
         )))
         await self.deliver(b.PlayerListPacket(entries=[
             b.PlayerListPacket.RemoveEntry(action=b.PlayerListPacketType.REMOVE, uuid=other),

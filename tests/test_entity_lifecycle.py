@@ -9,7 +9,7 @@ from uuid import UUID
 
 from bedrock_protocol import DecodeError, nbt
 
-from endpilot import Bot, EntityLifecycleEvent, EntityMetadataUpdate, EntityMetadataValue, PaintingSnapshot
+from endpilot import Bot, EntityLifecycleEvent, EntityMetadataUpdate, EntityMetadataValue, HeldItemStack, PaintingSnapshot
 from endpilot.entities import EntityState
 from endpilot.protocol import RawPacket, write_batch
 from test_scheduled_input import ManualClock, Wire
@@ -649,6 +649,7 @@ class EntityLifecycleTests(unittest.IsolatedAsyncioTestCase):
                          (0x1122334455667788, 1, "FixtureActor", (8.5, 220, 8.5)))
         self.assertEqual(drop, EntityState(
             109, 9, "minecraft:item", (2, 3, 4), "minecraft:diamond", 2, 5, reported_velocity=(0, 0, 0),
+            item_stack=HeldItemStack(5, 2, 0, None, 0, b""),
         ))
         self.assertEqual(artwork, EntityState(
             painting.entity_id, 10, "minecraft:painting", painting.position, painting=painting,
@@ -708,13 +709,61 @@ class EntityLifecycleTests(unittest.IsolatedAsyncioTestCase):
             b.TakeItemActorPacket(item_id=9, actor_id=7),
             b.TakeItemActorPacket(item_id=999, actor_id=7),
         )
-        drop = EntityState(109, 9, "minecraft:item", (2, 3, 4), "#5", 2, 5, reported_velocity=(0, 0, 0))
+        drop = EntityState(109, 9, "minecraft:item", (2, 3, 4), "#5", 2, 5, reported_velocity=(0, 0, 0),
+                           item_stack=HeldItemStack(5, 2, 0, None, 0, b""))
         self.assertEqual(seen, [
             EntityLifecycleEvent(kind="entered", entity=drop, reason="spawn_packet"),
             EntityLifecycleEvent(kind="left", entity=replace(drop, position=(5, 6, 7), pitch=0, yaw=0, head_yaw=0),
                                  reason="pickup"),
         ])
         self.assertEqual(self.bot.observed_entities, ())
+
+    async def test_same_item_id_preserves_distinct_stack_descriptions_through_pickup(self):
+        await self.join()
+        b = self.b
+        data_prefix = b"\xff\xff\x01\x0a\0\0\x0a\x07\0display\x08\x04\0Name\x04\0"
+        blue_data = data_prefix + b"Blue" + bytes(10)
+        gold_data = data_prefix + b"Gold" + bytes(10)
+        blue = b.SerializedNetworkItemStackDescriptor(
+            id=5, stack_size=2, aux_value=7, net_id_variant=53, block_runtime_id=123, user_data_buffer=blue_data,
+        )
+        gold = b.SerializedNetworkItemStackDescriptor(
+            id=5, stack_size=2, aux_value=7, block_runtime_id=123, user_data_buffer=gold_data,
+        )
+        lifecycle, inventory = [], []
+        self.bot.subscribe_entity_lifecycle(lifecycle.append)
+        self.bot.subscribe_inventory_changes(inventory.append)
+        spawn_waiter = asyncio.create_task(self.bot.wait_for_item_drop(timeout=1))
+        await self.deliver(
+            b.ItemRegistryPacket(items=[b.ItemData(id=5, name="minecraft:diamond")]),
+            b.AddItemActorPacket(id=109, runtime_id=9, item=blue),
+            b.AddItemActorPacket(id=110, runtime_id=10, item=gold),
+        )
+        first, second = self.bot.observed_drops
+        self.assertEqual(await spawn_waiter, first)
+        self.assertEqual(self.bot.observed_entities, (first, second))
+        self.assertEqual([(drop.item_id, drop.item_count, drop.item_network_id) for drop in (first, second)],
+                         [("minecraft:diamond", 2, 5)] * 2)
+        self.assertEqual(first.item_stack, HeldItemStack(5, 2, 7, 53, 123, blue_data))
+        self.assertEqual(second.item_stack, HeldItemStack(5, 2, 7, None, 123, gold_data))
+        with self.assertRaises(FrozenInstanceError):
+            second.item_stack.user_data_buffer = b""
+
+        pickup_waiter = asyncio.create_task(self.bot.wait_for_item_pickup(item_runtime_id=10, timeout=1))
+        gold.net_id_variant = 71
+        await self.deliver(
+            b.MoveActorAbsolutePacket(move_data=b.MoveActorAbsoluteData(runtime_id=10, pos=b.Vec3(x=5, y=6, z=7))),
+            self.name_update(10, "Actor label"),
+            b.TakeItemActorPacket(item_id=10, actor_id=7),
+            b.InventorySlotPacket(inventory_id=b.ContainerID.INVENTORY, slot=0, item=gold),
+        )
+        pickup = await pickup_waiter
+        self.assertEqual((pickup.item_entity_id, pickup.collector_entity_id), (110, 17))
+        self.assertEqual((pickup.item.position, pickup.item.name_tag), ((5, 6, 7), "Actor label"))
+        self.assertEqual(pickup.item.item_stack, second.item_stack)
+        self.assertEqual(lifecycle[-1], EntityLifecycleEvent("left", pickup.item, "pickup"))
+        self.assertEqual([change.after for change in inventory], [replace(second.item_stack, net_id=71)])
+        self.assertEqual(self.bot.observed_drops, (first,))
 
     async def test_roster_corrections_and_actual_evictions_use_final_cache(self):
         await self.join()

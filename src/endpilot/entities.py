@@ -20,7 +20,7 @@ from .block_raycast import _direction
 from .entity_cursor import Box, expanded_box, trace_entities
 from .entity_registry import vanilla_entity_dimensions
 from .expression import animation
-from .inventory import HeldItemStack
+from .inventory import HeldItemStack, _stack_snapshot
 from .player_state import PlayerEffect, _effect_from_packet
 from .protocol import RawPacket, _read_uint
 from .skin import PlayerSkinSnapshot, _player_skin_snapshot
@@ -130,6 +130,10 @@ class EntityState:
     ``reported_velocity`` holds the last vector from a spawn or actor motion
     packet for this visible instance. ``None`` means unobserved. A zero vector
     records a report containing three zeros.
+
+    ``item_stack`` copies the stack descriptor from a dropped item's spawn.
+    It is ``None`` when no descriptor was observed. Its ``net_id`` is the
+    reported stack network ID and can be absent independently of the actor IDs.
     """
 
     entity_id: int
@@ -162,6 +166,7 @@ class EntityState:
     name_tag: str | None = None
     reported_velocity: tuple[float, float, float] | None = None
     using_item: bool | None = None
+    item_stack: HeldItemStack | None = None
 
     @property
     def visible_effect_ids(self) -> tuple[int, ...] | None:
@@ -777,15 +782,6 @@ def _painting_snapshot(packet) -> PaintingSnapshot:
         (float(packet.pos.x), float(packet.pos.y), float(packet.pos.z)),
         int(packet.dir), str(packet.motif),
     )
-
-
-def _equipment_stack(item) -> HeldItemStack | None:
-    if item is None:
-        return None
-    net_id = item.net_id_variant
-    return HeldItemStack(int(item.id), int(item.stack_size), int(item.aux_value),
-                         None if net_id is None else int(net_id), int(item.block_runtime_id),
-                         bytes(item.user_data_buffer))
 
 
 def _player_list_change(entry) -> PlayerListChange:
@@ -2206,6 +2202,7 @@ class Entities:
             is_from_fishing=bool(getattr(packet, "is_from_fishing", False)),
             name_tag=_actor_name_tag(getattr(getattr(packet, "data", None), "data", ()), self.packets.protocol.binding),
             reported_velocity=_spawn_velocity(packet),
+            item_stack=_stack_snapshot(item),
         )
 
     def _on_packet(self, raw, *, startup: bool = False) -> None:
@@ -2338,7 +2335,7 @@ class Entities:
                     self._unidentified_equipment_since[runtime_id] = self._equipment_removal_cursor()
                 self._player_equipment[runtime_id] = PlayerEquipmentSnapshot(
                     runtime_id, spawn_entity_id, str(player.name),
-                    main_hand=_equipment_stack(getattr(player, "carried_item", None)),
+                    main_hand=_stack_snapshot(getattr(player, "carried_item", None)),
                 )
                 rotation = None
                 if spawn_entity_id not in self._rides and feet is not None:
@@ -2503,15 +2500,15 @@ class Entities:
                         and packet.slot == packet.selected_slot == 0
                         and (instance := self._nonplayer_actor(runtime_id)) is not None):
                     self._publish_actor_equipment(runtime_id, instance, startup=startup,
-                                                  main_hand=_equipment_stack(packet.item))
+                                                  main_hand=_stack_snapshot(packet.item))
                 return
             if packet.container_id == b.ContainerID.INVENTORY:
                 self._publish_player_equipment(current, replace(
-                    current, selected_slot=int(packet.selected_slot), main_hand=_equipment_stack(packet.item),
+                    current, selected_slot=int(packet.selected_slot), main_hand=_stack_snapshot(packet.item),
                 ))
             elif packet.container_id == b.ContainerID.OFFHAND:
                 state = self._by_runtime[runtime_id]
-                offhand = _equipment_stack(packet.item)
+                offhand = _stack_snapshot(packet.item)
                 if offhand != state.last_observed_offhand:
                     self._by_runtime[runtime_id] = replace(state, last_observed_offhand=offhand)
         elif packet_id == b.MobArmorEquipmentPacket.ID:
@@ -2520,15 +2517,15 @@ class Entities:
             current = self._player_equipment.get(runtime_id)
             if current is not None:
                 self._publish_player_equipment(current, replace(
-                    current, head=_equipment_stack(packet.head), chest=_equipment_stack(packet.torso),
-                    legs=_equipment_stack(packet.legs), feet=_equipment_stack(packet.feet),
+                    current, head=_stack_snapshot(packet.head), chest=_stack_snapshot(packet.torso),
+                    legs=_stack_snapshot(packet.legs), feet=_stack_snapshot(packet.feet),
                 ))
             elif (instance := self._nonplayer_actor(runtime_id)) is not None:
                 self._publish_actor_equipment(
                     runtime_id, instance, startup=startup,
-                    head=_equipment_stack(packet.head), chest=_equipment_stack(packet.torso),
-                    legs=_equipment_stack(packet.legs), feet=_equipment_stack(packet.feet),
-                    body=_equipment_stack(getattr(packet, "body", None)),
+                    head=_stack_snapshot(packet.head), chest=_stack_snapshot(packet.torso),
+                    legs=_stack_snapshot(packet.legs), feet=_stack_snapshot(packet.feet),
+                    body=_stack_snapshot(getattr(packet, "body", None)),
                 )
         elif packet_id == b.AddActorPacket.ID:
             actor = self.packets.protocol.decode(raw)

@@ -13,7 +13,7 @@ from ._armor_values_2225 import ARMOR_VALUES
 
 @dataclass(frozen=True, slots=True)
 class HeldItemStack:
-    """Immutable fields from a server-described inventory stack."""
+    """Immutable fields copied from a server-described item stack."""
 
     item_id: int
     count: int

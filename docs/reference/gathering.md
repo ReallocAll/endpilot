@@ -455,6 +455,17 @@ confirmation. If an interruption with `collection_progress` goes uncaught,
 
 ## Collect an observed drop
 
+Each `bot.observed_drops` entry includes `item_stack`, a `HeldItemStack`
+copied from the spawn packet. Use its numeric `item_id`, `count`, `aux_value`,
+`block_runtime_id`, and `user_data_buffer` to distinguish stacks of the same
+item, including stacks with different custom names or enchantments. The drop's
+`item_id` identifies the item by name when known. `item_stack.net_id` is
+`None` when the server omits the stack network ID.
+
+`wait_for_item_pickup()` provides the latest observed drop snapshot as
+`pickup.item`. It is `None` for a pickup whose drop was outside the bot's
+observations. To observe what entered the inventory, use inventory observations.
+
 `await bot.collect_drop(runtime_id, ticks=120, timeout=15)` approaches an item
 from `bot.observed_drops` and returns the original snapshot when the server
 confirms this player's pickup of that instance. If the nearby direct path is
