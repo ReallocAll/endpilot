@@ -71,10 +71,10 @@ _ApplyEdit = Callable[
 ]
 
 
-# Stock surfaces measured to share the ordinary full-height speed and coast.
-_DRY_CRUISE_FLOORS = frozenset({
+# Non-plank surfaces measured to share the ordinary full-height speed and coast.
+_MEASURED_CRUISE_FLOORS = frozenset({
     "minecraft:grass_block", "minecraft:stone", "minecraft:cobblestone",
-    "minecraft:stone_bricks", "minecraft:oak_planks", "minecraft:deepslate", "minecraft:gold_block",
+    "minecraft:stone_bricks", "minecraft:deepslate", "minecraft:gold_block",
 })
 _HORIZONTAL_STEPS = ((0, 1), (1, 0), (0, -1), (-1, 0))
 _DOOR_PANEL_INSET = _DOOR_PANEL_THICKNESS + _PLAYER_HALF_WIDTH
@@ -347,8 +347,8 @@ def _dry_cruise_stance(blocks, cell):
     state = None if block is None else blocks._vanilla_state(block.runtime_id)
     feet = blocks.observed_block(cell)
     cover = None if feet is None else blocks._vanilla_state(feet.runtime_id)
-    # These full-height surfaces use the calibrated ordinary ground friction.
-    return (state is not None and state.name in _DRY_CRUISE_FLOORS
+    return (state is not None
+            and (state.name in _MEASURED_CRUISE_FLOORS or state.name.endswith("_planks"))
             and state.unit_cube and not state.unsafe_support
             and blocks._stance_air(blocks.observed_block(floor, layer=1)) is True
             and blocks._flat_stance(cell, allow_vegetation=(

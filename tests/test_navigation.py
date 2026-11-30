@@ -2028,7 +2028,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                         self.assertLess(entering_known.pos_delta.x, .12)
                 self.assert_released()
 
-    async def test_cruise_reuses_measured_full_height_floors(self):
+    async def test_cruise_crosses_dry_full_height_planks_without_per_cell_stops(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
         for x in range(9):
@@ -2037,33 +2037,53 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.set_block((x, y, 0), self.AIR, layer=1)
         rules = NavigationRules(8, 0)
         goal = FootGoal((7, 100, 0))
-        gold = lookup_vanilla_block_state(vanilla_state_tag("minecraft:gold_block", {}))[1]
+        planks = ("oak_planks", "poplar_planks", "crimson_planks")
+        surfaces = {
+            name: lookup_vanilla_block_state(vanilla_state_tag(f"minecraft:{name}", {}))[1]
+            for name in (*planks, "gold_block", "packed_ice", "slime")
+        }
+        upper_slab = lookup_vanilla_block_state(vanilla_state_tag(
+            "minecraft:oak_slab", {"minecraft:vertical_half": nbt.StringTag("top")},
+        ))[1]
         ordinary = None
-        for mode in ("stone", "gold_endpoint", "mixed", "ice", "wet", "missing"):
+        dry = ("stone", *planks, "gold_endpoint", "mixed")
+        fallback = ("packed_ice", "slime", "upper_slab")
+        for mode in (*dry, *fallback, "wet", "missing"):
             with self.subTest(mode=mode):
-                # Cobblestone, stone bricks, oak planks, and upright deepslate.
-                for x, block in zip(range(2, 6), (1741778478, 1972208509, 1921718966, 994207970)):
-                    self.set_block((x, 99, 0), self.STONE if mode in ("stone", "gold_endpoint") else block)
-                self.set_block((7, 99, 0), gold if mode == "gold_endpoint" else self.STONE)
-                if mode == "ice":
-                    self.set_block((3, 99, 0), 445316843)
+                floor = surfaces[mode] if mode in planks else self.STONE
+                for x in range(9):
+                    self.set_block((x, 99, 0), floor)
+                if mode == "gold_endpoint":
+                    self.set_block((7, 99, 0), surfaces["gold_block"])
+                elif mode == "mixed":
+                    # Cobblestone, poplar planks, stone bricks, and upright deepslate.
+                    for x, block in zip(range(2, 6), (1741778478, surfaces["poplar_planks"], 1972208509, 994207970)):
+                        self.set_block((x, 99, 0), block)
+                elif mode in ("packed_ice", "slime"):
+                    self.set_block((3, 99, 0), surfaces[mode])
+                elif mode == "upper_slab":
+                    self.set_block((3, 99, 0), upper_slab)
+                elif mode in ("wet", "missing"):
+                    self.set_block((3, 99, 0), surfaces["poplar_planks"])
                 self.set_block((3, 99, 0), 0x483B8B2A if mode == "wet" else self.AIR, layer=1)
                 if mode == "missing":
                     del self.blocks._updates[(3, 99, 0, 1)]
                 self.set_position(.5, .5, on_ground=True, teleport=True)
                 self.stream.sent.clear()
-                result = await self.bot.navigate(goal, rules=rules)
+                with self.time_navigation():
+                    result = await self.bot.navigate(goal, rules=rules)
                 sent = len(self.stream.sent)
                 if mode == "stone":
-                    self.assertEqual(result.status, "reached")
                     ordinary = sent
-                elif mode in ("gold_endpoint", "mixed"):
-                    self.assertEqual((result.status, sent), ("reached", ordinary))
-                elif mode == "ice":
+                if mode in dry:
                     self.assertEqual(result.status, "reached")
-                    self.assertGreater(sent, ordinary)
+                    forward = [i for i, packet in enumerate(self.stream.sent) if self.up in packet.input_data]
+                    self.assertTrue(forward)
+                    self.assertEqual(forward[-1] - forward[0] + 1, len(forward))
+                    self.assertEqual(sent, ordinary)
                 else:
-                    # Water or missing evidence never get the dry continuous movement.
+                    if mode in fallback:
+                        self.assertEqual(result.status, "reached")
                     self.assertTrue(result.status != "reached" or sent > ordinary)
                 self.assert_released()
 
