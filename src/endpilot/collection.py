@@ -1213,7 +1213,7 @@ class _CollectionObservation:
         # The mining waiter supplies a directly received update for the held cell and primary layer.
         if not self.started or self.blocks._mining_epoch != self.epoch or self.blocks.dimension_id != self.dimension:
             return False
-        current = self.blocks.observed_block_state(update.position)
+        current = self.blocks._observed_2225_block_state(update.position)
         if (current is None or current.runtime_id != update.runtime_id or current.name != "minecraft:water"
                 or current.properties != {"liquid_depth": 0}):
             return False
@@ -1475,7 +1475,7 @@ async def _observe_mined_block(
     packets = blocks.packets
     b = packets.protocol.binding
     epoch = blocks._mining_epoch if epoch is None else epoch
-    state = blocks.observed_block_state(position) if allow_kelp and blocks.hashed_runtime_ids else None
+    state = blocks._observed_2225_block_state(position) if allow_kelp and blocks.hashed_runtime_ids else None
     kelp = state is not None and state.name == _KELP and state.properties == {"kelp_age": 0}
     observation = _CollectionObservation(
         blocks, entities, before, epoch, bind_drops=store is not None, requested_drop_id=requested_drop_id,

@@ -500,10 +500,10 @@ class Containers:
         return self._watch_block_observation(position, observe_storage, window_bound=window_bound)
 
     def _observed_window_block_state(self, window: ContainerWindow) -> BlockStateObservation | None:
-        """Read the current primary block state for this active window."""
+        """Read the active window's primary block state for utility storage writes."""
         if (self.window is window and window.entity_unique_id == -1
                 and window.position is not None and self._blocks is not None):
-            return self._blocks.observed_block_state(window.position, layer=0)
+            return self._blocks._observed_2225_block_state(window.position, layer=0)
         return None
 
     def _container_slot_name(self, window: ContainerWindow, slot: int) -> str:

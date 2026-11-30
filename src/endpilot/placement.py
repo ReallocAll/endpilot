@@ -577,7 +577,7 @@ async def observe_water_bucket_fill(
         return result("dimension_changed")
     before = confirmed_stack(slot)
     if (creative.game_mode != binding.GameType.SURVIVAL or before is None or before.count <= 0 or clicked is None
-            or name_for(before) != "minecraft:bucket" or not _is_water_source(blocks.observed_block_state(position))):
+            or name_for(before) != "minecraft:bucket" or not _is_water_source(blocks._observed_2225_block_state(position))):
         return result("precondition_failed")
     stacked = before.count > 1
     if stacked and not empty_destinations():
@@ -768,7 +768,7 @@ async def observe_entity_placement[Result: EntityPlacementResult](
     if face == 0 or (face != 1 and egg_actor is None):
         return result("precondition_failed")
 
-    clicked = blocks.observed_block_state(position)
+    clicked = blocks._observed_2225_block_state(position)
     if clicked is None:
         return result("precondition_failed")
 
@@ -970,7 +970,7 @@ async def observe_entity_placement[Result: EntityPlacementResult](
             or (needs_trusted_stack and not selected_stack_is_current())
             or inventory.selection_revision != selection_revision
             or current.slot != slot or current.observed_item != before or current.predicted_count is not None
-            or registry_name(before.item_id) != item_name or blocks.observed_block_state(position) != clicked
+            or registry_name(before.item_id) != item_name or blocks._observed_2225_block_state(position) != clicked
             or any(blocks.observed_block(block.position, layer=block.layer) != block for block in clearance)):
             raise _PreconditionChanged
         if dry_watercraft and (movement.input_position != origin

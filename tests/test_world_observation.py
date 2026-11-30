@@ -281,6 +281,59 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(self.bot.block_state_by_id(3445030839 if hashed else 22091))
                     await self.bot.close()
 
+    async def test_block_read_requires_2193_registry_verification_in_the_session(self):
+        position = (3, 64, 7)
+        runtime_id = 2150698529
+        for protocol in (2193, 2225):
+            with self.subTest(protocol=protocol):
+                await self.connect(hashed_runtime_ids=True, protocol=protocol)
+                pos = self.b.BlockPos(x=3, y=64, z=7)
+                await self.deliver(self.b.UpdateBlockPacket(pos=pos, runtime_id=runtime_id))
+                if protocol == 2225:
+                    self.assertEqual(self.bot.observed_block_state(position).name, "minecraft:stone")
+                    self.assertEqual(self.bot.block_state_by_id(runtime_id).name, "minecraft:stone")
+                    self.bot._blocks._protocol = 2193
+
+                self.assertIsNone(self.bot.observed_block_state(position))
+                self.assertIsNone(self.bot.block_state_by_id(runtime_id))
+                await self.bot.close()
+
+    async def test_verified_2193_water_state_does_not_admit_boat_placement(self):
+        self.bot = Bot(protocol=2193)
+        self.addAsyncCleanup(self.bot.close)
+        b = self.b = self.bot.protocol.binding
+        position = (0, 64, 0)
+        item_id = 378
+        water = 0x483B8B2A
+        declaration = b.ServerBlockProperty(name="minecraft:air", tag=nbt.CompoundTag())
+        declaration_digest = sha256(b"\x0dminecraft:air\x0a\x00\x00").hexdigest()
+        with patch("endpilot.block_data._VANILLA_BLOCK_PROPERTIES_SHA256", declaration_digest):
+            await self.join_dimension_session(
+                0, b.ItemRegistryPacket(items=[b.ItemData(id=item_id, name="minecraft:oak_boat")]),
+                b.InventorySlotPacket(inventory_id=b.ContainerID.INVENTORY, slot=0,
+                                      item=b.SerializedNetworkItemStackDescriptor(id=item_id, stack_size=1,
+                                                                                 net_id_variant=7)),
+                hashed_runtime_ids=True, registry_checksum=0xE21C8F23F7AC6CD2, block_properties=(declaration,),
+            )
+        pos = b.BlockPos(x=0, y=64, z=0)
+        packets = (b.UpdateBlockPacket(pos=pos, runtime_id=water),
+                   b.MovePlayerPacket(player_id=4, pos=b.Vec3(x=0.5, y=66.0, z=0.5)))
+        self.transport.incoming.put_nowait(write_batch(map(self.bot.protocol.encode, packets)))
+        await asyncio.sleep(0)
+        expected = BlockStateObservation(position, water, 0, "minecraft:water", {"liquid_depth": 0})
+        self.assertEqual(self.bot.observed_block_state(position), expected)
+        self.assertEqual(self.bot._blocks.observed_block_state(position), expected)
+        self.assertEqual(self.bot._creative.game_mode, b.GameType.SURVIVAL)
+        self.assertEqual(self.bot._inventory.held_item.observed_item.item_id, item_id)
+        self.assertEqual(self.bot.item_registry.name_for_id(item_id), "minecraft:oak_boat")
+        self.assertEqual(self.bot._movement.input_position, (0.5, 66.0, 0.5))
+
+        self.transport.sent.clear()
+        result = await self.bot.place_oak_boat(position, timeout=0.1)
+        self.assertEqual((result.submitted, result.reason), (False, "precondition_failed"))
+        sent_ids = [raw.packet_id for frame in self.transport.sent for raw in read_batch(frame)]
+        self.assertNotIn(b.InventoryTransactionPacket.ID, sent_ids)
+
     async def test_block_state_light_uses_prewarmed_vanilla_state_in_both_id_modes(self):
         cases = (
             (4, -74933263, "blue_candle", 0, 0), (8, -1130239834, "blue_candle", 9, 0),

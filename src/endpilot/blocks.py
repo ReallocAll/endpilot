@@ -430,6 +430,7 @@ class Blocks:
     def __init__(self, packets, movement, inventory, *, hashed_runtime_ids: bool = False,
                  custom_blocks: bool = False, dimension_id: int = 0,
                  player_game_type: str | None = None, player_unique_id: int | None = None,
+                 _verified_vanilla_palette_protocol: int | None = None,
                  _publish_error: Callable[[RecoverableError], None] | None = None,
                  _terrain_storage: _TerrainWriter | None = None):
         self.packets = packets
@@ -438,6 +439,7 @@ class Blocks:
         self.hashed_runtime_ids = hashed_runtime_ids
         self._protocol = getattr(packets.protocol, "number", None)
         self._custom_blocks = custom_blocks
+        self._verified_vanilla_palette_protocol = _verified_vanilla_palette_protocol
         self.dimension_id = dimension_id
         self._player_game_type = player_game_type
         self._player_unique_id = player_unique_id
@@ -1135,10 +1137,21 @@ class Blocks:
                 changes.setdefault(y >> 4, {})[_cell_key(x, y, z, layer)] = encoder.cell(runtime_id)
         return {y: TerrainSectionData._create(bases.get(y), changes.get(y, {})) for y in bases.keys() | changes.keys()}
 
+    def _observed_2225_block_state(
+        self, position: tuple[int, int, int], *, layer: int = 0,
+    ) -> BlockStateObservation | None:
+        """Read state for actions with a protocol 2225 contract."""
+        return self.observed_block_state(position, layer=layer) if self._protocol == 2225 else None
+
+    def _can_read_block_state(self) -> bool:
+        return self._protocol == getattr(self.packets.protocol, "number", None) and (
+            self._protocol == 2225 or self._protocol == self._verified_vanilla_palette_protocol == 2193
+        )
+
     def observed_block_state(
         self, position: tuple[int, int, int], *, layer: int = 0,
     ) -> BlockStateObservation | None:
-        if layer < 0 or self._protocol not in (2193, 2225) or (self._protocol == 2193 and self._custom_blocks):
+        if layer < 0 or not self._can_read_block_state():
             return None
         observation = self.observed_block(position, layer=layer)
         if observation is None:
@@ -1184,7 +1197,9 @@ class Blocks:
         return _vanilla_state_light(runtime_id, hashed=self.hashed_runtime_ids)
 
     def _block_state_details(self, runtime_id: int) -> tuple[str, dict[str, int | str]] | None:
-        if self._protocol == 2193 and not self._custom_blocks:
+        if not self._can_read_block_state():
+            return None
+        if self._protocol == 2193:
             return _vanilla_block_identity_2193(runtime_id, hashed=self.hashed_runtime_ids)
         state = self._vanilla_state(runtime_id)
         if state is None:

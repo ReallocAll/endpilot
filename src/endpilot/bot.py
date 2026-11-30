@@ -880,6 +880,7 @@ class Bot:
             session.packets, self._movement, self._inventory,
             hashed_runtime_ids=session.block_network_ids_are_hashes,
             custom_blocks=session.has_custom_blocks,
+            _verified_vanilla_palette_protocol=session._verified_vanilla_palette_protocol,
             dimension_id=session.dimension_id,
             player_game_type=session.player_game_type, player_unique_id=session.player_unique_id,
             _publish_error=publish_error,

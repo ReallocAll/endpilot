@@ -250,6 +250,7 @@ class JoinSession:
         self.spawned = False
         self.block_network_ids_are_hashes = False
         self.has_custom_blocks = False
+        self._verified_vanilla_palette_protocol: int | None = None
         self.vanilla_recipe_tags = False
         self.item_names: dict[int, str] = {}
         self.item_registry: ItemRegistrySnapshot | None = None
@@ -784,7 +785,8 @@ class JoinSession:
                     self.has_custom_blocks = not matches_vanilla_palette(
                         game.server_block_type_registry_checksum, game.block_properties, protocol=protocol.number,
                     )
-                    if protocol.number == 2193 and not self.has_custom_blocks:
+                    self._verified_vanilla_palette_protocol = None if self.has_custom_blocks else protocol.number
+                    if self._verified_vanilla_palette_protocol == 2193:
                         await asyncio.to_thread(_block_identities_2193)
                 else:
                     self.has_custom_blocks = bool(game.block_properties)
