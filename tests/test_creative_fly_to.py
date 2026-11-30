@@ -2,6 +2,7 @@ import asyncio
 from dataclasses import FrozenInstanceError
 import math
 import unittest
+from unittest.mock import patch
 
 from endpilot import Bot, ForwardInput
 from endpilot.protocol import write_batch
@@ -52,7 +53,7 @@ class CreativeFlightTests(unittest.IsolatedAsyncioTestCase):
     def air_section(self):
         b = self.b
         return b.SubChunkPacket(
-            dimension_type=0, center_pos=b.SubChunkPos(x=0, y=7, z=0),
+            dimension_type=0, center_pos=b.SubChunkPos(x=0, y=int(self.feet[1]) >> 4, z=0),
             sub_chunk_data=[b.SubChunkPacket.SubChunkPacketData(
                 sub_chunk_pos_offset=b.SubChunkPacket.SubChunkPosOffset(),
                 result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR,
@@ -274,6 +275,32 @@ class CreativeFlightTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.status, expected)
                 if expected == "blocked":
                     self.assertTrue(all(frame.pos.z < 4.7 for frame in self.frames))
+                else:
+                    self.assert_hover(result.feet_position, target)
+                self.assertTrue(self.neutral(self.frames[-1]))
+                await self.bot.close()
+                self.scheduler.close()
+
+    async def test_flight_sweeps_dry_glass_pane_and_its_connected_arms(self):
+        for x, straight, expected in (
+            (8.05, False, "predicted_arrived"),
+            (8.5, False, "blocked"),
+            (8.05, True, "blocked"),
+        ):
+            with self.subTest(x=x, straight=straight):
+                with patch("endpilot.login.matches_vanilla_palette", return_value=True):
+                    await self.join(x=x, y=221.2, yaw=0)
+                # Runtime IDs from stock pane updates at these positions.
+                panes = ((7, 723880213), (8, 3963540938), (9, 2637902535)) if straight else ((8, 1582595964),)
+                await self.deliver(*(self.b.UpdateBlockPacket(
+                    pos=self.b.BlockPos(x=column, y=221, z=8), runtime_id=runtime_id,
+                ) for column, runtime_id in panes))
+                target = (x, 221.2, 10.5)
+                result = await self.run_to(target)
+                self.assertEqual(result.status, expected)
+                if expected == "blocked":
+                    self.assertTrue(self.frames)
+                    self.assertLess(max(frame.pos.z for frame in self.frames), 8.1375)
                 else:
                     self.assert_hover(result.feet_position, target)
                 self.assertTrue(self.neutral(self.frames[-1]))

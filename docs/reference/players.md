@@ -113,9 +113,11 @@ these outcomes.
   tolerances after releasing input. The result describes the client prediction.
 - `blocked` means the standing body or its expected stopping path intersects a
   known collision box, including partial block shapes. The action follows the
-  direct path.
+  direct path. For dry ordinary glass panes, it uses the collision boxes of the
+  currently observed connection state.
 - `unknown` means the predicted path lacks enough terrain or pose information.
-  Partial shapes and liquids require more information.
+  A pane with an unobserved or non-air extra layer leaves an overlapping path
+  unknown unless another known obstacle blocks it.
 - `budget` means the client tick budget expired.
 - `stopped` means active flight control ended early, for example after
   `stop_moving()`, an authorization change, or a dimension transition.

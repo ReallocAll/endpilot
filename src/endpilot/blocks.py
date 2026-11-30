@@ -2126,6 +2126,8 @@ class Blocks:
                             known = False
                             continue
                         boxes = self._flight_collision_boxes(state, runtime_id)
+                        if boxes is None and layer == 0 and state.name == "minecraft:glass_pane":
+                            boxes = self.observed_block_collision_boxes((x, y, z))
                         if boxes is None:
                             # Unresolved effects and in-cell shapes (such as fluids or doors).
                             if intersects(x, y, z, unit_box):

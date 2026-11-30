@@ -23,6 +23,8 @@ BOTTOM_SLAB = (0xA3BE7E64, 10165)
 PISTON_ARM = (0xF816F9BD, 114)
 WATER = (0x483B8B2A, 14122)
 UNKNOWN = (0xFFFFFFFE, 11244)
+GLASS_PANE = (1582595964, 13146)
+GLASS_PANE_CORNER = (242943528, 13149)
 
 
 class FlightClearanceTests(unittest.TestCase):
@@ -33,7 +35,8 @@ class FlightClearanceTests(unittest.TestCase):
         self.blocks.start()
         self.addCleanup(self.blocks.close)
         self.id_index = 0 if hashed else 1
-        self.air_section(section)
+        if section is not None:
+            self.air_section(section)
 
     def air_section(self, section):
         b = self.codec.binding
@@ -143,6 +146,34 @@ class FlightClearanceTests(unittest.TestCase):
                 self.assertIsNone(self.segment(3.5, 121.25))
         self.install((3, 121, 5), STONE)
         self.assertIs(self.segment(3.5, 121.25), False)
+
+    def test_pane_uses_only_confirmed_dry_primary_collision(self):
+        pane = (8, 221, 8)
+        for hashed in (True, False):
+            with self.subTest(hashed=hashed):
+                self.prepare(hashed=hashed, section=None)
+                self.install(pane, GLASS_PANE)
+                for y in (220, 222, 223):
+                    self.install((8, y, 8), AIR)
+                    self.install((8, y, 8), AIR, layer=1)
+                self.assertIsNone(self.segment(8.5, 221.2, 8.5, 8.5))
+                self.install(pane, AIR, layer=1)
+                self.assertIs(self.segment(8.5, 221.2, 8.5, 8.5), False)
+                self.air_section(13)
+                self.install(pane, GLASS_PANE)
+                for ids in (WATER, UNKNOWN):
+                    self.install(pane, ids, layer=1)
+                    self.assertIsNone(self.segment(8.05, 221.2, 3.5, 10.5))
+                    self.assertIsNone(self.segment(8.5, 221.2, 3.5, 10.5))
+                self.install(pane, AIR, layer=1)
+                self.assertIs(self.segment(8.05, 221.2, 3.5, 10.5), True)
+                self.assertIs(self.segment(8.5, 221.2, 3.5, 10.5), False)
+                self.install(pane, GLASS_PANE_CORNER)
+                self.assertIs(self.segment(8.05, 221.2, 3.5, 10.5), True)
+                self.assertIs(self.segment(8.5, 221.2, 3.5, 7.95), False)
+                self.install(pane, AIR)
+                self.install(pane, GLASS_PANE, layer=1)
+                self.assertIsNone(self.segment(8.5, 221.2, 3.5, 10.5))
 
     def test_dynamic_piston_arm_below_the_feet_remains_unknown(self):
         self.prepare()
