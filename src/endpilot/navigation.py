@@ -1,6 +1,6 @@
 """Immutable goals and bounded planning over observed standing positions."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Generator, Iterable
 from contextlib import nullcontext
 from copy import copy
 from dataclasses import dataclass, field, replace
@@ -41,6 +41,15 @@ _LOWER_SLAB_STRIDES = (4, 3, 5)
 _WATER_SHORT_SPAN = 6
 _WATER_SPANS = (_WATER_SHORT_SPAN, 7, 8)
 _WATER_DECK_LENGTH = 5
+
+
+def _finish_navigation_search[T](steps: Generator[int, None, T]) -> T:
+    try:
+        next(steps)
+    except StopIteration as done:
+        return done.value
+    steps.close()
+    raise AssertionError("synchronous navigation search suspended")
 
 
 def _cell(position) -> Cell:
@@ -466,6 +475,103 @@ class _GoalState:
     def moving_anchors(self) -> tuple[Cell | None, ...]:
         return tuple(None if point is None else tuple(map(math.floor, point)) for point in self.moving_points())
 
+    def same_moving_matches(
+        self, other: "_GoalState", bounds: tuple[tuple[int, int] | None, tuple[int, int], tuple[int, int] | None],
+        expired: Callable[[], bool], *,
+        start_feet: tuple[Cell, Point] | None = None,
+        tread_height: Callable[[Cell], float | Literal[False] | None] | None = None,
+    ) -> bool:
+        if isinstance(self.goal, EntityVisibilityGoal):
+            return self.point == other.point
+        if not isinstance(self.goal, EntityNearGoal):
+            return all(a.same_moving_matches(b, bounds, expired, start_feet=start_feet, tread_height=tread_height)
+                       for a, b in zip(self.children, other.children, strict=True))
+        if self.point == other.point:
+            return True
+        if self.point is None or other.point is None or self.moving_anchors() != other.moving_anchors():
+            return False
+
+        def same_at(cell, feet=None):
+            return self.check(cell, feet=feet)[0] == other.check(cell, feet=feet)[0]
+
+        if start_feet is not None and not same_at(*start_feet):
+            return False
+        fractional_feet = tread_height is not None
+        if self.permits_height(*bounds[1], fractional_feet=fractional_feet) != other.permits_height(
+                *bounds[1], fractional_feet=fractional_feet):
+            return False
+        # Include rounded boundary matches and the full possible tread height for each cell.
+        outer = math.nextafter(self.goal.radius, math.inf)
+        if not math.isfinite(outer):
+            return False
+        radius = Fraction(outer)
+        before_point, after_point = self.point, other.point
+        axes = []
+        for axis, (a, b) in enumerate(zip(before_point, after_point, strict=True)):
+            offset = 0 if axis == 1 else Fraction(1, 2)
+            height_margin = Fraction(1, 2) if axis == 1 and fractional_feet else 0
+            low = math.ceil(Fraction(min(a, b)) - offset - radius - height_margin)
+            high = math.floor(Fraction(max(a, b)) - offset + radius + height_margin)
+            if bounds[axis] is not None:
+                low, high = max(low, bounds[axis][0]), min(high, bounds[axis][1])
+            if high < low:
+                return True
+            axes.append((low, high))
+
+        # Leave rounded boundary cases to the same inclusive matcher used by the search.
+        inside = math.nextafter(self.goal.radius, -math.inf, steps=2)
+        outside = math.nextafter(self.goal.radius, math.inf, steps=2)
+
+        def uniform_match(point, feet_box):
+            coordinates = tuple(zip(point, feet_box, strict=True))
+            closest = tuple(max(low, min(high, p)) for p, (low, high) in coordinates)
+            if math.dist(point, closest) > outside:
+                return False
+            farthest = tuple(low if abs(p - low) >= abs(p - high) else high
+                             for p, (low, high) in coordinates)
+            if math.dist(point, farthest) < inside:
+                return True
+            return None
+
+        # Skip regions that both spheres cover or miss, leaving feet near their boundaries to check.
+        pending = [tuple(axes)]
+        height_margin = .5 if fractional_feet else 0
+        while pending:
+            if expired():
+                return False
+            box = pending.pop()
+            (min_x, max_x), (min_y, max_y), (min_z, max_z) = box
+            feet_box = ((min_x + .5, max_x + .5), (min_y - height_margin, max_y + height_margin),
+                        (min_z + .5, max_z + .5))
+            before = uniform_match(before_point, feet_box)
+            after = uniform_match(after_point, feet_box)
+            if before is not None and after is not None:
+                if before != after:
+                    return False
+                continue
+            axis = max(range(3), key=lambda i: box[i][1] - box[i][0])
+            low, high = box[axis]
+            if low != high:
+                middle = (low + high) // 2
+                pending.append(box[:axis] + ((middle + 1, high),) + box[axis + 1:])
+                pending.append(box[:axis] + ((low, middle),) + box[axis + 1:])
+                continue
+
+            cell = min_x, min_y, min_z
+            if not same_at(cell):
+                return False
+            if tread_height is None:
+                continue
+            cx, cz = min_x + .5, min_z + .5
+            # Identical distance components for every height also cover missing terrain.
+            a, b = before_point, after_point
+            if a[1] == b[1] and abs(cx - a[0]) == abs(cx - b[0]) and abs(cz - a[2]) == abs(cz - b[2]):
+                continue
+            height = tread_height(cell)
+            if height is None or (height is not False and not same_at(cell, (cx, height, cz))):
+                return False
+        return not expired()
+
     def terrain_goal(self) -> "_GoalState | None":
         """Keep alternatives that can be matched by observing terrain."""
         if not self.children:
@@ -883,6 +989,7 @@ class _TerrainFrontier:
     nodes: tuple[Cell, ...]
     cost: Fraction
     sections: frozenset[tuple[int, int, int]]
+    exit_to: Cell | None = None
 
 
 class _EditedBlocks(Blocks):
@@ -955,8 +1062,12 @@ class _StandingGraph:
     def is_door(self, cell: Cell) -> bool:
         return self.allow_door and self.blocks._door(cell)
 
+    @property
+    def _fractional_feet(self) -> bool:
+        return self.allow_gap and self.allow_vertical and self.grass_path_walking is not None
+
     def tread_kind(self, cell: Cell) -> str | None:
-        if self.allow_gap and self.allow_vertical and self.grass_path_walking is not None:
+        if self._fractional_feet:
             return tread_kind(self.blocks, cell)
         return None
 
@@ -987,6 +1098,24 @@ class _StandingGraph:
             return self.blocks._dry_grass_path_stance(cell)
         return stance
 
+    def _observed_goal_tread_height(self, cell: Cell) -> float | Literal[False] | None:
+        if self.tread_kind(cell) is not None:
+            return tread_stance(self.blocks, cell)
+        x, y, z = cell
+        if self.blocks.observed_block(cell) is None or self.blocks.observed_block((x, y - 1, z)) is None:
+            return None
+        return False
+
+    def _goal_feet(self, cell: Cell, eye: Point | None, *, edge_pose: bool = False) -> Point | None:
+        tread = not edge_pose and self.tread_kind(cell) is not None
+        if eye is not None and (edge_pose or tread):
+            return eye[0], eye[1] - 1.62, eye[2]
+        if tread:
+            height = tread_stance(self.blocks, cell)
+            if height is not None and height is not False:
+                return cell[0] + .5, height, cell[2] + .5
+        return None
+
     def check_goal(
         self, goal: _GoalState, cell: Cell, *, eye: Point | None = None,
         visibility_standing: Callable[[], bool] | None = None,
@@ -994,14 +1123,7 @@ class _StandingGraph:
     ) -> tuple[bool | None, tuple[BlockFaceMatch, ...]]:
         # Traversal over partial-height surfaces does not establish a block interaction stance.
         edited_blocks = self.blocks if isinstance(self.blocks, _EditedBlocks) else None
-        tread = not edge_pose and self.tread_kind(cell) is not None
-        feet = None
-        if eye is not None and (edge_pose or tread):
-            feet = eye[0], eye[1] - 1.62, eye[2]
-        elif tread:
-            height = tread_stance(self.blocks, cell)
-            if height is not None and height is not False:
-                feet = cell[0] + .5, height, cell[2] + .5
+        feet = self._goal_feet(cell, eye, edge_pose=edge_pose)
         return goal.check(cell, eye=eye, visibility_standing=visibility_standing,
                           edited_blocks=edited_blocks,
                           interaction_stance=self._interaction_stance if self.grass_path_walking else None,
@@ -1019,8 +1141,7 @@ class _StandingGraph:
 
     def _window_metric(self, goal: _GoalState, *, start: Cell | None = None) -> Callable[[Cell], int | Fraction] | None:
         low, high = (self._min_y, self._max_y) if self.allow_vertical else (self.origin[1], self.origin[1])
-        fractional_feet = self.allow_gap and self.allow_vertical and self.grass_path_walking is not None
-        if not goal.permits_height(low, high, fractional_feet=fractional_feet):
+        if not goal.permits_height(low, high, fractional_feet=self._fractional_feet):
             return None
         foot = goal.required_foot()
         if foot is not None and self.walk_stance(foot) is False:
@@ -1266,11 +1387,13 @@ class _StandingGraph:
             return False
         return True if all(required) else None
 
-    def _straighten_flat_dogleg(
+    def _straighten_flat_dogleg_steps(
         self, nodes: tuple[Cell, ...], dry: Callable[[Cell], bool],
-        expired: Callable[[], bool] | None,
-    ) -> tuple[Cell, ...]:
+        expired: Callable[[], bool] | None, should_pause: Callable[[], bool] | None, expanded: int,
+    ) -> Generator[int, None, tuple[Cell, ...]]:
         for i, (a, b, c, d, e) in enumerate(zip(nodes, nodes[1:], nodes[2:], nodes[3:], nodes[4:])):
+            if should_pause is not None and should_pause():
+                yield expanded
             if expired is not None and expired():
                 break
             if not a[1] == b[1] == c[1] == d[1] == e[1]:
@@ -1486,20 +1609,25 @@ class _StandingGraph:
         step = self._passage_step(self, action.stance, action.position, _NO_EDITS, None, eye, ascent_start)
         return step is not None and step[2] and step[1] == action
 
-    def plan(self, start: Cell, goal: _GoalState, *, limit: int | None,
-             used_ascents: set[tuple[Cell, Cell]] | frozenset[tuple[Cell, Cell]] = frozenset(),
-             expired: Callable[[], bool] | None = None,
-             start_eye: Point | None = None,
-             entry_edge: Callable[[Cell], bool | None] | None = None,
-             ascent_start: tuple[Point, tuple[float, float]] | None = None,
-             start_visibility_standing: Callable[[], bool] | None = None,
-             dry_flat_stance: Callable[[Cell], bool] | None = None,
-             window_origins: set[Cell] | frozenset[Cell] | None = None,
-             can_dig: Callable[[Cell], bool] | None = None, place_count: int = 0,
-             placement_boxes: Iterable[Box] = (),
-             handoffs: list[_WindowHandoff] | None = None, preferred_handoffs: tuple[Cell, ...] = (),
-             require_edit: bool = True, accept_terrain: Callable[[_TerrainFrontier], bool] | None = None,
-             ) -> NavigationPlan:
+    def plan(self, start: Cell, goal: _GoalState, **options) -> NavigationPlan:
+        return _finish_navigation_search(self._plan_steps(start, goal, **options))
+
+    def _plan_steps(
+        self, start: Cell, goal: _GoalState, *, limit: int | None,
+        used_ascents: set[tuple[Cell, Cell]] | frozenset[tuple[Cell, Cell]] = frozenset(),
+        expired: Callable[[], bool] | None = None,
+        start_eye: Point | None = None,
+        entry_edge: Callable[[Cell], bool | None] | None = None,
+        ascent_start: tuple[Point, tuple[float, float]] | None = None,
+        start_visibility_standing: Callable[[], bool] | None = None,
+        dry_flat_stance: Callable[[Cell], bool] | None = None,
+        window_origins: set[Cell] | frozenset[Cell] | None = None,
+        can_dig: Callable[[Cell], bool] | None = None, place_count: int = 0,
+        placement_boxes: Iterable[Box] = (),
+        handoffs: list[_WindowHandoff] | None = None, preferred_handoffs: tuple[Cell, ...] = (),
+        require_edit: bool = True, accept_terrain: Callable[[_TerrainFrontier], bool] | None = None,
+        should_pause: Callable[[], bool] | None = None,
+    ) -> Generator[int, None, NavigationPlan]:
         expanded = 0
         args = goal.goal, self.rules, self.blocks.dimension_id, start
         if not self.in_bounds(start):
@@ -1557,6 +1685,8 @@ class _StandingGraph:
             path = []
             actions = []
             while state is not None:
+                if should_pause is not None and should_pause():
+                    yield expanded
                 path.append(state[0] if using_states else state)
                 if edits_by_arrival and state in edits_by_arrival:
                     actions.extend(reversed(edits_by_arrival[state]))
@@ -1569,7 +1699,8 @@ class _StandingGraph:
                 handoffs.reverse()
             nodes = tuple(reversed(path))
             if entry_edge is None and not actions and not handoffs and dry_flat_stance is not None and len(nodes) >= 5:
-                nodes = self._straighten_flat_dogleg(nodes, dry_flat_stance, expired)
+                nodes = yield from self._straighten_flat_dogleg_steps(nodes, dry_flat_stance, expired,
+                                                                     should_pause, expanded)
             ordered = tuple(reversed(actions))
             return (nodes, tuple(action for action in ordered if isinstance(action, NavigationEdit)),
                     tuple(action for action in ordered if isinstance(action, NavigationPassage)))
@@ -1579,6 +1710,8 @@ class _StandingGraph:
                 return capture_start_frontier()
             path = []
             while state is not None:
+                if should_pause is not None and should_pause():
+                    yield expanded
                 cell, edits, _ = state if using_states else (state, _NO_EDITS, self.origin)
                 path.append((cell, ranks[state].cost, edits))
                 state = previous[state]
@@ -1586,6 +1719,8 @@ class _StandingGraph:
             steps = nodes if exit_to is None else (*nodes, exit_to)
             approach = 0
             for index, (source, destination) in enumerate(pairwise(steps)):
+                if should_pause is not None and should_pause():
+                    yield expanded
                 edits = edits_by_node[min(index + 1, len(nodes) - 1)]
                 if edits.dug or edits.placed:
                     return False
@@ -1607,7 +1742,7 @@ class _StandingGraph:
                         edge = walk_edge(graph, source, destination, first=first, bounded=index < len(nodes) - 1)
                 if edge is not True:
                     return bool(edge is None and missing and accept_terrain(
-                        _TerrainFrontier(nodes[:approach + 1], costs[approach], frozenset(missing))))
+                        _TerrainFrontier(nodes[:approach + 1], costs[approach], frozenset(missing), exit_to)))
                 if not edits.opened:
                     approach = min(index + 1, len(nodes) - 1)
             return bool(goal_missing and accept_terrain(
@@ -1718,6 +1853,9 @@ class _StandingGraph:
             edits_by_arrival = {}
             unknown_steps = {}
             while queue:
+                # All per-node terrain collectors have exited at this boundary.
+                if should_pause is not None and should_pause():
+                    yield expanded
                 _, rank, state = heappop(queue)
                 if rank is not ranks[state]:
                     continue
@@ -1756,16 +1894,16 @@ class _StandingGraph:
                     partial = None
                     clipped = unresolved_exit = False
                 if optimistic and matches is not False:
-                    if accept_terrain is None or (terrain_match and capture_frontier(
+                    if accept_terrain is None or (terrain_match and (yield from capture_frontier(
                             state, previous, ranks, using_states=using_states, goal_missing=goal_missing,
-                    )):
+                    ))):
                         return NavigationPlan(*args, "unknown", expanded=expanded)
                     optimistic_match = True
                 uncertain |= matches is None
                 if (not optimistic and matches is True
                         and (not prove_across_windows or not require_edit or edits.dug or edits.placed)):
-                    nodes, actions, passages = route_to(state, previous, using_states=using_states,
-                                                         edits_by_arrival=edits_by_arrival, ranks=ranks)
+                    nodes, actions, passages = yield from route_to(state, previous, using_states=using_states,
+                                                                    edits_by_arrival=edits_by_arrival, ranks=ranks)
                     return NavigationPlan(*args, "found", nodes, faces, rank.cost, expanded, actions, passages)
                 x, y, z = cell
                 recentered = None
@@ -1878,6 +2016,8 @@ class _StandingGraph:
             best = best_state = None
             unknown_exits = []
             for state, rank in ranks.items():
+                if should_pause is not None and should_pause():
+                    yield expanded
                 if expired is not None and expired():
                     return NavigationPlan(*args, "budget", expanded=expanded)
                 cell, edits, _ = state if using_states else (state, _NO_EDITS, self.origin)
@@ -1917,15 +2057,19 @@ class _StandingGraph:
                                     best_state = state
             if best is not None:
                 _, cost, _, _ = best
-                nodes, _, passages = route_to(best_state, previous, using_states=using_states,
-                                              edits_by_arrival=edits_by_arrival)
+                nodes, _, passages = yield from route_to(best_state, previous, using_states=using_states,
+                                                          edits_by_arrival=edits_by_arrival)
                 partial = nodes, cost, passages
             else:
-                unknown_exits.extend((distance_to_goal(neighbor), ranks[state].cost, cell, neighbor, state)
-                                     for (state, neighbor), cell in unknown_steps.items()
-                                     if distance_to_goal(neighbor) < progress_limit)
+                for (state, neighbor), cell in unknown_steps.items():
+                    if should_pause is not None and should_pause():
+                        yield expanded
+                    distance = distance_to_goal(neighbor)
+                    if distance < progress_limit:
+                        unknown_exits.append((distance, ranks[state].cost, cell, neighbor, state))
                 for _, _, _, neighbor, state in sorted(unknown_exits, key=lambda item: item[:4]):
-                    if capture_frontier(state, previous, ranks, using_states=using_states, exit_to=neighbor):
+                    if (yield from capture_frontier(state, previous, ranks, using_states=using_states,
+                                                    exit_to=neighbor)):
                         if not goal_in_window:
                             return NavigationPlan(*args, "unknown", expanded=expanded)
                         break

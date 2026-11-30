@@ -2243,7 +2243,8 @@ class Bot:
                         failure.add_note(f"navigation inventory close failed: {error!r}")
         return confirmed_item
 
-    async def _apply_navigation_edit(self, edit: NavigationEdit, valid_stance, validate_edit, mark_submitted, advance, deadline):
+    async def _apply_navigation_edit(self, edit: NavigationEdit, valid_stance, validate_edit, mark_submitted,
+                                     refresh_edit, advance, deadline):
         blocks, movement, inventory, creative = self._blocks, self._movement, self._inventory, self._creative
         if (blocks is None or movement is None or inventory is None or creative is None
                 or not valid_stance() or not self._navigation_edits_supported()):
@@ -2353,6 +2354,8 @@ class Bot:
                     return "unknown"
                 before = result
             if slot != selected or transferred:
+                if not await refresh_edit():
+                    return "unknown"
                 await inventory.announce_equipment(slot, item, _before_send=verify_selection)
                 expected_selection = selection + int(slot != selected)
                 if inventory.selection_revision != expected_selection:
@@ -2361,6 +2364,9 @@ class Bot:
             if not held():
                 return "unknown"
             if dig:
+                if not await refresh_edit():
+                    return "unknown"
+
                 def check_start():
                     if held():
                         if self._navigation_dig_rule(edit.position) != dig_state:
@@ -2405,6 +2411,8 @@ class Bot:
                 return "unknown" if hit.status == "unknown" else "unreachable"
             assert hit.position is not None and hit.face is not None and hit.click_pos is not None
             await movement.look_at(tuple(cell + local for cell, local in zip(hit.position, hit.click_pos, strict=True)))
+            if not await refresh_edit():
+                return "unknown"
 
             def validate_click():
                 if (not held() or not mining_idle() or movement.input_position != eye

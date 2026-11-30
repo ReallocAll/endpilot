@@ -297,6 +297,52 @@ class NavigationEditExecutionTests(_PlacementHarness):
         self.assertEqual(self.mining_actions(), [])
         self.assertIsNone(self.blocks.mining_target)
 
+    async def test_stale_mining_submission_reproves_with_the_client_clock_running(self):
+        for x, z in product(range(-3, 3), range(-2, 2)):
+            self.blocks._set_sub_chunk((x, 6, z), None)
+        target = (40, 100, 0)
+        obstacle = (1, 100, 0)
+        await self.corridor(obstacle=obstacle, end=target[0])
+        encode = self.bot.protocol.encode
+        obsidian = vanilla_block_state_from_properties("minecraft:obsidian", {}, hashed=True).runtime_id
+        floor = [self.block((x, 99, z), obsidian) for x, z in product(range(-40, -1), range(-25, 26))]
+        floor.extend((self.block((-1, 100, 0)), self.block((-1, 101, 0))))
+        for block in floor:
+            self.blocks._on_packet(encode(block))
+        rules = replace(DIG, vertical_radius=0, search_radius=45)
+        goal = FootGoal(target)
+        clock = self.movement._clock
+        clock.start()
+        attempt_tick = None
+        preview = []
+        actual_start = asyncio.Event()
+        original_send = self.movement._send_block_actions_owned
+
+        async def mutate_before_start(actions, **kwargs):
+            nonlocal attempt_tick
+            if attempt_tick is None and any(action == "START_DESTROY_BLOCK" for action, _, _ in actions):
+                attempt_tick = clock.tick
+                self.blocks._on_packet(encode(self.block((0, 99, 0), obsidian)))
+            return await original_send(actions, **kwargs)
+
+        def observe(_):
+            if any(action.player_action_type.name == "START_DESTROY_BLOCK" for action in self.mining_actions()):
+                actual_start.set()
+
+        unsubscribe = self.packets.subscribe_sent(observe)
+        with patch.object(self.movement, "_send_block_actions_owned", mutate_before_start):
+            navigation = asyncio.create_task(self.bot.navigate(goal, rules=rules, timeout=12, on_plan=preview.append))
+            try:
+                await asyncio.wait_for(actual_start.wait(), 10)
+                self.assertGreaterEqual(clock.tick - attempt_tick, 2)
+                self.assertGreater(preview[0].expanded, 1_000)
+                actual, = self.mining_actions()
+                self.assertEqual((actual.pos.x, actual.pos.y, actual.pos.z), obstacle)
+            finally:
+                unsubscribe()
+                navigation.cancel()
+                await asyncio.gather(navigation, return_exceptions=True)
+
     async def test_water_during_mining_releases_it(self):
         await self.corridor(obstacle=(1, 100, 0))
         pending = await self.arm_mining()

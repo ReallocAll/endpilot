@@ -11,6 +11,7 @@ from itertools import product
 from math import atan2, ceil, degrees, dist, floor, hypot, isclose, isqrt, prod
 from types import MappingProxyType
 from typing import Literal
+from weakref import WeakSet
 
 from bedrock_protocol import DecodeError, nbt
 
@@ -442,6 +443,27 @@ def _vein_bit(x: int, y: int, z: int) -> int:
     return 1 << (256 * (x & 15) + 16 * (y & 15) + (z & 15))
 
 
+class _NavigationTerrainReads:
+    def __init__(self):
+        self.cells = {}
+        self.sections = set()
+        self.coverage = {}
+        self.changed = False
+
+    def read(self, key):
+        section = self.section(key)
+        cells = self.cells.get(section)
+        if cells is None:
+            self.cells[section] = {key}
+        else:
+            cells.add(key)
+
+    @staticmethod
+    def section(key):
+        x, y, z, _ = key
+        return x >> 4, y >> 4, z >> 4
+
+
 class Blocks:
     def __init__(self, packets, movement, inventory, *, hashed_runtime_ids: bool = False,
                  custom_blocks: bool = False, dimension_id: int = 0,
@@ -478,6 +500,8 @@ class Blocks:
         self._terrain_storage = _terrain_storage
         self._terrain_epoch = 0
         self._navigation_revision = 0
+        self._navigation_terrain_reads = WeakSet()
+        self._collect_navigation_reads: _NavigationTerrainReads | None = None
         if _terrain_storage is not None:
             self._terrain_encoder = _TerrainEncoder(_terrain_storage.session, self._terrain_value)
         self._block_entities: dict[tuple[int, int, int], dict[tuple[int, int, int], nbt.CompoundTag]] = {}
@@ -678,9 +702,13 @@ class Blocks:
                 for key in tuple(self._sub_chunks):
                     if not self._column_is_published(key[0], key[2]):
                         del self._sub_chunks[key]
+                        for reads in self._navigation_terrain_reads:
+                            reads.changed |= key in reads.sections or key in reads.cells
                 for pos in tuple(self._updates):
                     if not self._column_is_published(pos[0] >> 4, pos[2] >> 4):
                         del self._updates[pos]
+                        for reads in self._navigation_terrain_reads:
+                            reads.changed |= pos in reads.cells.get(reads.section(pos), ())
                 for section in tuple(self._block_entities):
                     if not self._column_is_published(section[0], section[2]):
                         self._set_section_block_entities(section, {})
@@ -843,6 +871,15 @@ class Blocks:
         key = (*position, layer)
         if self._updates.get(key) != runtime_id:
             self._navigation_revision += 1
+            section = _NavigationTerrainReads.section(key)
+            affected = [reads for reads in self._navigation_terrain_reads
+                        if not reads.changed and key in reads.cells.get(section, ())]
+            if affected:
+                if before is None:
+                    before = self.observed_block(position, layer=layer)
+                if before is None or before.runtime_id != runtime_id:
+                    for reads in affected:
+                        reads.changed = True
         self._updates[key] = runtime_id
         storage = self._terrain_storage
         if storage is not None and storage.accepting:
@@ -861,10 +898,20 @@ class Blocks:
     def _set_sub_chunk(self, key: tuple[int, int, int], chunk: SubChunk | None, block_entities=None) -> None:
         self._navigation_revision += 1
         replacing = key in self._sub_chunks
+        updates = {pos for pos in self._updates if _NavigationTerrainReads.section(pos) == key}
+        same = replacing and self._sub_chunks[key] == chunk
+        previous = {}
+        for reads in self._navigation_terrain_reads:
+            reads.changed |= not replacing and key in reads.sections
+            if not reads.changed and key in reads.cells:
+                cells = reads.cells[key] & updates if same else reads.cells[key]
+                previous[reads] = {pos: self.observed_block(pos[:3], layer=pos[3]) for pos in cells}
         self._sub_chunks[key] = chunk
-        for pos in tuple(self._updates):
-            if (pos[0] >> 4, pos[1] >> 4, pos[2] >> 4) == key:
-                del self._updates[pos]
+        for pos in updates:
+            del self._updates[pos]
+        for reads, observations in previous.items():
+            reads.changed = any(value != self.observed_block(pos[:3], layer=pos[3])
+                                for pos, value in observations.items())
         if self._stationary_jump_section_observer is not None:
             self._stationary_jump_section_observer(key)
         # A packet can apply multiple descriptions of the same section.
@@ -1003,6 +1050,7 @@ class Blocks:
 
     def column_coverage(self, column: tuple[int, int]) -> ColumnCoverage:
         self._validate_column(column)
+        self._read_navigation_coverage(column)
         return self._snapshot(column, self.dimension_id, self._coverage.get(column))
 
     @staticmethod
@@ -1131,14 +1179,19 @@ class Blocks:
     def observed_block(self, position: tuple[int, int, int], *, layer: int = 0) -> BlockObservation | None:
         """Return the latest observation, or None until the server describes this layer."""
         x, y, z = position
-        runtime_id = self._updates.get((x, y, z, layer))
+        cell = (x, y, z, layer)
+        if self._collect_navigation_reads is not None:
+            self._collect_navigation_reads.read(cell)
+        runtime_id = self._updates.get(cell)
         if runtime_id is None:
             key = (x >> 4, y >> 4, z >> 4)
             chunk = self._sub_chunks.get(key)
-            if chunk is None and not self._section_observed(key):
-                if self._missing_sections is not None:
-                    self._missing_sections.add(key)
-                return None
+            if chunk is None:
+                self._read_navigation_coverage((key[0], key[2]))
+                if not self._section_observed(key):
+                    if self._missing_sections is not None:
+                        self._missing_sections.add(key)
+                    return None
             if chunk is not None:
                 runtime_id = chunk.get_block(x & 15, y & 15, z & 15, layer)
             if runtime_id is None:
@@ -2821,7 +2874,9 @@ class Blocks:
 
     def _requestable_column(self, position: tuple[int, int, int]) -> _ColumnCoverage | None:
         x, y, z = position
-        state = self._coverage.get((x >> 4, z >> 4))
+        column = (x >> 4, z >> 4)
+        self._read_navigation_coverage(column)
+        state = self._coverage.get(column)
         return state if state is not None and y >> 4 in state.requestable_sections else None
 
     def _section_observed(self, section: tuple[int, int, int]) -> bool:
@@ -2830,6 +2885,42 @@ class Blocks:
         x, y, z = section
         state = self._coverage.get((x, z))
         return state is not None and y in state.announced_air_sections
+
+    def _new_navigation_terrain_reads(self) -> _NavigationTerrainReads:
+        reads = _NavigationTerrainReads()
+        self._navigation_terrain_reads.add(reads)
+        return reads
+
+    @contextmanager
+    def _track_navigation_terrain(self, reads: _NavigationTerrainReads):
+        previous = self._collect_navigation_reads
+        self._collect_navigation_reads = reads
+        try:
+            yield
+        finally:
+            self._collect_navigation_reads = previous
+
+    def _navigation_coverage(self, column):
+        state = self._coverage.get(column)
+        return ((False, range(0), range(0)) if state is None
+                else (state.announced, state.requestable_sections, state.announced_air_sections))
+
+    def _read_navigation_coverage(self, column):
+        if self._collect_navigation_reads is not None:
+            reads = self._collect_navigation_reads
+            if column not in reads.coverage:
+                reads.coverage[column] = self._navigation_coverage(column)
+
+    def _navigation_terrain_current(self, reads: _NavigationTerrainReads) -> bool:
+        return not reads.changed and all(self._navigation_coverage(column) == state
+                                         for column, state in reads.coverage.items())
+
+    def _navigation_section_observed(self, section):
+        if self._collect_navigation_reads is not None:
+            self._collect_navigation_reads.sections.add(section)
+            if section not in self._sub_chunks:
+                self._read_navigation_coverage((section[0], section[2]))
+        return self._section_observed(section)
 
     @contextmanager
     def _track_missing_sections(self) -> Iterator[set[tuple[int, int, int]]]:

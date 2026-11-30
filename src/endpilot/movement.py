@@ -4,7 +4,7 @@ import asyncio
 import math
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import ExitStack, asynccontextmanager, nullcontext
+from contextlib import ExitStack, asynccontextmanager, closing, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import islice, pairwise
@@ -91,6 +91,8 @@ _HORIZONTAL_STEPS = ((0, 1), (1, 0), (0, -1), (-1, 0))
 _DOOR_PANEL_INSET = _DOOR_PANEL_THICKNESS + _PLAYER_HALF_WIDTH
 _SPRINT_FORWARD_THRESHOLD = 0.8
 _SPRINT_RESET_TIMEOUT = 4 * TICK_PERIOD_NS / 1e9
+# A due timer and its waiter can need several turns before the next client tick.
+_NAVIGATION_SEARCH_SLICE_NS = TICK_PERIOD_NS // 4
 _DROP_PICKUP_RADIUS = 1.2
 _DROP_DIRECT_PROBE_RADIUS = NavigationRules().search_radius
 _FLIGHT_HORIZONTAL_ACCELERATION = 0.049
@@ -4142,7 +4144,7 @@ class Movement:
         edit_stamp = proof_eye = replacement_plan = None
         proof_handoffs = resume_handoffs = ()
         confirmed_window_edit = False
-        placement_obstructed = False
+        edit_proof_stale = False
         digs = placements = 0
         edit_submitted = False
         edits_enabled = apply_edit is not None and edit_resources is not None and (rules.max_digs or rules.max_placements)
@@ -4151,6 +4153,7 @@ class Movement:
         gap_walk_origin = None
         direct_walk_failed = False
         local_window_attempt = None
+        staging_window = False
 
         async def wait_walk_slot(slot_ns):
             while True:
@@ -4160,13 +4163,6 @@ class Movement:
                 if delay_ns <= 0:
                     return slot_ns
                 await asyncio.sleep(delay_ns / 1e9)
-
-        def target_ids(target):
-            if isinstance(target, (EntityNearGoal, EntityVisibilityGoal)):
-                yield target.entity_id
-            elif isinstance(target, (AnyGoal, AllGoal)):
-                for child in target.goals:
-                    yield from target_ids(child)
 
         async def finish_walk_segment():
             nonlocal walk_slot_ns
@@ -4179,8 +4175,6 @@ class Movement:
                 return False
             await asyncio.sleep(delay_ns / 1e9)
             return True
-
-        edit_target_ids = tuple(target_ids(goal)) if edits_enabled else ()
 
         flat_columns = set()
         flat_sections = {}
@@ -4732,82 +4726,199 @@ class Movement:
             return (replace(rules, max_digs=rules.max_digs - digs, max_placements=rules.max_placements - placements)
                     if digs or placements else rules)
 
-        def edit_observations(resource_snapshot):
-            targets = tuple(self._navigation_entity_feet(entity_id, instances) for entity_id in edit_target_ids)
+        def resolve_search_goal(target, *, track_terrain=False):
+            if near_anchor is not None:
+                return _StandingNearState(target, point=near_anchor(), clearance=near_clearance)
+            return self._navigation_goal(blocks, target, instances, visibility_budget=visibility_budget,
+                                         track_terrain=track_terrain)
+
+        def search_capabilities():
+            return (self._sprint_key, self._sneaking, self._standard_ground_motion(blocks),
+                    self._navigation_ascent_boost(blocks), self._water_ready() if rules.allow_swimming else None)
+
+        def edit_observations(current_goal, resource_snapshot):
+            targets = current_goal.moving_points()
             boost = self._navigation_ascent_boost(blocks)
             boxes = tuple(self._navigation_placement_boxes(blocks)) if rules.max_placements > placements else ()
-            return blocks._navigation_revision, targets, resource_snapshot, boost, self._navigation_ascent_start(boost), boxes
+            return targets, resource_snapshot, search_capabilities(), self._navigation_ascent_start(boost), boxes
 
-        def search(current, current_goal, start_eye, bounds, resources, *, entry_edge=None,
-                   ignore_permissions=False, resume=(), accept_terrain=None):
+        def edit_proof_current(proof, current_goal, resources):
+            return (proof is not None and blocks._navigation_terrain_current(proof[0])
+                    and proof[1] == edit_observations(current_goal, resources.snapshot))
+
+        def same_search_matches(before, after, window, cell, start_eye, *, edge_pose, across_windows=False,
+                                editable=False):
+            if before.moving_points() == after.moving_points():
+                return True
+            if near_anchor is not None:
+                return False
+            x, _, z = window.origin
+            radius = window.rules.search_radius
+            bounds = (None if across_windows else (x - radius, x + radius), (window._min_y, window._max_y),
+                      None if across_windows else (z - radius, z + radius))
+            end = perf_counter_ns() + _NAVIGATION_SEARCH_SLICE_NS
+            actual_feet = window._goal_feet(cell, start_eye, edge_pose=edge_pose) if start_eye is not None else None
+            tread_height = None
+            if window._fractional_feet:
+                # An unconfirmed edit or opening can change the available heights under the same cell.
+                tread_height = (lambda _: None) if editable or window.rules.open_passages else window._observed_goal_tread_height
+            return before.same_moving_matches(
+                after, bounds, lambda: perf_counter_ns() >= end or expired(),
+                start_feet=(cell, actual_feet) if actual_feet is not None else None, tread_height=tread_height,
+            )
+
+        def search_steps(current, current_goal, start_eye, planning_graph, resources, observations, *,
+                         entry_edge=None, origins=None, ignore_permissions=False, resume=(),
+                         accept_terrain=None, should_pause=None):
             before = expanded
             can_dig, place_count = resources.plan_inputs(ignore_permissions=ignore_permissions)
             can_edit = can_dig is not None or place_count > 0
             preferred = tuple(handoff.stance for handoff in resume) if remaining > 0 else ()
-            stamp = edit_observations(resources.snapshot) if edits_enabled else None
-            graph.ascent_jump_boost = self._navigation_ascent_boost(blocks)
-            ascent_start = self._navigation_ascent_start(graph.ascent_jump_boost)
+            ascent_start = self._navigation_ascent_start(planning_graph.ascent_jump_boost)
 
             def plan_from_current(*, handoffs=None, preferred_handoffs=(), allow_edits=True, require_edit=True):
                 nonlocal expanded
-                plan = graph.plan(
+                already_expanded = expanded
+                steps = planning_graph._plan_steps(
                     current, current_goal, limit=None if legacy else rules.max_expansions - expanded,
                     used_ascents=used_ascents, expired=None if legacy else expired, start_eye=start_eye,
                     entry_edge=entry_edge,
                     ascent_start=ascent_start, start_visibility_standing=visibility_standing,
-                    dry_flat_stance=dry_cruise_stance if calibrated else None,
-                    window_origins=window_origins, can_dig=can_dig if allow_edits else None,
+                    dry_flat_stance=dry_cruise_stance if planning_graph.allow_gap else None,
+                    window_origins=origins, can_dig=can_dig if allow_edits else None,
                     place_count=place_count if allow_edits else 0,
-                    placement_boxes=stamp[-1] if allow_edits and place_count else (),
+                    placement_boxes=observations[-1] if allow_edits and place_count else (),
                     handoffs=handoffs, preferred_handoffs=preferred_handoffs, require_edit=require_edit,
                     accept_terrain=accept_terrain if handoffs is None else None,
+                    should_pause=should_pause,
                 )
-                expanded += plan.expanded
-                return plan
+                with closing(steps):
+                    while True:
+                        try:
+                            progress = next(steps)
+                        except StopIteration as done:
+                            plan = done.value
+                            expanded = already_expanded + plan.expanded
+                            return plan
+                        expanded = already_expanded + progress
+                        yield expanded
 
             expected_eye = None
             handoffs = []
-            graph.rules = bounds
-            try:
-                plan = None
-                if preferred:
-                    plan = plan_from_current(handoffs=handoffs, preferred_handoffs=preferred,
-                                             allow_edits=False, require_edit=False)
-                if (confirmed_window_edit and can_edit and not ignore_permissions and remaining > 0
-                        and (plan is None or plan.status not in ("found", "budget"))):
-                    # Another observed exit may reach the goal without another edit.
-                    plan = plan_from_current(handoffs=handoffs, allow_edits=False, require_edit=False)
-                if plan is None or plan.status not in ("found", "budget"):
-                    plan = plan_from_current()
-                if preferred and can_edit and plan.status not in ("found", "budget"):
-                    proof = plan_from_current(handoffs=handoffs, preferred_handoffs=preferred, require_edit=False)
-                    if proof.status in ("found", "budget"):
-                        plan = proof
-                if (local_windows and remaining > 0 and can_edit
-                        and plan.status not in ("found", "partial", "budget")):
-                    proof = plan_from_current(handoffs=handoffs)
-                    if proof.status in ("found", "budget", "unknown"):
-                        plan = proof
-                if handoffs and handoffs[0].before_edit:
-                    # The proven suffix authorizes movement only to the next window center.
-                    waypoint = handoffs[0]
-                    nodes = plan.nodes[:-waypoint.remaining_nodes]
-                    plan = replace(plan, status="partial", nodes=nodes, cost=waypoint.prefix_cost, matches=(), edits=(),
-                                   passages=tuple(action for action in plan.passages if action.position in nodes))
-                elif handoffs and plan.edits:
-                    stance = plan.edits[0].stance
-                    x, y, z = stance
-                    expected_eye = (start_eye if stance == current and start_eye is not None
-                                    else (x + 0.5, y + 1.62, z + 0.5))
-            finally:
-                graph.rules = rules
-            return replace(plan, rules=rules, expanded=expanded - before), stamp, expected_eye, tuple(handoffs)
+            plan = None
+            if preferred:
+                plan = yield from plan_from_current(handoffs=handoffs, preferred_handoffs=preferred,
+                                                    allow_edits=False, require_edit=False)
+            if (confirmed_window_edit and can_edit and not ignore_permissions and remaining > 0
+                    and (plan is None or plan.status not in ("found", "budget"))):
+                # Another observed exit may reach the goal without another edit.
+                plan = yield from plan_from_current(handoffs=handoffs, allow_edits=False, require_edit=False)
+            if plan is None or plan.status not in ("found", "budget"):
+                plan = yield from plan_from_current()
+            if preferred and can_edit and plan.status not in ("found", "budget"):
+                proof = yield from plan_from_current(handoffs=handoffs, preferred_handoffs=preferred, require_edit=False)
+                if proof.status in ("found", "budget"):
+                    plan = proof
+            if (local_windows and remaining > 0 and can_edit
+                    and plan.status not in ("found", "partial", "budget")):
+                proof = yield from plan_from_current(handoffs=handoffs)
+                if proof.status in ("found", "budget", "unknown"):
+                    plan = proof
+            if handoffs and handoffs[0].before_edit:
+                # The proven suffix authorizes movement only to the next window center.
+                waypoint = handoffs[0]
+                nodes = plan.nodes[:-waypoint.remaining_nodes]
+                plan = replace(plan, status="partial", nodes=nodes, cost=waypoint.prefix_cost, matches=(), edits=(),
+                               passages=tuple(action for action in plan.passages if action.position in nodes))
+            elif handoffs and plan.edits:
+                stance = plan.edits[0].stance
+                x, y, z = stance
+                expected_eye = (start_eye if stance == current and start_eye is not None
+                                else (x + 0.5, y + 1.62, z + 0.5))
+            return replace(plan, rules=rules, expanded=expanded - before), expected_eye, tuple(handoffs)
+
+        async def search_live(current, current_goal, start_eye, bounds, resources, *, staged_window=None, **options):
+            nonlocal graph, calibrated, release_input
+            if staged_window is None:
+                # All replans use current abilities and keep the original vertical bounds.
+                planning_graph = self._navigation_graph(blocks, start, bounds, legacy=legacy, ordinary_land=ordinary_land)
+                planning_graph.origin = graph.origin
+                origins = window_origins
+            else:
+                planning_graph = staged_window
+                origins = window_origins | {planning_graph.origin}
+            terrain_reads = blocks._new_navigation_terrain_reads()
+            with blocks._track_navigation_terrain(terrain_reads):
+                current_goal = resolve_search_goal(current_goal.goal, track_terrain=options.get("accept_terrain") is not None)
+                observations = edit_observations(current_goal, resources.snapshot) if edits_enabled else None
+
+            def pose_stamp():
+                return (self._pose_generation, self._input_position, self._velocity, self._observed_ground,
+                        self._teleport_pending, self._ordinary_prediction_pose(), self._jump_floor_y,
+                        self._movement_speed, visibility_standing(), search_capabilities())
+
+            def finish(answer, latest_goal):
+                nonlocal graph, calibrated
+                plan, expected_eye, handoffs = answer
+                if latest_goal.moving_points() != points and plan.status == "partial":
+                    distance = planning_graph._window_metric(latest_goal)
+                    if distance is None or distance(plan.endpoint) >= distance(planning_graph.origin):
+                        return None
+                if staged_window is None:
+                    graph = planning_graph
+                    graph.rules = rules
+                    calibrated = graph.allow_gap
+                proof = (terrain_reads, observations) if edits_enabled else None
+                return plan, proof, expected_eye, handoffs
+
+            pose = pose_stamp()
+            points = current_goal.moving_points()
+            latest_goal = current_goal
+            editable = any(resources.plan_inputs(ignore_permissions=options.get("ignore_permissions", False)))
+            across_windows = local_windows and (editable or (options.get("resume") and remaining > 0))
+            slice_end = perf_counter_ns() + _NAVIGATION_SEARCH_SLICE_NS
+            steps = search_steps(current, current_goal, start_eye, planning_graph, resources, observations, origins=origins,
+                                 should_pause=None if legacy else lambda: perf_counter_ns() >= slice_end, **options)
+            with closing(steps):
+                while True:
+                    try:
+                        with blocks._track_navigation_terrain(terrain_reads):
+                            next(steps)
+                    except StopIteration as done:
+                        return finish(done.value, latest_goal)
+                    # A staged window does not replace the live route. Its certified coast still owns release.
+                    if release_input and staged_window is None:
+                        if await release(planning=True):
+                            release_input = False
+                        if (result := interrupted()) is not None:
+                            raise _WalkInterrupted(result)
+                    await asyncio.sleep(0)
+                    if (result := interrupted()) is not None:
+                        raise _WalkInterrupted(result)
+                    if self._input_position is None or not self._ray_pose_current:
+                        raise _WalkInterrupted(abandon("unknown", "position_changed"))
+                    if not blocks._navigation_terrain_current(terrain_reads) or pose_stamp() != pose:
+                        return None
+                    if points:
+                        updated_goal = resolve_search_goal(current_goal.goal)
+                        if updated_goal.moving_points() != latest_goal.moving_points():
+                            with blocks._track_navigation_terrain(terrain_reads):
+                                if not same_search_matches(
+                                        current_goal, updated_goal, planning_graph, current, start_eye,
+                                        edge_pose=options.get("entry_edge") is not None, across_windows=across_windows,
+                                        editable=editable):
+                                    return None
+                        latest_goal = updated_goal
+                    if (edits_enabled and edit_observations(latest_goal, edit_resources(bounds, None).snapshot)[1:]
+                            != observations[1:]):
+                        return None
+                    slice_end = perf_counter_ns() + _NAVIGATION_SEARCH_SLICE_NS
 
         def terrain_coverage(frontier):
             fx, fy, fz = (axis >> 4 for axis in frontier.nodes[-1])
             announced = any(blocks._requestable_column(tuple(axis << 4 for axis in section)) is not None
                             for section in frontier.sections)
-            approach = (fx, fy, fz) in blocks._sub_chunks and any(
+            approach = blocks._navigation_section_observed((fx, fy, fz)) and any(
                 (sx, sz) != (fx, fz) and not blocks.column_coverage((sx, sz)).announced
                 for sx, _, sz in frontier.sections
             )
@@ -4904,8 +5015,8 @@ class Movement:
                     and self._boat_input is None
                     and (self._entities is None or self._entities.vehicle() is None))
 
-        async def release(*, budgeted=False, sneak_changed=False, guard=None) -> bool:
-            nonlocal remaining, release_walk_height, release_ground_step, release_direct_coast
+        async def release(*, budgeted=False, sneak_changed=False, guard=None, planning=False) -> bool:
+            nonlocal remaining, release_input, release_walk_height, release_ground_step, release_direct_coast
             nonlocal sprint_start, sprint_corridor
             active_sprint, checked_strip = sprint_start, sprint_corridor
             if active_sprint is not None:
@@ -4941,7 +5052,18 @@ class Movement:
                 while frame < 2 or (remaining > 0 and coasting()):
                     if not can_release_input():
                         break
-                    if (expired() and not sneak_changed) or (budgeted and remaining <= 0):
+                    if expired() and not sneak_changed:
+                        if planning and frame == 0:
+                            # A search can expire before its first checkpoint. Bound the neutral write separately.
+                            async with asyncio.timeout(TICK_PERIOD_NS / 1e9):
+                                if horizontal_speed() >= _REST_SPEED:
+                                    await release_without_prediction()
+                                else:
+                                    await self._send_input(False)
+                            release_input = False
+                            return True
+                        return planning
+                    if budgeted and remaining <= 0:
                         return False
                     if guard is not None and not guard():
                         return False
@@ -4981,6 +5103,8 @@ class Movement:
                     # A release counts against ticks if navigation subsequently continues.
                     if not legacy:
                         remaining -= 1
+                    if planning:
+                        release_input = False
                     frame += 1
                     if frame == 1 or active_sprint is not None or passage_hold or (remaining > 0 and coasting()):
                         await asyncio.sleep(0.05)
@@ -5089,8 +5213,8 @@ class Movement:
             return direct_clear(level, *start, end[0] - start[0], end[1] - start[1], set(),
                                 in_bounds=lambda cell: graph.in_bounds(cell) or next_window.in_bounds(cell))
 
-        def direct_window_handoff(current, current_goal, destination, *, approach=None):
-            nonlocal expanded
+        async def direct_window_handoff(current, current_goal, destination, *, approach=None):
+            nonlocal staging_window
             x, _, z = self._input_position
             start, end = (x, z), (destination[0] + .5, destination[2] + .5)
             level = current[1]
@@ -5108,9 +5232,13 @@ class Movement:
                 return None
             if expired() or expanded >= rules.max_expansions:
                 return outcome("budget")
-            plan = next_window.plan(stance, current_goal, limit=rules.max_expansions - expanded, expired=expired,
-                                    window_origins=window_origins | {stance}, dry_flat_stance=dry_cruise_stance)
-            expanded += plan.expanded
+            staging_window = True
+            searched = await search_live(stance, current_goal, None, next_window.rules, _NO_EDIT_RESOURCES,
+                                         staged_window=next_window)
+            staging_window = False
+            if searched is None:
+                return None
+            plan, _, _, _ = searched
             if plan.status == "budget" or expired():
                 return outcome("budget")
             if (plan.status not in ("found", "partial") or plan.edits or plan.passages
@@ -5194,7 +5322,7 @@ class Movement:
                 checked = set()
                 pose = self._pose_generation, self._last_correction_tick
                 if across_windows and handoff is None and not graph.in_bounds(cell):
-                    staged = direct_window_handoff(self._foot_cell(self._input_position), current_goal, cell)
+                    staged = await direct_window_handoff(self._foot_cell(position), current_goal, cell)
                     if isinstance(staged, NavigationResult):
                         return staged
                     if staged is None:
@@ -5311,7 +5439,7 @@ class Movement:
                     and lease.observation.current() == lease.opened)
 
         def passage_target_points():
-            return tuple(self._navigation_entity_feet(entity, instances) for entity in target_ids(goal))
+            return resolve_search_goal(goal).moving_points()
 
         def passage_timeout_outcome():
             if passage_arrival is not None and dimension_is_current():
@@ -5541,6 +5669,7 @@ class Movement:
             nonlocal remaining, edit_submitted
             owner = asyncio.current_task()
             initial_cancellations = owner.cancelling()
+            checked_position = None
             # Deliver a synchronous observer's cancellation before scheduling the edit.
             await asyncio.sleep(0)
             if (result := interrupted()) is not None:
@@ -5560,30 +5689,43 @@ class Movement:
                         and blocks._flat_stance(edit.stance, allow_vegetation=True) is True)
 
             def validate_edit(owned_request):
-                nonlocal edit_stamp, proof_eye, proof_handoffs, placement_obstructed, replacement_plan
-                if replacement_plan is not None or placement_obstructed or not valid_stance():
-                    return False
-                if edit.kind == "place" and _placement_blocked(edit.position, self._navigation_placement_boxes(blocks)):
-                    # Search again once the edit returns, using the latest actor positions.
-                    placement_obstructed = True
+                nonlocal edit_proof_stale
+                if replacement_plan is not None or edit_proof_stale or not valid_stance():
                     return False
                 bounds = search_rules()
                 resources = edit_resources(bounds, owned_request)
-                current_goal = self._navigation_goal(blocks, goal, instances, visibility_budget=visibility_budget)
-                position = self._input_position
-                goal_met, _ = graph.check_goal(current_goal, edit.stance, eye=position,
-                                               visibility_standing=visibility_standing)
-                if (goal_met is True or edit_observations(resources.snapshot) != edit_stamp
-                        or (proof_eye is not None and position != proof_eye)):
-                    # Keep the current legal window while proving the route from rest.
-                    revised = search(edit.stance, current_goal, position, bounds, resources,
-                                     resume=proof_handoffs if digs or placements else ())
+                edit_proof_stale = (self._input_position != checked_position
+                                    or not edit_proof_current(edit_stamp, resolve_search_goal(goal), resources)
+                                    or (proof_eye is not None and self._input_position != proof_eye))
+                return not edit_proof_stale and not expired()
+
+            async def refresh_edit():
+                nonlocal checked_position, edit_stamp, proof_eye, proof_handoffs, replacement_plan
+                if replacement_plan is not None or edit_proof_stale:
+                    return False
+                while valid_stance():
+                    position = self._input_position
+                    bounds = search_rules()
+                    resources = edit_resources(bounds, None)
+                    current_goal = resolve_search_goal(goal)
+                    goal_met, _ = graph.check_goal(current_goal, edit.stance, eye=position,
+                                                   visibility_standing=visibility_standing)
+                    if (goal_met is not True and (proof_eye is None or position == proof_eye)
+                            and edit_proof_current(edit_stamp, current_goal, resources)):
+                        checked_position = position
+                        return not expired()
+                    revised = await search_live(edit.stance, current_goal, position, bounds, resources,
+                                                resume=proof_handoffs if digs or placements else ())
+                    if revised is None:
+                        continue
                     plan, stamp, expected_eye, handoffs = revised
                     if goal_met is True or plan.status != "found" or not plan.edits or plan.edits[0] != edit:
                         replacement_plan = revised
                         return False
                     edit_stamp, proof_eye, proof_handoffs = stamp, expected_eye, handoffs
-                return not expired()
+                    checked_position = position
+                    return not expired()
+                return False
 
             def mark_submitted(owned_request):
                 nonlocal edit_submitted
@@ -5600,8 +5742,10 @@ class Movement:
                     raise TimeoutError("navigation edit stance changed")
                 return await self._send_input(False, move_vector=(0.0, 0.0))
 
+            if not await refresh_edit():
+                return interrupted() or "unknown"
             task = self._navigation_edit = asyncio.create_task(
-                apply_edit(edit, valid_stance, validate_edit, mark_submitted, advance, deadline),
+                apply_edit(edit, valid_stance, validate_edit, mark_submitted, refresh_edit, advance, deadline),
             )
             try:
                 await asyncio.wait((task,))
@@ -5641,7 +5785,9 @@ class Movement:
                                  sprint_start is not None or (release_input and not release_sneak))
                 if needs_release:
                     try:
-                        await release(sneak_changed=sneak_changed, budgeted=budgeted, guard=guard)
+                        await release(sneak_changed=sneak_changed, budgeted=budgeted, guard=guard,
+                                      planning=(route is None or staging_window) and not legacy
+                                      and guard is None and not sneak_changed)
                     except (Exception, asyncio.CancelledError):
                         if not unwinding_error:
                             raise
@@ -7943,8 +8089,8 @@ class Movement:
                                 result = await execute_edit(planned_edit)
                                 if isinstance(result, NavigationResult):
                                     return result
-                                if replacement_plan is not None or placement_obstructed:
-                                    placement_obstructed = False
+                                if replacement_plan is not None or edit_proof_stale:
+                                    edit_proof_stale = False
                                     aimed_cell = None
                                     invalidate("edge_unavailable")
                                     continue
@@ -8074,19 +8220,19 @@ class Movement:
                             can_observe_terrain = local_windows and (blocks._sub_chunks or any(
                                 state.requestable_sections for state in blocks._coverage.values()
                             ))
-                            if can_observe_terrain:
-                                current_goal = self._navigation_goal(blocks, requested_goal, instances,
-                                                                      visibility_budget=visibility_budget,
-                                                                      track_terrain=True)
                             if (replacement_plan is not None and replacement_plan[0].start == current
-                                    and replacement_plan[1] == edit_observations(resources.snapshot)):
+                                    and edit_proof_current(replacement_plan[1], current_goal, resources)):
                                 plan, edit_stamp, proof_eye, proof_handoffs = replacement_plan
                             else:
-                                plan, edit_stamp, proof_eye, proof_handoffs = search(
-                                    current, current_goal, start_eye, bounds, resources,
-                                    entry_edge=entry_edge, resume=resume_handoffs,
+                                searched = await search_live(
+                                    current, current_goal, start_eye, bounds, resources, entry_edge=entry_edge,
+                                    resume=resume_handoffs,
                                     accept_terrain=accept_terrain if can_observe_terrain else None,
                                 )
+                                if searched is None:
+                                    replacement_plan = None
+                                    continue
+                                plan, edit_stamp, proof_eye, proof_handoffs = searched
                             resume_handoffs = ()
                             replacement_plan = None
                             search_expired = expired()
@@ -8133,8 +8279,11 @@ class Movement:
                                         and resources.plan_inputs() != resources.plan_inputs(ignore_permissions=True)):
                                     # Attribute failure to a permission only when an otherwise viable
                                     # route requires an edit the server explicitly disallows.
-                                    possible, _, _, _ = search(current, current_goal, start_eye, bounds, resources,
-                                                                entry_edge=entry_edge, ignore_permissions=True)
+                                    searched = await search_live(current, current_goal, start_eye, bounds, resources,
+                                                                 entry_edge=entry_edge, ignore_permissions=True)
+                                    if searched is None:
+                                        continue
+                                    possible, _, _, _ = searched
                                     if expired():
                                         return outcome("budget")
                                     if possible.status == "found":
@@ -8151,19 +8300,38 @@ class Movement:
                                             return outcome("budget")
                                     pose = self._pose_generation
                                     target_points = current_goal.moving_points()
+                                    checked_points = target_points
+                                    match_reads = None
 
                                     def current_frontier():
+                                        nonlocal checked_points, match_reads
                                         if interrupted() is not None:
                                             return False
                                         if (self._pose_generation != pose or self._input_position is None
                                                 or self._foot_cell(self._input_position) != current
                                                 or actual_footing and self._input_position != start_eye):
                                             return False
-                                        if target_points:
-                                            return self._navigation_goal(blocks, requested_goal, instances,
-                                                                         visibility_budget=visibility_budget
-                                                                         ).moving_points() == target_points
-                                        return True
+                                        if not target_points:
+                                            return True
+                                        latest_goal = resolve_search_goal(requested_goal)
+                                        latest_points = latest_goal.moving_points()
+                                        if (latest_points == checked_points and (match_reads is None
+                                                or blocks._navigation_terrain_current(match_reads))):
+                                            return True
+                                        match_reads = blocks._new_navigation_terrain_reads()
+                                        with blocks._track_navigation_terrain(match_reads):
+                                            if not same_search_matches(current_goal, latest_goal, graph, current,
+                                                                       start_eye, edge_pose=edge_pose):
+                                                return False
+                                        if frontier.exit_to is not None:
+                                            metric_goal = latest_goal.terrain_goal()
+                                            distance = (graph._window_metric(metric_goal, start=current)
+                                                        if metric_goal is not None else None)
+                                            if (distance is None or distance(frontier.exit_to)
+                                                    >= min(distance(graph.origin), distance(current))):
+                                                return False
+                                        checked_points = latest_points
+                                        return not expired()
 
                                     if await self._observe_navigation_terrain(
                                             blocks, frontier.sections, current_frontier,
@@ -8365,16 +8533,17 @@ class Movement:
                             attempt = active_plan, blocks._navigation_revision
                             if local_window_attempt != attempt and not graph.in_bounds(exit_cell):
                                 local_window_attempt = attempt
-                                staged = direct_window_handoff(current, current_goal, exit_cell,
-                                                               approach=(stance, exit_cell))
+                                staged = await direct_window_handoff(current, current_goal, exit_cell,
+                                                                     approach=(stance, exit_cell))
                                 if isinstance(staged, NavigationResult):
                                     return staged
-                                if staged is not None:
-                                    continued = await walk_direct(exit_cell, local_crossing=staged)
-                                    if isinstance(continued, NavigationResult):
-                                        return continued
-                                    if continued:
-                                        continue
+                                if staged is None:
+                                    continue
+                                continued = await walk_direct(exit_cell, local_crossing=staged)
+                                if isinstance(continued, NavigationResult):
+                                    return continued
+                                if continued:
+                                    continue
 
                         sprint_strip = None if deck_walk or descent_walk else sprint_runout(anchor, route, extra)
                         if sprint_start is not None and sprint_strip is None:

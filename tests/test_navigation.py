@@ -10078,7 +10078,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.set_block((-1, 100, 5), self.STONE)
 
         self.stream.on_send = update_unrelated_column
-        with self.time_navigation():
+        with self.time_navigation(), patch("endpilot.movement._NAVIGATION_SEARCH_SLICE_NS", 0):
             result = await self.bot.navigate(goal, rules=rules, on_plan=record)
         self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
         self.assertTrue(changed)
@@ -10495,6 +10495,387 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             )],
         )))
 
+    def prepare_long_navigation_search(self):
+        self.blocks.start()
+        for x in range(-4, 4):
+            for z in range(-4, 4):
+                self.chunk_navigation_section(x, z=z)
+        self.set_position(.5, .5, y=221.62, on_ground=True)
+        goal = FootGoal((2, 220, 0))
+        self.set_block(goal.position, self.STONE)
+        return goal, NavigationRules(search_radius=50, vertical_radius=0)
+
+    async def test_cooperative_navigation_resumes_the_same_search_between_slices(self):
+        goal, rules = self.prepare_long_navigation_search()
+        baseline = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual(baseline.status, "unreachable")
+        self.assertGreater(baseline.expanded, 10_000)
+        observed = []
+
+        def receive():
+            observed.append((self.movement._active_done is not None, self.blocks._missing_sections))
+
+        asyncio.get_running_loop().call_soon(receive)
+        events = []
+        result = await self.bot.navigate(goal, rules=rules, on_event=events.append)
+        self.assertEqual(observed, [(True, None)])
+        self.assertEqual((result.status, result.expanded, result.frames), ("unreachable", baseline.expanded, 0))
+        self.assertEqual([event.plan for event in events if event.plan], [baseline])
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_cooperative_navigation_stop_can_run_on_the_client_clock_during_search(self):
+        goal, rules = self.prepare_long_navigation_search()
+        clock = self.movement._clock
+        clock.start()
+        observed = []
+
+        async def stop_at_tick():
+            await clock.wait_until_tick(1)
+            observed.append(self.movement._active_done is not None)
+            await self.bot.stop_moving()
+
+        stop = asyncio.create_task(stop_at_tick())
+        try:
+            result = await self.bot.navigate(goal, rules=rules)
+            await stop
+        finally:
+            if not stop.done():
+                stop.cancel()
+                await asyncio.gather(stop, return_exceptions=True)
+        self.assertEqual(observed, [True])
+        self.assertEqual((result.status, result.frames), ("stopped", 0))
+        self.assertGreater(result.expanded, 0)
+        self.assertLess(result.expanded, 10_000)
+        self.assertFalse(self.movement._action_lock.locked())
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_cooperative_navigation_replans_after_observing_a_change_during_search(self):
+        goal, rules = self.prepare_long_navigation_search()
+        observed = []
+
+        def receive():
+            observed.append((self.movement._active_done is not None, self.blocks._missing_sections))
+            self.set_block(goal.position, self.AIR)
+
+        asyncio.get_running_loop().call_soon(receive)
+        plans = []
+        result = await self.bot.navigate(goal, rules=rules, on_plan=plans.append)
+        self.assertEqual(observed, [(True, None)])
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        plan, = plans
+        self.assertEqual((plan.start, plan.endpoint), ((0, 220, 0), goal.position))
+        self.assertGreater(result.expanded, plan.expanded)
+        self.assertLessEqual(result.expanded, rules.max_expansions)
+        self.assert_released()
+
+    async def test_cooperative_navigation_restarts_from_a_corrected_pose(self):
+        goal, rules = self.prepare_long_navigation_search()
+        observed = []
+
+        def receive():
+            observed.append(self.movement._active_done is not None)
+            self.set_position(4.5, .5, y=221.62, on_ground=True)
+
+        asyncio.get_running_loop().call_soon(receive)
+        events = []
+        result = await self.bot.navigate(goal, rules=rules, on_event=events.append)
+        self.assertEqual(observed, [True])
+        self.assertEqual((result.status, result.frames), ("unreachable", 0))
+        plan, = (event.plan for event in events if event.plan)
+        self.assertEqual(plan.start, (4, 220, 0))
+        self.assertGreater(result.expanded, plan.expanded)
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_cooperative_navigation_rechecks_a_target_moving_within_its_column(self):
+        _, rules = self.prepare_long_navigation_search()
+        entity, runtime = self.spawn_navigation_actor(x=1.9, z=.5)
+        self.move_villager(runtime, y=220)
+        goal = EntityNearGoal(entity, .1)
+        loop = asyncio.get_running_loop()
+        loop.call_soon(lambda: self.move_villager(runtime, x=1.5))
+        plans = []
+        result = await self.bot.navigate(goal, rules=rules, on_plan=plans.append)
+        self.assertEqual((result.status, result.stand_position), ("reached", (1, 220, 0)))
+        plan, = plans
+        self.assertGreater(result.expanded, plan.expanded)
+        self.assert_released()
+
+    def update_at_first_navigation_yield(self, receive):
+        plan_steps = _StandingGraph._plan_steps
+        updated = False
+
+        def steps(graph, *args, should_pause=None, **kwargs):
+            if should_pause is None or updated:
+                return plan_steps(graph, *args, should_pause=should_pause, **kwargs)
+            boundary = iter((False, True))
+
+            def pause():
+                nonlocal updated
+                if updated:
+                    return should_pause()
+                if not next(boundary):
+                    return False
+                updated = True
+                asyncio.get_running_loop().call_soon(receive)
+                return True
+
+            return plan_steps(graph, *args, should_pause=pause, **kwargs)
+
+        return patch.object(_StandingGraph, "_plan_steps", steps)
+
+    async def test_cooperative_navigation_rechecks_a_moving_target_on_a_half_slab(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.prepare_multilevel((3, 100, 3), ((x, 99, 0) for x in range(3)), 3)
+        self.set_block((2, 100, 0), 98367658)
+        entity, runtime = self.spawn_navigation_actor(x=2.5)
+        goal = EntityNearGoal(entity, .035)
+        rules = NavigationRules(3, 1, max_expansions=100)
+
+        for before, after, old_status, status in (
+            (100.56, 100.48, "unreachable", "reached"),
+            (100.48, 100.56, "found", "unreachable"),
+            (100.48, 100.52, "found", "reached"),
+        ):
+            with self.subTest(before=before, after=after):
+                self.set_position(.5, .5, on_ground=True)
+                self.stream.sent.clear()
+                self.move_villager(runtime, y=before)
+                self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, old_status)
+                events = []
+                with (self.update_at_first_navigation_yield(lambda: self.move_villager(runtime, y=after)),
+                      self.time_navigation()):
+                    result = await self.bot.navigate(goal, rules=rules, on_event=events.append)
+                self.assertEqual(result.status, status)
+                plan, = (event.plan for event in events if event.kind == "plan")
+                self.assertEqual(plan.status, "found" if status == "reached" else "unreachable")
+                self.assertEqual(result.expanded, plan.expanded + (after != 100.52))
+                self.assertLessEqual(result.expanded, rules.max_expansions)
+                if status == "reached":
+                    self.assertEqual(result.stand_position, (2, 100, 0))
+                    self.assertTrue(self.moving_input())
+                    self.assert_released()
+                else:
+                    self.assertEqual((result.frames, self.stream.sent), (0, []))
+
+    async def test_cooperative_navigation_rechecks_the_actual_supported_start_for_nested_goals(self):
+        self.prepare_edge_terrain()
+        entity, runtime = self.spawn_navigation_actor(x=1.16)
+        start = (1, 100, 0)
+        goal = AnyGoal((FootGoal(start), AllGoal((YGoal(100), EntityNearGoal(entity, .035)))))
+        rules = NavigationRules(1, 0, max_expansions=100)
+
+        for before, after, old_status, status in (
+            (1.16, 1.08, "range_limited", "reached"),
+            (1.08, 1.16, "found", "range_limited"),
+        ):
+            with self.subTest(before=before, after=after):
+                self.set_position(1.10, .5, on_ground=True)
+                self.move_villager(runtime, x=before)
+                self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, old_status)
+                events = []
+                with self.update_at_first_navigation_yield(lambda: self.move_villager(runtime, x=after)):
+                    result = await self.bot.navigate(goal, rules=rules, on_event=events.append)
+                self.assertEqual((result.status, result.frames), (status, 0))
+                self.assertEqual(result.stand_position, start if status == "reached" else None)
+                plan, = (event.plan for event in events if event.kind == "plan")
+                self.assertEqual(result.expanded, plan.expanded + 1)
+                self.assertEqual(self.stream.sent, [])
+
+    async def test_cooperative_follow_rechecks_the_slab_target_then_resumes_after_parking(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.prepare_multilevel((3, 100, 3), ((x, 99, 0) for x in range(3)), 3)
+        self.set_block((2, 100, 0), 98367658)
+        self.set_position(.5, .5, on_ground=True)
+        entity, runtime = self.spawn_navigation_actor(x=2.5)
+        self.move_villager(runtime, y=100.56)
+        goal = EntityNearGoal(entity, .035)
+        rules = NavigationRules(3, 1, max_expansions=100)
+        arrivals = self.record_follow_arrivals((2.5, .5), (1.5, .5))
+        plans = []
+
+        with (self.update_at_first_navigation_yield(lambda: self.move_villager(runtime, y=100.48)),
+              self.time_navigation()):
+            async with asyncio.TaskGroup() as tasks:
+                action = tasks.create_task(self.bot.navigate(goal, rules=rules, on_plan=plans.append, follow=True))
+                first = await asyncio.wait_for(arrivals.get(), 1)
+                self.assertAlmostEqual(self.stream.sent[first - 1].pos.y, 102.12, places=4)
+                self.assertFalse(action.done())
+                self.move_villager(runtime, x=1.5, y=100.)
+                second = await asyncio.wait_for(arrivals.get(), 1)
+                self.assertGreater(second, first)
+                self.assertAlmostEqual(self.stream.sent[second - 1].pos.y, 101.62, places=4)
+                await self.bot.stop_moving()
+                result = await action
+
+        self.assertEqual((result.status, result.expanded), ("stopped", sum(plan.expanded for plan in plans) + 1))
+        self.assertEqual([plan.endpoint for plan in plans], [(2, 100, 0), (1, 100, 0)])
+        self.assert_released()
+
+    async def test_cooperative_navigation_matches_a_stationary_large_radius_at_the_start(self):
+        self.blocks.start()
+        self.chunk_navigation_section(0)
+        self.set_position(.5, .5, y=221.62, on_ground=True)
+        entity, runtime = self.spawn_navigation_actor(x=2.5)
+        self.move_villager(runtime, y=220)
+        goal = EntityNearGoal(entity, 46)
+        rules = NavigationRules(2, 0, max_expansions=2_000_000)
+        expected = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((expected.status, expected.expanded), ("found", 1))
+        result = await self.bot.navigate(goal, rules=rules, timeout=.12)
+        self.assertEqual((result.status, result.stand_position, result.frames, result.expanded),
+                         ("reached", (0, 220, 0), 0, expected.expanded))
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_cooperative_navigation_keeps_equivalent_large_radius_searches(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.blocks.start()
+        for x in range(-2, 2):
+            for z in range(-2, 2):
+                self.chunk_navigation_section(x, z=z)
+        for z in range(-4, 5):
+            for y in (220, 221):
+                self.set_block((3, y, z), self.STONE)
+        entity, runtime = self.spawn_navigation_actor(x=2.48)
+        destination = (8, 220, 0)
+        rules = NavigationRules(28, 0)
+        height = _StandingGraph._observed_goal_tread_height
+
+        # The first pair covers the window. The second overlaps it along each axis but misses in 3D.
+        for x, z, radius, combine in ((2.5, .5, 64, AllGoal), (60.5, 60.5, 42, AnyGoal)):
+            with self.subTest(radius=radius):
+                self.set_position(.5, .5, y=221.62, on_ground=True)
+                self.stream.sent.clear()
+                self.move_villager(runtime, x=x - .02, y=220, z=z)
+                goal = combine((FootGoal(destination), EntityNearGoal(entity, radius)))
+                expected = self.bot.plan_navigation(goal, rules=rules)
+                self.assertEqual((expected.status, expected.endpoint), ("found", destination))
+                self.assertGreater(expected.expanded, 100)
+                with (self.update_at_first_navigation_yield(lambda: self.move_villager(runtime, x=x + .02)),
+                      patch.object(_StandingGraph, "_observed_goal_tread_height", autospec=True,
+                                   side_effect=height) as reads,
+                      self.time_navigation()):
+                    result = await self.bot.navigate(goal, rules=rules)
+                self.assertEqual((result.status, result.stand_position), ("reached", destination))
+                self.assertEqual(result.expanded, expected.expanded)
+                reads.assert_not_called()
+                self.assert_released()
+
+    async def test_cooperative_navigation_keeps_searching_under_unrelated_updates(self):
+        _, rules = self.prepare_long_navigation_search()
+        entity, runtime = self.spawn_navigation_actor(x=2.48)
+        self.move_villager(runtime, y=220)
+        goal = EntityNearGoal(entity, .1)
+        expected = self.bot.plan_navigation(goal, rules=rules)
+        clock = self.movement._clock
+        clock.start()
+        ticks = []
+
+        async def receive():
+            while True:
+                await clock.wait_until_tick(len(ticks) + 1)
+                ticks.append(clock.tick)
+                odd = len(ticks) % 2
+                self.set_block((63, 220, 63), self.STONE if odd else self.AIR)
+                self.chunk_navigation_section(1, stones=((10, 223, 10),) if odd else ())
+                self.move_villager(runtime, x=2.52 if odd else 2.48)
+
+        updates = asyncio.create_task(receive())
+        try:
+            result = await self.bot.navigate(goal, rules=rules)
+        finally:
+            updates.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await updates
+        self.assertGreaterEqual(len(ticks), 10)
+        self.assertEqual((result.status, result.expanded, result.frames), ("range_limited", expected.expanded, 0))
+
+    async def test_cooperative_navigation_uses_the_resolved_aim_point_in_nested_goals(self):
+        blocked, rules = self.prepare_long_navigation_search()
+        entity, runtime = self.spawn_navigation_actor(x=2.49)
+        self.move_villager(runtime, y=220)
+        sight = EntityVisibilityGoal(entity, aim_offset=(0, 1.4, 0), max_distance=.7)
+        goal = AnyGoal((blocked, AllGoal((FootGoal((1, 220, 0)), sight))))
+        expected = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual(expected.status, "range_limited")
+        result = await self.bot.navigate(goal, rules=rules)
+        self.assertEqual((result.status, result.expanded, result.frames), (expected.status, expected.expanded, 0))
+
+        asyncio.get_running_loop().call_soon(lambda: self.move_villager(runtime, x=2.01))
+        plans = []
+        result = await self.bot.navigate(goal, rules=rules, on_plan=plans.append)
+        self.assertEqual((result.status, result.stand_position), ("reached", (1, 220, 0)))
+        plan, = plans
+        self.assertGreater(result.expanded, plan.expanded)
+
+    async def test_long_replan_releases_direction_before_the_navigation_deadline(self):
+        goal, rules = self.prepare_long_navigation_search()
+        self.set_block(goal.position, self.AIR)
+
+        def close_route():
+            if len(self.stream.sent) == 1:
+                self.assertIn(self.up, self.stream.sent[-1].input_data)
+                self.set_block(goal.position, self.STONE)
+
+        self.stream.on_send = close_route
+        result = await self.bot.navigate(goal, rules=rules, timeout=.4)
+        self.assertEqual(result.status, "budget")
+        self.assertGreater(result.expanded, 3)
+        self.assertGreaterEqual(len(self.stream.sent), 2)
+        self.assertEqual(len(self.moving_input()), 1)
+        self.assert_released()
+
+    async def test_cooperative_navigation_rebuilds_water_capability_after_air_changes(self):
+        self.prepare_water()
+        self.air = 100
+        for x in range(-40, 0):
+            for z in range(-40, 1):
+                self.blocks._sub_chunks[x >> 4, 6, z >> 4] = None
+                self.set_block((x, 99, z), self.STONE)
+        goal = FootGoal((0, 100, 6))
+        rules = NavigationRules(search_radius=50, vertical_radius=0, allow_swimming=True)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
+        loop = asyncio.get_running_loop()
+        loop.call_soon(setattr, self, "air", 300)
+        plans = []
+
+        def stop_after_plan(plan):
+            plans.append(plan)
+            self.movement._stop_requested = True
+
+        result = await self.bot.navigate(goal, rules=rules, on_plan=stop_after_plan)
+        self.assertEqual((result.status, result.frames), ("stopped", 0))
+        plan, = plans
+        self.assertEqual(plan.nodes, ((0, 100, 0), goal.position))
+        self.assertGreater(result.expanded, plan.expanded)
+
+    async def test_cooperative_navigation_cancellation_closes_an_incomplete_search(self):
+        goal, rules = self.prepare_long_navigation_search()
+        events = []
+        navigation = asyncio.create_task(self.bot.navigate(goal, rules=rules, on_event=events.append))
+        asyncio.get_running_loop().call_soon(navigation.cancel)
+        with self.assertRaises(asyncio.CancelledError):
+            await navigation
+        self.assertEqual([(event.kind, event.reason) for event in events], [("started", None), ("finished", "cancelled")])
+        self.assertFalse(self.movement._action_lock.locked())
+        self.assertIsNone(self.blocks._missing_sections)
+        self.assertIsNone(self.blocks._collect_navigation_reads)
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_cooperative_navigation_discards_the_search_from_a_previous_dimension(self):
+        goal, rules = self.prepare_long_navigation_search()
+        self.addCleanup(self.stream.subscribe_raw(self.movement._on_packet))
+        change = self.stream.protocol.encode(self.binding.ChangeDimensionPacket(dimension_id=1))
+        asyncio.get_running_loop().call_soon(self.stream.observe, change)
+        events = []
+        result = await self.bot.navigate(goal, rules=rules, on_event=events.append)
+        self.assertEqual((result.status, result.frames, self.blocks.dimension_id), ("unknown", 0, 1))
+        self.assertGreater(result.expanded, 0)
+        self.assertEqual([event.kind for event in events], ["started", "finished"])
+        self.assertEqual(self.stream.sent, [])
+
     async def test_navigation_obtains_the_missing_route_section_in_the_same_action(self):
         self.blocks.start()
         self.chunk_navigation_section(0)
@@ -10606,6 +10987,88 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         frames = [packet for packet in self.stream.sent[1:] if self.up in packet.input_data]
         self.check_direct_diagonal(frames, 14.20, 8.70, 17.5, 10.5)
         self.assert_released()
+
+    async def test_navigation_obtains_missing_goal_section_after_equivalent_entity_movement(self):
+        self.blocks.start()
+        for x in range(-3, 5):
+            for z in range(-3, 4):
+                if (x, z) != (1, 0):
+                    self.chunk_navigation_section(x, z=z)
+        self.chunk_navigation_announcement(1, 0)
+        self.set_position(14.5, 8.5, y=221.62, on_ground=True)
+        entity, runtime = self.spawn_navigation_actor(x=17.48, z=8.5)
+        self.move_villager(runtime, y=220)
+        goal = EntityNearGoal(entity, .1)
+        rules = NavigationRules(50, 0, max_expansions=14_000)
+        requests = []
+        plans = []
+
+        def after_plan(event):
+            if event.kind == "plan":
+                plans.append(event.plan)
+                if len(plans) == 1:
+                    self.assertEqual(event.plan.status, "unknown")
+                    self.move_villager(runtime, x=17.52)
+
+        def receive():
+            if isinstance(packet := self.stream.sent[-1], self.binding.SubChunkRequestPacket):
+                requests.append((packet.center_pos.x, packet.center_pos.z))
+                self.assertFalse(any(isinstance(p, self.binding.PlayerAuthInputPacket) for p in self.stream.sent))
+                asyncio.get_running_loop().call_soon(self.chunk_navigation_section, 1)
+
+        self.stream.on_send = receive
+        result = await self.bot.navigate(goal, rules=rules, on_event=after_plan)
+        self.assertEqual(requests, [(1, 0)])
+        self.assertEqual((result.status, result.stand_position), ("reached", (17, 220, 8)))
+        self.assertEqual([plan.status for plan in plans], ["unknown", "found"])
+        self.assertGreater(plans[0].expanded, rules.max_expansions // 2)
+        self.assertEqual(result.expanded, sum(plan.expanded for plan in plans))
+
+    async def test_navigation_rechecks_a_visible_target_leaving_ray_range_before_section_request(self):
+        self.blocks.start()
+        self.chunk_navigation_section(0)
+        self.chunk_navigation_announcement(1, 0)
+        self.set_position(15.5, 8.5, y=221.62, on_ground=True)
+        entity, runtime = self.spawn_navigation_actor(x=16.05, z=8.5)
+        self.move_villager(runtime, y=220)
+        goal = EntityVisibilityGoal(entity, aim_offset=(0, 1.4, 0), max_distance=.75)
+        rules = NavigationRules(0, 0)
+        first = True
+
+        def after_plan(event):
+            nonlocal first
+            if event.kind == "plan" and first:
+                first = False
+                self.assertEqual(event.plan.status, "unknown")
+                self.move_villager(runtime, x=16.45)
+
+        result = await self.bot.navigate(goal, rules=rules, on_event=after_plan, timeout=.4)
+        self.assertFalse(first)
+        self.assertEqual((result.status, result.frames), ("range_limited", 0))
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_navigation_abandons_unknown_window_exit_when_its_progress_disappears(self):
+        self.blocks.start()
+        stones = tuple((x, 220, z) for x in range(12, 16) for z in range(7, 10) if x == 12 or z != 8)
+        self.chunk_navigation_section(0, stones=stones)
+        self.chunk_navigation_announcement(1, 0)
+        self.set_position(14.5, 8.5, y=221.62, on_ground=True)
+        entity, runtime = self.spawn_navigation_actor(x=15.60, z=8.5)
+        self.move_villager(runtime, y=220)
+        goal = EntityNearGoal(entity, .04)
+        rules = NavigationRules(1, 0)
+        statuses = []
+
+        def after_plan(event):
+            if event.kind == "plan":
+                statuses.append(event.plan.status)
+                if len(statuses) == 1:
+                    self.move_villager(runtime, x=15.40)
+
+        result = await self.bot.navigate(goal, rules=rules, on_event=after_plan, timeout=.4)
+        self.assertEqual(statuses, ["unknown", "unknown"])
+        self.assertEqual((result.status, result.frames), ("unknown", 0))
+        self.assertEqual(self.stream.sent, [])
 
     async def test_navigation_approaches_the_unannounced_boundary_using_the_known_prefix(self):
         self.blocks.start()
