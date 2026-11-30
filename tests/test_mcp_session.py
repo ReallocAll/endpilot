@@ -46,6 +46,39 @@ async def _accept_raknet(peer, player_id, **start_game_options):
     return wire
 
 
+@asynccontextmanager
+async def _tls_alert_front(backend_port, requests, *, alert=40):
+    async def forward(reader, writer):
+        try:
+            while data := await reader.read(65536):
+                writer.write(data)
+                await writer.drain()
+        finally:
+            writer.close()
+
+    async def handle(reader, writer):
+        upstream = None
+        try:
+            first = await reader.readexactly(1)
+            if first == b"\x16":
+                requests.append("https")
+                # TLS fatal alert before sending a certificate. Alert 40 is handshake_failure.
+                writer.write(b"\x15\x03\x03\x00\x02\x02" + bytes([alert]))
+                await writer.drain()
+                return
+            requests.append("http")
+            upstream_reader, upstream = await asyncio.open_connection("127.0.0.1", backend_port)
+            upstream.write(first)
+            await asyncio.gather(forward(reader, upstream), forward(upstream_reader, writer))
+        finally:
+            writer.close()
+            if upstream is not None:
+                upstream.close()
+
+    async with await asyncio.start_server(handle, "127.0.0.1", 0) as server:
+        yield server.sockets[0].getsockname()[1]
+
+
 class MCPSessionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.factory = self.enterContext(patch("endpilot.mcp_server.Bot", side_effect=FakeBot))
@@ -236,11 +269,13 @@ class MCPSessionTests(unittest.IsolatedAsyncioTestCase):
 
         replacement.join_nethernet = join
         with patch.object(player._accounts, "credential_provider", provider):
-            self.assertEqual(await player.switch_account(xuid="123"), {"name": "Gamertag", "player_id": 17})
+            self.assertEqual(await player.switch_account(xuid="123"),
+                             {"name": "Gamertag", "player_id": 17, "transport": "nethernet_http"})
         provider.assert_called_once_with(replacement, xuid="123")
         credential.assert_awaited_once_with("fixture public key")
         self.assertEqual((await player.session_status())["xuid"], "123")
-        self.assertEqual(await player.switch_account(name="Offline"), {"name": "Offline", "player_id": 17})
+        self.assertEqual(await player.switch_account(name="Offline"),
+                         {"name": "Offline", "player_id": 17, "transport": "nethernet_http"})
         self.assertIs(offline.join_nethernet.call_args.kwargs["on_resource_packs"](None), ResourcePackDecision.ACCEPT)
         self.assertTrue(replacement.closed)
         await player.disconnect()
@@ -627,6 +662,226 @@ class MCPStandaloneShutdownTests(unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipUnless(all(find_spec(name) for name in ("nethernet", "aiohttp", "raknet")),
                          "requires local NetherNet and RakNet transports")
+    async def test_bare_address_transport_attempts_over_stdio(self):
+        from aiortc import RTCIceGatherer
+        from aiohttp import web
+        from nethernet import SessionError, serve_http
+        from raknet.asyncio import create_server
+        from test_join_address import _listen, _untrusted_tls
+
+        source = Path(__file__).resolve().parents[1] / "src" / "endpilot"
+        entry = f"""
+import asyncio
+from pathlib import Path
+from unittest.mock import patch
+
+from aiortc import RTCIceGatherer
+from raknet.asyncio import Peer
+import endpilot.mcp_server as server
+
+assert Path(server.__file__).resolve() == Path({str(source / 'mcp_server.py')!r})
+
+dial = Peer.connect
+async def fast_dial(self, address):
+    assert address[0] == '127.0.0.1'
+    return await dial(self, address, attempts=3, attempt_interval=0.05)
+
+with (patch.object(RTCIceGatherer, 'getDefaultIceServers', return_value=[]),
+      patch('aioice.ice.get_host_addresses', return_value=['127.0.0.1']),
+      patch.object(Peer, 'connect', fast_dial)):
+    asyncio.run(server._run_stdio())
+"""
+        protocol = Protocol(2225)
+        b = protocol.binding
+
+        async def nethernet_peer(connection):
+            raw, = read_batch(await connection.recv())
+            self.assertEqual(raw.packet_id, b.RequestNetworkSettingsPacket.ID)
+            await connection.send(write_batch([protocol.encode(
+                b.NetworkSettingsPacket(compression_algorithm=b.PacketCompressionAlgorithm.NONE),
+            )]))
+            raw, = read_batch(await connection.recv())
+            self.assertEqual(raw.packet_id, b.LoginPacket.ID)
+            await connection.send(write_batch(protocol.encode(packet) for packet in (
+                b.StartGamePacket(runtime_id=41, entity_id=41), b.PlayStatusPacket(status=b.PlayStatus.PLAYER_SPAWN),
+            )))
+            async for _ in connection:
+                pass
+
+        https_failure = ("nethernet_https", "signaling_discovery", "openssl_reason", "SSLV3_ALERT_HANDSHAKE_FAILURE")
+        raknet_failure = ("raknet", "transport_connect", "raknet_result", "ID_CONNECTION_ATTEMPT_FAILED")
+        with (patch.object(RTCIceGatherer, "getDefaultIceServers", return_value=[]),
+              patch("aioice.ice.get_host_addresses", return_value=["127.0.0.1"])):
+            async with self.host("-c", entry) as (process, call, send, directory):
+                async def failed(url, expected, *, reason_name=None):
+                    response = await send("tools/call", {"name": "connect", "arguments": {"url": url}}, "failed")
+                    result = response["result"]
+                    self.assertTrue(result["isError"], result)
+                    status = await call("session_status")
+                    self.assertEqual((status["state"], status["server"]), ("join_failed", url))
+                    report = status["last_join_failure"]
+                    self.assertEqual(result["structuredContent"], {"attempts": report["attempts"]})
+                    actual = [tuple(row[key] for key in ("transport", "stage", "code_source", "code"))
+                              for row in report["attempts"]]
+                    self.assertEqual(actual, expected)
+                    lines = result["content"][0]["text"].splitlines()
+                    if reason_name is not None:
+                        self.assertEqual(report["reason_name"], reason_name)
+                        self.assertIn(reason_name, lines[0])
+                    for line, (transport, stage, source, code) in zip(lines[2:], expected, strict=True):
+                        self.assertIn(f"{transport} at {stage}", line)
+                        if code is not None:
+                            self.assertIn(f"{source}={code}", line)
+
+                requests = []
+                async with serve_http(nethernet_peer, host="127.0.0.1", ice_servers=[]) as nethernet:
+                    async with _tls_alert_front(nethernet.bound_port, requests) as port:
+                        address = f"127.0.0.1:{port}"
+                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                            udp.bind(("127.0.0.1", port))
+                            udp.setblocking(False)
+                            joined = await call("connect", url=address)
+                            self.assertEqual((joined["transport"], joined["player_id"]), ("nethernet_http", 41))
+                            self.assertEqual(requests, ["https", "http", "http"])
+                            with self.assertRaises(BlockingIOError):
+                                udp.recvfrom(2048)
+                            await call("disconnect")
+                            requests.clear()
+                            await failed(f"https://{address}", [https_failure])
+                            self.assertEqual(requests, ["https"])
+                            requests.clear()
+                            self.assertEqual((await call("connect", url=f"http://{address}"))["transport"],
+                                             "nethernet_http")
+                            self.assertTrue(requests)
+                            self.assertEqual(set(requests), {"http"})
+                            await call("disconnect")
+
+                requests.clear()
+                status_code = 404
+
+                async def http_response(_request):
+                    return web.Response(status=status_code)
+
+                async def reject_identity(request):
+                    self.assertEqual(request.content_type, "application/sdp")
+                    self.assertIn("a=identity:", await request.text())
+                    return web.Response(text=str(SessionError.IDENTITY_NOT_ALLOWED.value), content_type="application/sdp")
+
+                routes = [web.get("/v1/join", http_response), web.post("/v1/join/{id}", reject_identity)]
+                async with _listen(routes) as backend:
+                    async with _tls_alert_front(int(backend.rpartition(":")[2]), requests) as port:
+                        address = f"127.0.0.1:{port}"
+                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                            udp.bind(("127.0.0.1", port))
+                            udp.setblocking(False)
+                            await failed(address, [https_failure,
+                                                   ("nethernet_http", "signaling_discovery", "http_status", 404),
+                                                   raknet_failure])
+                            self.assertTrue(udp.recvfrom(2048)[0])
+                            self.assertEqual(requests, ["https", "http"])
+                        async with await create_server(("127.0.0.1", port)) as peer:
+                            requests.clear()
+                            async with asyncio.TaskGroup() as tasks:
+                                tasks.create_task(_accept_raknet(peer, 42))
+                                joined = await call("connect", url=address)
+                            self.assertEqual((joined["transport"], joined["player_id"]), ("raknet", 42))
+                            self.assertEqual(requests, ["https", "http"])
+                            await call("disconnect")
+                            requests.clear()
+                            async with asyncio.TaskGroup() as tasks:
+                                tasks.create_task(_accept_raknet(peer, 43))
+                                joined = await call("connect", url=f"raknet://{address}")
+                            self.assertEqual((joined["transport"], joined["player_id"]), ("raknet", 43))
+                            self.assertEqual(requests, [])
+                            await call("disconnect")
+                        status_code = 403
+                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                            udp.bind(("127.0.0.1", port))
+                            udp.setblocking(False)
+                            await failed(address, [https_failure,
+                                                   ("nethernet_http", "signaling_discovery", "http_status", 403)])
+                            with self.assertRaises(BlockingIOError):
+                                udp.recvfrom(2048)
+                            self.assertEqual(requests, ["https", "http"])
+                            requests.clear()
+                            status_code = 200
+                            await failed(address, [https_failure, ("nethernet_http", "signaling_connect",
+                                                                  "nethernet_session_error", "IDENTITY_NOT_ALLOWED")],
+                                         reason_name="IDENTITY_NOT_ALLOWED")
+                            with self.assertRaises(BlockingIOError):
+                                udp.recvfrom(2048)
+                            self.assertEqual(requests, ["https", "http", "http"])
+
+                    requests.clear()
+                    # Alert 42 is bad_certificate, an explicit certificate rejection by the TLS peer.
+                    async with _tls_alert_front(int(backend.rpartition(":")[2]), requests, alert=42) as port:
+                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                            udp.bind(("127.0.0.1", port))
+                            udp.setblocking(False)
+                            await failed(f"127.0.0.1:{port}", [("nethernet_https", "signaling_discovery",
+                                                               "openssl_reason", "SSLV3_ALERT_BAD_CERTIFICATE")])
+                            self.assertEqual(requests, ["https"])
+                            with self.assertRaises(BlockingIOError):
+                                udp.recvfrom(2048)
+
+                async with _listen([], ssl_context=_untrusted_tls(directory)) as address:
+                    result = await send("tools/call", {"name": "connect", "arguments": {"url": address}}, "cert")
+                    attempt, = result["result"]["structuredContent"]["attempts"]
+                    self.assertEqual(attempt["reason"], "tls_certificate_verification")
+                    self.assertEqual(attempt["code_source"], "verify_code")
+                    self.assertIs(type(attempt["code"]), int)
+                    await failed(address, [("nethernet_https", "signaling_discovery", "verify_code", attempt["code"])])
+                self.assertEqual(await call("shutdown"), {"shutdown": True})
+                self.assertEqual(await asyncio.wait_for(process.wait(), 8), 0)
+
+    @unittest.skipUnless(all(find_spec(name) for name in ("nethernet", "aiohttp")),
+                         "requires local NetherNet transport")
+    async def test_bare_address_reports_missing_raknet_over_stdio(self):
+        from test_join_address import _listen
+
+        source = Path(__file__).resolve().parents[1] / "src" / "endpilot" / "mcp_server.py"
+        entry = f"""
+import asyncio
+from pathlib import Path
+import sys
+
+sys.modules['raknet'] = None
+import endpilot.mcp_server as server
+assert Path(server.__file__).resolve() == Path({str(source)!r})
+asyncio.run(server._run_stdio())
+"""
+        requests = []
+        async with _listen([]) as backend:
+            async with _tls_alert_front(int(backend.rpartition(":")[2]), requests) as port:
+                async with self.host("-c", entry) as (process, call, send, _):
+                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                        udp.bind(("127.0.0.1", port))
+                        udp.setblocking(False)
+                        address = f"127.0.0.1:{port}"
+                        frame = await send("tools/call", {"name": "connect", "arguments": {"url": address}}, "missing")
+                        result = frame["result"]
+                        self.assertTrue(result["isError"])
+                        report = (await call("session_status"))["last_join_failure"]
+                        self.assertEqual(report["reason_name"], "MISSING_RAKNET")
+                        self.assertIn(report["diagnostic"], result["content"][0]["text"])
+                        self.assertIn("endpilot[raknet]", report["diagnostic"])
+                        attempts = report["attempts"]
+                        self.assertEqual(result["structuredContent"], {"attempts": attempts})
+                        self.assertEqual([row["transport"] for row in attempts], ["nethernet_https", "nethernet_http"])
+                        self.assertEqual(requests, ["https", "http"])
+                        with self.assertRaises(BlockingIOError):
+                            udp.recvfrom(2048)
+                        requests.clear()
+                        self.assertIn("MISSING_RAKNET", await call("connect", url=f"raknet://{address}", error=True))
+                        explicit = (await call("session_status"))["last_join_failure"]
+                        self.assertEqual(explicit["reason_name"], "MISSING_RAKNET")
+                        self.assertNotIn("attempts", explicit)
+                        self.assertEqual(requests, [])
+                    self.assertEqual(await call("shutdown"), {"shutdown": True})
+                    self.assertEqual(await asyncio.wait_for(process.wait(), 8), 0)
+
+    @unittest.skipUnless(all(find_spec(name) for name in ("nethernet", "aiohttp", "raknet")),
+                         "requires local NetherNet and RakNet transports")
     async def test_join_address_diagnostics_and_xbox_retry_over_stdio(self):
         from aiortc import RTCIceGatherer
         from nethernet import serve_http
@@ -741,7 +996,8 @@ with (patch.object(RTCIceGatherer, "getDefaultIceServers", return_value=[]),
                         self.assertEqual((offers, logins), (["http", "http"], [2, 2]))
                         account, = (await call("account_list"))["result"]
                         joined = await call("switch_account", xuid=account["xuid"])
-                        self.assertEqual(joined, {"name": account["gamertag"], "player_id": 123})
+                        self.assertEqual(joined, {"name": account["gamertag"], "player_id": 123,
+                                                  "transport": "nethernet_http"})
                         self.assertEqual((await call("session_status"))["xuid"], account["xuid"])
                         self.assertEqual((offers, logins), (["http", "http", "http"], [2, 2, 0]))
                         self.assertEqual(await call("shutdown"), {"shutdown": True})
@@ -1114,7 +1370,8 @@ class MCPLanguageSessionTests(unittest.IsolatedAsyncioTestCase):
                                      b.PlayStatusPacket(status=b.PlayStatus.PLAYER_SPAWN))
                         with patch("endpilot.transport.nethernet.connect", return_value=wire):
                             async with asyncio.timeout(3):
-                                self.assertEqual(await join(*args, **kwargs), {"name": name, "player_id": player_id})
+                                self.assertEqual(await join(*args, **kwargs),
+                                                 {"name": name, "player_id": player_id, "transport": "nethernet_http"})
                         if previous is not None:
                             self.assertTrue(previous.closed)
                         banner = asyncio.get_running_loop().create_future()

@@ -56,6 +56,7 @@ class FakeBot:
     async def join_address(self, address, *, locale="en_US"):
         self.url = address
         self.locale = locale
+        self._session = Mock(_transport_name="raknet")
 
     async def wait_for_block_update(self, position, *, layer, timeout):
         async with asyncio.timeout(timeout):

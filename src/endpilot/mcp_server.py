@@ -9,7 +9,7 @@ from enum import Enum
 from functools import wraps
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 from urllib.parse import urlsplit
 
 from ._join_address import _parse_join_address
@@ -43,10 +43,6 @@ _XBOX_JOIN_HELP = (
 _XBOX_PROTOCOL_HELP = f"Xbox login requires Bedrock protocol {DEFAULT_PROTOCOL}."
 
 
-class _JoinError(RuntimeError):
-    """A join failure with a message safe for the caller."""
-
-
 @dataclass(frozen=True, slots=True)
 class _ConnectionTarget:
     url: str
@@ -69,17 +65,43 @@ class _ConnectionTarget:
                 raise ValueError("use an Xbox XUID from account_list")
 
 
+class _JoinAttempt(TypedDict):
+    transport: str | None
+    stage: str
+    reason: str
+    code_source: str | None
+    code: str | int | None
+
+
 class _JoinFailure(TypedDict):
     error_type: str
     reason_name: str | None
     message: str | None
     diagnostic: str
+    attempts: NotRequired[list[_JoinAttempt]]
+
+
+class _JoinError(RuntimeError):
+    """A join failure with a message safe for the caller."""
+
+    def __init__(self, message: str, *, attempts: list[_JoinAttempt] | None = None):
+        if attempts:
+            lines = [message, "Connection attempts:"]
+            for attempt in attempts:
+                code = f" [{attempt['code_source']}={attempt['code']}]" if attempt["code"] is not None else ""
+                lines.append(f"- {attempt['transport']} at {attempt['stage']}{code}")
+            message = "\n".join(lines)
+        super().__init__(message)
+        self.attempts = attempts
 
 
 def _join_diagnostic(error: Exception, details: JoinFailureDetails | None, scheme: str | None,
                      target: _ConnectionTarget, reason_name: str | None) -> str:
-    if isinstance(error, ModuleNotFoundError) and reason_name == "UNSUPPORTED_PROTOCOL":
-        return f"The installed Bedrock codec does not support protocol {target.protocol}."
+    if isinstance(error, ModuleNotFoundError):
+        if reason_name == "UNSUPPORTED_PROTOCOL":
+            return f"The installed Bedrock codec does not support protocol {target.protocol}."
+        if reason_name == "MISSING_RAKNET":
+            return "RakNet transport is unavailable. Install endpilot[raknet] to join over RakNet."
     xbox_supported = _supports_feature(target.protocol, "xbox_login")
     transport = _JOIN_TRANSPORTS.get(_EXPLICIT_TRANSPORTS.get(scheme))
     if transport is None and details is not None:
@@ -427,9 +449,11 @@ class MCPPlayer:
                     message = str(error)
                 elif isinstance(error, ResourcePackError) and str(error) == _PACK_HASH_MISMATCH:
                     message = _PACK_HASH_MISMATCH
-                elif (bot is None and isinstance(error, ModuleNotFoundError)
-                      and error.name == f"bedrock_protocol.v{target.protocol}"):
-                    reason_name = "UNSUPPORTED_PROTOCOL"
+                elif isinstance(error, ModuleNotFoundError):
+                    if bot is None and error.name == f"bedrock_protocol.v{target.protocol}":
+                        reason_name = "UNSUPPORTED_PROTOCOL"
+                    elif error.name == "raknet" and scheme in (None, "raknet"):
+                        reason_name = "MISSING_RAKNET"
                 diagnostic = _join_diagnostic(error, details, scheme, target, reason_name)
                 if details is not None and details.code_source != "http_status":
                     code = _join_failure_code(details)
@@ -437,6 +461,9 @@ class MCPPlayer:
                         diagnostic += f" [{code}]"
                 self._join_failure = {"error_type": type(error).__name__, "reason_name": reason_name,
                                       "message": message, "diagnostic": diagnostic}
+                attempts = getattr(error, "join_attempts", ()) or ((details,) if details is not None else ())
+                if attempts:
+                    self._join_failure["attempts"] = [asdict(attempt) for attempt in attempts]
                 if bot is not None:
                     try:
                         await self._finish_cleanup(bot.close())
@@ -445,11 +472,13 @@ class MCPPlayer:
                 notice = None if isinstance(error, LoginRefused) else message
                 detail = ": ".join(part for part in (type(error).__name__, reason_name, notice) if part)
                 suffix = "" if diagnostic == notice else f". {diagnostic}"
-                raise _JoinError(f"Join failed ({detail}){suffix}") from None
+                raise _JoinError(f"Join failed ({detail}){suffix}", attempts=self._join_failure.get("attempts")) from None
             self.bot = bot
             self._actions = set()
             self._session_watch = asyncio.create_task(self._watch_session_end(bot))
-            return {"name": target.name if target.xuid is None else bot.identity.name, "player_id": bot.player_id}
+            transport = bot._session._transport_name if scheme is None else _EXPLICIT_TRANSPORTS[scheme]
+            return {"name": target.name if target.xuid is None else bot.identity.name,
+                    "player_id": bot.player_id, "transport": transport}
         finally:
             self._joining = False
 
@@ -749,6 +778,7 @@ def create_server(*extensions: Callable[["MCPServer", MCPPlayer], None],
     """Register extra tools against the same player as the built-in tools."""
     from mcp.server.mcpserver import MCPServer
     from mcp.server.mcpserver.exceptions import ToolError
+    from mcp_types import CallToolResult, TextContent
     from pydantic import StrictBool, StrictInt
 
     from ._mcp_scripts import MCPScripts
@@ -767,6 +797,7 @@ def create_server(*extensions: Callable[["MCPServer", MCPPlayer], None],
         then RakNet under the SDK's connection rules. Use https://host:port,
         http://host:port, or raknet://host:port to select just that transport.
         A port number alone does not identify the transport.
+        The result includes the transport used. A failed join reports the attempted transports in order.
 
         Set accept_resource_packs to true to download and verify the server's resource packs.
         Set locale to the Bedrock language code for this connection.
@@ -782,6 +813,10 @@ def create_server(*extensions: Callable[["MCPServer", MCPPlayer], None],
             try:
                 return await tool(*args, **kwargs)
             except (_JoinError, AccountError) as error:
+                if isinstance(error, _JoinError) and error.attempts:
+                    text = f"Error executing tool {tool.__name__}: {error}"
+                    return CallToolResult(content=[TextContent(type="text", text=text)],
+                                          structured_content={"attempts": error.attempts}, is_error=True)
                 raise ToolError(str(error)) from None
 
         server.tool()(report_failure)
