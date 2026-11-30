@@ -26,7 +26,7 @@ from .stair_motion import (
     tread_stance, tread_sweep,
 )
 from .navigation import (
-    AllGoal, AnyGoal, BlockFaceGoal, Cell, EntityNearGoal, EntityVisibilityGoal, NavigationEvent, NavigationGoal,
+    AllGoal, AnyGoal, BlockFaceGoal, Cell, EntityNearGoal, EntityVisibilityGoal, FootGoal, NavigationEvent, NavigationGoal,
     NavigationEdit, NavigationPassage, NavigationPlan, NavigationResult, NavigationRules, Point,
     _GoalState, _LADDER_APPROACH, _LADDER_DECK_LENGTH, _LADDER_STRIDE, _STANDING_HEAD_HEIGHT,
     _StandingGraph, _TerrainFrontier,
@@ -403,6 +403,47 @@ def _walking_segment_cells(y: int, x: float, z: float, dx: float, dz: float) -> 
             row_enter, row_leave = interval(row, z, dz)
             if max(enter, row_enter) < min(leave, row_leave):
                 yield column, y, row
+
+
+def _direct_window_exit(window: _StandingGraph, level: int, start, end):
+    """Locate the first cardinal center crossing of this window's outer boundary."""
+    crossings = []
+    for axis, origin in enumerate(window.origin[::2]):
+        low, high = origin - window.rules.search_radius, origin + window.rules.search_radius + 1
+        if low <= end[axis] < high:
+            continue
+        direction = 1 if end[axis] >= high else -1
+        edge = high if direction > 0 else low
+        delta = end[axis] - start[axis]
+        if not delta:
+            return None
+        crossing = (edge - start[axis]) / delta
+        crossings.append((crossing, axis, edge, direction))
+    if not crossings:
+        return None
+    fraction, axis, edge, direction = min(crossings)
+    if not 0 <= fraction <= 1:
+        return None
+    across = 1 - axis
+    side = start[across] + (end[across] - start[across]) * fraction
+    if end[across] != start[across] and abs(side - round(side)) <= 1e-9:
+        # A simultaneous turn at the outer corner has no ordered cardinal crossing.
+        return None
+    point = (edge, side) if axis == 0 else (side, edge)
+    inner = edge - 1 if direction > 0 else edge
+    row = math.floor(side)
+    stance = (inner, level, row) if axis == 0 else (row, level, inner)
+    exit_cell = ((inner + direction, level, row) if axis == 0 else (row, level, inner + direction))
+    if not window.in_bounds(stance):
+        return None
+    return stance, exit_cell, point
+
+
+@dataclass(frozen=True, slots=True)
+class _DirectWindowHandoff:
+    stance: Cell
+    next_cell: Cell
+    plan: NavigationPlan
 
 
 @dataclass(frozen=True, slots=True)
@@ -4076,6 +4117,7 @@ class Movement:
         recovered_sprint = None
         sprint_start = sprint_corridor = None
         used_ascents = set()
+        ascent_grounding = None
         aimed_cell = None
         budget_arrival = False
         parked = False
@@ -4105,6 +4147,7 @@ class Movement:
         walk_completed_ns = 0
         gap_walk_origin = None
         direct_walk_failed = False
+        local_window_attempt = None
 
         async def wait_walk_slot(slot_ns):
             while True:
@@ -4979,37 +5022,105 @@ class Movement:
                     and self._at_standing_height(level, tolerance=.001) and cruise_has_footing(level)
                     and self._standard_ground_motion(blocks))
 
-        def direct_clear(level, x, z, dx, dz, checked):
+        def direct_clear(level, x, z, dx, dz, checked, *, in_bounds=None):
+            in_bounds = graph.in_bounds if in_bounds is None else in_bounds
             for cell in _walking_segment_cells(level, x, z, dx, dz):
+                if not in_bounds(cell):
+                    return False
                 if cell not in checked:
-                    if not graph.in_bounds(cell) or not dry_cruise_stance(cell):
+                    if not dry_cruise_stance(cell):
                         return False
                     checked.add(cell)
             return True
 
-        def check_direct_step(origin, proposal, level, checked=None):
+        def check_direct_step(origin, proposal, level, checked=None, *, in_bounds=None):
             if proposal[1] != origin[1] or not direct_grounded(level):
                 raise _StraightWalkUnsafe
             checked = set() if checked is None else checked
             x, _, z = origin
             dx, dz = proposal[0] - x, proposal[2] - z
             drag_loss = 1 - _GROUND_FRICTION
-            if not direct_clear(level, x, z, dx / drag_loss, dz / drag_loss, checked):
+            clear = partial(direct_clear, level, checked=checked, in_bounds=in_bounds)
+            if not clear(x, z, dx / drag_loss, dz / drag_loss):
                 raise _StraightWalkUnsafe
             # Bedrock can resolve either horizontal axis first, including while coasting.
             while dx or dz:
                 tail = max(abs(dx), abs(dz)) < _REST_SPEED
                 if tail:
                     dx, dz = dx / drag_loss, dz / drag_loss
-                if not (direct_clear(level, x, z, dx, 0, checked)
-                        and direct_clear(level, x + dx, z, 0, dz, checked)
-                        and direct_clear(level, x, z, 0, dz, checked)
-                        and direct_clear(level, x, z + dz, dx, 0, checked)):
+                if not (clear(x, z, dx, 0) and clear(x + dx, z, 0, dz)
+                        and clear(x, z, 0, dz) and clear(x, z + dz, dx, 0)):
                     raise _StraightWalkUnsafe
                 if tail:
                     break
                 x, z = x + dx, z + dz
                 dx, dz = dx * _GROUND_FRICTION, dz * _GROUND_FRICTION
+
+        def direct_route(nodes):
+            return (len(nodes) > 1 and all(a[1] == b[1] and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
+                                           for a, b in pairwise(nodes)) and all(map(dry_cruise_stance, nodes)))
+
+        def direct_exit_open(window, next_window, stance, exit_cell):
+            dx, dz = exit_cell[0] - stance[0], exit_cell[2] - stance[2]
+            return (dry_cruise_stance(stance) and dry_cruise_stance(exit_cell)
+                    and window._window_clips_edge(stance, exit_cell, dx, dz)
+                    and window.edge(stance, exit_cell) is False
+                    and window.edge(stance, exit_cell, bounded=False) is True
+                    and next_window.edge(stance, exit_cell) is True)
+
+        def direct_window_clear(level, start, end, next_window):
+            if not next_window.in_bounds((math.floor(end[0]), level, math.floor(end[1]))):
+                following = _direct_window_exit(next_window, level, start, end)
+                if following is None:
+                    return False
+                stance, exit_cell, boundary = following
+                axis = 0 if stance[0] != exit_cell[0] else 1
+                dx, dz = boundary[0] - start[0], boundary[1] - start[1]
+                distance = abs((dx, dz)[axis])
+                # Leave the following window's boundary footprint to its own proof.
+                scale = max(0., 1. - .5 / distance) if distance else 0.
+                end = start[0] + dx * scale, start[1] + dz * scale
+            return direct_clear(level, *start, end[0] - start[0], end[1] - start[1], set(),
+                                in_bounds=lambda cell: graph.in_bounds(cell) or next_window.in_bounds(cell))
+
+        def direct_window_handoff(current, current_goal, destination, *, approach=None):
+            nonlocal expanded
+            x, _, z = self._input_position
+            start, end = (x, z), (destination[0] + .5, destination[2] + .5)
+            level = current[1]
+            crossing = _direct_window_exit(graph, level, start, end)
+            if crossing is None or (approach is not None and crossing[:2] != approach):
+                return None
+            stance, exit_cell, _ = crossing
+            metric = graph._window_metric(current_goal, start=current)
+            if (stance in window_origins or metric is None
+                    or metric(stance) >= min(metric(graph.origin), metric(current))):
+                return None
+            next_window = graph._with_origin(stance)
+            if (not direct_exit_open(graph, next_window, stance, exit_cell)
+                    or not direct_window_clear(level, start, end, next_window)):
+                return None
+            if expired() or expanded >= rules.max_expansions:
+                return outcome("budget")
+            plan = next_window.plan(stance, current_goal, limit=rules.max_expansions - expanded, expired=expired,
+                                    window_origins=window_origins | {stance}, dry_flat_stance=dry_cruise_stance)
+            expanded += plan.expanded
+            if plan.status == "budget" or expired():
+                return outcome("budget")
+            if (plan.status not in ("found", "partial") or plan.edits or plan.passages
+                    or not direct_route(plan.nodes) or plan.nodes[0][1] != level
+                    or (approach is not None and plan.nodes[1] != exit_cell)):
+                return None
+            return _DirectWindowHandoff(stance, exit_cell, plan), next_window
+
+        def direct_handoff_clear(level, start, end, handoff, next_window):
+            crossing = _direct_window_exit(graph, level, start, end)
+            if (crossing is None or crossing[:2] != (handoff.stance, handoff.next_cell)
+                    or not direct_exit_open(graph, next_window, handoff.stance, handoff.next_cell)
+                    or not direct_route(handoff.plan.nodes)
+                    or any(next_window.edge(a, b) is not True for a, b in pairwise(handoff.plan.nodes))):
+                return False
+            return direct_window_clear(level, start, end, next_window)
 
         def outside_direct_line(line, x, z):
             ox, oz, dx, dz = line
@@ -5020,56 +5131,102 @@ class Movement:
             return (not 0 <= along <= dx * dx + dz * dz
                     or abs(sx * dz - sz * dx) > 1e-6 * math.hypot(dx, dz))
 
-        async def walk_direct(cell):
+        async def walk_direct(cell, *, across_windows=False, ascent_landing=None, local_crossing=None):
             nonlocal remaining, submitted, release_input, release_ground_step, release_walk_height
             nonlocal walk_slot_ns, walk_completed_ns, direct_walk_failed
+            nonlocal active_plan, pending_error
+            nonlocal anchor, route, rolling, corner_corridor, last_cruise_corridor, recenter_corridor
             level = cell[1]
-            x, _, z = self._input_position
-            if min(abs(cell[0] + .5 - x), abs(cell[2] + .5 - z)) <= 1e-8:
-                return False
-            coast_guard = partial(check_direct_step, level=level)
+            target = cell[0] + .5, cell[2] + .5
+            ascent_edge = None if ascent_landing is None else (ascent_landing, cell)
+
+            handoff, next_window = local_crossing or (None, None)
+
+            def within_verified_windows(cell):
+                return graph.in_bounds(cell) or (next_window is not None and next_window.in_bounds(cell))
+
+            bounds = within_verified_windows if across_windows or local_crossing is not None else None
+            coast_guard = partial(check_direct_step, level=level, in_bounds=bounds)
             sent = False
             reason = "edge_unavailable"
             verified_line = verified_revision = verified_pose = None
-            while direct_grounded(level):
+            while True:
                 if (result := interrupted()) is not None:
                     return result
+                position = self._input_position
+                if position is None:
+                    return abandon("unknown", "position_changed")
+                if not direct_grounded(level):
+                    break
+                x, _, z = position
+                if (not sent and ascent_edge is None and not across_windows and local_crossing is None
+                        and min(abs(target[0] - x), abs(target[1] - z)) <= 1e-8):
+                    return False
+                if ascent_edge is not None and self._foot_cell(position) not in ascent_edge:
+                    reason = "position_changed"
+                    break
                 revision = blocks._navigation_revision
                 if revision != verified_revision:
-                    current_goal = self._navigation_goal(blocks, goal, instances, visibility_budget=visibility_budget)
-                    if graph.check_goal(current_goal, cell)[0] is not True:
-                        reason = "goal_unmatched"
-                        break
-                x, _, z = self._input_position
+                    if ascent_edge is not None:
+                        if graph.edge(*ascent_edge) is not True:
+                            break
+                    elif local_crossing is None:
+                        current_goal = self._navigation_goal(blocks, goal, instances, visibility_budget=visibility_budget)
+                        if graph.check_goal(current_goal, cell)[0] is not True:
+                            reason = "goal_unmatched"
+                            break
                 if reached_cell(cell, x, z):
+                    if ascent_edge is not None:
+                        return True
                     if await finish_walk_segment():
                         continue
                     await release_at_arrival(cell)
                     return True
                 if remaining <= 0:
                     return outcome("budget")
-                dx, dz = cell[0] + .5 - x, cell[2] + .5 - z
+                dx, dz = target[0] - x, target[1] - z
                 checked = set()
                 pose = self._pose_generation, self._last_correction_tick
+                if across_windows and handoff is None and not graph.in_bounds(cell):
+                    staged = direct_window_handoff(self._foot_cell(self._input_position), current_goal, cell)
+                    if isinstance(staged, NavigationResult):
+                        return staged
+                    if staged is None:
+                        break
+                    handoff, next_window = staged
                 if (revision != verified_revision or pose != verified_pose
                         or outside_direct_line(verified_line, x, z)):
-                    if not direct_clear(level, x, z, dx, dz, checked):
+                    if not (direct_handoff_clear(level, (x, z), target, handoff, next_window) if handoff
+                            else direct_clear(level, x, z, dx, dz, checked)):
                         break
                     verified_revision, verified_pose = revision, pose
                     verified_line = x, z, dx, dz
                 previous_rotation = self._rotation
-                directions = ground_directions(dx, dz)
+                if (isinstance(goal, FootGoal) and cell == goal.position and local_crossing is None
+                        and ascent_edge is None and handoff is None and self._observed_ground is True
+                        and self._foot_cell(self._input_position) == cell and at_center(cell, x, z)):
+                    # Keep the packet's facing fixed while countering the remaining motion.
+                    self._set_facing(*previous_rotation)
+                    directions = self._ground_target_directions(0., 0., math.radians(previous_rotation[1]))
+                else:
+                    directions = ground_directions(dx, dz)
                 if directions is None:
                     self._rotation = previous_rotation
                     break
                 def validate(origin, proposal):
                     nonlocal release_input, release_ground_step, release_walk_height, release_direct_coast
-                    check_direct_step(origin, proposal, level, checked)
+                    if ascent_edge is not None and self._foot_cell(proposal) not in ascent_edge:
+                        raise _StraightWalkUnsafe
+                    if handoff and not graph.in_bounds(self._foot_cell(proposal)):
+                        crossing = _direct_window_exit(graph, level, origin[::2], proposal[::2])
+                        if crossing is None or crossing[:2] != (handoff.stance, handoff.next_cell):
+                            raise _StraightWalkUnsafe
+                    check_direct_step(origin, proposal, level, checked, in_bounds=bounds)
                     # A cancellation can interrupt transport after the frame has been sent.
                     release_input = True
                     release_walk_height = None
                     release_ground_step = coast_guard
-                    release_direct_coast = True
+                    release_direct_coast = ascent_edge is None
 
                 slot = perf_counter_ns() if walk_slot_ns is None else walk_slot_ns
                 try:
@@ -5082,6 +5239,44 @@ class Movement:
                 remaining -= 1
                 walk_completed_ns = perf_counter_ns()
                 walk_slot_ns = await wait_walk_slot(_next_input_slot(slot, walk_completed_ns))
+                if handoff is not None and (result := interrupted()) is not None:
+                    return result
+                position = self._input_position
+                if handoff is not None and position is None:
+                    reason = "position_changed"
+                    break
+                if handoff is not None and not graph.in_bounds(self._foot_cell(position)):
+                    crossing = _direct_window_exit(graph, level, (x, z), position[::2])
+                    if (crossing is None or crossing[:2] != (handoff.stance, handoff.next_cell)
+                            or (local_crossing is not None and self._foot_cell(position) != handoff.next_cell)
+                            or (self._pose_generation, self._last_correction_tick) != pose
+                            or not direct_grounded(level)
+                            or (blocks._navigation_revision != revision
+                                and not direct_handoff_clear(level, (x, z), target, handoff, next_window))):
+                        reason = "position_changed"
+                        break
+                    graph.origin = handoff.stance
+                    window_origins.add(handoff.stance)
+                    active_plan = handoff.plan
+                    if local_crossing is not None:
+                        anchor = handoff.stance
+                        route = deque(active_plan.nodes[1:])
+                        rolling = True
+                        last_cruise_corridor = (anchor, route[0])
+                        corner_corridor = recenter_corridor = None
+                        update_flat_watch(active_plan.nodes)
+                    handoff = next_window = None
+                    verified_revision = None
+                    if emit_event is not None:
+                        emit_event(NavigationEvent("plan", original_goal, plan=active_plan, adopted=True))
+                    if on_plan is not None:
+                        try:
+                            on_plan(active_plan)
+                        except (Exception, asyncio.CancelledError) as error:
+                            pending_error = error
+                            raise
+                    if local_crossing is not None:
+                        return True
             if not sent and reason != "goal_unmatched":
                 return False
             invalidate(reason)
@@ -5094,7 +5289,11 @@ class Movement:
                 if remaining <= 0 and horizontal_speed() >= _REST_SPEED:
                     return outcome("budget")
                 # Replan orthogonally if the shortcut or its braking path became unsafe.
-                direct_walk_failed = reason == "edge_unavailable"
+                if ascent_edge is None and local_crossing is None:
+                    direct_walk_failed = reason == "edge_unavailable"
+                if bounds is not None and (self._input_position is None
+                                           or not graph.in_bounds(self._foot_cell(self._input_position))):
+                    return outcome("unknown")
             return True
         def passage_event(action, phase):
             if emit_event is not None:
@@ -7886,18 +8085,35 @@ class Movement:
                                 continue
 
                             if (ordinary_land and use_ground_velocity and not direct_walk_failed
-                                    and plan.status == "found" and next_action is None and not passage_pause
+                                    and not terrain_prefix and next_action is None and not passage_pause
                                     and not proof_handoffs
                                     and not rules.allow_sprinting and follow_wake is None and near_anchor is None
-                                    and not current_goal.moving_anchors() and len(prefix) > 1
-                                    and all(a[1] == b[1] and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
-                                            for a, b in pairwise(prefix))
-                                    and all(map(dry_cruise_stance, prefix))):
-                                direct = await walk_direct(prefix[-1])
+                                    and not current_goal.moving_anchors() and direct_route(prefix)):
+                                direct = False
+                                if plan.status == "found":
+                                    direct = await walk_direct(prefix[-1])
+                                elif (window_origins is not None and isinstance(current_goal.goal, FootGoal)
+                                      and current_goal.goal.position[1] == current_y and direct_grounded(current_y)):
+                                    direct = await walk_direct(current_goal.goal.position, across_windows=True)
                                 if isinstance(direct, NavigationResult):
                                     return direct
                                 if direct:
                                     continue
+
+                            if ascent_grounding is not None:
+                                grounding, ascent_grounding = ascent_grounding, None
+                                if (ordinary_land and planned_edit is None and planned_passage is None and not passage_pause
+                                        and len(route) > 1
+                                        and self._server_grounding is grounding and self._input_position is grounding[2]
+                                        and self._observed_ground is True and at_center(current, x, z)
+                                        and direct_route((current, route[1]))):
+                                    continued = await walk_direct(route[1], ascent_landing=current)
+                                    if isinstance(continued, NavigationResult):
+                                        return continued
+                                    if continued:
+                                        if route is not None:
+                                            route.popleft()
+                                        continue
 
                         extra = cruise_target(anchor, route)
                         corner = None
@@ -7975,6 +8191,30 @@ class Movement:
                                 continue
                             extra = cruise_target(anchor, route)
 
+                        if (ordinary_land and use_ground_velocity and remaining > 0 and window_origins is not None
+                                and active_plan is not None and active_plan.status == "partial"
+                                and not terrain_prefix and not active_plan.edits and not active_plan.passages
+                                and not passage_pause and not proof_handoffs
+                                and not rules.allow_sprinting and near_anchor is None and follow_wake is None
+                                and isinstance(current_goal.goal, FootGoal) and current_goal.goal.position[1] == current_y
+                                and len(route) == 1 and route[0] == active_plan.endpoint
+                                and direct_route((anchor, route[0])) and direct_grounded(current_y)):
+                            stance = route[0]
+                            exit_cell = tuple(b + (b - a) for a, b in zip(anchor, stance, strict=True))
+                            attempt = active_plan, blocks._navigation_revision
+                            if local_window_attempt != attempt and not graph.in_bounds(exit_cell):
+                                local_window_attempt = attempt
+                                staged = direct_window_handoff(current, current_goal, exit_cell,
+                                                               approach=(stance, exit_cell))
+                                if isinstance(staged, NavigationResult):
+                                    return staged
+                                if staged is not None:
+                                    continued = await walk_direct(exit_cell, local_crossing=staged)
+                                    if isinstance(continued, NavigationResult):
+                                        return continued
+                                    if continued:
+                                        continue
+
                         sprint_strip = None if deck_walk or descent_walk else sprint_runout(anchor, route, extra)
                         if sprint_start is not None and sprint_strip is None:
                             result = await brake_sprint()
@@ -8007,6 +8247,7 @@ class Movement:
                         else:
                             transition = None
                         if transition is not None:
+                            transition_tick = self._tick
                             if await finish_walk_segment():
                                 continue
                             water_runout = None
@@ -8034,6 +8275,11 @@ class Movement:
                                     return replace(result, reason="input_release_unconfirmed")
                                 return result
                             elif active_plan is not None:
+                                grounding = self._server_grounding
+                                if (transition is ascend and graph.ascent_jump_boost == 0 and grounding is not None
+                                        and grounding[0] >= transition_tick and grounding[1]
+                                        and self._input_position is grounding[2]):
+                                    ascent_grounding = grounding
                                 if emit_event is not None:
                                     emit_event(NavigationEvent("transition_completed", original_goal, plan=active_plan))
                                 if transition is cross_tread:

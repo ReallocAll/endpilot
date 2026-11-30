@@ -1467,6 +1467,19 @@ class _StandingGraph:
         if terrain_goal is None:
             accept_terrain = None
 
+        def capture_start_frontier():
+            with self.blocks._track_missing_sections() as missing:
+                start_stance()
+            return bool(missing and accept_terrain(_TerrainFrontier((start,), Fraction(0), frozenset(missing))))
+
+        if (stance is None and terrain_goal is not None and window_origins is not None
+                and self.rules.search_radius and self._window_metric(terrain_goal, start=start) is not None):
+            if (limit is not None and limit <= 0) or (expired is not None and expired()):
+                return NavigationPlan(*args, "budget")
+            # A cold start is also required to prove an exit toward a goal beyond this window.
+            if capture_start_frontier():
+                return NavigationPlan(*args, "unknown")
+
         def walk_edge(graph, source, destination, *, first, bounded=True):
             tread_origin = None
             if first and bounded and not graph.in_bounds(destination):
@@ -1506,9 +1519,7 @@ class _StandingGraph:
 
         def capture_frontier(state, previous, ranks, *, using_states, exit_to=None, goal_missing=()):
             if stance is None:
-                with self.blocks._track_missing_sections() as missing:
-                    start_stance()
-                return bool(missing and accept_terrain(_TerrainFrontier((start,), Fraction(0), frozenset(missing))))
+                return capture_start_frontier()
             path = []
             while state is not None:
                 cell, edits, _ = state if using_states else (state, _NO_EDITS, self.origin)
@@ -1620,7 +1631,7 @@ class _StandingGraph:
         for optimistic, water, allow_edits in searches:
             if not optimistic and stance is None:
                 continue
-            if optimistic and not uncertain:
+            if optimistic and (not uncertain or (partial is not None and not goal_in_window)):
                 break
             if allow_edits and support is not None:
                 placement_boxes = tuple(placement_boxes)
@@ -1643,6 +1654,7 @@ class _StandingGraph:
             previous = {initial: None}
             ranks = {initial: start_rank}
             edits_by_arrival = {}
+            unknown_steps = {}
             while queue:
                 _, rank, state = heappop(queue)
                 if rank is not ranks[state]:
@@ -1729,6 +1741,9 @@ class _StandingGraph:
                             continue
                         edge = walk_edge(graph, cell, neighbor, first=is_start)
                         uncertain |= edge is None
+                        if (edge is None and accept_terrain is not None and not goal_in_window
+                                and not optimistic and not allow_edits):
+                            unknown_steps[state, neighbor] = cell
                         actions = ()
                         if edge is False and can_open:
                             opened = window._passage_step(graph, cell, neighbor, edits, support,
@@ -1832,7 +1847,7 @@ class _StandingGraph:
                         if optimistic or exit_edge is None:
                             if self.rules.search_radius > 0:
                                 unresolved_exit |= not optimistic or distance_to_goal(neighbor) < progress_limit
-                                if (accept_terrain is not None and not optimistic and not allow_edits
+                                if (accept_terrain is not None and not allow_edits
                                         and distance_to_goal(neighbor) < progress_limit):
                                     unknown_exits.append((distance_to_goal(neighbor), rank.cost, cell, neighbor, state))
                         else:
@@ -1850,8 +1865,13 @@ class _StandingGraph:
                                               edits_by_arrival=edits_by_arrival)
                 partial = nodes, cost, passages
             else:
+                unknown_exits.extend((distance_to_goal(neighbor), ranks[state].cost, cell, neighbor, state)
+                                     for (state, neighbor), cell in unknown_steps.items()
+                                     if distance_to_goal(neighbor) < progress_limit)
                 for _, _, _, neighbor, state in sorted(unknown_exits, key=lambda item: item[:4]):
                     if capture_frontier(state, previous, ranks, using_states=using_states, exit_to=neighbor):
+                        if not goal_in_window:
+                            return NavigationPlan(*args, "unknown", expanded=expanded)
                         break
             if not optimistic:
                 confirmed = ({cell for cell, edits, _ in ranks if not edits.opened} if using_states else ranks.keys())
