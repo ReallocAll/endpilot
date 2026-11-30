@@ -4172,6 +4172,31 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     if cell != missing_extra:
                         self.set_block(cell, self.AIR, layer=1)
 
+    async def test_lower_slab_approach_keeps_its_walk_cadence_until_handoff(self):
+        self.prepare_lower_slab_lane()
+        for x in (3, 4):
+            self.set_block((x, 219, 7), self.STONE)
+        self.set_position(3.5, 7.5, y=221.62, on_ground=True)
+        goal = FootGoal((9, 220, 7))
+        rules = NavigationRules(6, 0)
+        plan = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual(plan.nodes, ((3, 220, 7), (4, 220, 7), (5, 220, 7), goal.position))
+
+        with self.time_navigation(send_ms=5) as times:
+            result = await self.bot.navigate(goal, rules=rules)
+
+        approach = self.stream.sent[:16]
+        handoff = self.stream.sent[16]
+        self.assertEqual([f.move.y for f in approach[:9]], [1.0] * 9)
+        self.assertAlmostEqual(approach[9].move.y, .08, places=5)
+        self.assertTrue(all(abs(f.move.y) < .001 for f in approach[10:]))
+        self.assertAlmostEqual(handoff.move.y, .55, places=5)
+        self.assertEqual([f.client_tick for f in (*approach, handoff)],
+                         list(range(approach[0].client_tick, approach[0].client_tick + 17)))
+        self.assertEqual(times[:16], list(range(5, 756, 50)))
+        self.assertEqual(times[16] - times[15], 55)
+        self.assertEqual(result.status, "unknown")  # No server landing report was supplied.
+
     async def test_lower_slab_lane_plans_only_with_known_dry_support_and_clearance(self):
         middle = (7, 219, 7)
         head = (7, 221, 7)

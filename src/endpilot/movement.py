@@ -3639,8 +3639,9 @@ class Movement:
                 return False
             if current == head and len(route) > 1:
                 following = route[1]
-                return (following[1] == head[1] and abs(following[0] - head[0]) + abs(following[2] - head[2]) == 1
-                        and not graph.is_door(following))
+                # A long level edge requires a stop at the head, so approaching
+                # and braking for that stop still belong to the walking segment.
+                return following[1] == head[1] and not graph.is_door(following)
             return True
 
         def partial_advances(current_goal, endpoint):
