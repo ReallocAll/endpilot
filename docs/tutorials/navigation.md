@@ -155,9 +155,12 @@ and reports the resulting server observations. [Placement reference](../referenc
 ## Clear an obstacle and bridge a missing block
 
 Both edit limits default to zero. Set `max_digs` and `max_placements` to the
-maximum number of each edit the navigation call may make. Use `dig_blocks`
-to list the exact block names it may break and `support_block` to name the
-block it may place. This example permits one stone break and one cobblestone
+maximum number of each edit the navigation call may make. `dig_blocks`
+authorizes exact block names. The bot still needs a usable tool and a reachable
+mining face. `support_block` selects a stable full block from inventory to fill
+an observed air gap using a reachable supporting face. The planner uses edits
+only when they form a complete route to the original goal within the current
+search window. This example permits one stone break and one cobblestone
 placement.
 
 On the same disposable world, run these commands with the bot connected.
@@ -207,7 +210,7 @@ The preview lists conditional edits in route order and sends no packets.
 During execution, the bot observes the main block turn to air before
 walking through it. It waits for the placed block and a one-item inventory
 decrease before crossing the support. Each confirmed edit triggers a new
-search toward the same `FootGoal` using the call's remaining budgets.
+search toward the original goal using the call's remaining budgets.
 An edit with an uncertain outcome ends the action with `unknown`.
 When the bounded search finds an otherwise viable edit route blocked by a
 known permission denial, the result is `rejected` with `reason` set to
@@ -373,9 +376,9 @@ target feet, or a dimension change can yield `unknown`. Use
 cached observations. A `found` or `partial` plan includes the start and endpoint
 in `nodes`, the total cost as a `Fraction`, and the number of cells expanded.
 A `found` plan satisfies the goal and includes any matching faces in `matches`.
-A `partial` plan has an observed route to a closer staging position with an
-observed exit clipped by the horizontal window. The endpoint of a partial
-plan is a waypoint, and its `matches` is empty.
+A `partial` plan follows an observed route to a waypoint that makes progress
+toward the goal and has an observed exit clipped by the horizontal window.
+The route requires no block edits. Both `matches` and `edits` are empty.
 
 `navigate()` settles at that waypoint and searches again with the horizontal
 window centered there. It reports `reached` after the actual stance satisfies
@@ -409,17 +412,23 @@ the descent and grounded landing, then settles before walking on. It returns
 `budget` before stepping off if the remaining frames or time fall below the
 minimum for the drop.
 
-Ladder descents support four to six rungs in the observed stone-backed layout.
+Ladder ascents support four rungs in all four horizontal directions, or six
+rungs when climbing toward positive X, in the observed stone-backed layout.
+An ascent needs a verified five-block dry stone deck beyond the top rung, with
+enough clearance and search range for the approach and deck. Ladder descents
+support four to six rungs in the observed stone-backed layout.
 Set `vertical_radius` high enough to include the landing. A six-rung descent
 uses `NavigationRules(vertical_radius=6)` and requires 154 ticks and 7.7 seconds
 remaining when the bot reaches the descent. Include the preceding and following
 walks when setting `ticks` and `timeout`.
 
-Use `NavigationRules(allow_sprinting=True)` to sprint on verified straight
-stretches of dry, full-height ground in ordinary Survival. The bot walks when
-its observed food level is six or less, when the level is unknown, or when
-the route needs a slower approach. It releases sprint before the end of the
-straight stretch, then walks into the next turn or settles at the target.
+Use `NavigationRules(allow_sprinting=True)` to let `Bot.navigate()` sprint on
+verified straight stretches of dry, full-height ground in ordinary Survival.
+The bot chooses sprinting from the route and current movement conditions for
+all supported goal types. It walks when its observed food level is six or
+less, when the level is unknown, or when the route needs a slower approach.
+It releases sprint before the end of the straight stretch, then walks into the
+next turn or settles at the target.
 On protocol 2225, ordinary same-level walking can pass through observed vanilla
 `minecraft:dandelion`, `minecraft:short_grass`, and `minecraft:wildflowers`
 in the primary feet layer.
@@ -448,10 +457,12 @@ ladder foot before stepping off. Use `reached` and the final match to choose a
 click, then observe the server effect separately.
 
 With standard Survival movement, navigation can cross a straight lane of
-three contiguous dry lower smooth-stone slabs between observed dry stone banks.
+two to four contiguous dry bottom slabs of smooth stone or stone brick. Both
+same-level banks need observed dry, full-height stone or grass blocks.
 Both clearance levels must have observed air in the main and extra block layers.
-The crossing is one edge between integer-height standing cells and costs four
-walking steps. Missing terrain that could affect the route can yield `unknown`.
+The crossing is one edge between integer-height standing cells. Its cost is
+the configured walking cost times the number of horizontal steps between the
+banks. Missing terrain that could affect the route can yield `unknown`.
 The crossing requires grounded server corrections at slab height and then bank
 height, each matched to a submitted input. The bot releases movement input and
 settles on the far bank before resuming ordinary walking.
