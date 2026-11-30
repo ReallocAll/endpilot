@@ -2281,9 +2281,13 @@ class Bot:
                                   key=lambda index: (bool(slots[index].id), index != selected, index), default=None)
                 if destination is None:
                     return "unreachable"
-                result = await self._transfer_navigation_item(
-                    inventory, slot, destination, slots, admit, time_left,
-                )
+                try:
+                    result = await self._transfer_navigation_item(
+                        inventory, slot, destination, slots, admit, time_left,
+                    )
+                except OSError:
+                    # A transport failure can leave the inventory request awaiting its verdict.
+                    return "unknown"
                 if not isinstance(result, HeldItemStack):
                     return result
                 slot = destination

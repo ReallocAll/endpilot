@@ -2,7 +2,7 @@ import asyncio
 from dataclasses import replace
 from itertools import product
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from endpilot import AllGoal, EntityNearGoal, FootGoal, ItemRegistrySnapshot, NavigationEdit, NavigationRules, PlayerAbilities, XZGoal
 from endpilot.blocks import HASHED_AIR_RUNTIME_ID
@@ -586,6 +586,49 @@ class NavigationEditExecutionTests(_PlacementHarness):
                 self.assertEqual(transfers, [(18, 1)])
                 self.assertEqual((self.equipment_packets(), self.placement_clicks()), ([], []))
 
+    async def confirm_inventory_move(self, *, source, destination, net_id):
+        b = self.b
+        request_packet, = (packet for packet in self.wire.sent if isinstance(packet, b.ItemStackRequestPacket))
+        request, = request_packet.requests
+        action, = request.actions
+        self.assertEqual((int(action.source.slot), int(action.destination.slot)), (source, destination))
+        await self.deliver(b.ItemStackResponsePacket(responses=[b.ItemStackResponseInfo(
+            client_request_id=request.client_request_id, result=b.ItemStackNetResult.SUCCESS,
+            containers=[b.ItemStackResponseContainerInfo(
+                full_container_name=action.source.full_container_name,
+                slots=[
+                    b.ItemStackResponseSlotInfo(slot=source, requested_slot=source, amount=0),
+                    b.ItemStackResponseSlotInfo(slot=destination, requested_slot=destination, amount=action.amount,
+                                                item_stack_net_id=b.ItemStackNetId(raw_id=net_id)),
+                ],
+            )],
+        )]))
+
+    async def test_resource_move_write_error_preserves_the_late_inventory_receipt(self):
+        await self.corridor(gap=GAP)
+        await self.deliver(self.slot(1, slot=19, item_id=STONE_ID, net_id=75, block_runtime_id=STONE))
+        self.reply_to_inventory_transfers(verdict=None)
+        send = self.wire.send
+
+        async def fail_after_request(batch):
+            await send(batch)
+            if isinstance(self.wire.sent[-1], self.b.ItemStackRequestPacket):
+                raise OSError("resource move transport failed after sending")
+
+        with patch.object(self.wire, "send", fail_after_request):
+            result = await self.bot.navigate(self.goal, rules=PLACE)
+
+        self.assertEqual((result.status, result.frames, result.stand_position), ("unknown", 0, None))
+        self.assertEqual((self.equipment_packets(), self.mining_actions(), self.placement_clicks()), ([], [], []))
+        self.assertIsNone(self.containers.window)
+        self.assertTrue(self.inventory._main_transfer_slot_is_unconfirmed(1))
+        self.assertTrue(self.inventory._main_transfer_slot_is_unconfirmed(19))
+
+        await self.confirm_inventory_move(source=19, destination=1, net_id=1075)
+        self.assertEqual(self.inventory._observed_stack(19).count, 0)
+        self.assertEqual(self.inventory._observed_stack(1).net_id, 1075)
+        self.assertEqual((self.equipment_packets(), self.mining_actions(), self.placement_clicks()), ([], [], []))
+
     async def test_stop_drains_navigation_while_resource_move_is_unconfirmed(self):
         await self.corridor(gap=GAP)
         await self.deliver(self.slot(1, slot=19, item_id=STONE_ID, net_id=75, block_runtime_id=STONE))
@@ -607,20 +650,7 @@ class NavigationEditExecutionTests(_PlacementHarness):
         self.assertIsNone(self.containers.window)
         self.assertFalse(self.movement._action_lock.locked())
         self.assertFalse(self.bot.plan_navigation(self.goal, rules=PLACE).edits)
-        b = self.b
-        request_packet, = (packet for packet in self.wire.sent if isinstance(packet, b.ItemStackRequestPacket))
-        request, = request_packet.requests
-        await self.deliver(b.ItemStackResponsePacket(responses=[b.ItemStackResponseInfo(
-            client_request_id=request.client_request_id, result=b.ItemStackNetResult.SUCCESS,
-            containers=[b.ItemStackResponseContainerInfo(
-                full_container_name=request.actions[0].source.full_container_name,
-                slots=[
-                    b.ItemStackResponseSlotInfo(slot=19, requested_slot=19, amount=0),
-                    b.ItemStackResponseSlotInfo(slot=1, requested_slot=1, amount=1,
-                                                item_stack_net_id=b.ItemStackNetId(raw_id=1075)),
-                ],
-            )],
-        )]))
+        await self.confirm_inventory_move(source=19, destination=1, net_id=1075)
         self.assertEqual(self.inventory._observed_stack(19).count, 0)
         self.assertEqual(self.inventory._observed_stack(1).net_id, 1075)
         self.assertEqual((self.equipment_packets(), self.placement_clicks()), ([], []))
