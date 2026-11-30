@@ -3,7 +3,7 @@ from itertools import product
 import unittest
 from unittest.mock import patch
 
-from endpilot import Bot
+from endpilot import Bot, vanilla_block_state_from_properties
 from endpilot.protocol import write_batch
 import test_world_observation as world
 
@@ -175,9 +175,44 @@ class BlockLightTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([self.query(cell) for cell in (target, wall)], [None, None])
                 await self.deliver(self.update(wall, GLASS, hashed=hashed))
                 for bulb, wanted in ((COPPER_BULB_ON, [13, 14, 0]), (COPPER_BULB_OFF, [0, 0, 0]),
-                                     (COPPER_BULB_POWERED, [None, None, None])):
+                                     (COPPER_BULB_POWERED, [13, 14, 0])):
                     await self.deliver(self.update(source, bulb, hashed=hashed))
                     self.assertEqual([self.query(cell) for cell in (target, wall, source)], wanted)
+                await self.bot.close()
+
+    async def test_copper_bulb_and_redstone_lamp_updates_in_a_sealed_corridor(self):
+        target, lamp, opposite, glowstone = ((x, 70, 8) for x in range(15, 19))
+        points = (target, lamp, opposite, glowstone)
+        shell = set(product(range(14, 20), range(69, 72), range(7, 10))) - set(points)
+        x, y, z = lamp
+        for hashed in (False, True):
+            with self.subTest(hashed=hashed):
+                await self.connect(hashed_runtime_ids=hashed)
+                await self.deliver(self.air(4), self.air(4, column=(1, 0)),
+                                   *(self.update(cell, STONE, hashed=hashed) for cell in sorted(shell)),
+                                   self.update(glowstone, GLOWSTONE, hashed=hashed))
+
+                async def change(name, emission, **properties):
+                    state = vanilla_block_state_from_properties(f"minecraft:{name}", properties, hashed=hashed)
+                    await self.deliver(self.b.UpdateBlockPacket(
+                        pos=self.b.BlockPos(x=x, y=y, z=z), runtime_id=state.runtime_id, layer=0,
+                    ))
+                    self.assertEqual([self.query(cell) for cell in points], [max(emission - 1, 0), 0, 14, 0])
+
+                for age, emission in (("", 15), ("exposed_", 12), ("weathered_", 8), ("oxidized_", 4)):
+                    for wax in ("", "waxed_"):
+                        name = f"{wax}{age}copper_bulb"
+                        for lit, powered in ((False, False), (True, False), (True, True), (False, True)):
+                            with self.subTest(name=name, lit=lit, powered=powered):
+                                await change(name, emission if lit else 0, lit=lit, powered_bit=powered)
+                for name, emission in (("redstone_lamp", 0), ("lit_redstone_lamp", 15), ("redstone_lamp", 0)):
+                    await change(name, emission)
+                await self.deliver(self.update(lamp, SOURCE_WATER, layer=1, hashed=hashed))
+                self.assertEqual([self.query(cell) for cell in (target, lamp)], [None, None])
+                await self.deliver(self.update(lamp, AIR, layer=1, hashed=hashed))
+                await change("redstone_block", 0)
+                await self.deliver(self.update(lamp, AIR, hashed=hashed))
+                self.assertEqual([self.query(cell) for cell in points], [12, 13, 14, 0])
                 await self.bot.close()
 
     async def test_sea_lantern_and_six_end_rod_facings_in_a_sealed_corridor(self):

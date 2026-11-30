@@ -97,10 +97,13 @@ torches, upright soul torches, and end rods in all six orientations transmit
 light. Standing and hanging
 lanterns and soul lanterns also transmit light. Ordinary lanterns emit `15`,
 and soul lanterns emit `10`. Stone, cobblestone, vertical deepslate, dirt,
-oak planks, granite, white wool, and tinted glass block propagation.
-Glowstone, sea lanterns, and the unpowered, unoxidized copper bulb also block
-propagation. They can light nearby cells, and querying their own cells returns
-`0` whether they emit light or are dark.
+oak planks, granite, white wool, tinted glass, and redstone blocks are opaque
+to block light. Glowstone, sea lanterns, redstone lamps, and copper bulbs are
+also opaque. Their source cells read `0`, and their lit states can
+illuminate nearby cells. A lit redstone lamp emits `15`. Lit copper bulbs
+emit `15`, `12`, `8`, or `4` as oxidation progresses, including waxed variants.
+The observed `lit` state selects the emission, whether the bulb is powered
+or unpowered.
 
 Light loses one level when entering air or an ordinary transmitting state.
 Entering default ice or a full water cauldron costs three levels.
@@ -109,8 +112,9 @@ The strongest contribution wins, including light received by a transmitting
 source such as a soul torch. Other block
 states and missing layer observations are unknown. If a reachable unknown cell
 could contribute more than the best known source, the result is `None`. A later
-query uses the terrain then in the cache. Sky light and live server lighting
-samples are separate.
+query uses the terrain then in the live cache. Stored terrain is available via
+`terrain_column()` for historical inspection. Sky light and live server
+lighting samples are separate.
 
 ## Calculate structural sky light
 
