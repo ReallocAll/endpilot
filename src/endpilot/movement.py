@@ -3450,6 +3450,7 @@ class Movement:
         release_input = False
         release_sneak = False
         release_walk_height = None
+        release_narrow_corridor = None
         use_ground_velocity = not legacy and self._observed_ground is not False
         rolling = False
         corner_corridor = last_cruise_corridor = recenter_corridor = None
@@ -3635,7 +3636,7 @@ class Movement:
                 return None
             return anchor, *runout
 
-        def wide_corner(anchor, route):
+        def corner_clearance(anchor, route, *, allow_wide):
             if (not ordinary_land or not use_ground_velocity or not calibrated
                     or not cruise_has_footing(anchor[1]) or not self._standard_ground_motion(blocks)
                     or len(route) < 2):
@@ -3650,14 +3651,21 @@ class Movement:
             if (ay or by or abs(ax) + abs(az) != 1 or abs(bx) + abs(bz) != 1
                     or ax * bx + az * bz or graph.edge(pivot, exit_cell) is not True):
                 return None
+            stance = cruise_stance(anchor[1], eye_y)
+            if not all(graph.in_bounds(cell) and stance(cell) for cell in (pivot, exit_cell)):
+                return None
             # The outside of the turn can be touched by the body as momentum
             # changes direction. It is clearance, not a new planned waypoint.
             outer = (pivot[0] + ax, pivot[1], pivot[2] + az)
             outer_exit = (exit_cell[0] + ax, exit_cell[1], exit_cell[2] + az)
-            cells = (pivot, anchor, exit_cell, outer, outer_exit)
-            if all(graph.in_bounds(cell) and cruise_stance(anchor[1], eye_y)(cell) for cell in cells):
-                return cells
-            return None
+            if allow_wide and all(graph.in_bounds(cell) and stance(cell) for cell in (anchor, outer, outer_exit)):
+                return pivot, anchor, exit_cell, outer, outer_exit
+            return pivot, exit_cell
+
+        def ground_directions(dx, dz):
+            yaw = math.atan2(-dx, dz)
+            self._set_facing(self._rotation[0], math.degrees(yaw))
+            return self._ground_target_directions(dx, dz, yaw)
 
         def carpet_leg(source, destination):
             return (graph.carpet_walking and source[1] == destination[1]
@@ -3899,7 +3907,7 @@ class Movement:
                     and (self._entities is None or self._entities.vehicle() is None))
 
         async def release(*, budgeted=False, sneak_changed=False, guard=None) -> bool:
-            nonlocal remaining, release_walk_height, sprint_start, sprint_corridor
+            nonlocal remaining, release_walk_height, release_narrow_corridor, sprint_start, sprint_corridor
             active_sprint, checked_strip = sprint_start, sprint_corridor
             if active_sprint is not None:
                 self._sprint_key = False
@@ -3926,14 +3934,19 @@ class Movement:
                     except _StraightWalkUnsafe:
                         neutral = None
                         await self._send_input(False)
-                elif release_walk_height is not None and neutral is not None and not sneak_changed:
+                elif neutral is not None and not sneak_changed:
+                    validate = None
+                    if release_walk_height is not None:
+                        validate = partial(check_surface_coast, release_walk_height)
+                    elif release_narrow_corridor is not None:
+                        validate = partial(check_cruise_coast, corridor=release_narrow_corridor)
                     try:
                         await self._send_input(False, move_vector=neutral, walk_height=release_walk_height,
-                                               validate_step=partial(check_surface_coast, release_walk_height))
+                                               validate_step=validate)
                     except _StraightWalkUnsafe:
                         # Release direction from the last input pose when new terrain invalidates the coast.
                         neutral = None
-                        release_walk_height = None
+                        release_walk_height = release_narrow_corridor = None
                         await self._send_input(False)
                 else:
                     await self._send_input(False, move_vector=neutral, sneak_changed=sneak_changed and frame == 0)
@@ -5685,14 +5698,18 @@ class Movement:
                             use_ground_velocity |= any(cell[1] > current_y for cell in prefix)
 
                         extra = cruise_target(anchor, route)
-                        corner = (None if corner_corridor is not None or skipped_corner == (anchor, route[0])
-                                  else wide_corner(anchor, route))
+                        corner = (corner_clearance(anchor, route, allow_wide=skipped_corner != (anchor, route[0]))
+                                  if corner_corridor is None else None)
+                        wide_corner = corner is not None and len(corner) > 2
                         turning = False
-                        if corner is not None:
+                        if corner is not None and current == corner[0] and not reached_cell(current, x, z):
                             pivot = corner[0]
-                            along = ((x - pivot[0] - .5) * (pivot[0] - anchor[0])
-                                     + (z - pivot[2] - .5) * (pivot[2] - anchor[2]))
-                            turning = current == pivot and -.09 <= along <= .20 and not reached_cell(pivot, x, z)
+                            if wide_corner:
+                                along = ((x - pivot[0] - .5) * (pivot[0] - anchor[0])
+                                         + (z - pivot[2] - .5) * (pivot[2] - anchor[2]))
+                                turning = -.09 <= along <= .20
+                            else:
+                                turning = _walking_footprint(pivot[1], x, z).issubset(corner)
                         through_center = extra is not None and current == route[0] and (
                             (x - current[0] - 0.5) * (current[0] - anchor[0])
                             + (z - current[2] - 0.5) * (current[2] - anchor[2]) >= 0
@@ -5707,8 +5724,9 @@ class Movement:
                         if route[0][1] == current_y and (stopped_here or through_center or ladder_top):
                             if stopped_here:
                                 rolling = False
-                                release_walk_height = None
+                                release_walk_height = release_narrow_corridor = None
                             corner_corridor = corner = recenter_corridor = None
+                            wide_corner = False
                             anchor = route.popleft()
                             if not route:
                                 if planned_edit is not None or (active_plan is not None and active_plan.status == "partial"):
@@ -5796,7 +5814,7 @@ class Movement:
                             return outcome("budget")
                         aim = route[0] if extra is None else extra
                         if turning:
-                            aim = corner[2]
+                            aim = route[1]
                         cell_x, _, cell_z = aim
                         walk_height = None
                         if anchor == route[0] and carpet_overlap is not None:
@@ -5817,7 +5835,7 @@ class Movement:
                         if use_ground_velocity or door_entry or door_exit:
                             # Door motion must use the swept check even without ground velocity.
                             dx, dz = cell_x + 0.5 - x, cell_z + 0.5 - z
-                            if corner is not None and not turning:
+                            if wide_corner and not turning:
                                 dx += .16 * (cell_x - anchor[0])
                                 dz += .16 * (cell_z - anchor[2])
                             if door_entry and not door_exit and current == anchor:
@@ -5826,9 +5844,7 @@ class Movement:
                                 if (-offset if low_side else offset) > .5 - _DOOR_PANEL_INSET:
                                     # First steer away from the panel while still outside the doorway.
                                     dx, dz = (-offset, 0) if axis == 0 else (0, -offset)
-                            yaw = math.atan2(-dx, dz)
-                            self._set_facing(self._rotation[0], math.degrees(yaw))
-                            directions = self._ground_target_directions(dx, dz, yaw)
+                            directions = ground_directions(dx, dz)
                             if directions is None:
                                 return abandon("unreachable", "edge_unavailable")
                             if door_exit and anchor != route[0]:
@@ -5837,7 +5853,7 @@ class Movement:
                             validate = corridor = None
                             if door_entry or door_exit:
                                 validate = lambda a, b: check_door_step(a, b, anchor, route[0])
-                            elif corner is not None or corner_corridor is not None:
+                            elif wide_corner or turning or corner_corridor is not None:
                                 corridor = corner or corner_corridor
                                 if extra is not None:
                                     corridor += (extra,)
@@ -5873,14 +5889,27 @@ class Movement:
                             try:
                                 await send_input(False, move_vector=directions, **walk_args, validate_step=validate)
                             except _StraightWalkUnsafe:
-                                if corner is not None:
+                                if wide_corner:
                                     skipped_corner = (anchor, route[0])
                                     continue
-                                return abandon("unknown", "edge_unavailable")
+                                if not turning:
+                                    return abandon("unknown", "edge_unavailable")
+                                # Keep braking toward the pivot until the projected turn fits.
+                                turning = False
+                                pivot = route[0]
+                                corridor = (anchor, pivot)
+                                directions = ground_directions(pivot[0] + .5 - x, pivot[2] + .5 - z)
+                                try:
+                                    await send_input(False, move_vector=directions,
+                                                     validate_step=partial(check_cruise_step, corridor=corridor))
+                                except _StraightWalkUnsafe:
+                                    return abandon("unknown", "edge_unavailable")
                             last_cruise_corridor = corridor
                             if turning:
                                 corner_corridor = corner
                                 anchor = route.popleft()
+                            release_narrow_corridor = (corridor if corner_corridor is not None
+                                                       and len(corner_corridor) == 2 else None)
                             submitted += int(max(map(abs, directions)) > 0.01)
                         else:
                             previous_yaw = self._rotation[1]
@@ -5895,6 +5924,7 @@ class Movement:
                                 await send_input(True, **walk_args)
                             except _StraightWalkUnsafe:
                                 return abandon("unknown", "edge_unavailable")
+                            release_narrow_corridor = None
                             submitted += 1
                         release_walk_height = walk_height if not (door_entry or door_exit) else None
                         release_input = True

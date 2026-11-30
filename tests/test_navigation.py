@@ -1268,13 +1268,13 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([plan.nodes for plan in plans], [clear.nodes])
         self.assert_released()
 
-    async def test_dry_composed_axis_goal_keeps_moving_around_an_observed_wide_corner(self):
-        await self.assert_dry_goal_keeps_moving_around_an_observed_wide_corner(interaction=False)
+    async def test_dry_composed_axis_goal_keeps_moving_around_an_observed_corner(self):
+        await self.assert_dry_goal_keeps_moving_around_an_observed_corner(interaction=False)
 
-    async def test_dry_interaction_goal_keeps_moving_around_an_observed_wide_corner(self):
-        await self.assert_dry_goal_keeps_moving_around_an_observed_wide_corner(interaction=True)
+    async def test_dry_interaction_goal_keeps_moving_around_an_observed_corner(self):
+        await self.assert_dry_goal_keeps_moving_around_an_observed_corner(interaction=True)
 
-    async def assert_dry_goal_keeps_moving_around_an_observed_wide_corner(self, *, interaction):
+    async def assert_dry_goal_keeps_moving_around_an_observed_corner(self, *, interaction):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
         path = {(x, 0) for x in range(5)} | {(4, z) for z in range(1, 4)}
@@ -1294,9 +1294,14 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         else:
             goal = AllGoal((NearXZGoal((end[0], end[2]), 0), YGoal(end[1])))
         rules = NavigationRules(7, 0)
-        for case in ("wide", "tight", "late", "missing", "budget"):
+        sleep = asyncio.sleep
+
+        async def yield_frame(delay):
+            await sleep(0 if delay == .05 else delay)
+
+        for case in ("wide", "tight", "late", "missing", "fast", "budget"):
             with self.subTest(case=case):
-                self.set_block((5, 100, 0), self.STONE if case == "tight" else self.AIR)
+                self.set_block((5, 100, 0), self.STONE if case in ("tight", "fast") else self.AIR)
                 self.set_block((5, 100, 0), self.AIR, layer=1)
                 if case == "missing":
                     self.blocks._updates.pop((5, 100, 0, 1))
@@ -1305,17 +1310,26 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.stream.sent.clear()
                 survey = self.bot.plan_navigation(goal, rules=rules)
                 self.assertEqual((survey.status, survey.endpoint), ("found", end))
-                changed = False
+                changed_at = None
 
                 def update():
-                    nonlocal changed
-                    if not changed and self.stream.sent[-1].pos.x >= 3.4:
+                    nonlocal changed_at
+                    frame = self.stream.sent[-1]
+                    if changed_at is not None:
+                        return
+                    if case == "late" and frame.pos.x >= 3.4:
                         self.set_block((5, 100, 0), self.STONE)
-                        changed = True
+                    elif case == "fast" and frame.pos.x >= 4.30:
+                        self.correct_position(frame.pos.x, frame.pos.y, frame.pos.z, on_ground=True,
+                                              tick=frame.client_tick, delta=(.20, 0, 0))
+                    else:
+                        return
+                    changed_at = len(self.stream.sent)
 
-                self.stream.on_send = update if case == "late" else None
+                self.stream.on_send = update if case in ("late", "fast") else None
                 cap = 20 if case == "budget" else 160
-                result = await self.bot.navigate(goal, rules=rules, ticks=cap)
+                with patch("endpilot.movement.asyncio.sleep", yield_frame):
+                    result = await self.bot.navigate(goal, rules=rules, ticks=cap)
                 if case == "budget":
                     self.assertEqual(result.status, "budget")
                     self.assertLessEqual(len(self.stream.sent), cap + 2)
@@ -1329,10 +1343,96 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     follow = next(f for f in inputs if f.pos.z >= 1.5)
                     self.assertGreater(follow.pos_delta.z, .12)
                 else:
-                    self.assertLess(abs(inputs[first_turn].pos_delta.x), .01)
+                    origin = inputs[first_turn - 1].pos
+                    frame = inputs[first_turn]
+                    coast_x = origin.x + (frame.pos.x - origin.x) / (1 - .546)
+                    self.assertGreaterEqual(min(origin.x, coast_x), 4 + .30)
+                    self.assertLess(max(origin.x, coast_x), 5 - .30)
+                    self.assertGreater(frame.pos_delta.x, .02)
                     self.assertLess(max(f.pos.x for f in inputs), 5 - .30)
-                    if case == "late":
-                        self.assertTrue(changed)
+                    if case in ("late", "fast"):
+                        self.assertIsNotNone(changed_at)
+                    if case == "fast":
+                        self.assertGreater(first_turn, changed_at)
+                        self.assertAlmostEqual(inputs[changed_at].pos.z, .5, places=5)
+                        self.assertLess(inputs[changed_at].move.y, 0)
+                self.assert_released()
+        self.stream.on_send = None
+
+    async def test_narrow_grass_corner_checks_exit_and_releases_after_correction(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        path = {(x, 0) for x in range(5)} | {(4, z) for z in range(1, 4)}
+        for x in range(-1, 6):
+            for z in range(-1, 5):
+                for y in (99, 100, 101):
+                    state = (0x73C709FB if y == 99 else self.AIR) if (x, z) in path else self.STONE
+                    self.set_block((x, y, z), state)
+                    self.set_block((x, y, z), self.AIR, layer=1)
+        goal = FootGoal((4, 100, 3))
+        exit_head = (4, 101, 1)
+        rules = NavigationRules(5, 0)
+        eye = 101.62 - 1 / 16
+        sleep = asyncio.sleep
+
+        async def yield_frame(delay):
+            await sleep(0 if delay == .05 else delay)
+
+        self.set_position(.5, .5, y=eye, on_ground=True, teleport=True)
+        self.set_block(exit_head, 0xFFFFFFFE, layer=1)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unknown")
+        self.assertEqual((await self.bot.navigate(goal, rules=rules)).status, "unknown")
+        self.assertEqual(self.stream.sent, [])
+        self.set_block(exit_head, self.AIR, layer=1)
+
+        for case in ("terminal", "turned", "exit_changed", "corrected_stop"):
+            with self.subTest(case=case):
+                self.set_position(.5, .5, y=eye, on_ground=True, teleport=True)
+                self.set_block(exit_head, self.AIR)
+                self.set_block(exit_head, self.AIR, layer=1)
+                self.stream.sent.clear()
+                turned = asyncio.Event()
+                signal_at = None
+
+                def update():
+                    nonlocal signal_at
+                    frame = self.stream.sent[-1]
+                    if turned.is_set() or frame.pos.z <= .55:
+                        return
+                    signal_at = len(self.stream.sent)
+                    if case == "exit_changed":
+                        self.set_block(exit_head, self.STONE)
+                    elif case == "corrected_stop":
+                        self.correct_position(4.29, eye, frame.pos.z, on_ground=True, tick=frame.client_tick,
+                                              delta=(.08, 0, .05))
+                    turned.set()
+
+                self.stream.on_send = update
+                with patch("endpilot.movement.asyncio.sleep", yield_frame):
+                    if case == "corrected_stop":
+                        async with asyncio.TaskGroup() as tasks:
+                            action = tasks.create_task(self.bot.navigate(goal, rules=rules))
+                            async with asyncio.timeout(2):
+                                await turned.wait()
+                            await self.bot.stop_moving()
+                        result = action.result()
+                    else:
+                        destination = FootGoal((4, 100, 0)) if case == "terminal" else goal
+                        result = await self.bot.navigate(destination, rules=rules)
+                if case in ("terminal", "turned"):
+                    self.assertEqual((result.status, result.stand_position), ("reached", destination.position))
+                    self.assertEqual(turned.is_set(), case == "turned")
+                    if case == "turned":
+                        self.assertEqual(len(self.stream.sent), 41)
+                        self.assertEqual(len(self.moving_input()), 33)
+                else:
+                    self.assertEqual(result.status, "stopped" if case == "corrected_stop" else "unreachable")
+                    self.assertIsNotNone(signal_at)
+                    for frame in self.stream.sent[signal_at:]:
+                        self.assertEqual((frame.move.x, frame.move.y), (0, 0))
+                        self.assertEqual((frame.pos_delta.x, frame.pos_delta.z), (0, 0))
+                    if case == "corrected_stop":
+                        self.assertAlmostEqual(self.stream.sent[-1].pos.x, 4.29, places=5)
                 self.assert_released()
         self.stream.on_send = None
 
