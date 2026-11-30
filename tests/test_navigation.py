@@ -3587,7 +3587,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.set_block(pos, self.AIR, layer=1)
         return target
 
-    def prepare_ladder(self, dx=1, dz=0, height=4):
+    def prepare_ladder(self, dx=1, dz=0, height=4, *, deck_length=5, support=None):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
         self.correct_position(0.5, 101.62, 0.5, on_ground=True, tick=0)
@@ -3595,13 +3595,14 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             for z in (-1, 0):
                 self.blocks._sub_chunks[x, 6, z] = None
         facing = self.LADDER_FACINGS[dx, dz]
+        ground = self.STONE if support is None else support
         for step in range(3):
-            self.set_block((step * dx, 99, step * dz), self.STONE)
+            self.set_block((step * dx, 99, step * dz), ground)
         for y in range(100, 100 + height):
             self.set_block((2 * dx, y, 2 * dz), facing)
-            self.set_block((3 * dx, y, 3 * dz), self.STONE)
-        for step in range(4, 8):
-            self.set_block((step * dx, 99 + height, step * dz), self.STONE)
+            self.set_block((3 * dx, y, 3 * dz), ground)
+        for step in range(4, 3 + deck_length):
+            self.set_block((step * dx, 99 + height, step * dz), ground)
         return (3 * dx, 100 + height, 3 * dz), (6 * dx, 100 + height, 6 * dz)
 
     def prepare_ladder_descent(self, face=2, *, height=4):
@@ -4178,7 +4179,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ladder_plan_is_directed_bounded_and_costs_one_up_per_rung(self):
         for dx, dz in self.LADDER_FACINGS:
-            for height in (4, 5, 6):
+            for height in (2, 3, 4, 5, 6, 7):
                 with self.subTest(dx=dx, dz=dz, height=height):
                     self.blocks._updates.clear()
                     self.set_position(0.5, 0.5, teleport=True, on_ground=True)
@@ -4188,15 +4189,16 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     plan = self.bot.plan_navigation(goal, rules=rules)
                     self.assertEqual((plan.status, plan.nodes, plan.cost),
                                      ("found", ((0, 100, 0), landing), Fraction(height * 5, 2)))
-                    short = NavigationRules(search_radius=6, vertical_radius=height)
-                    self.assertEqual(self.bot.plan_navigation(goal, rules=short).status, "unreachable")
+                    short = NavigationRules(search_radius=2, vertical_radius=height)
+                    self.assertEqual(self.bot.plan_navigation(goal, rules=short).status, "range_limited")
                     reverse = FootGoal((0, 100, 0))
                     self.set_position(landing[0] + 0.5, landing[2] + 0.5, y=landing[1] + 1.62,
                                       teleport=True, on_ground=True)
                     self.assertEqual(self.bot.plan_navigation(reverse, rules=rules).status, "unreachable")
         self.assertEqual(self.stream.sent, [])
 
-    async def test_ladder_requires_rungs_backing_two_layers_and_the_braking_deck(self):
+    async def test_ladder_requires_rungs_backing_two_layers_and_clear_exit(self):
+        magma = vanilla_block_state_from_properties("minecraft:magma", {}, hashed=True).runtime_id
         for (dx, dz), facing in self.LADDER_FACINGS.items():
             self.blocks._updates.clear()
             self.set_position(0.5, 0.5, teleport=True, on_ground=True)
@@ -4210,9 +4212,10 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 (2, 104, 0, self.AIR, facing, "unreachable"),
                 (2, 101, 1, self.STONE, self.AIR, "unreachable"),
                 (3, 102, 0, self.AIR, self.STONE, "unreachable"),
+                (3, 104, 0, magma, self.STONE, "unreachable"),
                 (3, 107, 1, self.STONE, self.AIR, "unreachable"),
-                (7, 104, 0, self.AIR, self.STONE, "unreachable"),
-                (7, 107, 0, 0xFFFFFFFE, self.AIR, "unknown"),
+                (2, 107, 0, self.STONE, self.AIR, "unreachable"),
+                (2, 107, 0, 0xFFFFFFFE, self.AIR, "unknown"),
             ):
                 cell = (step * dx, y, step * dz)
                 with self.subTest(dx=dx, dz=dz, cell=cell, layer=layer, bad=bad):
@@ -4222,6 +4225,17 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((result.status, result.frames), (status, 0))
                     self.assertEqual(self.stream.sent, [])
                     self.set_block(cell, good, layer=layer)
+
+    async def test_short_ladder_connects_to_a_side_exit_with_cobblestone_backing(self):
+        cobblestone = vanilla_block_state_from_properties("minecraft:cobblestone", {}, hashed=True).runtime_id
+        landing, _ = self.prepare_ladder(0, -1, height=3, deck_length=3, support=cobblestone)
+        target = (1, landing[1], -5)
+        self.set_block((target[0], target[1] - 1, target[2]), cobblestone)
+        goal = FootGoal(target)
+        plan = self.bot.plan_navigation(goal)
+        self.assertEqual((plan.status, plan.endpoint), ("found", target))
+        self.assertEqual(plan.nodes[:2], ((0, 100, 0), landing))
+        self.assertEqual(self.stream.sent, [])
 
     async def test_ladder_needs_time_and_frame_budget_before_entering(self):
         landing, _ = self.prepare_ladder()
@@ -4274,8 +4288,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(continued[0].client_tick, landing_tick + 7)
         self.assertAlmostEqual(continued[0].pos.x, 4.862, delta=0.01)
 
-    async def check_ladder_climb_after_walking(self, height, *, approach_report=None):
-        landing, _ = self.prepare_ladder(height=height)
+    async def check_ladder_climb_after_walking(self, height, *, approach_report=None, deck_length=5,
+                                               airborne_crest=True):
+        landing, _ = self.prepare_ladder(height=height, deck_length=deck_length)
         goal = FootGoal((5, landing[1], 0))
         self.set_block((-1, 99, 0), self.STONE)
         self.set_position(-.5, .5, on_ground=True)
@@ -4298,7 +4313,10 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 return
             if tick == first_climb + 12:
                 self.correct_position(2.5125, 102.818, .5, on_ground=False, tick=tick - 5, delta=(0, .2, 0))
-                self.correct_position(2.575, landing[1] + 1.938, .5, on_ground=False, tick=tick)
+                if airborne_crest:
+                    self.correct_position(2.575, landing[1] + 1.938, .5, on_ground=False, tick=tick)
+                else:
+                    self.correct_position(2.5125, landing[1] + 1.418, .5, on_ground=False, tick=tick, delta=(0, .2, 0))
             if brake is None and self.up not in frame.input_data:
                 brake = tick
             if brake is not None and ground is None and tick == brake + 1:
@@ -4326,6 +4344,94 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_four_rung_ladder_climbs_after_a_silent_dry_approach(self):
         await self.check_ladder_climb_after_walking(4)
+
+    async def test_three_rung_ladder_climbs_onto_short_deck_and_continues(self):
+        await self.check_ladder_climb_after_walking(3, deck_length=3, airborne_crest=False)
+
+    async def test_ladder_orders_late_ground_correction_against_last_forward_input(self):
+        # Stock three-rung trace, translated to the local fixture and relative input ticks.
+        corrections = {13: (12, 102.0176086), 18: (18, 103.2175903), 24: (24, 104.4175720)}
+        for tick_age, expected in ((0, "reached"), (1, "reached"), (2, "unknown")):
+            with self.subTest(tick_age=tick_age):
+                _, target = self.prepare_ladder(height=3)
+                self.set_position(.5, .5, teleport=True, on_ground=True)
+                self.stream.sent.clear()
+                first = last_forward = neutral = before_neutral = None
+
+                def report():
+                    nonlocal first, last_forward, neutral, before_neutral
+                    frame = self.stream.sent[-1]
+                    tick = int(frame.client_tick)
+                    if frame.move.y > 0 and neutral is None:
+                        last_forward = tick
+                        if first is None:
+                            first = tick
+                    if first is None:
+                        return
+                    if (rung := corrections.get(tick - first)) is not None:
+                        rung_tick, eye_y = rung
+                        self.correct_position(2.5125008, eye_y, .5, on_ground=False, tick=first + rung_tick,
+                                              delta=(0, .2, 0))
+                    if (tick_age == 0 and before_neutral is None and tick > first + 24
+                            and frame.move.y > 0 and frame.pos.x >= 4.0):
+                        before_neutral = tick
+                        self.correct_position(4.1923256, 104.6200104, .5, on_ground=True, tick=tick,
+                                              delta=(.1177211, -.0784, 0))
+                    if neutral is None and not frame.move.y:
+                        neutral = tick
+                        self.assertEqual(last_forward + 1, neutral)
+                        if tick_age:
+                            self.correct_position(4.1923256, 104.6200104, .5, on_ground=True, tick=neutral - tick_age,
+                                                  delta=(.1177211, -.0784, 0))
+
+                self.stream.on_send = report
+                sleep = asyncio.sleep
+
+                async def yield_frame(_delay):
+                    await sleep(0)
+
+                with patch("endpilot.movement.asyncio.sleep", yield_frame):
+                    result = await self.bot.navigate(FootGoal(target))
+                self.assertIsNotNone(neutral)
+                if tick_age == 0:
+                    self.assertEqual(before_neutral, neutral - 1)
+                self.assertEqual(result.status, expected)
+                self.assertEqual(result.stand_position, target if expected == "reached" else None)
+                self.assertFalse(self.stream.sent[-1].move.y)
+
+    async def test_ladder_does_not_accept_a_short_exit_correction_over_the_edge(self):
+        landing, _ = self.prepare_ladder(height=3, deck_length=1)
+        first = None
+        reported = False
+
+        def report():
+            nonlocal first, reported
+            frame = self.stream.sent[-1]
+            tick = int(frame.client_tick)
+            if first is None and frame.move.y > 0:
+                first = tick
+            if first is None:
+                return
+            if tick == first + 8:
+                self.correct_position(2.5125, 102.818, .5, on_ground=False, tick=tick, delta=(0, .2, 0))
+            elif tick == first + 12:
+                self.correct_position(2.575, 104.938, .5, on_ground=False, tick=tick, delta=(.03, .036, 0))
+            elif tick > first + 12 and not frame.move.y and not reported:
+                # The centre is on the deck while the leading part of the feet is over its edge.
+                reported = True
+                self.correct_position(3.85, 104.62, .5, on_ground=True, tick=tick)
+
+        self.stream.on_send = report
+        sleep = asyncio.sleep
+
+        async def yield_frame(_delay):
+            await sleep(0)
+
+        with patch("endpilot.movement.asyncio.sleep", yield_frame):
+            result = await self.bot.navigate(FootGoal(landing), ticks=140, timeout=8)
+        self.assertTrue(reported)
+        self.assertEqual((result.status, result.stand_position), ("unreachable", None))
+        self.assertFalse(self.stream.sent[-1].move.y)
 
     async def test_six_rung_ladder_climbs_after_a_grounded_dry_approach_correction(self):
         await self.check_ladder_climb_after_walking(6, approach_report="correction")
@@ -4491,7 +4597,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         landing, _ = self.prepare_ladder()
         goal = FootGoal(landing)
         rules = NavigationRules(search_radius=7)
-        for case, expected in (("height_only", "unknown"), ("before_release", "unknown"),
+        for case, expected in (("height_only", "unknown"), ("stale_before_release", "unknown"),
                                ("foot_over_edge", "unreachable"), ("back_on_ladder", "unknown"),
                                ("in_backing", "unreachable")):
             with self.subTest(case=case):
@@ -4513,11 +4619,11 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     elif tick == first + 12:
                         self.correct_position(2.575, 105.938, 0.5, on_ground=False, tick=tick,
                                               delta=(0, 0 if case == "height_only" else 0.036, 0))
-                    elif case == "before_release" and tick == first + 22:
-                        self.correct_position(4.36, 105.62, 0.5, on_ground=True, tick=tick)
+                    elif case == "stale_before_release" and tick == first + 22:
+                        self.correct_position(4.36, 105.62, 0.5, on_ground=True, tick=tick - 1)
                     elif brake is None and self.up not in frame.input_data:
                         brake = tick
-                        if case != "before_release":
+                        if case != "stale_before_release":
                             if case in ("back_on_ladder", "in_backing"):
                                 x = 2.5125 if case == "back_on_ladder" else 3.10
                                 self.correct_position(x, 103.62, 0.5, on_ground=False, tick=tick - 1,
@@ -4624,7 +4730,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 x, y, z = pose(0.5, 101.62, 0.5)
                 self.set_position(x, z, y=y, teleport=True, on_ground=True)
                 reverse = self.bot.plan_navigation(FootGoal(top), rules=NavigationRules(search_radius=8))
-                self.assertEqual(reverse.status, "unreachable")
+                self.assertEqual((reverse.status, reverse.nodes), ("found", (landing, top)))
         self.assertEqual(self.stream.sent, [])
 
     async def test_ladder_descent_rejects_missing_clearance_support_and_rung_evidence(self):
@@ -4660,6 +4766,208 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             result = await self.bot.navigate(FootGoal(landing), ticks=ticks, timeout=timeout)
             self.assertEqual((result.status, result.frames), ("budget", 0))
         self.assertEqual(self.stream.sent, [])
+
+    async def check_ladder_descent_step_off(self, face, *, confirm_ground=False, disturbance=None, turn=False,
+                                           across_window=False):
+        at, pose = self.prepare_ladder_descent(face=face, height=3)
+        _, dx, dz, _, _ = self.LADDER_DESCENT_FIXTURES[face]
+        edge_x, _, edge_z = pose(.5, 101.62, 2.0)
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        self.stream.sent.clear()
+        hold = release = floor_proposal = first_step = ground_tick = None
+        handoff = server_pose = None
+        events = []
+        goal = FootGoal(at(int(turn), 100, -1))
+        if turn:
+            self.set_block(at(1, 99, -1), self.STONE)
+        rules = NavigationRules()
+        if across_window:
+            top = at(0, 103, 3)
+            self.set_block(at(0, 102, 5), self.STONE)
+            lamp = vanilla_block_state_from_properties("minecraft:sea_lantern", {}, hashed=True).runtime_id
+            self.set_block(at(0, 99, 1), lamp)
+            x, y, z = pose(.5, 104.62, 5.5)
+            self.set_position(x, z, y=y, teleport=True, on_ground=True)
+            rules = NavigationRules(search_radius=5, vertical_radius=3)
+            plan = self.bot.plan_navigation(goal, rules=rules)
+            self.assertEqual((plan.status, plan.endpoint), ("partial", top))
+
+        def correct(rung, y, *, tick, forward_speed, vertical_speed):
+            self.correct_position(*pose(.5, y, rung), on_ground=False, tick=tick,
+                                  delta=(dx * forward_speed, vertical_speed, dz * forward_speed))
+
+        def report():
+            nonlocal hold, release, floor_proposal, first_step, ground_tick, server_pose
+            frame = self.stream.sent[-1]
+            tick = int(frame.client_tick)
+            if flags.START_SNEAKING in frame.input_data:
+                hold = tick
+            elif hold is not None and tick == hold + 9:
+                correct(2.2624054, 103.9156952, tick=hold + 7, forward_speed=-.0092154, vertical_speed=-.0784)
+            if flags.STOP_SNEAKING in frame.input_data:
+                release = tick
+            if release is None:
+                return
+            if tick == release + 8:
+                correct(2.1928787, 103.1157074, tick=release + 6, forward_speed=.0004606, vertical_speed=-.2744)
+            elif tick == release + 14:
+                correct(2.1950912, 101.9157257, tick=release + 12, forward_speed=.0002616, vertical_speed=-.2744)
+                server_pose = self.movement.position_observation
+            elif tick > release + 14 and floor_proposal is None and abs(frame.pos.y - 101.62) < .001:
+                floor_proposal = tick
+                if disturbance == "ice":
+                    ice = vanilla_block_state_from_properties("minecraft:ice", {}, hashed=True).runtime_id
+                    self.set_block(at(0, 99, 1), ice)
+                elif disturbance == "unknown floor":
+                    self.set_block(at(0, 99, 1), 0xFFFFFFFE, layer=1)
+
+            if floor_proposal is not None and frame.move.y < 0 and first_step is None:
+                first_step = tick
+                if disturbance == "rung":
+                    correct(2.1950912, 101.9157257, tick=tick, forward_speed=0.0, vertical_speed=0.0)
+            forward = (frame.pos.x - edge_x) * dx + (frame.pos.z - edge_z) * dz
+            if confirm_ground and first_step is not None and ground_tick is None and forward < -.05:
+                ground_tick = tick
+                self.correct_position(frame.pos.x, 101.62, frame.pos.z, on_ground=True, tick=tick)
+
+        def on_event(event):
+            nonlocal handoff
+            events.append((event.kind, event.reason, None if event.plan is None else event.plan.nodes))
+            if event.kind != "transition_completed":
+                return
+            frame = self.stream.sent[-1]
+            handoff = int(frame.client_tick)
+            if disturbance == "support":
+                self.set_block(at(0, 99, 1), self.AIR)
+            elif disturbance == "external":
+                b = self.binding
+                self.movement._on_packet(self.stream.protocol.encode(b.SetActorMotionPacket(
+                    runtime_id=1, motion=b.Vec3(x=.2),
+                )))
+            elif disturbance == "correction":
+                correct(2.1950912, 101.9157257, tick=handoff, forward_speed=0.0, vertical_speed=0.0)
+            elif disturbance == "dimension":
+                self.movement._on_packet(self.stream.protocol.encode(self.binding.ChangeDimensionPacket(dimension_id=1)))
+            elif disturbance == "cancel":
+                asyncio.current_task().cancel()
+
+        self.stream.on_send = report
+        sleep = asyncio.sleep
+
+        async def yield_frame(_delay):
+            await sleep(0)
+
+        with patch("endpilot.movement.asyncio.sleep", yield_frame):
+            if disturbance == "cancel":
+                task = asyncio.create_task(self.bot.navigate(goal, on_event=on_event))
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertIsNotNone(handoff)
+                after_handoff = [p for p in self.stream.sent if p.client_tick > handoff]
+                self.assertEqual([(p.move.x, p.move.y) for p in after_handoff], [(0, 0), (0, 0)])
+                self.assert_released()
+                self.assertEqual(events[-1][:2], ("finished", "cancelled"))
+
+                self.stream.on_send = None
+                x, y, z = pose(.5, 101.62, 1.5)
+                self.set_position(x, z, y=y, teleport=True, on_ground=True)
+                restarted = await self.bot.navigate(goal)
+                self.assertEqual((restarted.status, restarted.stand_position), ("reached", goal.position))
+                self.assertGreater(restarted.frames, 0)
+                return
+            result = await self.bot.navigate(goal, rules=rules, on_event=on_event)
+        self.assertIsNotNone(floor_proposal)
+        if disturbance in ("ice", "unknown floor", "rung"):
+            self.assertEqual(first_step is not None, disturbance == "rung")
+            self.assertIsNone(handoff)
+            self.assertEqual((result.status, result.stand_position), ("unknown", None))
+            self.assertFalse(self.stream.sent[-1].move.y)
+            return
+        self.assertLess(floor_proposal, first_step)
+        lower = [p for p in self.stream.sent if release < p.client_tick < first_step]
+        self.assertTrue(all(not p.move.x and not p.move.y and p.pos.y >= 101.62 - .001 for p in lower))
+        self.assertTrue(any(p.pos_delta.y < 0 for p in lower))
+        self.assertIsNotNone(handoff)
+        stepping = [p for p in self.stream.sent if first_step <= p.client_tick <= (ground_tick or handoff)]
+        self.assertTrue(all(-.70 <= (p.pos.x - edge_x) * dx + (p.pos.z - edge_z) * dz <= .50 for p in stepping))
+        self.assertTrue(all(not p.move.x and p.move.y <= 0 and abs(p.pos.y - 101.62) < .001 for p in stepping))
+        expected = ("reached", goal.position) if disturbance is None else ("unknown", None)
+        self.assertEqual((result.status, result.stand_position), expected, (events, self.movement.state))
+        if disturbance not in ("dimension", "correction"):
+            self.assertIs(self.movement.state.on_ground, confirm_ground)
+        if not confirm_ground and disturbance is None:
+            self.assertIs(self.movement.position_observation, server_pose)
+            self.assertLess(max(map(abs, self.movement.state.velocity)), .003)
+        if across_window:
+            plans = [nodes for kind, _, nodes in events if kind == "plan" and nodes]
+            self.assertEqual(plans[0][-1], top)
+            self.assertTrue(any(nodes[:2] == (top, at(0, 100, 0)) for nodes in plans[1:]))
+        if disturbance is not None:
+            self.assertTrue(all(not p.move.x and not p.move.y for p in self.stream.sent if p.client_tick > handoff))
+        self.assertFalse(self.stream.sent[-1].move.y)
+
+    async def test_ladder_descent_step_off_continues_on_confirmed_floor_without_a_ground_packet(self):
+        for face in (2, 4):
+            for confirm_ground in (True, False):
+                with self.subTest(face=face, confirm_ground=confirm_ground):
+                    await self.check_ladder_descent_step_off(face, confirm_ground=confirm_ground, turn=face == 4)
+
+    async def test_ladder_descent_proves_the_runout_in_the_next_window(self):
+        await self.check_ladder_descent_step_off(2, across_window=True)
+
+    async def test_ladder_descent_step_off_rejects_slip_and_invalidates_departed_support(self):
+        for disturbance in ("ice", "unknown floor", "rung", "support", "external", "correction", "dimension"):
+            with self.subTest(disturbance=disturbance):
+                await self.check_ladder_descent_step_off(2, disturbance=disturbance)
+
+    async def test_ladder_descent_callback_cancellation_releases_without_continuing_to_the_goal(self):
+        await self.check_ladder_descent_step_off(4, disturbance="cancel", turn=True)
+
+    async def test_ladder_descent_align_recovers_only_a_fresh_walk_reset_inside_the_top_support(self):
+        cobblestone = vanilla_block_state_from_properties("minecraft:cobblestone", {}, hashed=True).runtime_id
+        for reset_age, expected in ((0, "stopped"), (1, "unknown")):
+            with self.subTest(reset_age=reset_age):
+                self.prepare_ladder_descent(height=3)
+                for x in range(-3, 4):
+                    for z in range(-3, 9):
+                        self.set_block((x, 99, z), cobblestone)
+                for x in range(-1, 2):
+                    for z in range(3, 6):
+                        self.set_block((x, 102, z), cobblestone)
+                self.set_position(1.5, 5.5, y=104.62, teleport=True, on_ground=True)
+                self.stream.sent.clear()
+                last_walk = neutral = stop_action = None
+
+                def report():
+                    nonlocal last_walk, neutral, stop_action
+                    frame = self.stream.sent[-1]
+                    tick = int(frame.client_tick)
+                    if (last_walk is None and frame.rot.y == 0 and frame.move.y > .01
+                            and frame.pos.x < .65 and frame.pos.z > 3.65):
+                        last_walk = tick
+                        self.report_sprint_speed(tick - 1, .13, vanilla=True)
+                    elif last_walk is not None and neutral is None:
+                        self.assertFalse(frame.move.x or frame.move.y)
+                        neutral = tick
+                        self.report_sprint_speed(last_walk - reset_age, .10)
+                    elif neutral is not None and frame.move.y < -.01 and stop_action is None:
+                        stop_action = asyncio.create_task(self.bot.stop_moving())
+
+                sleep = asyncio.sleep
+
+                async def yield_frame(_delay):
+                    await sleep(0)
+
+                self.stream.on_send = report
+                with patch("endpilot.movement.asyncio.sleep", yield_frame):
+                    result = await self.bot.navigate(FootGoal((-1, 100, -1)))
+                if stop_action is not None:
+                    await stop_action
+                self.assertIsNotNone(last_walk)
+                self.assertEqual(neutral, last_walk + 1)
+                self.assertEqual((result.status, result.stand_position), (expected, None))
+                self.assertEqual(stop_action is not None, reset_age == 0)
+                self.assertFalse(self.stream.sent[-1].move.x or self.stream.sent[-1].move.y)
 
     async def test_six_rung_ladder_descent_reserves_lowering_frames_before_entering(self):
         at, _ = self.prepare_ladder_descent(face=4, height=6)

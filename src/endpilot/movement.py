@@ -28,10 +28,10 @@ from .stair_motion import (
 from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, Cell, EntityNearGoal, EntityVisibilityGoal, FootGoal, NavigationEvent, NavigationGoal,
     NavigationEdit, NavigationPassage, NavigationPlan, NavigationResult, NavigationRules, Point,
-    _GoalState, _LADDER_APPROACH, _LADDER_DECK_LENGTH, _LADDER_STRIDE, _STANDING_HEAD_HEIGHT,
+    _GoalState, _LADDER_APPROACH, _LADDER_STRIDE, _STANDING_HEAD_HEIGHT,
     _StandingGraph, _TerrainFrontier,
     _VisibilityBudgetExhausted, _VisibilityScanBudget, _WATER_DECK_LENGTH, _WATER_SHORT_SPAN, _aim_point,
-    _block_face_cells, _is_gap_jump, _is_ladder_climb, _is_lower_slab_lane, _is_stone_ledge_drop,
+    _block_face_cells, _is_gap_jump, _is_lower_slab_lane, _is_stone_ledge_drop,
     _ladder_descent_geometry, _placement_blocked, _require_goal, _resolve_goal, _runout, _water_crossing_span,
 )
 from .passages import _PassageClickUnavailable, _PassageObservation, _PassageState, _passage_hit, _read_passage
@@ -351,18 +351,21 @@ class ForwardInput:
             raise ValueError("forward input requires a finite yaw and a finite nonnegative distance")
 
 
-def _dry_cruise_stance(blocks, cell):
-    x, y, z = cell
-    floor = (x, y - 1, z)
+def _dry_cruise_floor(blocks, floor):
     block = blocks.observed_block(floor)
     state = None if block is None else blocks._vanilla_state(block.runtime_id)
-    feet = blocks.observed_block(cell)
-    cover = None if feet is None else blocks._vanilla_state(feet.runtime_id)
     return (state is not None
             and state.friction == 0.6 and state.unit_cube and not state.unsafe_support and not state.unresolved_overhang
             # Soul Speed can change travel on soul soil despite its ordinary exported friction.
             and state.name != "minecraft:soul_soil"
-            and blocks._stance_air(blocks.observed_block(floor, layer=1)) is True
+            and blocks._stance_air(blocks.observed_block(floor, layer=1)) is True)
+
+
+def _dry_cruise_stance(blocks, cell):
+    x, y, z = cell
+    feet = blocks.observed_block(cell)
+    cover = None if feet is None else blocks._vanilla_state(feet.runtime_id)
+    return (_dry_cruise_floor(blocks, (x, y - 1, z))
             and blocks._flat_stance(cell, allow_vegetation=(
                 cover is not None and cover.name in ("minecraft:fern", "minecraft:short_grass"))) is True)
 
@@ -4422,13 +4425,14 @@ class Movement:
             if (ladder_deck is None or position is None or self._teleport_pending is not None
                     or self._jump_floor_y is not None):
                 return False
-            level, deck, descent, generation = ladder_deck
+            level, deck, descent, generation, validate = ladder_deck
             x, y, z = position
             footprint = _walking_footprint(level, x, z)
             return (self._server_grounding is descent and self.position is descent[2]
                     and self._observed_ground is False and self._pose_generation == generation
                     and abs(y - (level + 1.62)) <= .001 and self._standard_ground_motion(blocks)
-                    and footprint.issubset(deck) and all(map(dry_cruise_stance, footprint)))
+                    and footprint.issubset(deck) and all(map(dry_cruise_stance, footprint))
+                    and (validate is None or validate()))
 
         def walked_flat_to(source, observed, *, mixed_surfaces=False):
             if (observed is None or flat_walk_origin is None or source == plan.nodes[0]
@@ -4612,7 +4616,7 @@ class Movement:
             reset = self._observed_walk_speed_at
             return reset is not None and reset[1] == generation and recovered_sprint[0] < reset[0] < tick
 
-        async def release_sprint(corridor, walk_args, *, mixed_surface=False):
+        async def release_sprint(corridor, walk_args, *, mixed_surface=False, last_walk_tick=None):
             nonlocal recovered_sprint, remaining, release_input, release_ground_step, release_walk_height
             marker = self._observed_sprint_speed_at
             previous_wake = self._navigation_wake
@@ -4646,7 +4650,9 @@ class Movement:
                         await asyncio.sleep(TICK_PERIOD_NS / 1e9)
                         while can_wait():
                             wake.clear()
-                            if (self._observed_walk_speed_at == (tick, marker[1])
+                            reset = self._observed_walk_speed_at
+                            if (reset is not None and reset[1] == marker[1]
+                                    and reset[0] in (tick, last_walk_tick) and reset[0] > marker[0]
                                     and self._standard_ground_motion(blocks)):
                                 return
                             await wake.wait()
@@ -6250,9 +6256,10 @@ class Movement:
             deck_eye = wire_top - math.ldexp(1.0, math.frexp(wire_top)[1] - 24)
             forward_limit = 38 + 5 * (ly - sy)
             entry_tick = self._tick
-            deck = frozenset((lx + i * dx, lz + i * dz) for i in range(_LADDER_DECK_LENGTH))
-            first_tick = brake_tick = rise_tick = crest_tick = None
+            deck = ()
+            first_tick = last_forward_tick = brake_tick = rise_tick = crest_tick = None
             grounded_at = None
+            grounded_tick = None
             fall_sample = fall_velocity = None
             departed = False
             forward_frames = neutral_frames = settled_frames = 0
@@ -6264,7 +6271,7 @@ class Movement:
             def in_lane(position):
                 lateral = position[0] - ladder_x - 0.5 if dz else position[2] - ladder_z - 0.5
                 return (abs(lateral) <= 0.20 and -_LADDER_APPROACH - 0.20 <= progress(position)
-                        <= _LADDER_DECK_LENGTH + 0.5 - _PLAYER_HALF_WIDTH)
+                        <= len(deck) + 0.5 - _PLAYER_HALF_WIDTH)
 
             def over_deck(position):
                 return position is not None and in_lane(position) and progress(position) >= 0.5 + _PLAYER_HALF_WIDTH
@@ -6285,12 +6292,12 @@ class Movement:
                 return height
 
             def forget_ground():
-                nonlocal grounded_at, settled_at, settled_frames
-                grounded_at = settled_at = None
+                nonlocal grounded_at, grounded_tick, settled_at, settled_frames
+                grounded_at = grounded_tick = settled_at = None
                 settled_frames = 0
 
             def observe_climb(tick, on_ground, position, vertical_delta):
-                nonlocal rise_tick, crest_tick, grounded_at, departed
+                nonlocal rise_tick, crest_tick, grounded_at, grounded_tick, departed
                 if first_tick is None or (tick is not None and tick < first_tick):
                     return
                 along = progress(position)
@@ -6314,11 +6321,11 @@ class Movement:
                 if on_ground:
                     if rise_tick is not None and not on_deck(position):
                         departed = True
-                    if (brake_tick is not None and tick >= brake_tick
-                            and crest_tick is not None and tick > crest_tick and on_deck(position)):
+                    if (rise_tick is not None and tick > (crest_tick if crest_tick is not None else rise_tick)
+                            and on_deck(position)):
                         if settled_at is not None and math.dist(position, settled_at) > _LADDER_SETTLE_DISTANCE:
                             forget_ground()
-                        grounded_at = position
+                        grounded_at, grounded_tick = position, tick
                     else:
                         forget_ground()
                 else:
@@ -6342,9 +6349,10 @@ class Movement:
                         return "position_changed"
                     if departed:
                         return abandon("unreachable", "position_changed")
-                    status = stance_failure(graph.edge(source, landing), self._standard_ground_motion(blocks))
+                    status = stance_failure(graph.ladder_edge(source, landing), self._standard_ground_motion(blocks))
                     if status is not None:
                         return abandon(status, "edge_unavailable")
+                    deck = graph.ladder_deck(landing, dx, dz)
                     predicted = self._input_position
                     x, y, z = predicted
                     if first_tick is None:
@@ -6369,8 +6377,11 @@ class Movement:
                     elif not in_travel(predicted):
                         return abandon("unreachable", "position_changed")
 
-                    observed_landing = (grounded_at is not None and self._observed_ground is True
-                                        and on_deck(self.position) and on_deck(predicted))
+                    # The last forward frame's landing may arrive on either side of the first neutral send.
+                    confirmed_deck = (grounded_tick is not None and last_forward_tick is not None
+                                      and grounded_tick >= last_forward_tick and self._observed_ground is True
+                                      and on_deck(self.position) and on_deck(predicted))
+                    observed_landing = brake_tick is not None and confirmed_deck
                     projected_landing = (fall_sample is not None and self._server_grounding is fall_sample
                                          and self.position is fall_sample[2] and self._observed_ground is False
                                          and crest_tick is not None and y == top_eye and over_deck(predicted))
@@ -6381,8 +6392,7 @@ class Movement:
                             if projected_landing:
                                 # Keep the server's correction intact. Only this
                                 # action can walk on the verified collision plane.
-                                cells = tuple((x, ly, z) for x, z in deck)
-                                ladder_deck = (ly, cells, fall_sample, self._pose_generation)
+                                ladder_deck = (ly, deck, fall_sample, self._pose_generation, None)
                                 self._pending_landing = None
                             accepted_level = ly
                             release_input = False
@@ -6395,8 +6405,16 @@ class Movement:
                     if neutral_frames >= _LADDER_NEUTRAL_FRAMES:
                         return abandon("unknown", "edge_unavailable")
 
-                    forward = (brake_tick is None and forward_frames < forward_limit
+                    forward = (brake_tick is None and not confirmed_deck and forward_frames < forward_limit
                                and progress(predicted) < _LADDER_RELEASE_PROGRESS)
+                    if forward and y >= deck_eye:
+                        # Reserve the full footprint after this frame and a neutral coast.
+                        grounded = self._observed_ground is not False
+                        drag = _GROUND_FRICTION if grounded else _AIR_FRICTION
+                        speed = max(0.0, self._velocity[0] * dx + self._velocity[2] * dz)
+                        speed += _manual_acceleration(self._movement_speed, grounded, False)
+                        coast = speed / (1 - drag)
+                        forward = progress(predicted) + coast <= len(deck) + 0.5 - _PLAYER_HALF_WIDTH
                     if forward:
                         self._set_facing(0.0, heading)
                     elif brake_tick is None:
@@ -6417,13 +6435,15 @@ class Movement:
                         walk_height = partial(deck_height, height)
                     # Ordinary forward input uses the corrected horizontal velocity.
                     try:
-                        await send_input(False, move_vector=(0.0, float(forward)), validate_step=check_step,
-                                         walk_height=walk_height,
-                                         landing_target=(ly, deck) if forward_frames == 0 else None)
+                        tick = await send_input(False, move_vector=(0.0, float(forward)), validate_step=check_step,
+                                                walk_height=walk_height,
+                                                landing_target=(ly, frozenset((x, z) for x, _, z in deck))
+                                                if forward_frames == 0 else None)
                     except _StraightWalkUnsafe:
                         return abandon("unreachable", "position_changed")
                     remaining -= 1
                     if forward:
+                        last_forward_tick = tick
                         forward_frames += 1
                         submitted += 1
                         release_input = True
@@ -6439,6 +6459,7 @@ class Movement:
 
         async def descend_ladder(source, landing):
             nonlocal remaining, submitted, release_input, release_sneak, accepted_level, use_ground_velocity
+            nonlocal ladder_deck
             ladder = _ladder_descent_geometry(source, landing)
             sx, sy, sz = source
             ly = landing[1]
@@ -6448,10 +6469,19 @@ class Movement:
             exit_edge = 1 - _LADDER_STRIDE
             top_eye, bottom_eye = sy + 1.62, ly + 1.62
             rung_columns = frozenset({(ladder.rung_x, ladder.rung_z)})
+            rung_cell, apron = ladder.at(0, ly), ladder.at(-1, ly)
+            step_cells = (rung_cell, apron)
             phase, frames = "align", 0
-            hold_tick = lower_tick = None
+            hold_tick = lower_tick = step_tick = None
+            floor_sample = None
             hold_height = first_lowering = last_lowering = None
-            grounded = invalidated = owns_sneak = False
+            last_lowering_tick = None
+            lowering_step = 0.0
+            grounded = invalidated = owns_sneak = step_submitted = False
+
+            def observed_floors(cells):
+                return tuple(blocks.observed_block((x, y - 1, z), layer=layer)
+                             for x, y, z in cells for layer in (0, 1))
 
             def stage(next_phase):
                 nonlocal phase, frames
@@ -6469,8 +6499,76 @@ class Movement:
                 return (abs(lateral) <= 0.18 and 0 <= forward <= 0.65
                         and abs(y - bottom_eye) < 0.04 and _block_column(x, z) in rung_columns)
 
+            def on_step_cells(position):
+                x, y, z = position
+                lateral, forward = ladder.offsets(x, z)
+                # Keep the body on the exposed half of the rung and its adjacent floor.
+                return (abs(y - bottom_eye) < 0.04 and abs(lateral) <= 0.18 and forward <= 0.5
+                        and _walking_footprint(ly, x, z).issubset(step_cells))
+
+            def at_bottom(position):
+                return at_base(position) or (step_tick is not None and on_step_cells(position))
+
+            def check_step_off(origin, proposal, *, driving=False):
+                nonlocal step_tick
+                coast_x = (proposal[0] - origin[0]) / (1 - _AIR_FRICTION)
+                coast_z = (proposal[2] - origin[2]) / (1 - _AIR_FRICTION)
+                coast_end = (origin[0] + coast_x, proposal[1], origin[2] + coast_z)
+                if (not _dry_cruise_floor(blocks, ladder.at(0, ly - 1)) or not dry_cruise_stance(apron)
+                        or not on_step_cells(origin) or not on_step_cells(coast_end)
+                        or not set(_walking_sweep(ly, origin[0], origin[2], coast_x, coast_z)).issubset(step_cells)):
+                    raise _StraightWalkUnsafe
+                if driving and step_tick is None:
+                    step_tick = self._tick
+
+            def floor_sample_is_current():
+                descent, generation, pose_revision, floors = floor_sample
+                return (self._server_grounding is descent and self.position is descent[2]
+                        and self._observed_ground is False and self._pose_generation == generation
+                        and self._prediction_pose_revision == pose_revision and observed_floors(step_cells) == floors)
+
+            def stepped_onto_apron(position):
+                nonlocal ladder_deck
+                descent, generation, pose_revision, _ = floor_sample
+                vx, vy, vz = self._velocity
+                x, y, z = position
+                if (vy or abs(y - bottom_eye) > .001
+                        or any(cell != apron for cell in _walking_sweep(
+                            ly, x, z, vx / (1 - _AIR_FRICTION), vz / (1 - _AIR_FRICTION)))):
+                    return False
+
+                # Continue on the checked apron and the dry flat prefix of this plan.
+                deck = [ladder.at(step, ly) for step in range(-1, -_LADDER_STRIDE, -1)]
+                if not all(map(dry_cruise_stance, deck)):
+                    return False
+                for cell in islice(route, 1, None):
+                    if (cell[1] != ly or graph._ladder_deck_cell(cell) is not True or not dry_cruise_stance(cell)
+                            or sum(abs(a - b) for a, b in zip(cell, deck[-1])) != 1):
+                        break
+                    deck.append(cell)
+                checked_cells = (rung_cell, *deck)
+                checked_floors = observed_floors(checked_cells)
+                revision = blocks._navigation_revision
+                valid = True
+
+                def still_supported():
+                    nonlocal revision, valid
+                    if not dimension_is_current() or self._prediction_pose_revision != pose_revision:
+                        return False
+                    if valid and revision != blocks._navigation_revision:
+                        valid = (observed_floors(checked_cells) == checked_floors
+                                 and all(graph._ladder_deck_cell(cell) is True for cell in deck))
+                        revision = blocks._navigation_revision
+                    return valid
+
+                # This witness belongs to this navigation action. The last raw position and
+                # grounding remain the actual ladder correction until another report arrives.
+                ladder_deck = (ly, deck, descent, generation, still_supported)
+                return True
+
             def observe(tick, on_ground, position, vertical_delta):
                 nonlocal hold_height, first_lowering, last_lowering, grounded, invalidated
+                nonlocal last_lowering_tick, lowering_step
                 if invalidated or hold_tick is None or (tick is not None and tick < hold_tick):
                     return
                 if lower_tick is None or (tick is not None and tick < lower_tick):
@@ -6487,7 +6585,7 @@ class Movement:
                     return
 
                 # Every own position constrains the descent, including reports without a contact bit.
-                on_ladder, at_landing = in_rung(position), at_base(position)
+                on_ladder, at_landing = in_rung(position), at_bottom(position)
                 if not (on_ladder or at_landing) or (on_ground is True and not at_landing):
                     invalidated = True
                     return
@@ -6496,9 +6594,14 @@ class Movement:
                 if tick is None:
                     return
                 if on_ground:
-                    grounded = first_lowering is not None and first_lowering - last_lowering >= 0.45
+                    grounded = (first_lowering is not None and first_lowering - last_lowering >= 0.45
+                                and (at_base(position) or (step_tick is not None and tick >= step_tick)))
                 elif on_ladder:
-                    last_lowering = position[1]
+                    height = position[1]
+                    lowering_step = ((height - last_lowering) / (tick - last_lowering_tick)
+                                     if last_lowering_tick is not None and vertical_delta < 0 and height < last_lowering
+                                     else 0.0)
+                    last_lowering, last_lowering_tick = height, tick
                     if first_lowering is None:
                         first_lowering = last_lowering
 
@@ -6518,8 +6621,18 @@ class Movement:
                     result = interrupted()
                     if result is not None:
                         return result
-                    status = stance_failure(graph.edge(source, landing),
-                                            self._standard_ground_motion(blocks, owns_sneak=owns_sneak))
+                    clear_edge = graph.ladder_edge(source, landing)
+                    if phase == "align" and clear_edge is True and remaining > 0 and recoverable_sprint():
+                        corridor = graph.ladder_deck(source, ladder.dx, ladder.dz)
+                        if not corridor:
+                            return abandon("unknown", "edge_unavailable")
+                        try:
+                            # The previous walking input can clear the stock boost before this neutral is processed.
+                            await release_sprint(corridor, {}, last_walk_tick=self._tick - 1)
+                        except _StraightWalkUnsafe:
+                            return abandon("unknown", "edge_unavailable")
+                        continue
+                    status = stance_failure(clear_edge, self._standard_ground_motion(blocks, owns_sneak=owns_sneak))
                     if status is not None:
                         return abandon(status, "edge_unavailable")
                     if invalidated:
@@ -6559,10 +6672,16 @@ class Movement:
                         lower_tick = self._tick
                         stage("lower")
                     if phase == "lower" and grounded:
-                        if not self._observed_ground or not at_base(self.position) or not at_base(predicted):
+                        if not self._observed_ground or not at_bottom(self.position) or not at_bottom(predicted):
                             return abandon("unknown", "edge_unavailable")
                         self._observe_travel_position = None
                         stage("exit")
+                    if phase == "lower" and floor_sample is not None:
+                        if not floor_sample_is_current():
+                            return abandon("unknown", "position_changed")
+                        if step_submitted and stepped_onto_apron(predicted):
+                            accepted_level = ly
+                            return None
                     if phase in ("exit", "settle"):
                         if (self._observed_ground is not True or not self._at_standing_height(ly)
                                 or abs(lateral) > 0.18 or not exit_edge + 0.30 <= forward <= 0.65):
@@ -6587,12 +6706,54 @@ class Movement:
                         self._sneaking = phase == "hold"
                         owns_sneak = True
                     self._set_facing(0.0, heading)
+                    step_off = (phase == "lower" and floor_sample is not None and (step_tick is not None or (
+                        lowering_step < 0 and first_lowering - last_lowering >= 0.45
+                        and self._observed_ground is False and in_rung(self.position)
+                        and abs(y - bottom_eye) <= .001 and on_step_cells(predicted)
+                    )))
+                    if step_off:
+                        directions = (0.0, -0.65)
                     moving = max(map(abs, directions)) > 0.01
                     release_input |= moving
-                    await send_input(
-                        False, move_vector=directions, sneak_changed=sneak_changed,
-                        landing_target=(ly, rung_columns) if phase == "approach" and frames == 0 else None,
-                    )
+                    walk_height = validate = None
+                    floor_candidate = None
+                    if step_off:
+                        validate = partial(check_step_off, driving=True)
+                    elif (phase == "lower" and self._observed_ground is False and lowering_step < 0
+                            and bottom_eye < y < bottom_eye + 1 and in_rung(predicted)):
+                        # Keep the observed descent moving through the last rung without projecting an exit.
+                        next_height = max(bottom_eye, y + lowering_step)
+                        walk_height = lambda x, z: next_height
+                        descent = self._server_grounding
+                        if (next_height == bottom_eye and descent is not None and descent[0] == last_lowering_tick
+                                and self.position is descent[2]
+                                and self._position_sequence != self._external_motion_position_sequence):
+                            floor_candidate = (descent, self._pose_generation, self._prediction_pose_revision,
+                                               observed_floors(step_cells))
+
+                        def validate(_origin, proposal):
+                            if not (in_rung(proposal) or at_base(proposal)):
+                                raise _StraightWalkUnsafe
+
+                    try:
+                        await send_input(
+                            False, move_vector=directions, sneak_changed=sneak_changed, walk_height=walk_height,
+                            validate_step=validate,
+                            landing_target=(ly, rung_columns) if phase == "approach" and frames == 0 else None,
+                        )
+                        if step_off:
+                            step_submitted = True
+                        elif floor_candidate is not None and abs(self._input_position[1] - bottom_eye) <= .001:
+                            floor_sample = floor_candidate
+                    except _StraightWalkUnsafe:
+                        if not step_off:
+                            return abandon("unknown", "position_changed")
+                        try:
+                            # The next drive frame or its coast would leave the checked apron.
+                            await send_input(False, move_vector=(0.0, 0.0), validate_step=check_step_off)
+                        except _StraightWalkUnsafe:
+                            return abandon("unknown", "position_changed")
+                        moving = False
                     if sneak_changed and phase == "lower":
                         owns_sneak = False
                     remaining -= 1
@@ -8138,7 +8299,7 @@ class Movement:
                         )
                         stopped_here = reached_cell(route[0], x, z)
                         ladder_top = False
-                        if len(route) > 1 and route[0] == current:
+                        if len(route) > 1 and route[0] == current and graph.ladder_edge(current, route[1]) is True:
                             ladder = _ladder_descent_geometry(current, route[1])
                             if ladder is not None:
                                 lateral, forward = ladder.offsets(x, z)
@@ -8222,7 +8383,9 @@ class Movement:
                                 return result
                             continue
 
-                        if is_stair_ascent(anchor, route[0]):
+                        if graph.ladder_edge(anchor, route[0]) is True:
+                            transition = climb_ladder if route[0][1] > anchor[1] else descend_ladder
+                        elif is_stair_ascent(anchor, route[0]):
                             transition = cross_stair
                         elif is_stair_ascent(route[0], anchor):
                             transition = descend_stair
@@ -8232,10 +8395,6 @@ class Movement:
                             transition = cross_gap
                         elif _is_stone_ledge_drop(anchor, route[0]):
                             transition = descend_stone_ledge
-                        elif _is_ladder_climb(anchor, route[0]):
-                            transition = climb_ladder
-                        elif _ladder_descent_geometry(anchor, route[0]) is not None:
-                            transition = descend_ladder
                         elif _water_crossing_span(anchor, route[0]) is not None:
                             transition = cross_water
                         elif _is_lower_slab_lane(anchor, route[0]):
@@ -8282,6 +8441,8 @@ class Movement:
                                     ascent_grounding = grounding
                                 if emit_event is not None:
                                     emit_event(NavigationEvent("transition_completed", original_goal, plan=active_plan))
+                                    # A synchronous observer may cancel before the next input can suspend.
+                                    await asyncio.sleep(0)
                                 if transition is cross_tread:
                                     for _ in range(len(treads) - 1):
                                         route.popleft()

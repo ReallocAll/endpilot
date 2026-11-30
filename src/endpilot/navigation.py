@@ -37,8 +37,6 @@ _HORIZONTAL_FACES = {offset: face for face, offset in FACE_OFFSETS.items() if of
 _STONE_DROP_HEIGHTS = (2, 3)
 _LADDER_APPROACH = 2
 _LADDER_STRIDE = _LADDER_APPROACH + 1
-_LADDER_DECK_LENGTH = 5
-_LADDER_HEIGHTS = range(4, 7)
 _LOWER_SLAB_STRIDES = (4, 3, 5)
 _WATER_SHORT_SPAN = 6
 _WATER_SPANS = (_WATER_SHORT_SPAN, 7, 8)
@@ -801,8 +799,7 @@ def _water_crossing_span(source: Cell, landing: Cell) -> int | None:
 
 def _is_ladder_climb(source: Cell, landing: Cell) -> bool:
     dx, dz = landing[0] - source[0], landing[2] - source[2]
-    height = landing[1] - source[1]
-    return height in _LADDER_HEIGHTS and (abs(dx), abs(dz)) in ((_LADDER_STRIDE, 0), (0, _LADDER_STRIDE))
+    return landing[1] > source[1] and (abs(dx), abs(dz)) in ((_LADDER_STRIDE, 0), (0, _LADDER_STRIDE))
 
 
 @dataclass(frozen=True, slots=True)
@@ -824,7 +821,7 @@ class _LadderDescent:
 
 def _ladder_descent_geometry(source: Cell, landing: Cell) -> _LadderDescent | None:
     dx, dz = source[0] - landing[0], source[2] - landing[2]
-    if (source[1] - landing[1] not in _LADDER_HEIGHTS
+    if (source[1] <= landing[1]
             or (abs(dx), abs(dz)) not in ((_LADDER_STRIDE, 0), (0, _LADDER_STRIDE))):
         return None
     dx, dz = dx // _LADDER_STRIDE, dz // _LADDER_STRIDE
@@ -944,6 +941,9 @@ class _StandingGraph:
         self.allow_gap = allow_gap
         self.allow_stone_ledge_drop = allow_stone_ledge_drop
         self.allow_ladder = allow_ladder
+        dimension = blocks.dimension_bounds if allow_ladder else None
+        self._ladder_min_y = self._min_y if dimension is None else max(self._min_y, dimension.min_y)
+        self._ladder_max_y = self._max_y if dimension is None else min(self._max_y, dimension.max_y_exclusive - 1)
         self.allow_short_descent = allow_short_descent
         self.allow_door = allow_door
         self.allow_water = allow_water
@@ -1050,12 +1050,17 @@ class _StandingGraph:
              tread_origin: Point | None = None) -> bool | None:
         if not self._min_y <= destination[1] <= self._max_y or (bounded and not self._in_horizontal_bounds(destination)):
             return False
+        ladder = self.ladder_edge(source, destination, bounded=bounded)
+        if ladder is True:
+            return True
         if is_stair_ascent(source, destination):
-            return stair_edge(self.blocks, source, destination, allow_path_door=(
+            stairs = stair_edge(self.blocks, source, destination, allow_path_door=(
                 self.allow_door and self.grass_path_walking is not None and self.grass_path_walking()
             )) if self.allow_gap and self.allow_vertical else False
+            return None if stairs is False and ladder is None else stairs
         if is_stair_ascent(destination, source):
-            return stair_edge(self.blocks, destination, source) if self.allow_gap and self.allow_vertical else False
+            stairs = stair_edge(self.blocks, destination, source) if self.allow_gap and self.allow_vertical else False
+            return None if stairs is False and ladder is None else stairs
         if self.is_door(source) or self.is_door(destination):
             if source[1] != destination[1] or abs(source[0] - destination[0]) + abs(source[2] - destination[2]) != 1:
                 return False
@@ -1108,7 +1113,7 @@ class _StandingGraph:
             return False
         if destination[1] > source[1]:
             if _is_ladder_climb(source, destination):
-                return self._ladder_climb(source, destination) if self.allow_ladder else False
+                return ladder
             if self.ascent_jump_boost == 0:
                 return destination[1] - source[1] == 1 and self.blocks._ascent_step(source, destination)
             if (self.ascent_jump_boost is None or destination[1] - source[1] != 1
@@ -1117,8 +1122,8 @@ class _StandingGraph:
             speed = _JUMP_TAKEOFF_SPEED + _JUMP_BOOST_PER_LEVEL * self.ascent_jump_boost
             frames = self.blocks._boosted_ascent_frames(source, destination, speed, start=ascent_start)
             return None if frames is None else bool(frames)
-        if self.allow_ladder and (ladder := _ladder_descent_geometry(source, destination)) is not None:
-            return self._ladder_descent(ladder, source[1], destination[1])
+        if _ladder_descent_geometry(source, destination) is not None:
+            return ladder
         buffer = _runout(source, destination)
         buffer_in_bounds = not bounded or self.in_bounds(buffer)
         if not buffer_in_bounds and not self.allow_short_descent:
@@ -1153,6 +1158,44 @@ class _StandingGraph:
             return False
         return True if clearance is True and all(required) else None
 
+    def ladder_edge(self, source: Cell, destination: Cell, *, bounded: bool = True) -> bool | None:
+        if not self.allow_ladder or not self.allow_vertical:
+            return False
+        if _is_ladder_climb(source, destination):
+            return self._ladder_climb(source, destination)
+        if (descent := _ladder_descent_geometry(source, destination)) is not None:
+            return self._ladder_descent(descent, source[1], destination[1], bounded=bounded)
+        return False
+
+    def _ladder_backing(self, cell: Cell) -> bool | None:
+        support = self.blocks._stance_support(cell)
+        dry = self.blocks._stance_air(self.blocks.observed_block(cell, layer=1))
+        if support is True and not self.blocks._has_full_collision(cell):
+            return False
+        return False if False in (support, dry) else True if support and dry else None
+
+    def _ladder_moves(self, source: Cell, dx: int, dz: int, up: Fraction, down: Fraction):
+        if not self.allow_ladder or not self.allow_vertical:
+            return
+        x, y, z = source
+        for direction, rx, rz, fx, fz, levels, cost in (
+            (1, x + _LADDER_APPROACH * dx, z + _LADDER_APPROACH * dz, -dx, -dz,
+             range(y, self._ladder_max_y), up),
+            (-1, x + dx, z + dz, dx, dz, range(y - 1, self._ladder_min_y - 1, -1), down),
+        ):
+            facing = _HORIZONTAL_FACES[fx, 0, fz]
+            for height, rung_y in enumerate(levels, 1):
+                if self.blocks._ladder_rung((rx, rung_y, rz), facing) is False:
+                    break
+                if self._ladder_backing((rx - fx, rung_y, rz - fz)) is False:
+                    break
+                neighbor = (x + _LADDER_STRIDE * dx, y + direction * height, z + _LADDER_STRIDE * dz)
+                if (is_stair_ascent(source, neighbor) or is_stair_ascent(neighbor, source)) and (
+                    self.ladder_edge(source, neighbor, bounded=False) is not True
+                ):
+                    continue  # The regular stair candidate also carries an unknown ladder edge.
+                yield direction * height, _LADDER_STRIDE, height * cost
+
     def _ladder_column(self, rung: Cell, dx: int, dz: int, top: int) -> bool | None:
         x, bottom, z = rung
         facing = _HORIZONTAL_FACES[-dx, 0, -dz]
@@ -1161,10 +1204,25 @@ class _StandingGraph:
             return False
         required = [first]
         required.extend(self.blocks._ladder_rung((x, y, z), facing) for y in range(bottom + 1, top))
-        required.extend(self.blocks._ordinary_stone_support((x + dx, y, z + dz)) for y in range(bottom, top))
+        required.extend(self._ladder_backing((x + dx, y, z + dz)) for y in range(bottom, top))
         if False in required:
             return False
         return True if all(required) else None
+
+    def _ladder_deck_cell(self, cell: Cell) -> bool | None:
+        x, y, z = cell
+        required = [self._ladder_backing((x, y - 1, z))]
+        required.extend(self.blocks._stance_clearance((x, height, z)) for height in range(y, y + 3))
+        return False if False in required else True if all(required) else None
+
+    def ladder_deck(self, landing: Cell, dx: int, dz: int) -> tuple[Cell, ...]:
+        cells = []
+        x, y, z = landing
+        while self.in_bounds((x, y, z)) and self._ladder_deck_cell((x, y, z)) is True:
+            cells.append((x, y, z))
+            x += dx
+            z += dz
+        return tuple(cells)
 
     def _ladder_climb(self, source: Cell, landing: Cell) -> bool | None:
         sx, sy, sz = source
@@ -1174,35 +1232,30 @@ class _StandingGraph:
         def at(step, y):
             return sx + step * dx, y, sz + step * dz
 
-        if not self.in_bounds(at(_LADDER_APPROACH + _LADDER_DECK_LENGTH, ty)):
-            return False
         column = self._ladder_column(at(_LADDER_APPROACH, sy), dx, dz, ty)
         if column is False:
             return False
-        required = [column, self.blocks._ordinary_stone_support(at(0, sy - 1)),
-                    self.blocks._ordinary_stone_support(at(1, sy - 1)),
-                    self.blocks._ordinary_stone_support(at(_LADDER_APPROACH, sy - 1)),
+        required = [column, self._ladder_deck_cell(landing), self._ladder_backing(at(0, sy - 1)),
+                    self._ladder_backing(at(1, sy - 1)), self._ladder_backing(at(_LADDER_APPROACH, sy - 1)),
                     self.blocks._stance_clearance(source), self.blocks._stance_clearance(at(0, sy + 1))]
         required.extend(self.blocks._stance_clearance(at(1, y)) for y in range(sy, ty + 3))
-        for step in range(_LADDER_APPROACH, _LADDER_APPROACH + _LADDER_DECK_LENGTH + 1):
-            if step > _LADDER_APPROACH:
-                required.append(self.blocks._ordinary_stone_support(at(step, ty - 1)))
-            required.extend(self.blocks._stance_clearance(at(step, y)) for y in range(ty, ty + 3))
+        required.extend(self.blocks._stance_clearance(at(_LADDER_APPROACH, y)) for y in range(ty, ty + 3))
         if False in required:
             return False
         return True if all(required) else None
 
-    def _ladder_descent(self, ladder: _LadderDescent, top: int, bottom: int) -> bool | None:
+    def _ladder_descent(self, ladder: _LadderDescent, top: int, bottom: int, *, bounded: bool) -> bool | None:
         at = ladder.at
-        if not self.in_bounds(at(-_LADDER_STRIDE, bottom)):
+        # A handoff recenters on the launch and still needs room for the bottom runout.
+        if (bounded or self.rules.search_radius <= _LADDER_STRIDE) and not self.in_bounds(at(-_LADDER_STRIDE, bottom)):
             return False
         column = self._ladder_column(at(0, bottom), ladder.dx, ladder.dz, top)
         if column is False:
             return False
-        # The top launch overlaps the stone behind the lip. The bottom exit
+        # The top launch overlaps the backing behind the lip. The bottom exit
         # crosses two clear columns in front of the backed ladder.
-        required = [column, self.blocks._ordinary_stone_support(at(2, top - 1))]
-        required.extend(self.blocks._ordinary_stone_support(at(step, bottom - 1))
+        required = [column, self._ladder_backing(at(2, top - 1))]
+        required.extend(self._ladder_backing(at(step, bottom - 1))
                         for step in range(-_LADDER_STRIDE, 1))
         required.extend(self.blocks._stance_clearance(at(step, y))
                         for step in (0, 1, 2) for y in range(top, top + 3))
@@ -1261,6 +1314,10 @@ class _StandingGraph:
         if self.uses_tread(source, destination):
             return False
         x, y, z = destination
+        descent = _ladder_descent_geometry(source, destination)
+        if (descent is not None and not self.in_bounds(descent.at(-_LADDER_STRIDE, y))
+                and self.ladder_edge(source, destination, bounded=False) is not False):
+            return True
         if _water_crossing_span(source, destination) is not None:
             extra = _WATER_DECK_LENGTH - 1
         elif _is_stone_ledge_drop(source, destination):
@@ -1574,9 +1631,6 @@ class _StandingGraph:
             steps.extend((0, span, span * walk) for span in _LOWER_SLAB_STRIDES)
         if self.allow_stone_ledge_drop:
             steps.extend((-height, 1, height * down) for height in _STONE_DROP_HEIGHTS)
-        if self.allow_ladder:
-            steps.extend((height, _LADDER_STRIDE, height * up) for height in _LADDER_HEIGHTS)
-            steps.extend((-height, _LADDER_STRIDE, height * down) for height in _LADDER_HEIGHTS)
         if self.allow_gap and self.allow_vertical:
             steps.append((1, 2, max(2 * walk, walk + up)))
             steps.append((2, 3, max(3 * walk, walk + 2 * up)))
@@ -1642,6 +1696,14 @@ class _StandingGraph:
             # cheapest cost per block is a lower bound even for longer moves
             # and custom costs; ignoring elevation cannot overestimate.
             cost_per_block = min(cost / stride for _, stride, cost in moves) if goal_xz is not None else 0
+            if self.allow_ladder:
+                cost_per_block = min(cost_per_block, up / _LADDER_STRIDE, down / _LADDER_STRIDE)
+            moves_per_direction = len(moves) + max(0, self._ladder_max_y - self._ladder_min_y)
+
+            def neighbor_moves(graph, cell, dx, dz, entering):
+                if entering:
+                    return ((0, 1, 2 * walk),) if dx and dz else entry_steps
+                return (*moves, *graph._ladder_moves(cell, dx, dz, up, down))
 
             def lower_bound(cell):
                 if goal_xz is None:
@@ -1715,13 +1777,7 @@ class _StandingGraph:
                 can_handoff = (distance is not None and cell not in window_origins
                                and distance < min(proof_start_distance, proof_metric(origin)))
                 for i, (dx, dz) in enumerate(_ENTRY_STEPS if entering else _HORIZONTAL_STEPS):
-                    if not entering:
-                        strides = moves
-                    elif dx and dz:
-                        strides = ((0, 1, 2 * walk),)
-                    else:
-                        strides = entry_steps
-                    for j, (dy, stride, cost) in enumerate(strides):
+                    for j, (dy, stride, cost) in enumerate(neighbor_moves(graph, cell, dx, dz, entering)):
                         neighbor = (x + stride * dx, y + dy, z + stride * dz)
                         if dy == 1 and (cell, neighbor) in used_ascents:
                             continue
@@ -1732,7 +1788,7 @@ class _StandingGraph:
                         can_open = not entering and neighbor in passage_positions
                         can_take_exit = can_handoff and graph._window_clips_edge(cell, neighbor, dx, dz)
                         old_rank = ranks.get(next_state)
-                        move = i * len(moves) + j
+                        move = i * moves_per_direction + j
                         if not (can_edit_step or can_take_exit or can_open) and old_rank is not None and candidate > old_rank.cost:
                             continue
                         next_rank = _RouteRank(candidate, rank, move, rank.openings)
@@ -1835,10 +1891,10 @@ class _StandingGraph:
                 first = state == initial
                 entering = entry_edge is not None and first
                 for dx, dz in _ENTRY_STEPS if entering else _HORIZONTAL_STEPS:
-                    for dy, stride, _ in (entry_steps[:1] if dx and dz else entry_steps) if entering else moves:
+                    for dy, stride, _ in neighbor_moves(graph, cell, dx, dz, entering):
                         neighbor = (x + dx * stride, y + dy, z + dz * stride)
                         if (dy == 1 and (cell, neighbor) in used_ascents
-                                or not self._window_clips_edge(cell, neighbor, dx, dz)
+                                or not graph._window_clips_edge(cell, neighbor, dx, dz)
                                 or walk_edge(graph, cell, neighbor, first=first) is not False):
                             continue
                         exit_edge = walk_edge(graph, cell, neighbor, first=first, bounded=False)
