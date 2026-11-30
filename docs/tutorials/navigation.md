@@ -45,6 +45,13 @@ tp Knight 7.5 220 8.5
 from the bot's eye to a supported aim point. Use the returned execution
 match to submit the click at the observed face and block-local point. Arm
 the window waiter before clicking so it can see the server's response.
+`use_item_on()` returns once the click has been sent. The window confirms
+that the server opened the furnace.
+
+The script previews the route using the cached terrain, then calls
+`navigate()` even if the preview is `unknown`. When a route needs a section
+the server has announced, navigation can request it and search again once
+its blocks are observed.
 
 ```python
 import argparse
@@ -64,15 +71,11 @@ async def run(stop: bool) -> None:
             input, "Prepare the furnace and teleport the bot, then press Enter. ",
         )
         await bot.wait_for_position_sync()
-        await bot.request_sub_chunk(TARGET)
-        await bot.wait_for_column_coverage((0, 0), range(13, 14))
 
         goal = BlockInteractionGoal(TARGET, max_distance=5.0)
         rules = NavigationRules(search_radius=3, vertical_radius=0)
         plan = bot.plan_navigation(goal, rules=rules)
         print("Plan:", plan.status, plan.nodes, plan.cost, plan.expanded)
-        if plan.status != "found":
-            return
 
         if stop:
             async with asyncio.TaskGroup() as tasks:
@@ -117,10 +120,10 @@ if __name__ == "__main__":
     asyncio.run(run(parser.parse_args().stop))
 ```
 
-The plan prints `found` and a route starting at feet block `(7, 220, 8)`.
-The bot moves out from behind the obstacle and reports `reached`. The aim
-identifies the furnace, and the server's window contents report
-`Furnace output: 4`. The window confirms that the click opened the furnace.
+With the terrain cached, the preview prints `found` and a route starting
+at feet block `(7, 220, 8)`. The bot moves out from behind the obstacle
+and reports `reached`. The aim identifies the furnace, and the server's
+window contents report `Furnace output: 4`.
 
 ## Navigate to place a block
 
@@ -158,14 +161,16 @@ Both edit limits default to zero. Set `max_digs` and `max_placements` to the
 maximum number of each edit the navigation call may make. `dig_blocks`
 authorizes exact block names. The bot still needs a usable tool and a reachable
 mining face. `support_block` selects a stable full block from inventory to fill
-an observed air gap using a reachable supporting face. The planner uses edits
-only when they form a complete route to the original goal within the current
-search window. This example permits one stone break and one cobblestone
-placement.
+an observed air gap using a reachable supporting face. Navigation requires
+a complete observed route to the original goal under the proposed edits.
+The execution search can prove this route across windows. The preview in
+this example stays in one window and permits one stone break and one
+cobblestone placement.
 
 On the same disposable world, run these commands with the bot connected.
 The low ceiling and walls confine it to the corridor. The tool and support
-start in the main inventory where the bot can observe and equip them.
+start in the main inventory where the bot can observe and equip them. The
+example requests the corridor's section before the read-only preview.
 
 ```text
 fill 0 219 1 9 222 3 minecraft:stone
@@ -218,8 +223,40 @@ known permission denial, the result is `rejected` with `reason` set to
 A server rejection of a move or swap used to equip an edit returns
 `rejected` with a reason such as `inventory_move:ERROR` or
 `inventory_swap:ERROR`. An incomplete or missing receipt leaves the outcome
-`unknown`. The reason is `None`
-for outcomes without an explicit rejection.
+`unknown`.
+
+## Walk through an authorized door or fence gate
+
+`NavigationRules.open_passages` defaults to an empty tuple. To authorize
+an opening, list the lower half of an ordinary wooden door or the cell of
+a fence gate in the starting dimension. The bot can walk through an
+already-open passage when it has verified clearance without clicking it.
+
+Select an observed empty hotbar slot before starting. Use the door and
+destination coordinates from your route.
+
+```python
+from endpilot import FootGoal, NavigationRules
+
+rules = NavigationRules(open_passages=((8, 220, 5),))
+result = await bot.navigate(FootGoal((10, 220, 5)), rules=rules)
+print(result.status, result.stand_position, result.reason)
+```
+
+A preview lists conditional openings in `plan.passages`. Each entry gives
+the opening stance, passage position and observed runtime IDs. Before a
+click, navigation rechecks its stance, reach, empty hand and clearance.
+An explicit denial of the server's door permission returns `rejected`
+with `reason="passage_permission"`.
+
+Navigation tries to restore a passage it opened while the expected open
+state is still observed and the doorway is clear. If someone else changes
+the passage during the action, navigation leaves that state alone. If
+the bot reaches its goal but cannot confirm full restoration, the result
+can be `unknown` with `stand_position` set to the reached feet block.
+For example, `reason="passage_closed_orientation_changed"` records a gate
+that closed facing a different direction. The `passage` events record
+opening, crossing and restoration separately.
 
 ## Stop a route
 
@@ -241,8 +278,9 @@ navigation task also interrupts the route and propagates
 
 Pass `on_plan` to see the route this navigation call adopts and any replacement
 routes it adopts as the window advances or observations change. The synchronous
-callback runs before the first movement frame for each route and receives an immutable
-`NavigationPlan`. For example, keep the snapshots to inspect after the call.
+callback receives an immutable `NavigationPlan` at adoption, before movement
+continues on that route. For example, keep the snapshots to inspect after
+the call.
 
 ```python
 plans = []
@@ -272,14 +310,17 @@ for event in events:
         print(event.plan.status, event.adopted, event.plan.expanded)
     elif event.kind == "invalidated":
         print(event.reason, event.plan.endpoint)
+    elif event.kind == "passage":
+        print(event.passage.position, event.passage_phase)
 ```
 
 | Event | When it runs |
 | --- | --- |
 | `started` | After argument validation, before waiting for the movement lock. |
-| `plan` | When an execution search returns a `plan`, including unsuccessful searches. `adopted` tells whether the search produced a route eligible for `on_plan`. This event comes before `on_plan` and the first input for that route. |
+| `plan` | When an execution search returns a `plan`, including unsuccessful searches. `adopted` tells whether the search produced a route eligible for `on_plan`. For an adopted route, this event comes before `on_plan` and before movement continues on that route. |
 | `invalidated` | When the action abandons an adopted `plan`. `reason` is `position_changed`, `stance_unavailable`, `edge_unavailable`, `goal_unmatched`, or `dimension_changed`. A dimension reload can invalidate a route even when the dimension ID stays the same. |
 | `transition_completed` | When the action completes a special edge in the adopted `plan`, such as a confirmed ascent or descent, before planning from the observed landing. |
+| `passage` | Records an authorized passage action in `passage`. The `passage_phase` is `opened`, `passed`, `restored`, `open_unknown`, `restore_unknown`, or `external_change`. |
 | `finished` | Once after the action exits and releases any movement lock it acquired. `result` is the exact object returned, including for `stopped` and `budget`. An action that raises delivers `reason="cancelled"` or `reason="error"` and propagates the exception. |
 
 The synchronous observer runs on the event loop. The event loop's exception
@@ -290,15 +331,22 @@ the observer before completion counts toward `timeout`.
 
 | Goal | What it matches |
 | --- | --- |
-| `FootGoal((x, y, z))` | One exact feet block. |
+| `FootGoal((x, y, z))` | A supported stance at the center of the specified feet block. The feet stand at the surface height, which can be fractional on a stair tread or slab. |
 | `XZGoal((x, z))`, `NearXZGoal((x, z), radius)`, `YGoal(y)` | A feet column, a horizontal radius around a column, or a feet block height. |
-| `NearGoal((x, y, z), radius)` | A three-dimensional distance from the bottom center of the candidate feet block to a world point. |
+| `NearGoal((x, y, z), radius)` | An inclusive three-dimensional radius around a world point. The search measures from the candidate feet point. |
 | `BlockFaceGoal(position)` | A stance at a horizontal face of an observed block on the same level. Pass the resulting position and face to `open_container()` when approaching an ordinary chest. |
 | `BlockInteractionGoal(position, max_distance=5.0)` | A clear ray to one of the sampled aim points on a supported block outline. The match includes `click_pos` for `use_item_on()`. |
 | `BlockPlacementGoal(destination, max_distance=5.0)` | A clear ray to a supported face adjoining the observed air destination. The match includes `position`, `face`, and `click_pos` for `place_block()`. |
 | `EntityNearGoal(entity.entity_id, radius)` | A stance near an observed remote player or ordinary villager in the current session, identified by its unique ID. A target that leaves view becomes unknown. |
 | `EntityVisibilityGoal(entity.entity_id, aim_offset=(0, 1.4, 0), max_distance=2.2)` | A stance with a clear block ray from the standing eye to a chosen point relative to an observed remote player or ordinary villager. |
 | `AnyGoal((goal_a, goal_b))`, `AllGoal((goal_a, goal_b))` | An endpoint satisfying any or all children. Matching block faces follow the child order. |
+
+For an ordinary level stance, the candidate feet point is the bottom
+center of the feet block. Stair treads use their confirmed standing height.
+At a supported edge or on a tread, an already-satisfied `NearGoal` can
+match the actual settled feet position. Use `FootGoal` when the bot needs
+a supported center and `NearGoal` when a distance from a world point is
+what matters.
 
 `EntityVisibilityGoal` adds the world-axis `(x, y, z)` offset to the target's
 latest verified feet position. The ray starts 1.52 blocks above the standing
@@ -372,31 +420,41 @@ target feet, or a dimension change can yield `unknown`. Use
 
 ## Read the result
 
-`plan_navigation()` sends no packets. It returns an immutable snapshot of
-cached observations. A `found` or `partial` plan includes the start and endpoint
+`plan_navigation()` searches one window of cached observations and sends
+no packets. A `found` or `partial` plan includes the start and endpoint
 in `nodes`, the total cost as a `Fraction`, and the number of cells expanded.
-A `found` plan satisfies the goal and includes any matching faces in `matches`.
-A `partial` plan follows an observed route to a waypoint that makes progress
-toward the goal and has an observed exit clipped by the horizontal window.
-The route requires no block edits. Both `matches` and `edits` are empty.
+A `found` plan ends at a stance that satisfies the goal once its conditional
+actions succeed. It includes any matching faces in `matches`. A `partial`
+plan describes an observed prefix toward the goal. Its `matches` and
+`edits` are empty. It can still list authorized openings in `passages`.
 
-`navigate()` settles at that waypoint and searches again with the horizontal
-window centered there. It reports `reached` after the actual stance satisfies
-the original goal. The configured `vertical_radius` remains relative to the
-initial feet height. `navigate_to()` and `approach_block()` retain their
-initial search bounds.
+`navigate()` can follow a verified prefix toward missing terrain and request
+the sections it needs when the server makes them available. It searches again
+using the new observations. It can also continue into a neighboring search
+window through a confirmed exit. On eligible dry, level routes, it can keep
+walking across the window boundary after checking the next route, the swept
+footprint and the stopping path. Other handoffs can require a stop before
+the next window. The horizontal radius stays the same as the window moves,
+and `vertical_radius` stays relative to the initial feet height. A result of
+`reached` means the arrival stance satisfies the original goal.
+`navigate_to()` and `approach_block()` retain their initial search bounds.
 
-If the current window yields neither a full route nor a partial waypoint,
-`navigate()` can search across confirmed exits using authorized digs and
-available supports. Each new window must advance toward the original goal
-and use the same horizontal radius and vertical bounds. Execution requires
-a complete observed route to the original goal under the proposed edits.
-The reported `found` plan includes the full route. Navigation stops at
-the first edit stance and rechecks the route if the observations or pose
-change. After the edit is confirmed, navigation searches for the original
-goal again. It can continue through an exit from the proof if current
-observations still support the complete remaining route.
-`plan_navigation()` searches a single window.
+If the current window provides neither a complete route nor an adopted
+prefix, an execution search with available edit resources can prove a
+complete route using authorized digs or placements across confirmed exits.
+Each exit stance must improve the search's measure of progress toward the
+original goal, and the crossing must fit the recentered window. Individual
+steps can move away from the goal. A `found` proof includes the complete
+route. Before an edit in a later window, navigation can first adopt just
+the observed prefix to the next window and check the exit again there.
+
+Navigation stops at the edit stance and checks the current pose, terrain,
+goal, resources and placement clearance before submitting the edit.
+If the proof needs to be updated, the edit must still be the first edit
+on a complete route. The bot resumes only after observing the edit's
+result and searches toward the original goal with the remaining budgets.
+It can continue through an exit from the proof while current observations
+support a complete remaining route.
 
 Both planning and execution can return `unknown` when missing observations
 could affect the route, `range_limited` when an observed exit exceeds the
@@ -404,8 +462,9 @@ window and no new closer waypoint is available, or `unreachable` when the
 search rules out a route under these constraints. Detours that need to move
 farther from the goal across an entire window can end with `range_limited`.
 For interaction and placement goals, the search uses the supported sampled
-aim points. Request missing terrain with `request_sub_chunk()` and wait for
-the observations before planning again.
+aim points. To load observations for a read-only preview yourself, request
+the section with `request_sub_chunk()` and wait for its coverage before
+planning again.
 
 Execution also replans as the terrain or goal changes. All searches within
 an action use the remaining search, frame, and time budgets. `budget`
@@ -414,9 +473,17 @@ waits and braking before a replan. Terminal input release can take additional
 frames within `timeout`. The result's `frames` counts completed moving sends
 and `expanded` counts all search work for the action.
 
-The standing route uses observed support and clearance. It supports ordinary
-walking, one-block height changes, and specific observed layouts for
-one-block gaps, platform drops, and ladders.
+The standing route uses observed support and clearance. At an edge, the
+bot's actual footprint can overlap support from a neighboring block.
+Navigation checks the support at the current feet height and the space
+around the body, then checks a path from that pose to a supported stance.
+
+Navigation can walk over connected stair treads and supported slab
+landings. It checks the swept footprint as the surface height changes and
+uses the actual standing height at the landing. Thin snow with an empty
+collision shape can be traversed above dry support when the remaining
+clearance is observed. One-block gaps and platform drops still have their
+own support and landing checks.
 
 `plan_navigation()` can route across a one-block gap with observed stone
 support on both banks and observed jump clearance. `navigate()` can continue
@@ -440,15 +507,10 @@ the descent and grounded landing, then settles before walking on. It returns
 `budget` before stepping off if the remaining frames or time fall below the
 minimum for the drop.
 
-Ladder ascents support four to six rungs in all four horizontal directions
-in the observed stone-backed layout.
-An ascent needs a verified five-block dry stone deck beyond the top rung, with
-enough clearance and search range for the approach and deck. Ladder descents
-support four to six rungs in the observed stone-backed layout.
-Set `vertical_radius` high enough to include the landing. A six-rung descent
-uses `NavigationRules(vertical_radius=6)` and requires 154 ticks and 7.7 seconds
-remaining when the bot reaches the descent. Include the preceding and following
-walks when setting `ticks` and `timeout`.
+Ladder routes need observed rungs with dry, full-block backing, room to
+reach the ladder, and clear, dry support where the bot steps off. Set
+`vertical_radius` high enough to include the landing. Allow time and frames
+for the climb or descent as well as the walks on either side.
 
 Use `NavigationRules(allow_sprinting=True)` to let `Bot.navigate()` sprint on
 verified straight stretches of dry, full-height ground in ordinary Survival.
@@ -457,6 +519,12 @@ all supported goal types. It walks when its observed food level is six or
 less, when the level is unknown, or when the route needs a slower approach.
 It releases sprint before the end of the straight stretch, then walks into the
 next turn or settles at the target.
+
+On verified dry, level ground, the bot can also keep walking at the
+effective movement speed reported by the server when it agrees with the
+observed Speed effect and base walk speed. Support, clearance and the
+stopping path are checked as the route or terrain changes.
+
 On protocol 2225, ordinary same-level walking can pass through observed vanilla
 `minecraft:dandelion`, `minecraft:short_grass`, and `minecraft:wildflowers`
 in the primary feet layer.
@@ -478,19 +546,16 @@ On a seam between carpet and grass path, the highest support under the feet
 determines the walking height. The route needs observed clearance in both block
 layers. Block interaction still uses an ordinary full-height stance and checks
 the ray from the actual eye position after settling.
-A grounded bot can also walk from a dry grass path up one straight, dry stair
-into an already-open doorway on the upper floor. Both door halves and the
-floor must be observed, and the bot's full swept footprint must clear the
-hinged panel. Open the door before calling navigation for this ascent.
-Elevation changes require landing evidence before continuing. A ladder ascent
-can settle an observed short fall onto a verified dry stone deck, then continue
-on that deck. A ladder descent waits for a grounded server correction at the
-ladder foot before stepping off. Use `reached` and the final match to choose a
-click, then observe the server effect separately.
+For a stair route through an open doorway, navigation checks both door
+halves, the floor and the bot's swept footprint against the hinged panel.
+Elevation changes require landing evidence before continuing. Use
+`reached` and the final match to choose a click, then observe the server
+effect separately.
 
 With standard Survival movement, navigation can cross a straight lane of
-two to four contiguous dry bottom slabs of smooth stone or stone brick. Both
-same-level banks need observed dry, full-height stone or grass blocks.
+two to four contiguous dry bottom slabs of smooth stone, stone brick, or
+deepslate brick. Both same-level banks need observed dry, full-height stone
+or grass blocks.
 Both clearance levels must have observed air in the main and extra block layers.
 The crossing is one edge between integer-height standing cells. Its cost is
 the configured walking cost times the number of horizontal steps between the
