@@ -1257,6 +1257,13 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_released()
 
     async def test_wide_corner_only_releases_for_a_fresh_sprint_boost(self):
+        await self.assert_wide_corner_only_releases_for_a_fresh_sprint_boost(lowered=False)
+
+    async def test_lowered_grass_path_corner_only_releases_for_a_fresh_sprint_boost(self):
+        await self.assert_wide_corner_only_releases_for_a_fresh_sprint_boost(lowered=True)
+
+    async def assert_wide_corner_only_releases_for_a_fresh_sprint_boost(self, *, lowered):
+        floor = 0x73C709FB if lowered else self.STONE
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
         path = {(x, 0) for x in range(5)} | {(4, z) for z in range(1, 4)}
@@ -1265,7 +1272,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             for z in range(-1, 5):
                 for y in (99, 100, 101):
                     solid = y == 99 or (x, z) not in path | outer
-                    self.set_block((x, y, z), self.STONE if solid else self.AIR)
+                    self.set_block((x, y, z), floor if y == 99 and (x, z) in path | outer else self.STONE if solid else self.AIR)
                     self.set_block((x, y, z), self.AIR, layer=1)
         b = self.binding
         sprint = b.AttributeModifier(
@@ -1284,9 +1291,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         rules = NavigationRules(7, 0)
         for mode in ("reset", "persistent", "unmarked", "stale", "blocked", "missing"):
             with self.subTest(mode=mode):
-                self.set_block((4, 99, 0), self.STONE)
+                self.set_block((4, 99, 0), floor)
                 self.set_block((4, 99, 0), self.AIR, layer=1)
-                self.set_position(.5, .5, on_ground=True, teleport=True)
+                self.set_position(.5, .5, y=101.62 - (1 / 16 if lowered else 0), on_ground=True, teleport=True)
                 self.stream.sent.clear()
                 started = None
                 releases = []

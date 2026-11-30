@@ -3540,7 +3540,11 @@ class Movement:
         def wide_corner(anchor, route):
             if (not cruise_waypoints or not use_ground_velocity or not calibrated
                     or not cruise_has_footing(anchor[1]) or not self._standard_ground_motion(blocks)
-                    or len(route) < 2 or not self._at_standing_height(anchor[1], tolerance=.001)):
+                    or len(route) < 2):
+                return None
+            eye_y = self._input_position[1]
+            if not (self._at_standing_height(anchor[1], tolerance=.001)
+                    or lowered_path_plane(anchor[1], eye_y)):
                 return None
             pivot, exit_cell = route[0], route[1]
             ax, ay, az = (b - a for a, b in zip(anchor, pivot))
@@ -3553,7 +3557,7 @@ class Movement:
             outer = (pivot[0] + ax, pivot[1], pivot[2] + az)
             outer_exit = (exit_cell[0] + ax, exit_cell[1], exit_cell[2] + az)
             cells = (pivot, anchor, exit_cell, outer, outer_exit)
-            if all(graph.in_bounds(cell) and dry_cruise_stance(cell) for cell in cells):
+            if all(graph.in_bounds(cell) and cruise_stance(anchor[1], eye_y)(cell) for cell in cells):
                 return cells
             return None
 
@@ -3608,6 +3612,24 @@ class Movement:
                     cell = (x, y, z)
                     if cell not in corridor or not stance(cell):
                         raise _StraightWalkUnsafe
+
+        def recoverable_sprint():
+            marker = self._observed_sprint_speed_at
+            return (not sprint_neutral_sent and marker is not None
+                    and marker[1] == self._pose_generation and 0 < self._tick - marker[0] <= 2
+                    and math.isclose(self._movement_speed, .13, abs_tol=1e-6))
+
+        async def release_sprint(corridor, walk_args):
+            nonlocal sprint_neutral_sent, remaining, release_input
+            await send_input(False, move_vector=(0., 0.), **walk_args,
+                             validate_step=lambda a, b: check_cruise_step(a, b, corridor, neutral_sprint=True))
+            sprint_neutral_sent = True
+            remaining -= 1
+            release_input = True
+            await asyncio.sleep(.05)
+            # Give the server the same bounded interval to remove the real boost.
+            if self._observed_sprint_speed_at is not None:
+                await asyncio.sleep(.05)
 
         def walk_leg(source, destination):
             if source == destination and graph.is_door(source):
@@ -5186,6 +5208,19 @@ class Movement:
                             standing = self._at_standing_height(current_y + 1 / 16, tolerance=.001)
                         else:
                             standing = self._walking_height(blocks, current, grass_path_walking)
+                        # A recognized stock sprint burst can arrive during a lowered turn and
+                        # temporarily fail the walking-height guard despite matching the support.
+                        if (not standing and route and corner_corridor is not None
+                                and current in corner_corridor and current_y == accepted_level
+                                and graph.in_bounds(current) and lowered_path_plane(current_y, y)
+                                and self._observed_ground is True and self._teleport_pending is None
+                                and remaining > 0 and recoverable_sprint()
+                                and blocks._dry_grass_path_stance(current) is True):
+                            try:
+                                await release_sprint(corner_corridor, {})
+                            except _StraightWalkUnsafe:
+                                return abandon("unknown", "edge_unavailable")
+                            continue
                         if not standing or not graph.in_bounds(current):
                             return abandon("unreachable", "position_changed")
                         if self._teleport_pending is not None or resuming:
@@ -5455,25 +5490,12 @@ class Movement:
                                 validate = lambda a, b: check_cruise_step(a, b, corridor)
                             # A server-side sprint burst can outlive local sprint state.
                             # Give it one geometry-checked release, never a boosted drive.
-                            known_sprint = self._observed_sprint_speed_at
-                            if (corridor is not None
-                                    and not door_entry and not door_exit and not sprint_neutral_sent
-                                    and known_sprint is not None and known_sprint[1] == self._pose_generation
-                                    and 0 < self._tick - known_sprint[0] <= 2
-                                    and math.isclose(self._movement_speed, .13, abs_tol=1e-6)):
+                            if (corridor is not None and not door_entry and not door_exit
+                                    and recoverable_sprint()):
                                 try:
-                                    await send_input(False, move_vector=(0., 0.), **walk_args,
-                                        validate_step=lambda a, b: check_cruise_step(
-                                            a, b, corridor, neutral_sprint=True))
+                                    await release_sprint(corridor, walk_args)
                                 except _StraightWalkUnsafe:
                                     return abandon("unknown", "edge_unavailable")
-                                sprint_neutral_sent = True
-                                remaining -= 1
-                                release_input = True
-                                await asyncio.sleep(.05)
-                                # One more receive interval, without another input, for the server's reset.
-                                if self._observed_sprint_speed_at is not None:
-                                    await asyncio.sleep(.05)
                                 continue
                             try:
                                 await send_input(False, move_vector=directions, **walk_args, validate_step=validate)
