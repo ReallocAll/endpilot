@@ -602,6 +602,86 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 await task
         self.assertEqual([bool(f.move.x or f.move.y) for f in self.stream.sent], [True, False, False])
 
+    async def test_grass_path_stair_timeout_bounds_a_blocked_neutral_send(self):
+        rules = NavigationRules(4, 1)
+        for block_release in (False, True):
+            with self.subTest(block_release=block_release):
+                _, _, _, _, goal = self.prepare_grass_path_door_stair()
+                self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "found")
+                attempts = []
+                self.stream.sent.clear()
+                send = self.stream.send
+
+                async def stall(packet):
+                    moving = bool(packet.move.x or packet.move.y)
+                    attempts.append(moving)
+                    if moving or block_release:
+                        await asyncio.Future()
+                    await send(packet)
+
+                with patch.object(self.stream, "send", stall):
+                    task = asyncio.create_task(self.bot.navigate(goal, rules=rules, timeout=.08))
+                    try:
+                        done, _ = await asyncio.wait((task,), timeout=.30)
+                        self.assertIn(task, done)
+                        result = task.result()
+                    finally:
+                        if not task.done():
+                            task.cancel()
+                            with self.assertRaises(asyncio.CancelledError):
+                                await task
+                self.assertEqual((result.status, result.frames), ("budget", 0))
+                self.assertEqual(result.reason, "input_release_unconfirmed" if block_release else None)
+                self.assertEqual(attempts, [True, False] if block_release else [True, False, False])
+                self.assertEqual(len(self.stream.sent), 0 if block_release else 2)
+                self.assertFalse(self.movement._action_lock.locked())
+
+    async def test_grass_path_stair_landing_accepts_only_current_in_flight_ground(self):
+        rules = NavigationRules(4, 1)
+        self.addCleanup(self.stream.subscribe_raw(self.movement._on_packet))
+        for feedback in ("current_move", "current_correction", "stale_tick", "replaced_move", "replaced_correction"):
+            with self.subTest(feedback=feedback):
+                self.stream.on_send = None
+                _, _, lower, _, goal = self.prepare_grass_path_door_stair()
+                self.set_position(185.5, 121.49471282958984, y=62.9375 + 1.62, teleport=True, on_ground=True)
+                await self.movement._send_input(False)
+                self.stream.sent.clear()
+                triggered = False
+
+                def on_send():
+                    nonlocal triggered
+                    frame = self.stream.sent[-1]
+                    if triggered or abs(frame.pos.x - (lower[0] + .5)) >= .05 or abs(frame.pos.y - 65.62) >= .005:
+                        return
+                    triggered = True
+                    b = self.binding
+                    if feedback.endswith("_correction"):
+                        packet = b.CorrectPlayerMovePredictionPacket(
+                            pos=frame.pos, pos_delta=b.Vec3(), on_ground=True, tick=frame.client_tick,
+                        )
+                    else:
+                        packet = b.MovePlayerPacket(
+                            player_id=1, pos=frame.pos, rot=frame.rot, y_head_rot=frame.y_head_rot,
+                            riding_id=0, on_ground=True, reset_position=0,
+                            tick=frame.client_tick - (feedback == "stale_tick"),
+                        )
+                    self.stream.observe(self.stream.protocol.encode(packet))
+                    if feedback.startswith("replaced"):
+                        newer = b.ServerPlayerPostMovePositionPacket(pos=frame.pos)
+                        self.stream.observe(self.stream.protocol.encode(newer))
+
+                self.stream.on_send = on_send
+                events = []
+                result = await self.bot.navigate(goal, rules=rules, on_event=lambda event: events.append(event.kind))
+                self.assertTrue(triggered)
+                if feedback.startswith("current"):
+                    self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                    self.assertIn("transition_completed", events)
+                else:
+                    self.assertEqual(result.status, "unknown")
+                    self.assertNotIn("transition_completed", events)
+                    self.assertTrue(all(f.pos.x >= lower[0] for f in self.stream.sent))
+
     async def test_oak_stair_turn_checks_bank_when_no_new_pose_arrives(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True

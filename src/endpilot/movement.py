@@ -3486,6 +3486,7 @@ class Movement:
         release_input = False
         release_sneak = False
         release_walk_height = None
+        stair_release_unconfirmed = False
         release_ground_corridor = None
         ladder_deck = None
         water_runout = None
@@ -3571,6 +3572,8 @@ class Movement:
             return False
 
         def outcome(status, cell=None, matches=(), *, reason=None):
+            if reason is None and stair_release_unconfirmed:
+                reason = "input_release_unconfirmed"
             return NavigationResult(status, submitted, expanded, cell, matches, reason)
 
         def invalidate(reason, *, preserve_cruise=False):
@@ -5292,7 +5295,7 @@ class Movement:
             return abandon("unknown", "edge_unavailable")
 
         async def cross_stair(source, landing):
-            nonlocal accepted_level, remaining, submitted, release_input
+            nonlocal accepted_level, remaining, submitted, release_input, stair_release_unconfirmed
             tx, ty, tz = landing[0] + .5, landing[1] + 1.62, landing[2] + .5
             x, y, z = self._input_position
             door = graph.is_door(landing)
@@ -5335,12 +5338,14 @@ class Movement:
                 move_ground = None
                 silent_ascent = False
                 tick = int(packet.tick)
-                if (bank_tick is not None and tick > 0 and bank_tick <= tick < self._tick
-                        and tick > self._last_correction_tick and packet.on_ground
+                if (0 < tick < self._tick and tick > self._last_correction_tick and packet.on_ground
                         and int(packet.reset_position) == 0 and not packet.riding_id):
                     pos = (float(packet.pos.x), float(packet.pos.y), float(packet.pos.z))
-                    if math.dist(pos, (tx, ty, tz)) < .1:
-                        move_ground = pos
+                    observation = self.position_observation
+                    if (observation is not None and observation.source == "MovePlayer"
+                            and observation.position == pos and math.dist(pos, (tx, ty, tz)) < .1):
+                        # The send reserves this tick before the transport can deliver feedback.
+                        move_ground = tick, observation
 
             class UnsafeStep(Exception):
                 pass
@@ -5376,6 +5381,26 @@ class Movement:
                 walk_height(x, z)
 
             validate = check_coast if door else None
+            released = False
+
+            async def release_stair_input():
+                nonlocal remaining, released
+                # Terminal neutral input is allowed after the frame budget.
+                for _ in range(2):
+                    if not can_release_input() or (not door and expired()):
+                        break
+                    try:
+                        if door and (edge_status() is not True or not self._standard_ground_motion(blocks)):
+                            raise UnsafeStep
+                        await self._send_input(False, move_vector=(0., 0.), walk_height=walk_height,
+                                               validate_step=validate)
+                    except UnsafeStep:
+                        # Release keys without projecting travel into unverified geometry.
+                        await self._send_input(False)
+                    released = True
+                    remaining -= 1
+
+            failure = None
             unsubscribe = self.packets.subscribe_raw(track_ground)
             try:
                 while True:
@@ -5393,8 +5418,10 @@ class Movement:
                                 walk_height(x, z)
                             except UnsafeStep as error:
                                 return abandon(str(error), "position_changed")
-                        observed_landing = (move_ground is not None and move_ground == self.position
+                        observed_landing = (move_ground is not None and move_ground[0] >= bank_tick
+                                            and move_ground[1] is self.position_observation
                                             or grounded is not None and grounded[0] >= bank_tick and grounded[1]
+                                            and (not door or self.position is grounded[2])
                                             and math.dist(grounded[2], (tx, ty, tz)) < .1)
                         # A full-width bank can support a settled, uninterrupted ascent
                         # even when the server sends no new pose acknowledgement.
@@ -5429,7 +5456,7 @@ class Movement:
                                                 validate_step=validate)
                     except UnsafeStep as error:
                         return abandon(str(error), "edge_unavailable")
-                    except asyncio.CancelledError:
+                    except (Exception, asyncio.CancelledError):
                         moved |= door and self._tick != frame_tick and directions != (0., 0.)
                         raise
                     remaining -= 1
@@ -5440,23 +5467,30 @@ class Movement:
                             and abs(self._input_position[1] - ty) < .005):
                         bank_tick = tick
                     await asyncio.sleep(.05)
+            except (Exception, asyncio.CancelledError) as error:
+                failure = error
+                raise
             finally:
                 unsubscribe()
                 release_input = False
                 if moved:
-                    # Like ordinary navigation, allow terminal neutral releases after its frame budget.
-                    for _ in range(2):
-                        if not can_release_input() or (not door and expired()):
-                            break
+                    if not door:
+                        await release_stair_input()
+                    else:
+                        # Like sign cleanup, an interrupted action can send on a ready writer.
+                        cleanup = asyncio.timeout(0) if failure is not None else asyncio.timeout_at(deadline)
                         try:
-                            if door and (edge_status() is not True or not self._standard_ground_motion(blocks)):
-                                raise UnsafeStep
-                            await self._send_input(False, move_vector=(0., 0.), walk_height=walk_height,
-                                                   validate_step=validate)
-                        except UnsafeStep:
-                            # Release keys without projecting travel into unverified geometry.
-                            await self._send_input(False)
-                        remaining -= 1
+                            async with cleanup:
+                                await release_stair_input()
+                        except (Exception, asyncio.CancelledError) as error:
+                            if failure is not None:
+                                failure.add_note(f"navigation stair input release failed: {error!r}")
+                            elif not (isinstance(error, TimeoutError) and cleanup.expired()):
+                                if not released:
+                                    error.add_note("navigation stair input release was not confirmed")
+                                raise
+                        finally:
+                            stair_release_unconfirmed = not released
 
         async def cross_lower_slab_lane(source, landing, *, continuation=None):
             nonlocal remaining, submitted, release_input, use_ground_velocity
@@ -6121,6 +6155,8 @@ class Movement:
                             if isinstance(result, str):
                                 invalidate(result)
                             elif result is not None:
+                                if stair_release_unconfirmed and result.reason is None:
+                                    return replace(result, reason="input_release_unconfirmed")
                                 return result
                             elif active_plan is not None:
                                 if emit_event is not None:
