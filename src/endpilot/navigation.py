@@ -868,7 +868,7 @@ class _StandingGraph:
         return (abs(cell[0] - self.origin[0]) <= self.rules.search_radius
                 and abs(cell[2] - self.origin[2]) <= self.rules.search_radius)
 
-    def _window_metric(self, goal: _GoalState) -> Callable[[Cell], int | Fraction] | None:
+    def _window_metric(self, goal: _GoalState, *, start: Cell | None = None) -> Callable[[Cell], int | Fraction] | None:
         low, high = (self._min_y, self._max_y) if self.allow_vertical else (self.origin[1], self.origin[1])
         if not goal.permits_height(low, high):
             return None
@@ -882,11 +882,17 @@ class _StandingGraph:
             if outline == _UNIT_BOX and self.blocks._stance_clearance(cell) is False:
                 return None
         if goal.children:
-            metrics = tuple(metric for child in goal.children if (metric := self._window_metric(child)) is not None)
+            metrics = tuple(metric for child in goal.children
+                            if (metric := self._window_metric(child, start=start)) is not None)
             if not metrics:
                 return None
-            combine = sum if isinstance(goal.goal, AllGoal) else min
-            return lambda cell: combine(metric(cell) for metric in metrics)
+            if isinstance(goal.goal, AllGoal):
+                return lambda cell: sum(metric(cell) for metric in metrics)
+            # Each alternative must improve on its own best reference distance.
+            origin = self.origin
+            alternatives = tuple((metric, metric(origin) if start is None else min(metric(origin), metric(start)))
+                                 for metric in metrics)
+            return lambda cell: min(metric(cell) - baseline for metric, baseline in alternatives)
         return goal.progress_distance if goal.progress_distance(self.origin) is not None else None
 
     def edge(self, source: Cell, destination: Cell, *, check_descent_source: bool = True,
@@ -1276,7 +1282,7 @@ class _StandingGraph:
         if can_edit:
             searches.append((False, self.allow_water, True))
         searches.append((True, self.allow_water, can_edit))
-        distance_to_goal = None
+        origin_distance = distance_to_goal = None
         partial = None
         clipped = unresolved_exit = foot_unmatched = False
         confirmed = frozenset()
@@ -1381,9 +1387,12 @@ class _StandingGraph:
                 continue
             if expired is not None and expired():
                 return NavigationPlan(*args, "budget", expanded=expanded)
-            distance_to_goal = distance_to_goal or self._window_metric(goal)
             if distance_to_goal is None:
+                origin_distance = self._window_metric(goal)
+                distance_to_goal = origin_distance if start == self.origin else self._window_metric(goal, start=start)
+            if distance_to_goal is None or origin_distance is None:
                 continue
+            origin_limit = origin_distance(self.origin)
             progress_limit = min(distance_to_goal(self.origin), distance_to_goal(start))
             # A bounded search may stop at an otherwise usable edge. Check its
             # observed geometry without adding the edge to the route.
@@ -1410,11 +1419,12 @@ class _StandingGraph:
                             continue
                         if optimistic or exit_edge is None:
                             if self.rules.search_radius > 0:
-                                unresolved_exit |= ((not optimistic and dy == 0 and stride == 1)
-                                                    or distance_to_goal(neighbor) < progress_limit)
+                                unresolved_exit |= not optimistic or distance_to_goal(neighbor) < progress_limit
                         else:
                             clipped = True
-                            if distance < progress_limit and cell not in window_origins:
+                            # Mid-window replans must also pass the origin-only execution recheck.
+                            if (distance < progress_limit and cell not in window_origins
+                                    and (start == self.origin or origin_distance(cell) < origin_limit)):
                                 candidate = (distance, rank.cost, cell)
                                 if best is None or candidate < best:
                                     best = candidate

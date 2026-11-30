@@ -8329,6 +8329,45 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                             for frame in self.stream.sent))
         self.assert_released()
 
+    async def test_navigation_rolls_toward_a_reachable_alternative_past_a_nearer_blocked_one(self):
+        self.prepare_window_corridor({(x, 0) for x in range(13)})
+        rules = NavigationRules(search_radius=2, vertical_radius=0)
+        far = XZGoal((12, 0))
+        either = AnyGoal((XZGoal((0, 1)), far))
+        for goal in (far, either, AllGoal((either, YGoal(100)))):
+            with self.subTest(goal=goal):
+                self.set_position(0.5, 0.5)
+                self.stream.sent.clear()
+                plan = self.bot.plan_navigation(goal, rules=rules)
+                plans = []
+                result = await self.bot.navigate(goal, rules=rules, on_plan=plans.append)
+                self.assertEqual((plan.status, plan.endpoint, result.status, result.stand_position),
+                                 ("partial", (2, 100, 0), "reached", (12, 100, 0)))
+                self.assertEqual(plans[0], plan)
+                self.assertEqual(plans[-1].status, "found")
+                self.assert_released()
+
+        self.set_position(0.5, 0.5)
+        self.stream.sent.clear()
+        impossible = AllGoal((either, YGoal(101)))
+        self.assertEqual(self.bot.plan_navigation(impossible, rules=rules).status, "unreachable")
+        result = await self.bot.navigate(impossible, rules=rules)
+        self.assertEqual((result.status, result.frames, self.stream.sent), ("unreachable", 0, []))
+
+    async def test_navigation_distinguishes_unknown_clear_clipped_and_blocked_side_ascents(self):
+        goal = XZGoal((6, 0))
+        rules = NavigationRules(search_radius=1, vertical_radius=1)
+        headroom = (0, 102, 2)
+        self.prepare_multilevel((0, 100, 2), ((0, 99, 0), (0, 99, 1)), 4, unknown=(headroom,))
+        for observed, expected in ((None, "unknown"), (self.AIR, "range_limited"), (self.STONE, "unreachable")):
+            with self.subTest(observed=observed):
+                if observed is not None:
+                    self.set_block(headroom, observed)
+                plan = self.bot.plan_navigation(goal, rules=rules)
+                result = await self.bot.navigate(goal, rules=rules)
+                self.assertEqual((plan.status, result.status, result.frames, self.stream.sent),
+                                 (expected, expected, 0, []))
+
     async def test_navigation_keeps_range_unknown_dead_end_and_search_budget_distinct(self):
         goal = FootGoal((11, 100, 0))
         corridor = {(x, 0) for x in range(9)} | {(11, 0)}
