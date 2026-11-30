@@ -453,7 +453,8 @@ The four block ray queries (`raycast_block`, `raycast_block_towards`,
 doors on a verified vanilla protocol 2225 palette. The supported materials
 are oak, acacia, bamboo, birch, cherry, crimson, dark oak, jungle, mangrove,
 pale oak, poplar, spruce, and warped. Both same-material halves must be
-observed in the current dimension with matching facing. The panel uses the
+observed in the current dimension. The halves must face the same way, except
+for oak pairs with observed air in both secondary layers. The panel uses the
 lower half's facing and open state and the upper half's hinge. An unresolved
 pair yields `unknown` if the ray enters the door's cell.
 

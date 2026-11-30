@@ -519,7 +519,86 @@ class BlockRaycastTests(unittest.IsolatedAsyncioTestCase):
                                         self.assertEqual((hit.status, hit.position, hit.face),
                                                          ("hit", door if expected == "D" else backdrop, face))
 
-    async def test_oak_door_requires_a_current_matching_pair_on_a_verified_palette(self):
+    async def test_mixed_oak_door_matches_stock_rays_on_both_halves(self):
+        # Stock BDS 1.26.66.1, stock-mixed-04: north lower and south upper with hinge 1.
+        # The upper open bit stays clear when the lower one changes.
+        lower, upper = (8, 220, 8), (8, 221, 8)
+        closed_rays = (
+            ((5.5, 8.5), (10., 8.5), (8, 8), 4, (.817500114440918, .5)),
+            ((8.09375, 5.5), (8.09375, 10.), (8, 10), 2, (.09375, 0.)),
+        )
+        open_rays = (
+            ((5.5, 8.5), (10., 8.5), (10, 8), 4, (0., .5)),
+            ((5.5, 8.09375), (10., 8.09375), (8, 8), 4, (0., .09375)),
+            ((8.5, 9.5), (8.5, 7.), (8, 8), 3, (.5, .18249988555908203)),
+        )
+        for hashed, closed, opened, top, stone in (
+            (True, 1424728638, 1649868947, 4138541774, 2150698529),
+            (False, 7402, 7406, 7424, 17896),
+        ):
+            self.blocks.hashed_runtime_ids = hashed
+            self.air_section((0, 13, 0))
+            self.update(upper, top)
+            for _, y, _ in (lower, upper):
+                self.update((10, y, 8), stone)
+                self.update((8, y, 10), stone)
+            for state, rays in ((closed, closed_rays), (opened, open_rays), (closed, closed_rays)):
+                self.update(lower, state)
+                for _, y, _ in (lower, upper):
+                    eye_y = y + .5200042724609375
+                    for (eye_x, eye_z), (aim_x, aim_z), (x, z), face, (local_x, local_z) in rays:
+                        with self.subTest(hashed=hashed, state=state, y=y, eye=(eye_x, eye_z)):
+                            self.move((eye_x, eye_y, eye_z))
+                            aim = (aim_x, eye_y, aim_z)
+                            await self.bot.look_at(aim)
+                            for hit in (self.bot.raycast_block(), self.bot.raycast_block_towards(aim)):
+                                self.assertEqual((hit.status, hit.position, hit.face), ("hit", (x, y, z), face))
+                                for actual, expected in zip(hit.click_pos, (local_x, eye_y - y, local_z), strict=True):
+                                    self.assertAlmostEqual(actual, expected, places=6)
+
+    async def test_mixed_oak_door_is_selectable_from_the_recorded_empty_hand_stance(self):
+        # Territory door-01/001.jsonl, rejoin inspection and first center probe.
+        lower, upper = (183, 64, 121), (183, 65, 121)
+        self.air_near(lower)
+        self.update(lower, 1424728638)
+        self.update(upper, 4138541774)
+        for cell in ((183, 64, 120), (183, 64, 122), (183, 65, 120), (183, 65, 122), (183, 66, 121)):
+            self.update(cell, 1051498658)  # White terracotta at the door frame.
+        self.move((185.5, 64.55751037597656, 121.49471282958984))
+        hit = self.bot.raycast_block_towards((183.5, 64.5, 121.5), max_distance=3.25)
+        self.assertEqual((hit.status, hit.position, hit.face), ("hit", lower, 5))
+        # The ray travels three quarters of the way to the aim point before reaching the east face.
+        self.assertEqual(hit.click_pos, (1., .5143775939941406, .49867820739746094))
+
+    async def test_mixed_oak_door_requires_observed_empty_secondary_layers(self):
+        lower, upper = (-13, 220, -9), (-13, 221, -9)
+        for cell in product(range(-16, -11), range(219, 223), range(-10, -7)):
+            self.update(cell, HASHED_AIR_RUNTIME_ID)
+        self.update(lower, 1424728638)
+        self.update(upper, 4138541774)
+
+        def cast(cell):
+            x, y, z = cell
+            self.move((x - 1.5, y + .5, z + .5))
+            return self.bot.raycast_block_towards((x + .5, y + .5, z + .5))
+
+        for cell in (lower, upper):
+            self.assertIsNone(self.bot.observed_block(cell, layer=1))
+            self.assertEqual(cast(cell), BlockRaycastResult("unknown", 0, cell))
+        self.update(lower, HASHED_AIR_RUNTIME_ID, layer=1)
+        for cell in (lower, upper):
+            self.assertEqual(cast(cell), BlockRaycastResult("unknown", 0, cell))
+        self.update(upper, HASHED_AIR_RUNTIME_ID, layer=1)
+        for wet in (lower, upper):
+            for cell in (lower, upper):
+                hit = cast(cell)
+                self.assertEqual((hit.status, hit.position), ("hit", cell))
+            self.update(wet, 1211861802, layer=1)  # Water.
+            for cell in (lower, upper):
+                self.assertEqual(cast(cell), BlockRaycastResult("unknown", 0, cell))
+            self.update(wet, HASHED_AIR_RUNTIME_ID, layer=1)
+
+    async def test_oak_door_requires_a_current_pair_on_a_verified_palette(self):
         lower, upper = (-13, 220, -9), (-13, 221, -9)
         ahead = (-11.5, 221.5, -8.5)
         self.air_section()
@@ -532,8 +611,8 @@ class BlockRaycastTests(unittest.IsolatedAsyncioTestCase):
         self.update(upper, 2480035209)  # North, upper, hinge 0.
         unknown = BlockRaycastResult("unknown", 0, upper)
         self.assertEqual(self.bot.raycast_block(), unknown)
-        for wrong in (2480035209, 650702320, 4093841938, 2150698529, 0xFFFFFFFE):
-            # Wrong half, facing or material, then an unresolved ID.
+        for wrong in (2480035209, 4093841938, 2150698529, 0xFFFFFFFE):
+            # Wrong half or material, then an unresolved ID.
             self.update(lower, wrong)
             self.assertEqual(self.bot.raycast_block_towards(ahead).status, "unknown")
         self.update(lower, 1424728638)  # North, closed lower.
@@ -551,12 +630,13 @@ class BlockRaycastTests(unittest.IsolatedAsyncioTestCase):
         self.deliver(self.b.ChangeDimensionPacket(dimension_id=1))
         self.assertEqual(self.bot.raycast_block(), BlockRaycastResult("unknown", 1))
 
-    async def test_paired_metal_doors_remain_unknown(self):
+    async def test_unsupported_door_pairs_remain_unknown(self):
         lower, upper = (-13, 220, -9), (-13, 221, -9)
         self.air_section()
         self.move((-14.5, 221.5, -8.5))
         ahead = (-11.5, 221.5, -8.5)
-        for closed, top in ((1609016616, 2664323187), (2269426287, 1214119716)):  # Iron, copper.
+        # Paired iron and copper, then mismatched acacia (north lower, south upper).
+        for closed, top in ((1609016616, 2664323187), (2269426287, 1214119716), (1832207010, 749571807)):
             self.update(lower, closed)
             self.update(upper, top)
             self.assertEqual(self.bot.raycast_block_towards(ahead), BlockRaycastResult("unknown", 0, upper))

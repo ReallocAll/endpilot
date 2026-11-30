@@ -1505,9 +1505,13 @@ class Blocks:
             return None
         lower, upper = (other.properties, half) if half["upper_block_bit"] else (half, other.properties)
         facing = lower["minecraft:cardinal_direction"]
-        if lower["upper_block_bit"] or not upper["upper_block_bit"] or upper["minecraft:cardinal_direction"] != facing:
+        if lower["upper_block_bit"] or not upper["upper_block_bit"]:
             return None
-        if require_dry:
+        mixed_facing = upper["minecraft:cardinal_direction"] != facing
+        # Stock 2225 oak selection uses the lower facing even when the upper facing differs.
+        if mixed_facing and name != "minecraft:wooden_door":
+            return None
+        if require_dry or mixed_facing:
             for cell in (position, other_position):
                 extra = self.observed_block(cell, layer=1)
                 if extra is None or extra.is_air is not True:
