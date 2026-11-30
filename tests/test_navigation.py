@@ -1907,6 +1907,77 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                         await asyncio.gather(action, return_exceptions=True)
         self.stream.on_send = None
 
+    async def test_mixed_corner_waits_for_a_sprint_reset_with_checked_coasting(self):
+        goal = self.prepare_sprint_route(turn=True)
+        rules = NavigationRules(8, 0)
+        for z in (0, 1):
+            for y in (100, 101):
+                self.set_block((7, y, z), self.AIR)
+        for x, z in ((6, 1), (6, 2), (7, 1)):
+            self.set_block((x, 100, z), 1037929218)
+
+        loop = asyncio.get_running_loop()
+        for mode in ("restore", "blocked_diagonal", "cancel"):
+            with self.subTest(mode=mode):
+                self.set_position(.5, .5, on_ground=True, teleport=True)
+                self.set_block((7, 101, 1), self.AIR)
+                self.report_sprint_speed(self.movement._tick - 1, .10)
+                self.stream.sent.clear()
+                boosted = released = restore = None
+                resumed = False
+                neutral = asyncio.Event()
+
+                def observe():
+                    nonlocal boosted, released, restore, resumed
+                    frame = self.stream.sent[-1]
+                    if boosted is None and .7 < frame.pos.z < 1 and frame.pos.y > 101.65:
+                        boosted = frame
+                        self.report_sprint_speed(frame.client_tick - 1, .13, vanilla=True)
+                        if mode == "blocked_diagonal":
+                            self.correct_position(6.64, 101.62 + 1 / 16, .78, on_ground=True,
+                                                  tick=frame.client_tick, delta=(.10, 0, .08))
+                            self.set_block((7, 101, 1), self.STONE)
+                    elif boosted is not None and released is None:
+                        self.assertEqual((frame.move.x, frame.move.y), (0, 0))
+                        released = frame
+                        neutral.set()
+                        if mode == "restore":
+                            def reset():
+                                nonlocal resumed
+                                resumed = True
+                                self.report_sprint_speed(frame.client_tick, .10)
+
+                            restore = loop.call_later(.11, reset)
+                    elif boosted is not None and not resumed:
+                        self.assertEqual((frame.move.x, frame.move.y), (0, 0))
+
+                self.stream.on_send = observe
+                action = asyncio.create_task(self.bot.navigate(goal, rules=rules))
+                try:
+                    await asyncio.wait_for(neutral.wait(), 3)
+                    if mode == "cancel":
+                        action.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await action
+                    else:
+                        result = await asyncio.wait_for(action, 3)
+                        self.assertEqual(result.status, "reached" if mode == "restore" else "unknown")
+                    if mode == "blocked_diagonal":
+                        for frame in self.stream.sent[self.stream.sent.index(boosted) + 1:]:
+                            self.assertEqual((frame.pos_delta.x, frame.pos_delta.z), (0, 0))
+                            self.assertAlmostEqual(frame.pos.x, 6.64, places=5)
+                    else:
+                        self.assertGreater(released.pos_delta.z, .01)
+                    self.assertIsNone(self.movement._navigation_wake)
+                    self.assert_released()
+                finally:
+                    self.stream.on_send = None
+                    if restore is not None:
+                        restore.cancel()
+                    if not action.done():
+                        action.cancel()
+                        await asyncio.gather(action, return_exceptions=True)
+
     async def test_navigation_sprint_uses_vanilla_speed_then_brakes_for_arrival_or_turn(self):
         flags = self.binding.PlayerAuthInputPacket.InputData
         sleep = asyncio.sleep

@@ -3786,10 +3786,15 @@ class Movement:
                 return -1
             return 0 if dry_cruise_stance(cell) else None
 
-        def mixed_surface_height(corridor, x, z):
+        def neutral_sprint_motion():
+            return self._standard_motion(blocks, owns_sprint=True) and not (
+                self._sprint_key or self._sprinting or self._swimming or self._incompatible_pose())
+
+        def mixed_surface_height(corridor, x, z, *, neutral_sprint=False):
             level = corridor[0][1]
+            eligible = neutral_sprint_motion() if neutral_sprint else self._standard_ground_motion(blocks)
             if (self._observed_ground is not True or self._teleport_pending is not None
-                    or self._jump_floor_y is not None or not self._standard_ground_motion(blocks)):
+                    or self._jump_floor_y is not None or not eligible):
                 raise _StraightWalkUnsafe
 
             def height(px, pz):
@@ -3836,8 +3841,7 @@ class Movement:
             if sprinting:
                 eligible = sprint_motion() and self._sprint_key
             elif neutral_sprint:
-                eligible = self._standard_motion(blocks, owns_sprint=True) and not (
-                    self._sprint_key or self._sprinting or self._swimming or self._incompatible_pose())
+                eligible = neutral_sprint_motion()
             else:
                 eligible = self._standard_ground_motion(blocks)
             if not eligible:
@@ -3879,8 +3883,8 @@ class Movement:
             reset = self._observed_walk_speed_at
             return reset is not None and reset[1] == generation and recovered_sprint[0] < reset[0] < tick
 
-        async def release_sprint(corridor, walk_args):
-            nonlocal recovered_sprint, remaining, release_input, release_ground_corridor
+        async def release_sprint(corridor, walk_args, *, mixed_surface=False):
+            nonlocal recovered_sprint, remaining, release_input, release_ground_corridor, release_walk_height
             marker = self._observed_sprint_speed_at
             previous_wake = self._navigation_wake
             wake = self._navigation_wake = previous_wake or asyncio.Event()
@@ -3890,12 +3894,20 @@ class Movement:
                         and self._pose_generation == marker[1] and dimension_is_current())
 
             try:
+                if mixed_surface:
+                    height = partial(mixed_surface_height, corridor, neutral_sprint=True)
+                    walk_args = {"walk_height": height}
+                    validate = partial(check_surface_coast, height)
+                else:
+                    validate = partial(check_cruise_step, corridor=corridor, neutral_sprint=True)
                 tick = await send_input(False, move_vector=(0., 0.), **walk_args,
-                                        validate_step=lambda a, b: check_cruise_step(a, b, corridor, neutral_sprint=True))
+                                        validate_step=validate)
                 recovered_sprint = marker
                 remaining -= 1
                 release_input = True
                 release_ground_corridor = corridor
+                if mixed_surface:
+                    release_walk_height = partial(mixed_surface_height, corridor)
                 try:
                     async with asyncio.timeout(_SPRINT_RESET_TIMEOUT):
                         # Keep the usual input cadence even if the reset arrives during send.
@@ -5716,7 +5728,12 @@ class Movement:
                             try:
                                 mixed_footing = abs(y - release_walk_height(x, z)) <= .001
                             except _StraightWalkUnsafe:
-                                pass
+                                if remaining > 0 and recoverable_sprint():
+                                    try:
+                                        await release_sprint(last_cruise_corridor, {}, mixed_surface=True)
+                                    except _StraightWalkUnsafe:
+                                        return abandon("unknown", "edge_unavailable")
+                                    continue
                         # Position-only updates cannot turn an airborne correction into a stance.
                         if deck_walk or mixed_footing:
                             standing = True
