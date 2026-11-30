@@ -53,6 +53,8 @@ the held mining target. The query uses exact states observed to break in
 vanilla protocol 2225 and a stationary, grounded survival stance. In dry
 conditions it supports unenchanted tools from the measured catalog and
 applicable Efficiency I–V, with no observed status effects or only Haste I.
+In those dry conditions, a tool with Efficiency I–V can also have
+Unbreaking I–III, which affects only durability.
 With a confirmed unenchanted tool that qualifies for drops, dry estimates
 also support Haste II–III, Mining Fatigue I–III, and Haste I–III combined
 with Mining Fatigue I–III. In these cases each active effect needs a current

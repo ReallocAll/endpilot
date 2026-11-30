@@ -3709,6 +3709,7 @@ class Bot:
         Requires a supported vanilla protocol 2225 block and a stationary,
         grounded survival stance. Dry estimates support applicable Efficiency
         I–V and either no observed status effects or only Haste I.
+        A tool with Efficiency I–V can also have Unbreaking I–III.
         With a confirmed unenchanted tool that qualifies for drops, dry
         estimates also support Haste II–III, Mining Fatigue I–III, and Haste
         I–III combined with Mining Fatigue I–III. Each effect in these cases

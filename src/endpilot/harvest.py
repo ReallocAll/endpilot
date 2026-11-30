@@ -379,8 +379,10 @@ class HarvestTools:
             if properties is None or properties.qualifies_for_drops is None:
                 return None
             data = bytes(held.user_data_buffer)
-            efficiency_id = int(inventory.packets.protocol.binding.Enchant.Type.EFFICIENCY)
-            bonus = _ordinary_efficiency_bonus(data, efficiency_id)
+            enchant_type = inventory.packets.protocol.binding.Enchant.Type
+            bonus = _ordinary_efficiency_bonus(
+                data, int(enchant_type.EFFICIENCY), unbreaking_id=int(enchant_type.UNBREAKING),
+            )
             if bonus is None:
                 return None
             unenchanted_tool = bonus == 0

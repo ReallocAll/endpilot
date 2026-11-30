@@ -268,6 +268,32 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((bot.position, bot._movement.rotation, bot.mining_target), before)
         self.assertEqual(self.stream.sent, [])
 
+    async def test_dry_mining_ticks_treat_unbreaking_as_durability_only(self):
+        bot = await self.connect()
+        self.ordinary_pose()
+        b = self.binding
+        unbreaking = b.Enchant.Type.UNBREAKING
+        oak_log = 825916963  # Verified vertical oak log.
+        for haste, cases in ((False, ((STONE, 1205, 4), (oak_log, 1204, 6))),
+                             (True, ((STONE, 1205, 3), (oak_log, 1204, 4)))):
+            if haste:
+                self.effect()
+            for block, tool, ticks in cases:
+                self.block(block)
+                for additional, expected in (
+                    ((), ticks),
+                    (((unbreaking, 1),), ticks),
+                    (((unbreaking, 3),), ticks),
+                    (((unbreaking, 0),), None),
+                    (((unbreaking, 4),), None),
+                    (((unbreaking, 1), (unbreaking, 3)), None),
+                ):
+                    with self.subTest(haste=haste, block=block, tool=tool, additional=additional):
+                        self.inventory_slot(0, tool, user_data=enchantment_data(b, 2, additional=additional))
+                        self.equipment(0, bot.inventory_slots[0])
+                        self.assertEqual(bot.estimate_mining_ticks(POSITION), expected)
+        self.assertEqual(self.stream.sent, [])
+
     async def test_nominal_mining_ticks_tracks_own_haste_and_the_current_hand(self):
         bot = await self.connect()
         self.ordinary_pose()
@@ -963,7 +989,8 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         iron = HarvestTool(0, "minecraft:iron_pickaxe", 6)
         gold = HarvestTool(1, "minecraft:golden_pickaxe", 12)
 
-        for effect, expected in (("absent", gold), ("haste_ii", gold), ("haste", iron), ("removed", gold)):
+        for effect, expected, ticks in (("absent", gold, 2), ("haste_ii", gold, None),
+                                        ("haste", iron, 1), ("removed", gold, 2)):
             with self.subTest(effect=effect):
                 if effect == "haste":
                     self.effect()
@@ -973,7 +1000,7 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
                     self.effect(remove=True)
                 self.equipment(0, bot.inventory_slots[0])
                 self.stream.sent.clear()
-                self.assertIsNone(bot.estimate_mining_ticks(POSITION))
+                self.assertEqual(bot.estimate_mining_ticks(POSITION), ticks)
                 self.assertEqual(bot.best_harvest_tool(POSITION), expected)
                 self.assertEqual(self.stream.sent, [])
                 self.assertEqual(await bot.equip_harvest_tool(POSITION), expected)
@@ -995,18 +1022,19 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         self.inventory_slot(1, 1200, user_data=enchantment_data(b, 1))
         iron = HarvestTool(0, "minecraft:iron_pickaxe", 6)
         gold = HarvestTool(1, "minecraft:golden_pickaxe", 12)
-        for level, additional, expected in (
-            (2, ((enchant.UNBREAKING, 3),), iron),
-            (1, ((enchant.UNBREAKING, 3),), gold),
-            (2, ((enchant.UNBREAKING, 4),), gold),
-            (2, ((enchant.UNBREAKING, 3), (enchant.UNBREAKING, 1)), gold),
-            (2, ((enchant.EFFICIENCY, 2),), gold),
-            (2, ((enchant.MENDING, 1),), gold),
-            (2, ((enchant.UNBREAKING, 3), (enchant.MENDING, 1)), gold),
+        for level, additional, expected, ticks in (
+            (2, ((enchant.UNBREAKING, 3),), iron, 1),
+            (1, ((enchant.UNBREAKING, 3),), gold, 2),
+            (2, ((enchant.UNBREAKING, 4),), gold, None),
+            (2, ((enchant.UNBREAKING, 3), (enchant.UNBREAKING, 1)), gold, None),
+            (2, ((enchant.EFFICIENCY, 2),), gold, None),
+            (2, ((enchant.MENDING, 1),), gold, None),
+            (2, ((enchant.UNBREAKING, 3), (enchant.MENDING, 1)), gold, None),
         ):
             with self.subTest(level=level, additional=additional):
                 self.inventory_slot(0, 1201, user_data=enchantment_data(b, level, additional=additional))
                 self.equipment(0, bot.inventory_slots[0])
+                self.assertEqual(bot.estimate_mining_ticks(POSITION), ticks)
                 self.assertEqual(bot.best_harvest_tool(POSITION), expected)
 
         self.inventory_slot(0, 1201, user_data=enchantment_data(b, 2, additional=((enchant.UNBREAKING, 3),)))
@@ -1016,6 +1044,9 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         self.block(NETHERRACK)
         self.inventory_slot(1, 1200, user_data=enchantment_data(b, 1, additional=((enchant.FORTUNE, 1),)))
         self.assertEqual(bot.best_harvest_tool(POSITION), gold)
+        self.source_pool()
+        self.inventory_slot(0, 0, container_id=b.ContainerID.ARMOR)
+        self.assertIsNone(bot.estimate_mining_ticks(POSITION))
         self.assertEqual(self.stream.sent, [])
 
     async def test_haste_uses_legacy_ranking_when_context_or_stack_is_uncertain(self):
