@@ -3082,6 +3082,19 @@ class Bot:
             destination_slot, new_name, material_count=material_count, timeout=timeout, check_game_mode=check_game_mode,
         )
 
+    async def apply_smithing(self, recipe_id: str | int, destination_slot: int, *, timeout: float = 15):
+        """Take one vanilla netherite upgrade from the open smithing table in Survival.
+
+        Stage the base, material and template in slots 0, 1 and 2. Supply an
+        observed recipe ID and empty main inventory destination. Return the
+        matching server verdict. The verdict supplies slot counts and stack
+        IDs. A full inventory observation independently describes the output.
+        """
+        recipes = self._require_recipe_catalog(inventory_action=True)
+        if self.game_mode != self.protocol.binding.GameType.SURVIVAL:
+            raise RuntimeError("smithing transactions require an observed Survival game mode")
+        return await self._containers.apply_smithing(recipes, recipe_id, destination_slot, timeout=timeout)
+
     @property
     def furnace_progress(self) -> FurnaceProgress | None:
         """Read the open furnace-family window's progress, with None for unreported fields."""

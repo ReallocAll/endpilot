@@ -752,6 +752,28 @@ Use `bot.enchanting_slots[14]` for an observed input and
 `result.name` and `client_request_id.raw_id`. Read the slots again for
 updated counts and metadata reported by the server.
 
+## Upgrade equipment at a smithing table
+
+In protocol 2225 Survival, open a smithing table and wait for its observed
+slots. Use `put_into_container` to stage the diamond equipment in slot `0`,
+netherite ingots in slot `1`, and upgrade templates in slot `2`.
+
+Use `get_recipe` to look up the server-announced upgrade by recipe ID or
+network ID. Then call `await bot.apply_smithing(recipe.recipe_id, destination)`
+with an observed empty main inventory slot. Each successful application uses
+one item from each input and places one upgraded item in the destination. Return
+any remaining materials with `take_from_container` before closing the table.
+
+The call returns the matching item-stack verdict, including BDS rejections.
+On success, slot receipts confirm counts and network IDs. EndPilot uses the
+staged equipment's item data to describe the upgrade when the destination receipt
+corroborates it. A fresh inventory snapshot provides the server's full item data.
+After an incomplete or contradictory receipt, a fresh slot observation is
+required before another item-stack request can use the affected slot. After
+submission, cancelling the wait leaves the server request pending and EndPilot
+still applies its matching verdict. Armor trim recipes are available in the
+recipe catalog.
+
 ## Preview anvil costs
 
 Open an anvil in Survival on protocol 2225. Stage the item in slot `1` and

@@ -1546,7 +1546,6 @@ class Recipes:
         )
 
     def _cursor_craft_consumes(self, recipe, grid, layout, width):
-        materials = {slot: (self.item_names.get(int(stack.id)), int(stack.aux_value)) for slot, stack in grid.items()}
         if recipe.kind == "shaped_recipes":
             positions = [divmod(slot - layout.start, width) for slot in grid]
             top = min(row for row, _ in positions)
@@ -1561,11 +1560,7 @@ class Recipes:
             if ingredients.keys() != grid.keys():
                 return None
             for slot, ingredient in ingredients.items():
-                name, aux = materials[slot]
-                names = (self._tag_members.get(ingredient.tag, ()) if ingredient.tag is not None
-                         else (ingredient._item_name,))
-                if (name is None or name not in names or ingredient.aux_value not in (_ANY_AUX_VALUE, aux)
-                        or grid[slot].stack_size < ingredient.count):
+                if not self._matches_ingredient(ingredient, grid[slot]):
                     return None
             return {slot: ingredient.count for slot, ingredient in ingredients.items()}
 
@@ -1573,10 +1568,18 @@ class Recipes:
             return None
         # A shapeless ingredient occupies one distinct observed cell, even if
         # a cell holds a stack that could supply multiple ingredients by count.
+        materials = {slot: (self.item_names.get(int(stack.id)), int(stack.aux_value)) for slot, stack in grid.items()}
         positions = Counter({(name, aux, slot): 1 for slot, (name, aux) in materials.items() if name is not None})
         if self._allocate_materials(recipe, positions, 1) is None:
             return None
         return dict.fromkeys(grid, 1)
+
+    def _matches_ingredient(self, ingredient: RecipeIngredient, stack) -> bool:
+        name = self.item_names.get(int(stack.id))
+        names = (self._tag_members.get(ingredient.tag, ()) if ingredient.tag is not None
+                 else (ingredient._item_name,))
+        return (name is not None and name in names and ingredient.aux_value in (_ANY_AUX_VALUE, int(stack.aux_value))
+                and stack.stack_size >= ingredient.count)
 
     async def craft_grid_to_cursor(self, recipe_id: str | int, *, timeout: float = 15):
         recipe = self.get(recipe_id)

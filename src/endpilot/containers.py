@@ -209,6 +209,12 @@ _BREWING_SLOTS = (
 )
 _BREWING_FIELDS = {0: "brew_ticks", 1: "fuel_amount", 2: "fuel_total"}
 _WINDOW_SLOT_NAMES = {**_FURNACE_SLOTS, "BREWING_STAND": _BREWING_SLOTS}
+_SMITHING_SLOTS = (
+    ("SMITHING_TABLE_INPUT_CONTAINER", 51),
+    ("SMITHING_TABLE_MATERIAL_CONTAINER", 52),
+    ("SMITHING_TABLE_TEMPLATE_CONTAINER", 53),
+)
+_SMITHING_RECEIPT_SLOTS = {address: index for index, address in enumerate(_SMITHING_SLOTS)}
 _ANVIL_SLOTS = {1: "ANVIL_INPUT_CONTAINER", 2: "ANVIL_MATERIAL_CONTAINER"}
 _ANVIL_WINDOW_SLOTS = {0: 1, 1: 2}
 _ANVIL_UI_SLOTS = {1: 1, 2: 2}
@@ -512,6 +518,10 @@ class Containers:
         return None
 
     def _container_slot_name(self, window: ContainerWindow, slot: int) -> str:
+        if window.container_type == "SMITHING_TABLE":
+            if type(slot) is not int or not 0 <= slot < len(_SMITHING_SLOTS):
+                raise ValueError("smithing slots are 0=base, 1=material and 2=template")
+            return _SMITHING_SLOTS[slot][0]
         if window.container_type == "ANVIL":
             if slot not in _ANVIL_SLOTS:
                 raise ValueError("anvil slots are 1=input and 2=material")
@@ -526,6 +536,12 @@ class Containers:
         if self._observed_window_block_name(window) == "minecraft:barrel":
             return "BARREL_CONTAINER"
         return "LEVEL_ENTITY_CONTAINER"
+
+    def _smithing_window_is_current(self, window, layout) -> bool:
+        return (window is not None and self.window is window and window.container_type == "SMITHING_TABLE"
+                and window.position is not None and window.entity_unique_id == -1
+                and self.packets.protocol.number == 2225 and self._layout_token is layout
+                and not self._window_close_requested and self._window_slot_count == len(_SMITHING_SLOTS))
 
     def _observed_window_slot_count(self, window: ContainerWindow) -> int | None:
         return self._window_slot_count if self.window is window else None
@@ -909,7 +925,8 @@ class Containers:
                     possible.update(((x, y, z - 1), (x, y, z + 1)))
         # Only a storage block identified at open can provide cross-window
         # evidence. An unproven slot can still overlap an unsettled request.
-        window_only = (self._blocks is not None and self.packets.protocol.number == 2225
+        window_only = window.container_type == "SMITHING_TABLE" or (
+                       self._blocks is not None and self.packets.protocol.number == 2225
                        and window.container_type == "CONTAINER"
                        and (_storage_window_domain(self._window_open_block_name) is None
                             or (trapped_pair and half is None)))
@@ -2229,6 +2246,136 @@ class Containers:
 
         return await self.inventory._request_item_stack(request, apply, timeout=timeout, _at_write=before_write)
 
+    async def apply_smithing(self, recipes, recipe_id, destination_slot, *, timeout):
+        window, layout, inventory = self.window, self._layout_token, self.inventory
+        if not self._smithing_window_is_current(window, layout):
+            raise RuntimeError("open a smithing table with three observed input slots on protocol 2225 first")
+        if type(destination_slot) is not int or not 0 <= destination_slot < _MAIN_INVENTORY_SIZE:
+            raise ValueError("destination must be a main inventory slot")
+        recipe = recipes.get(recipe_id)
+        if recipe is None:
+            raise KeyError(f"the server sent no recipe {recipe_id!r}")
+        if (recipe.kind != "smithing_transform_recipes" or recipe.tag != "smithing_table"
+                or len(recipe.ingredients) != 3 or len(recipe.results) != 1
+                or any(ingredient.count != 1 for ingredient in recipe.ingredients)):
+            raise ValueError("smithing requires a server-announced vanilla netherite upgrade recipe")
+
+        input_order = (2, 0, 1)  # Catalog order is template, base, then material.
+        inputs = {index: self._known_container_cursor_slot(index) for index in input_order}
+        if any(item is None or not item.id for item in inputs.values()):
+            raise ValueError("stage confirmed template, base and material stacks before smithing")
+        if not all(recipes._matches_ingredient(ingredient, item)
+                   for ingredient, item in zip(recipe.ingredients, inputs.values(), strict=True)):
+            raise ValueError("staged smithing inputs do not match the recipe")
+        base = inputs[0]
+        result, = recipe.results
+        base_name = recipes.item_names.get(int(base.id), "")
+        base_kind = base_name.removeprefix("minecraft:diamond_")
+        material_names = tuple(recipes.item_names.get(int(inputs[index].id)) for index in (2, 1))
+        if (material_names != ("minecraft:netherite_upgrade_smithing_template", "minecraft:netherite_ingot")
+                or base_kind == base_name or result.name != f"minecraft:netherite_{base_kind}"
+                or not result.item_id or result.count != 1 or result.aux_value or result.block_runtime_id
+                or result.user_data_buffer != bytes(10)):
+            raise ValueError("smithing requires a server-announced vanilla netherite upgrade recipe")
+        destination = inventory.slots.get(destination_slot)
+        if not _valid_transfer_stack(destination) or destination.id:
+            raise ValueError("the smithing result requires an observed empty main inventory slot")
+        output_data = bytes(base.user_data_buffer)
+        base_metadata = read_item_user_data(output_data)
+
+        b = self.packets.protocol.binding
+        cereal = b.ItemStackRequestCereal
+        request_id = inventory._allocate_request_id()
+
+        def slot_info(name, slot, net_id):
+            return cereal.SlotInfoData(
+                full_container_name=b.FullContainerName(name=b.ContainerEnumName[name]),
+                slot=slot, net_id_variant=net_id,
+            )
+
+        output = b.SerializedNetworkItemStackDescriptor(
+            id=result.item_id, stack_size=1, aux_value=0, net_id_variant=None,
+            block_runtime_id=0, user_data_buffer=output_data,
+        )
+        preview = cereal.NetworkItemInstanceDescriptorData(
+            item_descriptor=cereal.ItemNameDescriptorData(full_name=result.name, aux_value=0),
+            stack_size=1, block_runtime_id=0, user_data_buffer=output_data,
+        )
+        actions = [cereal.CraftRecipeActionData(recipe_net_id=recipe.net_id, num_crafts=1),
+                   cereal.CraftResultsActionData(craft_results=[preview], num_crafts=1)]
+        actions.extend(cereal.ConsumeActionData(
+            amount=1, source=slot_info(*_SMITHING_SLOTS[index], int(item.net_id_variant)),
+        ) for index, item in inputs.items())
+        actions.append(cereal.TakeActionData(
+            amount=1, source=slot_info("CREATED_OUTPUT_CONTAINER", 50, request_id),
+            destination=slot_info(_PLAYER_CONTAINERS[0], destination_slot, 0),
+        ))
+        request = b.ItemStackRequestPacketData.RequestData(
+            client_request_id=b.ItemStackRequestId(raw_id=request_id), actions=actions,
+            strings_to_filter=[], strings_to_filter_origin=b.TextProcessingEventOrigin.UNKNOWN,
+        )
+        main_endpoint = (None, destination_slot)
+        input_endpoints = {index: self._block_transfer_endpoint(index) for index in inputs}
+        endpoints = frozenset((main_endpoint, *input_endpoints.values()))
+        mode_generation = inventory._game_mode_generation()
+
+        def at_write():
+            if (not self._smithing_window_is_current(window, layout)
+                    or inventory._game_mode_generation() is not mode_generation
+                    or recipes.get(recipe_id) != recipe):
+                raise RuntimeError("the smithing window, recipe or game mode changed before submission")
+            if any(not _same_slot(item, self._known_container_cursor_slot(index)) for index, item in inputs.items()):
+                raise RuntimeError("smithing inputs changed before submission")
+            if (not inventory._can_plan_main_slot_write(destination_slot)
+                    or destination_slot in inventory._count_observation_gaps
+                    or not _same_slot(destination, inventory.slots.get(destination_slot))):
+                raise RuntimeError("the smithing result slot changed before submission")
+            if inventory._has_submitted_request(endpoints, except_request=inventory._pending_requests[request_id]):
+                raise RuntimeError("a smithing slot has an item-stack request in flight")
+
+        def mark_uncertain():
+            # Fresh descriptors take precedence over the possibly submitted request.
+            if self._smithing_window_is_current(window, layout):
+                self._unconfirmed_transfer_slots.update(
+                    index for index, item in inputs.items() if _same_slot(item, self._slots.get(index))
+                )
+            if _same_slot(destination, inventory.slots.get(destination_slot)):
+                inventory._unconfirmed_swap_slots.add(main_endpoint)
+
+        def apply(response):
+            if response.result.name != "SUCCESS":
+                return
+            before = {} if self._slot_observers else None
+            if self._smithing_window_is_current(window, layout):
+                for index, original in inputs.items():
+                    current = self._slots.get(index)
+                    if not _same_slot(original, current):
+                        continue
+                    name, slot = _SMITHING_SLOTS[index]
+                    receipt = _exchange_receipt(response, (name,), slot)
+                    if current is not original or receipt is None or receipt.amount != original.stack_size - 1:
+                        self._unconfirmed_transfer_slots.add(index)
+                        continue
+                    self._write_window_correction(index, _response_item(b, original, original, receipt), before)
+                    self._unconfirmed_transfer_slots.discard(index)
+            current = inventory.slots.get(destination_slot)
+            if _same_slot(destination, current):
+                receipt = _exchange_receipt(response, _PLAYER_CONTAINERS, destination_slot)
+                if (current is destination and receipt is not None and receipt.amount == 1
+                        and receipt.durability_correction == base_metadata.get("Damage", 0)
+                        and (not receipt.custom_name.unredacted_string
+                             or receipt.custom_name.unredacted_string == _custom_name(base_metadata))):
+                    inventory._set_slot(destination_slot, _response_item(b, destination, output, receipt))
+                    inventory._unconfirmed_swap_slots.discard(main_endpoint)
+                else:
+                    inventory._unconfirmed_swap_slots.add(main_endpoint)
+            self._notify_slot_changes(window, before)
+
+        return await inventory._request_item_stack(
+            request, apply, timeout=timeout, _at_write=at_write, _endpoints=endpoints, _exclusive_exchange=True,
+            _on_unconfirmed=mark_uncertain, _on_failed_submission=mark_uncertain,
+        )
+
     async def _transfer(
         self, source_slot: int, destination_slot: int, amount: int,
         *, into_container: bool, timeout: float, _queued: bool = False,
@@ -2274,6 +2421,9 @@ class Containers:
         check_storage_write()
         layout = self._layout_token
         observed_slot_count = self._observed_window_slot_count(window)
+        smithing = window.container_type == "SMITHING_TABLE"
+        if smithing and not self._smithing_window_is_current(window, layout):
+            raise RuntimeError("open a smithing table with three observed input slots on protocol 2225 first")
         opening_pair = self._observed_paired_chest_halves(window)
         tracked_ender = self._tracks_ender_chest(window)
         shulker_name = self._tracked_shulker_name(window)
@@ -2305,6 +2455,8 @@ class Containers:
         if not 1 <= amount <= 255:
             raise ValueError("item-stack request amount must be between 1 and 255")
         chest_slot, player_slot = (destination_slot, source_slot) if into_container else (source_slot, destination_slot)
+        if smithing and (type(player_slot) is not int or not 0 <= player_slot < _MAIN_INVENTORY_SIZE):
+            raise ValueError("smithing transfers require a main inventory slot")
         pack_saddle = pack_animal and type(chest_slot) is int and chest_slot == 0
         llama_decor = llama and type(chest_slot) is int and chest_slot == 0
         cargo = exact_animal and not (pack_saddle or llama_decor)
@@ -2388,6 +2540,7 @@ class Containers:
             strict_slot_count = 27
         else:
             container_name = block_container or self._container_slot_name(window, chest_slot)
+        wire_slot = _SMITHING_SLOTS[chest_slot][1] if smithing else chest_slot
         target_replaced = False
         stop_watching = None
 
@@ -2440,6 +2593,8 @@ class Containers:
             return None
         if equipment and (pending or slots_unconfirmed()):
             raise RuntimeError(f"{animal} transfer slots need a fresh server observation and no pending item request")
+        if smithing and (slots_unconfirmed() or self.inventory._has_submitted_request(endpoints)):
+            raise RuntimeError("smithing transfer slots need a fresh server observation and no pending item request")
         if has_pending_ender_overlap(pending):
             raise RuntimeError("ender chest slot has an unsettled item-stack request")
         blockers = tuple(request.reply for request in pending if request.range_step)
@@ -2492,6 +2647,8 @@ class Containers:
             else:
                 source = original_chest
                 destination = self.inventory.item_or_empty(destination_slot)
+            if smithing and not all(map(_valid_transfer_stack, (original_chest, original_player))):
+                raise RuntimeError("smithing transfer requires observed input and inventory slots")
             if _expected_slots is not None and (
                 not _same_slot(source, _expected_slots[0]) or not _same_slot(destination, _expected_slots[1])
             ):
@@ -2524,8 +2681,8 @@ class Containers:
                 raise ValueError("source slot has no observed item")
             request.actions = [action_type(
                 amount=amount,
-                source=slot_info(source_name, source_slot, source),
-                destination=slot_info(destination_name, destination_slot, destination),
+                source=slot_info(source_name, source_slot if into_container else wire_slot, source),
+                destination=slot_info(destination_name, wire_slot if into_container else destination_slot, destination),
             )]
 
         if not blockers:
@@ -2627,12 +2784,19 @@ class Containers:
 
         def window_is_current():
             return (self.window is window and self._layout_token is layout
+                    and (not smithing or self._smithing_window_is_current(window, layout))
                     and not self._ordinary_chest_replaced()
                     and (opening_pair is None or self._paired_chest_window_is_current(window))
                     and (not tracked_ender or self._ender_window_is_current(window))
                     and (shulker_name is None or self._storage_window_is_current(window, shulker_name))
                     and (entity_container is None or
                          (self._entity_container is entity_container and entity_container.is_visible())))
+
+        def mark_smithing_uncertain():
+            if window_is_current() and _same_slot(original_chest, self._slots.get(chest_slot)):
+                self._unconfirmed_transfer_slots.add(chest_slot)
+            if _same_slot(original_player, self.inventory.slots.get(player_slot)):
+                self.inventory._unconfirmed_swap_slots.add(player_endpoint)
 
         def mark_equipment_slots_unconfirmed():
             current = window_is_current() and equipment_layout_is_known()
@@ -2769,6 +2933,18 @@ class Containers:
             fresh_player = observed_player is not None and _same_slot(observed_player, player_slots.get(player_slot))
             success = response.result.name == "SUCCESS"
             chest_receipts = player_receipts = 0
+            if smithing and success:
+                chest_receipt = _exchange_receipt(response, (container_name,), wire_slot)
+                player_receipt = _exchange_receipt(response, _PLAYER_CONTAINERS, player_slot)
+                if chest_receipt is None or player_receipt is None:
+                    mark_smithing_uncertain()
+                    return
+                chest_delta = int(chest_receipt.amount) - int(original_chest.stack_size)
+                player_delta = int(player_receipt.amount) - int(original_player.stack_size)
+                moved = chest_delta if into_container else player_delta
+                if not 1 <= moved <= amount or chest_delta != -player_delta:
+                    mark_smithing_uncertain()
+                    return
 
             def correct(current, original, is_endpoint, slot):
                 stale_endpoint = is_endpoint and not _same_slot(original, current)
@@ -2798,7 +2974,13 @@ class Containers:
                 name = container.full_container_name.name.name
                 for slot in container.slots:
                     index = int(slot.slot)
-                    if slot_names is not None:
+                    if smithing:
+                        logical = _SMITHING_RECEIPT_SLOTS.get((name, index))
+                        matches_window = (logical is not None and slot.requested_slot == index
+                                          and container.full_container_name.dynamic_id is None)
+                        if matches_window:
+                            index = logical
+                    elif slot_names is not None:
                         matches_window = 0 <= index < len(slot_names) and name == slot_names[index]
                     elif window.container_type == "ANVIL":
                         matches_window = _ANVIL_SLOTS.get(index) == name
@@ -2824,6 +3006,10 @@ class Containers:
                         if preserve_window_slot:
                             continue
                         current = self._slots.get(index)
+                        if smithing and index == chest_slot and current is not original_chest:
+                            if success and _same_slot(original_chest, current):
+                                self._unconfirmed_transfer_slots.add(chest_slot)
+                            continue
                         if brewing and index == chest_slot and (brewing_slot_changed or not _same_slot(original_chest, current)):
                             # Brewing can consume or replace a stack while the request is in flight.
                             continue
@@ -2838,6 +3024,8 @@ class Containers:
                             index, correct(current, original_chest, index == chest_slot, slot), before,
                             additional_to=additional_to,
                         )
+                        if smithing:
+                            self._unconfirmed_transfer_slots.discard(index)
                     elif (success and matches_window and shared_anchor is not None and index != chest_slot
                           and 0 <= index < observed_slot_count and slot.requested_slot == index
                           and container.full_container_name.dynamic_id is None):
@@ -2849,9 +3037,15 @@ class Containers:
                         if preserve_player_slot:
                             continue
                         current = player_slots.get(index)
+                        if smithing and index == player_slot and current is not original_player:
+                            if success and _same_slot(original_player, current):
+                                self.inventory._unconfirmed_swap_slots.add(player_endpoint)
+                            continue
                         updated = correct(current, original_player, index == player_slot, slot)
                         if updated is not current:
                             self.inventory._set_slot(index, updated)
+                            if smithing and index == player_slot:
+                                self.inventory._unconfirmed_swap_slots.discard(player_endpoint)
             if success:
                 if chest_receipts != 1:
                     if window.container_type == "ANVIL":
@@ -2891,6 +3085,12 @@ class Containers:
         def before_write():
             nonlocal original_chest, original_player
             check_storage_write()
+            if smithing and (not window_is_current() or slots_unconfirmed()
+                             or not _same_slot(original_chest, self._slots.get(chest_slot))
+                             or not _same_slot(original_player, self.inventory.slots.get(player_slot))
+                             or self.inventory._has_submitted_request(
+                                 endpoints, except_request=self.inventory._pending_requests[request_id])):
+                raise RuntimeError("smithing transfer slots changed before submission")
             if _range_window_current is None:
                 try:
                     if entity_container is not None:
@@ -2966,16 +3166,19 @@ class Containers:
         if exact_block and not _queued and self._window_open_block_name != "minecraft:chest":
             stop_watching = self._watch_transfer_block(window.position, observe_target)
         check_at_write = (exact_block and not _queued or _range_window_current is not None
-                          or strict_slot_count is not None or opening_pair is not None or fixed_storage
+                          or strict_slot_count is not None or opening_pair is not None or fixed_storage or smithing
                           or (block_endpoint is not None and block_endpoint.ender_session is not None))
         try:
+            on_overlap = mark_equipment_overlap if equipment else on_range_overlap
             return await self.inventory._request_item_stack(
                 request, apply_equipment if equipment else apply_shulker if shulker_range else apply,
                 timeout=timeout, queued=_queued, before_send=before_send,
                 _endpoints=endpoints, _range_step=_expected_slots is not None,
-                _wait_for=blockers, _on_unconfirmed=mark_equipment_overlap if equipment else on_range_overlap,
+                _wait_for=blockers, _on_unconfirmed=mark_smithing_uncertain if smithing else on_overlap,
                 _on_slot_observed=observe_pending_slot if equipment or brewing or _on_unconfirmed is not None else None,
-                _at_write=before_write if check_at_write else None, _exclusive_exchange=exclusive_range or exact_animal,
+                _at_write=before_write if check_at_write else None,
+                _exclusive_exchange=exclusive_range or exact_animal or smithing,
+                _on_failed_submission=mark_smithing_uncertain if smithing else None,
             )
         finally:
             if stop_watching is not None:
