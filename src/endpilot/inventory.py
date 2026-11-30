@@ -184,6 +184,10 @@ class _PendingStackRequest:
     on_failed_submission: Callable[[], None] | None = None
     on_retired: Callable[[], None] | None = None
 
+    def has_failed_submission(self) -> bool:
+        return (self.on_failed_submission is not None and self.submitted and self.reply.done()
+                and not self.reply.cancelled() and self.reply.exception() is not None)
+
     def retain_uncertain_submission(self) -> bool:
         # Only the write hook establishes a possible submission for these endpoints.
         if not (self.checked_at_write and self.submitted):
@@ -556,9 +560,7 @@ class Inventory:
                     continue
                 reply = pending.reply
                 answered = reply.done()
-                settle_failed = (answered and pending.on_failed_submission is not None and not reply.cancelled()
-                                 and reply.exception() is not None)
-                if answered and not settle_failed:
+                if answered and not pending.has_failed_submission():
                     self._retire_stack_request(request_id)
                     if pending.exclusive_exchange and response.result.name == "SUCCESS":
                         pending.on_unconfirmed()
@@ -618,6 +620,14 @@ class Inventory:
             for slot in range(9):
                 self._record_damage_descriptor((None, slot), self._slots.get(slot), received=True)
             self._unconfirmed_transfer_slots.difference_update(self._slots)
+            if len(self._slots) == _MAIN_INVENTORY_SIZE:
+                for request_id, pending in tuple(self._pending_requests.items()):
+                    # A complete main inventory can replace both sides of a failed range write.
+                    if (pending.range_step and pending.has_failed_submission()
+                            and all(isinstance(endpoint, tuple) and endpoint[0] is None
+                                    and _valid_transfer_stack(self._slots.get(endpoint[1]))
+                                    for endpoint in pending.endpoints)):
+                        self._retire_stack_request(request_id)
             self._observe_transfer_content(None, previous, self._slots)
             self._drop_origins.clear()
             self._drop_key_counts.clear()
@@ -2455,10 +2465,15 @@ class Inventory:
             nonlocal uncertain
             uncertain = True
 
+        def mark_failed_submission():
+            self._unconfirmed_swap_slots.update(endpoints)
+
         def observe(endpoint, item):
             index = endpoint[1]
             before, current = _stack_snapshot(originals[index]), _stack_snapshot(item)
             if current == before:
+                if self._pending_requests[request_id].has_failed_submission():
+                    self._unconfirmed_swap_slots.add(endpoint)
                 return
             observed_changes.add(index)
             if current is None or not before.net_id or current.net_id != before.net_id:
@@ -2467,7 +2482,12 @@ class Inventory:
                 mark_uncertain()
 
         def apply(response):
-            if not window_is_current() or response.result.name != "SUCCESS":
+            failed_submission = self._pending_requests[request_id].has_failed_submission()
+            if response.result.name != "SUCCESS":
+                if failed_submission:
+                    self._unconfirmed_swap_slots.difference_update(endpoints)
+                return
+            if not window_is_current():
                 return
             source_receipt = _exchange_receipt(response, _PLAYER_CONTAINERS, source)
             destination_receipt = _exchange_receipt(response, _PLAYER_CONTAINERS, destination)
@@ -2506,12 +2526,15 @@ class Inventory:
                     return
             for index, corrected in corrections.items():
                 self._set_slot(index, corrected)
-            if not uncertain and on_confirmed is not None:
+            if failed_submission:
+                self._unconfirmed_swap_slots.difference_update(endpoints)
+            elif not uncertain and on_confirmed is not None:
                 on_confirmed(moved)
 
         return await self._request_item_stack(
             request, apply, timeout=timeout, _endpoints=endpoints, _range_step=True,
             _on_unconfirmed=mark_uncertain, _on_slot_observed=observe, _at_write=at_write,
+            _on_failed_submission=mark_failed_submission,
         )
 
     async def swap_items(

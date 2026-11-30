@@ -518,6 +518,102 @@ class InventoryRangeTests(unittest.IsolatedAsyncioTestCase):
         await self.correct(second, (9, 1, 20), (18, 2, 21))
         self.assertEqual((await retry).confirmed_count, 1)
 
+    async def fail_hotbar_range_after_write(self):
+        await self.seed(slot9=self.paper(4, 20), slot10=self.paper(3, 22))
+        send = self.wire.send
+
+        async def fail_after_write(batch):
+            await send(batch)
+            if isinstance(self.wire.sent[-1], self.b.ItemStackRequestPacket):
+                raise ConnectionResetError("transport failed after accepting the request")
+
+        with patch.object(self.wire, "send", fail_after_write):
+            with self.assertRaisesRegex(ConnectionResetError, "after accepting") as failure:
+                await self.start(destination=range(1))
+        request, = self.requests
+        progress = failure.exception.transfer_progress
+        step, = progress.steps
+        self.assertEqual((progress.stop_reason, step.request_id, step.verdict, step.confirmed),
+                         ("unconfirmed", request.client_request_id.raw_id, None, None))
+        return request, progress
+
+    async def test_hotbar_range_transport_failure_retains_both_slots_for_late_success(self):
+        request, progress = await self.fail_hotbar_range_after_write()
+
+        for source, destination in ((range(9, 10), range(2, 3)), (range(10, 11), range(1))):
+            with self.subTest(source=source, destination=destination):
+                blocked = self.start(source=source, destination=destination)
+                try:
+                    result = await asyncio.wait_for(blocked, 0.2)
+                finally:
+                    self.assertEqual(self.requests, [request])
+                self.assertEqual(result.steps, ())
+                self.assertIn(result.stop_reason, ("unconfirmed", "unobserved"))
+
+        await self.correct(request, (9, 3, 20), (0, 1, 21))
+        slots = self.bot.inventory_slots
+        self.assertEqual((slots[9].stack_size, slots[0].stack_size, slots[0].net_id_variant), (3, 1, 21))
+        self.assertEqual((progress.confirmed_count, progress.steps[0].verdict), (0, None))
+
+        retry = self.start(destination=range(1))
+        next_request = await self.request(1)
+        self.assertNotEqual(next_request.client_request_id.raw_id, request.client_request_id.raw_id)
+        self.assertEqual(next_request.actions[0].destination.net_id_variant, 21)
+        await self.correct(next_request, (9, 2, 20), (0, 2, 21))
+        self.assertEqual((await retry).confirmed_count, 1)
+
+    async def test_hotbar_range_late_rejection_releases_the_original_slots(self):
+        request, _ = await self.fail_hotbar_range_after_write()
+        response = self.b.ItemStackResponseInfo(
+            client_request_id=request.client_request_id, result=self.b.ItemStackNetResult.ERROR,
+        )
+        await self.deliver(self.b.ItemStackResponsePacket(responses=[response]))
+        self.assertEqual((self.bot.inventory_slots[9].stack_size, self.bot.inventory_slots[0].stack_size), (4, 0))
+
+        retry = self.start(destination=range(1))
+        next_request = await self.request(1)
+        action, = next_request.actions
+        self.assertEqual((action.source.net_id_variant, action.destination.net_id_variant), (20, 0))
+        await self.correct(next_request, (9, 3, 20), (0, 1, 21))
+        self.assertEqual((await retry).confirmed_count, 1)
+
+    async def test_hotbar_range_full_snapshot_releases_failed_write_and_supersedes_late_success(self):
+        request, _ = await self.fail_hotbar_range_after_write()
+        await self.deliver(self.slot(9, self.paper(8, 41)))
+        blocked = await asyncio.wait_for(self.start(destination=range(1)), 0.2)
+        self.assertEqual(blocked.steps, ())
+        self.assertEqual(self.requests, [request])
+
+        await self.seed(open_window=False, slot9=self.paper(8, 41))
+        retry = self.start(destination=range(1))
+        next_request = await self.request(1)
+        action, = next_request.actions
+        self.assertEqual((action.source.net_id_variant, action.destination.net_id_variant), (41, 0))
+        await self.correct(request, (9, 3, 20), (0, 1, 21))
+        self.assertEqual((self.bot.inventory_slots[9].net_id_variant, self.bot.inventory_slots[0].stack_size), (41, 0))
+        await self.correct(next_request, (9, 7, 41), (0, 1, 42))
+        self.assertEqual((await retry).confirmed_count, 1)
+
+    async def test_hotbar_range_prewrite_failure_releases_both_unsent_slots(self):
+        await self.seed(slot9=self.paper(4, 20))
+        encode = self.bot.protocol.encode
+
+        def fail_before_write(packet):
+            if isinstance(packet, self.b.ItemStackRequestPacket):
+                raise ConnectionResetError("encoding failed before writing the request")
+            return encode(packet)
+
+        with patch.object(self.bot.protocol, "encode", fail_before_write):
+            with self.assertRaisesRegex(ConnectionResetError, "before writing") as failure:
+                await self.start(destination=range(1))
+        self.assertIsNone(failure.exception.transfer_progress.steps[0].request_id)
+        self.assertEqual(self.requests, [])
+
+        retry = self.start(destination=range(1))
+        request = await self.request()
+        await self.correct(request, (9, 3, 20), (0, 1, 21))
+        self.assertEqual((await retry).confirmed_count, 1)
+
     async def test_missing_dual_correction_leaves_inventory_unconfirmed(self):
         await self.seed(slot9=self.paper(4, 20))
         moving = self.start()
