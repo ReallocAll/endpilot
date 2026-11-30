@@ -922,6 +922,127 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             # The stock collision correction reports this float32 wall contact.
             self.set_position(1.299973, .48, on_ground=True)
 
+    def respawn_on_stair_approach(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.prepare_multilevel((3, 100, 3), ((x, 99, 0) for x in range(3)), 5)
+        self.set_block((3, 100, 0), 4172483059)
+        self.set_block((4, 101, 0), 4172483059)
+        self.set_block((5, 101, 0), self.STONE)
+        b = self.binding
+        self.movement._on_packet(self.stream.protocol.encode(b.RespawnPacket(
+            pos=b.Vec3(x=.5, y=101.62, z=.5), state=b.PlayerRespawnState.READY_TO_SPAWN, runtime_id=1,
+        )))
+        return FootGoal((5, 102, 0))
+
+    async def test_respawn_without_ground_flag_walks_from_dry_approach_over_two_stairs(self):
+        goal = self.respawn_on_stair_approach()
+        # The client clock can submit a neutral frame after READY_TO_SPAWN.
+        await self.movement._send_input(False)
+        self.assertEqual(self.movement.input_position, self.movement.position)
+        self.assertIsNot(self.movement.input_position, self.movement.position)
+        self.assertIsNone(self.movement._observed_ground)
+        plan = self.bot.plan_navigation(goal)
+        self.assertEqual(plan.status, "found")
+        self.assertIn(((2, 100, 0), goal.position), tuple(zip(plan.nodes, plan.nodes[1:])))
+        with self.time_navigation():
+            result = await self.bot.navigate(goal)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertIsNone(self.movement._observed_ground)
+        self.assertFalse(self.jump_input())
+        self.assert_released()
+
+    async def test_stair_approach_keeps_only_continuous_contact_across_speed_reports(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                self.respawn_on_stair_approach()
+                self.set_block((2, 100, 0), 4172483059)
+                self.set_block((3, 100, 0), self.AIR)
+                self.set_block((3, 101, 0), 4172483059)
+                self.set_block((4, 101, 0), self.STONE)
+                goal = FootGoal((4, 102, 0))
+                self.stream.sent.clear()
+                sweep = self.blocks._level_walk_clearance
+                missing_seen = False
+                reports = []
+
+                def support(start, end):
+                    nonlocal missing_seen
+                    if missing and not missing_seen and math.isclose(self.movement._movement_speed, .13, abs_tol=1e-6):
+                        missing_seen = True
+                        return None
+                    return sweep(start, end)
+
+                def receive():
+                    count = len(self.stream.sent)
+                    if count in (1, 4):
+                        speed = .13 if count == 1 else .1
+                        self.report_sprint_speed(self.stream.sent[-1].client_tick, speed, vanilla=count == 1)
+                        reports.append(speed)
+
+                self.stream.on_send = receive
+                with patch.object(self.blocks, "_level_walk_clearance", support), self.time_navigation():
+                    result = await self.bot.navigate(goal)
+                self.assertEqual(reports, [.13, .1])
+                self.assertEqual(missing_seen, missing)
+                self.assertIsNone(self.movement._observed_ground)
+                if missing:
+                    self.assertEqual(result.status, "unknown")
+                    self.assertLess(self.movement.state.feet_position[1], 100.01)
+                else:
+                    self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                self.assertFalse(self.jump_input())
+                self.assert_released()
+
+    async def test_unreported_stair_contact_rejects_airborne_external_and_obsolete_feedback(self):
+        for feedback in ("airborne", "external", "obsolete", "position_only", "support_removed", "cancel"):
+            with self.subTest(feedback=feedback):
+                self.movement._tick = 20
+                self.respawn_on_stair_approach()
+                self.set_block((1, 100, 0), 4172483059)
+                self.stream.sent.clear()
+                goal = FootGoal((1, 101, 0))
+                b = self.binding
+                if feedback == "airborne":
+                    self.set_position(.5, .5, on_ground=False)
+                changed = False
+
+                def receive():
+                    nonlocal changed
+                    if changed or not any(self.moving_input()):
+                        return
+                    changed = True
+                    if feedback == "external":
+                        self.movement._on_packet(self.stream.protocol.encode(b.SetActorMotionPacket(
+                            runtime_id=1, motion=b.Vec3(x=.2),
+                        )))
+                    elif feedback == "obsolete":
+                        self.correct_position(1.5, 102.62, .5, on_ground=True, tick=19)
+                    elif feedback == "position_only":
+                        self.movement._on_packet(self.stream.protocol.encode(b.ServerPlayerPostMovePositionPacket(
+                            pos=self.stream.sent[-1].pos,
+                        )))
+                    elif feedback == "support_removed":
+                        self.set_block((0, 99, 0), self.AIR)
+                    elif feedback == "cancel":
+                        task.cancel()
+
+                self.stream.on_send = receive
+                task = asyncio.create_task(self.bot.navigate(goal))
+                try:
+                    if feedback == "cancel":
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    else:
+                        result = await task
+                        self.assertEqual(result.status, "unknown")
+                finally:
+                    self.stream.on_send = None
+                self.assertEqual(len(self.moving_input()), 0 if feedback == "airborne" else 1)
+                if feedback != "airborne":
+                    self.assertIsNone(self.movement._observed_ground)
+                    self.assertEqual(list(self.stream.sent[-1].input_data), [])
+
     async def test_three_stairs_turn_directly_onto_a_half_slab(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
@@ -953,6 +1074,58 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any(self.binding.PlayerAuthInputPacket.InputData.START_JUMPING in f.input_data
                                  for f in self.stream.sent))
             self.assert_released()
+
+    def prepare_treads_across_dry_platform(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        platform = ((3, 101, 0), (4, 101, 0))
+        self.prepare_multilevel((3, 100, 3), ((0, 99, 0), *platform), 7)
+        for cell in ((1, 100, 0), (2, 101, 0), (5, 102, 0), (6, 103, 0)):
+            self.set_block(cell, 4172483059)
+        self.set_position(.5, .5, on_ground=True)
+        return FootGoal((6, 104, 0)), platform
+
+    async def test_same_direction_treads_walk_through_dry_platform_without_stopping(self):
+        goal, _ = self.prepare_treads_across_dry_platform()
+        plan = self.bot.plan_navigation(goal)
+        self.assertIn(((0, 100, 0), (3, 102, 0), (4, 102, 0)),
+                      tuple(zip(plan.nodes, plan.nodes[1:], plan.nodes[2:])))
+        with self.time_navigation():
+            result = await self.bot.navigate(goal)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        crossing = [frame for frame in self.stream.sent if 3.2 <= frame.pos.x < 4.8]
+        self.assertGreater(len(crossing), 2)
+        self.assertTrue(all(self.up in frame.input_data for frame in crossing))
+        self.assertFalse(self.jump_input())
+        self.assert_released()
+
+    async def test_tread_run_stops_for_a_goal_on_the_platform(self):
+        self.prepare_treads_across_dry_platform()
+        goal = FootGoal((4, 102, 0))
+        with self.time_navigation():
+            result = await self.bot.navigate(goal)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertLess(max(frame.pos.x for frame in self.stream.sent), 4.55)
+        self.assert_released()
+
+    async def test_mixed_tread_run_rechecks_the_platform_after_a_support_update(self):
+        goal, platform = self.prepare_treads_across_dry_platform()
+        changed = False
+
+        def remove_support():
+            nonlocal changed
+            frame = self.stream.sent[-1]
+            if not changed and self.up in frame.input_data and frame.pos.x > .8:
+                changed = True
+                self.set_block(platform[-1], self.AIR)
+
+        self.stream.on_send = remove_support
+        with self.time_navigation():
+            result = await self.bot.navigate(goal)
+        self.assertTrue(changed)
+        self.assertEqual(result.status, "unknown")
+        self.assertLess(max(frame.pos.x for frame in self.stream.sent), 2)
+        self.assert_released()
 
     async def test_adjacent_stair_tread_rejects_missing_dangerous_or_obstructed_footing(self):
         self.blocks._player_game_type = "SURVIVAL"

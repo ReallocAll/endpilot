@@ -96,7 +96,7 @@ def tread_footing(blocks, feet, *, falling_to=None):
     return _tread_level(_tread_shapes(blocks), x, z, height - _LEVEL_TOLERANCE, height + _LEVEL_TOLERANCE)
 
 
-def tread_sweep(blocks, origin, destination, *, end_height=None):
+def tread_sweep(blocks, origin, destination, *, end_height=None, axis_orders=False):
     """Walk a segment in contact with known surfaces, resolving each support change along the way."""
     x, height, z = origin
     end_x, end_z = destination
@@ -130,16 +130,26 @@ def tread_sweep(blocks, origin, destination, *, end_height=None):
         height = _tread_level(shapes, x + t * dx, z + t * dz, height - step, height + step, previous=height)
         if height is None or height is False:
             return height
+    if axis_orders and dx and dz:
+        for mx, mz in ((end_x, z), (x, end_z)):
+            middle = tread_sweep(blocks, origin, (mx, mz), end_height=end_height)
+            if middle is None or middle is False:
+                return middle
+            level = tread_sweep(blocks, (mx, middle, mz), destination, end_height=end_height)
+            if level is None or level is False:
+                return level
+            if level != height:
+                return False
     return height
 
 
-def tread_direct(blocks, origin, cell):
+def tread_direct(blocks, origin, cell, *, axis_orders=False):
     """Verify that a swept path can finish at the center of this feet cell."""
     target = tread_stance(blocks, cell)
     if target is None or target is False:
         return target
     x, _, z = cell
-    level = tread_sweep(blocks, origin, (x + .5, z + .5), end_height=target)
+    level = tread_sweep(blocks, origin, (x + .5, z + .5), end_height=target, axis_orders=axis_orders)
     return None if level is None else level is not False and level == target
 
 
