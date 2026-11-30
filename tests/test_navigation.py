@@ -1436,6 +1436,78 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_released()
         self.stream.on_send = None
 
+    async def test_adjacent_turns_adopt_the_next_corridor_after_a_checked_input(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        path = {(x, 0) for x in range(5)} | {(x, 1) for x in range(4, 8)}
+        for x in range(-1, 9):
+            for z in range(-1, 3):
+                for y in (99, 100, 101):
+                    solid = y == 99 or (x, z) not in path
+                    self.set_block((x, y, z), self.STONE if solid else self.AIR)
+                    self.set_block((x, y, z), self.AIR, layer=1)
+        exit_head = (5, 101, 1)
+        goal = FootGoal((7, 100, 1))
+        rules = NavigationRules(7, 0)
+        sleep = asyncio.sleep
+
+        async def yield_frame(delay):
+            await sleep(0 if delay == .05 else delay)
+
+        for mode in ("clear", "blocked", "unknown", "corrected"):
+            with self.subTest(mode=mode):
+                self.set_block(exit_head, self.AIR)
+                self.set_block(exit_head, self.AIR, layer=1)
+                self.set_position(.5, .5, on_ground=True, teleport=True)
+                self.stream.sent.clear()
+                self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "found")
+                changed_at = None
+
+                def update():
+                    nonlocal changed_at
+                    if changed_at is not None:
+                        return
+                    frame = self.stream.sent[-1]
+                    if frame.pos.z > .55 and mode in ("blocked", "unknown"):
+                        if mode == "blocked":
+                            self.set_block(exit_head, self.STONE)
+                        else:
+                            self.set_block(exit_head, 0xFFFFFFFE, layer=1)
+                    elif frame.pos.z > 1.3 and frame.pos.x > 4.55 and mode == "corrected":
+                        # The sent turn was valid, but the server put the player
+                        # back where their footprint still needs the old pivot.
+                        self.correct_position(4.48, frame.pos.y, 1.20, on_ground=True, tick=frame.client_tick)
+                    else:
+                        return
+                    changed_at = len(self.stream.sent) - 1
+
+                self.stream.on_send = update
+                with patch("endpilot.movement.asyncio.sleep", yield_frame):
+                    result = await self.bot.navigate(goal, rules=rules)
+                inputs = self.stream.sent
+                if mode in ("blocked", "unknown"):
+                    self.assertEqual(result.status, "unreachable" if mode == "blocked" else "unknown")
+                    self.assertIsNotNone(changed_at)
+                    self.assertLess(max(p.pos.x for p in inputs), 4.7)
+                else:
+                    self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                    first_turn = next(i for i, p in enumerate(inputs) if p.pos.z > .55)
+                    second_turn = next(i for i, p in enumerate(inputs) if p.pos.z > 1.3 and p.pos.x > 4.55)
+                    origin, sent = inputs[second_turn - 1], inputs[second_turn]
+                    coast_z = origin.pos.z + sent.pos_delta.z / (1 - .546)
+                    self.assertGreaterEqual(min(origin.pos.z, coast_z), 1.3)
+                    self.assertLess(max(origin.pos.z, coast_z), 1.7)
+                    self.assertGreater(sent.pos_delta.z, .02)
+                    neutral = sum(max(abs(p.move.x), abs(p.move.y)) <= .01 for p in inputs[first_turn:second_turn])
+                    self.assertLessEqual(neutral, 2)
+                    if mode == "corrected":
+                        self.assertEqual(changed_at, second_turn)
+                        recentered = inputs[changed_at + 1]
+                        self.assertGreater(recentered.pos.z, 1.20)
+                        self.assertLess(recentered.pos.x, 4.55)
+                self.assert_released()
+        self.stream.on_send = None
+
     async def test_foot_goal_can_cruise_on_proven_full_support_without_a_ground_packet(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True

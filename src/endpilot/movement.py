@@ -5745,8 +5745,12 @@ class Movement:
                             use_ground_velocity |= any(cell[1] > current_y for cell in prefix)
 
                         extra = cruise_target(anchor, route)
-                        corner = (corner_clearance(anchor, route, allow_wide=skipped_corner != (anchor, route[0]))
-                                  if corner_corridor is None else None)
+                        corner = None
+                        if corner_corridor is None or current == route[0]:
+                            # An active turn's exit can be the next pivot. Keep its corridor
+                            # until the next pivot and exit alone can contain the full coast.
+                            allow_wide = corner_corridor is None and skipped_corner != (anchor, route[0])
+                            corner = corner_clearance(anchor, route, allow_wide=allow_wide)
                         wide_corner = corner is not None and len(corner) > 2
                         turning = False
                         if corner is not None and current == corner[0] and not reached_cell(current, x, z):
@@ -5898,13 +5902,20 @@ class Movement:
                                 directions = tuple(max(-.65, min(.65, v)) for v in directions)
                             rolling |= extra is not None
                             validate = corridor = None
+                            chained_proposal = None
                             if door_entry or door_exit:
                                 validate = lambda a, b: check_door_step(a, b, anchor, route[0])
                             elif wide_corner or turning or corner_corridor is not None:
-                                corridor = corner or corner_corridor
+                                corridor = corner if wide_corner or turning else corner_corridor
                                 if extra is not None:
                                     corridor += (extra,)
-                                validate = lambda a, b: check_cruise_step(a, b, corridor)
+                                if turning and corner_corridor is not None:
+                                    def validate(origin, proposal):
+                                        nonlocal chained_proposal
+                                        check_cruise_step(origin, proposal, corridor)
+                                        chained_proposal = proposal
+                                else:
+                                    validate = lambda a, b: check_cruise_step(a, b, corridor)
                             elif rolling:
                                 corridor = (anchor, route[0], aim)
                                 if anchor == route[0] and recenter_corridor is not None:
@@ -5944,13 +5955,17 @@ class Movement:
                                 # Keep braking toward the pivot until the projected turn fits.
                                 turning = False
                                 pivot = route[0]
-                                corridor = (anchor, pivot)
+                                corridor = corner_corridor or (anchor, pivot)
                                 directions = ground_directions(pivot[0] + .5 - x, pivot[2] + .5 - z)
                                 try:
                                     await send_input(False, move_vector=directions,
                                                      validate_step=partial(check_cruise_step, corridor=corridor))
                                 except _StraightWalkUnsafe:
                                     return abandon("unknown", "edge_unavailable")
+                            if chained_proposal is not None and self._input_position is not chained_proposal:
+                                # A synchronized pose superseded the proposed turn during its send.
+                                turning = False
+                                corridor = corner_corridor
                             last_cruise_corridor = corridor
                             if turning:
                                 corner_corridor = corner
