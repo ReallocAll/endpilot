@@ -46,6 +46,14 @@ Script results are JSON. To return the bytes from a script, use
 The built-in JSON `place_block` tool continues to report its inventory
 change with `user_data_hex` on each observed stack.
 
+The worker supports `quick_move_window_slot`, `swap_window_slot_with_hotbar`,
+`distribute_cursor`, and `collect_to_cursor` as described in
+[Organize window slots](#organize-window-slots). Quick move, distribution,
+and collection expose `confirmed_count`, ordered `steps` and `stop_reason`.
+On interruption, read confirmed steps from the exception's
+`transfer_progress` when present. Hotbar swap returns the matching verdict
+with its request ID, or `None` for a no-op.
+
 ## Move items between an ender chest or shulker box and main inventory
 
 On protocol 2225, observe the ender chest or vanilla shulker box block before
@@ -816,6 +824,11 @@ required before another item-stack request can use the affected slot. After
 submission, cancelling the wait leaves the server request pending and EndPilot
 still applies its matching verdict. Armor trim recipes are available in the
 recipe catalog.
+
+Scripts started with `run_script` can look up the recipe, stage the inputs
+and call `apply_smithing` through the worker proxy. Read `reply.result.name`
+and `reply.client_request_id.raw_id` for the verdict, then
+`bot.inventory_slots[destination]` for the item observation.
 
 ## Preview anvil costs
 

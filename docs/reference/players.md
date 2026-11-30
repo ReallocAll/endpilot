@@ -441,6 +441,10 @@ A `miss` means the cached geometry clears the full segment. An unsupported
 or unobserved entity pose, or insufficient terrain data, yields `unknown`.
 Scripts started with `run_script` can call the same query and read the
 result fields on an attribute snapshot.
+The worker can also call `bot.observed_entity_geometry(runtime_id)` to read
+the entity, its position reference, reported pose and supported world box.
+The box is represented by two coordinate lists. Unobserved fields retain
+`None`.
 Bedrock's Script API can return no block along an oblique ray that reaches
 a surface within the same Euclidean distance.
 

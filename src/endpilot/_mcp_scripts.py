@@ -4,7 +4,7 @@ import asyncio
 from collections import deque
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import fields, replace
+from dataclasses import astuple, fields, replace
 from enum import Enum
 from fractions import Fraction
 from functools import partial
@@ -28,7 +28,8 @@ from .entities import EntityState
 from .inventory import _stack_snapshot
 from .placement import BoatPlacementResult, EntityPlacementResult, PlacementResult
 from .range_transfer import (
-    RangeTransferResult, transfer_container_range, transfer_inventory_range, transfer_item, transfer_range,
+    RangeTransferResult, _DOUBLE_CHEST_SIZE, transfer_container_range, transfer_inventory_range, transfer_item,
+    transfer_range,
 )
 from .trading import TradeManyResult
 from .world_environment import WorldTime
@@ -66,6 +67,7 @@ _CURSOR_TRANSFERS = (
     "take_inventory_to_cursor", "take_container_to_cursor", "place_one_from_cursor",
     "return_cursor_to_inventory", "return_cursor_to_container",
 )
+_WINDOW_TRANSFERS = ("quick_move_window_slot", "distribute_cursor", "collect_to_cursor")
 _COLLECTION_STORAGE_CALLS = frozenset({"collect_targets", "collect_by_count", "collect_vein_by_count"})
 
 # The bridge owns this allowlist independently of the worker. Requests and
@@ -88,8 +90,9 @@ _MEMBERS = {
             get_tick get_control_state get_pending_form plan_navigation observed_block observed_block_state block_light sky_light observed_biome
             find_blocks find_block find_block_vein raycast_block raycast_player_view raycast_entity_view raycast_block_towards
             can_see_block column_coverage observed_bed inventory_count mining_face best_harvest_tool estimate_mining_ticks
-            observed_player_equipment entity_at_cursor nearest_player nearest_entity switch_follow_target
+            observed_player_equipment observed_entity_geometry entity_at_cursor nearest_player nearest_entity switch_follow_target
             complete_command_name complete_command recipes_all recipes_for get_recipe plan_recipe_delta preview_anvil
+            capture_simulation_state
         """,
         "async": """
             wait_ticks wait_for_prediction_steps wait_for_dimension_change wait_for_world_time_update wait_for_weather_update
@@ -107,6 +110,7 @@ _MEMBERS = {
             wait_for_terrain_coverage request_sub_chunk sleep stop_sleeping wake
             wait_for_inventory_item_count select_hotbar wait_for_held_item_change move_inventory_item
             swap_inventory_items swap_cursor_with_inventory swap_cursor_with_container click_window_slot drop_cursor_item
+            swap_window_slot_with_hotbar
             equip_armor unequip_armor equip_offhand unequip_offhand
             equip_creative_offhand_by_name equip_creative_armor_by_name
             drop_inventory_item drop_selected_item use_item consume release_using_item
@@ -115,6 +119,7 @@ _MEMBERS = {
             open_entity_container craft_recipe_auto open_trade trade_many
             stage_crafting_ingredient return_crafting_ingredient craft_recipe_grid craft_recipe_grid_to_cursor
             apply_anvil wait_for_enchant_options wait_for_enchant_choices stage_enchanting_item enchant take_enchanting_item
+            apply_smithing
             use_item_on place_block place_against place_entity place_oak_boat
             start_mining continue_mining stop_mining finish_mining
             mine_block collect_block collect_targets collect_by_count collect_vein_by_count equip_harvest_tool
@@ -137,7 +142,7 @@ _MEMBERS = {
         """,
     }.items()
     for name in names.split()
-} | dict.fromkeys((*_RANGE_TRANSFERS, *_CURSOR_TRANSFERS), "async")
+} | dict.fromkeys((*_RANGE_TRANSFERS, *_CURSOR_TRANSFERS, *_WINDOW_TRANSFERS), "async")
 
 _RECORDS = {
     "anvil": "AnvilPreview",
@@ -153,7 +158,7 @@ _RECORDS = {
     "containers": "ContainerWindow ContainerSlotChange FurnaceProgress BrewingProgress",
     "dimension_transition": "DimensionTransition",
     "enchanting": "EnchantOption Enchantment",
-    "entities": "EntityState PaintingSnapshot EntityAttribute EntityAttributeModifier EntityMovementUpdate "
+    "entities": "EntityState EntityGeometry PaintingSnapshot EntityAttribute EntityAttributeModifier EntityMovementUpdate "
                 "EntityMovement EntityLifecycleEvent EntityCursorResult EntitySpawn ItemPickup "
                 "PlayerEquipmentSnapshot VehicleLink VehicleLinkChange",
     "harvest": "HarvestTool HarvestToolAcquisition HarvestToolChest",
@@ -186,13 +191,13 @@ _NATIVE_SLOT_MAPS = frozenset({
 _SLOT_MAPS = _NATIVE_SLOT_MAPS | {"crafting_slots"}
 _ITEM_VERDICTS = frozenset({
     "move_inventory_item", "swap_inventory_items", "swap_cursor_with_inventory", "swap_cursor_with_container",
-    "click_window_slot", "drop_cursor_item",
+    "click_window_slot", "drop_cursor_item", "swap_window_slot_with_hotbar",
     "equip_armor", "unequip_armor", "equip_offhand", "unequip_offhand", "equip_creative_offhand_by_name",
     "equip_creative_armor_by_name",
     "drop_inventory_item",
     "take_from_container", "put_into_container", "swap_container_items",
     "craft_recipe_auto", "stage_crafting_ingredient", "return_crafting_ingredient",
-    "craft_recipe_grid", "craft_recipe_grid_to_cursor", "apply_anvil",
+    "craft_recipe_grid", "craft_recipe_grid_to_cursor", "apply_anvil", "apply_smithing",
     "stage_enchanting_item", "enchant", "take_enchanting_item",
 })
 _ERROR_FIELDS = {SleepRejected: "translation_key", ColumnCoverageInvalidated: "reason", MiningFaceUnavailable: "status"}
@@ -349,7 +354,7 @@ def _snapshot(name, value, registry):
         value = {slot: _stack_snapshot(item) for slot, item in value.items()}
     elif name == "offhand_item":
         value = _stack_snapshot(value)
-    elif name in ("click_window_slot", "drop_cursor_item") and value is None:
+    elif name in ("click_window_slot", "drop_cursor_item", "swap_window_slot_with_hotbar") and value is None:
         return None
     elif name in _ITEM_VERDICTS:
         return _record({"result": _record({"name": value.result.name}),
@@ -365,6 +370,9 @@ def _snapshot(name, value, registry):
                                       "params": _project(message.params)}) for message in output.messages],
             }),
         })
+    elif name == "capture_simulation_state" and value is not None:
+        # Include the bounded private terrain for local stepping in the worker.
+        return astuple(value)
     return _project(value, registry)
 
 
@@ -432,7 +440,7 @@ def _collection_storage(value):
     })
 
 
-def _bind(member, args, kwargs, *, allow_storage=False, allow_terrain_columns=False):
+def _bind(member, args, kwargs, *, allow_storage=False, allow_terrain_columns=False, allow_slot_range=False):
     bound = inspect.signature(member).bind(*args, **kwargs)
     for name, value in bound.arguments.items():
         if name in _UNSUPPORTED_PARAMETERS and value is not None:
@@ -441,6 +449,10 @@ def _bind(member, args, kwargs, *, allow_storage=False, allow_terrain_columns=Fa
             value = _input_record(value)
         elif name in {"sections", "source_slots", "destination_slots"}:
             value = _input_range(value, name)
+        elif name == "slots" and allow_slot_range:
+            value = _input_range(value, name)
+            if isinstance(value, range) and len(value[:_DOUBLE_CHEST_SIZE + 1]) > _DOUBLE_CHEST_SIZE:
+                raise ValueError("too many window slots")
         elif name == "columns" and allow_terrain_columns:
             value = _input_terrain_columns(value)
         elif name == "storage" and value is not None:
@@ -809,7 +821,8 @@ class _Run:
             return
 
         bound = _bind(member, args, kwargs, allow_storage=name in _COLLECTION_STORAGE_CALLS,
-                      allow_terrain_columns=name == "wait_for_terrain_coverage")
+                      allow_terrain_columns=name == "wait_for_terrain_coverage",
+                      allow_slot_range=name in _WINDOW_TRANSFERS)
         if op == "filter_start":
             return self._start_filter(name, member, bound, request_id)
         value = member(*bound.args, **bound.kwargs)

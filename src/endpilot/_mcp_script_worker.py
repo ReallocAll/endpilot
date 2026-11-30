@@ -17,11 +17,12 @@ from types import SimpleNamespace
 
 from ._mcp_scripts import (
     _COLLECTION_STORAGE_CALLS, _CURSOR_TRANSFERS, _ERROR_FIELDS, _ERROR_PROGRESS, _FILTER_PARAMETERS,
-    _INPUT_RECORDS, _MAX_FRAME, _MAX_OUTGOING_FRAMES, _RANGE_TRANSFERS, _SLOT_MAPS, _read,
+    _INPUT_RECORDS, _MAX_FRAME, _MAX_OUTGOING_FRAMES, _RANGE_TRANSFERS, _SLOT_MAPS, _WINDOW_TRANSFERS, _read, _tuples,
 )
 from .blocks import Blocks, MiningAborted
 from .bot import Bot
 from .collection_storage import CollectionStorage
+from .simulation import PlayerSimulationState, _Terrain
 
 
 class _RemoteError(RuntimeError):
@@ -35,7 +36,7 @@ _REMOTE_ERRORS = {error.__name__: error for error in (
     MiningAborted, OSError, PermissionError, RuntimeError, TimeoutError, TypeError, ValueError,
 )}
 _SDK_ERRORS = {cls.__name__: (cls, name) for cls, name in _ERROR_FIELDS.items()}
-_SETTLED_PROGRESS = (dict.fromkeys((*_RANGE_TRANSFERS, *_CURSOR_TRANSFERS), "transfer_progress")
+_SETTLED_PROGRESS = (dict.fromkeys((*_RANGE_TRANSFERS, *_CURSOR_TRANSFERS, *_WINDOW_TRANSFERS), "transfer_progress")
                      | dict.fromkeys(_COLLECTION_STORAGE_CALLS, "collection_progress")
                      | {"trade_many": "trade_progress"})
 
@@ -225,7 +226,11 @@ class _Channel:
     def reply(frame, name):
         if "error" in frame:
             raise _remote_error(frame["error"])
-        value = _decode(frame["value"])
+        value = frame["value"]
+        if name == "capture_simulation_state" and value is not None:
+            feet, velocity, on_ground, yaw, terrain = _tuples(value)
+            return PlayerSimulationState(feet, velocity, on_ground, yaw, _Terrain(*terrain))
+        value = _decode(value)
         if name in _SLOT_MAPS and value is not None:
             return {int(slot): item for slot, item in value.items()}
         return value

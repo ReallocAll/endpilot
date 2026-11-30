@@ -505,6 +505,11 @@ Set `yaw` on an input to turn in Bedrock degrees while keeping the previous
 tick's world-space momentum. Omit it to keep the last yaw. Each returned state
 can start another branch, including after disconnect.
 
+In a script started with `run_script`, capture the state through the proxy and
+import `PlayerSimulationControls` and `simulate_player_step` inside the script.
+The worker gets a `PlayerSimulationState` with its own terrain copy. Step it
+inside the worker and return the fields you want to read with `observe_script`.
+
 The model clips movement against observed full blocks and the slab and stair
 geometry listed above. It can step up half a block from the ground when there
 is headroom, fall from an edge and land on observed support. Capture returns
