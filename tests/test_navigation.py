@@ -444,7 +444,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.set_position(0.5, 0.5, on_ground=True)
         self.set_block((1, 99, 0), 1921718966)  # Oak planks.
         self.set_block((1, 100, 0), 1649868947)  # Open north-facing oak door.
-        upper, goal = (1, 101, 0), FootGoal((2, 100, 0))
+        upper, goal = (1, 101, 0), XZGoal((2, 0))
         self.set_block(upper, 1568108985)  # Mismatched iron upper half.
         self.assertEqual((await self.bot.navigate(goal)).status, "unreachable")
         self.set_block(upper, 1706008891)
@@ -453,7 +453,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.stream.sent, [])
         self.set_block((1, 99, 0), ids["air"], layer=1)
         result = await self.bot.navigate(goal)
-        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertEqual((result.status, result.stand_position), ("reached", (2, 100, 0)))
 
     async def test_oak_stair_turn_checks_bank_when_no_new_pose_arrives(self):
         self.blocks._player_game_type = "SURVIVAL"
@@ -691,29 +691,122 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     result = await self.bot.navigate(goal, rules=rules)
                     self.assertEqual((result.status, result.stand_position, result.frames), ("reached", position, 0))
 
-    async def test_equivalent_foot_goals_keep_straight_cruise_and_public_goal(self):
+    async def test_equivalent_goals_keep_straight_cruise_and_public_goal(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
-        for x in range(5):
+        for x in range(8):
             for y in (99, 100, 101):
                 self.set_block((x, y, 0), self.STONE if y == 99 else self.AIR)
                 self.set_block((x, y, 0), self.AIR, layer=1)
-        foot = FootGoal((4, 100, 0))
-        rules = NavigationRules(4, 0)
+        for x in range(6, 10):
+            for z in (-1, 0, 1):
+                for y in range(99, 104):
+                    solid = y == 99 or (y == 100 and z != 0)
+                    self.set_block((x, y, z), self.STONE if solid else self.AIR)
+                    self.set_block((x, y, z), self.AIR, layer=1)
+        chest = (8, 100, 0)
+        self.set_block(chest, 3162850062)
+        entity_id, _ = self.spawn_navigation_actor(x=7.5)
+        foot = FootGoal((7, 100, 0))
+        axis = XZGoal((7, 0))
+        rules = NavigationRules(7, 0)
         runs = []
-        for goal in (foot, AnyGoal((foot,)), AllGoal((AnyGoal((foot,)),))):
+        sleep = asyncio.sleep
+
+        async def yield_frame(delay):
+            await sleep(0 if delay == .05 else delay)
+
+        for goal in (foot, axis, NearXZGoal((7, 0), 0), NearGoal((7.5, 100, .5), 0),
+                     EntityNearGoal(entity_id, .25), BlockInteractionGoal(chest, max_distance=1.4),
+                     AnyGoal((foot,)), AllGoal((AnyGoal((axis,)), YGoal(100)))):
             self.set_position(.5, .5, on_ground=True, teleport=True)
             self.stream.sent.clear()
             events = []
             plan = self.bot.plan_navigation(goal, rules=rules)
-            result = await self.bot.navigate(goal, rules=rules, on_event=events.append)
+            with patch("endpilot.movement.asyncio.sleep", yield_frame):
+                result = await self.bot.navigate(goal, rules=rules, on_event=events.append)
             self.assertEqual((plan.goal, plan.status, result.status, result.stand_position),
                              (goal, "found", "reached", foot.position))
             self.assertTrue(all(event.goal == goal for event in events))
-            runs.append((plan.nodes, plan.expanded, result.frames,
+            runs.append((plan.nodes, result.frames,
                          [round(frame.pos.x, 5) for frame in self.stream.sent]))
             self.assert_released()
-        self.assertEqual(runs, [runs[0]] * 3)
+        self.assertEqual(runs, [runs[0]] * len(runs))
+        self.assertLessEqual(len(self.stream.sent), 43)
+
+    async def test_crosses_adjacent_dry_path_and_carpet_at_footprint_height(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        ids = self.prepare_vegetation_corridor(hashed=True)
+        path, carpet = (0, 100, 0), (1, 100, 0)
+        self.set_block((0, 99, 0), 0x73C709FB)
+        self.set_block(carpet, 1037929218)
+        rules = NavigationRules(1, 0)
+        sleep = asyncio.sleep
+
+        async def yield_frame(delay):
+            await sleep(0 if delay == .05 else delay)
+
+        for source, destination in ((path, carpet), (carpet, path)):
+            y = 101.62 + (1 if source == carpet else -1) / 16
+            goal = NearXZGoal((destination[0], 0), 0)
+            for case, position, layer, block, restore, status in (
+                ("dry", None, 0, None, None, "found"),
+                ("wet", (destination[0], 99, 0), 1, ids["water"], self.AIR, "unreachable"),
+                ("unknown", (destination[0], 99, 0), 1, ids["unknown"], self.AIR, "unknown"),
+                ("blocked", (destination[0], 101, 0), 0, self.STONE, self.AIR, "unreachable"),
+            ):
+                with self.subTest(source=source, case=case):
+                    if position is not None:
+                        self.set_block(position, block, layer=layer)
+                    self.set_position(source[0] + .5, .5, y=y, on_ground=True)
+                    self.stream.sent.clear()
+                    plan = self.bot.plan_navigation(goal, rules=rules)
+                    self.assertEqual(plan.status, status)
+                    with patch("endpilot.movement.asyncio.sleep", yield_frame):
+                        result = await self.bot.navigate(goal, rules=rules)
+                    if case != "dry":
+                        self.assertEqual((result.status, result.frames), (status, 0))
+                        self.assertEqual(self.stream.sent, [])
+                        self.set_block(position, restore, layer=layer)
+                        continue
+                    self.assertEqual(plan.nodes, (source, destination))
+                    self.assertEqual((result.status, result.stand_position), ("reached", destination))
+                    self.assertTrue(any(.71 < frame.pos.x < 1 for frame in self.moving_input()))
+                    for frame in self.stream.sent:
+                        expected = 101.62 + (1 if frame.pos.x > .7 else -1) / 16
+                        self.assertAlmostEqual(frame.pos.y, expected, places=4)
+                    self.assertFalse(self.jump_input())
+                    self.assert_released()
+
+    async def test_stop_uses_surface_height_for_neutral_coast_into_carpet(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.prepare_vegetation_corridor(hashed=True)
+        self.set_block((0, 99, 0), 0x73C709FB)
+        self.set_block((1, 100, 0), 1037929218)
+        self.set_position(.54, .5, y=101.62 - 1 / 16, on_ground=True)
+        first = asyncio.Event()
+        self.stream.on_send = first.set
+
+        async with asyncio.TaskGroup() as tasks:
+            action = tasks.create_task(self.bot.navigate(XZGoal((1, 0)), rules=NavigationRules(1, 0)))
+            await asyncio.wait_for(first.wait(), 2)
+            await self.bot.stop_moving()
+
+        result = action.result()
+        self.assertEqual((result.status, result.frames), ("stopped", 1))
+        first_input, _, final = self.stream.sent
+        self.assertLess(first_input.pos.x, .7)
+        self.assertGreater(final.pos.x, .7)
+        self.assertAlmostEqual(final.pos.y, 101.62 + 1 / 16, places=4)
+        self.assert_released()
+        self.stream.on_send = None
+        goal = XZGoal((0, 0))
+        self.assertEqual(self.bot.plan_navigation(goal).status, "found")
+        resumed = await self.bot.navigate(goal)
+        self.assertEqual((resumed.status, resumed.stand_position), ("reached", (0, 100, 0)))
+        self.assertAlmostEqual(self.stream.sent[-1].pos.y, 101.62 - 1 / 16, places=4)
 
     async def test_same_shape_wool_carpets_keep_the_same_walking_profile(self):
         self.blocks._player_game_type = "SURVIVAL"
@@ -948,9 +1041,10 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.set_block((2, 99, 0), 0x73C709FB)
         self.set_position(0.5, 0.5, on_ground=True)
         self.stream.sent.clear()
-        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
-        result = await self.bot.navigate(goal, rules=rules)
-        self.assertEqual((result.status, result.frames, result.matches), ("unreachable", 0, ()))
+        for restricted_goal in (goal, AllGoal((XZGoal((2, 0)), goal))):
+            self.assertEqual(self.bot.plan_navigation(restricted_goal, rules=rules).status, "unreachable")
+            result = await self.bot.navigate(restricted_goal, rules=rules)
+            self.assertEqual((result.status, result.frames, result.matches), ("unreachable", 0, ()))
         self.assertEqual(self.stream.sent, [])
 
     async def test_foot_goal_matches_the_support_height_across_a_dry_grass_path_edge(self):
@@ -1127,7 +1221,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([plan.nodes for plan in plans], [clear.nodes])
         self.assert_released()
 
-    async def test_dry_foot_goal_keeps_moving_around_an_observed_wide_corner(self):
+    async def test_dry_composed_axis_goal_keeps_moving_around_an_observed_wide_corner(self):
         await self.assert_dry_goal_keeps_moving_around_an_observed_wide_corner(interaction=False)
 
     async def test_dry_interaction_goal_keeps_moving_around_an_observed_wide_corner(self):
@@ -1151,7 +1245,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             self.set_block((4, 101, 4), self.AIR)
             goal = BlockInteractionGoal(chest, max_distance=1.55)
         else:
-            goal = FootGoal(end)
+            goal = AllGoal((NearXZGoal((end[0], end[2]), 0), YGoal(end[1])))
         rules = NavigationRules(7, 0)
         for case in ("wide", "tight", "late", "missing", "budget"):
             with self.subTest(case=case):
@@ -1449,7 +1543,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     result = await self.bot.navigate(goal, rules=option)
                     self.assertEqual((result.status, result.frames), (status, 0))
                 self.set_block(position, restore, layer=layer)
-        self.assertEqual(self.bot.plan_navigation(XZGoal((1, 0)), rules=rules).status, "unreachable")
+        self.assertEqual(self.bot.plan_navigation(XZGoal((1, 0)), rules=rules).status, "found")
         self.set_position(0.5, 0.5, y=101.62 - 1 / 16, on_ground=True)
         self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
         self.set_block((0, 99, 0), path_id)
@@ -4209,7 +4303,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((plan.status, plan.nodes), ("found", (source, landing, goal)))
                 self.assertEqual(self.stream.sent, [])
 
-    async def test_singleton_composed_foot_goal_descends_then_turns(self):
+    async def test_composed_axis_goal_descends_then_turns(self):
         self.prepare_descent()
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
@@ -4220,7 +4314,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         for y in range(99, 102):
             self.set_block((2, y, 0), self.STONE)
         self.correct_position(0.5, 101.62, 0.5, on_ground=True, tick=0)
-        goal = AllGoal((AnyGoal((FootGoal(destination),)),))
+        goal = AllGoal((XZGoal((destination[0], destination[2])), YGoal(destination[1])))
         rules = NavigationRules(3, 2)
         plan = self.bot.plan_navigation(goal, rules=rules)
         self.assertEqual((plan.status, plan.nodes), ("found", (source, landing, destination)))
@@ -5878,7 +5972,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([event.kind for event in events if event.kind in ("started", "finished")],
                          ["started", "finished"])
 
-    async def test_follow_cruises_on_known_dry_legs_and_still_parks(self):
+    async def test_follow_cruises_on_known_dry_legs_and_parks_on_partial_heights(self):
         self.prepare_terrain()
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
@@ -5886,6 +5980,8 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             for y in (99, 100, 101):
                 self.set_block((x, y, 0), self.STONE if y == 99 else self.AIR)
                 self.set_block((x, y, 0), self.AIR, layer=1)
+        self.set_block((4, 99, 0), 0x73C709FB)
+        self.set_block((6, 100, 0), 1037929218)
         self.set_position(.5, .5, on_ground=True)
         unique_id, runtime_id = self.spawn_navigation_actor(x=4.5)
         goal = EntityNearGoal(unique_id, 0.25)
@@ -5902,10 +5998,12 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 first = await asyncio.wait_for(arrivals.get(), 2)
                 first_crossing = next(frame for frame in self.stream.sent[:first] if frame.pos.x >= 1.5)
                 self.assertGreater(first_crossing.pos_delta.x, .12)
+                self.assertAlmostEqual(self.stream.sent[first - 1].pos.y, 101.62 - 1 / 16, places=4)
                 self.assertFalse(action.done())
                 self.move_villager(runtime_id, x=6.5)
                 second = await asyncio.wait_for(arrivals.get(), 2)
                 self.assertGreater(second, first)
+                self.assertAlmostEqual(self.stream.sent[second - 1].pos.y, 101.62 + 1 / 16, places=4)
                 await self.bot.stop_moving()
                 self.assertEqual((await action).status, "stopped")
                 self.assertFalse(any(frame.move.x or frame.move.y for frame in self.stream.sent[second:]))

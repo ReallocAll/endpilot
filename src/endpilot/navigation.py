@@ -485,6 +485,7 @@ class _GoalState:
     def check(
         self, cell: Cell, *, eye: Point | None = None, visibility_standing: Callable[[], bool] | None = None,
         edited_blocks: "_EditedBlocks | None" = None,
+        interaction_stance: Callable[[Cell], bool | None] | None = None,
     ) -> tuple[bool | None, tuple[BlockFaceMatch, ...]]:
         goal = self.goal
         if isinstance(goal, FootGoal):
@@ -530,16 +531,23 @@ class _GoalState:
             x, y, z = cell
             if isinstance(goal, BlockPlacementGoal) and goal.destination in (cell, (x, y + 1, z)):
                 return False, ()
+            stance = (interaction_stance(cell)
+                      if isinstance(goal, BlockInteractionGoal) and interaction_stance is not None else True)
+            if stance is False:
+                return False, ()
             probe = self.interaction_probe if edited_blocks is None else _interaction_probe(goal, edited_blocks)
             hit = probe(eye if eye is not None else (x + 0.5, y + 1.62, z + 0.5))
             if hit.status == "hit":
+                if stance is None:
+                    return None, ()
                 assert hit.position is not None and hit.face is not None and hit.click_pos is not None
                 if isinstance(goal, BlockPlacementGoal):
                     return True, (BlockPlacementMatch(hit.position, hit.face, hit.click_pos, goal.destination),)
                 return True, (BlockInteractionMatch(hit.position, hit.face, hit.click_pos),)
             return (None if hit.status == "unknown" else False), ()
 
-        values = tuple(child.check(cell, eye=eye, visibility_standing=visibility_standing, edited_blocks=edited_blocks)
+        values = tuple(child.check(cell, eye=eye, visibility_standing=visibility_standing,
+                                   edited_blocks=edited_blocks, interaction_stance=interaction_stance)
                        for child in self.children)
         if isinstance(goal, AllGoal):
             if any(value is False for value, _ in values):
@@ -827,17 +835,14 @@ class _StandingGraph:
         self, goal: _GoalState, cell: Cell, *, eye: Point | None = None,
         visibility_standing: Callable[[], bool] | None = None,
     ) -> tuple[bool | None, tuple[BlockFaceMatch, ...]]:
-        stance = True
-        if self.grass_path_walking is not None and isinstance(_singleton_goal(goal.goal), BlockInteractionGoal):
-            # A dry path can carry this route without becoming a raycast stance.
-            stance = self.blocks._flat_stance(cell, allow_vegetation=True)
-            if stance is False:
-                return False, ()
-        if isinstance(self.blocks, _EditedBlocks):
-            matches, faces = goal.check(cell, eye=eye, visibility_standing=visibility_standing, edited_blocks=self.blocks)
-        else:
-            matches, faces = goal.check(cell, eye=eye, visibility_standing=visibility_standing)
-        return (None, ()) if stance is None and matches is not False else (matches, faces)
+        # Traversal over partial-height surfaces does not establish a block interaction stance.
+        edited_blocks = self.blocks if isinstance(self.blocks, _EditedBlocks) else None
+        return goal.check(cell, eye=eye, visibility_standing=visibility_standing,
+                          edited_blocks=edited_blocks,
+                          interaction_stance=self._interaction_stance if self.grass_path_walking else None)
+
+    def _interaction_stance(self, cell: Cell) -> bool | None:
+        return self.blocks._flat_stance(cell, allow_vegetation=True)
 
     def in_bounds(self, cell: Cell) -> bool:
         return self._min_y <= cell[1] <= self._max_y and self._in_horizontal_bounds(cell)
@@ -882,7 +887,9 @@ class _StandingGraph:
         if self.carpet_walking and (self.blocks._walking_carpet(source) or self.blocks._walking_carpet(destination)):
             if source[1] != destination[1] or abs(source[0] - destination[0]) + abs(source[2] - destination[2]) != 1:
                 return False
-            stances = (self.blocks._carpet_walk_stance(source), self.blocks._carpet_walk_stance(destination))
+            allow_path = self.grass_path_walking is not None and self.grass_path_walking()
+            stances = tuple(self.blocks._carpet_walk_stance(cell, allow_path=allow_path)
+                            for cell in (source, destination))
             return False if False in stances else True if all(stances) else None
         if (span := _water_crossing_span(source, destination)) is not None:
             x, y, z = destination
@@ -1176,7 +1183,7 @@ class _StandingGraph:
                     actions.extend(reversed(edits_by_arrival[state]))
                 state = previous[state]
             nodes = tuple(reversed(path))
-            if not actions and isinstance(goal.goal, FootGoal) and dry_flat_stance is not None and len(nodes) >= 5:
+            if not actions and dry_flat_stance is not None and len(nodes) >= 5:
                 nodes = self._straighten_flat_dogleg(nodes, dry_flat_stance, expired)
             return nodes, tuple(reversed(actions))
 

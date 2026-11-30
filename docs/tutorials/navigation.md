@@ -359,12 +359,14 @@ Passable ground cover does not imply that slowing, damaging, or interactive
 blocks are treated as air.
 A one-block ascent can enter beneath a known full-cell vanilla leaf canopy
 when the launch and both landing body layers still have clear space.
-Dry blue, red, black, and moss carpets, and flat pale moss carpets or those with
-one short side, can carry ordinary `FootGoal` navigation on observed
-dry full grass or stone, including transitions to or from observed walkable
-ground cover. The feet rise by 1/16 block until they clear the carpet. Wet,
-obstructed, or unobserved footing is not assumed passable. Snow
-layers are not part of this rule.
+With standard Survival movement, ordinary routes can cross observed dry grass
+paths and supported carpets. These include flat wool and moss carpets and
+pale moss carpets with at most one short side. A carpet needs dry full grass
+or stone underneath.
+On a seam between carpet and grass path, the highest support under the feet
+determines the walking height. The route needs observed clearance in both block
+layers. Block interaction still uses an ordinary full-height stance and checks
+the ray from the actual eye position after settling.
 Elevation changes require server landing evidence before continuing. A ladder
 descent waits for a grounded server correction at the ladder foot before
 stepping off. Use `reached` and the final match to choose a click, then observe

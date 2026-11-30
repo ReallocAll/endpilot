@@ -2356,12 +2356,14 @@ class Blocks:
                       for side in ("north", "east", "south", "west"))
         return properties["upper_block_bit"] == 0 and "tall" not in sides and sides.count("short") <= 1
 
-    def _carpet_walk_stance(self, cell: tuple[int, int, int]) -> bool | None:
-        """Require dry, calibrated full-block footing and two clear body layers."""
+    def _carpet_walk_stance(self, cell: tuple[int, int, int], *, allow_path: bool = False) -> bool | None:
+        """Check a carpet stance or the dry floor next to it."""
         x, y, z = cell
         floor = (x, y - 1, z)
         block = self.observed_block(floor)
         state = None if block is None else self._vanilla_state(block.runtime_id)
+        if allow_path and state is not None and state.name == "minecraft:grass_path":
+            return self._dry_grass_path_stance(cell)
         support = (False if block is not None and block.is_air is True else
                    None if state is None else state.unit_cube and not state.unsafe_support
                    and state.name in ("minecraft:grass_block", "minecraft:stone"))
