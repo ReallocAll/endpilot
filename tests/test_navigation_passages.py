@@ -1,0 +1,562 @@
+import asyncio
+from dataclasses import replace
+from itertools import product
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from endpilot import FootGoal, NavigationPassage, NavigationRules, PlayerAbilities
+from endpilot.blocks import HASHED_AIR_RUNTIME_ID, vanilla_block_state_from_properties
+from endpilot.entities import Entities
+from endpilot.movement import Movement
+from endpilot.protocol import write_batch
+from test_placement import STONE, _PlacementHarness
+
+
+LOWER, UPPER = (2, 100, 0), (2, 101, 0)
+GOAL = FootGoal((4, 100, 0))
+WOOD_CLOSED, WOOD_OPEN, WOOD_UPPER = 1832207010, 2660215111, 2887513581
+RULES = NavigationRules(vertical_radius=0, open_passages=(LOWER,))
+
+
+def gate(opened, facing):
+    return vanilla_block_state_from_properties(
+        "minecraft:fence_gate", {"open_bit": opened, "in_wall_bit": 0, "minecraft:cardinal_direction": facing},
+        hashed=True,
+    ).runtime_id
+
+
+class NavigationPassageTests(_PlacementHarness):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        movement = Movement(self.packets, 7)
+        movement._unsubscribe = self.packets.subscribe_raw(movement._on_packet)
+        movement._gap_jump_allowed = lambda: True
+        self.blocks._player_game_type = "SURVIVAL"
+        self.bot._movement = self.blocks.movement = self.containers.movement = self.movement = movement
+        self.bot._inventory = self.inventory
+        self.bot._creative.close = lambda: None
+        self.addAsyncCleanup(self.bot.close)
+
+    async def corridor(self, lower=WOOD_CLOSED, upper=WOOD_UPPER, *, second_row=False, held=0, west=True):
+        terrain = []
+        for cell in product(range(-1, 6), range(98, 104), range(-1, 3)):
+            x, y, z = cell
+            walkable = 0 <= x <= 4 and y in (100, 101) and z in (range(2) if second_row else (0,))
+            block = HASHED_AIR_RUNTIME_ID if walkable else STONE
+            if cell == LOWER:
+                block = lower
+            elif cell == UPPER:
+                block = upper
+            terrain.extend((self.block(cell, block), self.block(cell, layer=1)))
+        pose = self.b.MovePlayerPacket(
+            player_id=7, pos=self.b.Vec3(x=.5 if west else 4.5, y=101.62, z=.5), on_ground=True,
+        )
+        await self.deliver(*terrain, pose, self.slot(held), *(self.slot(0, slot=i) for i in range(1, 9)))
+        self.wire.sent.clear()
+
+    def clicks(self):
+        return [packet.variant_transaction for packet in self.wire.sent if isinstance(packet, self.b.InventoryTransactionPacket)]
+
+    def receipts(self, *lower_ids, lower=LOWER):
+        originals = iter(lower_ids)
+        send = self.packets.send
+
+        async def record(packet, **kwargs):
+            await send(packet, **kwargs)
+            if isinstance(packet, self.b.InventoryTransactionPacket):
+                runtime_id = next(originals, None)
+                if runtime_id is not None:
+                    await self.deliver(self.block(lower, runtime_id))
+
+        return patch.object(self.packets, "send", record)
+
+    async def test_one_authorized_door_is_opened_crossed_and_restored(self):
+        await self.corridor()
+        self.assertEqual(self.bot.plan_navigation(GOAL).status, "unreachable")
+        self.assertEqual((await self.bot.navigate(GOAL)).status, "unreachable")
+        self.assertFalse(self.wire.sent)
+        plan = self.bot.plan_navigation(GOAL, rules=RULES)
+        self.assertEqual(plan.passages, (NavigationPassage((1, 100, 0), LOWER, (WOOD_CLOSED, WOOD_UPPER)),))
+        self.assertFalse(self.wire.sent)
+        events = []
+        with self.receipts(WOOD_OPEN, WOOD_CLOSED):
+            result = await self.bot.navigate(GOAL, rules=RULES, on_event=events.append)
+        self.assertEqual((result.status, result.stand_position), ("reached", GOAL.position))
+        self.assertEqual([event.passage_phase for event in events if event.kind == "passage"],
+                         ["opened", "passed", "restored"])
+        clicks = self.clicks()
+        self.assertEqual(len(clicks), 2)
+        self.assertTrue(all(click.item.id == 0 and (click.pos.x, click.pos.y, click.pos.z) in (LOWER, UPPER)
+                            for click in clicks))
+        self.assertEqual(self.bot.observed_block_state(LOWER).runtime_id, WOOD_CLOSED)
+        self.assertEqual(self.bot.observed_block_state(UPPER).runtime_id, WOOD_UPPER)
+        self.assertFalse(self.blocks._block_observers)
+
+    async def test_neighbor_support_enters_the_route_before_a_partial_window_opens_the_door(self):
+        await self.corridor()
+        start = (-1, 100, 0)
+        await self.deliver(
+            *(self.block((-1, y, 0)) for y in (99, 100, 101)),
+            self.b.MovePlayerPacket(player_id=7, pos=self.b.Vec3(x=-.1, y=101.62, z=.5), on_ground=True),
+        )
+        self.wire.sent.clear()
+        rules = replace(RULES, search_radius=4)
+        plan = self.bot.plan_navigation(GOAL, rules=rules)
+        self.assertEqual((plan.status, plan.nodes[:2], plan.endpoint), ("partial", (start, (0, 100, 0)), (3, 100, 0)))
+        self.assertEqual(plan.passages, (NavigationPassage((1, 100, 0), LOWER, (WOOD_CLOSED, WOOD_UPPER)),))
+
+        events = []
+        with self.receipts(WOOD_OPEN, WOOD_CLOSED):
+            result = await self.bot.navigate(GOAL, rules=rules, on_event=events.append)
+        self.assertEqual((result.status, result.stand_position), ("reached", GOAL.position))
+        self.assertEqual([event.passage_phase for event in events if event.kind == "passage"],
+                         ["opened", "passed", "restored"])
+        self.assertEqual(len(self.clicks()), 2)
+        first = self.wire.sent[0]
+        self.assertIsInstance(first, self.b.PlayerAuthInputPacket)
+        self.assertGreater(first.pos.x, -.1)
+        self.assertAlmostEqual(first.pos.y, 101.62, places=4)
+        frames = [packet for packet in self.wire.sent if isinstance(packet, self.b.PlayerAuthInputPacket)]
+        self.assertEqual([list(frame.input_data) for frame in frames[-2:]], [[], []])
+
+    async def test_announced_terrain_beyond_closed_door_is_requested_before_movement_or_click(self):
+        await self.assert_chunk_door(14)
+
+    async def test_closed_door_on_the_last_column_cell_requests_its_missing_neighbor(self):
+        await self.assert_chunk_door(15)
+
+    async def test_seam_door_without_permission_does_not_request_the_neighbor(self):
+        await self.assert_chunk_door(15, allowed=False, expected="unreachable")
+
+    async def test_seam_door_keeps_unannounced_neighbor_unknown(self):
+        await self.assert_chunk_door(15, announced=False, expected="unknown")
+
+    async def test_loaded_solid_wall_beyond_the_seam_door_prevents_the_click(self):
+        await self.assert_chunk_door(15, blocked=True, expected="unreachable")
+
+    async def test_loaded_solid_wall_beyond_the_inset_door_prevents_the_click(self):
+        await self.assert_chunk_door(14, blocked=True, expected="unreachable")
+
+    async def assert_chunk_door(self, door_x, *, allowed=True, announced=True, blocked=False, expected="reached"):
+        b = self.b
+        lower, upper = (door_x, 100, 5), (door_x, 101, 5)
+        goal = FootGoal((17, 100, 5))
+        rules = replace(RULES, open_passages=(lower,) if allowed else ())
+        terrain = []
+        for cell in product(range(10, 16), range(98, 104), range(4, 7)):
+            x, y, z = cell
+            block = HASHED_AIR_RUNTIME_ID if x >= 11 and y in (100, 101) and z == 5 else STONE
+            if cell == lower:
+                block = WOOD_CLOSED
+            elif cell == upper:
+                block = WOOD_UPPER
+            terrain.extend((self.block(cell, block), self.block(cell, layer=1)))
+        if announced:
+            terrain.append(b.LevelChunkPacket(pos=b.ChunkPos(x=1, z=0), dimension_id=0,
+                                              client_request_sub_chunk_limit=-1))
+        await self.deliver(
+            *terrain, *(self.slot(0, slot=i) for i in range(9)),
+            b.MovePlayerPacket(player_id=7, pos=b.Vec3(x=door_x - 1.5, y=101.62, z=5.5), on_ground=True),
+        )
+        self.wire.sent.clear()
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unknown" if allowed else "unreachable")
+        self.assertFalse(self.wire.sent)
+        with self.receipts(WOOD_OPEN, WOOD_CLOSED, lower=lower):
+            send = self.packets.send
+
+            async def reply(packet, **kwargs):
+                await send(packet, **kwargs)
+                if isinstance(packet, b.SubChunkRequestPacket):
+                    self.assertEqual(len(self.wire.sent), 1)
+                    offset, = packet.sub_chunk_pos_offsets
+                    self.assertEqual((packet.center_pos.x + offset.x, packet.center_pos.y + offset.y,
+                                      packet.center_pos.z + offset.z), (1, 6, 0))
+                    walls = [(x, y, z) for x, y, z in product(range(16, 19), (100, 101), range(4, 7))
+                             if z != 5 or x == 18 or (x == 16 and blocked)]
+                    floors = [(x, 99, 5) for x in (16, 17)]
+                    await self.deliver(
+                        b.SubChunkPacket(
+                            dimension_type=0, center_pos=b.SubChunkPos(x=1, y=6, z=0),
+                            sub_chunk_data=[b.SubChunkPacket.SubChunkPacketData(
+                                sub_chunk_pos_offset=b.SubChunkPacket.SubChunkPosOffset(x=0, y=0, z=0),
+                                result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR,
+                            )],
+                        ),
+                        *(self.block(cell, STONE) for cell in (*floors, *walls)),
+                    )
+                elif isinstance(packet, b.InventoryTransactionPacket):
+                    self.assertEqual(self.blocks.column_coverage((1, 0)).received_section_ys, (6,))
+                    self.assertIsNotNone(self.blocks.observed_block((16, 100, 5)))
+
+            events = []
+            with patch.object(self.packets, "send", reply):
+                result = await self.bot.navigate(goal, rules=rules, on_event=events.append)
+
+        requests = [packet for packet in self.wire.sent if isinstance(packet, b.SubChunkRequestPacket)]
+        self.assertEqual(len(requests), int(allowed and announced))
+        self.assertEqual(result.status, expected)
+        if expected == "reached":
+            self.assertEqual(result.stand_position, goal.position)
+            self.assertEqual([event.plan.status for event in events if event.kind == "plan"],
+                             ["unknown", "found", "found", "found"])
+            self.assertEqual([event.passage_phase for event in events if event.kind == "passage"],
+                             ["opened", "passed", "restored"])
+            self.assertEqual(len(self.clicks()), 2)
+        else:
+            self.assertEqual((result.frames, result.stand_position, self.clicks()), (0, None, []))
+        self.assertEqual(self.bot.observed_block_state(lower).runtime_id, WOOD_CLOSED)
+
+    async def test_floor_loss_during_open_receipt_wait_releases_the_action(self):
+        await self.corridor()
+        send = self.packets.send
+        lost_at = None
+
+        async def lose_floor(packet, **kwargs):
+            nonlocal lost_at
+            await send(packet, **kwargs)
+            if isinstance(packet, self.b.InventoryTransactionPacket):
+                lost_at = len(self.wire.sent)
+                await self.deliver(self.block((1, 99, 0)))
+
+        with patch.object(self.packets, "send", lose_floor):
+            result = await asyncio.wait_for(self.bot.navigate(GOAL, rules=RULES, timeout=10), 4)
+        self.assertEqual((result.status, result.reason, len(self.clicks())), ("unknown", "passage_open_unconfirmed", 1))
+        self.assertEqual(len(self.wire.sent), lost_at)
+        self.assertFalse(self.movement._action_lock.locked())
+        await self.deliver(self.block(LOWER, WOOD_OPEN))
+
+    async def test_ground_loss_interrupts_open_receipt_wait_with_no_input_budget_left(self):
+        await self.corridor()
+        b = self.b
+        await self.deliver(b.MovePlayerPacket(player_id=7, pos=b.Vec3(x=1.5, y=101.62, z=.5), on_ground=True))
+        self.wire.sent.clear()
+        send = self.packets.send
+        removed = None
+
+        async def lose_floor(packet, **kwargs):
+            nonlocal removed
+            await send(packet, **kwargs)
+            if isinstance(packet, b.PlayerAuthInputPacket) and self.clicks() and removed is None:
+                async def remove_after_neutral_frame():
+                    await asyncio.sleep(.1)
+                    await self.deliver(self.block((1, 99, 0)))
+                removed = asyncio.create_task(remove_after_neutral_frame())
+                self.addAsyncCleanup(self.stop_task, removed)
+
+        with patch.object(self.packets, "send", lose_floor):
+            result = await asyncio.wait_for(self.bot.navigate(GOAL, rules=RULES, ticks=2, timeout=10), 2)
+        self.assertEqual((result.status, result.reason, result.frames, len(self.clicks())),
+                         ("unknown", "passage_open_unconfirmed", 0, 1))
+        await removed
+        self.assertEqual(len(self.wire.sent), 2)
+        self.assertFalse(self.movement._action_lock.locked())
+        await self.deliver(self.block(LOWER, WOOD_OPEN))
+
+    async def test_losing_door_floor_while_moving_holds_pose_until_fresh_ground_correction(self):
+        await self.corridor()
+        send = self.packets.send
+        lost_at = None
+
+        async def lose_floor(packet, **kwargs):
+            nonlocal lost_at
+            await send(packet, **kwargs)
+            if isinstance(packet, self.b.InventoryTransactionPacket):
+                await self.deliver(self.block(LOWER, WOOD_OPEN))
+            elif (isinstance(packet, self.b.PlayerAuthInputPacket) and self.clicks() and lost_at is None
+                  and (packet.move.x or packet.move.y)):
+                lost_at = len(self.wire.sent)
+                await self.deliver(self.block((2, 99, 0)))
+
+        with patch.object(self.packets, "send", lose_floor):
+            result = await asyncio.wait_for(self.bot.navigate(GOAL, rules=RULES, timeout=10), 4)
+        self.assertEqual((result.status, result.stand_position, len(self.clicks())), ("unknown", None, 1))
+        self.assertIsNotNone(lost_at)
+        cleanup = self.wire.sent[lost_at:]
+        self.assertTrue(cleanup)
+        self.assertTrue(all(not (packet.move.x or packet.move.y or packet.pos_delta.x or packet.pos_delta.z)
+                            for packet in cleanup))
+        self.assertTrue(self.bot.movement_state.moving)
+        retry = await self.bot.navigate(FootGoal((1, 100, 0)), rules=RULES)
+        self.assertEqual((retry.status, retry.frames), ("unknown", 0))
+        last = cleanup[-1]
+        await self.deliver(self.b.CorrectPlayerMovePredictionPacket(
+            pos=last.pos, pos_delta=self.b.Vec3(x=0, y=0, z=0), on_ground=True, tick=last.client_tick,
+        ))
+        self.assertFalse(self.bot.movement_state.moving)
+
+    async def test_floor_loss_at_restore_submission_rejects_the_click(self):
+        await self.corridor()
+        attempts = 0
+        send = self.packets.send
+
+        async def lose_floor(packet, **kwargs):
+            nonlocal attempts
+            if isinstance(packet, self.b.InventoryTransactionPacket):
+                attempts += 1
+                if attempts == 2:
+                    await self.deliver(self.block((3, 99, 0)))
+            await send(packet, **kwargs)
+            if isinstance(packet, self.b.InventoryTransactionPacket) and attempts == 1:
+                await self.deliver(self.block(LOWER, WOOD_OPEN))
+
+        with patch.object(self.packets, "send", lose_floor):
+            result = await asyncio.wait_for(self.bot.navigate(GOAL, rules=RULES, timeout=10), 5)
+        self.assertEqual((result.status, result.stand_position, attempts, len(self.clicks())), ("unknown", None, 2, 1))
+        self.assertEqual(self.bot.observed_block_state(LOWER).runtime_id, WOOD_OPEN)
+        self.assertFalse(self.movement._action_lock.locked())
+
+    async def test_equal_route_without_a_click_takes_precedence(self):
+        await self.corridor(second_row=True)
+        goal = FootGoal((4, 100, 1))
+        plan = self.bot.plan_navigation(goal, rules=RULES)
+        self.assertEqual((plan.status, plan.cost, plan.passages), ("found", 5, ()))
+        self.assertNotIn(LOWER, plan.nodes)
+        result = await self.bot.navigate(goal, rules=RULES)
+        self.assertEqual((result.status, result.stand_position, self.clicks()), ("reached", goal.position, []))
+
+    async def test_incomplete_mismatched_or_wet_door_is_never_clicked(self):
+        await self.corridor()
+        for replacement in (self.block(UPPER), self.block(UPPER, 1568108985),
+                            self.block(UPPER, 0x483B8B2A, layer=1)):
+            with self.subTest(replacement=replacement):
+                await self.deliver(self.block(UPPER, WOOD_UPPER), self.block(UPPER, layer=1), replacement)
+                result = await self.bot.navigate(GOAL, rules=RULES)
+                self.assertIn(result.status, ("unknown", "unreachable"))
+                self.assertEqual(self.clicks(), [])
+
+    async def test_gate_preserves_exact_state_or_reports_the_reversed_closed_state(self):
+        east, west = gate(False, "east"), gate(False, "west")
+        for side, opened, closed, expected in (("west", gate(True, "east"), east, "reached"),
+                                               ("east", gate(True, "west"), west, "unknown")):
+            with self.subTest(side=side):
+                await self.corridor(east, HASHED_AIR_RUNTIME_ID, west=side == "west")
+                goal = GOAL if side == "west" else FootGoal((0, 100, 0))
+                events = []
+                with self.receipts(opened, closed):
+                    result = await self.bot.navigate(goal, rules=RULES, on_event=events.append)
+                self.assertEqual((result.status, result.stand_position), (expected, goal.position))
+                self.assertEqual([event.passage_phase for event in events if event.kind == "passage"],
+                                 ["opened", "passed", "restored" if expected == "reached" else "restore_unknown"])
+                self.assertEqual(len(self.clicks()), 2)
+                self.assertEqual(self.bot.observed_block_state(LOWER).runtime_id, closed)
+                if expected == "unknown":
+                    self.assertEqual(result.reason, "passage_closed_orientation_changed")
+
+    async def test_rechecks_empty_hand_and_door_pair_at_the_send_boundary(self):
+        for change in (self.slot(1), self.block(UPPER)):
+            with self.subTest(change=change):
+                await self.corridor()
+                send = self.packets.send
+
+                async def change_before_send(packet, **kwargs):
+                    if isinstance(packet, self.b.InventoryTransactionPacket):
+                        await self.deliver(change)
+                    await send(packet, **kwargs)
+
+                with patch.object(self.packets, "send", change_before_send):
+                    result = await self.bot.navigate(GOAL, rules=RULES)
+                self.assertEqual((result.status, self.clicks()), ("unknown", []))
+
+    async def test_known_door_permission_denial_is_rejected_without_click(self):
+        await self.corridor()
+        self.bot._player_state = SimpleNamespace(
+            abilities=PlayerAbilities(abilities_set=1 << int(self.b.AbilitiesIndex.DOORS_AND_SWITCHES)),
+            close=lambda: None,
+            aclose=AsyncMock(),
+        )
+        result = await self.bot.navigate(GOAL, rules=RULES)
+        self.assertEqual((result.status, result.reason, self.clicks()), ("rejected", "passage_permission", []))
+
+    async def test_door_is_not_restored_after_an_observed_external_round_trip(self):
+        await self.corridor()
+        events = []
+
+        def observe(event):
+            events.append(event)
+            if event.passage_phase == "opened":
+                packets = self.block(LOWER, WOOD_CLOSED), self.block(LOWER, WOOD_OPEN)
+                self.wire.incoming.put_nowait(write_batch(self.bot.protocol.encode(packet) for packet in packets))
+
+        with self.receipts(WOOD_OPEN):
+            result = await self.bot.navigate(GOAL, rules=RULES, on_event=observe)
+        self.assertEqual((result.status, result.reason, len(self.clicks())), ("unknown", "passage_external_change", 1))
+        self.assertIn("external_change", [event.passage_phase for event in events])
+
+    async def test_actor_in_the_doorway_prevents_the_restore_click(self):
+        await self.corridor()
+        entities = self.bot._entities = self.movement._entities = Entities(self.packets, own_runtime_id=7)
+        entities.start()
+
+        def observe(event):
+            if event.passage_phase == "passed":
+                actor = self.b.AddActorPacket(entity_id=41, runtime_id=42, actor_type="minecraft:villager_v2",
+                                              pos=self.b.Vec3(x=2.5, y=100, z=.5))
+                self.wire.incoming.put_nowait(write_batch([self.bot.protocol.encode(actor)]))
+
+        with self.receipts(WOOD_OPEN):
+            result = await self.bot.navigate(GOAL, rules=RULES, on_event=observe)
+        self.assertEqual((result.status, result.stand_position, result.reason),
+                         ("unknown", GOAL.position, "passage_restore_unconfirmed"))
+        self.assertEqual(len(self.clicks()), 1)
+
+    async def test_cancellation_keeps_open_observation_and_sends_no_compensation(self):
+        await self.corridor()
+        events = []
+        at_open = None
+
+        def cancel(event):
+            nonlocal at_open
+            events.append(event)
+            if event.passage_phase == "opened":
+                at_open = len(self.wire.sent)
+                asyncio.current_task().cancel()
+
+        with self.receipts(WOOD_OPEN), self.assertRaises(asyncio.CancelledError):
+            await self.bot.navigate(GOAL, rules=RULES, on_event=cancel)
+        self.assertEqual([event.passage_phase for event in events if event.kind == "passage"],
+                         ["opened", "restore_unknown"])
+        self.assertEqual((events[-1].reason, len(self.clicks())), ("cancelled", 1))
+        self.assertIsNotNone(at_open)
+        self.assertTrue(all(not packet.move.x and not packet.move.y for packet in self.wire.sent[at_open:]
+                            if isinstance(packet, self.b.PlayerAuthInputPacket)))
+        self.assertFalse(self.movement.state.moving)
+        self.assertFalse(self.movement._action_lock.locked())
+
+    async def test_stop_returns_stopped_without_waiting_for_an_unconfirmed_open(self):
+        await self.corridor()
+        events = []
+        sent = asyncio.Event()
+        self.addCleanup(self.packets.subscribe_sent(lambda packet_id: sent.set()
+                        if packet_id == self.b.InventoryTransactionPacket.ID else None))
+        task = asyncio.create_task(self.bot.navigate(GOAL, rules=RULES, on_event=events.append))
+        self.addAsyncCleanup(self.stop_task, task)
+        await asyncio.wait_for(sent.wait(), 3)
+        await asyncio.wait_for(self.bot.stop_moving(), 1)
+        result = await task
+        self.assertEqual((result.status, result.reason, len(self.clicks())), ("stopped", "passage_open_unconfirmed", 1))
+        self.assertIn("open_unknown", [event.passage_phase for event in events])
+
+    async def test_manual_click_respects_the_active_passage_but_other_cells_still_submit(self):
+        await self.corridor()
+        sent = asyncio.Event()
+        self.addCleanup(self.packets.subscribe_sent(lambda packet_id: sent.set()
+                        if packet_id == self.b.InventoryTransactionPacket.ID else None))
+        task = asyncio.create_task(self.bot.navigate(GOAL, rules=RULES))
+        self.addAsyncCleanup(self.stop_task, task)
+        await asyncio.wait_for(sent.wait(), 3)
+        with self.assertRaisesRegex(RuntimeError, "passage.*unresolved click"):
+            await self.bot.use_item_on(UPPER)
+        other = (1, 99, 0)
+        await self.bot.use_item_on(other)
+        self.assertEqual([(click.pos.x, click.pos.y, click.pos.z) for click in self.clicks()][1:], [other])
+        await self.deliver(self.block(LOWER, WOOD_OPEN))
+        await self.bot.stop_moving()
+        await task
+
+    async def test_navigation_does_not_claim_a_manual_click_still_awaiting_observation(self):
+        await self.corridor()
+        await self.bot.use_item_on(UPPER)
+        result = await self.bot.navigate(GOAL, rules=RULES, timeout=3)
+        self.assertEqual((result.status, result.reason, len(self.clicks())), ("unknown", "passage_click_pending", 1))
+        await self.deliver(self.block(LOWER, WOOD_OPEN))
+        result = await self.bot.navigate(GOAL, rules=RULES)
+        self.assertEqual((result.status, result.stand_position, len(self.clicks())), ("reached", GOAL.position, 1))
+
+    async def test_open_container_respects_both_halves_of_a_navigation_click(self):
+        await self.corridor()
+        sent = asyncio.Event()
+        cleanup = self.packets.subscribe_sent(lambda packet_id: sent.set()
+                                              if packet_id == self.b.InventoryTransactionPacket.ID else None)
+        self.addCleanup(cleanup)
+        task = asyncio.create_task(self.bot.navigate(GOAL, rules=RULES))
+        self.addAsyncCleanup(self.stop_task, task)
+        await asyncio.wait_for(sent.wait(), 3)
+        for half in (LOWER, UPPER):
+            with self.subTest(half=half), self.assertRaisesRegex(RuntimeError, "passage.*unresolved click"):
+                await self.bot.open_container(half, timeout=.2)
+        self.assertEqual(len(self.clicks()), 1)
+
+        other = (1, 99, 0)
+        opening = await self.arm_click(self.bot.open_container(other))
+        await self.deliver(self.b.ContainerOpenPacket(
+            container_id=5, type=self.b.ContainerType.CONTAINER,
+            pos=self.b.BlockPos(x=other[0], y=other[1], z=other[2]), entity_unique_id=-1,
+        ))
+        self.assertEqual((await opening).position, other)
+        self.assertEqual([(click.pos.x, click.pos.y, click.pos.z) for click in self.clicks()][1:], [other])
+        await self.bot.stop_moving()
+        self.assertEqual((await task).status, "stopped")
+
+    async def test_navigation_does_not_restore_a_door_opened_by_open_container(self):
+        await self.corridor()
+        opening = await self.arm_click(self.bot.open_container(UPPER))
+        result = await self.bot.navigate(GOAL, rules=RULES)
+        self.assertEqual((result.status, result.reason, len(self.clicks())), ("unknown", "passage_click_pending", 1))
+
+        await self.deliver(self.block(LOWER, WOOD_OPEN))
+        events = []
+        result = await self.bot.navigate(GOAL, rules=RULES, on_event=events.append)
+        self.assertEqual((result.status, result.stand_position, len(self.clicks())), ("reached", GOAL.position, 1))
+        self.assertFalse(any(event.kind == "passage" for event in events))
+        self.assertFalse(opening.done())
+
+    async def test_unconfirmed_restore_allows_arrival_at_the_original_goal(self):
+        await self.corridor()
+        events = []
+        with self.receipts(WOOD_OPEN):
+            result = await self.bot.navigate(GOAL, rules=RULES, timeout=4.5, on_event=events.append)
+        self.assertEqual((result.status, result.reason, result.stand_position),
+                         ("unknown", "passage_restore_unconfirmed", GOAL.position))
+        self.assertEqual(len(self.clicks()), 2)
+        self.assertEqual([event.passage_phase for event in events if event.kind == "passage"],
+                         ["opened", "passed", "restore_unknown"])
+
+    async def test_restore_observation_can_arrive_while_walking_to_the_original_goal(self):
+        await self.corridor()
+        exited = False
+        original = self.packets.send
+
+        async def receive_during_walk(packet, **kwargs):
+            nonlocal exited
+            await original(packet, **kwargs)
+            if isinstance(packet, self.b.InventoryTransactionPacket) and len(self.clicks()) == 1:
+                await self.deliver(self.block(LOWER, WOOD_OPEN))
+            if (isinstance(packet, self.b.PlayerAuthInputPacket) and len(self.clicks()) == 2
+                    and not exited and packet.pos.x > 4.05):
+                exited = True
+                await self.deliver(self.block(LOWER, WOOD_CLOSED))
+
+        with patch.object(self.packets, "send", receive_during_walk):
+            result = await self.bot.navigate(GOAL, rules=RULES, timeout=4.5)
+        self.assertTrue(exited)
+        self.assertEqual((result.status, result.stand_position, len(self.clicks())), ("reached", GOAL.position, 2))
+
+    async def test_door_receipts_follow_neutral_input_after_the_click(self):
+        await self.corridor()
+        original = self.packets.send
+        pending = None
+        receipts = []
+        b = self.b
+
+        async def receive_after_input(packet, **kwargs):
+            nonlocal pending
+            await original(packet, **kwargs)
+            if isinstance(packet, b.InventoryTransactionPacket):
+                self.assertIsNone(pending)
+                pending = WOOD_OPEN if not receipts else WOOD_CLOSED
+            if isinstance(packet, b.PlayerAuthInputPacket) and pending is not None:
+                self.assertEqual((packet.move.x, packet.move.y), (0, 0))
+                lower = b.UpdateSubChunkNetworkBlockInfo(pos=b.BlockPos(x=2, y=100, z=0), runtime_id=pending)
+                upper = b.UpdateSubChunkNetworkBlockInfo(pos=b.BlockPos(x=2, y=101, z=0), runtime_id=WOOD_UPPER)
+                receipts.append(pending)
+                pending = None
+                await self.deliver(b.UpdateSubChunkBlocksPacket(
+                    sub_chunk_block_position=b.BlockPos(x=0, y=96, z=0),
+                    blocks_changed=b.UpdateSubChunkBlocksChangedInfo(standards=[lower, upper]),
+                ))
+
+        with patch.object(self.packets, "send", receive_after_input):
+            result = await self.bot.navigate(GOAL, rules=RULES, timeout=4.5)
+        self.assertEqual((result.status, result.stand_position), ("reached", GOAL.position))
+        self.assertEqual(receipts, [WOOD_OPEN, WOOD_CLOSED])
+        self.assertEqual(len(self.clicks()), 2)

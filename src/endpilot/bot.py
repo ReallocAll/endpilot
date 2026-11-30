@@ -88,6 +88,7 @@ from .navigation import (
     BlockPlacementGoal, NavigationEdit, NavigationEvent, NavigationGoal, NavigationPlan, NavigationResult, NavigationRules,
     _block_placement_probe,
 )
+from .passages import _PassageClickUnavailable
 from .placement import (
     BoatPlacementResult, EntityPlacementResult, PlacementResult, observe_entity_placement, observe_placement,
     WaterBucketFillResult, observe_water_bucket_fill,
@@ -1994,6 +1995,10 @@ class Bot:
         uncertain edit ends with unknown. Explicit refusals return rejected
         with a reason.
 
+        Use rules.open_passages to authorize ordinary wooden door lower halves
+        or fence gates in the starting dimension. Navigation opens them with
+        an observed empty hand and tries to restore their original state.
+
         With a top-level EntityNearGoal, follow=True keeps the action active after arrival.
         It holds the movement lock and sends no inputs while the route remains
         settled in range. It can replan for the same observed actor with the
@@ -2015,7 +2020,52 @@ class Bot:
         return await self._movement.navigate(
             self._blocks, goal, rules, ticks=ticks, timeout=timeout, follow=follow, on_plan=on_plan, on_event=on_event,
             edit_resources=self._navigation_edit_resources, apply_edit=self._apply_navigation_edit,
+            click_passage=self._click_navigation_passage, passage_permission=self._navigation_passage_permission,
         )
+
+    def _navigation_passage_permission(self) -> bool | None:
+        if self._player_state is not None:
+            mask = 1 << int(self.protocol.binding.AbilitiesIndex.DOORS_AND_SWITCHES)
+            abilities = self._player_state.abilities
+            if abilities.abilities_set & mask:
+                return bool(abilities.ability_values & mask)
+        return None
+
+    async def _click_navigation_passage(self, hit, authorize, watch):
+        inventory, containers, blocks = self._inventory, self._containers, self._blocks
+        if inventory is None or containers is None:
+            return "unknown"
+        slot, selection = inventory.selected_slot, inventory.selection_revision
+
+        def check():
+            if self._navigation_passage_permission() is False:
+                return "rejected"
+            if (self._inventory is not inventory or self._containers is not containers or self._blocks is not blocks
+                    or inventory.selected_slot != slot or inventory.selection_revision != selection
+                    or inventory._selection_writes or blocks.mining_target is not None):
+                return "unknown"
+            candidates = range(9) if inventory.held_item.selection_source == "default" else (slot,)
+            for index in candidates:
+                stack = self._navigation_inventory_slot(inventory, index)
+                if stack is None or stack.id != 0 or stack.stack_size != 0:
+                    return "unknown"
+            return "sent"
+
+        def before_send():
+            status = check()
+            if status != "sent" or not authorize():
+                raise _PassageClickUnavailable("unknown" if status == "sent" else status)
+
+        if (status := check()) != "sent":
+            return status
+        assert hit.position is not None and hit.face is not None and hit.click_pos is not None
+        await self._movement.look_at(tuple(cell + offset for cell, offset in zip(hit.position, hit.click_pos, strict=True)))
+        try:
+            await containers.click_block(hit.position, blocks, face=hit.face, click_pos=hit.click_pos,
+                                         _before_send=before_send, _passage_owner=watch)
+        except _PassageClickUnavailable as error:
+            return "rejected" if error.args == ("rejected",) else "unknown"
+        return "sent"
 
     def _navigation_edits_supported(self):
         return self.protocol.number == 2225 and self.game_mode == GameType.SURVIVAL and self._inventory is not None
@@ -3837,6 +3887,7 @@ class Bot:
         """Submit one main-hand click at a block face and optional block-local point.
 
         Returns after sending the input. Observe the relevant server effect separately.
+        An unresolved click on the same door or fence gate reserves that passage.
         """
         self._require_inventory_enabled()
         containers, blocks = self._containers, self._blocks

@@ -1,0 +1,208 @@
+"""Observed vanilla doors and fence gates that navigation may operate."""
+
+import asyncio
+from contextlib import ExitStack
+from dataclasses import dataclass
+
+from .block_raycast import _block_interaction_probe
+from .blocks import _ORDINARY_MINING_REACH, _WOOD_DOOR_OUTLINE_NAMES, vanilla_block_state_from_properties
+
+
+class _PassageClickUnavailable(RuntimeError):
+    pass
+
+
+def _fence_gate(name):
+    return name.startswith("minecraft:") and (name == "minecraft:fence_gate" or name.endswith("_fence_gate"))
+
+
+def _direct_passage_target(blocks, position):
+    observed = blocks.observed_block_state(position)
+    if observed is not None:
+        if observed.name in _WOOD_DOOR_OUTLINE_NAMES:
+            x, y, z = position
+            return (x, y - int(observed.properties["upper_block_bit"]), z), 2
+        if _fence_gate(observed.name):
+            return position, 1
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _PassageState:
+    name: str
+    parts: tuple[int, ...]
+    facing: str
+    opened: bool
+    toggled_id: int
+    reversed_open_id: int | None = None
+
+    @property
+    def travel_axis(self) -> int:
+        east_west = self.facing in ("east", "west")
+        if len(self.parts) == 1:
+            return 0 if east_west else 2
+        return 2 if east_west else 0
+
+    def matches_toggle(self, other):
+        return (other is not None and other.name == self.name and other.parts[1:] == self.parts[1:]
+                and other.parts[0] in (self.toggled_id, self.reversed_open_id))
+
+
+def _read_passage(blocks, position) -> _PassageState | None:
+    if blocks._protocol != 2225 or blocks._custom_blocks:
+        return None
+    lower = blocks.observed_block_state(position)
+    if lower is None or lower.runtime_id is None:
+        return None
+    properties = lower.properties
+    name = lower.name
+    parts = (lower.runtime_id,)
+    extra = blocks.observed_block(position, layer=1)
+    if extra is None or extra.is_air is not True:
+        return None
+    if name in _WOOD_DOOR_OUTLINE_NAMES:
+        if properties["upper_block_bit"]:
+            return None
+        x, y, z = position
+        upper_position = (x, y + 1, z)
+        upper = blocks.observed_block_state(upper_position)
+        if (upper is None or upper.runtime_id is None or upper.name != name
+                or not upper.properties["upper_block_bit"]
+                or blocks._paired_wood_door_box(position, name, lower.runtime_id, require_dry=True) is None):
+            return None
+        parts += (upper.runtime_id,)
+    elif not _fence_gate(name):
+        return None
+    opened = bool(properties["open_bit"])
+    facing = properties["minecraft:cardinal_direction"]
+    updated = {**properties, "open_bit": not opened}
+    toggled = vanilla_block_state_from_properties(name, updated, hashed=blocks.hashed_runtime_ids)
+    if toggled is None:
+        return None
+    reversed_open = None
+    if len(parts) == 1 and not opened:
+        # Stock gates can open away from the player and keep that direction when closed.
+        opposite = {"east": "west", "west": "east", "north": "south", "south": "north"}
+        updated["minecraft:cardinal_direction"] = opposite[facing]
+        reversed_open = vanilla_block_state_from_properties(name, updated, hashed=blocks.hashed_runtime_ids)
+    return _PassageState(name, parts, facing, opened, toggled.runtime_id,
+                         None if reversed_open is None else reversed_open.runtime_id)
+
+
+def _passage_hit(blocks, position, state: _PassageState, eye, *, include_unknown=False):
+    x, y, z = position
+    unknown = None
+    for dy in reversed(range(len(state.parts))):
+        probe = _block_interaction_probe((x, y + dy, z), dimension_id=blocks.dimension_id,
+                                         max_distance=_ORDINARY_MINING_REACH,
+                                         outline_at=blocks._public_raycast_outline_at)
+        hit = probe(eye)
+        if hit.status == "hit":
+            return hit
+        if include_unknown and hit.status == "unknown":
+            unknown = hit
+    return unknown
+
+
+class _PassageObservation:
+    """Observe complete click receipts and retain the order of later changes."""
+
+    def __init__(self, blocks, position, parts: int, permission=None):
+        self.blocks = blocks
+        self.position = position
+        self.dimension = blocks.dimension_id
+        x, y, z = position
+        self.cells = frozenset((x, y + dy, z) for dy in range(parts))
+        self.sections = frozenset((x >> 4, level >> 4, z >> 4) for _, level, _ in self.cells)
+        self.revision = 0
+        self.receipt = None
+        self.before = None
+        self.submitted = False
+        self._armed_revision = 0
+        self.permission = permission
+        self._allowed = None if permission is None else permission()
+        self._game_type = blocks._player_game_type
+        b = blocks.packets.protocol.binding
+        self._publication = b.NetworkChunkPublisherUpdatePacket.ID
+        self._end_packets = (b.ChangeDimensionPacket.ID, b.DisconnectPacket.ID)
+        self._abilities_packet = b.UpdateAbilitiesPacket.ID
+        self._game_type_packets = (b.SetPlayerGameTypePacket.ID, b.UpdatePlayerGameTypePacket.ID)
+        self._terrain_packets = (b.UpdateBlockPacket.ID, b.UpdateSubChunkBlocksPacket.ID,
+                                 b.SubChunkPacket.ID, b.LevelChunkPacket.ID, self._publication)
+        keys = tuple((self.dimension, cell) for cell in self.cells)
+        claims = blocks._passage_clicks
+        if any(key in claims for key in keys):
+            raise _PassageClickUnavailable("this passage already has an unresolved click")
+        for key in keys:
+            claims[key] = self
+        self._cleanup = ExitStack()
+        with ExitStack() as cleanup:
+            cleanup.callback(self._unclaim, keys)
+            cleanup.callback(blocks.subscribe_block_changes(self._change, dimension_id=self.dimension))
+            cleanup.callback(blocks._subscribe_section_replacements(self._replace))
+            cleanup.callback(blocks.packets.subscribe_raw(self._observe))
+            cleanup.callback(blocks.packets.subscribe_reader_end(lambda _: self._invalidate()))
+            self._cleanup = cleanup.pop_all()
+
+    def _unclaim(self, keys):
+        for key in keys:
+            if self.blocks._passage_clicks.get(key) is self:
+                del self.blocks._passage_clicks[key]
+
+    def release(self):
+        if self.submitted and self.receipt is not None and not self.receipt.done():
+            self.receipt.add_done_callback(lambda _: self._cleanup.close())
+        else:
+            self._cleanup.close()
+
+    def current(self):
+        return _read_passage(self.blocks, self.position) if self.blocks.dimension_id == self.dimension else None
+
+    def _change(self, change):
+        if change.after.position in self.cells:
+            self.revision += 1
+
+    def _replace(self, dimension, section):
+        if dimension == self.dimension and section in self.sections:
+            self._invalidate()
+
+    def _invalidate(self):
+        self.revision += 1
+        if self.receipt is not None and not self.receipt.done():
+            self.receipt.set_result(None)
+
+    def _observe(self, raw):
+        if raw.packet_id in self._end_packets:
+            self._invalidate()
+        if raw.packet_id == self._abilities_packet and self.permission is not None:
+            allowed = self.permission()
+            if (self._allowed is not None and allowed != self._allowed) or allowed is False:
+                self._invalidate()
+            self._allowed = allowed
+        if raw.packet_id in self._game_type_packets and self.blocks._player_game_type != self._game_type:
+            self._invalidate()
+        if raw.packet_id not in self._terrain_packets:
+            return
+        if raw.packet_id == self._publication and not self.blocks._column_is_published(
+                self.position[0] >> 4, self.position[2] >> 4):
+            self._invalidate()
+        if self.receipt is None or self.receipt.done() or not self.submitted:
+            return
+        state = self.current()
+        if state is not None and state != self.before and (self.before is not None or self.revision != self._armed_revision):
+            self.receipt.set_result((state, self.revision))
+        elif (state is None and self.revision != self._armed_revision
+              and self.blocks.observed_block_state(self.position) is not None
+              and _direct_passage_target(self.blocks, self.position) is None):
+            self.receipt.set_result(None)
+
+    def arm(self, before):
+        self.before = before
+        self.receipt = asyncio.get_running_loop().create_future()
+        self.submitted = False
+        self._armed_revision = self.revision
+
+    def disarm(self):
+        self.receipt.cancel()
+        self.receipt = None
+        self.before = None

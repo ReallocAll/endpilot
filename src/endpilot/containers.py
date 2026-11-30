@@ -24,6 +24,7 @@ from .inventory import (
     _valid_transfer_stack,
 )
 from .item_user_data import read_item_user_data
+from .passages import _PassageClickUnavailable, _PassageObservation, _direct_passage_target
 from .protocol import _supports_feature
 from .recipes import _WORKBENCH_GRID_SLOTS
 
@@ -1272,6 +1273,7 @@ class Containers:
         self, position: tuple[int, int, int], blocks, *, face: int,
         click_pos: tuple[float, float, float] | None = None,
         _before_send: Callable[[], None] | None = None,
+        _passage_owner: _PassageObservation | None = None,
     ) -> None:
         """Submit a single use-on transaction after position synchronization."""
         b = self.packets.protocol.binding
@@ -1301,10 +1303,34 @@ class Containers:
             legacy_request_id=b.ItemStackLegacyRequestId(raw_id=0),
             legacy_set_item_slots=None, variant_transaction=transaction,
         )
-        if _before_send is None:
+        guard_passage = isinstance(blocks, Blocks) and self.packets.protocol.number == 2225
+        if not guard_passage and _before_send is None:
             await self.packets.send(packet)
-        else:
-            await self.packets.send(packet, _before_send=_before_send)
+            return
+        dimension = blocks.dimension_id if guard_passage else None
+        ordinary_watch = None
+
+        def before_send():
+            nonlocal ordinary_watch
+            if guard_passage:
+                current_dimension = blocks.dimension_id
+                if blocks._passage_clicks.get((current_dimension, (px, py, pz))) is not _passage_owner:
+                    raise _PassageClickUnavailable("this passage already has an unresolved click")
+                if _passage_owner is None and (target := _direct_passage_target(blocks, (px, py, pz))) is not None:
+                    if current_dimension != dimension:
+                        raise _PassageClickUnavailable("passage observation changed before the click")
+                    ordinary_watch = _PassageObservation(blocks, *target)
+                    ordinary_watch.arm(ordinary_watch.current())
+            if _before_send is not None:
+                _before_send()
+            if ordinary_watch is not None:
+                ordinary_watch.submitted = True
+
+        try:
+            await self.packets.send(packet, _before_send=before_send)
+        finally:
+            if ordinary_watch is not None:
+                ordinary_watch.release()
 
     async def open(
         self, position: tuple[int, int, int], blocks, *, face: int = 1, timeout: float = 15,

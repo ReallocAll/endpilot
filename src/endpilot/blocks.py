@@ -491,6 +491,7 @@ class Blocks:
         self._coverage: dict[tuple[int, int], _ColumnCoverage] = {}
         self._missing_sections: set[tuple[int, int, int]] | None = None
         self._sub_chunk_failures: list[Callable[[tuple[int, int, int]], None]] = []
+        self._passage_clicks: dict[tuple[int, tuple[int, int, int]], object] = {}
         self._column_waiters: dict[tuple[int, int], list[_CoverageWaiter]] = {}
         self._column_observers: list[Callable[[ColumnCoverageEvent], None]] = []
         self._section_replacement_observers: list[Callable[[int, tuple[int, int, int]], None]] = []

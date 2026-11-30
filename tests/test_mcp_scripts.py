@@ -1119,21 +1119,21 @@ async def main(bot):
         self.assertEqual(result["result"], {"position": [1, 100, 0], "endpoint": [1, 100, 0], "status": "found",
                                             "cost": [3, 2], "walk": 1.5, "unresolved": ["unknown", None]})
 
-    async def test_conditional_navigation_plan_projects_edits_and_decodes_rules(self):
-        from endpilot import AllGoal, FootGoal, NavigationEdit, NavigationPlan, NavigationResult, NavigationRules, XZGoal
+    async def test_conditional_navigation_plan_projects_edits_and_passages_and_decodes_rules(self):
+        from endpilot import AllGoal, FootGoal, NavigationEdit, NavigationPassage, NavigationPlan, NavigationResult, NavigationRules, XZGoal
 
         start, end = (0, 100, 0), (2, 100, 0)
         target = (1, 100, 0)
         expected_goal = AllGoal((FootGoal(end), XZGoal((2, 0))))
-        expected_rules = NavigationRules(max_digs=1, max_placements=2,
-                                         dig_blocks=("minecraft:stone",), support_block="minecraft:cobblestone")
+        expected_rules = NavigationRules(max_digs=1, max_placements=2, dig_blocks=("minecraft:stone",),
+                                         support_block="minecraft:cobblestone", open_passages=(target,))
 
         def plan(goal, *, rules):
             self.assertEqual((goal, rules), (expected_goal, expected_rules))
             return NavigationPlan(goal, rules, 0, start, "found", (start, target, end), edits=(
                 NavigationEdit("dig", start, target, "minecraft:stone"),
                 NavigationEdit("place", target, (2, 99, 0), "minecraft:cobblestone"),
-            ))
+            ), passages=(NavigationPassage(start, target, (1832207010, 2887513581)),))
 
         async def navigate(goal, *, rules):
             self.assertEqual((goal, rules), (expected_goal, expected_rules))
@@ -1147,10 +1147,11 @@ from endpilot import AllGoal, FootGoal, NavigationRules, XZGoal
 async def main(bot):
     goal = AllGoal((FootGoal((2, 100, 0)), XZGoal((2, 0))))
     rules = NavigationRules(max_digs=1, max_placements=2, dig_blocks=("minecraft:stone",),
-                           support_block="minecraft:cobblestone")
+                            support_block="minecraft:cobblestone", open_passages=((1, 100, 0),))
     plan = bot.plan_navigation(goal, rules=rules)
     result = await bot.navigate(goal, rules=rules)
     return {"edits": [[edit.kind, edit.stance, edit.position, edit.block_name] for edit in plan.edits],
+            "passages": [[action.stance, action.position, action.runtime_ids] for action in plan.passages],
             "outcome": [result.status, result.reason]}
 """))
         self.assertEqual(result["state"], "succeeded", result)
@@ -1160,6 +1161,7 @@ async def main(bot):
                 ["place", [1, 100, 0], [2, 99, 0], "minecraft:cobblestone"],
             ],
             "outcome": ["rejected", "build_permission"],
+            "passages": [[[0, 100, 0], [1, 100, 0], [1832207010, 2887513581]]],
         })
 
     async def test_errors_and_path_validation(self):

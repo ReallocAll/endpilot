@@ -24,6 +24,7 @@ from .blocks import (
     vanilla_block_state_from_properties,
 )
 from .entity_cursor import Box
+from .passages import _passage_hit, _read_passage
 
 
 Cell = tuple[int, int, int]
@@ -299,6 +300,7 @@ class NavigationRules:
     dig_blocks: tuple[str, ...] = ()
     support_block: str = "minecraft:stone"
     allow_sprinting: bool = False
+    open_passages: tuple[Cell, ...] = ()
 
     def __post_init__(self):
         for name in ("search_radius", "vertical_radius", "max_expansions"):
@@ -318,6 +320,7 @@ class NavigationRules:
             raise TypeError("dig_blocks must be a sequence of block names")
         object.__setattr__(self, "dig_blocks", tuple(map(_block_name, self.dig_blocks)))
         object.__setattr__(self, "support_block", _block_name(self.support_block))
+        object.__setattr__(self, "open_passages", tuple(dict.fromkeys(map(_cell, self.open_passages))))
 
 
 @dataclass(frozen=True, slots=True)
@@ -369,6 +372,15 @@ class NavigationEdit:
 
 
 @dataclass(frozen=True, slots=True)
+class NavigationPassage:
+    """A conditional empty-hand opening from a known stance."""
+
+    stance: Cell
+    position: Cell
+    runtime_ids: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class NavigationPlan:
     """Read-only route snapshot including both endpoints and any conditional edits in traversal order."""
 
@@ -382,6 +394,7 @@ class NavigationPlan:
     cost: Fraction | None = None
     expanded: int = 0
     edits: tuple[NavigationEdit, ...] = ()
+    passages: tuple[NavigationPassage, ...] = ()
 
     @property
     def endpoint(self) -> Cell | None:
@@ -407,13 +420,15 @@ class NavigationResult:
 class NavigationEvent:
     """An observation from one execution of the requested navigation goal."""
 
-    kind: Literal["started", "plan", "invalidated", "transition_completed", "finished"]
+    kind: Literal["started", "plan", "invalidated", "transition_completed", "passage", "finished"]
     goal: NavigationGoal
     plan: NavigationPlan | None = None
     adopted: bool | None = None
     reason: Literal["position_changed", "stance_unavailable", "edge_unavailable", "goal_unmatched",
                     "dimension_changed", "cancelled", "error"] | None = None
     result: NavigationResult | None = None
+    passage: NavigationPassage | None = None
+    passage_phase: Literal["opened", "passed", "restored", "restore_unknown", "external_change", "open_unknown"] | None = None
 
 
 class _VisibilityBudgetExhausted(Exception):
@@ -827,6 +842,7 @@ class _RouteRank:
     cost: Fraction
     parent: "_RouteRank | None"
     move: int
+    openings: int = 0
 
     def __lt__(self, other: "_RouteRank") -> bool:
         # Dijkstra enqueues equal-cost routes in predecessor settlement
@@ -836,6 +852,8 @@ class _RouteRank:
         while left is not right:
             if left.cost != right.cost:
                 return left.cost < right.cost
+            if left.openings != right.openings:
+                return left.openings < right.openings
             if left.move != right.move:
                 ordered = left.move < right.move
             if left.parent is None or right.parent is None:
@@ -848,6 +866,7 @@ class _RouteRank:
 class _EditState:
     dug: frozenset[Cell] = frozenset()
     placed: frozenset[Cell] = frozenset()
+    opened: frozenset[tuple[Cell, int]] = frozenset()
 
 
 _NO_EDITS = _EditState()
@@ -880,9 +899,12 @@ class _EditedBlocks(Blocks):
         self.hashed_runtime_ids = source.hashed_runtime_ids
         self._protocol = source._protocol
         self._custom_blocks = source._custom_blocks
+        self._opened = dict(edits.opened)
 
     def observed_block(self, position, *, layer=0):
         if layer == 0:
+            if position in self._opened:
+                return BlockObservation(position, self._opened[position], layer, False)
             if position in self._edits.dug:
                 return BlockObservation(position, None, layer, True)
             if position in self._edits.placed:
@@ -892,6 +914,11 @@ class _EditedBlocks(Blocks):
 
     def observed_block_state(self, position, *, layer=0):
         if layer == 0:
+            if position in self._opened:
+                runtime_id = self._opened[position]
+                details = self._source._block_state_details(runtime_id)
+                if details is not None:
+                    return BlockStateObservation(position, runtime_id, layer, *details)
             if position in self._edits.dug:
                 return BlockStateObservation(position, None, layer, "minecraft:air", {})
             if position in self._edits.placed:
@@ -1359,7 +1386,7 @@ class _StandingGraph:
                 confirmed = False
             digs.remove(edit)
             actions.append(edit)
-            edits = _EditState(edits.dug | {edit.position}, edits.placed)
+            edits = replace(edits, dug=edits.dug | {edit.position})
             blocks = self._with_edits(edits, support).blocks
         if place:
             assert support is not None
@@ -1371,11 +1398,36 @@ class _StandingGraph:
                 return None
             confirmed &= hit.status == "hit"
             actions.append(NavigationEdit("place", source, floor, support.name))
-            edits = _EditState(edits.dug, edits.placed | {floor})
+            edits = replace(edits, placed=edits.placed | {floor})
         edge = self._with_edits(edits, support).edge(source, destination, ascent_start=ascent_start)
         if edge is False:
             return None
         return edits, tuple(actions), confirmed and edge is True
+
+    def _passage_step(self, graph, source, destination, edits, support, eye, ascent_start):
+        if not self.in_bounds(destination):
+            return None
+        passage = _read_passage(graph.blocks, destination)
+        if passage is None or passage.opened:
+            return None
+        axis = passage.travel_axis
+        if source[2 - axis] != destination[2 - axis] or source[axis] == destination[axis]:
+            return None
+        if eye is None:
+            x, y, z = source
+            eye = (x + .5, y + 1.62, z + .5)
+        hit = _passage_hit(graph.blocks, destination, passage, eye, include_unknown=True)
+        if hit is None:
+            return None
+        updated = replace(edits, opened=edits.opened | {(destination, passage.toggled_id)})
+        edge = self._with_edits(updated, support).edge(source, destination, ascent_start=ascent_start)
+        if edge is False:
+            return None
+        return updated, NavigationPassage(source, destination, passage.parts), hit.status == "hit" and edge is True
+
+    def passage_edge_current(self, action, eye, ascent_start):
+        step = self._passage_step(self, action.stance, action.position, _NO_EDITS, None, eye, ascent_start)
+        return step is not None and step[2] and step[1] == action
 
     def plan(self, start: Cell, goal: _GoalState, *, limit: int | None,
              used_ascents: set[tuple[Cell, Cell]] | frozenset[tuple[Cell, Cell]] = frozenset(),
@@ -1431,43 +1483,67 @@ class _StandingGraph:
             return graph.edge(source, destination, bounded=bounded, ascent_start=ascent_start if first else None,
                               tread_origin=tread_origin)
 
-        def route_to(state, previous, *, allow_edits=False, edits_by_arrival=None, ranks=None):
+        def route_to(state, previous, *, using_states=False, edits_by_arrival=None, ranks=None):
             path = []
             actions = []
             while state is not None:
-                path.append(state[0] if allow_edits else state)
+                path.append(state[0] if using_states else state)
                 if edits_by_arrival and state in edits_by_arrival:
                     actions.extend(reversed(edits_by_arrival[state]))
                 predecessor = previous[state]
                 if handoffs is not None and predecessor is not None and state[2] != predecessor[2]:
                     handoffs.append(_WindowHandoff(predecessor[0], state[0], len(path), ranks[predecessor].cost,
-                                                  predecessor[1] == _NO_EDITS))
+                                                  not (predecessor[1].dug or predecessor[1].placed)))
                 state = predecessor
             if handoffs is not None:
                 handoffs.reverse()
             nodes = tuple(reversed(path))
             if entry_edge is None and not actions and not handoffs and dry_flat_stance is not None and len(nodes) >= 5:
                 nodes = self._straighten_flat_dogleg(nodes, dry_flat_stance, expired)
-            return nodes, tuple(reversed(actions))
+            ordered = tuple(reversed(actions))
+            return (nodes, tuple(action for action in ordered if isinstance(action, NavigationEdit)),
+                    tuple(action for action in ordered if isinstance(action, NavigationPassage)))
 
-        def capture_frontier(state, previous, ranks, *, allow_edits=False, exit_to=None, goal_missing=()):
+        def capture_frontier(state, previous, ranks, *, using_states, exit_to=None, goal_missing=()):
             if stance is None:
                 with self.blocks._track_missing_sections() as missing:
                     start_stance()
                 return bool(missing and accept_terrain(_TerrainFrontier((start,), Fraction(0), frozenset(missing))))
             path = []
             while state is not None:
-                path.append((state[0] if allow_edits else state, ranks[state].cost))
+                cell, edits, _ = state if using_states else (state, _NO_EDITS, self.origin)
+                path.append((cell, ranks[state].cost, edits))
                 state = previous[state]
-            nodes, costs = zip(*reversed(path))
+            nodes, costs, edits_by_node = zip(*reversed(path))
             steps = nodes if exit_to is None else (*nodes, exit_to)
+            approach = 0
             for index, (source, destination) in enumerate(pairwise(steps)):
+                edits = edits_by_node[min(index + 1, len(nodes) - 1)]
+                if edits.dug or edits.placed:
+                    return False
+                # Request terrain beyond a provable opening, but approach only
+                # as far as the live terrain permits with the door still closed.
+                graph = self._with_edits(edits, None)
+                before = edits_by_node[index]
+                first = index == 0
                 with self.blocks._track_missing_sections() as missing:
-                    edge = walk_edge(self, source, destination, first=index == 0, bounded=index < len(nodes) - 1)
+                    if before.opened != edits.opened:
+                        opening = self._passage_step(
+                            self._with_edits(before, None), source, destination, before, None,
+                            start_eye if first else None, ascent_start if first else None,
+                        )
+                        if opening is None:
+                            return False
+                        edge = (walk_edge(graph, source, destination, first=first) if opening[2] else None)
+                    else:
+                        edge = walk_edge(graph, source, destination, first=first, bounded=index < len(nodes) - 1)
                 if edge is not True:
                     return bool(edge is None and missing and accept_terrain(
-                        _TerrainFrontier(nodes[:index + 1], costs[index], frozenset(missing))))
-            return bool(goal_missing and accept_terrain(_TerrainFrontier(nodes, costs[-1], frozenset(goal_missing))))
+                        _TerrainFrontier(nodes[:approach + 1], costs[approach], frozenset(missing))))
+                if not edits.opened:
+                    approach = min(index + 1, len(nodes) - 1)
+            return bool(goal_missing and accept_terrain(
+                _TerrainFrontier(nodes[:approach + 1], costs[approach], frozenset(goal_missing))))
 
         def read_face_targets(state, cell):
             if (isinstance(state.goal, BlockFaceGoal) and state.block_exists is None
@@ -1515,6 +1591,7 @@ class _StandingGraph:
         support = self._support_to_place(place_count) if goal_in_window else None
         dig_enabled = can_dig is not None and self.rules.max_digs > 0 and bool(self.rules.dig_blocks)
         can_edit = goal_in_window and (support is not None or dig_enabled)
+        passage_positions = frozenset(self.rules.open_passages) if self.allow_door else frozenset()
         edit_costs = {"dig": Fraction(self.rules.costs.dig), "place": Fraction(self.rules.costs.place)} if can_edit else {}
         searches = [(False, False, False)]
         if self.allow_water:
@@ -1547,6 +1624,7 @@ class _StandingGraph:
                 break
             if allow_edits and support is not None:
                 placement_boxes = tuple(placement_boxes)
+            using_states = allow_edits or bool(passage_positions)
             moves = water_steps if water else steps
             search_goal = terrain_goal if optimistic and terrain_goal is not None else goal
             # Each edge covers its horizontal stride along one axis. The
@@ -1560,7 +1638,7 @@ class _StandingGraph:
                 return cost_per_block * (abs(cell[0] - goal_xz[0]) + abs(cell[2] - goal_xz[1]))
 
             start_rank = _RouteRank(Fraction(0), None, -1)
-            initial = (start, _NO_EDITS, self.origin) if allow_edits else start
+            initial = (start, _NO_EDITS, self.origin) if using_states else start
             queue = [(lower_bound(start), start_rank, initial)]
             previous = {initial: None}
             ranks = {initial: start_rank}
@@ -1572,14 +1650,14 @@ class _StandingGraph:
                 if (limit is not None and expanded >= limit) or (expired is not None and expired()):
                     return NavigationPlan(*args, "budget", expanded=expanded)
                 expanded += 1
-                cell, edits, origin = state if allow_edits else (state, _NO_EDITS, self.origin)
+                cell, edits, origin = state if using_states else (state, _NO_EDITS, self.origin)
                 window = self if origin == self.origin else self._with_origin(origin)
-                graph = window._with_edits(edits, support) if allow_edits else window
+                graph = window._with_edits(edits, support) if using_states else window
                 is_start = state == initial
                 entering = is_start and entry_edge is not None
                 edge_start = ascent_start if is_start else None
                 try:
-                    track_goal = optimistic and accept_terrain is not None and edits == _NO_EDITS
+                    track_goal = optimistic and accept_terrain is not None and not (edits.dug or edits.placed)
                     with self.blocks._track_missing_sections() if track_goal else nullcontext(()) as goal_missing:
                         matches, faces = graph.check_goal(
                             search_goal, cell, eye=start_eye if is_start else None,
@@ -1605,18 +1683,19 @@ class _StandingGraph:
                     clipped = unresolved_exit = False
                 if optimistic and matches is not False:
                     if accept_terrain is None or (terrain_match and capture_frontier(
-                            state, previous, ranks, allow_edits=allow_edits, goal_missing=goal_missing,
+                            state, previous, ranks, using_states=using_states, goal_missing=goal_missing,
                     )):
                         return NavigationPlan(*args, "unknown", expanded=expanded)
                     optimistic_match = True
                 uncertain |= matches is None
-                if not optimistic and matches is True and (not prove_across_windows or not require_edit or edits != _NO_EDITS):
-                    nodes, actions = route_to(state, previous, allow_edits=allow_edits, edits_by_arrival=edits_by_arrival,
-                                              ranks=ranks)
-                    return NavigationPlan(*args, "found", nodes, faces, rank.cost, expanded, actions)
+                if (not optimistic and matches is True
+                        and (not prove_across_windows or not require_edit or edits.dug or edits.placed)):
+                    nodes, actions, passages = route_to(state, previous, using_states=using_states,
+                                                         edits_by_arrival=edits_by_arrival, ranks=ranks)
+                    return NavigationPlan(*args, "found", nodes, faces, rank.cost, expanded, actions, passages)
                 x, y, z = cell
                 recentered = None
-                may_continue = ((not require_edit or edits != _NO_EDITS)
+                may_continue = ((not require_edit or edits.dug or edits.placed)
                                 and (preferred_exits is None or preferred_exits.get(origin) == cell))
                 distance = proof_metric(cell) if proof_metric is not None and may_continue else None
                 # Before an edit receipt, ordinary search already had the chance to continue without edits.
@@ -1634,22 +1713,35 @@ class _StandingGraph:
                         neighbor = (x + stride * dx, y + dy, z + stride * dz)
                         if dy == 1 and (cell, neighbor) in used_ascents:
                             continue
-                        next_state = (neighbor, edits, origin) if allow_edits else neighbor
+                        next_state = (neighbor, edits, origin) if using_states else neighbor
                         candidate = rank.cost + cost
                         can_edit_step = (not entering and allow_edits and can_edit and stride == 1
                                          and (dy in (0, 1) or (dy == -1 and dig_enabled)))
+                        can_open = not entering and neighbor in passage_positions
                         can_take_exit = can_handoff and graph._window_clips_edge(cell, neighbor, dx, dz)
                         old_rank = ranks.get(next_state)
                         move = i * len(moves) + j
-                        if not (can_edit_step or can_take_exit) and old_rank is not None and candidate > old_rank.cost:
+                        if not (can_edit_step or can_take_exit or can_open) and old_rank is not None and candidate > old_rank.cost:
                             continue
-                        next_rank = _RouteRank(candidate, rank, move)
+                        next_rank = _RouteRank(candidate, rank, move, rank.openings)
                         ranked = old_rank is None or next_rank < old_rank
-                        if not (ranked or can_edit_step or can_take_exit):
+                        if not (ranked or can_edit_step or can_take_exit or can_open):
                             continue
                         edge = walk_edge(graph, cell, neighbor, first=is_start)
                         uncertain |= edge is None
                         actions = ()
+                        if edge is False and can_open:
+                            opened = window._passage_step(graph, cell, neighbor, edits, support,
+                                                          start_eye if is_start else None, edge_start)
+                            uncertain |= opened is not None and not opened[2]
+                            if opened is not None and (optimistic or opened[2]):
+                                updated, action, confirmed_opening = opened
+                                edge = True if confirmed_opening else None
+                                actions = (action,)
+                                next_state = neighbor, updated, origin
+                                next_rank = _RouteRank(candidate, rank, move, rank.openings + 1)
+                                old_rank = ranks.get(next_state)
+                                ranked = old_rank is None or next_rank < old_rank
                         if edge is False and can_take_exit:
                             exit_edge = walk_edge(graph, cell, neighbor, first=is_start, bounded=False)
                             uncertain |= exit_edge is None
@@ -1681,7 +1773,7 @@ class _StandingGraph:
                                 continue
                             candidate += sum(edit_costs[action.kind] for action in actions)
                             next_state = neighbor, updated, origin
-                            next_rank = _RouteRank(candidate, rank, move)
+                            next_rank = _RouteRank(candidate, rank, move, rank.openings)
                             old_rank = ranks.get(next_state)
                             ranked = old_rank is None or next_rank < old_rank
                         elif edge is False or (edge is None and not optimistic):
@@ -1690,7 +1782,7 @@ class _StandingGraph:
                             continue
                         if actions:
                             edits_by_arrival[next_state] = actions
-                        elif allow_edits:
+                        elif using_states:
                             edits_by_arrival.pop(next_state, None)
                         previous[next_state] = state
                         ranks[next_state] = next_rank
@@ -1712,18 +1804,19 @@ class _StandingGraph:
             progress_limit = min(distance_to_goal(self.origin), distance_to_goal(start))
             # A bounded search may stop at an otherwise usable edge. Check its
             # observed geometry without adding the edge to the route.
-            best = None
+            best = best_state = None
             unknown_exits = []
             for state, rank in ranks.items():
                 if expired is not None and expired():
                     return NavigationPlan(*args, "budget", expanded=expanded)
-                cell, edits, _ = state if allow_edits else (state, _NO_EDITS, self.origin)
-                if edits != _NO_EDITS:
+                cell, edits, _ = state if using_states else (state, _NO_EDITS, self.origin)
+                if edits.dug or edits.placed:
                     continue
-                if optimistic and cell in confirmed:
+                if optimistic and not edits.opened and cell in confirmed:
                     continue
                 x, y, z = cell
                 distance = distance_to_goal(cell)
+                graph = self._with_edits(edits, support) if using_states else self
                 first = state == initial
                 entering = entry_edge is not None and first
                 for dx, dz in _ENTRY_STEPS if entering else _HORIZONTAL_STEPS:
@@ -1731,9 +1824,9 @@ class _StandingGraph:
                         neighbor = (x + dx * stride, y + dy, z + dz * stride)
                         if (dy == 1 and (cell, neighbor) in used_ascents
                                 or not self._window_clips_edge(cell, neighbor, dx, dz)
-                                or walk_edge(self, cell, neighbor, first=first) is not False):
+                                or walk_edge(graph, cell, neighbor, first=first) is not False):
                             continue
-                        exit_edge = walk_edge(self, cell, neighbor, first=first, bounded=False)
+                        exit_edge = walk_edge(graph, cell, neighbor, first=first, bounded=False)
                         if exit_edge is False:
                             continue
                         if optimistic or exit_edge is None:
@@ -1741,27 +1834,29 @@ class _StandingGraph:
                                 unresolved_exit |= not optimistic or distance_to_goal(neighbor) < progress_limit
                                 if (accept_terrain is not None and not optimistic and not allow_edits
                                         and distance_to_goal(neighbor) < progress_limit):
-                                    unknown_exits.append((distance_to_goal(neighbor), rank.cost, cell, neighbor))
+                                    unknown_exits.append((distance_to_goal(neighbor), rank.cost, cell, neighbor, state))
                         else:
                             clipped = True
                             # Mid-window replans must also pass the origin-only execution recheck.
                             if (distance < progress_limit and cell not in window_origins
                                     and (start == self.origin or origin_distance(cell) < origin_limit)):
-                                candidate = (distance, rank.cost, cell)
+                                candidate = (distance, rank.cost, rank.openings, cell)
                                 if best is None or candidate < best:
                                     best = candidate
+                                    best_state = state
             if best is not None:
-                _, cost, cell = best
-                nodes, _ = route_to(cell, previous)
-                partial = nodes, cost
+                _, cost, _, _ = best
+                nodes, _, passages = route_to(best_state, previous, using_states=using_states,
+                                              edits_by_arrival=edits_by_arrival)
+                partial = nodes, cost, passages
             else:
-                for _, _, cell, neighbor in sorted(unknown_exits):
-                    if capture_frontier(cell, previous, ranks, exit_to=neighbor):
+                for _, _, _, neighbor, state in sorted(unknown_exits, key=lambda item: item[:4]):
+                    if capture_frontier(state, previous, ranks, using_states=using_states, exit_to=neighbor):
                         break
             if not optimistic:
-                confirmed = ranks.keys()
+                confirmed = ({cell for cell, edits, _ in ranks if not edits.opened} if using_states else ranks.keys())
         if partial is not None:
-            nodes, cost = partial
-            return NavigationPlan(*args, "partial", nodes, cost=cost, expanded=expanded)
+            nodes, cost, passages = partial
+            return NavigationPlan(*args, "partial", nodes, cost=cost, expanded=expanded, passages=passages)
         status = "unknown" if optimistic_match or unresolved_exit else "range_limited" if clipped else "unreachable"
         return NavigationPlan(*args, status, expanded=expanded)

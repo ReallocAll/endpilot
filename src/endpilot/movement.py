@@ -27,13 +27,14 @@ from .stair_motion import (
 )
 from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, Cell, EntityNearGoal, EntityVisibilityGoal, NavigationEvent, NavigationGoal,
-    NavigationEdit, NavigationPlan, NavigationResult, NavigationRules, Point,
+    NavigationEdit, NavigationPassage, NavigationPlan, NavigationResult, NavigationRules, Point,
     _GoalState, _LADDER_APPROACH, _LADDER_DECK_LENGTH, _LADDER_STRIDE, _STANDING_HEAD_HEIGHT,
     _StandingGraph, _TerrainFrontier,
     _VisibilityBudgetExhausted, _VisibilityScanBudget, _WATER_DECK_LENGTH, _WATER_SHORT_SPAN, _aim_point,
     _block_face_cells, _is_gap_jump, _is_ladder_climb, _is_lower_slab_lane, _is_stone_ledge_drop,
     _ladder_descent_geometry, _placement_blocked, _require_goal, _resolve_goal, _runout, _water_crossing_span,
 )
+from .passages import _PassageClickUnavailable, _PassageObservation, _PassageState, _passage_hit, _read_passage
 from .player_state import PlayerState, movement_speed_attribute, swimming_metadata
 from .simulation import (
     PlayerSimulationState, _AIR_FRICTION, _GROUND_ACCELERATION, _GROUND_FRICTION, _JUMP_BOOST_PER_LEVEL,
@@ -63,6 +64,18 @@ class _NavigationEditResources:
         if edit.kind == "place" and self.build_denied:
             return "build_permission"
         return None
+
+
+@dataclass(slots=True)
+class _OpenedPassage:
+    action: NavigationPassage
+    observation: _PassageObservation
+    original: _PassageState
+    opened: _PassageState
+    revision: int
+    entered: bool = False
+    passed: bool = False
+    restoring: bool = False
 
 
 _NO_EDIT_RESOURCES = _NavigationEditResources()
@@ -3681,20 +3694,20 @@ class Movement:
                            window_origins=frozenset({start}), can_dig=can_dig, place_count=place_count,
                            placement_boxes=self._navigation_placement_boxes(blocks) if place_count else ())
 
-    def _navigation_placement_boxes(self, blocks: "Blocks") -> Iterator[Box]:
+    def _navigation_placement_boxes(self, blocks: "Blocks", *, unresolved_near: Cell | None = None) -> Iterator[Box]:
         entities = self._entities
         if entities is None:
             return
         binding = self.packets.protocol.binding
         for entity in entities.snapshot():
+            if unresolved_near is not None and entity.runtime_id == self.player_id:
+                continue
             view = entities._player_views.get(entity.runtime_id)
             if view is not None and view.game_mode == binding.GameType.SPECTATOR:
                 continue
             geometry = entities.observed_entity_geometry(entity.runtime_id, blocks)
-            if geometry is None:
-                continue
-            box = geometry.bounding_box
-            if box is None and entity.actor_type == _VILLAGER:
+            box = None if geometry is None else geometry.bounding_box
+            if box is None and geometry is not None and entity.actor_type == _VILLAGER:
                 size = geometry.reported_width, geometry.reported_height
                 if geometry.pose == "standing" and geometry.reported_scale == 1.0 and size == _VILLAGER_CURSOR_SIZE:
                     # Movement can invalidate villager cursor geometry while its feet remain known to navigation.
@@ -3704,6 +3717,10 @@ class Movement:
                         words = metadata[0].value, metadata[92].value
                         if not _player_flag(words, binding.ActorFlags.BABY):
                             box = _upright_box(feet, *size)
+            if box is None and unresolved_near is not None and entity.position is not None:
+                if all(abs(axis - cell - .5) <= 2 for axis, cell in zip(entity.position, unresolved_near, strict=True)):
+                    # An observed nearby actor without a current box cannot verify clearance.
+                    yield unresolved_near, tuple(axis + 1 for axis in unresolved_near)
             if box is not None:
                 # Bedrock rounds the world-space AABB endpoints to float32 before the overlap test.
                 try:
@@ -3717,7 +3734,7 @@ class Movement:
                        on_plan: Callable[[NavigationPlan], None] | None = None,
                        on_event: Callable[[NavigationEvent], None] | None = None,
                        edit_resources: _EditResources | None = None,
-                       apply_edit: _ApplyEdit | None = None) -> NavigationResult:
+                       apply_edit: _ApplyEdit | None = None, click_passage=None, passage_permission=None) -> NavigationResult:
         _require_goal(goal)
         if not isinstance(rules, NavigationRules):
             raise TypeError("expected NavigationRules")
@@ -3732,7 +3749,8 @@ class Movement:
         if on_event is None:
             return await self._navigate_goal(blocks, goal, rules, ticks, deadline=deadline, follow=follow,
                                              on_plan=on_plan, local_windows=True,
-                                             edit_resources=edit_resources, apply_edit=apply_edit)
+                                              edit_resources=edit_resources, apply_edit=apply_edit,
+                                              click_passage=click_passage, passage_permission=passage_permission)
 
         def emit(event: NavigationEvent) -> None:
             try:
@@ -3747,6 +3765,7 @@ class Movement:
             result = await self._navigate_goal(
                 blocks, goal, rules, ticks, deadline=deadline, follow=follow, on_plan=on_plan, emit_event=emit,
                 local_windows=True, edit_resources=edit_resources, apply_edit=apply_edit,
+                click_passage=click_passage, passage_permission=passage_permission,
             )
         except asyncio.CancelledError:
             emit(NavigationEvent("finished", goal, reason="cancelled"))
@@ -3843,7 +3862,7 @@ class Movement:
                              near_clearance: Callable[[Point, Point], bool | None] | None = None,
                              settle_epoch: int | None = None,
                              edit_resources: _EditResources | None = None,
-                             apply_edit: _ApplyEdit | None = None):
+                             apply_edit: _ApplyEdit | None = None, click_passage=None, passage_permission=None):
         self._require_prediction()
         loop = asyncio.get_running_loop()
         if near_anchor is not None:
@@ -4008,6 +4027,7 @@ class Movement:
                     near_anchor=near_anchor, near_clearance=near_clearance, follow_wake=wake,
                     graph=graph, local_windows=local_windows,
                     edit_resources=edit_resources, apply_edit=apply_edit,
+                    click_passage=click_passage, passage_permission=passage_permission,
                 )
             finally:
                 self._navigation_wake = None
@@ -4024,7 +4044,8 @@ class Movement:
                              instances, preferred_goal=None, on_plan: Callable[[NavigationPlan], None] | None = None,
                              emit_event: Callable[[NavigationEvent], None] | None = None,
                              near_anchor=None, near_clearance=None, follow_wake: asyncio.Event | None = None,
-                             graph, local_windows=False, edit_resources=None, apply_edit=None):
+                             graph, local_windows=False, edit_resources=None, apply_edit=None, click_passage=None,
+                             passage_permission=None):
         calibrated = graph.allow_gap
         grass_path_walking = graph.grass_path_walking
         ordinary_land = grass_path_walking is not None
@@ -4066,6 +4087,13 @@ class Movement:
         window_origins = {start} if local_windows else None
         moving_anchors = ()
         planned_edit = None
+        planned_passage = None
+        passage_pause = False
+        passage_hold = False
+        opened_passages = {}
+        unrestored_passage = None
+        passage_arrival = None
+        passage_cleanup = ExitStack()
         edit_stamp = proof_eye = replacement_plan = None
         proof_handoffs = resume_handoffs = ()
         confirmed_window_edit = False
@@ -4159,6 +4187,11 @@ class Movement:
             return False
 
         def outcome(status, cell=None, matches=(), *, reason=None):
+            restoration = unrestored_passage or ("passage_restore_unconfirmed" if opened_passages else None)
+            if restoration is not None:
+                reason = reason or restoration
+                if status not in ("stopped", "rejected"):
+                    status = "unknown"
             if reason is None and stair_release_unconfirmed:
                 reason = "input_release_unconfirmed"
             return NavigationResult(status, submitted, expanded, cell, matches, reason)
@@ -4166,6 +4199,7 @@ class Movement:
         def invalidate(reason, *, preserve_cruise=False):
             nonlocal route, active_plan, corner_corridor, last_cruise_corridor, recenter_corridor, planned_edit
             nonlocal terrain_prefix, edge_entry
+            nonlocal planned_passage, passage_pause
             # A new target can replace the path while the current footprint still
             # straddles a cell from the previous, already checked cruise.
             if route is not None and (preserve_cruise or (follow_wake is not None and reason == "goal_unmatched")):
@@ -4178,6 +4212,8 @@ class Movement:
             edge_entry = None
             planned_edit = None
             terrain_prefix = False
+            planned_passage = None
+            passage_pause = False
             plan, active_plan = active_plan, None
             if emit_event is not None and plan is not None:
                 emit_event(NavigationEvent("invalidated", original_goal, plan=plan, reason=reason))
@@ -4555,9 +4591,12 @@ class Movement:
                 recovered_sprint = marker
                 remaining -= 1
                 release_input = True
-                release_ground_step = partial(check_cruise_coast, corridor=corridor)
                 if mixed_surface:
+                    release_ground_step = None
                     release_walk_height = partial(mixed_surface_height, corridor)
+                else:
+                    release_ground_step = partial(check_cruise_coast, corridor=corridor)
+                    release_walk_height = None
                 try:
                     async with asyncio.timeout(_SPRINT_RESET_TIMEOUT):
                         # Keep the usual input cadence even if the reset arrives during send.
@@ -4703,8 +4742,9 @@ class Movement:
                 if handoffs and handoffs[0].before_edit:
                     # The proven suffix authorizes movement only to the next window center.
                     waypoint = handoffs[0]
-                    plan = replace(plan, status="partial", nodes=plan.nodes[:-waypoint.remaining_nodes],
-                                   cost=waypoint.prefix_cost, matches=(), edits=())
+                    nodes = plan.nodes[:-waypoint.remaining_nodes]
+                    plan = replace(plan, status="partial", nodes=nodes, cost=waypoint.prefix_cost, matches=(), edits=(),
+                                   passages=tuple(action for action in plan.passages if action.position in nodes))
                 elif handoffs and plan.edits:
                     stance = plan.edits[0].stance
                     x, y, z = stance
@@ -4744,7 +4784,7 @@ class Movement:
                 return abandon("unknown", "goal_unmatched")
             self._require_ground_input()
             if check_deadline and expired():
-                return outcome("budget")
+                return passage_timeout_outcome()
             return None
 
         def parked_status():
@@ -4835,11 +4875,12 @@ class Movement:
                 self._unconfirmed_ground_release_tick = self._tick
                 await self._send_input(False)
 
-            neutral = (0.0, 0.0) if use_ground_velocity and self._unconfirmed_ground_release_tick is None else None
+            neutral = ((0.0, 0.0) if (use_ground_velocity and not passage_hold
+                                    and self._unconfirmed_ground_release_tick is None) else None)
             release_tick, generation = self._tick, self._pose_generation
-            checked_ground = neutral is not None and not sneak_changed and (
+            checked_ground = not sneak_changed and (passage_hold or neutral is not None and (
                 checked_strip is not None or release_walk_height is not None or release_ground_step is not None
-            )
+            ))
 
             def coasting():
                 return (release_direct_coast and not sneak_changed and neutral is not None
@@ -4872,8 +4913,9 @@ class Movement:
                         else:
                             await self._send_input(False, sneak_changed=sneak_changed and frame == 0)
                     elif neutral is not None and not sneak_changed:
-                        validate = (release_ground_step if release_walk_height is None else
-                                    partial(check_surface_coast, release_walk_height))
+                        validate = release_ground_step
+                        if validate is None and release_walk_height is not None:
+                            validate = partial(check_surface_coast, release_walk_height)
                         try:
                             await self._send_input(False, move_vector=neutral, walk_height=release_walk_height,
                                                    validate_step=validate)
@@ -4883,18 +4925,26 @@ class Movement:
                             if release_ground_step is not check_entry_coast:
                                 release_ground_step = None
                             await release_without_prediction()
+                    elif passage_hold and not sneak_changed and horizontal_speed() >= _REST_SPEED:
+                        await release_without_prediction()
                     else:
                         await self._send_input(False, move_vector=neutral, sneak_changed=sneak_changed and frame == 0)
                     # A release counts against ticks if navigation subsequently continues.
                     if not legacy:
                         remaining -= 1
                     frame += 1
-                    if frame == 1 or active_sprint is not None or (remaining > 0 and coasting()):
+                    if frame == 1 or active_sprint is not None or passage_hold or (remaining > 0 and coasting()):
                         await asyncio.sleep(0.05)
                 if (active_sprint is not None and self._observed_sprint_speed_at is not None
                         and can_release_input() and not expired()):
                     # The verified sprint modifier can arrive after the forward release.
                     await asyncio.sleep(.05)
+                while (passage_hold and not sneak_changed and remaining > 0 and can_release_input()
+                       and not expired() and horizontal_speed() >= _REST_SPEED):
+                    await asyncio.sleep(TICK_PERIOD_NS / 1e9)
+                    if can_release_input() and not expired() and horizontal_speed() >= _REST_SPEED:
+                        await release_without_prediction()
+                        remaining -= 1
                 finished = not coasting()
                 release_direct_coast = False
                 return True
@@ -5046,6 +5096,241 @@ class Movement:
                 # Replan orthogonally if the shortcut or its braking path became unsafe.
                 direct_walk_failed = reason == "edge_unavailable"
             return True
+        def passage_event(action, phase):
+            if emit_event is not None:
+                emit_event(NavigationEvent("passage", original_goal, plan=active_plan,
+                                           passage=action, passage_phase=phase))
+
+        def passage_unchanged(lease):
+            return (lease.observation.revision == lease.revision
+                    and lease.observation.current() == lease.opened)
+
+        def passage_target_points():
+            return tuple(self._navigation_entity_feet(entity, instances) for entity in target_ids(goal))
+
+        def passage_timeout_outcome():
+            if passage_arrival is not None and dimension_is_current():
+                cell, matches, eye, revision, targets = passage_arrival
+                if (eye == self._input_position and revision == blocks._navigation_revision
+                        and targets == passage_target_points()):
+                    return outcome("budget", cell, matches)
+            return outcome("budget")
+
+        def finish_passage_restorations():
+            nonlocal unrestored_passage
+            for lease in tuple(opened_passages.values()):
+                watch = lease.observation
+                if not lease.restoring or not watch.receipt.done():
+                    continue
+                receipt = watch.receipt.result()
+                changed = not passage_unchanged(lease)
+                watch.disarm()
+                watch.release()
+                opened_passages.pop(lease.action.position)
+                if receipt is not None and lease.opened.matches_toggle(receipt[0]):
+                    after, revision = receipt
+                    if watch.revision == revision and after == lease.original:
+                        passage_event(lease.action, "restored")
+                        continue
+                    if watch.revision == revision:
+                        unrestored_passage = "passage_closed_orientation_changed"
+                        passage_event(lease.action, "restore_unknown")
+                        continue
+                unrestored_passage = "passage_external_change" if changed else "passage_restore_unconfirmed"
+                passage_event(lease.action, "external_change" if changed else "restore_unknown")
+
+        async def wait_passages(leases):
+            previous = self._navigation_wake
+            wake = previous or asyncio.Event()
+            self._navigation_wake = wake
+            with ExitStack() as cleanup:
+                cleanup.callback(setattr, self, "_navigation_wake", previous)
+                if previous is None:
+                    cleanup.callback(self.packets.subscribe_raw(lambda _: wake.set()))
+                    cleanup.callback(self.packets.subscribe_reader_end(lambda _: wake.set()))
+                wake.clear()
+                if interrupted() is None and not any(lease.observation.receipt.done() for lease in leases):
+                    await wake.wait()
+
+        @asynccontextmanager
+        async def watch_passages():
+            try:
+                yield
+            finally:
+                finish_passage_restorations()
+                for lease in opened_passages.values():
+                    phase = "restore_unknown" if passage_unchanged(lease) else "external_change"
+                    passage_event(lease.action, phase)
+                passage_cleanup.close()
+
+        def passage_stance(cell, eye):
+            return (eye is not None and self._foot_cell(eye) == cell and reached_cell(cell, eye[0], eye[2])
+                    and self._observed_ground is not False and self._teleport_pending is None
+                    and self._fall_velocity is None and horizontal_speed() < _REST_SPEED
+                    and self._stationary_mining_pose() is not None and graph.walk_stance(cell) is True
+                    and self._navigation_start_status(graph, cell) is None)
+
+        def passage_clear(position, eye):
+            own_box = _upright_box((eye[0], eye[1] - 1.62, eye[2]), 2 * _PLAYER_HALF_WIDTH, 1.8)
+            x, y, z = position
+            boxes = (own_box, *self._navigation_placement_boxes(blocks, unresolved_near=position))
+            return not any(_placement_blocked((x, level, z), boxes) for level in (y, y + 1))
+
+        def passage_crossings():
+            position = self._input_position
+            for lease in opened_passages.values():
+                lease.entered |= self._foot_cell(position) == lease.action.position
+                axis = lease.opened.travel_axis
+                lower = lease.action.position[axis]
+                if lease.action.stance[axis] < lower:
+                    passed = position[axis] - _PLAYER_HALF_WIDTH >= lower + 1
+                else:
+                    passed = position[axis] + _PLAYER_HALF_WIDTH <= lower
+                if lease.entered and passed and not lease.passed:
+                    lease.passed = True
+                    passage_event(lease.action, "passed")
+
+        async def finish_navigation_action(task):
+            self._cancel_navigation_edit()
+            cancellation = None
+            try:
+                while not task.done():
+                    try:
+                        await asyncio.wait((task,))
+                    except asyncio.CancelledError as error:
+                        cancellation = error
+                if not task.cancelled():
+                    task.exception()
+                if cancellation is not None:
+                    raise cancellation
+            finally:
+                self._navigation_edit = None
+
+        async def execute_passage(action, lease=None):
+            nonlocal remaining, unrestored_passage
+            await asyncio.sleep(0)
+            position = action.position
+            restoring = lease is not None
+            state = lease.opened if restoring else _read_passage(blocks, position)
+            if state is None or click_passage is None:
+                return "unknown"
+            if not restoring and (state.opened or state.parts != action.runtime_ids or position in opened_passages):
+                return "unknown"
+            if restoring and not passage_unchanged(lease):
+                passage_event(action, "external_change")
+                unrestored_passage = "passage_external_change"
+                return "unknown"
+            if remaining < 2:
+                return "budget"
+            if interrupted() is not None:
+                return "unknown"
+            eye = self._input_position
+            cell = self._foot_cell(eye)
+            if (not passage_stance(cell, eye) or not passage_clear(position, eye)
+                    or (not restoring and cell != action.stance)):
+                return "unknown"
+            hit = _passage_hit(blocks, position, state, eye)
+            if hit is None:
+                return "unknown"
+            owner = asyncio.current_task()
+            cancellations = owner.cancelling()
+            if restoring:
+                watch = lease.observation
+            else:
+                try:
+                    watch = _PassageObservation(blocks, position, len(state.parts), passage_permission)
+                except _PassageClickUnavailable:
+                    return "busy"
+                passage_cleanup.callback(watch.release)
+            revision = watch.revision
+            watch.arm(state)
+
+            def authorize():
+                nonlocal remaining
+                if (owner.cancelling() > cancellations or interrupted() is not None or remaining < 2
+                        or not dimension_is_current() or watch.revision != revision or watch.current() != state
+                        or self._input_position != eye or not passage_stance(cell, eye)
+                        or not passage_clear(position, eye)
+                        or _passage_hit(blocks, position, state, eye) != hit):
+                    return False
+                if not restoring and not graph.passage_edge_current(
+                        action, eye, self._navigation_ascent_start(self._navigation_ascent_boost(blocks))):
+                    return False
+                watch.submitted = True
+                remaining -= 1
+                return True
+
+            async def send_and_observe():
+                nonlocal remaining
+                result = await click_passage(hit, authorize, watch)
+                if result != "sent":
+                    return result
+                receipt = watch.receipt
+                while not receipt.done():
+                    if interrupted() is not None:
+                        break
+                    if not passage_stance(cell, self._input_position):
+                        return "unknown"
+                    if remaining > 0:
+                        # Stock BDS processes the click with a subsequent player input.
+                        await self._send_input(False, move_vector=(0., 0.))
+                        remaining -= 1
+                    if restoring:
+                        break
+                    # Keep checking footing even after the input budget is exhausted.
+                    await asyncio.wait((receipt,), timeout=TICK_PERIOD_NS / 1e9)
+                return result
+
+            task = self._navigation_edit = asyncio.create_task(send_and_observe())
+            status = "unknown"
+            try:
+                await asyncio.wait((task,))
+                if not task.cancelled():
+                    status = task.result()
+            except OSError:
+                if not watch.submitted:
+                    raise
+            finally:
+                try:
+                    await finish_navigation_action(task)
+                finally:
+                    if restoring:
+                        if watch.submitted:
+                            lease.restoring = True
+                            status = "sent"
+                        else:
+                            watch.disarm()
+                    else:
+                        receipt = watch.receipt.result() if watch.receipt.done() else None
+                        if receipt is not None and state.matches_toggle(receipt[0]):
+                            after, observed_revision = receipt
+                            watch.disarm()
+                            opened_passages[position] = _OpenedPassage(action, watch, state, after, observed_revision)
+                            status = "confirmed"
+                            passage_event(action, "opened")
+                        elif watch.submitted:
+                            unrestored_passage = "passage_open_unconfirmed"
+                            passage_event(action, "open_unknown")
+            if status == "confirmed" and emit_event is not None:
+                # Honor cancellation requested by the opened observer before resuming movement.
+                await asyncio.sleep(0)
+            return status
+
+        async def restore_passages(*, finishing=False):
+            nonlocal unrestored_passage
+            for lease in tuple(opened_passages.values()):
+                if not lease.restoring and (lease.passed or finishing):
+                    position = lease.action.position
+                    unchanged = passage_unchanged(lease)
+                    result = await execute_passage(lease.action, lease)
+                    if result != "sent":
+                        opened_passages.pop(position)
+                        lease.observation.release()
+                        if unchanged:
+                            unrestored_passage = ("passage_restore_permission" if result == "rejected"
+                                                  else "passage_restore_unconfirmed")
+                            passage_event(lease.action, "restore_unknown")
+            finish_passage_restorations()
 
         async def execute_edit(edit):
             nonlocal remaining, edit_submitted
@@ -5128,20 +5413,9 @@ class Movement:
                     return outcome("unknown" if edit_submitted else "budget")
                 return result
             finally:
-                self._cancel_navigation_edit()
                 try:
-                    cancellation = None
-                    while not task.done():
-                        try:
-                            await asyncio.wait((task,))
-                        except asyncio.CancelledError as error:
-                            cancellation = error
-                    if not task.cancelled():
-                        task.exception()
-                    if cancellation is not None:
-                        raise cancellation
+                    await finish_navigation_action(task)
                 finally:
-                    self._navigation_edit = None
                     remaining -= self._tick - start_tick
 
         @asynccontextmanager
@@ -7090,8 +7364,10 @@ class Movement:
         # A held sneak release must still be sent after the action deadline.
         async with release_on_exit(sneak_changed=True):
             try:
-                async with timeout, release_on_exit(), watch_flat_route():
+                async with timeout, release_on_exit(), watch_flat_route(), watch_passages():
                     while True:
+                        if opened_passages:
+                            finish_passage_restorations()
                         resuming = parked
                         if parked:
                             # Recheck the latest state before sleeping, including updates during input release.
@@ -7109,6 +7385,14 @@ class Movement:
                         result = interrupted()
                         if result is not None:
                             return result
+                        passage_arrival = None
+                        if opened_passages:
+                            if any(not lease.restoring and not passage_unchanged(lease)
+                                   for lease in opened_passages.values()):
+                                unrestored_passage = "passage_external_change"
+                                passage_hold = release_input = True
+                                return outcome("unknown")
+                            passage_crossings()
                         x, y, z = self._input_position
                         current = self._foot_cell(self._input_position)
                         current_y = current[1]
@@ -7260,6 +7544,39 @@ class Movement:
                                 return abandon(status, "stance_unavailable")
                             invalidate("stance_unavailable")
                         elif current == aimed_cell and settled and self._teleport_pending is None:
+                            if passage_pause:
+                                await restore_passages()
+                                # An exit can also be the endpoint of the current search window.
+                                if active_plan is None or active_plan.endpoint != current:
+                                    active_plan = aimed_cell = None
+                                passage_pause = False
+                                if self._server_disconnected and unrestored_passage is not None:
+                                    return outcome("unknown")
+                                if (result := interrupted()) is not None:
+                                    return result
+                                continue
+                            if planned_passage is not None:
+                                if remaining <= 0:
+                                    return outcome("budget")
+                                state = _read_passage(blocks, planned_passage.position)
+                                if state is not None and state.opened and planned_passage.position not in opened_passages:
+                                    invalidate("edge_unavailable")
+                                    continue
+                                result = await execute_passage(planned_passage)
+                                if self._server_disconnected and unrestored_passage is not None:
+                                    return outcome("unknown")
+                                if (status := interrupted(check_deadline=False)) is not None:
+                                    return status
+                                if result != "confirmed":
+                                    if result == "rejected":
+                                        return outcome("rejected", reason="passage_permission")
+                                    if result == "busy":
+                                        return outcome("unknown", reason="passage_click_pending")
+                                    if result == "budget":
+                                        return outcome("budget")
+                                    return outcome("unknown", reason=unrestored_passage or "passage_open_unavailable")
+                                planned_passage = active_plan = aimed_cell = None
+                                continue
                             if planned_edit is not None:
                                 if remaining < (2 if planned_edit.kind == "dig" else 1):
                                     return outcome("budget")
@@ -7300,6 +7617,23 @@ class Movement:
                                                                   visibility_standing=visibility_standing,
                                                                   edge_pose=edge_pose)
                                 if matches is True:
+                                    if opened_passages:
+                                        await restore_passages(finishing=True)
+                                        if self._server_disconnected and unrestored_passage is not None:
+                                            return outcome("unknown", current, faces)
+                                        if (result := interrupted()) is not None:
+                                            return result
+                                        if not passage_stance(current, self._input_position):
+                                            return abandon("unknown", "stance_unavailable")
+                                        restoring = tuple(lease for lease in opened_passages.values() if lease.restoring)
+                                        if restoring:
+                                            passage_arrival = (current, faces, self._input_position,
+                                                               blocks._navigation_revision, passage_target_points())
+                                            await wait_passages(restoring)
+                                            continue
+                                    if unrestored_passage is not None:
+                                        return outcome("rejected" if unrestored_passage == "passage_restore_permission" else "unknown",
+                                                       current, faces)
                                     if follow_wake is not None:
                                         if window_origins is not None:
                                             window_origins.clear()
@@ -7344,7 +7678,8 @@ class Movement:
                             elif active_plan is not None and active_plan.status == "partial":
                                 if not terrain_prefix and not partial_advances(current_goal, route[-1]):
                                     invalidate("goal_unmatched")
-                            elif planned_edit is None and graph.check_goal(current_goal, route[-1])[0] is not True:
+                            elif (planned_edit is None and planned_passage is None and not passage_pause
+                                  and graph.check_goal(current_goal, route[-1])[0] is not True):
                                 invalidate("goal_unmatched")
                         if route is None:
                             if await finish_walk_segment():
@@ -7403,6 +7738,17 @@ class Movement:
                                         and frontier.nodes[-1] not in window_origins):
                                     plan = replace(plan, status="partial", nodes=frontier.nodes, cost=frontier.cost)
                             has_route = plan.status in ("found", "partial")
+                            # A delayed close can change collision while the player approaches again.
+                            blocked_passages = tuple(lease for position, lease in opened_passages.items()
+                                                     if lease.restoring and position in plan.nodes)
+                            if blocked_passages:
+                                pending = tuple(lease for lease in blocked_passages if not lease.observation.receipt.done())
+                                while pending:
+                                    if (result := interrupted()) is not None:
+                                        return result
+                                    await wait_passages(pending)
+                                    pending = tuple(lease for lease in pending if not lease.observation.receipt.done())
+                                continue
                             adopted = (not search_expired and has_route and (legacy or remaining >= 0)
                                        and (remaining > 0 or (start_eye is not None and len(plan.nodes) == 1)))
                             if adopted:
@@ -7464,6 +7810,12 @@ class Movement:
                                             await_announcement=wait_for_announcement,
                                     ):
                                         continue
+                                if opened_passages:
+                                    await restore_passages(finishing=True)
+                                    if self._server_disconnected and unrestored_passage is not None:
+                                        return outcome("unknown")
+                                    if (result := interrupted(check_deadline=False)) is not None:
+                                        return result
                                 return outcome(plan.status)
                             if not legacy and remaining < 0:
                                 return outcome("budget")
@@ -7483,8 +7835,19 @@ class Movement:
                                 and self._fall_velocity is None and flat_walk_start(current) else None
                             )
                             planned_edit = plan.edits[0] if plan.edits else None
-                            prefix = (plan.nodes if planned_edit is None else
-                                      plan.nodes[:plan.nodes.index(planned_edit.stance) + 1])
+                            planned_passage = plan.passages[0] if plan.passages else None
+                            next_action = min((action for action in (planned_edit, planned_passage) if action is not None),
+                                              key=lambda action: plan.nodes.index(action.stance), default=None)
+                            planned_edit = next_action if isinstance(next_action, NavigationEdit) else None
+                            planned_passage = next_action if isinstance(next_action, NavigationPassage) else None
+                            prefix = plan.nodes if next_action is None else plan.nodes[:plan.nodes.index(next_action.stance) + 1]
+                            passage_pause = False
+                            for index, cell in enumerate(prefix[:-1]):
+                                if cell in opened_passages and prefix[index + 1] != cell:
+                                    prefix = prefix[:index + 2]
+                                    passage_pause = True
+                                    planned_edit = planned_passage = None
+                                    break
                             route = deque(prefix)
                             gap_walk_origin = None
                             if adopted and flat_walk_origin is not None and walk_origin is not None and not any(self._velocity):
@@ -7523,7 +7886,8 @@ class Movement:
                                 continue
 
                             if (ordinary_land and use_ground_velocity and not direct_walk_failed
-                                    and plan.status == "found" and not plan.edits and not proof_handoffs
+                                    and plan.status == "found" and next_action is None and not passage_pause
+                                    and not proof_handoffs
                                     and not rules.allow_sprinting and follow_wake is None and near_anchor is None
                                     and not current_goal.moving_anchors() and len(prefix) > 1
                                     and all(a[1] == b[1] and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
@@ -7588,7 +7952,8 @@ class Movement:
                             wide_corner = False
                             anchor = route.popleft()
                             if not route:
-                                if planned_edit is not None or (active_plan is not None and active_plan.status == "partial"):
+                                if (planned_edit is not None or planned_passage is not None or passage_pause
+                                        or (active_plan is not None and active_plan.status == "partial")):
                                     await release_at_arrival(anchor)
                                     continue
                                 matches, faces = graph.check_goal(current_goal, anchor, eye=(x, y, z),
@@ -7685,7 +8050,7 @@ class Movement:
                             route = aimed_cell = corner_corridor = None
                             continue
                         if remaining <= 0:
-                            if (ordinary_land and planned_edit is None
+                            if (ordinary_land and planned_edit is None and planned_passage is None and not passage_pause
                                     and (active_plan is None or active_plan.status == "found")
                                     and len(route) == 1 and current == route[0]
                                     and release_input and use_ground_velocity and at_center(current, x, z)
@@ -7755,7 +8120,14 @@ class Movement:
                                 validate = partial(check_cruise_step, corridor=corridor)
                                 walk_args["predict_grounded"] = True
                             elif door_entry or door_exit:
-                                validate = lambda a, b: check_door_step(a, b, anchor, route[0])
+                                door_step = partial(check_door_step, source=anchor, destination=route[0])
+
+                                def validate(origin, proposal):
+                                    nonlocal release_input, release_ground_step, release_walk_height
+                                    door_step(origin, proposal)
+                                    release_input = True
+                                    release_ground_step = door_step
+                                    release_walk_height = walk_height
                             elif wide_corner or turning or corner_corridor is not None:
                                 corridor = corner if wide_corner or turning else corner_corridor
                                 if extra is not None:
@@ -7843,10 +8215,11 @@ class Movement:
                             if turning:
                                 corner_corridor = corner
                                 anchor = route.popleft()
-                            release_ground_step = (
-                                partial(check_cruise_coast, corridor=corridor)
-                                if corridor is not None and walk_height is None and not deck_walk else None
-                            )
+                            if not (door_entry or door_exit):
+                                release_ground_step = (
+                                    partial(check_cruise_coast, corridor=corridor)
+                                    if corridor is not None and walk_height is None and not deck_walk else None
+                                )
                             submitted += int(max(map(abs, directions)) > 0.01)
                         else:
                             previous_yaw = self._rotation[1]
@@ -7863,7 +8236,8 @@ class Movement:
                                 return abandon("unknown", "edge_unavailable")
                             release_ground_step = None
                             submitted += 1
-                        release_walk_height = walk_height if not (door_entry or door_exit) else None
+                        if not (door_entry or door_exit):
+                            release_walk_height = walk_height
                         release_input = True
                         remaining -= 1
                         aimed_cell = None
@@ -7898,6 +8272,8 @@ class Movement:
                     raise pending_error from error
                 if edit_submitted:
                     return outcome("unknown")
+                if passage_arrival is not None:
+                    return passage_timeout_outcome()
                 if follow_wake is not None:
                     return parked_status() if parked else interrupted()
                 return outcome("budget")
