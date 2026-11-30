@@ -16,8 +16,8 @@ from threading import BoundedSemaphore, Lock, Thread
 from types import SimpleNamespace
 
 from ._mcp_scripts import (
-    _COLLECTION_STORAGE_CALLS, _CURSOR_TRANSFERS, _ERROR_FIELDS, _ERROR_PROGRESS, _INPUT_RECORDS, _MAX_FRAME,
-    _MAX_OUTGOING_FRAMES, _RANGE_TRANSFERS, _SLOT_MAPS, _read,
+    _COLLECTION_STORAGE_CALLS, _CURSOR_TRANSFERS, _ERROR_FIELDS, _ERROR_PROGRESS, _FILTER_PARAMETERS,
+    _INPUT_RECORDS, _MAX_FRAME, _MAX_OUTGOING_FRAMES, _RANGE_TRANSFERS, _SLOT_MAPS, _read,
 )
 from .blocks import Blocks, MiningAborted
 from .bot import Bot
@@ -81,7 +81,7 @@ def _argument(value):
     if kind in (SimpleNamespace, _Snapshot, _ItemSnapshot):
         return {"$endpilot": "record", "fields": vars(value)}
     if callable(value):
-        raise TypeError("Bot calls cannot receive Python callbacks or predicates. Use a Bot subscription for events.")
+        raise TypeError("this Bot argument does not accept Python callbacks in MCP scripts")
     raise TypeError(f"{kind.__name__} cannot cross the MCP script Bot connection")
 
 
@@ -234,6 +234,45 @@ class _Channel:
         _, future = self.start(op, name, args, kwargs or {})
         return self.reply(future.result(), name)
 
+    def filter(self, name, args, kwargs):
+        parameter = _FILTER_PARAMETERS[name]
+        bound = inspect.signature(getattr(Bot, name)).bind(None, *args, **kwargs)
+        callback = bound.arguments.pop(parameter, None)
+        if callback is None:
+            return self.request("call", name, args, kwargs)
+        if (not callable(callback) or inspect.iscoroutinefunction(callback)
+                or inspect.iscoroutinefunction(getattr(type(callback), "__call__", None))):
+            raise TypeError(f"{parameter} must be a synchronous callable")
+
+        page = self.request("filter_start", name, bound.args[1:], bound.kwargs)
+        token = page.get("token")
+        try:
+            while "result" not in page:
+                decisions = []
+                for candidate in page["items"]:
+                    try:
+                        decision = callback(candidate)
+                    except StopIteration as error:
+                        if parameter == "predicate":
+                            # The native block predicate runs inside a generator.
+                            raise RuntimeError("generator raised StopIteration") from error
+                        raise
+                    if parameter == "match":
+                        decision = bool(decision)
+                    elif decision is not None and type(decision) is not bool:
+                        raise TypeError("predicate must return True, False, or None")
+                    decisions.append(decision)
+                page = self.request("filter_next", "", (token, decisions))
+            return page["result"]
+        except BaseException:
+            # Keep the worker's original exception, including its identity,
+            # if the host has already released the scan or the pipe has closed.
+            try:
+                self.request("filter_close", "", (token,))
+            except BaseException:
+                pass
+            raise
+
     async def call(self, name, args, kwargs):
         if name == "wait_for_terrain_coverage":
             bound = inspect.signature(Bot.wait_for_terrain_coverage).bind(None, *args, **kwargs)
@@ -302,6 +341,8 @@ class _BotProxy:
         if kind == "property":
             return self._channel.request("get", name)
         if kind == "sync":
+            if name in _FILTER_PARAMETERS:
+                return lambda *args, **kwargs: self._channel.filter(name, args, kwargs)
             return lambda *args, **kwargs: self._channel.request("call", name, args, kwargs)
         if kind == "async":
             async def call(*args, **kwargs):

@@ -1,5 +1,7 @@
 import asyncio
 from dataclasses import asdict
+from hashlib import sha256
+from itertools import product
 import json
 from math import isnan
 import os
@@ -8,10 +10,11 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import PropertyMock, patch
+from uuid import UUID
 
 from bedrock_protocol import nbt
 
-from endpilot import Bot, CollectionStorage, RangeTransferResult, RangeTransferStep, _mcp_scripts
+from endpilot import BlockSearchResult, Bot, CollectionStorage, RangeTransferResult, RangeTransferStep, _mcp_scripts
 from endpilot._mcp_scripts import MCPScripts, _MAX_FRAME
 from endpilot.beds import SleepRejected
 from endpilot.blocks import MiningFaceUnavailable
@@ -42,8 +45,8 @@ class MCPScriptTests(unittest.IsolatedAsyncioTestCase):
     async def start(self, source=None, **kwargs):
         return (await self.scripts.run_script(source=source, **kwargs))["run_id"]
 
-    async def wait_for(self, run, predicate):
-        async with asyncio.timeout(7):
+    async def wait_for(self, run, predicate, *, timeout=7):
+        async with asyncio.timeout(timeout):
             while True:
                 status = await self.scripts.observe_script(run)
                 if predicate(status):
@@ -52,8 +55,8 @@ class MCPScriptTests(unittest.IsolatedAsyncioTestCase):
                     self.fail(status)
                 await asyncio.sleep(0.005)
 
-    async def completed(self, run):
-        return await self.wait_for(run, lambda status: status["state"] != "running")
+    async def completed(self, run, *, timeout=7):
+        return await self.wait_for(run, lambda status: status["state"] != "running", timeout=timeout)
 
     @staticmethod
     def text(status, stream="stdout"):
@@ -64,6 +67,424 @@ class MCPScriptTests(unittest.IsolatedAsyncioTestCase):
         packet = b.UpdateBlockPacket(pos=b.BlockPos(x=position[0], y=position[1], z=position[2]),
                                      runtime_id=runtime_id, layer=layer)
         await test_scheduled_input.ScheduledInputTests().observe(self.bot, self.wire, packet)
+
+    async def air_sections(self, sections):
+        b = self.bot.protocol.binding
+        await test_scheduled_input.ScheduledInputTests().observe(self.bot, self.wire, b.SubChunkPacket(
+            dimension_type=0, center_pos=b.SubChunkPos(x=0, y=0, z=0),
+            sub_chunk_data=[b.SubChunkPacket.SubChunkPacketData(
+                sub_chunk_pos_offset=b.SubChunkPacket.SubChunkPosOffset(x=x, y=y, z=z),
+                result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR,
+            ) for x, y, z in sections],
+        ))
+
+    async def test_block_filters_preserve_native_order_values_and_coverage(self):
+        from test_block_light import STONE
+
+        options = {"radius": 2, "center": (8.25, 103.5, 8.75)}
+        center, left, back, unknown = (8, 103, 8), (7, 103, 8), (8, 103, 7), (9, 103, 8)
+        await self.air_sections([(0, 6, 0)])
+        for position in (center, back, left):
+            await self.update_block(position, STONE[0])
+        await self.update_block(unknown, 0x12345678)
+
+        def capture(query, *args, **kwargs):
+            seen = []
+
+            def select(candidate):
+                seen.append(asdict(candidate))
+                if candidate.name is None:
+                    return None
+                return candidate.name == "minecraft:stone" and candidate.distance_squared > 0
+
+            return [asdict(query(*args, **options, **kwargs, predicate=select)), seen]
+
+        expected = [capture(self.bot.find_blocks), capture(self.bot.find_block, STONE[0]),
+                    capture(self.bot.find_blocks, limit=0),
+                    asdict(self.bot.find_block(STONE[0], **options))]
+        self.assertEqual(tuple(item["position"] for item in expected[0][0]["matches"]), (left, back))
+        self.assertFalse(expected[0][0]["complete"])
+        self.assertFalse(expected[1][0]["complete"])
+        self.assertEqual(expected[1][0]["matches"][0]["position"], left)
+        self.assertEqual(expected[2][0]["matches"], ())
+        self.assertEqual(expected[2][1], expected[0][1])
+        self.assertIn(unknown, [item["position"] for item in expected[0][1] if item["name"] is None])
+
+        report = await self.completed(await self.start("""
+import threading
+
+async def main(bot, options, stone):
+    caller = threading.get_ident()
+
+    def capture(query, *args, **kwargs):
+        seen = []
+
+        def select(candidate):
+            assert threading.get_ident() == caller
+            seen.append(dict(vars(candidate)))
+            if candidate.name is None:
+                return None
+            selected = candidate.name == 'minecraft:stone' and candidate.distance_squared > 0
+            if candidate.distance_squared == 0:
+                observed = bot.observed_block(candidate.position)
+                assert observed.runtime_id == candidate.runtime_id
+                nested = bot.find_block(radius=0, center=candidate.position,
+                                        predicate=lambda block: block.name == candidate.name)
+                assert nested.matches[0].position == candidate.position
+            candidate.name = 'local edit'
+            candidate.position = [0, 0, 0]
+            return selected
+
+        return [query(*args, **options, **kwargs, predicate=select), seen]
+
+    return [capture(bot.find_blocks), capture(bot.find_block, stone),
+            capture(bot.find_blocks, limit=0), bot.find_block(stone, **options, predicate=None)]
+""", args=[options, STONE[0]]))
+        self.assertEqual(report["state"], "succeeded", report)
+        self.assertEqual(report["result"], json.loads(json.dumps(expected)))
+
+    async def test_block_filter_uses_captured_candidates_during_a_terrain_update(self):
+        from test_block_light import STONE
+
+        await self.air_sections([(0, 6, 0)])
+        target = (10, 104, 8)
+        with patch.object(_mcp_scripts, "_MAX_FRAME", 1024):
+            run = await self.start("""
+from time import sleep
+
+async def main(bot, target, stone):
+    def select(candidate):
+        if candidate.position == [6, 104, 8]:
+            print('update terrain')
+            while bot.observed_block(target).runtime_id != stone:
+                sleep(0.005)
+        return candidate.position == target
+
+    result = bot.find_blocks(radius=2, center=(8, 104, 8), predicate=select)
+
+    failure = ValueError('last candidate')
+
+    def late_failure(candidate):
+        if candidate.position == target:
+            raise failure
+        return True
+
+    try:
+        bot.find_blocks(radius=2, center=(8, 104, 8), predicate=late_failure)
+    except ValueError as error:
+        assert error is failure
+    else:
+        raise AssertionError('missing late callback failure')
+
+    try:
+        bot.find_blocks(radius=2, center=(8, 104, 8), limit=8, predicate=lambda _: True)
+    except ValueError as error:
+        assert 'frame limit' in str(error)
+    else:
+        raise AssertionError('oversized limited result should fail')
+
+    return [result.matches[0].name, bot.observed_block_state(target).name]
+""", args=[target, STONE[0]])
+            await self.wait_for(run, lambda status: "update terrain" in self.text(status))
+            await self.update_block(target, STONE[0])
+            report = await self.completed(run)
+        self.assertEqual(report["state"], "succeeded", report)
+        self.assertEqual(report["result"], ["minecraft:air", "minecraft:stone"])
+
+    async def test_dense_block_filter_pulls_multiple_pages_and_keeps_the_reply_limit(self):
+        await self.air_sections(product(range(-1, 2), range(5, 8), range(-1, 2)))
+        options = {"radius": 20, "center": (8, 104, 8)}
+        digest = sha256()
+        size = count = 0
+
+        def select(candidate):
+            nonlocal size, count
+            count += 1
+            size += len(_mcp_scripts._encode(_mcp_scripts._project(candidate)))
+            digest.update(repr(candidate.position).encode())
+            return candidate.position[1] == 104
+
+        native = self.bot.find_blocks(**options, limit=5, predicate=select)
+        self.assertTrue(native.complete)
+        self.assertGreater(size, _MAX_FRAME)
+
+        project = _mcp_scripts._project
+
+        def guard_large_result(value, registry=None):
+            if isinstance(value, BlockSearchResult):
+                self.assertLessEqual(len(value.matches), 5)
+            return project(value, registry)
+
+        with patch.object(_mcp_scripts, "_project", guard_large_result):
+            run = await self.start("""
+from hashlib import sha256
+
+async def main(bot, options):
+    digest = sha256()
+    count = 0
+
+    def select(candidate):
+        nonlocal count
+        count += 1
+        digest.update(repr(tuple(candidate.position)).encode())
+        return candidate.position[1] == 104
+
+    ranked = bot.find_blocks(**options, limit=5, predicate=select)
+    try:
+        bot.find_blocks(**options, predicate=lambda _: True)
+    except ValueError as error:
+        assert 'frame limit' in str(error)
+    else:
+        raise AssertionError('oversized result should fail')
+    return [ranked, count, digest.hexdigest(), bot.find_block('air', **options).complete]
+""", args=[options])
+            report = await self.completed(run, timeout=15)
+        self.assertEqual(report["state"], "succeeded", report)
+        self.assertEqual(report["result"], json.loads(json.dumps([asdict(native), count, digest.hexdigest(), True])))
+        self.assertEqual(self.scripts._get(run)._filters, {})
+
+    async def test_filters_preserve_worker_exception_identity_and_release_the_scan(self):
+        b = self.bot.protocol.binding
+        await self.air_sections([(0, 6, 0)])
+        await test_scheduled_input.ScheduledInputTests().observe(self.bot, self.wire, b.AddActorPacket(
+            entity_id=12, runtime_id=22, actor_type="minecraft:cow", pos=b.Vec3(x=1, y=100, z=2),
+        ))
+        failure = StopIteration("native StopIteration")
+
+        def stop(_):
+            raise failure
+
+        with self.assertRaisesRegex(RuntimeError, "generator raised StopIteration") as block_error:
+            self.bot.find_block("air", radius=0, center=(8, 104, 8), predicate=stop)
+        self.assertIs(block_error.exception.__cause__, failure)
+        with self.assertRaises(StopIteration) as entity_error:
+            self.bot.nearest_entity(stop)
+        self.assertIs(entity_error.exception, failure)
+
+        with (patch.object(_mcp_scripts, "_MAX_FILTER_SCANS", 1),
+              patch.object(_mcp_scripts, "_MAX_BLOCK_FILTER_CANDIDATES", 7)):
+            report = await self.completed(await self.start("""
+class SelectionFailed(Exception):
+    pass
+
+async def main(bot):
+    try:
+        bot.find_blocks('air', radius=2, center=(8, 104, 8), predicate=lambda _: True)
+    except ValueError as error:
+        assert 'too many observed blocks' in str(error)
+    else:
+        raise AssertionError('candidate limit was not enforced')
+
+    failure = SelectionFailed('same worker exception')
+
+    def fail(_):
+        raise failure
+
+    for invoke in (lambda: bot.find_block('air', radius=0, center=(8, 104, 8), predicate=fail),
+                   lambda: bot.nearest_entity(fail)):
+        try:
+            invoke()
+        except SelectionFailed as error:
+            assert error is failure
+        else:
+            raise AssertionError('callback exception lost')
+
+    failure = StopIteration('local StopIteration')
+    try:
+        bot.find_block('air', radius=0, center=(8, 104, 8), predicate=fail)
+    except RuntimeError as error:
+        assert str(error) == 'generator raised StopIteration' and error.__cause__ is failure
+    else:
+        raise AssertionError('block callback StopIteration was not wrapped')
+    try:
+        bot.nearest_entity(fail)
+    except StopIteration as error:
+        assert error is failure
+    else:
+        raise AssertionError('entity callback StopIteration was lost')
+
+    calls = []
+    try:
+        bot.find_blocks('air', center=(8, 104, 8), radius=1, limit=0,
+                        predicate=lambda candidate: calls.append(candidate) or 1)
+    except TypeError as error:
+        assert 'True, False, or None' in str(error)
+    else:
+        raise AssertionError('integer accepted as a block decision')
+    assert len(calls) == 1
+    return [bot.nearest_entity(lambda _: 'truthy').entity_id,
+            bot.find_block('air', center=(8, 104, 8), radius=0, predicate=lambda _: True).complete]
+"""))
+        self.assertEqual(report["state"], "succeeded", report)
+        self.assertEqual(report["result"], [12, True])
+
+    async def test_entity_filters_preserve_native_player_feet_order_and_ties(self):
+        b = self.bot.protocol.binding
+        fixture = test_scheduled_input.ScheduledInputTests()
+        for runtime, unique, x in ((11, 102, 1.5), (12, 101, -0.5), (13, 103, 0.5)):
+            if runtime != 13:
+                await fixture.observe(self.bot, self.wire, b.PlayerListPacket(entries=[b.PlayerListPacket.AddEntry(
+                    action=b.PlayerListPacketType.ADD, uuid=UUID(int=unique), id=unique, name=str(unique),
+                )]))
+            await fixture.observe(self.bot, self.wire, b.AddPlayerPacket(
+                uuid=UUID(int=unique), runtime_id=runtime, pos=b.Vec3(x=x, y=100, z=0.5),
+            ))
+            await fixture.observe(self.bot, self.wire, b.MovePlayerPacket(
+                player_id=runtime, pos=b.Vec3(x=x, y=101.62, z=0.5),
+            ))
+        await fixture.observe(self.bot, self.wire, b.AddActorPacket(
+            entity_id=-20, runtime_id=20, actor_type="minecraft:cow", pos=b.Vec3(x=1.75, y=100, z=0.5),
+        ))
+
+        def capture(query):
+            seen = []
+
+            def select(actor):
+                seen.append((actor.runtime_id, actor.entity_id))
+                return "truthy"
+
+            return [query(select).entity_id, seen]
+
+        expected = [capture(self.bot.nearest_entity), capture(self.bot.nearest_player)]
+        self.assertEqual(expected, [[101, [(11, 102), (12, 101), (20, -20)]],
+                                    [101, [(11, 102), (12, 101)]]])
+        report = await self.completed(await self.start("""
+async def main(bot):
+    def capture(query):
+        seen = []
+
+        def select(actor):
+            assert actor.runtime_id in [candidate.runtime_id for candidate in bot.observed_entities]
+            seen.append([actor.runtime_id, actor.entity_id])
+            actor.entity_id = 1
+            return 'truthy'
+
+        return [query(select).entity_id, seen]
+
+    assert bot.nearest_entity().entity_id == bot.nearest_player(match=None).entity_id
+    return [capture(bot.nearest_entity), capture(lambda select: bot.nearest_player(match=select))]
+"""))
+        self.assertEqual(report["state"], "succeeded", report)
+        self.assertEqual(report["result"], json.loads(json.dumps(expected)))
+
+    async def test_entity_filter_rechecks_live_identity_and_discards_removed_matches(self):
+        b = self.bot.protocol.binding
+        fixture = test_scheduled_input.ScheduledInputTests()
+
+        def actor(unique, runtime, x, actor_type="minecraft:cow"):
+            return b.AddActorPacket(entity_id=unique, runtime_id=runtime, actor_type=actor_type,
+                                    pos=b.Vec3(x=x, y=100, z=0.5))
+
+        for runtime, x in ((11, 0.75), (12, 1.25), (13, 2.5), (14, 3.5)):
+            await fixture.observe(self.bot, self.wire, actor(-runtime, runtime, x))
+        run = await self.start("""
+from time import sleep
+
+async def main(bot):
+    seen = []
+
+    def select(candidate):
+        seen.append(candidate.entity_id)
+        if candidate.entity_id == -11:
+            print('replace')
+            while bot.nearest_entity().actor_type != 'minecraft:sheep':
+                sleep(0.005)
+        if candidate.entity_id == -14:
+            print('remove')
+            while any(actor.entity_id == -12 for actor in bot.observed_entities):
+                sleep(0.005)
+            return False
+        return True
+
+    return [bot.nearest_entity(select).entity_id, seen, bot.nearest_entity().actor_type]
+""")
+        await self.wait_for(run, lambda status: "replace" in self.text(status))
+        await fixture.observe(self.bot, self.wire, actor(-11, 11, 0.625, "minecraft:sheep"))
+        await self.wait_for(run, lambda status: "remove" in self.text(status))
+        await fixture.observe(self.bot, self.wire, b.RemoveActorPacket(entity_id=-12))
+        report = await self.completed(run)
+        self.assertEqual(report["state"], "succeeded", report)
+        self.assertEqual(report["result"], [-13, [-11, -12, -13, -14], "minecraft:sheep"])
+
+    async def test_entity_filter_ends_on_a_dimension_change_and_keeps_unjoined_behavior(self):
+        b = self.bot.protocol.binding
+        fixture = test_scheduled_input.ScheduledInputTests()
+        for runtime in (11, 12):
+            await fixture.observe(self.bot, self.wire, b.AddActorPacket(
+                entity_id=runtime, runtime_id=runtime, actor_type="minecraft:cow",
+                pos=b.Vec3(x=runtime, y=100, z=0.5),
+            ))
+        run = await self.start("""
+from time import sleep
+
+async def main(bot):
+    seen = []
+
+    def select(actor):
+        seen.append(actor.entity_id)
+        print('change dimension')
+        while bot.observed_entities:
+            sleep(0.005)
+        return False
+
+    return [bot.nearest_entity(select), seen]
+""")
+        await self.wait_for(run, lambda status: "change dimension" in self.text(status))
+        await fixture.observe(self.bot, self.wire, b.ChangeDimensionPacket(dimension_id=1, loading_screen_id=0))
+        report = await self.completed(run)
+        self.assertEqual(report["state"], "succeeded", report)
+        self.assertEqual(report["result"], [None, [11]])
+
+        unjoined = Bot("Unjoined")
+        self.addAsyncCleanup(unjoined.close)
+        with patch.object(self.player, "connected_bot", return_value=unjoined):
+            report = await self.completed(await self.start("""
+async def main(bot):
+    def select(_):
+        raise AssertionError('unjoined callback')
+
+    assert bot.nearest_entity(select) is None
+    try:
+        bot.nearest_player(select)
+    except RuntimeError as error:
+        return str(error)
+"""))
+        self.assertEqual(report["state"], "succeeded", report)
+        self.assertEqual(report["result"], "player has not joined")
+
+    async def test_stop_releases_a_suspended_filter_and_keeps_the_resident_bot(self):
+        await self.air_sections([(0, 6, 0)])
+        run = await self.start("""
+async def main(bot):
+    def select(_):
+        print('in filter')
+        while True:
+            pass
+
+    bot.find_blocks('air', radius=3, center=(8, 104, 8), predicate=select)
+""")
+        await self.wait_for(run, lambda status: "in filter" in self.text(status))
+        self.assertEqual(len(self.scripts._get(run)._filters), 1)
+        self.assertEqual((await self.scripts.stop_script(run))["state"], "stopped")
+        self.assertEqual(self.scripts._get(run)._filters, {})
+
+        eof = await self.start("""
+import os
+
+async def main(bot):
+    bot.find_block('air', radius=0, center=(8, 104, 8), predicate=lambda _: os._exit(17))
+""")
+        failed = await self.completed(eof)
+        self.assertEqual(failed["state"], "failed", failed)
+        self.assertIn("exited without a result", failed["error"]["message"])
+        self.assertEqual(self.scripts._get(eof)._filters, {})
+
+        following = await self.completed(await self.start("""
+async def main(bot):
+    return bot.find_block('air', radius=0, center=(8, 104, 8), predicate=lambda _: True).complete
+"""))
+        self.assertEqual(following["state"], "succeeded", following)
+        self.assertIs(following["result"], True)
 
     async def test_manual_move_vector_reads_held_input(self):
         run = await self.start("""
@@ -1697,8 +2118,10 @@ async def main(bot):
             self.assertEqual((await self.scripts.observe_script(run))["state"], "running")
 
     async def test_unsupported_members_and_callbacks_never_reach_host(self):
-        with patch.object(self.bot, "find_blocks", side_effect=AssertionError("host method was invoked")):
+        with patch.object(self.bot, "navigate", side_effect=AssertionError("host method was invoked")):
             run = await self.start("""
+from endpilot import XZGoal
+
 async def main(bot):
     for name in ('identity', 'packets', 'close', 'join_nethernet'):
         try:
@@ -1707,7 +2130,7 @@ async def main(bot):
             continue
         raise AssertionError(name)
     try:
-        bot.find_blocks(predicate=lambda match: True)
+        await bot.navigate(XZGoal(0, 0), on_plan=lambda plan: None)
     except TypeError:
         return 'denied'
 """)

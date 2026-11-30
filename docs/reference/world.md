@@ -430,6 +430,14 @@ Matches are ordered by squared distance, then X, Y, and Z. `limit` caps
 matches after filtering, and `find_block()` uses `limit=1` with the same
 coverage rules. Both methods return a `BlockSearchResult` and send no packets.
 
+In an MCP `run_script` worker, `bot.find_blocks()` and `bot.find_block()`
+accept the same synchronous `predicate=` argument. The resident Bot captures
+eligible blocks from its cache in one synchronous scan. The worker then
+evaluates detached snapshots of those candidates and can call other synchronous
+Bot reads while filtering. It evaluates every candidate, even with `limit=0`.
+The proxy bounds retained candidates per run and applies its usual reply size
+limit to the final result.
+
 ## Wait for terrain coverage
 
 Use `bot.column_coverage((chunk_x, chunk_z))` to read one column's current

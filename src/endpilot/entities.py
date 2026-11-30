@@ -3,7 +3,7 @@
 import asyncio
 import math
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from struct import pack, unpack
 from types import MappingProxyType
@@ -1871,15 +1871,32 @@ class Entities:
         return self._nearest_entity(origin, match, players_only=False)
 
     def _nearest_entity(self, origin, match, *, players_only: bool) -> EntityState | None:
+        scan = self._nearest_entity_scan(origin, players_only=players_only, use_match=match is not None)
+        decision = None
+        try:
+            while True:
+                try:
+                    state = scan.send(decision)
+                except StopIteration as finished:
+                    return finished.value
+                decision = bool(match(state))
+        finally:
+            scan.close()
+
+    def _nearest_entity_scan(
+        self, origin, *, players_only: bool, use_match: bool = True, max_candidates: int | None = None,
+    ) -> Generator[EntityState, bool | None, EntityState | None]:
         self._sync_reader_end()
         if self._closed or origin is None or not all(map(math.isfinite, origin)):
             return None
         nearest = None
         nearest_key = None
         runtime_ids = self._player_feet_by_runtime if players_only else self._by_runtime
-        matches = [] if match is not None else None
+        if use_match and max_candidates is not None and len(runtime_ids) > max_candidates:
+            raise ValueError("too many observed entities for an MCP script filter")
+        matches = [] if use_match else None
         epoch = self._dimension_epoch
-        for runtime_id in tuple(runtime_ids) if match is not None else runtime_ids:
+        for runtime_id in tuple(runtime_ids) if use_match else runtime_ids:
             state = self._by_runtime.get(runtime_id)
             if (state is None or runtime_id == self._own_runtime_id or state.entity_id == self._own_entity_id
                     or not state.entity_id or self._runtime_by_id.get(state.entity_id) != runtime_id):
@@ -1896,8 +1913,8 @@ class Entities:
                 position = state.position
             if not all(map(math.isfinite, position)):
                 continue
-            if match is not None:
-                accepted = bool(match(state))
+            if use_match:
+                accepted = yield state
                 self._sync_reader_end()
                 if self._closed or self._dimension_epoch != epoch:
                     return None

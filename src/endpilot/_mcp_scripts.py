@@ -2,11 +2,13 @@
 
 import asyncio
 from collections import deque
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import fields
+from dataclasses import fields, replace
 from enum import Enum
 from fractions import Fraction
 from functools import partial
+from heapq import heappush, heapreplace
 import inspect
 import json
 from math import isfinite
@@ -19,7 +21,7 @@ from uuid import uuid4
 
 from . import navigation
 from .beds import SleepRejected
-from .blocks import BlockObservation, Blocks, BlockUpdate, ColumnCoverageInvalidated, MiningFaceUnavailable
+from .blocks import BlockMatch, BlockObservation, Blocks, BlockUpdate, ColumnCoverageInvalidated, MiningFaceUnavailable
 from .collection import BlockCollectionBatch, CountedBlockCollection, MixedCollectionBatch
 from .collection_storage import CollectionStorage
 from .entities import EntityState
@@ -43,7 +45,11 @@ _MAX_RUNS = 32
 _MAX_SOURCE = 1024 * 1024
 _MAX_FRAME = 2 * 1024 * 1024
 _MAX_OUTGOING_FRAMES = 64
+_REPLY_FRAME_ERROR = "MCP script Bot reply exceeds the frame limit or contains unsupported data"
 _MAX_PENDING = 64
+_MAX_FILTER_SCANS = 8
+_MAX_BLOCK_FILTER_CANDIDATES = 256 * 1024  # Shared across one run's active block scans.
+_MAX_ENTITY_FILTER_CANDIDATES = 8 * 1024  # Bounds retained runtime IDs and matches per scan.
 _OUTPUT_CHUNKS = 128
 _MAX_OBSERVE_WAIT = 30
 _CHUNK_SIZE = 2048
@@ -62,8 +68,8 @@ _CURSOR_TRANSFERS = (
 )
 _COLLECTION_STORAGE_CALLS = frozenset({"collect_targets", "collect_by_count", "collect_vein_by_count"})
 
-# The bridge owns this allowlist independently of the worker. Listed methods
-# have data-only parameters and copyable results, subject to the checks below.
+# The bridge owns this allowlist independently of the worker. Requests and
+# results carry data only, including the decisions for script-side filters.
 _MEMBERS = {
     name: kind
     for kind, names in {
@@ -166,6 +172,9 @@ _INPUT_RECORDS = {cls.__name__: cls for cls in (
     navigation.NavigationRules, navigation.NavigationCosts,
 )}
 _UNSUPPORTED_PARAMETERS = frozenset({"predicate", "match", "on_plan", "on_event", "tool_chest", "tool_chests"})
+_FILTER_PARAMETERS = dict.fromkeys(("find_block", "find_blocks"), "predicate") | {
+    "nearest_entity": "match", "nearest_player": "match",
+}
 _SLOT_MAPS = frozenset({"inventory_slots", "armor_slots", "container_slots", "wait_for_container_slots"})
 _ITEM_VERDICTS = frozenset({
     "move_inventory_item", "swap_inventory_items", "swap_cursor_with_inventory", "swap_cursor_with_container",
@@ -485,6 +494,99 @@ def _reported_error(detail) -> _Error:
     return report
 
 
+class _BlockFilterScan:
+    # Shortest JSON field values and one comma between projected matches.
+    _MIN_MATCH_BYTES = len(_encode(_project(BlockMatch((0, 0, 0), "", 0, 0)))) + 1
+
+    def __init__(self, name, member, bound, allowance):
+        candidates: list[BlockMatch] = []
+        self.matches = []
+        self.match_bytes = 0
+        self.offset = 0
+        self.page_sizes: list[int] = []
+        self.limit = 1 if name == "find_block" else bound.arguments.get("limit")
+
+        def record(candidate):
+            if len(candidates) >= allowance:
+                raise ValueError("too many observed blocks for this MCP script run's active filters")
+            candidates.append(candidate)
+            return False
+
+        bound.arguments["predicate"] = record
+        self.search = member(*bound.args, **bound.kwargs)
+        self.candidates = tuple(candidates)
+        if self.limit and (self.limit >= len(candidates) or self.limit * self._MIN_MATCH_BYTES - 1 > _MAX_FRAME):
+            # A limit over the number of possible results or encodable matches
+            # cannot affect any reply that fits. Skip retaining its ranking heap.
+            self.limit = None
+        self.complete = self.search.complete
+
+    def _include(self, index, size):
+        if self.limit is None and self.match_bytes > _MAX_FRAME:
+            return  # The unbounded result cannot fit even if every later candidate is rejected.
+        match = self.candidates[index]
+        x, y, z = match.position
+        # Keep the worst retained rank first when only the best `limit` survive.
+        rank = (-match.distance_squared, -x, -y, -z, -index)
+        entry = (rank, size, match)
+        if self.limit is None:
+            self.match_bytes += size
+            if self.match_bytes > _MAX_FRAME:
+                self.matches.clear()
+            else:
+                self.matches.append(entry)
+        elif len(self.matches) < self.limit:
+            heappush(self.matches, entry)
+            self.match_bytes += size
+        elif rank > self.matches[0][0]:
+            _, previous_size, _ = heapreplace(self.matches, entry)
+            self.match_bytes += size - previous_size
+
+    def advance(self, decisions, registry, frame_budget):
+        if len(decisions) != len(self.page_sizes):
+            raise ValueError("expected one predicate decision for each block in the page")
+        start = self.offset - len(self.page_sizes)
+        for index, (decision, size) in enumerate(zip(decisions, self.page_sizes), start):
+            if decision is None:
+                self.complete = False
+            elif decision is True:
+                if self.limit != 0:
+                    self._include(index, size)
+            elif decision is not False:
+                raise TypeError("predicate must return True, False, or None")
+
+        if self.offset == len(self.candidates):
+            return None
+
+        page = []
+        self.page_sizes = []
+        page_bytes = 0
+        # Leave room for notifications in the outgoing queue. A single large
+        # candidate may use the whole frame when it fits with its envelope.
+        page_budget = min(frame_budget, _MAX_FRAME // 4)
+        for index in range(self.offset, len(self.candidates)):
+            candidate = _project(self.candidates[index], registry)
+            size = len(_encode(candidate))
+            if page and page_bytes + 1 + size > page_budget:
+                break
+            if size > frame_budget:
+                raise ValueError("MCP script block filter candidate exceeds the frame size limit")
+            page_bytes += size + bool(page)
+            page.append(candidate)
+            self.page_sizes.append(size + 1)  # Include a comma when budgeting result matches.
+        self.offset += len(page)
+        return page
+
+    def finish(self, request_id, registry):
+        result = replace(self.search, complete=self.complete)
+        empty_reply = {"op": "reply", "id": request_id, "value": {"result": _project(result, registry)}}
+        match_bytes = max(0, self.match_bytes - 1)  # The final match has no trailing comma.
+        if len(_encode(empty_reply)) + match_bytes > _MAX_FRAME:
+            raise ValueError(_REPLY_FRAME_ERROR)
+        self.matches.sort(reverse=True)
+        return replace(result, matches=tuple(match for _, _, match in self.matches))
+
+
 class _Run:
     def __init__(self, bot: "Bot", source: str | bytes, filename: str, arguments, workspace: Path):
         self.id = uuid4().hex
@@ -499,6 +601,7 @@ class _Run:
         self._observation_change: asyncio.Event | None = None
         self._actions: dict[int, asyncio.Task] = {}
         self._subscriptions = {}
+        self._filters: dict[str, _BlockFilterScan | Generator[EntityState, bool | None, EntityState | None]] = {}
         self._outgoing = asyncio.Queue(maxsize=_MAX_OUTGOING_FRAMES)
         self._outgoing_bytes = 0
         self._process = None
@@ -572,7 +675,7 @@ class _Run:
             # Settle the originating request even when its value or error details
             # cannot travel across the worker pipe.
             data = _encode({"op": "reply", "id": frame["id"], "error": {
-                "type": "ValueError", "message": "MCP script Bot reply exceeds the frame limit or contains unsupported data",
+                "type": "ValueError", "message": _REPLY_FRAME_ERROR,
             }})
         if self._outgoing.full() or self._outgoing_bytes + len(data) > _MAX_FRAME:
             self._fail(RuntimeError("MCP script worker is not consuming Bot replies or notifications"))
@@ -600,6 +703,45 @@ class _Run:
         except (TypeError, ValueError, RecursionError) as error:
             self._fail(error)
 
+    def _start_filter(self, name, member, bound, request_id):
+        if len(self._filters) >= _MAX_FILTER_SCANS:
+            raise RuntimeError("too many active MCP script filters")
+        if _FILTER_PARAMETERS[name] == "predicate":
+            retained = sum(len(scan.candidates) for scan in self._filters.values() if isinstance(scan, _BlockFilterScan))
+            scan = _BlockFilterScan(name, member, bound, _MAX_BLOCK_FILTER_CANDIDATES - retained)
+        else:
+            entities, movement = self.bot._entities, self.bot._movement
+            if entities is None or movement is None:
+                # The public methods have different behavior before joining.
+                return {"result": member(*bound.args, **bound.kwargs)}
+            scan = entities._nearest_entity_scan(
+                movement.observed_feet_position, players_only=name == "nearest_player",
+                max_candidates=_MAX_ENTITY_FILTER_CANDIDATES,
+            )
+        return self._filter_page(uuid4().hex, scan, [], request_id, starting=True)
+
+    def _filter_page(self, token, scan, decisions, request_id, *, starting=False):
+        registry = getattr(self.bot, "item_registry", None)
+        page = {"token": token, "items": []}
+        reply = {"op": "reply", "id": request_id, "value": page}
+        if isinstance(scan, _BlockFilterScan):
+            items = scan.advance(decisions, registry, _MAX_FRAME - len(_encode(reply)))
+            if items is None:
+                return {"result": _project(scan.finish(request_id, registry), registry)}
+            page["items"] = items
+        else:
+            if not starting and (len(decisions) != 1 or type(decisions[0]) is not bool):
+                raise TypeError("expected one boolean decision for the entity")
+            try:
+                candidate = scan.send(None if starting else decisions[0])
+            except StopIteration as finished:
+                return {"result": _project(finished.value, registry)}
+            page["items"] = [_project(candidate, registry)]
+            _encode(reply)
+        # The continuation is retained only once a page can be sent.
+        self._filters[token] = scan
+        return page
+
     async def _perform(self, frame, request_id):
         if self.stopping or self._settling or self.error is not None:
             return
@@ -614,10 +756,25 @@ class _Run:
             if unsubscribe is not None:
                 unsubscribe()
             return
+        if op == "filter_close":
+            if len(args) != 1 or not isinstance(args[0], str) or name or kwargs:
+                raise TypeError("filter_close needs a filter token")
+            self._filters.pop(args[0], None)
+            return
+        if op == "filter_next":
+            if len(args) != 2 or not isinstance(args[0], str) or name or kwargs:
+                raise TypeError("filter_next needs a filter token and decisions")
+            token, decisions = args
+            scan = self._filters.pop(token, None)
+            if scan is None:
+                raise ValueError("unknown or expired MCP script filter token")
+            if not isinstance(decisions, list):
+                raise TypeError("expected a list of filter decisions")
+            return self._filter_page(token, scan, decisions, request_id)
 
         kind = _MEMBERS.get(name)
         if not ((op == "get" and kind == "property") or (op == "call" and kind in {"sync", "async"})
-                or (op == "subscribe" and kind == "subscribe")):
+                or (op == "subscribe" and kind == "subscribe") or (op == "filter_start" and name in _FILTER_PARAMETERS)):
             raise AttributeError(f"{name!r} is unavailable through the MCP script Bot")
         if op == "get" and (args or kwargs):
             raise TypeError("Bot properties take no arguments")
@@ -643,6 +800,8 @@ class _Run:
 
         bound = _bind(member, args, kwargs, allow_storage=name in _COLLECTION_STORAGE_CALLS,
                       allow_terrain_columns=name == "wait_for_terrain_coverage")
+        if op == "filter_start":
+            return self._start_filter(name, member, bound, request_id)
         value = member(*bound.args, **bound.kwargs)
         if kind == "async":
             value = await value
@@ -724,7 +883,8 @@ class _Run:
                     self.append(stream, text)
                 elif self.stopping or self.error is not None:
                     continue
-                elif op in ("get", "call", "subscribe", "unsubscribe", "cancel"):
+                elif op in ("get", "call", "subscribe", "unsubscribe", "cancel",
+                            "filter_start", "filter_next", "filter_close"):
                     self._dispatch(frame)
                 elif op == "result" and "value" in frame:
                     self.result = frame["value"]
@@ -752,6 +912,7 @@ class _Run:
 
     async def _release(self):
         self._kill_worker()
+        self._filters.clear()
         for unsubscribe in self._subscriptions.values():
             try:
                 unsubscribe()
@@ -807,8 +968,9 @@ class MCPScripts:
         Provide source or a Python path under the server's working directory.
         A list passes positional arguments and a mapping passes keyword arguments.
         The Bot proxy copies gameplay data. Subscriptions deliver queued notifications
-        to worker callbacks. Lifecycle, credentials, raw handles and synchronous
-        predicates are unavailable through the proxy.
+        to worker callbacks. Block searches and nearest-entity queries can also
+        run synchronous filters in the worker. Lifecycle, credentials and raw
+        handles are unavailable through the proxy.
         """
         if (source is None) == (path is None):
             raise ValueError("provide exactly one of source or path")

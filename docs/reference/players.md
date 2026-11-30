@@ -712,6 +712,13 @@ other actors. Players without known feet are skipped. An optional predicate
 filters the candidates, and ties use the smaller `entity_id`. The query returns
 `None` if the local feet are unknown or no candidate matches.
 
+In an MCP `run_script` worker, both `bot.nearest_entity()` and
+`bot.nearest_player()` accept a synchronous `match` callback. The callback
+receives a detached snapshot and can call other synchronous Bot reads.
+The live query rechecks each match after its callback and picks the nearest
+remaining match when the scan finishes. A dimension change ends the scan.
+The proxy bounds the number of observed entities retained by each scan.
+
 `bot.entity_at_cursor(max_distance=3.5)` reads the bot's current view ray from
 the cache. A `"hit"` gives the actor and hit distance, `"miss"` reports that no
 supported actor was hit, and `"unknown"` means missing or ambiguous pose,
