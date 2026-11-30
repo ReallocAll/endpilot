@@ -492,13 +492,26 @@ neutral frames and teleport acknowledgements. The pause produces no prediction
 steps or predicted landings. An existing step wait keeps its deadline and
 counts qualifying steps again after prediction resumes.
 
-## Simulate a flat-ground step offline
+## Simulate a movement step offline
 
 `bot.capture_simulation_state()` copies a confirmed stationary survival pose
-and nearby dry stone or grass-block terrain. It returns `None` when the pose or
-terrain is unconfirmed. Pass the snapshot to `simulate_player_step()` with
-`PlayerSimulationControls`. Each result can start another branch, including
-after disconnect. A step returns `None` if it leaves confirmed terrain.
+and nearby dry block geometry. The snapshot covers five by five columns and
+seven block layers around the feet. The model uses ordinary ground friction on
+stone, grass blocks, cobblestone, stone bricks, oak planks, deepslate, smooth
+stone slabs and oak stairs.
+
+Pass the snapshot and `PlayerSimulationControls` to `simulate_player_step()`.
+Set `yaw` on an input to turn in Bedrock degrees while keeping the previous
+tick's world-space momentum. Omit it to keep the last yaw. Each returned state
+can start another branch, including after disconnect.
+
+The model clips movement against observed full blocks and the slab and stair
+geometry listed above. It can step up half a block from the ground when there
+is headroom, fall from an edge and land on observed support. Capture returns
+`None` if the pose or its support is unconfirmed. A step returns `None` at the
+snapshot boundary, in cells with unknown or unsupported geometry or fluid,
+on contact with an unsupported surface, or at a corner where collision order
+changes the outcome.
 
 ```python
 from endpilot import PlayerSimulationControls, simulate_player_step
@@ -508,14 +521,19 @@ if state is not None:
     jump = PlayerSimulationControls(jump=True)
     ordinary = simulate_player_step(state, jump)
     lighter_gravity = simulate_player_step(state, jump, gravity=0.04)
+    walking = simulate_player_step(state, PlayerSimulationControls(forward=1))
+    if walking is not None:
+        turned = simulate_player_step(walking, PlayerSimulationControls(forward=1, yaw=-90))
 ```
 
 The default model uses gravity `0.08` blocks per tick squared and a
 dimensionless vertical drag multiplier of `0.98`. Each step applies the
-current vertical speed to the position first. The speed carried to the next
-tick is `(current_speed - gravity) * vertical_drag`. Both optional values must
-be finite. Gravity `0` adds no downward acceleration and `vertical_drag=1`
-applies no damping. Pass overrides to each step that needs them.
+current vertical speed to the position first. In the air, the speed carried
+to the next tick is `(current_speed - gravity) * vertical_drag`. A vertical
+collision clears the incoming speed before this calculation. Both optional
+values must be finite. Gravity `0` adds no downward acceleration and
+`vertical_drag=1` applies no damping. Pass overrides to each step that needs
+them.
 
 The takeoff speed is the ordinary Bedrock value of `0.42` blocks per tick.
 The defaults reproduce the observed jump. Custom values model offline branches

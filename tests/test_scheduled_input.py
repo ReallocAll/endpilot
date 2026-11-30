@@ -230,7 +230,7 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(simulate_player_step(state, jump, gravity=1e308, vertical_drag=1e308))
             self.assertEqual(wire.sent, [])
 
-    async def test_flat_simulation_stops_at_partial_terrain_or_low_ceiling(self):
+    async def test_simulation_clips_known_ceiling_and_stops_at_unconfirmed_terrain(self):
         clock, bot = ManualClock(), Bot("SimulateBoundaries")
         with clock.patch_scheduler():
             wire = await self.join(bot)
@@ -243,12 +243,89 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
             await self.observe_simulation_section(bot, wire)
             await self.observe_simulation_block(bot, wire, (6, 219, 8))
             await self.observe_simulation_block(bot, wire, (6, 222, 8))
+            await self.observe_simulation_block(bot, wire, (7, 219, 8), 14122, layer=1)
             state = bot.capture_simulation_state()
             self.assertIsNotNone(state)
-            self.assertIsNone(simulate_player_step(state, PlayerSimulationControls(jump=True)))
+            bump = simulate_player_step(state, PlayerSimulationControls(jump=True))
+            self.assertAlmostEqual(bump.feet_position[1], 220.2, places=6)
+            self.assertAlmostEqual(bump.velocity[1], -.0784)
+            self.assertFalse(bump.on_ground)
             self.assertIsNone(simulate_player_step(state, PlayerSimulationControls(strafe=1)))
             self.assertIsNotNone(simulate_player_step(state, PlayerSimulationControls(strafe=-1)))
             self.assertEqual(wire.sent, [])
+
+    async def test_simulation_turn_and_support_transitions_branch_from_one_capture(self):
+        clock, bot = ManualClock(), Bot("SimulateTurnAndStep")
+        with clock.patch_scheduler():
+            wire = await self.join(bot)
+            self.addAsyncCleanup(bot.close)
+            b = bot.protocol.binding
+            await self.observe_simulation_player(bot, wire)
+            await self.observe_simulation_section(bot, wire)
+            for position, runtime_id in (
+                ((6, 219, 8), 6797),  # Cobblestone.
+                ((6, 219, 9), 21899),  # Oak planks.
+                ((7, 219, 8), 3317),
+                ((7, 220, 8), 21903),  # Bottom smooth stone slab.
+                ((8, 219, 8), 3317),
+            ):
+                await self.observe_simulation_block(bot, wire, position, runtime_id)
+            await self.observe(bot, wire, b.MovePlayerPacket(player_id=1, pos=b.Vec3(x=6.65, y=221.62, z=8.5), on_ground=True))
+            state = bot.capture_simulation_state()
+            self.assertIsNotNone(state)
+
+            forward = PlayerSimulationControls(forward=1)
+            east = PlayerSimulationControls(forward=1, yaw=-90)
+            moving = simulate_player_step(state, forward)
+            turned = simulate_player_step(moving, east)
+            self.assertAlmostEqual(turned.feet_position[0], state.feet_position[0] + .1, places=6)
+            self.assertAlmostEqual(turned.feet_position[2], moving.feet_position[2] + .0546, places=6)
+            self.assertEqual(turned.yaw, -90)
+            self.assertEqual(simulate_player_step(turned, forward), simulate_player_step(turned, east))
+            self.assertAlmostEqual(moving.feet_position[0], state.feet_position[0])
+            self.assertEqual(moving.yaw, 0)
+
+            current = simulate_player_step(state, east)
+            self.assertEqual(current.feet_position[1], 220.5)
+            self.assertTrue(current.on_ground)
+            self.assertAlmostEqual(current.velocity[0], .0546, places=6)
+            stepped_up = current
+            phases = []
+            for _ in range(12):
+                controls = forward if current.on_ground and current.feet_position[1] == 220.5 else PlayerSimulationControls(forward=-1)
+                current = simulate_player_step(current, controls)
+                self.assertIsNotNone(current)
+                phases.append((current.feet_position[1], current.on_ground))
+                if current.on_ground and current.feet_position[1] == 220:
+                    break
+            self.assertIn((220.5, False), phases)
+            self.assertIn((220, True), phases)
+            self.assertEqual(simulate_player_step(state, east), stepped_up)
+            self.assertEqual(wire.sent, [])
+
+    async def test_simulation_clips_wall_and_declines_ambiguous_corner(self):
+        clock, bot = ManualClock(), Bot("SimulateWall")
+        with clock.patch_scheduler():
+            wire = await self.join(bot)
+            self.addAsyncCleanup(bot.close)
+            b = bot.protocol.binding
+            await self.observe_simulation_player(bot, wire)
+            await self.observe_simulation_section(bot, wire)
+            for x, z in ((6, 8), (6, 9), (7, 8), (7, 9)):
+                await self.observe_simulation_block(bot, wire, (x, 219, z))
+            await self.observe_simulation_block(bot, wire, (7, 220, 9))
+            await self.observe(bot, wire, b.MovePlayerPacket(player_id=1, pos=b.Vec3(x=6.65, y=221.62, z=8.65), on_ground=True))
+            corner = bot.capture_simulation_state()
+            self.assertIsNotNone(corner)
+            self.assertIsNone(simulate_player_step(corner, PlayerSimulationControls(strafe=1, forward=1)))
+            await self.observe_simulation_block(bot, wire, (7, 220, 8))
+            wall = bot.capture_simulation_state()
+            blocked = simulate_player_step(wall, PlayerSimulationControls(strafe=1, forward=1))
+            self.assertAlmostEqual(blocked.feet_position[0], 6.7, places=6)
+            self.assertAlmostEqual(blocked.feet_position[2], wall.feet_position[2] + .1 / math.sqrt(2), places=6)
+            self.assertEqual(blocked.velocity[0], 0)
+            self.assertTrue(blocked.on_ground)
+            self.assertIsNone(simulate_player_step(corner, PlayerSimulationControls(strafe=1, forward=1)))
 
     async def test_flat_simulation_requires_a_current_grounded_pose(self):
         clock, bot = ManualClock(), Bot("SimulateGrounding")

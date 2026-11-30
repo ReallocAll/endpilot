@@ -1553,9 +1553,9 @@ class Bot:
     def capture_simulation_state(self) -> PlayerSimulationState | None:
         """Copy a synchronized standing survival pose and nearby known terrain.
 
-        The snapshot supports offline prediction from rest on dry stone or
-        grass-block floors with default movement and jump physics. Return None
-        whenever the current pose or its immediate support is unconfirmed.
+        The snapshot supports offline prediction from rest on observed dry
+        surfaces with calibrated ordinary movement. Return None whenever the
+        current pose or its immediate support is unconfirmed.
         Pausing online prediction leaves the server evidence requirement in
         place. Previously captured snapshots remain usable. This query sends
         no packets.

@@ -29,7 +29,7 @@ from .navigation import (
 from .player_state import PlayerState, movement_speed_attribute, swimming_metadata
 from .simulation import (
     PlayerSimulationState, _GROUND_ACCELERATION, _GROUND_FRICTION, _JUMP_TAKEOFF_SPEED, _PLAYER_HALF_WIDTH,
-    _REST_SPEED, _capture_flat_terrain, _horizontal_delta, _horizontal_velocity, _jump_step, _manual_acceleration,
+    _REST_SPEED, _capture_simulation_pose, _horizontal_delta, _horizontal_velocity, _jump_step, _manual_acceleration,
 )
 
 if TYPE_CHECKING:
@@ -1165,15 +1165,10 @@ class Movement:
         if self._velocity not in (rest_velocity, ground_velocity):
             return None
         x, eye_y, z = observation.position
-        floor_y = round(eye_y - 1.62)
         yaw = self._rotation[1]
-        if abs(eye_y - (floor_y + 1.62)) > 0.00003 or not math.isfinite(yaw):
+        if not math.isfinite(yaw):
             return None
-        feet = (x, float(floor_y), z)
-        terrain = _capture_flat_terrain(blocks, feet, body_size)
-        if not terrain.covers(feet, feet):
-            return None
-        return PlayerSimulationState(feet, rest_velocity, True, yaw, terrain)
+        return _capture_simulation_pose(blocks, (x, eye_y - 1.62, z), body_size, yaw)
 
     @property
     def raycast_pose(self) -> tuple[tuple[float, float, float] | None, tuple[float, float]]:
