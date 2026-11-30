@@ -1174,8 +1174,12 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 airborne = len(self.stream.sent)
                 self.correct_position(frame.pos.x, 102.35, .5, on_ground=False, tick=frame.client_tick,
                                       delta=(0., -.155, 0.))
-            elif airborne is not None and grounded is None and len(self.stream.sent) == airborne + 3:
-                grounded = len(self.stream.sent)
+            elif airborne is not None and len(self.stream.sent) == airborne + 1:
+                self.correct_position(frame.pos.x, 102.27, .5, on_ground=False, tick=frame.client_tick,
+                                      delta=(0., -.08, 0.))
+            elif airborne is not None and grounded is None and (frame.move.x or frame.move.y):
+                self.assertFalse(self.movement._observed_ground)
+                grounded = len(self.stream.sent) - 1
                 self.correct_position(frame.pos.x, 102.12, .5, on_ground=True, tick=frame.client_tick)
 
         self.stream.on_send = report_descent
@@ -1184,8 +1188,163 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
         self.assertIsNotNone(grounded)
         self.assertEqual(grounded - airborne, 3)
-        self.assertFalse(any(frame.move.x or frame.move.y for frame in self.stream.sent[airborne:grounded]))
+        waiting = self.stream.sent[airborne:grounded]
+        self.assertFalse(any(frame.move.x or frame.move.y for frame in waiting))
+        for frame, height in zip(waiting, (102.195, 102.19, 102.12), strict=True):
+            self.assertAlmostEqual(frame.pos.y, height, delta=.0001)
         self.assert_released()
+
+    async def test_airborne_tread_descent_rechecks_the_fall_before_each_input(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        goal = FootGoal((0, 100, 0))
+        for fault in ("unknown overlay", "blocked body", "upward correction", "external motion", "cancel"):
+            with self.subTest(fault=fault):
+                self.prepare_multilevel((3, 100, 3), ((0, 99, 0),), 4)
+                self.set_block((1, 100, 0), 4172483059)
+                self.set_position(1.5, .5, y=102.62, on_ground=True, teleport=True)
+                self.stream.sent.clear()
+                airborne = None
+
+                def report_descent():
+                    nonlocal airborne
+                    frame = self.stream.sent[-1]
+                    if airborne is None and frame.pos.y < 102.6:
+                        airborne = len(self.stream.sent)
+                        self.correct_position(frame.pos.x, 102.4, .5, on_ground=False, tick=frame.client_tick,
+                                              delta=(0., -.08, 0.))
+                    elif airborne is not None and len(self.stream.sent) == airborne + 1:
+                        if fault == "unknown overlay":
+                            self.set_block((1, 102, 0), 0xFFFFFFFE, layer=1)
+                        elif fault == "blocked body":
+                            self.set_block((0, 102, 0), self.STONE)
+                        elif fault == "upward correction":
+                            self.correct_position(frame.pos.x, 102.35, .5, on_ground=False,
+                                                  tick=frame.client_tick, delta=(0., .1, 0.))
+                        elif fault == "external motion":
+                            b = self.binding
+                            self.movement._on_packet(self.stream.protocol.encode(b.SetActorMotionPacket(
+                                runtime_id=1, motion=b.Vec3(x=.2),
+                            )))
+                        else:
+                            task.cancel()
+
+                self.stream.on_send = report_descent
+                with self.time_navigation():
+                    task = asyncio.create_task(self.bot.navigate(goal, ticks=80))
+                    if fault == "cancel":
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    else:
+                        result = await task
+                        self.assertEqual(result.status, "unknown")
+                self.assertIsNotNone(airborne)
+                self.assertEqual(len(self.stream.sent), airborne + 1)
+                self.assertAlmostEqual(self.stream.sent[-1].pos.y, 102.32, delta=.0001)
+                self.assertFalse(self.movement._observed_ground)
+                self.assertEqual(list(self.stream.sent[-1].input_data), [])
+                self.assertFalse(self.movement._action_lock.locked())
+
+    async def test_tread_descent_continues_on_proven_dry_ground_without_a_new_report(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        goal = FootGoal((-3, 100, 0))
+        for unknown in (False, True):
+            with self.subTest(unknown=unknown):
+                self.prepare_multilevel((0, 100, 3), ((x, 99, 0) for x in range(-3, 1)), 5)
+                self.set_block((1, 100, 0), 4172483059)
+                self.set_position(1.5, .5, y=102.62, on_ground=True, teleport=True)
+                self.stream.sent.clear()
+                airborne = None
+                changed = False
+
+                def report_descent():
+                    nonlocal airborne, changed
+                    frame = self.stream.sent[-1]
+                    if airborne is None and frame.pos.y < 102.6:
+                        airborne = len(self.stream.sent)
+                        self.correct_position(frame.pos.x, 102.35, .5, on_ground=False, tick=frame.client_tick,
+                                              delta=(0., -.155, 0.))
+                    elif unknown and not changed and frame.pos.x < .3:
+                        changed = True
+                        self.set_block((-2, 100, 0), 0xFFFFFFFE, layer=1)
+
+                self.stream.on_send = report_descent
+                with self.time_navigation():
+                    result = await self.bot.navigate(goal, ticks=100)
+                self.assertIsNotNone(airborne)
+                self.assertFalse(self.movement._observed_ground)
+                if unknown:
+                    self.assertTrue(changed)
+                    self.assertEqual(result.status, "unknown")
+                    self.assertTrue(all(frame.pos.x > -.7 for frame in self.stream.sent))
+                    self.assertEqual(list(self.stream.sent[-1].input_data), [])
+                else:
+                    self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                    self.assertAlmostEqual(self.movement.input_position[0], -2.5, delta=.05)
+                    self.assertAlmostEqual(self.movement.input_position[1], 101.62, delta=.005)
+
+    async def test_tread_descent_at_goal_waits_for_zero_vertical_displacement(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        goal = FootGoal((0, 100, 0))
+        at_contact = None
+        for fault in (None, "budget", "cancel", "unknown support"):
+            with self.subTest(fault=fault):
+                self.prepare_multilevel((3, 100, 3), ((0, 99, 0),), 4)
+                self.set_block((1, 100, 0), 4172483059)
+                self.set_position(1.5, .5, y=102.62, on_ground=True)
+                self.stream.sent.clear()
+                airborne = None
+
+                def report_descent():
+                    nonlocal airborne
+                    frame = self.stream.sent[-1]
+                    if airborne is None and frame.pos.y < 102.6:
+                        airborne = len(self.stream.sent)
+                        self.correct_position(.5, 101.78, .5, on_ground=False, tick=frame.client_tick,
+                                              delta=(0., -.19, 0.))
+                    elif airborne is not None and len(self.stream.sent) == airborne + 1:
+                        if fault == "cancel":
+                            task.cancel()
+                        elif fault == "unknown support":
+                            self.set_block((0, 99, 0), 0xFFFFFFFE, layer=1)
+
+                self.stream.on_send = report_descent
+                with self.time_navigation():
+                    task = asyncio.create_task(self.bot.navigate(goal, ticks=at_contact if fault == "budget" else 80))
+                    if fault == "cancel":
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    else:
+                        result = await task
+                self.assertIsNotNone(airborne)
+                contact = self.stream.sent[airborne]
+                self.assertEqual((contact.pos.x, contact.pos.z), (.5, .5))
+                self.assertAlmostEqual(contact.pos.y, 101.62, delta=.0001)
+                self.assertAlmostEqual(contact.pos_delta.y, -.16, delta=.0001)
+                self.assertFalse(contact.move.x or contact.move.y)
+                state = self.bot.movement_state
+                self.assertFalse(state.on_ground)
+                if fault is None:
+                    at_contact = airborne + 1
+                    self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                    self.assertEqual(len(self.stream.sent), at_contact + 1)
+                    stationary = self.stream.sent[-1]
+                    self.assertEqual((stationary.pos.x, stationary.pos.y, stationary.pos.z),
+                                     (contact.pos.x, contact.pos.y, contact.pos.z))
+                    self.assertEqual(stationary.pos_delta.y, 0.)
+                    self.assertFalse(stationary.move.x or stationary.move.y)
+                    self.assertEqual(state.velocity, (0., 0., 0.))
+                    self.assertFalse(state.moving)
+                else:
+                    if fault == "budget":
+                        self.assertEqual(result.status, "budget")
+                        self.assertTrue(state.moving)
+                        self.assertAlmostEqual(state.velocity[1], -.16, delta=.0001)
+                    elif fault == "unknown support":
+                        self.assertIn(result.status, ("unknown", "unreachable"))
+                    self.assertEqual(len(self.stream.sent), airborne + 1)
 
     async def test_near_goal_uses_supported_half_block_height(self):
         self.blocks._player_game_type = "SURVIVAL"

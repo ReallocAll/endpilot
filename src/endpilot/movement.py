@@ -23,7 +23,7 @@ from .entities import (
 from .entity_cursor import Box
 from .expression import animation
 from .stair_motion import (
-    _DOOR_PANEL_THICKNESS, _GRASS_PATH_DROP, is_stair_ascent, stair_height, tread_direct, tread_footing,
+    _DOOR_PANEL_THICKNESS, _GRASS_PATH_DROP, is_stair_ascent, stair_height, tread_direct, tread_fall_floors, tread_footing,
     tread_stance, tread_sweep,
 )
 from .navigation import (
@@ -4608,10 +4608,10 @@ class Movement:
             return self._standard_motion(blocks, owns_sprint=True) and not (
                 self._sprint_key or self._sprinting or self._swimming or self._incompatible_pose())
 
-        def mixed_surface_height(corridor, x, z, *, neutral_sprint=False):
+        def mixed_surface_height(corridor, x, z, *, neutral_sprint=False, predicted_contact=False):
             level = corridor[0][1]
             eligible = neutral_sprint_motion() if neutral_sprint else self._standard_ground_motion(blocks)
-            if (self._observed_ground is not True or self._teleport_pending is not None
+            if ((self._observed_ground is not True and not predicted_contact) or self._teleport_pending is not None
                     or self._jump_floor_y is not None or not eligible):
                 raise _StraightWalkUnsafe
 
@@ -7760,15 +7760,19 @@ class Movement:
                     return run[:1], ()
             return run, tuple(platforms)
 
-        async def cross_tread(source, run, *, platforms=(), arrival_goal=None):
+        async def cross_tread(source, run, *, platforms=(), arrival_goal=None, fall_goal=None, runout=()):
             nonlocal accepted_level, remaining, submitted, release_input, release_walk_height, use_ground_velocity
             nonlocal tread_walk_height
             landing = run[-1]
             columns = frozenset(cell[::2] for cell in (source, *run))
             tx, tz = landing[0] + .5, landing[2] + .5
             generation = self._pose_generation
+            pose = self._ordinary_prediction_pose()
             x, initial_y, z = self._input_position
             drop_tick = None
+            fall_report = fall_position = fall_contact = None
+            fall_speed = 0.
+            dry_runout = ()
             last_refinement = None
             yaw = math.atan2(x - tx, tz - z)
             self._set_facing(0., math.degrees(yaw))
@@ -7796,20 +7800,6 @@ class Movement:
                             for axis in (0, 2))
                 walk_height(*end)
 
-            def falling_is_safe(end_height):
-                correction = self._server_grounding
-                if (drop_tick is None or correction is None or correction[0] < drop_tick or correction[1]
-                        or correction[2] is not self.position or correction[2] != self._input_position
-                        or self._pose_generation != generation
-                        or self._teleport_pending is not None or not self._standard_ground_motion(blocks)):
-                    return False
-                x, eye_y, z = self._input_position
-                if (math.floor(x), math.floor(z)) not in columns:
-                    return False
-                # Wait using neutral inputs and check the fall column of each new server pose.
-                level = tread_footing(blocks, (x, eye_y - 1.62, z), falling_to=min(initial_y - 1.62, end_height))
-                return level is not None and level is not False
-
             use_ground_velocity = True
             tread_walk_height = walk_height
             while True:
@@ -7819,6 +7809,9 @@ class Movement:
                 end = tread_stance(blocks, landing)
                 if end is None or end is False:
                     return "edge_unavailable"
+                # The contact frame still carries the displacement onto the tread.
+                settled_at_end = (math.hypot(x - tx, z - tz) < .05 and abs(eye_y - end - 1.62) < .005
+                                  and horizontal_speed() < _REST_SPEED and self._velocity[1] == 0.)
                 if self._teleport_pending is not None and self._observed_ground is True:
                     if remaining <= 0:
                         return outcome("budget")
@@ -7827,21 +7820,106 @@ class Movement:
                     await asyncio.sleep(.05)
                     continue
                 if self._observed_ground is False:
-                    if not falling_is_safe(end):
+                    correction = self._server_grounding
+                    if (drop_tick is None or correction is None or correction[0] < drop_tick or correction[1]
+                            or correction[2] is not self.position or self._pose_generation != generation
+                            or pose is None or self._ordinary_prediction_pose() != pose
+                            or self._teleport_pending is not None or self._jump_floor_y is not None
+                            or self._pending_landing is not None or not self._standard_ground_motion(blocks)
+                            or not all(map(math.isfinite, self._input_position))
+                            or (math.floor(x), math.floor(z)) not in columns):
                         return abandon("unknown", "position_changed")
+                    if not all(map(dry_cruise_stance, platforms)):
+                        return abandon("unknown", "edge_unavailable")
+                    if correction is not fall_report:
+                        _, _, position, velocity = correction
+                        if position is not self._input_position or not all(map(math.isfinite, velocity)) or velocity[1] > 0:
+                            return abandon("unknown", "position_changed")
+                        fall_report, fall_position = correction, position
+                        fall_speed, fall_contact = velocity[1], None
+                    elif self._input_position is not fall_position:
+                        return abandon("unknown", "position_changed")
+
+                    def safe_fall_floors(next_x, next_z):
+                        floors = tread_fall_floors(blocks, (x, eye_y - 1.62, z), (next_x, next_z),
+                                                   falling_to=min(initial_y - 1.62, end))
+                        if floors is None or floors is False:
+                            raise UnsafeTread("unknown")
+                        return floors
+
+                    def fall_height(next_x, next_z):
+                        nonlocal fall_speed, fall_contact
+                        if (math.floor(next_x), math.floor(next_z)) not in columns:
+                            raise UnsafeTread("unknown")
+                        _, floor = safe_fall_floors(next_x, next_z)
+                        next_y, fall_speed = _jump_step(eye_y, floor + 1.62, fall_speed)
+                        fall_contact = floor if next_y == floor + 1.62 else None
+                        if fall_contact is not None:
+                            _, fall_speed = _jump_step(next_y, next_y, 0.)
+                        return next_y
+
+                    grounded = (fall_contact is not None
+                                and tread_footing(blocks, (x, eye_y - 1.62, z)) == fall_contact)
+                    if grounded and fall_goal is not None and not release_input and settled_at_end:
+                        if not runout and graph.check_goal(fall_goal, landing, eye=self._input_position)[0] is True:
+                            return outcome("reached", landing)
+                        if runout:
+                            corridor = (landing, *runout)
+                            if (all(dry_surface_level(cell) in (-1, 0) for cell in corridor)
+                                    and all(graph.edge(a, b) is True for a, b in pairwise(corridor))):
+                                dry_runout = corridor
+                                run.extend(runout)
+                                columns |= frozenset(cell[::2] for cell in runout)
+                                landing, runout = run[-1], ()
+                                tx, tz = landing[0] + .5, landing[2] + .5
+                                yaw = math.atan2(x - tx, tz - z)
+                                self._set_facing(0., math.degrees(yaw))
                     if remaining <= 0:
                         return outcome("budget")
-                    await send_input(False)
-                    release_input = False
+                    directions = (0., 0.)
+                    if grounded and math.hypot(tx - x, tz - z) >= .05:
+                        if not dry_runout and tread_direct(blocks, (x, fall_contact, z), landing) is not True:
+                            return abandon("unknown", "edge_unavailable")
+                        directions = self._ground_target_directions(tx - x, tz - z, yaw)
+                        if directions is None:
+                            return abandon("unknown", "position_changed")
+                    moving = max(map(abs, directions)) > .01
+                    tick = self._tick
+
+                    def check_fall_coast(origin, proposal):
+                        dx, dz = proposal[0] - x, proposal[2] - z
+                        drag_loss = 1 - _GROUND_FRICTION
+                        low, _ = safe_fall_floors(x + dx / drag_loss, z + dz / drag_loss)
+                        if low < fall_contact:
+                            coast = 1 + _GROUND_FRICTION / (1 - _AIR_FRICTION)
+                            safe_fall_floors(x + dx * coast, z + dz * coast)
+
+                    height = fall_height
+                    validate = check_fall_coast if moving else None
+                    if dry_runout and grounded:
+                        height = partial(mixed_surface_height, dry_runout, predicted_contact=True)
+                        validate = partial(check_surface_coast, height)
+                    try:
+                        await send_input(False, move_vector=directions, walk_height=height, predict_grounded=grounded,
+                                         validate_step=validate)
+                    except _StraightWalkUnsafe:
+                        return abandon("unknown", "edge_unavailable")
+                    finally:
+                        if self._tick != tick:
+                            release_input = moving
+                    if self._server_grounding is fall_report and self.position is fall_report[2]:
+                        fall_position = self._input_position
+                        if dry_runout and grounded:
+                            fall_contact = fall_position[1] - 1.62
                     remaining -= 1
+                    submitted += moving
                     await asyncio.sleep(.05)
                     continue
                 refining = False
                 try:
                     if not math.isclose(walk_height(tx, tz, end_height=end), end + 1.62, abs_tol=.005):
                         raise UnsafeTread("unreachable")
-                    if (math.hypot(x - tx, z - tz) < .05 and abs(eye_y - end - 1.62) < .005
-                            and horizontal_speed() < _REST_SPEED):
+                    if settled_at_end:
                         if release_input:
                             if not await release():
                                 return outcome("budget")
@@ -9658,8 +9736,20 @@ class Movement:
                                 finishing = (planned_edit is None and active_plan is not None
                                              and active_plan.status == "found" and len(treads) == len(route)
                                              and graph.tread_kind(treads[-1]) is not None and current_goal.has_near_goal())
+                                fall_goal = None
+                                runout = ()
+                                if (isinstance(current_goal.goal, FootGoal) and active_plan is not None
+                                        and active_plan.status == "found" and not active_plan.edits
+                                        and not active_plan.passages and not passage_pause):
+                                    tail = tuple(islice(route, len(treads), None))
+                                    last = treads[-1]
+                                    if not tail or (all(cell[1] == last[1] for cell in tail)
+                                            and sum(abs(a - b) for a, b in zip(last[::2], tail[-1][::2])) == len(tail)
+                                            and (last[0] == tail[-1][0] or last[2] == tail[-1][2])):
+                                        fall_goal, runout = current_goal, tail
                                 result = await cross_tread(anchor, treads, platforms=platforms,
-                                                           arrival_goal=current_goal if finishing else None)
+                                                           arrival_goal=current_goal if finishing else None,
+                                                           fall_goal=fall_goal, runout=runout)
                             elif transition is cross_lower_slab_lane:
                                 continuation = route[1] if len(route) > 1 else None
                                 result = await transition(anchor, route[0], continuation=continuation)

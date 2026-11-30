@@ -89,21 +89,16 @@ def tread_stance(blocks, cell):
     return level if level is None or level is False or round(level) == y else False
 
 
-def tread_footing(blocks, feet, *, falling_to=None):
+def tread_footing(blocks, feet):
     x, height, z = feet
-    if falling_to is not None:
-        return _tread_level(_tread_shapes(blocks), x, z, falling_to - _MAX_RISE, height, previous=height)
     return _tread_level(_tread_shapes(blocks), x, z, height - _LEVEL_TOLERANCE, height + _LEVEL_TOLERANCE)
 
 
-def tread_sweep(blocks, origin, destination, *, end_height=None, axis_orders=False):
-    """Walk a segment in contact with known surfaces, resolving each support change along the way."""
-    x, height, z = origin
+def _tread_samples(shapes, start, destination, low, high):
+    x, z = start
     end_x, end_z = destination
     dx, dz = end_x - x, end_z - z
-    shapes = _tread_shapes(blocks)
-    end_height = height if end_height is None else end_height
-    heights = range(floor(min(height, end_height) - 1.5), ceil(max(height, end_height) + 1.5 + _HEIGHT + 1 / 16))
+    heights = range(floor(low - 1.5), ceil(high + 1.5 + _HEIGHT + 1 / 16))
     samples = {0., 1.}
     for bx, bz in product(
         range(floor(min(x, end_x) - _HALF_WIDTH), floor(max(x, end_x) + _HALF_WIDTH) + 1),
@@ -125,12 +120,39 @@ def tread_sweep(blocks, origin, destination, *, end_height=None, axis_orders=Fal
                             samples.add(fraction)
     events = sorted(samples)
     samples.update((a + b) / 2 for a, b in zip(events, events[1:]))
-    for t in sorted(samples):
-        step = 0. if t == 0. else _MAX_RISE
-        height = _tread_level(shapes, x + t * dx, z + t * dz, height - step, height + step, previous=height)
+    return ((x + t * dx, z + t * dz) for t in sorted(samples))
+
+
+def tread_fall_floors(blocks, origin, destination, *, falling_to):
+    """Find the floor height range below both axis orders of an airborne step."""
+    x, height, z = origin
+    end_x, end_z = destination
+    low = falling_to - _MAX_RISE
+    shapes = _tread_shapes(blocks)
+    lowest, highest = height, low
+    for corner in ((end_x, z), (x, end_z)):
+        for a, b in (((x, z), corner), (corner, destination)):
+            for px, pz in _tread_samples(shapes, a, b, low, height):
+                level = _tread_level(shapes, px, pz, low, height, previous=height)
+                if level is None or level is False:
+                    return level
+                lowest, highest = min(lowest, level), max(highest, level)
+    return lowest, highest
+
+
+def tread_sweep(blocks, origin, destination, *, end_height=None, axis_orders=False):
+    """Walk a segment in contact with known surfaces, resolving each support change along the way."""
+    x, height, z = origin
+    shapes = _tread_shapes(blocks)
+    end_height = height if end_height is None else end_height
+    points = _tread_samples(shapes, (x, z), destination, min(height, end_height), max(height, end_height))
+    for index, (px, pz) in enumerate(points):
+        step = _MAX_RISE if index else 0.
+        height = _tread_level(shapes, px, pz, height - step, height + step, previous=height)
         if height is None or height is False:
             return height
-    if axis_orders and dx and dz:
+    end_x, end_z = destination
+    if axis_orders and x != end_x and z != end_z:
         for mx, mz in ((end_x, z), (x, end_z)):
             middle = tread_sweep(blocks, origin, (mx, mz), end_height=end_height)
             if middle is None or middle is False:
