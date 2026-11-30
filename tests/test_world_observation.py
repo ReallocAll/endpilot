@@ -609,7 +609,7 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
             (14586, 3651099133, None),  # Moving block
             (7059, 2647010207, None),  # Shulker box
             (351, 196630051, None),  # Powder snow
-            (1179, 3699616834, None),  # Snow layer
+            (1179, 3699616834, ()),  # Thinnest snow layer
             (6617, 2498125071, None),  # Scaffolding
             (21354, 604419874, None),  # Pointed dripstone
             (14122, 1211861802, None),  # Water
