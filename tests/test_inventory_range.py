@@ -564,6 +564,7 @@ class InventoryRangeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_hotbar_range_late_rejection_releases_the_original_slots(self):
         request, _ = await self.fail_hotbar_range_after_write()
+        await self.seed(open_window=False, slot9=self.paper(4, 20), slot10=self.paper(3, 22))
         response = self.b.ItemStackResponseInfo(
             client_request_id=request.client_request_id, result=self.b.ItemStackNetResult.ERROR,
         )
@@ -577,12 +578,27 @@ class InventoryRangeTests(unittest.IsolatedAsyncioTestCase):
         await self.correct(next_request, (9, 3, 20), (0, 1, 21))
         self.assertEqual((await retry).confirmed_count, 1)
 
+    async def test_hotbar_range_repeated_full_snapshot_keeps_late_success(self):
+        request, _ = await self.fail_hotbar_range_after_write()
+        await self.seed(open_window=False, slot9=self.paper(4, 20), slot10=self.paper(3, 22))
+        await self.correct(request, (9, 3, 20), (0, 1, 21))
+
+        slots = self.bot.inventory_slots
+        self.assertEqual((slots[9].stack_size, slots[0].stack_size, slots[0].net_id_variant), (3, 1, 21))
+        self.assertEqual(self.requests, [request])
+
     async def test_hotbar_range_full_snapshot_releases_failed_write_and_supersedes_late_success(self):
         request, _ = await self.fail_hotbar_range_after_write()
-        await self.deliver(self.slot(9, self.paper(8, 41)))
-        blocked = await asyncio.wait_for(self.start(destination=range(1)), 0.2)
-        self.assertEqual(blocked.steps, ())
-        self.assertEqual(self.requests, [request])
+        slots = [self.paper() for _ in range(36)]
+        slots[9], slots[10] = self.paper(8, 20), self.paper(3, 22)
+        for observed in (
+            self.content(*slots),
+            self.slot(9, self.paper(8, 41)),
+        ):
+            await self.deliver(observed)
+            blocked = await asyncio.wait_for(self.start(destination=range(1)), 0.2)
+            self.assertEqual(blocked.steps, ())
+            self.assertEqual(self.requests, [request])
 
         await self.seed(open_window=False, slot9=self.paper(8, 41))
         retry = self.start(destination=range(1))

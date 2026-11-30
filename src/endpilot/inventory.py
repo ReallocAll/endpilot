@@ -183,6 +183,7 @@ class _PendingStackRequest:
     creative_armor: bool = False
     on_failed_submission: Callable[[], None] | None = None
     on_retired: Callable[[], None] | None = None
+    superseded_by_main_inventory: Callable[[], bool] | None = None
 
     def has_failed_submission(self) -> bool:
         return (self.on_failed_submission is not None and self.submitted and self.reply.done()
@@ -622,11 +623,8 @@ class Inventory:
             self._unconfirmed_transfer_slots.difference_update(self._slots)
             if len(self._slots) == _MAIN_INVENTORY_SIZE:
                 for request_id, pending in tuple(self._pending_requests.items()):
-                    # A complete main inventory can replace both sides of a failed range write.
-                    if (pending.range_step and pending.has_failed_submission()
-                            and all(isinstance(endpoint, tuple) and endpoint[0] is None
-                                    and _valid_transfer_stack(self._slots.get(endpoint[1]))
-                                    for endpoint in pending.endpoints)):
+                    superseded = pending.superseded_by_main_inventory
+                    if superseded is not None and pending.has_failed_submission() and superseded():
                         self._retire_stack_request(request_id)
             self._observe_transfer_content(None, previous, self._slots)
             self._drop_origins.clear()
@@ -2460,6 +2458,15 @@ class Inventory:
                     or tuple(_stack_snapshot(self.item_or_empty(index)) for index in slots) != expected):
                 raise RuntimeError("inventory transfer slots changed before submission")
             originals.update((index, self._slots[index]) for index in slots)
+            own_request.superseded_by_main_inventory = superseded_by_main_inventory
+
+        def superseded_by_main_inventory():
+            # A complete snapshot can repeat the request's original stack IDs before its verdict.
+            current = self._slots.get(source), self._slots.get(destination)
+            return all(map(_valid_transfer_stack, current)) and any(
+                int(item.net_id_variant or 0) != (original.net_id or 0)
+                for item, original in zip(current, expected, strict=True)
+            )
 
         def mark_uncertain():
             nonlocal uncertain
