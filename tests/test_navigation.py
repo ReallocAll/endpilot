@@ -6591,6 +6591,101 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assert_released()
         self.assertEqual(await self.bot.walk_forward(1), 1)
 
+    async def settle_near_floor_descent_correction(self, *, lip_report=False, delta=(0.0, 0.0, 0.0)):
+        self.prepare_descent()
+        self.set_position(0.5, 0.5, on_ground=True)
+        landing, runout = (1, 99, 0), (2, 99, 0)
+        rules = NavigationRules(search_radius=2, vertical_radius=1)
+        floor_y = landing[1] + 1.62
+        correction_y = floor_y + 0.089335
+        lip_tick = correction_tick = None
+
+        def report_airborne_landing():
+            nonlocal lip_tick, correction_tick
+            frame = self.stream.sent[-1]
+            if lip_report and lip_tick is None and frame.pos.x >= 1.2:
+                lip_tick = frame.client_tick
+                self.correct_position(1.25, floor_y + 1, 0.5, on_ground=False, tick=lip_tick)
+            elif correction_tick is None and frame.pos.x >= 1.3:
+                correction_tick = frame.client_tick
+                # The observed correction's delta was unavailable. Use the synthetic test input.
+                self.correct_position(1.5, correction_y, 0.5, on_ground=False, tick=correction_tick, delta=delta)
+
+        self.stream.on_send = report_airborne_landing
+        result = await self.bot.navigate(FootGoal(landing), rules=rules, ticks=9)
+        self.assertIsNotNone(correction_tick)
+        if lip_report:
+            self.assertIsNotNone(lip_tick)
+            self.assertLess(lip_tick, correction_tick)
+        self.assertEqual((result.status, result.stand_position), ("budget", None))
+        self.assertIs(self.bot.movement_state.on_ground, False)
+        self.stream.on_send = None
+        sent_before_idle = len(self.stream.sent)
+
+        clock = ManualClock()
+        with clock.patch_scheduler():
+            self.movement.start()
+            for milliseconds in (50, 100, 150, 200):
+                await clock.wake_at(milliseconds)
+                self.assertIs(self.bot.movement_state.on_ground, False)
+
+        self.assertEqual(len(self.stream.sent) - sent_before_idle, 4)
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        movement_keys = {flags.UP, flags.DOWN, flags.LEFT, flags.RIGHT, flags.JUMP_DOWN, flags.START_JUMPING,
+                         flags.SNEAK_DOWN, flags.SPRINT_DOWN}
+        previous_y = correction_y
+        for frame in self.stream.sent:
+            if frame.client_tick <= correction_tick:
+                continue
+            self.assertIsInstance(frame, self.binding.PlayerAuthInputPacket)
+            self.assertEqual((frame.move.x, frame.move.y, frame.pos.z), (0, 0, 0.5))
+            if delta[0]:
+                self.assertGreaterEqual(frame.pos.x, 1.5)
+                self.assertLessEqual(frame.pos.x, 2.7)  # The full footprint remains on the two lower blocks.
+            else:
+                self.assertEqual(frame.pos.x, 1.5)
+            self.assertTrue(movement_keys.isdisjoint(frame.input_data))
+            self.assertGreaterEqual(frame.pos.y, floor_y - 0.00001)
+            self.assertLessEqual(frame.pos.y, previous_y + 0.00001)
+            self.assertAlmostEqual(frame.pos_delta.y, frame.pos.y - previous_y, places=4)
+            previous_y = frame.pos.y
+        self.assertAlmostEqual(self.stream.sent[-1].pos.y, floor_y, places=4)
+        self.assertEqual(self.stream.sent[-1].pos_delta.y, 0)
+        return FootGoal(runout), rules, landing
+
+    async def test_neutral_input_settles_a_near_floor_descent_correction_after_budget(self):
+        goal, rules, landing = await self.settle_near_floor_descent_correction()
+        plan = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((plan.status, plan.nodes), ("found", (landing, goal.position)))
+
+        sent_before_walk = len(self.stream.sent)
+        await self.bot.navigate(goal, rules=rules, ticks=4)
+        self.assertTrue(any(frame.move.y > 0 and frame.pos.x > 1.5 for frame in self.stream.sent[sent_before_walk:]))
+        self.assertIs(self.bot.movement_state.on_ground, False)
+
+    async def test_near_floor_descent_correction_after_an_airborne_lip_report(self):
+        await self.settle_near_floor_descent_correction(lip_report=True)
+
+    async def test_near_floor_descent_correction_with_residual_horizontal_speed(self):
+        await self.settle_near_floor_descent_correction(delta=(0.1, -0.08, 0.0))
+
+    async def test_new_airborne_correction_invalidates_predicted_descent_footing(self):
+        goal, rules, landing = await self.settle_near_floor_descent_correction()
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "found")
+        floor_y = landing[1] + 1.62
+        self.correct_position(1.5, floor_y, 0.5, on_ground=False, tick=self.stream.sent[-2].client_tick,
+                              delta=(0.0, 0.2, 0.0))
+        sent_before_retry = len(self.stream.sent)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
+        result = await self.bot.navigate(goal, rules=rules, ticks=4)
+        self.assertEqual((result.status, result.frames), ("unreachable", 0))
+        self.assertEqual(len(self.stream.sent), sent_before_retry)
+
+        self.correct_position(1.5, floor_y, 0.5, on_ground=True, tick=self.stream.sent[-1].client_tick)
+        self.assertIs(self.bot.movement_state.on_ground, True)
+        plan = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual((plan.status, plan.nodes), ("found", (landing, goal.position)))
+
     async def test_descent_retry_rejects_air_at_ground_height_until_grounding_or_teleport(self):
         for interruption in ("budget", "cancel"):
             with self.subTest(interruption=interruption):

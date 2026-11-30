@@ -12,7 +12,7 @@ from struct import pack, unpack
 from time import perf_counter_ns
 from typing import Literal, TYPE_CHECKING
 
-from .block_raycast import _float32
+from .block_raycast import _UNIT_BOX, _float32
 from .client_clock import ClientClock, TICK_PERIOD_NS, _next_input_slot, _skip_expired_input_slots
 from .compression import PacketConnection
 from .entities import (
@@ -33,8 +33,8 @@ from .navigation import (
 )
 from .player_state import PlayerState, movement_speed_attribute, swimming_metadata
 from .simulation import (
-    PlayerSimulationState, _GROUND_ACCELERATION, _GROUND_FRICTION, _JUMP_BOOST_PER_LEVEL, _JUMP_TAKEOFF_SPEED,
-    _PLAYER_HALF_WIDTH,
+    PlayerSimulationState, _AIR_FRICTION, _GROUND_ACCELERATION, _GROUND_FRICTION, _JUMP_BOOST_PER_LEVEL,
+    _JUMP_TAKEOFF_SPEED, _PLAYER_HALF_WIDTH,
     _REST_SPEED, _capture_simulation_pose, _horizontal_delta, _horizontal_velocity, _jump_step, _manual_acceleration,
 )
 
@@ -355,10 +355,16 @@ def _dry_cruise_stance(blocks, cell):
                 cover is not None and cover.name in ("minecraft:fern", "minecraft:short_grass"))) is True)
 
 
+def _walking_sweep(y: int, x: float, z: float, dx: float, dz: float) -> Iterator[Cell]:
+    columns = range(math.floor(min(x, x + dx) - _PLAYER_HALF_WIDTH),
+                    math.floor(max(x, x + dx) + _PLAYER_HALF_WIDTH) + 1)
+    rows = range(math.floor(min(z, z + dz) - _PLAYER_HALF_WIDTH),
+                 math.floor(max(z, z + dz) + _PLAYER_HALF_WIDTH) + 1)
+    return ((a, y, b) for a in columns for b in rows)
+
+
 def _walking_footprint(y: int, x: float, z: float) -> set[Cell]:
-    return {(a, y, b)
-            for a in range(math.floor(x - _PLAYER_HALF_WIDTH), math.floor(x + _PLAYER_HALF_WIDTH) + 1)
-            for b in range(math.floor(z - _PLAYER_HALF_WIDTH), math.floor(z + _PLAYER_HALF_WIDTH) + 1)}
+    return set(_walking_sweep(y, x, z, 0.0, 0.0))
 
 
 @dataclass(frozen=True, slots=True)
@@ -458,6 +464,52 @@ class _PredictedJump:
     stop_watching: Callable[[], None] | None = None
 
 
+@dataclass(slots=True)
+class _PredictedDescent:
+    """A submitted ledge step and its simulation from an accepted correction."""
+
+    landing: _Landing
+    source_column: tuple[int, int]
+    blocks: "Blocks"
+    dimension: int
+    pose: tuple
+    correction: _PlayerCorrection | None = None
+    position: Point | None = None
+    fall_speed: float = 0.0
+
+    @property
+    def eye_y(self) -> float:
+        return self.landing[1] + 1.62
+
+    @property
+    def landed(self) -> bool:
+        return self.position is not None and self.position[1] == self.eye_y
+
+    def supports(self, position: Point, *, dx: float = 0.0, dz: float = 0.0) -> bool:
+        x, _, z = position
+        if not all(map(math.isfinite, (*position, x + dx, z + dz))):
+            return False
+        level = int(self.landing[1])
+        landed = self.landed
+        for cell in _walking_sweep(level, x, z, dx, dz):
+            x, y, z = cell
+            if not landed and (x, z) not in self.landing[2]:
+                return False
+            floor = (x, y - 1, z)
+            block = self.blocks.observed_block(floor)
+            state = None if block is None else self.blocks._vanilla_state(block.runtime_id)
+            if (state is None or not state.unit_cube or state.outline != _UNIT_BOX
+                    or state.unsafe_support or state.unresolved_overhang
+                    or self.blocks._stance_air(self.blocks.observed_block(floor, layer=1)) is not True):
+                return False
+            if landed:
+                if self.blocks._flat_stance(cell, allow_vegetation=True) is not True:
+                    return False
+            elif self.blocks._descent_landing(cell, runout=True) is not True:
+                return False
+        return True
+
+
 class Movement:
     def __init__(self, packets, player_id, *, input_source: Callable[[], ForwardInput] | None = None,
                  on_input_sent: Callable[[int, int], None] | None = None, clock: ClientClock | None = None,
@@ -531,6 +583,7 @@ class Movement:
         self._jump_surface: Callable[[float, float], float | None] | None = None
         self._pending_landing: _Landing | None = None
         self._landing_candidate: _Landing | None = None
+        self._predicted_descent: _PredictedDescent | None = None
         self._predicted_jump: _PredictedJump | None = None
         self._predicted_landing_observers: dict[object, Callable[[PredictedLanding], None]] = {}
         self._predicted_jump_blocks: Blocks | None = None
@@ -596,6 +649,7 @@ class Movement:
 
     def _clear_pose_observations(self, *, keep_actor_flags: bool = False) -> None:
         self._fall_velocity = None
+        self._predicted_descent = None
         if not keep_actor_flags:
             self._actor_flag_words.clear()
         self._pose_intents.clear()
@@ -811,6 +865,7 @@ class Movement:
         # Remember a disqualifying pose even if it clears before send returns.
         self._prediction_pose_revision += 1
         self._discard_predicted_jump()
+        self._predicted_descent = None
 
     def _nonordinary_prediction_flags(self) -> bool:
         flags = self.packets.protocol.binding.ActorFlags
@@ -875,6 +930,9 @@ class Movement:
 
     def _accept_position(self, position, source) -> None:
         self._discard_predicted_jump()
+        if (self._predicted_descent is not None
+                and (source != "CorrectPlayerMovePrediction" or self._predicted_descent.landed)):
+            self._predicted_descent = None
         self.position = position
         self._position_sequence += 1
         self._position_observation = PositionObservation(position, source, self._position_sequence)
@@ -1020,7 +1078,8 @@ class Movement:
                             swim_bit = 1 << int(b.ActorFlags.SWIMMING)
                             flags = (flags & ~swim_bit) | (swim_bit if self._swimming is True else 0)
                         self._actor_flag_words[index] = flags
-                        if self._predicted_jump_blocks is not None and self._nonordinary_prediction_flags():
+                        if ((self._predicted_jump_blocks is not None or self._predicted_descent is not None)
+                                and self._nonordinary_prediction_flags()):
                             self._invalidate_prediction_pose()
                         flag = b.ActorFlags.GLIDING if index == _ACTOR_FLAGS else b.ActorFlags.CRAWLING
                         self._observe_pose_intent(flag)
@@ -1398,7 +1457,8 @@ class Movement:
                           walk_height: Callable[[float, float], float] | None = None,
                           manual_input: bool = False, control_update: _ManualControlUpdate | None = None,
                           track_stationary_jump: bool = False, _flight_toggle: bool = False,
-                          predict_grounded: bool = False, _ascent_takeoff_speed: float | None = None):
+                          predict_grounded: bool = False, _ascent_takeoff_speed: float | None = None,
+                          descent_blocks: "Blocks | None" = None, descent_footing: _PredictedDescent | None = None):
         """Submit one predicted frame; only a later server observation proves acceptance."""
         self._require_input()
         sneaking, sprint_key, release_sprint = self._sneaking, self._sprint_key, self._sprint_release_pending
@@ -1443,6 +1503,26 @@ class Movement:
         y_rad = math.radians(yaw)
         p_rad = math.radians(pitch)
         boat = self._active_boat()
+        descent = self._current_descent()
+        neutral = not (forward or backward or strafe or any(move_vector or ()))
+        if descent is not None and (
+            boat is not None or flight is not None or flight_switch is not None or _flight_toggle
+            or self._horse_input is not None or supplied is not None or jump_pressed or pose_action is not None
+            or swim_change is not None or sneaking or sprint_key or sneak_changed or walk_height is not None
+            or block_actions or item_use_transaction is not None
+            or not (neutral or descent_footing is descent
+                    or (descent_blocks is descent.blocks and descent.position is None))
+        ):
+            self._predicted_descent = descent = None
+        if descent_footing is not None and (descent is not descent_footing or not descent.landed):
+            raise _StraightWalkUnsafe
+        descent_speed = None
+        descent_terrain_revision = None
+        descent_dx = descent_dz = 0.0
+        if descent is not None and descent.position is not None:
+            if move_vector is None:
+                move_vector = (0.0, 0.0)
+            predict_grounded |= descent.landed
         if not self._prediction_enabled:
             if (forward or backward or strafe or any(move_vector or ()) or jump_pressed
                     or flight is not None or flight_switch is not None or glide_press or swim_change is True
@@ -1516,6 +1596,24 @@ class Movement:
             dx += sprint_jump_extra[0]
             dz += sprint_jump_extra[1]
             next_y = y
+            if descent is not None and descent.position is not None:
+                coast = 1.0
+                if descent.landed:
+                    coast = 1 / (1 - _GROUND_FRICTION)
+                else:
+                    next_y, descent_speed = _jump_step(y, descent.eye_y, descent.fall_speed)
+                    if next_y == descent.eye_y:
+                        # The contact frame uses air drag and subsequent frames use ground drag.
+                        coast += _AIR_FRICTION / (1 - _GROUND_FRICTION)
+                descent_dx, descent_dz = dx * coast, dz * coast
+                if not descent.supports(origin, dx=descent_dx, dz=descent_dz):
+                    self._predicted_descent = descent = None
+                    if not neutral:
+                        raise _StraightWalkUnsafe
+                    dx = dz = 0.0
+                    next_y = y
+                else:
+                    descent_terrain_revision = descent.blocks._navigation_revision
             finish_jump = glide_press
             if glide_press:
                 assert self._fall_velocity is not None
@@ -1708,6 +1806,14 @@ class Movement:
         self._tick += 1
         # An early correction can settle the candidate while the send is pending.
         self._landing_candidate = (tick, *landing_target) if landing_target is not None else None
+        descent_candidate = None
+        if descent_blocks is not None and self._landing_candidate is not None:
+            pose = self._ordinary_prediction_pose()
+            if pose is not None:
+                descent_candidate = self._predicted_descent = _PredictedDescent(
+                    self._landing_candidate, (math.floor(origin[0]), math.floor(origin[2])),
+                    descent_blocks, descent_blocks.dimension_id, pose,
+                )
         self._sending_rotation = rotation
         try:
             await self.packets.send(packet)
@@ -1722,12 +1828,15 @@ class Movement:
             landing = self._landing_candidate
         except (Exception, asyncio.CancelledError):
             self._discard_predicted_jump()
+            if self._predicted_descent is descent_candidate:
+                self._predicted_descent = None
             raise
         finally:
             self._sending_rotation = None
             self._landing_candidate = None
         if generation != self._pose_generation or self._changing_dimension:
             self._discard_predicted_jump()
+            self._predicted_descent = None
             return tick
         if control_update is not None:
             # The transport accepted this frame. Publish its held keys before yielding.
@@ -1751,6 +1860,22 @@ class Movement:
         self._teleport_pending = None
         if landing is not None:
             self._pending_landing = landing
+        if descent_candidate is not None and self._predicted_descent is descent_candidate and landing is None:
+            self._predicted_descent = None
+        if (descent is not None and descent.position is origin and self._predicted_descent is descent
+                and self._input_position is next_pos and self._last_correction_tick == correction_tick):
+            if (self._ordinary_prediction_pose() == descent.pose
+                    and descent.blocks.dimension_id == descent.dimension
+                    and (descent_terrain_revision == descent.blocks._navigation_revision
+                         or descent.supports(origin, dx=descent_dx, dz=descent_dz))):
+                descent.position = next_pos
+                if descent_speed is not None:
+                    descent.fall_speed = descent_speed
+                    if descent.landed and self._pending_landing is descent.landing:
+                        self._pending_landing = None
+                        self._fall_velocity = None
+            else:
+                self._predicted_descent = None
         if boat is not None or flight is not None or self._jump_start_tick != original_jump_tick:
             self._discard_predicted_jump()
             return tick
@@ -3091,6 +3216,61 @@ class Movement:
                 and (self._server_grounding is None or self._server_grounding[1])
                 and abs(self._input_position[1] - (feet_y + 1.62)) <= tolerance)
 
+    def _current_descent(self) -> _PredictedDescent | None:
+        descent = self._predicted_descent
+        if descent is None:
+            return None
+        if not descent.landed and self._pending_landing is not descent.landing:
+            if self._landing_candidate is not descent.landing:
+                self._predicted_descent = None
+            return None
+        flags = self.packets.protocol.binding.ActorFlags
+        if (descent.blocks.dimension_id != descent.dimension or self._ordinary_prediction_pose() != descent.pose
+                or self._teleport_pending is not None or self._jump_floor_y is not None
+                or self._incompatible_pose() or self._gliding_or_crawling() or self._swimming
+                or self._sneaking or self._actor_flag(flags.SNEAKING) or self._sprint_key or self._sprinting
+                or (self._gap_jump_allowed is not None and not self._gap_jump_allowed())):
+            self._predicted_descent = None
+            return None
+
+        report = self._server_grounding
+        if report is not None and report is not descent.correction and report[0] >= descent.landing[0]:
+            _, on_ground, position, velocity = report
+            eye_y = descent.eye_y
+            if (position is not self._input_position or descent.landed
+                    or not all(map(math.isfinite, (*position, *velocity)))
+                    or (not on_ground and velocity[1] > 0)):
+                self._predicted_descent = None
+                return None
+            x, y, z = position
+            footprint = {(a, b) for a, _, b in _walking_footprint(int(descent.landing[1]), x, z)}
+            upper = descent.source_column
+            if (descent.position is None and abs(y - (eye_y + 1)) <= .05
+                    and upper in footprint and footprint <= descent.landing[2] | {upper}):
+                # Further reports can still establish a fall after the body clears this lip.
+                descent.correction = report
+                return descent
+            # Compare with the encoded floor as well as the simulation plane.
+            if (on_ground or not max(eye_y, _float32(eye_y)) < y <= _float32(eye_y + 1)
+                    or not footprint.issubset(descent.landing[2])):
+                self._predicted_descent = None
+                return None
+            descent.correction, descent.position, descent.fall_speed = report, position, velocity[1]
+
+        if descent.position is not None and descent.position is not self._input_position:
+            self._predicted_descent = None
+            return None
+        return descent
+
+    def _descent_has_footing(self, blocks, level: int) -> bool:
+        descent = self._current_descent()
+        if descent is None or not descent.landed or descent.blocks is not blocks or descent.landing[1] != level:
+            return False
+        if descent.supports(descent.position):
+            return True
+        self._predicted_descent = None
+        return False
+
     def _walking_height(self, blocks, cell: Cell, grass_path_walking) -> bool:
         if grass_path_walking and blocks._dry_grass_path_stance(cell) is True:
             # Stock BDS reports either grounded Y on a dry path. Do not modify
@@ -3101,6 +3281,8 @@ class Movement:
         return self._at_standing_height(cell[1])
 
     def _navigation_start_is_standing(self, blocks, cell: Cell, grass_path_walking=None, *, carpet=False) -> bool:
+        if grass_path_walking is not None and not carpet and self._descent_has_footing(blocks, cell[1]):
+            return True
         if carpet:
             if (blocks._carpet_walk_stance(cell) is not True or self._observed_ground is not True
                     or not self._at_standing_height(cell[1] + 1 / 16, tolerance=.001)):
@@ -3605,7 +3787,9 @@ class Movement:
         release_ground_corridor = None
         ladder_deck = None
         water_runout = None
-        use_ground_velocity = not legacy and self._observed_ground is not False
+        use_ground_velocity = not legacy and (
+            self._observed_ground is not False or self._descent_has_footing(blocks, start[1])
+        )
         rolling = False
         corner_corridor = last_cruise_corridor = recenter_corridor = None
         skipped_corner = None
@@ -3792,6 +3976,8 @@ class Movement:
 
         def cruise_has_footing(level):
             if ladder_deck is not None and level == ladder_deck[0] and ladder_has_footing(self._input_position):
+                return True
+            if self._descent_has_footing(blocks, level):
                 return True
             if self._observed_ground is not None:
                 return self._observed_ground
@@ -4575,6 +4761,7 @@ class Movement:
             if not short:
                 columns.add((buffer[0], buffer[2]))
             lower_columns = frozenset(columns)
+            descent_blocks = blocks if ordinary_land and not path_landing and source[1] - landing[1] == 1 else None
             landing_feet_y = landing[1] - (1 / 16 if path_landing else 0)
             lower_y = landing_feet_y + 1.62
             upper_y = source[1] + 1.62
@@ -4652,10 +4839,16 @@ class Movement:
                         grounded = (settle_tick <= tick < self._tick and on_ground
                                     and abs(received[1] - lower_y) <= 0.05
                                     and lip + margin < along < last_safe and abs(across) < side_safe)
-                if grounded and crossed and resting_frames >= 2:
+                predicted = self._descent_has_footing(blocks, landing[1])
+                descent = self._predicted_descent
+                recovering = (descent is not None and descent.blocks is descent_blocks
+                              and descent.landing[0] == step_tick and descent.position is not None)
+                crossed |= recovering
+                if (grounded or predicted) and crossed and resting_frames >= 2:
                     if on_lower and abs(y - lower_y) <= 0.05 and (
                             not short or horizontal_speed() < _REST_SPEED):
                         accepted_level = landing[1]
+                        use_ground_velocity |= predicted
                         return None
                     if not on_lower:
                         self._pending_landing = None
@@ -4680,7 +4873,8 @@ class Movement:
                     tick = await send_input(
                         forward, landing_target=(landing_feet_y, lower_columns) if first_step else None,
                         move_vector=(0., strength) if short else None,
-                        validate_step=check_short_step if short else None,
+                        validate_step=check_short_step if short and not recovering else None,
+                        descent_blocks=descent_blocks,
                     )
                 except _StraightWalkUnsafe:
                     return abandon("unreachable", "position_changed")
@@ -6312,6 +6506,7 @@ class Movement:
                         if self._observed_ground is True:
                             ladder_deck = None
                         deck_walk = ladder_has_footing(self._input_position)
+                        descent_walk = ordinary_land and self._descent_has_footing(blocks, current_y)
                         mixed_footing = False
                         if route and last_cruise_corridor is not None and release_walk_height is not None:
                             try:
@@ -6326,7 +6521,7 @@ class Movement:
                                         return abandon("unknown", "edge_unavailable")
                                     continue
                         # Position-only updates cannot turn an airborne correction into a stance.
-                        if deck_walk or mixed_footing:
+                        if deck_walk or descent_walk or mixed_footing:
                             standing = True
                         elif route and carpet_leg(anchor, route[0]):
                             try:
@@ -6377,7 +6572,7 @@ class Movement:
                             window_origins.add(graph.origin)
                         target = current_goal.block_exists if legacy else True
                         status = stance_failure(graph.walk_stance(current), target)
-                        if budget_arrival and (status is not None or self._observed_ground is not True
+                        if budget_arrival and (status is not None or not (self._observed_ground is True or descent_walk)
                                                or not dry_cruise_stance(current)
                                                or not self._standard_ground_motion(blocks)):
                             return outcome("budget")
@@ -6634,7 +6829,7 @@ class Movement:
                                 continue
                             extra = cruise_target(anchor, route)
 
-                        sprint_strip = None if deck_walk else sprint_runout(anchor, route, extra)
+                        sprint_strip = None if deck_walk or descent_walk else sprint_runout(anchor, route, extra)
                         if sprint_start is not None and sprint_strip is None:
                             result = await brake_sprint()
                             if result is not None:
@@ -6667,7 +6862,7 @@ class Movement:
                             if await finish_walk_segment():
                                 continue
                             water_runout = None
-                            if deck_walk:
+                            if deck_walk or descent_walk:
                                 return abandon("unknown", "edge_unavailable")
                             if transition is cross_lower_slab_lane:
                                 continuation = route[1] if len(route) > 1 else None
@@ -6698,7 +6893,7 @@ class Movement:
                                     and (active_plan is None or active_plan.status == "found")
                                     and len(route) == 1 and current == route[0]
                                     and release_input and use_ground_velocity and at_center(current, x, z)
-                                    and self._observed_ground is True and self._teleport_pending is None
+                                    and (self._observed_ground is True or descent_walk) and self._teleport_pending is None
                                     and dry_cruise_stance(current) and self._standard_ground_motion(blocks)):
                                 if await finish_walk_segment():
                                     continue
@@ -6727,6 +6922,10 @@ class Movement:
                         walk_args = {} if walk_height is None else {"walk_height": walk_height}
                         door_exit = graph.is_door(anchor)
                         door_entry = graph.is_door(route[0])
+                        if descent_walk:
+                            if walk_height is not None or door_entry or door_exit:
+                                return abandon("unknown", "edge_unavailable")
+                            walk_args["descent_footing"] = self._predicted_descent
                         paced_walk = ordinary_land and use_ground_velocity and not (deck_walk or door_entry or door_exit)
                         if gap_walk_origin is not None and (
                             not paced_walk or walk_height is not None or not self._standard_ground_motion(blocks)
@@ -6823,7 +7022,7 @@ class Movement:
                             try:
                                 send_slot_ns = await send_ground_frame(directions, walk_args, validate, send_slot_ns)
                             except _StraightWalkUnsafe:
-                                if deck_walk:
+                                if deck_walk or descent_walk:
                                     return abandon("unknown", "edge_unavailable")
                                 if wide_corner:
                                     skipped_corner = (anchor, route[0])
