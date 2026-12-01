@@ -8441,6 +8441,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
     async def check_parkour_uncommitted_walkoff(self, *, sent, cleanup, grounded_during_cleanup=False):
         goal, rules, _ = self.prepare_parkour_chain_with_walkoff()
+        self.enterContext(self.time_navigation())
         flags = self.binding.PlayerAuthInputPacket.InputData
         send = self.stream.send
         entered, releasing = asyncio.Event(), asyncio.Event()
