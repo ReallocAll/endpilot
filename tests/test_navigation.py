@@ -420,6 +420,69 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(self.stream.sent[0].pos.x, 1.1)
         self.assertLess(self.stream.sent[0].pos.z, 1.1)
 
+    async def test_neighbor_tread_enters_from_the_actual_half_block_contact(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.prepare_edge_terrain(diagonal=True)
+        for x in range(-1, 3):
+            for z in range(-1, 3):
+                for layer in (0, 1):
+                    self.set_block((x, 102, z), self.AIR, layer=layer)
+        support = (0, 100, 0)
+        slab = vanilla_block_state_from_properties(
+            "minecraft:stone_brick_slab", {"minecraft:vertical_half": "bottom"}, hashed=True,
+        ).runtime_id
+        self.set_block(support, slab)
+        start = (1, 100, 1)
+        goal = FootGoal(support)
+        rules = NavigationRules(2, 1)
+        for offset in (-.00002, .00002):
+            with self.subTest(offset=offset):
+                self.set_position(1.0, 1.0, y=102.12 + offset, on_ground=True)
+                self.stream.sent.clear()
+                plan = self.bot.plan_navigation(goal, rules=rules)
+                self.assertEqual((plan.status, plan.nodes), ("found", (start, support)))
+                with self.time_navigation():
+                    result = await self.bot.navigate(goal, rules=rules)
+                self.assertEqual((result.status, result.stand_position), ("reached", support))
+                self.assertLess(self.moving_input()[0].pos.x, 1.)
+                self.assertLess(self.moving_input()[0].pos.z, 1.)
+                self.assertFalse(self.jump_input())
+                self.assertAlmostEqual(self.bot.movement_state.feet_position[1], 100.5, places=4)
+                self.assertTrue(self.bot.movement_state.on_ground)
+                self.assert_released()
+
+        self.set_position(1.0, 1.0, y=102.12, on_ground=True)
+        self.stream.sent.clear()
+        for layers in ((0,), (0, 1)):
+            with self.subTest(unobserved_layers=layers):
+                saved = {(*support, layer): self.blocks._updates.pop((*support, layer)) for layer in layers}
+                try:
+                    self.assertIsNone(self.bot.observed_block(support))
+                    if layers == (0,):
+                        self.assertTrue(self.bot.observed_block(support, layer=1).is_air)
+                    plan = self.bot.plan_navigation(goal, rules=rules)
+                    result = await self.bot.navigate(goal, rules=rules)
+                    self.assertEqual((plan.status, result.status, result.frames), ("unknown", "unknown", 0))
+                    self.assertFalse(self.stream.sent)
+                finally:
+                    self.blocks._updates.update(saved)
+
+        self.set_block(support, 0xFFFFFFFE, layer=1)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unknown")
+        unavailable = await self.bot.navigate(goal, rules=rules)
+        self.assertEqual((unavailable.status, unavailable.frames), ("unknown", 0))
+        self.assertFalse(self.stream.sent)
+        self.set_block(support, self.AIR, layer=1)
+
+        def remove_support(plan):
+            self.assertEqual(plan.nodes, (start, support))
+            self.set_block(support, self.AIR)
+
+        invalidated = await self.bot.navigate(goal, rules=rules, on_plan=remove_support)
+        self.assertEqual((invalidated.status, invalidated.frames), ("unreachable", 0))
+        self.assertFalse(self.stream.sent)
+
     async def test_neighbor_support_rejects_missing_contact_and_head_collision(self):
         goal = FootGoal((-1, 100, 0))
         self.prepare_edge_terrain()

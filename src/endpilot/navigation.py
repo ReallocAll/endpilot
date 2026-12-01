@@ -2021,6 +2021,7 @@ class _StandingGraph:
         expired: Callable[[], bool] | None = None,
         start_eye: Point | None = None,
         entry_edge: Callable[[Cell], bool | None] | None = None,
+        offset_tread: bool = False,
         ordinary_start=None,
         ascent_start: tuple[Point, tuple[float, float]] | None = None,
         start_visibility_standing: Callable[[], bool] | None = None,
@@ -2073,6 +2074,9 @@ class _StandingGraph:
             tread_origin = None
             if first and bounded and not graph.in_bounds(destination):
                 return False
+            if first and offset_tread and entry_edge is not None:
+                # Its actual footprint defines entry, including an adjacent diagonal tread.
+                return entry_edge(destination)
             if first and actual_feet is not None and graph.uses_tread(source, destination):
                 height = tread_footing(graph.blocks, actual_feet)
                 if height is None or height is False:
@@ -2167,6 +2171,8 @@ class _StandingGraph:
             entry_steps += ((0, 2, 2 * walk),)
         diagonal_drop = ((-1, 1, down + walk),)
         diagonal_entry_steps = ((0, 1, 2 * walk),) + diagonal_drop
+        if offset_tread:
+            diagonal_entry_steps += ((1, 1, up + walk),)
         directions = _ENTRY_STEPS if self.allow_short_descent else _HORIZONTAL_STEPS
 
         if self.allow_lower_slab_lane:

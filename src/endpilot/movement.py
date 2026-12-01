@@ -4085,7 +4085,7 @@ class Movement:
         carpet = graph.carpet_walking and blocks._walking_carpet(cell)
         if carpet and blocks._carpet_walk_stance(cell) is None:
             return "unknown"
-        if graph.tread_kind(cell) is not None:
+        if graph.tread_kind(cell) is not None or self._navigation_offset_tread(graph, cell):
             footing = self._navigation_tread_footing(graph)
             return "unknown" if footing is None else "unreachable" if footing is False else None
         grass_path_walking = graph.grass_path_walking
@@ -4119,6 +4119,9 @@ class Movement:
                 and self._at_standing_height(level, tolerance=_POSE_TOLERANCE))
 
     def _navigation_walk_stance(self, graph: _StandingGraph, cell: Cell) -> tuple[bool | None, bool]:
+        if self._navigation_offset_tread(graph, cell):
+            footing = self._navigation_tread_footing(graph)
+            return (None if footing is None else footing is not False), True
         stance = graph.walk_stance(cell)
         if graph.grass_path_walking is not None and self._idle_contact_at(graph.blocks, cell[1]) is not None:
             x, _, z = self._input_position
@@ -4233,7 +4236,23 @@ class Movement:
         return graph.check_goal(goal, cell, eye=self._input_position,
                                 visibility_standing=self._navigation_visibility_standing)[0] is not True
 
-    def _navigation_entry_edge(self, graph, origin: Point, source: Cell, destination: Cell) -> bool | None:
+    def _navigation_entry_edge(
+        self, graph, origin: Point, source: Cell, destination: Cell, *, offset_tread=False,
+    ) -> bool | None:
+        if offset_tread:
+            if self._input_position != origin or self._idle_contact_at(graph.blocks) is not None:
+                return None
+            footing = self._navigation_tread_footing(graph)
+            if footing is None or footing is False:
+                return footing
+            if source == destination:
+                return True
+            if (max(abs(source[i] - destination[i]) for i in (0, 2)) != 1
+                    or abs(source[1] - destination[1]) > 1
+                    or graph.is_door(destination)
+                    or any(plate == destination for plate, _ in graph.rules.pressure_passages)):
+                return False
+            return tread_direct(graph.blocks, (origin[0], footing, origin[2]), destination, axis_orders=True)
         if destination == source:
             # The graph's initial node names the mover's actual pose here.
             feet = (origin[0], origin[1] - 1.62, origin[2])
@@ -4277,6 +4296,22 @@ class Movement:
             if contact is not True:
                 return contact
         return level
+
+    def _navigation_offset_tread(self, graph: _StandingGraph, cell: Cell) -> bool:
+        x, eye, z = self._input_position
+        feet_y = eye - 1.62
+        blocks = graph.blocks
+        if (abs(feet_y - cell[1]) <= _POSE_TOLERANCE or not graph._fractional_feet
+                or self._idle_contact_at(blocks) is not None or graph.tread_kind(cell) is not None
+                or (graph.carpet_walking and blocks._walking_carpet(cell))
+                or blocks._dry_grass_path_stance(cell) is True):
+            return False
+        # Missing primary geometry at the fractional contact still needs a footing check.
+        return any(
+            other != cell and (graph.tread_kind(other) is not None
+                               or blocks._stance_air(blocks.observed_block((other[0], math.floor(feet_y), other[2]))) is None)
+            for other in _walking_footprint(cell[1], x, z)
+        )
 
     async def _acquire_recovery_stance(self, blocks, mining_epoch: int) -> bool:
         """Acquire the action lock at a standing pose after a routed pickup."""
@@ -4500,15 +4535,17 @@ class Movement:
         if start_status is not None:
             return NavigationPlan(goal, rules, blocks.dimension_id, start, start_status)
         _, edge_pose = self._navigation_walk_stance(graph, start)
+        offset_tread = edge_pose and self._navigation_offset_tread(graph, start)
         resources = (edit_resources(rules, None) if edit_resources is not None
                      and (rules.max_digs or rules.max_placements) else _NO_EDIT_RESOURCES)
         can_dig, place_count = resources.plan_inputs()
         current_goal = self._navigation_goal(blocks, goal, visibility_budget=_VisibilityScanBudget(rules.max_expansions))
         contact_entry = self._navigation_contact_entry(graph, start, current_goal, edge_pose)
-        entry_edge = partial(self._navigation_entry_edge, graph, self._input_position, start) if contact_entry else None
+        entry_edge = (partial(self._navigation_entry_edge, graph, self._input_position, start, offset_tread=offset_tread)
+                      if contact_entry else None)
         return graph.plan(start, current_goal, limit=rules.max_expansions,
                            start_eye=self._input_position if contact_entry or graph.tread_kind(start) is not None else None,
-                           entry_edge=entry_edge,
+                           entry_edge=entry_edge, offset_tread=offset_tread,
                            ordinary_start=partial(self._navigation_ordinary_start, blocks),
                            ascent_start=self._navigation_ascent_start(graph.ascent_jump_boost),
                            start_visibility_standing=self._navigation_visibility_standing,
@@ -5722,7 +5759,7 @@ class Movement:
             )
 
         def search_steps(current, current_goal, start_eye, planning_graph, resources, observations, *,
-                         entry_edge=None, origins=None, ignore_permissions=False, resume=(),
+                         entry_edge=None, offset_tread=False, origins=None, ignore_permissions=False, resume=(),
                          accept_terrain=None, should_pause=None):
             before = expanded
             can_dig, place_count = resources.plan_inputs(ignore_permissions=ignore_permissions)
@@ -5747,7 +5784,7 @@ class Movement:
                     steps = planning_graph._plan_steps(
                         current, current_goal, limit=None if legacy else rules.max_expansions - expanded,
                         used_ascents=used_ascents, expired=None if legacy else expired, start_eye=start_eye,
-                        entry_edge=entry_edge, ordinary_start=ordinary_start,
+                        entry_edge=entry_edge, offset_tread=offset_tread, ordinary_start=ordinary_start,
                         ascent_start=ascent_start, start_visibility_standing=visibility_standing,
                         dry_flat_stance=dry_cruise_stance if planning_graph.allow_gap else None,
                         window_origins=origins, can_dig=can_dig if allow_edits else None,
@@ -9020,7 +9057,7 @@ class Movement:
                     return run[:1], ()
             return run, tuple(platforms)
 
-        async def cross_tread(source, run, *, platforms=(), arrival_goal=None, fall_goal=None, runout=()):
+        async def cross_tread(source, run, *, platforms=(), arrival_goal=None, fall_goal=None, runout=(), offset_entry=False):
             nonlocal accepted_level, remaining, submitted, release_input, release_walk_height, use_ground_velocity
             nonlocal tread_walk_height, tread_contact_sweep
             landing = run[-1]
@@ -9065,7 +9102,7 @@ class Movement:
                 if footing is False or footing is None:
                     raise UnsafeTread("unknown")
                 level = tread_sweep(blocks, (x, footing, z), (next_x, next_z), end_height=end_height,
-                                    axis_orders=contact_walk or bool(platforms) or self._observed_ground is None)
+                                    axis_orders=offset_entry or contact_walk or bool(platforms) or self._observed_ground is None)
                 if level is False or level is None:
                     raise UnsafeTread("unknown" if level is None else "unreachable")
                 if contact_walk and level > footing + _POSE_TOLERANCE:
@@ -9241,6 +9278,11 @@ class Movement:
                         nonlocal dropped
                         if self._idle_contact_at(blocks) is None:
                             check_coast(origin, proposal)
+                        if offset_entry:
+                            try:
+                                check_pressure_step(origin, proposal, acquire=False)
+                            except _StraightWalkUnsafe:
+                                raise UnsafeTread("unknown") from None
                         dropped = proposal[1] < origin[1] - .005
                         if refining and all(_float32(origin[axis]) == _float32(proposal[axis]) for axis in (0, 2)):
                             raise UnsafeTread("unknown")
@@ -10997,6 +11039,7 @@ class Movement:
                                     continue
                         # Position-only updates cannot turn an airborne correction into a stance.
                         tread_standing = False
+                        offset_tread = self._navigation_offset_tread(graph, current)
                         if parkour_ground_cells:
                             # A compatible old airborne correction remains a server observation.
                             # The committed contact and coast permit supported movement from this pose.
@@ -11016,11 +11059,12 @@ class Movement:
                             standing = abs(y - floor_y) <= .001
                         elif graph.carpet_walking and blocks._walking_carpet(current) and self._observed_ground is True:
                             standing = self._at_standing_height(current_y + 1 / 16, tolerance=.001)
-                        elif graph.tread_kind(current) is not None:
+                        elif graph.tread_kind(current) is not None or offset_tread:
                             footing = tread_contact()
                             if footing is None:
                                 return abandon("unknown", "stance_unavailable")
-                            standing = tread_standing = footing is not False
+                            standing = footing is not False
+                            tread_standing = standing and not offset_tread
                         else:
                             standing = (self._idle_contact_at(blocks, current_y) is not None
                                         or carpet_overlap is not None
@@ -11252,7 +11296,8 @@ class Movement:
                             contact_entry = self._navigation_contact_entry(graph, current, current_goal, edge_pose)
                             actual_footing = contact_entry or tread_standing
                             start_eye = (x, y, z) if actual_footing or reached_cell(current, x, z) else None
-                            entry_edge = (partial(self._navigation_entry_edge, graph, (x, y, z), current)
+                            entry_edge = (partial(self._navigation_entry_edge, graph, (x, y, z), current,
+                                                  offset_tread=offset_tread)
                                           if contact_entry else None)
                             bounds = search_rules()
                             resources = edit_resources(bounds, None) if edits_enabled else _NO_EDIT_RESOURCES
@@ -11278,7 +11323,7 @@ class Movement:
                             else:
                                 searched = await search_live(
                                     current, current_goal, start_eye, bounds, resources, entry_edge=entry_edge,
-                                    resume=resume_handoffs,
+                                    offset_tread=edge_pose and offset_tread, resume=resume_handoffs,
                                     accept_terrain=accept_terrain if can_observe_terrain else None,
                                 )
                                 if searched is None:
@@ -11332,7 +11377,8 @@ class Movement:
                                     # Attribute failure to a permission only when an otherwise viable
                                     # route requires an edit the server explicitly disallows.
                                     searched = await search_live(current, current_goal, start_eye, bounds, resources,
-                                                                 entry_edge=entry_edge, ignore_permissions=True)
+                                                                 entry_edge=entry_edge, offset_tread=edge_pose and offset_tread,
+                                                                 ignore_permissions=True)
                                     if searched is None:
                                         continue
                                     possible, _, _, _ = searched
@@ -11460,9 +11506,25 @@ class Movement:
                                     return result
                             # An ascent starts from rest, including after a flat approach to the ledge.
                             use_ground_velocity |= any(cell[1] > current_y for cell in prefix)
-                            if contact_entry and (len(route) == 1 or not graph.uses_tread(current, route[1])):
+                            if contact_entry and (offset_tread or len(route) == 1 or not graph.uses_tread(current, route[1])):
                                 route.popleft()
                                 use_ground_velocity = True
+                                if route and offset_tread:
+                                    if entry_edge(route[0]) is not True:
+                                        invalidate("edge_unavailable")
+                                        continue
+                                    result = await cross_tread(current, [route[0]], offset_entry=True)
+                                    if isinstance(result, NavigationResult):
+                                        return result
+                                    if result is not None:
+                                        invalidate(result)
+                                    else:
+                                        anchor = route[0]
+                                        if emit_event is not None:
+                                            emit_event(NavigationEvent("transition_completed", original_goal,
+                                                                       plan=active_plan))
+                                            await asyncio.sleep(0)
+                                    continue
                                 if route:
                                     entry = self._navigation_entry_motion(graph, self._input_position, current, route[0])
                                     if isinstance(entry, _OrdinaryEdge) and entry.kind == "walk":
