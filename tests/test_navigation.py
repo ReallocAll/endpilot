@@ -3947,6 +3947,173 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(self.bot.movement_state.moving)
                 self.assertEqual(self.bot.plan_navigation(start).status, "found")
 
+    async def check_navigation_resume_after_ground_release(self, *, cancel):
+        self.prepare_speed_effect_floor(length=7)
+        self.report_ascent_effect("ADD", effect=1)
+        self.report_sprint_speed(0, .14)
+        self.set_position(.5, .5, on_ground=True)
+        first_goal = FootGoal((3, 100, 0))
+        goal = FootGoal((5, 100, 0))
+        unknown_floor = (1, 99, 0)
+        send = self.stream.send
+
+        async def lose_runout_after_send(packet, **kwargs):
+            await send(packet, **kwargs)
+            if len(self.stream.sent) == 1:
+                self.set_block(unknown_floor, 0xFFFFFFFE)
+                asyncio.current_task().cancel()
+                await asyncio.sleep(0)
+
+        if cancel:
+            with patch.object(self.stream, "send", lose_runout_after_send), self.time_navigation():
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.bot.navigate(first_goal)
+            self.set_block(unknown_floor, vanilla_block_state_from_properties(
+                "minecraft:sea_lantern", {}, hashed=True,
+            ).runtime_id)
+        else:
+            with self.time_navigation():
+                first = await self.bot.navigate(first_goal)
+            self.assertEqual((first.status, first.stand_position), ("reached", first_goal.position))
+            self.assertEqual(self.bot.plan_navigation(goal).status, "found")
+
+        direction = next(p for p in reversed(self.stream.sent) if p.move.x or p.move.y)
+        release = [p for p in self.stream.sent if p.client_tick > direction.client_tick]
+        self.assertTrue(release)
+        self.assertTrue(all(not (p.move.x or p.move.y) for p in release))
+        stop = release[-1]
+        if not cancel:
+            self.assertGreaterEqual(len(release), 2)
+            stop, later = release[-2:]
+            self.assertEqual(later.client_tick, stop.client_tick + 1)
+            self.assertEqual((stop.pos.x, stop.pos.z), (later.pos.x, later.pos.z))
+            for neutral in (stop, later):
+                self.assertEqual((neutral.pos_delta.x, neutral.pos_delta.z), (0., 0.))
+
+        def report(frame, delta):
+            self.correct_position(frame.pos.x, frame.pos.y, frame.pos.z, on_ground=True,
+                                  tick=frame.client_tick, delta=delta)
+
+        async def assert_blocked():
+            begin = len(self.stream.sent)
+            plan = self.bot.plan_navigation(goal)
+            with self.time_navigation():
+                resume = await self.bot.navigate(goal, ticks=4)
+            directions = sum(bool(p.move.x or p.move.y) for p in self.stream.sent[begin:])
+            self.assertEqual((plan.status, plan.expanded, resume.status, resume.reason,
+                              resume.frames, resume.expanded, directions),
+                             ("unknown", 0, "unknown", "input_release_unconfirmed", 0, 0, 0))
+
+        if cancel:
+            report(direction, (0., 0., 0.))
+            with self.subTest(report="before release"):
+                await assert_blocked()
+
+        report(stop, (.00022272, 0., .00583974))
+        with self.subTest(report="quiet but sliding"):
+            await assert_blocked()
+
+        await self.movement._send_input(False)
+        report(self.stream.sent[-1], (.03, 0., 0.))
+        with self.subTest(report="fresh and sliding"):
+            await assert_blocked()
+
+        await self.movement._send_input(False)
+        report(self.stream.sent[-1], (0., -.0784, 0.))
+        plan = self.bot.plan_navigation(goal)
+        self.assertEqual((plan.status, plan.endpoint), ("found", goal.position))
+        begin = len(self.stream.sent)
+        with self.time_navigation():
+            resume = await self.bot.navigate(goal)
+        self.assertEqual((resume.status, resume.stand_position), ("reached", goal.position))
+        self.assertTrue(any(p.move.x or p.move.y for p in self.stream.sent[begin:]))
+
+    async def test_navigation_release_waits_for_rest_after_normal_exit(self):
+        await self.check_navigation_resume_after_ground_release(cancel=False)
+
+    async def test_navigation_release_waits_for_rest_after_cancellation(self):
+        await self.check_navigation_resume_after_ground_release(cancel=True)
+
+    async def test_navigation_neutral_preserves_pending_release_velocity(self):
+        self.prepare_speed_effect_floor(length=7)
+        self.report_ascent_effect("ADD", effect=1)
+        self.report_sprint_speed(0, .14)
+        self.set_position(.5, .5, on_ground=True)
+        goal = FootGoal((3, 100, 0))
+        stopped_at = None
+        delta = (.00022272, -.0784, .00583974)
+
+        def correct_before_the_next_neutral(_):
+            nonlocal stopped_at
+            if stopped_at is not None or not self.stream.sent:
+                return
+            frame = self.stream.sent[-1]
+            if (frame.pos.x < 3 or any((frame.move.x, frame.move.y, frame.pos_delta.x, frame.pos_delta.z))):
+                return
+            stopped_at = len(self.stream.sent)
+            self.correct_position(frame.pos.x, frame.pos.y, frame.pos.z,
+                                  on_ground=True, tick=frame.client_tick, delta=delta)
+            self.assertAlmostEqual(self.bot.movement_state.velocity[2], delta[2], places=7)
+
+        with self.time_navigation(on_wait=correct_before_the_next_neutral):
+            await self.bot.navigate(goal)
+        self.assertIsNotNone(stopped_at)
+        tail = self.stream.sent[stopped_at:]
+        self.assertTrue(tail)
+        self.assertTrue(all((p.move.x, p.move.y, p.pos_delta.x, p.pos_delta.z) == (0., 0., 0., 0.) for p in tail))
+        self.assertAlmostEqual(self.bot.movement_state.velocity[0], delta[0], places=7)
+        self.assertAlmostEqual(self.bot.movement_state.velocity[2], delta[2], places=7)
+        retry = await self.bot.navigate(FootGoal((5, 100, 0)))
+        self.assertEqual((retry.status, retry.reason, retry.frames, retry.expanded),
+                         ("unknown", "input_release_unconfirmed", 0, 0))
+
+    async def test_navigation_reports_pending_release_after_grounded_sliding_correction(self):
+        self.prepare_speed_effect_floor()
+        self.report_ascent_effect("ADD", effect=1)
+        self.report_sprint_speed(0, .14)
+        self.set_position(.5, .5, on_ground=True)
+        goal = FootGoal((3, 100, 0))
+        floor = (1, 99, 0)
+
+        def lose_runout_after_first_direction():
+            if len(self.stream.sent) == 1:
+                self.set_block(floor, 0xFFFFFFFE)
+
+        with patch.object(self.stream, "on_send", lose_runout_after_first_direction), self.time_navigation():
+            first = await self.bot.navigate(goal)
+        self.assertEqual((first.status, first.frames), ("unknown", 1))
+        direction, *release = self.stream.sent
+        self.assertTrue(direction.move.x or direction.move.y)
+        self.assertTrue(release)
+        self.assertTrue(all(not (p.move.x or p.move.y) for p in release))
+        self.set_block(floor, vanilla_block_state_from_properties("minecraft:sea_lantern", {}, hashed=True).runtime_id)
+
+        neutral = release[-1]
+        self.correct_position(neutral.pos.x, neutral.pos.y, neutral.pos.z, on_ground=True, tick=neutral.client_tick,
+                              delta=(.00022272, -.0784, .00583974))
+        self.assertTrue(self.bot.movement_state.on_ground)
+        for observed, expected in zip(self.bot.movement_state.velocity, (.00022272, -.0784, .00583974)):
+            self.assertAlmostEqual(observed, expected, places=7)
+        begin = len(self.stream.sent)
+        plan = self.bot.plan_navigation(goal)
+        with self.time_navigation():
+            retry = await self.bot.navigate(goal)
+        self.assertEqual((plan.status, plan.expanded), ("unknown", 0))
+        self.assertEqual((retry.status, retry.frames, retry.expanded), ("unknown", 0, 0))
+        self.assertEqual(len(self.stream.sent), begin)
+
+        await self.movement._send_input(False)
+        idle = self.stream.sent[-1]
+        self.assertGreater(idle.client_tick, neutral.client_tick)
+        self.assertEqual((idle.move.x, idle.move.y), (0., 0.))
+        self.correct_position(idle.pos.x, idle.pos.y, idle.pos.z, on_ground=True, tick=idle.client_tick,
+                              delta=(0., -.0784, 0.))
+        self.assertEqual(self.bot.plan_navigation(goal).endpoint, goal.position)
+        with self.time_navigation():
+            resumed = await self.bot.navigate(goal)
+        self.assertEqual((resumed.status, resumed.stand_position), ("reached", goal.position))
+        self.assertEqual(retry.reason, "input_release_unconfirmed", retry)
+
     async def test_speed_effect_cruise_timeout_preserves_unconfirmed_ground_release(self):
         for ticks, blocked_direction in ((160, True), (1, False)):
             with self.subTest(ticks=ticks, blocked_direction=blocked_direction):

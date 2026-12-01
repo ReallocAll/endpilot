@@ -1106,6 +1106,7 @@ class Movement:
         self._correction_count = 0
         self._last_correction_tick = -1
         self._unconfirmed_ground_release_tick: int | None = None
+        self._predicted_ground_release: tuple[int, int] | None = None
         self._flight_start_tick: int | None = None
         self._velocity = (0.0, 0.0, 0.0)
         self._manual_vector: tuple[float, float] | None = None
@@ -1221,6 +1222,7 @@ class Movement:
         self._pose_intents.clear()
         self._pose_candidate = None
         self._pose_generation += 1
+        self._predicted_ground_release = None
         self._sneak_release_pending = False
         self._last_submitted_rotation = None
         self._sending_rotation = None
@@ -1432,6 +1434,7 @@ class Movement:
     def _invalidate_prediction_pose(self) -> None:
         # Remember a disqualifying pose even if it clears before send returns.
         self._prediction_pose_revision += 1
+        self._predicted_ground_release = None
         self._grounded_move_landing = None
         self._jump_descent_correction = None
         self._discard_predicted_jump()
@@ -1668,6 +1671,19 @@ class Movement:
         self._position_sequence += 1
         self._position_observation = PositionObservation(position, source, self._position_sequence)
 
+    def _observe_ground_release(self, grounding: _PlayerCorrection) -> None:
+        release_tick = self._unconfirmed_ground_release_tick
+        if release_tick is not None:
+            self._predicted_ground_release = None
+            if _ground_release_confirmed(grounding, release_tick):
+                self._unconfirmed_ground_release_tick = None
+            return
+        predicted = self._predicted_ground_release
+        if predicted is not None and predicted[1] == self._pose_generation and grounding[0] >= predicted[0]:
+            self._predicted_ground_release = None
+            if not _ground_release_confirmed(grounding, predicted[0]):
+                self._unconfirmed_ground_release_tick = predicted[0]
+
     def _on_packet(self, raw, *, startup: bool = False):
         b = self.packets.protocol.binding
         ground_tick = None
@@ -1708,6 +1724,7 @@ class Movement:
                 self._water_swim_tick = None
                 self._last_correction_tick = self._tick - 1
                 self._unconfirmed_ground_release_tick = None
+                self._predicted_ground_release = None
                 # A teleport supplies the new position before travel runs there.
                 if not packet.on_ground:
                     self._observed_ground = None
@@ -1755,9 +1772,7 @@ class Movement:
             self._fall_velocity = self._velocity[1] if not on_ground and self._velocity[1] < 0 else None
             corrected = (float(packet.pos.x), float(packet.pos.y), float(packet.pos.z))
             self._server_grounding = (tick, on_ground, corrected, self._velocity)
-            release_tick = self._unconfirmed_ground_release_tick
-            if release_tick is not None and _ground_release_confirmed(self._server_grounding, release_tick):
-                self._unconfirmed_ground_release_tick = None
+            self._observe_ground_release(self._server_grounding)
             if self._observe_travel_position is not None:
                 self._observe_travel_position(tick, on_ground, corrected, self._velocity[1])
             if on_ground:
@@ -2201,7 +2216,8 @@ class Movement:
                           ordinary_step: PlayerSimulationState | None = None, hold_position: bool = False,
                           idle_fall: bool = False, tread_fall: bool = False, ice_cruise: bool = False,
                           request_sprint_stop: bool = False, follow_stop_blocks: "Blocks | None" = None,
-                          before_direction_submit: Callable[[], None] | None = None):
+                           before_direction_submit: Callable[[], None] | None = None,
+                           track_ground_release: bool = False):
         """Submit one predicted frame; only a later server observation proves acceptance."""
         self._require_input()
         sneaking, sprint_key, release_sprint = self._sneaking, self._sprint_key, self._sprint_release_pending
@@ -2674,6 +2690,18 @@ class Movement:
 
         direction_guard = (before_direction_submit
                            if movement.x or movement.y or jump_down or swim_change is True else None)
+        ground_release_pose = None
+        if (track_ground_release and stationary and not jump_down and jump_floor is None
+                and teleport_pending is None
+                and (self._observed_ground is True or (predict_grounded and idle_contact is not None
+                                                       and self._idle_contact_current(idle_contact)))
+                and (validate_step is not None or next_pos == origin)
+                and max(abs(next_velocity[0]), abs(next_velocity[2]))
+                < (_ICE_REST_SPEED if ice_cruise else _REST_SPEED)):
+            ground_release_pose = self._ordinary_prediction_pose()
+        leaves_ground_release = self._predicted_ground_release is not None and (
+            not stationary or jump_down or flight is not None or swim_change is True or boat is not None
+        )
         may_have_sent = False
         track_tread_fall = tread_fall or (tread_release is not None and ordinary_step is not None)
         transport_started = False
@@ -2681,7 +2709,7 @@ class Movement:
             if moves and not leaves_speed_stance and direction_guard is None:
                 self._ground_speed_moved_sequence = position_sequence
             if (direction_guard is not None or track_controls or on_transport_send is not None
-                    or track_tread_fall or leaves_speed_stance):
+                    or track_tread_fall or leaves_speed_stance or leaves_ground_release):
                 def mark_input_submission():
                     nonlocal may_have_sent, transport_started
                     if direction_guard is not None:
@@ -2694,6 +2722,8 @@ class Movement:
                     transport_started = True
                     if on_transport_send is not None:
                         on_transport_send(tick)
+                    if leaves_ground_release:
+                        self._predicted_ground_release = None
 
                 await self.packets.send(packet, _before_send=mark_input_submission)
             else:
@@ -2752,6 +2782,15 @@ class Movement:
             self._discard_predicted_jump()
             self._predicted_descent = None
             return tick
+        if (ground_release_pose is not None and self._predicted_ground_release is None
+                and self._unconfirmed_ground_release_tick is None and self._teleport_pending is None
+                and ground_release_pose == self._ordinary_prediction_pose()):
+            # Keep the first checked neutral frame that predicted rest. A delayed
+            # correction for it still matters after subsequent neutral frames.
+            self._predicted_ground_release = tick, generation
+            grounding = self._server_grounding
+            if grounding is not None and grounding[2] is self.position:
+                self._observe_ground_release(grounding)
         if fall_pose is not None:
             fall_blocks, dimension, revision, pose, sequence, grounding = fall_pose
             if (not self._idle_fall_allowed(fall_blocks) or self._input_position is not origin
@@ -5324,6 +5363,8 @@ class Movement:
                             and (not follow or instances[goal.entity_id] is not None))
 
                 while True:
+                    if self._unconfirmed_ground_release_tick is not None:
+                        return NavigationResult("unknown", 0, reason="input_release_unconfirmed")
                     start = self._foot_cell(self._input_position)
                     inherited_speed = not legacy and near_anchor is None and self._observed_sprint_speed_at is not None
                     with blocks._track_missing_sections() if local_windows and ticks else nullcontext(()) as missing:
@@ -6627,7 +6668,8 @@ class Movement:
                 return abandon("unknown", "position_changed")
             if self._unconfirmed_ground_release_tick is not None:
                 status = "budget" if remaining <= 0 or (check_deadline and expired()) else "unknown"
-                return abandon(status, "input_release_unconfirmed")
+                invalidate("input_release_unconfirmed")
+                return outcome(status, reason="input_release_unconfirmed")
             if near_anchor is not None and near_anchor() is None:
                 return abandon("unknown", "goal_unmatched")
             if follow_wake is not None and self._navigation_entity_feet(goal, instances) is None:
@@ -6860,16 +6902,18 @@ class Movement:
                     self._transfer_idle_contact(contact, supported)
                     transferred = self._idle_fall_contact is not None
                 except (Exception, asyncio.CancelledError):
+                    if (contact_cruise is None and submitted_tick is not None
+                            and sent_pose == (self._pose_generation, self._teleport_pending)
+                            and can_release_input() and (directional or self._idle_contact_current(contact))):
+                        require_ground_release_since(submitted_tick + int(directional))
                     if self._idle_fall_contact is contact and submitted_tick is not None:
-                        if contact_cruise is None and self._idle_contact_current(contact) and can_release_input():
-                            require_ground_release_since(submitted_tick)
                         self._idle_fall_contact = None
                     raise
                 finally:
                     if (contact_cruise is not None and not transferred and submitted_tick is not None
                             and sent_pose == (self._pose_generation, self._teleport_pending) and can_release_input()):
-                        # A frame already handed to the transport may still carry motion.
-                        require_ground_release_since(submitted_tick)
+                        # A direction already handed to the transport needs a later release report.
+                        require_ground_release_since(submitted_tick + int(directional))
             if contact is None and supported is self._input_position and stamp == self._unreported_ground_pose(blocks):
                 ground_contact_pose, ground_contact_position = stamp, supported
             return tick
@@ -6880,6 +6924,9 @@ class Movement:
             unsettled_walkoff = (tick, self._pose_generation, self._teleport_pending)
 
         def require_ground_release_since(tick):
+            pending = self._unconfirmed_ground_release_tick
+            if pending is not None and pending >= tick:
+                return
             grounding = self._server_grounding
             if (self._position_sequence == self._external_motion_position_sequence
                     or grounding is None or grounding[2] is not self.position
@@ -6974,7 +7021,8 @@ class Movement:
                         and walk_submission[1:] == (self._pose_generation, self._teleport_pending)):
                     # The direction may be on the wire while the predicted move is still uncommitted.
                     release_input = True
-                    require_ground_release_since(walk_submission[0])
+                    # Even a stationary report for the direction predates its neutral release.
+                    require_ground_release_since(walk_submission[0] + 1)
                 raise
             if contact_input:
                 if (plan is not None and path_pose is not None and path_pose == self._unreported_ground_pose(blocks)
@@ -7011,8 +7059,9 @@ class Movement:
                 check_cruise_coast(origin, proposal, checked_strip)
 
             def release_checks(validate, *, retention=_GROUND_FRICTION, recheck=False):
+                args = {"validate_step": validate, "track_ground_release": not legacy}
                 if not rules.pressure_passages and not recheck:
-                    return {"validate_step": validate}
+                    return args
                 checked = None
 
                 def prove(origin, proposal):
@@ -7032,12 +7081,13 @@ class Movement:
                     if rules.pressure_passages:
                         check_pressure_step(origin, proposal, acquire=False, proposal_tick=tick, retention=retention)
 
-                return {"validate_step": prove, "on_transport_send": submit}
+                return {**args, "validate_step": prove, "on_transport_send": submit}
 
             async def release_without_prediction():
                 # A neutral packet releases input, but unverified terrain can still carry momentum.
-                self._unconfirmed_ground_release_tick = self._tick
-                await self._send_input(False, hold_position=contact_cruise is not None)
+                if self._unconfirmed_ground_release_tick is None:
+                    self._unconfirmed_ground_release_tick = self._tick
+                await self._send_input(False, hold_position=True)
 
             neutral = ((0.0, 0.0) if (use_ground_velocity and not passage_hold
                                     and self._unconfirmed_ground_release_tick is None) else None)
@@ -7082,6 +7132,7 @@ class Movement:
 
             def coasting():
                 return (release_direct_coast and not sneak_changed and neutral is not None
+                        and self._unconfirmed_ground_release_tick is None
                         and horizontal_speed() >= (_ICE_REST_SPEED if release_ice_cruise else _REST_SPEED))
 
             finished = False
@@ -7097,7 +7148,9 @@ class Movement:
                                 if horizontal_speed() >= _REST_SPEED:
                                     await release_without_prediction()
                                 else:
-                                    await self._send_input(False, hold_position=contact_cruise is not None)
+                                    await self._send_input(False, hold_position=(
+                                        contact_cruise is not None or self._unconfirmed_ground_release_tick is not None
+                                    ))
                             release_input = False
                             return True
                         return planning
@@ -7105,7 +7158,9 @@ class Movement:
                         return False
                     if guard is not None and not guard():
                         return False
-                    if active_sprint is not None and neutral is not None:
+                    if self._unconfirmed_ground_release_tick is not None:
+                        await self._send_input(False, hold_position=True, sneak_changed=sneak_changed and frame == 0)
+                    elif active_sprint is not None and neutral is not None:
                         checked_follow_stop = (follow_budget_exit and ordinary_land and frame == 0
                                                and self._observed_sprint_speed_at is not None)
                         try:
@@ -7206,7 +7261,8 @@ class Movement:
                     # The verified sprint modifier can arrive after the forward release.
                     await asyncio.sleep(.05)
                 while (passage_hold and not sneak_changed and remaining > 0 and can_release_input()
-                       and not expired() and horizontal_speed() >= _REST_SPEED):
+                       and not expired() and self._unconfirmed_ground_release_tick is None
+                       and horizontal_speed() >= _REST_SPEED):
                     await asyncio.sleep(TICK_PERIOD_NS / 1e9)
                     if can_release_input() and not expired() and horizontal_speed() >= _REST_SPEED:
                         await release_without_prediction()
@@ -7513,7 +7569,8 @@ class Movement:
 
                 slot = perf_counter_ns() if walk_slot_ns is None else walk_slot_ns
                 try:
-                    slot = await send_ground_frame(directions, inputs, validate, slot, bypass=bypass is not None)
+                    slot = await send_ground_frame(directions, inputs, validate, slot, bypass=bypass is not None,
+                                                   track_walk=True)
                     if ice:
                         unsettled_walkoff = None
                 except _PassageRunoutBlocked:

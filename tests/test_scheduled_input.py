@@ -2479,6 +2479,12 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
                     await bot.close()
 
     async def test_idle_landing_direction_cancelled_after_transport_keeps_release_pending(self):
+        await self.check_idle_landing_cancelled_direction(report_direction_stop=False)
+
+    async def test_idle_landing_direction_rest_report_cannot_confirm_cancelled_release(self):
+        await self.check_idle_landing_cancelled_direction(report_direction_stop=True)
+
+    async def check_idle_landing_cancelled_direction(self, *, report_direction_stop):
         clock, bot = ManualClock(), Bot("UnconfirmedContactStep")
         b = bot.protocol.binding
         with clock.patch_scheduler():
@@ -2508,6 +2514,12 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
             action = asyncio.create_task(bot.navigate(goal, timeout=3))
             try:
                 await asyncio.wait_for(accepted.wait(), 1)
+                if report_direction_stop:
+                    frame = wire.sent[-1]
+                    await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                        pos=frame.pos, on_ground=True, tick=frame.client_tick,
+                    ))
+                    self.assertIs(bot.movement_state.on_ground, True)
             finally:
                 action.cancel()
                 with self.assertRaises(asyncio.CancelledError):
@@ -2515,12 +2527,14 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
             direction, *release = wire.sent[before:]
             self.assertNotEqual((direction.move.x, direction.move.y), (0., 0.))
             self.assertTrue(release)
+            self.assertGreater(release[0].client_tick, direction.client_tick)
             self.assertTrue(all((frame.move.x, frame.move.y) == (0., 0.) for frame in release))
-            self.assertTrue(bot.movement_state.moving)
-            self.assertFalse(bot.movement_state.on_ground)
+            self.assertIs(bot.movement_state.on_ground, report_direction_stop)
             before = len(wire.sent)
-            result = await bot.navigate(goal, timeout=3)
-            self.assertEqual((result.status, result.frames, len(wire.sent)), ("unknown", 0, before))
+            result = await bot.navigate(goal, ticks=4, timeout=1)
+            self.assertEqual((result.status, result.reason, result.frames, result.expanded, len(wire.sent)),
+                             ("unknown", "input_release_unconfirmed", 0, 0, before))
+            self.assertTrue(bot.movement_state.moving)
             await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
                 pos=release[-1].pos, on_ground=True, tick=release[-1].client_tick,
             ))
@@ -2649,6 +2663,29 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
                         self.assertAlmostEqual(bot.movement_state.feet_position[1], 220., places=5)
                         self.assertFalse(bot.movement_state.moving)
                         self.assertEqual(bot.movement_state.velocity, (0., 0., 0.))
+                        if case == "walk":
+                            resume = FootGoal((5, 220, 8))
+                            self.assertEqual(bot.plan_navigation(resume, rules=rules).status, "found")
+                            neutral, later = frames[-2:]
+                            self.assertEqual(later.client_tick, neutral.client_tick + 1)
+                            self.assertEqual((neutral.pos.x, neutral.pos.z), (later.pos.x, later.pos.z))
+                            for frame in (neutral, later):
+                                self.assertEqual((frame.move.x, frame.move.y, frame.pos_delta.x, frame.pos_delta.z),
+                                                 (0., 0., 0., 0.))
+                            await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                                pos=neutral.pos, pos_delta=b.Vec3(y=-.0784, z=.00583974),
+                                on_ground=True, tick=neutral.client_tick,
+                            ))
+                            plan = bot.plan_navigation(resume, rules=rules)
+                            begin = len(wire.sent)
+                            retry = await bot.navigate(resume, rules=rules, ticks=4, timeout=3)
+                            self.assertEqual((plan.status, plan.expanded, retry.status, retry.reason,
+                                              retry.frames, retry.expanded, len(wire.sent)),
+                                             ("unknown", 0, "unknown", "input_release_unconfirmed", 0, 0, begin))
+                            await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                                pos=later.pos, on_ground=True, tick=later.client_tick,
+                            ))
+                            self.assertEqual(bot.plan_navigation(resume, rules=rules).status, "found")
                     else:
                         self.assertIsNotNone(changed_at)
                         later = wire.sent[changed_at:]
