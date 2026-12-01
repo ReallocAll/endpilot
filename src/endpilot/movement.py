@@ -2737,7 +2737,7 @@ class Movement:
                 or (self._entities is not None and self._entities.vehicle() is not None)
                 or self._position_sequence == self._external_motion_position_sequence
                 or grounding is None or grounding[1] or grounding[2] is not self.position
-                or self._fall_velocity is None or self._ordinary_prediction_pose() is None
+                or (not walking and self._fall_velocity is None) or self._ordinary_prediction_pose() is None
                 or not self._standard_ground_motion(blocks) or any(self._manual_directions() or ()))
 
     def _idle_contact_current(self, contact: _IdleFallContact) -> bool:
@@ -2745,6 +2745,21 @@ class Movement:
                 and contact.blocks.dimension_id == contact.dimension and self._ordinary_prediction_pose() == contact.pose
                 and (contact.terrain is None or contact.blocks._navigation_terrain_current(contact.terrain))
                 and self._position_sequence == contact.sequence and self._server_grounding is contact.grounding)
+
+    def _remember_idle_contact(self, blocks, position, pose, *, full_footprint=False) -> None:
+        if not self._idle_fall_allowed(blocks, walking=True) or self._input_position is not position:
+            return
+        x, y, z = position
+        feet = x, y - 1.62, z
+        terrain = blocks._new_navigation_terrain_reads()
+        with blocks._track_navigation_terrain(terrain):
+            if blocks._level_walk_clearance(feet, feet) is not True:
+                return
+            if full_footprint and not all(_dry_cruise_stance(blocks, cell) for cell in _walking_footprint(
+                    self._foot_cell(position)[1], x, z)):
+                return
+        self._idle_fall_contact = _IdleFallContact(blocks, blocks.dimension_id, pose, self._position_sequence,
+                                                   self._server_grounding, position, terrain)
 
     def _idle_contact_at(self, blocks, level=None) -> _IdleFallContact | None:
         contact = self._idle_fall_contact
@@ -9539,16 +9554,9 @@ class Movement:
                                 and tread_footing(blocks, (x, eye_y - 1.62, z)) == fall_contact)
                     if grounded and fall_goal is not None and not release_input and settled_at_end:
                         if not runout and graph.check_goal(fall_goal, landing, eye=self._input_position)[0] is True:
-                            feet = x, eye_y - 1.62, z
                             if (dry_runout and committed_contact and blocks._navigation_terrain_current(fall_terrain)
-                                    and self._velocity == (0., 0., 0.) and self._idle_fall_allowed(blocks, walking=True)):
-                                terrain = blocks._new_navigation_terrain_reads()
-                                with blocks._track_navigation_terrain(terrain):
-                                    clear = blocks._level_walk_clearance(feet, feet)
-                                if clear is True:
-                                    self._idle_fall_contact = _IdleFallContact(
-                                        blocks, dimension, pose, self._position_sequence, fall_report, fall_position, terrain,
-                                    )
+                                    and self._velocity == (0., 0., 0.)):
+                                self._remember_idle_contact(blocks, fall_position, pose)
                             return outcome("reached", landing)
                         if runout:
                             corridor = (landing, *runout)
@@ -11067,6 +11075,13 @@ class Movement:
                     self._foot_cell(contact.position), landing)):
                 return "landing_unconfirmed"
             generation = self._pose_generation
+            from_descent = (edge.kind == "drop" and self._observed_ground is False
+                            and self._descent_has_footing(blocks, self._foot_cell(self._input_position)[1]))
+            landing_pose = self._ordinary_prediction_pose() if from_descent else None
+            landing_report = self._server_grounding if from_descent else None
+            landing_terrain = blocks._new_navigation_terrain_reads() if from_descent else None
+            witnessed = contact is not None or from_descent
+            clipped_to_floor = False
             predicted = None
             submitted_position = None
             correction = self._last_correction_tick
@@ -11089,6 +11104,8 @@ class Movement:
 
             def prediction_pose_current():
                 # The launch contact is no longer underfoot in the air. Its pose still owns the prediction.
+                if from_descent:
+                    return self._ordinary_prediction_pose() == landing_pose
                 return contact is None or self._ordinary_prediction_pose() == contact.pose
 
             def current_pose():
@@ -11105,9 +11122,10 @@ class Movement:
                     return None
                 x, eye_y, z = self._input_position
                 vx, vy, vz = self._velocity
-                return _capture_pose(blocks, (x, eye_y - 1.62, z), (.6, 1.8), self._rotation[1],
-                                     ordinary=True, on_ground=grounded, terrain_origin=terrain_origin,
-                                     velocity=(vx, 0.0 if grounded else vy, vz))
+                with blocks._track_navigation_terrain(landing_terrain) if from_descent else nullcontext():
+                    return _capture_pose(blocks, (x, eye_y - 1.62, z), (.6, 1.8), self._rotation[1],
+                                         ordinary=True, on_ground=grounded, terrain_origin=terrain_origin,
+                                         velocity=(vx, 0.0 if grounded else vy, vz))
 
             def matches(expected, actual):
                 return (isinstance(actual, PlayerSimulationState) and actual.on_ground == expected.on_ground
@@ -11126,7 +11144,7 @@ class Movement:
                 return (start.on_ground and max(map(abs, start.velocity)) < _REST_SPEED
                         and blocks._level_walk_clearance(start.feet_position, start.feet_position) is True)
 
-            def recheck_hop_frame(before, control, expected):
+            def recheck_ordinary_frame(before, control, expected):
                 current = _capture_pose(blocks, before.feet_position, (.6, 1.8), before.yaw, ordinary=True,
                                         on_ground=before.on_ground, velocity=before.velocity,
                                         terrain_origin=terrain_origin)
@@ -11138,7 +11156,7 @@ class Movement:
             async def submit(control, state, *, releasing=False, before=None, launch_frames=()):
                 nonlocal remaining, submitted, release_input, predicted, correction, observed_sequence
                 nonlocal sent, indeterminate, neutral_sent, uncertain_jump, use_ground_velocity, submitted_position
-                nonlocal release_ground_step, release_walk_height
+                nonlocal release_ground_step, release_walk_height, clipped_to_floor
                 if control.yaw is not None:
                     self._set_facing(0., control.yaw)
                 tick = self._tick
@@ -11148,7 +11166,7 @@ class Movement:
                 transport_tick = None
                 revision = blocks._navigation_revision
 
-                def mark_contact_hop(tick):
+                def mark_ordinary_submission(tick):
                     nonlocal transport_tick, revision
                     if (not pose_current() or not prediction_pose_current() or observed_since_prediction()
                             or not self._standard_ground_motion(blocks)
@@ -11156,28 +11174,28 @@ class Movement:
                                                   or not self._idle_contact_current(contact))):
                         raise _StraightWalkUnsafe
                     if revision != blocks._navigation_revision:
-                        if (not recheck_hop_frame(before, control, state)
+                        if (not recheck_ordinary_frame(before, control, state)
                                 or launch_frames and not proves_contact_hop(current_pose(), launch_frames)):
                             raise _StraightWalkUnsafe
                         revision = blocks._navigation_revision
                     transport_tick = tick
 
                 try:
-                    hook = {} if contact is None else {"on_transport_send": mark_contact_hop}
+                    hook = {"on_transport_send": mark_ordinary_submission} if witnessed else {}
                     await send(
                         False, move_vector=(control.strafe, control.forward), jump_pressed=control.jump,
                         ordinary_step=state, **hook,
                     )
                 except _StraightWalkUnsafe:
-                    if contact is None or transport_tick is not None:
+                    if not witnessed or transport_tick is not None:
                         raise
                     return False
                 except (Exception, asyncio.CancelledError):
-                    indeterminate = transport_tick is not None if contact is not None else tick != self._tick
+                    indeterminate = transport_tick is not None if witnessed else tick != self._tick
                     uncertain_jump = indeterminate and control.jump
                     raise
                 finally:
-                    if transport_tick is not None or (contact is None and tick != self._tick):
+                    if transport_tick is not None or (not witnessed and tick != self._tick):
                         remaining -= 1
                         moving = bool(control.forward or control.strafe or control.jump)
                         submitted += moving
@@ -11187,13 +11205,16 @@ class Movement:
                         release_input = False
                         release_ground_step = release_walk_height = None
                 if (not prediction_pose_current()
-                        or (contact is not None and revision != blocks._navigation_revision
-                            and not observed_since_prediction() and not recheck_hop_frame(before, control, state))):
+                        or (witnessed and revision != blocks._navigation_revision
+                            and not observed_since_prediction() and not recheck_ordinary_frame(before, control, state))):
                     indeterminate = True
                     uncertain_jump = control.jump
                     return False
                 predicted = state
                 submitted_position = self._input_position
+                if (from_descent and transport_tick is not None and not observed_since_prediction()
+                        and not before.on_ground and state.on_ground and state.feet_position[1] < before.feet_position[1]):
+                    clipped_to_floor = True
                 return True
 
             async def settle():
@@ -11260,6 +11281,12 @@ class Movement:
                         completed = True
                         if contact is not None and self._input_position is submitted_position:
                             self._transfer_idle_contact(contact, submitted_position)
+                        elif from_descent and (stop := interrupted()) is not None:
+                            completed, result = False, stop
+                        elif (from_descent and clipped_to_floor and current.on_ground and neutral_sent
+                              and current.velocity == (0., 0., 0.) and self._server_grounding is landing_report
+                              and blocks._navigation_terrain_current(landing_terrain)):
+                            self._remember_idle_contact(blocks, submitted_position, landing_pose, full_footprint=True)
                     else:
                         result = "position_changed"
             except (Exception, asyncio.CancelledError):

@@ -12177,6 +12177,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
     async def test_ordinary_drop_can_leave_a_previously_committed_descent_landing(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
+        self.movement._predicted_jump_blocks = self.blocks
         _, _, source = await self.settle_near_floor_descent_correction()
         goal, rules = FootGoal((2, 98, 1)), NavigationRules(search_radius=3, vertical_radius=2)
         for x in range(-1, 5):
@@ -12187,14 +12188,10 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((plan.status, plan.nodes), ("found", (source, goal.position)))
         sent_before = len(self.stream.sent)
 
-        def confirm_landing(event):
-            if event.kind == "transition_completed":
-                f = self.stream.sent[-1]
-                self.assertAlmostEqual(f.pos.y - 1.62, 98., delta=.001)
-                self.correct_position(f.pos.x, f.pos.y, f.pos.z, on_ground=True, tick=f.client_tick)
-
-        result = await self.bot.navigate(goal, rules=rules, on_event=confirm_landing)
+        result = await self.bot.navigate(goal, rules=rules)
         self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertIs(self.movement.state.on_ground, False)
+        self.assertEqual(self.movement.state.velocity, (0., 0., 0.))
         first = next(f for f in self.stream.sent[sent_before:] if f.move.y or f.move.x)
         self.assertGreater(first.pos_delta.x, .01)
         self.assertGreater(first.pos_delta.z, .01)
