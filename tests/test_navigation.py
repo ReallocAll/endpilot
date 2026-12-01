@@ -14261,7 +14261,66 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         await self.assert_follow_window_order("removal")
 
     async def test_navigation_follow_target_departure_gets_a_bounded_search(self):
-        await self.assert_follow_window_order("target")
+        for x, z in product(range(-3, 4), repeat=2):
+            for y in (99, 100, 101):
+                solid = y == 99 or max(abs(x), abs(z)) >= 2
+                self.set_block((x, y, z), self.STONE if solid else self.AIR)
+                self.set_block((x, y, z), self.AIR, layer=1)
+        rules = NavigationRules(search_radius=2, vertical_radius=0, max_expansions=16)
+        self.set_position(.5, .5, on_ground=True)
+        unique_id, runtime_id = self.spawn_navigation_actor(x=64.5)
+        goal = EntityNearGoal(unique_id, .25)
+        one_shot = await self.bot.navigate(goal, rules=rules, follow=False)
+        self.assertEqual((one_shot.status, one_shot.frames, one_shot.stand_position), ("unreachable", 0, None))
+        self.assertLessEqual(one_shot.expanded, rules.max_expansions)
+        self.assertEqual(self.stream.sent, [])
+
+        self.move_villager(runtime_id, x=.5)
+        plans, searches = [], []
+        parked = asyncio.Queue()
+        wait, search = asyncio.Event.wait, _StandingGraph._plan_steps
+        loop = asyncio.get_running_loop()
+        now, offset = loop.time, 0
+
+        async def observe_wait(event):
+            if event is self.movement._navigation_wake:
+                parked.put_nowait((len(self.stream.sent), len(searches)))
+            return await wait(event)
+
+        def observe_search(graph, *args, **kwargs):
+            searches.append(kwargs["limit"])
+            return search(graph, *args, **kwargs)
+
+        with (self.time_navigation(), patch.object(loop, "time", lambda: now() + offset),
+              patch.object(asyncio.Event, "wait", observe_wait), patch.object(_StandingGraph, "_plan_steps", observe_search)):
+            async with asyncio.TaskGroup() as tasks:
+                follow = tasks.create_task(self.bot.navigate(goal, follow=True, rules=rules, ticks=20, timeout=10,
+                                                              on_plan=plans.append))
+                self.assertEqual(await asyncio.wait_for(parked.get(), 1), (0, 1))
+                self.assertEqual((plans[0].status, plans[0].expanded), ("found", 1))
+                self.move_villager(runtime_id, x=64.5)
+
+                packets, count = await asyncio.wait_for(parked.get(), 1)
+                self.assertFalse(follow.done())
+                self.assertEqual(count, 2)
+                self.assertEqual(searches, [16, 15])
+                self.assertEqual((plans[1].status, plans[1].nodes), ("partial", ((0, 100, 0), (1, 100, 0))))
+                self.assertEqual(self.movement._foot_cell(self.movement.input_position), (1, 100, 0))
+                self.assertTrue(all(frame.pos.x + .30 <= 2 for frame in self.stream.sent))
+                directions = sum(max(abs(frame.move.x), abs(frame.move.y)) > .01 for frame in self.stream.sent)
+                self.assertGreater(directions, 0)
+                self.assert_released()
+
+                for _ in range(3):
+                    self.move_villager(runtime_id, x=64.5)
+                    self.assertEqual(await asyncio.wait_for(parked.get(), 1), (packets, count))
+                self.assertFalse(follow.done())
+                offset = 11
+                result = await asyncio.wait_for(follow, 1)
+
+        self.assertEqual(result, NavigationResult("unreachable", directions, sum(plan.expanded for plan in plans)))
+        self.assertLess(result.expanded, rules.max_expansions)
+        self.assertEqual((len(self.stream.sent), len(searches), len(plans)), (packets, 2, 2))
 
     def observe_follow_window_departure(self):
         b = self.binding

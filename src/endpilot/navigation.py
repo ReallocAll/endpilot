@@ -12,6 +12,7 @@ from itertools import pairwise
 import math
 import re
 from typing import Literal
+from uuid import UUID
 
 from .stair_motion import (
     _footprint, is_stair_ascent, stair_edge, tread_direct, tread_footing, tread_kind, tread_stance,
@@ -247,15 +248,31 @@ class BlockPlacementGoal:
 
 @dataclass(frozen=True, slots=True)
 class EntityNearGoal:
-    """Stand near a player or ordinary villager with observed feet, by session unique ID."""
+    """Stand near a player or ordinary villager by unique ID, optionally verifying identity."""
 
     entity_id: int
     radius: float
+    expected_actor_type: str | None = field(default=None, kw_only=True)
+    expected_player_uuid: str | UUID | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
         if not isinstance(self.entity_id, int) or self.entity_id == 0:
             raise ValueError("expected a nonzero actor unique ID")
         object.__setattr__(self, "radius", _radius(self.radius))
+        actor_type = self.expected_actor_type
+        if actor_type is not None and (not isinstance(actor_type, str) or not actor_type.strip()):
+            raise ValueError("expected a nonempty actor type")
+        player_uuid = self.expected_player_uuid
+        if player_uuid is not None:
+            if isinstance(player_uuid, str):
+                player_uuid = UUID(player_uuid)
+            if not isinstance(player_uuid, UUID) or not player_uuid.int:
+                raise ValueError("expected a nonzero player UUID")
+            object.__setattr__(self, "expected_player_uuid", str(player_uuid))
+
+    @property
+    def _checks_identity(self) -> bool:
+        return self.expected_actor_type is not None or self.expected_player_uuid is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1483,6 +1500,19 @@ class _StandingGraph:
             return False
         return height is not None and height is not False
 
+    def _follow_stop_feet(self, cell: Cell) -> Point | None:
+        if self.is_door(cell) or any(plate == cell for plate, _ in self.rules.pressure_passages):
+            return None
+        if self.traversal_cell(cell):
+            height = traversal_stance(self.blocks, cell)
+        elif self.walk_stance(cell) is True:
+            height = tread_stance(self.blocks, cell)
+        else:
+            return None
+        if height is None or height is False:
+            return None
+        return cell[0] + .5, height, cell[2] + .5
+
     def check_goal(
         self, goal: _GoalState, cell: Cell, *, eye: Point | None = None,
         visibility_standing: Callable[[], bool] | None = None,
@@ -1566,6 +1596,22 @@ class _StandingGraph:
                                  for metric in metrics)
             return lambda cell: min(metric(cell) - baseline for metric, baseline in alternatives)
         return goal.progress_distance if goal.progress_distance(self.origin) is not None else None
+
+    def _follow_window_intersects(self, point: Point, radius: float) -> bool:
+        def nearest_column(coordinate, center):
+            cells = self.rules.search_radius
+            upper = center + cells + 1
+            # A foot center may occupy any part of a cell. The upper edge is
+            # already in the next column, even if the footprint straddles it.
+            if coordinate >= upper:
+                return math.nextafter(upper, -math.inf)
+            return max(center - cells, coordinate)
+
+        x, y, z = point
+        # Include fractional and wire-rounded foot heights near either bound.
+        nearest_y = min(max(y, self._min_y - 1), self._max_y + 1)
+        closest = nearest_column(x, self.origin[0]), nearest_y, nearest_column(z, self.origin[2])
+        return math.dist(point, closest) <= math.nextafter(radius, math.inf)
 
     def parkour_edge(self, source: Cell, landing: Cell, *, bounded=True) -> bool | None:
         if not self.allow_parkour:
@@ -2301,6 +2347,7 @@ class _StandingGraph:
         placement_boxes: _PlacementOccupancy = (),
         handoffs: list[_WindowHandoff] | None = None, preferred_handoffs: tuple[Cell, ...] = (),
         require_edit: bool = True, accept_terrain: Callable[[_TerrainFrontier], bool] | None = None,
+        follow_partial: list[NavigationPlan] | None = None,
         should_pause: Callable[[], bool] | None = None,
     ) -> Generator[int, None, NavigationPlan]:
         expanded = 0
@@ -2493,11 +2540,15 @@ class _StandingGraph:
             goal_xz = None
         required_foot = goal.required_foot() if window_origins is not None else None
         prove_across_windows = handoffs is not None
+        follow_point = (goal.point if follow_partial is not None and isinstance(goal.goal, EntityNearGoal)
+                        and not prove_across_windows and stance is True else None)
         # Ordinary plans search for edits within their current window.
         goal_in_window = prove_across_windows or (
             (required_foot is None or self.in_bounds(required_foot))
             and (goal_xz is None or self._in_horizontal_bounds((goal_xz[0], start[1], goal_xz[1])))
         )
+        if window_origins is not None and follow_point is not None:
+            goal_in_window = self._follow_window_intersects(follow_point, goal.goal.radius)
         support = self._supports_to_place(place_count, placement_materials) if goal_in_window else ()
         place_count = sum(count for _, count in support)
         if self.rules.max_placements is not None:
@@ -2528,6 +2579,45 @@ class _StandingGraph:
         partial = None
         clipped = unresolved_exit = foot_unmatched = optimistic_match = False
         confirmed = frozenset()
+        follow_search = None
+
+        def finish_without_route(status):
+            result = NavigationPlan(*args, status, expanded=expanded)
+            if follow_search is None or partial is not None:
+                return result
+            start_feet = ((start_eye[0], start_eye[1] - 1.62, start_eye[2]) if start_eye is not None
+                          else self._follow_stop_feet(start))
+            if start_feet is None:
+                return result
+            start_distance = math.dist(start_feet, follow_point)
+            search_graph, ranks, previous, using_states, edits_by_arrival = follow_search
+            best = best_state = None
+            for state, rank in ranks.items():
+                if should_pause is not None and should_pause():
+                    yield expanded
+                if expired is not None and expired():
+                    return NavigationPlan(*args, "budget", expanded=expanded)
+                cell, edits, _ = state if using_states else (state, _NO_EDITS, self.origin)
+                if cell == start:
+                    continue
+                graph = search_graph._with_edits(edits, support) if using_states else search_graph
+                stop = graph._follow_stop_feet(cell)
+                if stop is None:
+                    continue
+                distance = math.dist(stop, follow_point)
+                key = distance, rank.cost
+                if distance < start_distance and (best is None or key < best):
+                    best, best_state = key, state
+            if best_state is not None:
+                nodes, _, passages = yield from route_to(best_state, previous, using_states=using_states,
+                                                         edits_by_arrival=edits_by_arrival)
+                if expired is not None and expired():
+                    return NavigationPlan(*args, "budget", expanded=expanded)
+                _, cost = best
+                follow_partial.append(NavigationPlan(*args, "partial", nodes, cost=cost, expanded=expanded,
+                                                     passages=passages))
+            return result
+
         # Search verified dry and water edges together before considering edits
         # or routes that need more terrain observations.
         for optimistic, water, allow_edits in searches:
@@ -2625,7 +2715,7 @@ class _StandingGraph:
                     if accept_terrain is None or (terrain_match and (yield from capture_frontier(
                             state, previous, ranks, using_states=using_states, goal_missing=goal_missing,
                     ))):
-                        return NavigationPlan(*args, "unknown", expanded=expanded)
+                        return (yield from finish_without_route("unknown"))
                     optimistic_match = True
                 uncertain |= matches is None
                 if (not optimistic and matches is True
@@ -2783,6 +2873,11 @@ class _StandingGraph:
                             previous[next_state] = state
                             ranks[next_state] = next_rank
                             heappush(queue, (candidate + lower_bound(neighbor), next_rank, next_state))
+            # The first fully confirmed pass has every reachable no-edit state.
+            # Keep its native predecessors for follow without probing all the
+            # stopping poses on the way to an otherwise complete route.
+            if follow_point is not None and not optimistic and not allow_edits:
+                follow_search = search_graph, ranks, previous, using_states, edits_by_arrival
             if prove_across_windows:
                 return NavigationPlan(*args, "unknown" if uncertain else "unreachable", expanded=expanded)
             if window_origins is None or foot_unmatched or partial is not None or (allow_edits and not optimistic):
@@ -2858,7 +2953,7 @@ class _StandingGraph:
                     if (yield from capture_frontier(state, previous, ranks, using_states=using_states,
                                                     exit_to=neighbor)):
                         if not goal_in_window:
-                            return NavigationPlan(*args, "unknown", expanded=expanded)
+                            return (yield from finish_without_route("unknown"))
                         break
             if not optimistic:
                 confirmed = ({cell for cell, edits, _ in ranks if not edits.opened} if using_states else ranks.keys())
@@ -2866,4 +2961,4 @@ class _StandingGraph:
             nodes, cost, passages = partial
             return NavigationPlan(*args, "partial", nodes, cost=cost, expanded=expanded, passages=passages)
         status = "unknown" if optimistic_match or unresolved_exit else "range_limited" if clipped else "unreachable"
-        return NavigationPlan(*args, status, expanded=expanded)
+        return (yield from finish_without_route(status))

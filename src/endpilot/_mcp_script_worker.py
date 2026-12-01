@@ -14,6 +14,7 @@ from pathlib import Path
 import sys
 from threading import BoundedSemaphore, Lock, Thread
 from types import SimpleNamespace
+from uuid import UUID
 
 from ._mcp_scripts import (
     _COLLECTION_STORAGE_CALLS, _CURSOR_TRANSFERS, _ERROR_FIELDS, _ERROR_PROGRESS, _FILTER_PARAMETERS,
@@ -320,6 +321,8 @@ class _Channel:
         callback = arguments.pop("callback")
         if not callable(callback) or inspect.iscoroutinefunction(callback):
             raise TypeError("Bot subscriptions require a synchronous callback")
+        if name == "subscribe_player_list_updates" and isinstance(arguments.get("player_uuid"), UUID):
+            arguments["player_uuid"] = str(arguments["player_uuid"])
         sub_id, future = self.start("subscribe", name, (), arguments, callback=callback)
         try:
             self.reply(future.result(), name)

@@ -503,32 +503,79 @@ see [Work with containers](containers.md).
 
 ## Follow an entity around obstacles
 
-Pass `follow=True` with a top-level `EntityNearGoal` to keep a route active after
-arrival. The action follows the same observed entity instance for its entire
-lifetime.
+[The follow example](../../examples/follow_navigation.py) selects an observed
+player by exact name or finds the closest ordinary villager
+(`minecraft:villager_v2`) with feet confirmed by navigation. The name selects the initial player. The
+server-reported player UUID identifies that same player if their name or entity
+ID later changes. A villager is identified by its actor type and the session's
+unique entity ID. After losing sight of the target, the example waits for the
+same identity and confirmed feet. A conflicting identity, observed death, or
+disconnection ends the example with a reason.
 
-```python
-from endpilot import EntityNearGoal, NavigationRules
+The default radius is two blocks, measured between feet in three dimensions.
+The example reports arrival after navigation confirms a settled stance and the
+latest feet are within that radius. A wall can lie between those positions.
+For a line-of-sight requirement, use an entity visibility goal.
 
-goal = EntityNearGoal(entity.entity_id, radius=1.5)
-rules = NavigationRules(max_digs=0, max_placements=0)
-result = await bot.navigate(goal, rules=rules, follow=True, ticks=200, timeout=25)
-print(result.status, result.stand_position, result.frames)
+Sprinting, swimming, and parkour are enabled. Both edit budgets are zero.
+Opening doors or gates and triggering a linked pressure plate require explicit
+permission. Pass `rules` to override the defaults. Each round has its own
+frame, search, and time budgets and uses the same rules. A `reached` round
+keeps the follow task alive. Movement or new route observations wake it after
+a wait.
+
+### Local server and SDK
+
+From the repository root, with the SDK installed, connect to a local server
+and follow a visible player named Runner. Press Ctrl+C to stop.
+
+```sh
+python examples/follow_navigation.py --host 127.0.0.1 --port 19132 --player Runner
+python examples/follow_navigation.py --entity-type villager --radius 1.5
 ```
 
-After the bot releases its movement input and confirms arrival, it keeps
-exclusive control of movement while it waits for observations. The hold
-sends no input frames and spends no search expansions. If the entity moves
-out of range, the bot replans from its latest stance within the original
-vertical bounds, using the remaining tick and expansion budgets. Release
-frames count toward the remaining tick budget when following resumes.
-`result.frames` counts moving frames across all legs.
+To use an existing connected SDK `bot`, start the same function in your
+application. Cancel and await the task when the caller wants to stop. The
+caller's connection stays available.
 
-At the deadline, the result is `reached` if the latest settled stance still
-matches the same entity after a confirmed arrival. The result is `budget`
-if time expires while pursuing the target. Removal, replacement, unresolved
-target feet, or a dimension change can yield `unknown`. Use
-`await bot.stop_moving()` to end the action with `stopped`.
+```python
+import asyncio
+from examples.follow_navigation import main
+
+follow = asyncio.create_task(main(bot, player="Runner", rules={"allow_parkour": False}))
+
+# Later, when the caller asks to stop:
+follow.cancel()
+await asyncio.gather(follow, return_exceptions=True)
+```
+
+### MCP
+
+Connect the MCP player first. Set the MCP server's working directory to this
+checkout so the relative script path resolves. Call `run_script` with these
+arguments.
+
+```json
+{
+  "path": "examples/follow_navigation.py",
+  "args": {"entity_type": "minecraft:villager_v2", "radius": 2}
+}
+```
+
+For a named player, use `"args": {"player": "Runner"}` instead. Keep the
+returned run ID. Pass it to `observe_script` to read output or to
+`stop_script` to cancel the run. Use the same connection for subsequent
+commands.
+
+```json
+{"run_id": "<returned run_id>"}
+```
+
+The example calls `bot.navigate(EntityNearGoal(...), follow=True)` for each
+round. Within a round the SDK holds the movement lock, uses the remaining
+budgets for replanning, and releases its input while waiting. The example
+waits for observations between rounds and releases its subscriptions on
+cancellation.
 
 ## Read the result
 

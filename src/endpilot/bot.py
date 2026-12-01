@@ -58,7 +58,7 @@ from .entities import (
     EntityCriticalEffectKind, EntityCursorResult, EntityEffectUpdate, EntityGeometry, EntityHealthEvent,
     EntityHealthEventKind, EntityLifecycleEvent,
     EntityMetadataUpdate, EntityMetadataValue, EntityMovement, EntityMovementUpdate, EntitySpawn, EntityState,
-    EntitySwing, EntityVisibleEffectUpdate, ItemPickup,
+    EntitySwing, EntityVisibleEffectUpdate, ItemPickup, NavigationTarget,
     PlayerEquipmentSnapshot, PlayerListChange, PlayerListEntry, PlayerMembershipEvent, ShieldBlockEvent,
     VehicleLink, VehicleLinkChange,
 )
@@ -5145,6 +5145,10 @@ class Bot:
         if self._entities is None or self._blocks is None:
             return None
         return self._entities.observed_entity_geometry(runtime_id, self._blocks)
+
+    def observed_navigation_target(self, runtime_id: int) -> NavigationTarget | None:
+        """Read a remote player or ordinary villager with verified navigation feet without sending packets."""
+        return None if self._entities is None else self._entities.observed_navigation_target(runtime_id)
 
     def subscribe_entity_metadata_updates(
         self, callback: Callable[[EntityMetadataUpdate], None], *, runtime_id: int | None = None,

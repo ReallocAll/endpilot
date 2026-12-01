@@ -421,6 +421,19 @@ class EntityGeometry:
 
 
 @dataclass(frozen=True, slots=True)
+class NavigationTarget:
+    """A remote actor and its verified feet for navigation.
+
+    Players carry the canonical UUID from their current AddPlayer observation.
+    Ordinary villagers have no player UUID.
+    """
+
+    entity: EntityState
+    feet_position: tuple[float, float, float]
+    player_uuid: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class PlayerEquipmentSnapshot:
     """Visible equipment sent for one remote player; None denotes an unobserved field."""
 
@@ -1756,21 +1769,48 @@ class Entities:
             return self._non_player_feet(state)
         return None
 
-    def _navigation_target(self, entity_id: int, *, exclude_dead: bool = False) -> tuple[object, tuple[float, float, float] | None] | None:
+    def _navigation_player_uuid(self, state: EntityState) -> str | None:
+        runtime_id = state.runtime_id
+        if state.actor_type != _PLAYER or runtime_id not in self._player_views:
+            return None
+        uuid = self._player_uuid_by_runtime.get(runtime_id)
+        return (str(uuid) if uuid is not None and uuid.int and uuid != self._own_uuid
+                and self._player_runtime_by_uuid.get(uuid) == runtime_id else None)
+
+    def _navigation_target(
+        self, entity_id: int, *, exclude_dead: bool = False, expected_actor_type: str | None = None,
+        expected_player_uuid: str | None = None,
+    ) -> tuple[object, tuple[float, float, float] | None] | None:
         """Resolve a visible instance and its feet when the position reference is known."""
         self._sync_reader_end()
         state = self._get_by_unique_id(entity_id)
-        if state is None:
+        if (state is None or (expected_actor_type is not None and state.actor_type != expected_actor_type)
+                or (expected_player_uuid is not None and self._navigation_player_uuid(state) != expected_player_uuid)):
             return None
         instance = self._actor_instances.get(state.runtime_id)
         if instance is None or (exclude_dead and instance.death_observed):
             return None
         feet = self._player_feet_by_runtime.get(state.runtime_id)
         if feet is not None:
-            return instance, feet.position
+            return instance, feet.position if all(map(math.isfinite, feet.position)) else None
         if state.actor_type == _VILLAGER:
             return instance, self._non_player_feet(state)
         return instance, None
+
+    def observed_navigation_target(self, runtime_id: int) -> NavigationTarget | None:
+        self._sync_reader_end()
+        state = self._by_runtime.get(runtime_id)
+        if state is None or not state.entity_id or self._is_local_actor(state):
+            return None
+        if self._get_by_unique_id(state.entity_id) is not state:
+            return None
+        target = self._navigation_target(state.entity_id, exclude_dead=True)
+        if target is None or target[1] is None:
+            return None
+        uuid = self._navigation_player_uuid(state)
+        if state.actor_type == _PLAYER and uuid is None:
+            return None
+        return NavigationTarget(state, target[1], uuid)
 
     def _is_local_actor(self, state: EntityState) -> bool:
         return state.runtime_id == self._own_runtime_id or state.entity_id == self._own_entity_id

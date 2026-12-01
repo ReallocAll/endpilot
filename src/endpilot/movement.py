@@ -954,6 +954,15 @@ class _StandingNearState(_GoalState):
         return self.clearance(feet, self.point), matches
 
 
+class _FollowNearState(_GoalState):
+    __slots__ = ()
+
+    def check(self, cell, *, eye=None, feet=None, **options):
+        if eye is not None:
+            feet = eye[0], eye[1] - 1.62, eye[2]
+        return super().check(cell, eye=eye, feet=feet, **options)
+
+
 @dataclass(frozen=True, slots=True)
 class PositionObservation:
     """One accepted server position report for the local player."""
@@ -1483,6 +1492,48 @@ class Movement:
                 and self._ground_speed_stance_matches(submitted_pose[3], pose[3])
                 and math.dist(grounding[2], proposed) <= .001)
 
+    def _ground_speed_corrected_follow_stop(self, stop) -> bool:
+        frame, sequence, boost, world = stop
+        if world is None or boost is None or boost is not self._observed_sprint_speed_at:
+            return False
+        blocks, dimension, epoch = world
+        tick, submitted_pose, _, _, proposed, _ = frame
+        grounding = self._server_grounding
+        pose = self._ground_speed_pose()
+        if (pose is None or pose[0] is None or grounding is None or grounding[:2] != (tick, True)
+                or grounding[2] is not self.position or pose[:2] != submitted_pose[:2]
+                or boost[1] != submitted_pose[1]
+                or pose[2] != submitted_pose[2] + 1 or self._position_sequence != sequence + 1
+                or not self._ground_speed_stance_matches(submitted_pose[3], pose[3])
+                or self._external_motion_position_sequence in (sequence, self._position_sequence)
+                or self._teleport_pending is not None or self._pending_landing is not None
+                or self._jump_floor_y is not None or self._unconfirmed_ground_release_tick is not None
+                or self._changing_dimension or blocks.dimension_id != dimension or self._dimension_epoch != epoch):
+            return False
+        # The next cleanup slot may have coasted from the corrected position.
+        corrected = grounding[2]
+        expected = corrected
+        if self._tick == tick + 2 and self._ground_speed_inputs:
+            later = self._ground_speed_inputs[-1]
+            if later[0] != tick + 1 or later[2] or not later[3] or not self._ground_speed_input_current(later):
+                return False
+            expected = later[4]
+        elif self._tick != tick + 1:
+            return False
+        current = self._input_position
+        if current is not expected:
+            return False
+        vx, _, vz = self._velocity
+        tail = (current[0] + vx / (1 - _GROUND_FRICTION), current[1], current[2] + vz / (1 - _GROUND_FRICTION))
+        cell = self._foot_cell(proposed)
+        points = (proposed, corrected, current, tail)
+        if not all(all(map(math.isfinite, point)) and self._foot_cell(point) == cell
+                   and abs(point[1] - (cell[1] + 1.62)) <= .001 for point in points):
+            return False
+        return all(_dry_cruise_stance(blocks, touched)
+                   for a, b in zip(points, points[1:])
+                   for touched in _walking_sweep(cell[1], a[0], a[2], b[0] - a[0], b[2] - a[2]))
+
     def _observe_movement_speed(self, packet) -> None:
         speed = movement_speed_attribute(packet)
         if speed is None:
@@ -1507,13 +1558,15 @@ class Movement:
         requested = walking and request is not None and tick == request.tick
         if requested and (stop is None or submitted is not stop[0] or not self._navigation_speed_stance_current(request)):
             return
-        late_stop = False
+        late_stop = corrected_stop = False
         if walk_speed and self._observed_sprint_speed_at is not None:
             released = submitted is not None and (submitted[3] or (submitted[2] and tick == self._sprint_reset_walk_tick))
             if not walking or tick <= self._movement_speed_tick:
                 return
             if not released and stop is not None:
-                frame, sequence, sprint = stop
+                frame, sequence, sprint, _ = stop
+                corrected_stop = (frame[0] == tick and any(item is frame for item in self._ground_speed_inputs)
+                                  and self._ground_speed_corrected_follow_stop(stop))
                 owner = frame[1][0]
                 pose = self._ground_speed_pose()
                 # A completed action may receive its final speed reply after releasing the lock.
@@ -1525,7 +1578,7 @@ class Movement:
                              and self._ground_speed_pose_matches(frame[1], pose, same_action=False)
                              and self._position_sequence == sequence and self._input_position == frame[4]
                              and sprint is self._observed_sprint_speed_at)
-            if not (released or late_stop):
+            if not (released or late_stop or corrected_stop):
                 return
 
         self._movement_speed = speed
@@ -1534,8 +1587,8 @@ class Movement:
         self._observed_sprint_speed_at = None
         stamp = tick, self._pose_generation
         if walking:
-            if late_stop or (submitted is not None and submitted[5]):
-                # A release from the air or a finished action establishes speed alone.
+            if late_stop or corrected_stop or (submitted is not None and submitted[5]):
+                # Corrected, airborne, and finished releases establish speed alone.
                 return
             if requested:
                 request.confirmed = True
@@ -2132,7 +2185,8 @@ class Movement:
                           collision_motion: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
                           ordinary_step: PlayerSimulationState | None = None, hold_position: bool = False,
                           idle_fall: bool = False, tread_fall: bool = False, ice_cruise: bool = False,
-                          request_sprint_stop: bool = False):
+                          request_sprint_stop: bool = False, follow_stop_blocks: "Blocks | None" = None,
+                          before_direction_submit: Callable[[], None] | None = None):
         """Submit one predicted frame; only a later server observation proves acceptance."""
         self._require_input()
         sneaking, sprint_key, release_sprint = self._sneaking, self._sprint_key, self._sprint_release_pending
@@ -2549,7 +2603,9 @@ class Movement:
             moving = bool(movement.x or movement.y or jump_down)
             speed_input = (tick, speed_pose, False, True, next_pos, airborne_stop)
             if not moving and not airborne_stop and self._observed_ground is True and teleport_pending is None:
-                ground_stop = speed_input, self._position_sequence, self._observed_sprint_speed_at
+                world = (None if follow_stop_blocks is None else
+                         (follow_stop_blocks, follow_stop_blocks.dimension_id, self._dimension_epoch))
+                ground_stop = speed_input, self._position_sequence, self._observed_sprint_speed_at, world
         elif (speed_pose is not None and boat is None and flight is None and not sneaking and not jump_down
               and jump_floor is None and self._horse_input is None and supplied is None
               and not glide_press and swim_change is not True):
@@ -2563,18 +2619,23 @@ class Movement:
                                      and self._ground_speed_pose_matches(boost[3], speed_pose)))))
                 speed_input = (tick, speed_pose, moving, checked_walk, next_pos, False)
 
+        direction_guard = (before_direction_submit
+                           if movement.x or movement.y or jump_down or swim_change is True else None)
         may_have_sent = False
         track_tread_fall = tread_fall or (tread_release is not None and ordinary_step is not None)
         transport_started = False
         try:
-            if moves and not leaves_speed_stance:
+            if moves and not leaves_speed_stance and direction_guard is None:
                 self._ground_speed_moved_sequence = position_sequence
-            if track_controls or on_transport_send is not None or track_tread_fall or leaves_speed_stance:
+            if (direction_guard is not None or track_controls or on_transport_send is not None
+                    or track_tread_fall or leaves_speed_stance):
                 def mark_input_submission():
                     nonlocal may_have_sent, transport_started
-                    if leaves_speed_stance:
-                        if not self._navigation_speed_walk_current(speed_request):
-                            raise _NavigationGroundSpeedLost
+                    if direction_guard is not None:
+                        direction_guard()
+                    if leaves_speed_stance and not self._navigation_speed_walk_current(speed_request):
+                        raise _NavigationGroundSpeedLost
+                    if leaves_speed_stance or (direction_guard is not None and moves):
                         self._ground_speed_moved_sequence = position_sequence
                     may_have_sent = track_controls
                     transport_started = True
@@ -2587,7 +2648,8 @@ class Movement:
             if tread_fall:
                 self._tread_fall_release = None
             # An asynchronous transport may suspend before enqueueing the frame.
-            if speed_input is not None and self._ground_speed_input_current(speed_input):
+            if speed_input is not None and (self._ground_speed_input_current(speed_input)
+                    or ground_stop is not None and self._ground_speed_corrected_follow_stop(ground_stop)):
                 self._ground_speed_inputs.append(speed_input)
                 if ground_stop is not None:
                     self._ground_stop_input = ground_stop
@@ -2605,7 +2667,8 @@ class Movement:
         except (Exception, asyncio.CancelledError) as error:
             cancelled_before_transport = (isinstance(error, asyncio.CancelledError) and not transport_started
                                           and asyncio.current_task().cancelling())
-            if track_tread_fall and not cancelled_before_transport:
+            target_lost_before_transport = isinstance(error, _FollowTargetLost) and not transport_started
+            if track_tread_fall and not (cancelled_before_transport or target_lost_before_transport):
                 # A failed write can be an external rejection or leave delivery unknown.
                 # Suspend the coast until a fresh server report confirms the stop.
                 self._tread_fall_release = None
@@ -3058,10 +3121,11 @@ class Movement:
             return await self._submit_swim(swimming, manual_input=True)
 
     async def _submit_swim(self, swimming, directions=None, *, manual_input=False, constrain_horizontal=None,
-                           before_send=None):
+                           before_send=None, before_direction_submit=None):
         epoch = self._swim_epoch
         tick = await self._send_input(False, swim_change=swimming, move_vector=directions, manual_input=manual_input,
-                                      constrain_horizontal=constrain_horizontal, before_send=before_send)
+                                      constrain_horizontal=constrain_horizontal, before_send=before_send,
+                                      before_direction_submit=before_direction_submit)
         if epoch == self._swim_epoch:
             self._swim_submitted = (tick, swimming)
         return tick
@@ -4657,39 +4721,66 @@ class Movement:
         return not (self._observed_ground is False or self._sneaking or self._actor_flag(flags.SNEAKING)
                     or self._swimming or self._incompatible_pose() or self._gliding_or_crawling())
 
-    def _navigation_instances(self, *goals: NavigationGoal | None) -> dict[int, object]:
+    def _navigation_instances(self, *goals: NavigationGoal | None) -> dict[int | EntityNearGoal, object | None]:
         """Bind visible targets before an action can queue behind other movement."""
-        instances: dict[int, object] = {}
+        instances: dict[int | EntityNearGoal, object | None] = {}
         entities = self._entities
         if entities is None:
             return instances
 
         def bind(goal: NavigationGoal | None) -> None:
-            if isinstance(goal, (EntityNearGoal, EntityVisibilityGoal)):
-                target = entities._navigation_target(goal.entity_id)
-                if target is not None:
-                    instances[goal.entity_id] = target[0]
+            if isinstance(goal, EntityNearGoal):
+                self._navigation_entity_feet(goal, instances)
+                if goal._checks_identity:
+                    instances.setdefault(goal, None)
+            elif isinstance(goal, EntityVisibilityGoal):
+                self._navigation_entity_feet(goal.entity_id, instances)
             elif isinstance(goal, (AnyGoal, AllGoal)):
                 for child in goal.goals:
                     bind(child)
 
         for goal in goals:
             bind(goal)
+        if goals and isinstance(primary := goals[0], EntityNearGoal) and primary._checks_identity:
+            # The continuous follow lifecycle uses the same bound instance to observe death.
+            instances[primary.entity_id] = instances[primary]
         return instances
 
-    def _navigation_entity_feet(self, entity_id: int, instances: dict[int, object] | None) -> Point | None:
-        target = None if self._entities is None else self._entities._navigation_target(entity_id)
+    def _navigation_entity_feet(
+        self, entity: int | EntityNearGoal, instances: dict[int | EntityNearGoal, object | None] | None,
+    ) -> Point | None:
+        entities = self._entities
+        if entities is None:
+            return None
+        guarded = isinstance(entity, EntityNearGoal) and entity._checks_identity
+        entity_id = entity.entity_id if isinstance(entity, EntityNearGoal) else entity
+        key = entity if guarded else entity_id
+        if instances is not None and key in instances and instances[key] is None:
+            return None
+        if guarded:
+            target = entities._navigation_target(
+                entity_id, exclude_dead=True, expected_actor_type=entity.expected_actor_type,
+                expected_player_uuid=entity.expected_player_uuid,
+            )
+        else:
+            target = entities._navigation_target(entity_id)
         if target is None:
             return None
         instance, feet = target
-        if instances is not None and instances.setdefault(entity_id, instance) is not instance:
+        if instances is not None and instances.setdefault(key, instance) is not instance:
             return None
         return feet
 
     def _navigation_goal(
-        self, blocks, goal: NavigationGoal, instances: dict[int, object] | None = None, *,
+        self, blocks, goal: NavigationGoal, instances: dict[int | EntityNearGoal, object | None] | None = None, *,
         visibility_budget: _VisibilityScanBudget | None = None, track_terrain=False,
     ):
+        if isinstance(goal, EntityNearGoal):
+            return _GoalState(goal, point=self._navigation_entity_feet(goal, instances))
+        if isinstance(goal, (AllGoal, AnyGoal)):
+            children = tuple(self._navigation_goal(blocks, child, instances, visibility_budget=visibility_budget,
+                                                   track_terrain=track_terrain) for child in goal.goals)
+            return _GoalState(goal, children=children)
         return _resolve_goal(goal, blocks, lambda entity_id: self._navigation_entity_feet(entity_id, instances),
                              visibility_budget, track_terrain=track_terrain)
 
@@ -5102,7 +5193,9 @@ class Movement:
         death = None
         try:
             wake = asyncio.Event() if follow else None
-            if wake is not None and goal.entity_id in instances:
+            if wake is not None and goal._checks_identity and instances.get(goal.entity_id) is None:
+                return NavigationResult("unknown", 0)
+            if wake is not None and instances.get(goal.entity_id) is not None:
                 entities = self._entities
                 entity_id = goal.entity_id
                 if entities._navigation_target(entity_id, exclude_dead=True) is None:
@@ -5117,6 +5210,8 @@ class Movement:
                         return
                     # The binding stays invalid for this call even if the ID is observed again.
                     instances[entity_id] = None
+                    if goal._checks_identity:
+                        instances[goal] = None
                     death.set_result(None)
                     wake.set()
                     if self._navigation_wake is wake:
@@ -5342,6 +5437,9 @@ class Movement:
         aimed_cell = None
         budget_arrival = False
         parked = False
+        follow_wait = None
+        follow_search = None
+        follow_approach = None
         route = None
         original_goal = goal
         active_plan = None
@@ -5472,7 +5570,7 @@ class Movement:
 
         def invalidate(reason, *, preserve_cruise=False):
             nonlocal route, active_plan, corner_corridor, last_cruise_corridor, recenter_corridor, planned_edit
-            nonlocal terrain_prefix, edge_entry, shore_entry, water_window_approach
+            nonlocal terrain_prefix, edge_entry, shore_entry, water_window_approach, follow_approach
             nonlocal planned_passage, passage_pause
             # A new target can replace the path while the current footprint still
             # straddles a cell from the previous, already checked cruise.
@@ -5488,6 +5586,7 @@ class Movement:
             shore_entry = None
             planned_edit = None
             terrain_prefix = False
+            follow_approach = None
             planned_passage = None
             passage_pause = False
             plan, active_plan = active_plan, None
@@ -5894,8 +5993,9 @@ class Movement:
                 raise _StraightWalkUnsafe
             check_cruise_coast(origin, proposal, corridor)
 
-        def check_cruise_coast(origin, proposal, corridor):
-            if proposal[1] != origin[1] or not cruise_has_footing(corridor[0][1]):
+        def check_cruise_coast(origin, proposal, corridor=None):
+            y = self._foot_cell(origin)[1] if corridor is None else corridor[0][1]
+            if proposal[1] != origin[1] or not cruise_has_footing(y):
                 raise _StraightWalkUnsafe
             bounds = []
             for axis in (0, 2):
@@ -5903,13 +6003,20 @@ class Movement:
                 end = start + (proposal[axis] - start) / (1 - _GROUND_FRICTION)
                 bounds.append(range(math.floor(min(start, end) - _PLAYER_HALF_WIDTH),
                                     math.floor(max(start, end) + _PLAYER_HALF_WIDTH) + 1))
-            y = corridor[0][1]
-            stance = cruise_stance(y, origin[1])
+            allows_cell = graph.in_bounds if corridor is None else corridor.__contains__
+            stance = dry_cruise_stance if corridor is None else cruise_stance(y, origin[1])
             for x in bounds[0]:
                 for z in bounds[1]:
                     cell = (x, y, z)
-                    if cell not in corridor or not stance(cell):
+                    if not allows_cell(cell) or not stance(cell):
                         raise _StraightWalkUnsafe
+
+        def check_dry_planning_coast(origin, proposal):
+            if (self._observed_ground is not True or not neutral_sprint_motion()
+                    or self._position_sequence == self._external_motion_position_sequence
+                    or not self._navigation_edge_pose(self._foot_cell(origin)[1])):
+                raise _StraightWalkUnsafe
+            check_cruise_coast(origin, proposal)
 
         def check_level_coast(origin, proposal, *, stay_in=None):
             feet = (origin[0], origin[1] - 1.62, origin[2])
@@ -6208,6 +6315,8 @@ class Movement:
         def resolve_search_goal(target, *, track_terrain=False):
             if near_anchor is not None:
                 return _StandingNearState(target, point=near_anchor(), clearance=near_clearance)
+            if follow_wake is not None:
+                return _FollowNearState(target, point=self._navigation_entity_feet(target, instances))
             return self._navigation_goal(blocks, target, instances, visibility_budget=visibility_budget,
                                          track_terrain=track_terrain)
 
@@ -6262,6 +6371,7 @@ class Movement:
             preferred = tuple(handoff.stance for handoff in resume) if remaining > 0 else ()
             ascent_start = self._navigation_ascent_start(planning_graph.ascent_jump_boost)
             ordinary_start = ordinary_departure if self._foot_cell(self._input_position) == current else None
+            follow_partial = [] if follow_wake is not None and not ignore_permissions else None
 
             def plan_from_current(*, handoffs=None, preferred_handoffs=(), allow_edits=True, require_edit=True):
                 nonlocal expanded
@@ -6289,6 +6399,7 @@ class Movement:
                         handoffs=out_handoffs, preferred_handoffs=preferred_handoffs, require_edit=require_edit,
                         accept_terrain=accept_terrain if out_handoffs is None else None,
                         should_pause=should_pause,
+                        follow_partial=follow_partial if out_handoffs is None else None,
                     )
                     with closing(steps):
                         while True:
@@ -6352,7 +6463,10 @@ class Movement:
                                 else (x + 0.5, y + 1.62, z + 0.5))
             # Publish the call's permissions, including other dimensions. Searches
             # account for spent edits separately, for the lifetime of this action.
-            return replace(plan, rules=plan_rules, expanded=expanded - before), expected_eye, tuple(handoffs)
+            plan = replace(plan, rules=plan_rules, expanded=expanded - before)
+            approach = (replace(follow_partial[0], rules=plan_rules, expanded=plan.expanded)
+                        if follow_partial and plan.status in ("unknown", "unreachable", "range_limited") else None)
+            return plan, expected_eye, tuple(handoffs), approach
 
         async def search_live(current, current_goal, start_eye, bounds, resources, *, staged_window=None, **options):
             nonlocal graph, calibrated, release_input
@@ -6389,8 +6503,10 @@ class Movement:
                         self._movement_speed, visibility_standing(), search_capabilities())
 
             def finish(answer, latest_goal):
-                nonlocal graph, calibrated
-                plan, expected_eye, handoffs = answer
+                nonlocal graph, calibrated, follow_search
+                plan, expected_eye, handoffs, approach = answer
+                if latest_goal.moving_points() != points and follow_wake is not None and plan.status != "found":
+                    return None
                 if latest_goal.moving_points() != points and plan.status == "partial":
                     distance = planning_graph._window_metric(latest_goal)
                     if distance is None or distance(plan.endpoint) >= distance(planning_graph.origin):
@@ -6399,6 +6515,8 @@ class Movement:
                     graph = planning_graph
                     graph.rules = rules
                     calibrated = graph.allow_gap
+                    if follow_wake is not None and not ignore_permissions:
+                        follow_search = plan.status, latest_goal.point, terrain_reads, approach
                 proof = (terrain_reads, observations, tuple(checked_placements.items())) if edits_enabled else None
                 return plan, proof, expected_eye, handoffs
 
@@ -6482,7 +6600,7 @@ class Movement:
                 return abandon(status, "input_release_unconfirmed")
             if near_anchor is not None and near_anchor() is None:
                 return abandon("unknown", "goal_unmatched")
-            if follow_wake is not None and self._navigation_entity_feet(goal.entity_id, instances) is None:
+            if follow_wake is not None and self._navigation_entity_feet(goal, instances) is None:
                 return abandon("unknown", "goal_unmatched")
             self._require_ground_input()
             if check_deadline and expired():
@@ -6510,31 +6628,71 @@ class Movement:
                 standing = (self._idle_contact_at(blocks, cell[1]) is not None
                             or path_has_footing(cell[1]) or carpet_has_footing(cell)
                             or self._navigation_start_is_standing(blocks, cell, grass_path_walking, carpet=on_carpet))
+                if (follow_wait is not None and stance is True and standing and not edge_pose and not on_carpet
+                        and not at_center(cell, position[0], position[2])):
+                    x, eye_y, z = position
+                    feet = x, eye_y - 1.62, z
+                    with blocks._track_navigation_terrain(follow_wait[3]):
+                        if blocks._level_walk_clearance(feet, feet) is not True:
+                            return abandon("unknown", "stance_unavailable")
             if (not graph.in_bounds(cell) or not (ladder_has_footing(position) or standing)
-                    or (not edge_pose and not at_center(cell, position[0], position[2]))
+                    or (not edge_pose and follow_wait is None and not at_center(cell, position[0], position[2]))
                     or horizontal_speed() >= _REST_SPEED
-                    or self._teleport_pending is not None):
+                    or self._teleport_pending is not None or self._jump_floor_y is not None):
                 reason = "position_changed"
             elif stance is None:
                 return abandon("unknown", "stance_unavailable")
             elif not stance:
                 reason = "stance_unavailable"
-            elif graph.check_goal(self._navigation_goal(blocks, goal, instances), cell,
-                                  eye=position, edge_pose=edge_pose)[0] is not True:
+            elif graph.check_goal(resolve_search_goal(goal), cell, eye=position, edge_pose=edge_pose)[0] is not True:
                 reason = "goal_unmatched"
             else:
                 reason = None
+            if follow_wait is not None and reason == "goal_unmatched":
+                failure, target, held_position, reads = follow_wait
+                if (self._navigation_entity_feet(goal, instances) == target and position == held_position
+                        and blocks._navigation_terrain_current(reads)):
+                    return outcome(failure) if expired() else None
             if expired():
                 return outcome("reached", cell) if reason is None else outcome("budget")
             return reason
+
+        async def park_outside(search, cell):
+            nonlocal parked, follow_wait, active_plan, aimed_cell
+            if release_input or horizontal_speed() >= _REST_SPEED:
+                await release_at_arrival(cell)
+            if remaining <= 0 or expanded >= rules.max_expansions:
+                return outcome("budget")
+            if (result := interrupted()) is not None:
+                return result
+            failure, target, reads = search[:3]
+            follow_wait = failure, target, self._input_position, reads
+            active_plan = aimed_cell = None
+            parked = True
+            return None
 
         def check_follow_target():
             if ((near_anchor is not None and near_anchor() is None)
                     or (follow_wake is not None and instances[goal.entity_id] is None)):
                 raise _FollowTargetLost
 
-        send_input = (partial(self._send_input, before_send=check_follow_target)
-                      if near_anchor is not None or follow_wake is not None else self._send_input)
+        bound_target = (instances.get(original_goal.entity_id)
+                        if isinstance(original_goal, EntityNearGoal) and near_anchor is None
+                        and (follow_wake is not None or original_goal._checks_identity) else None)
+
+        def check_navigation_direction():
+            entities = self._entities
+            target = None if entities is None else entities._navigation_target(
+                original_goal.entity_id, exclude_dead=True, expected_actor_type=original_goal.expected_actor_type,
+                expected_player_uuid=original_goal.expected_player_uuid,
+            )
+            if target is None or target[0] is not bound_target:
+                raise _FollowTargetLost
+
+        # Check the bound identity at packet submission while allowing neutral release.
+        target_check = check_navigation_direction if bound_target is not None else None
+        send_input = (partial(self._send_input, before_send=check_follow_target, before_direction_submit=target_check)
+                      if near_anchor is not None or follow_wake is not None or target_check is not None else self._send_input)
 
         def unreported_contact():
             stamp = self._unreported_ground_pose(blocks)
@@ -6781,7 +6939,8 @@ class Movement:
                     and self._boat_input is None
                     and (self._entities is None or self._entities.vehicle() is None))
 
-        async def release(*, budgeted=False, sneak_changed=False, guard=None, planning=False) -> bool:
+        async def release(*, budgeted=False, sneak_changed=False, guard=None, planning=False,
+                          follow_budget_exit=False) -> bool:
             nonlocal remaining, release_input, release_walk_height, release_ground_step, release_direct_coast
             nonlocal sprint_start, sprint_corridor, ground_contact_pose, ground_contact_position, release_ice_cruise
             active_sprint, checked_strip = sprint_start, sprint_corridor
@@ -6796,8 +6955,8 @@ class Movement:
                     raise _StraightWalkUnsafe
                 check_cruise_coast(origin, proposal, checked_strip)
 
-            def pressure_release_checks(validate, *, retention=_GROUND_FRICTION):
-                if not rules.pressure_passages:
+            def release_checks(validate, *, retention=_GROUND_FRICTION, recheck=False):
+                if not rules.pressure_passages and not recheck:
                     return {"validate_step": validate}
                 checked = None
 
@@ -6805,14 +6964,18 @@ class Movement:
                     nonlocal checked
                     if validate is not None:
                         validate(origin, proposal)
-                    check_pressure_step(origin, proposal, acquire=False, retention=retention)
+                    if rules.pressure_passages:
+                        check_pressure_step(origin, proposal, acquire=False, retention=retention)
                     checked = origin, proposal
 
                 def submit(tick):
                     origin, proposal = checked
                     if self._input_position is not origin or not dimension_is_current():
                         raise _StraightWalkUnsafe
-                    check_pressure_step(origin, proposal, acquire=False, proposal_tick=tick, retention=retention)
+                    if recheck:
+                        validate(origin, proposal)
+                    if rules.pressure_passages:
+                        check_pressure_step(origin, proposal, acquire=False, proposal_tick=tick, retention=retention)
 
                 return {"validate_step": prove, "on_transport_send": submit}
 
@@ -6823,6 +6986,13 @@ class Movement:
 
             neutral = ((0.0, 0.0) if (use_ground_velocity and not passage_hold
                                     and self._unconfirmed_ground_release_tick is None) else None)
+            if (planning and follow_wake is not None and ordinary_land and neutral is not None
+                    and checked_strip is None and release_ground_step is None and release_walk_height is None
+                    and not parkour_ground_cells and ladder_deck is None and water_footing is None
+                    and self._observed_ground is True):
+                # A server sprint report can arrive after the first neutral frame of a replan.
+                # Prove that frame's dry coast so its paired walking-speed receipt remains usable.
+                release_ground_step = check_dry_planning_coast
             release_tick, generation = self._tick, self._pose_generation
             correction = self._server_grounding
             observation = self.position_observation
@@ -6880,8 +7050,13 @@ class Movement:
                     if guard is not None and not guard():
                         return False
                     if active_sprint is not None and neutral is not None:
+                        checked_follow_stop = (follow_budget_exit and ordinary_land and frame == 0
+                                               and self._observed_sprint_speed_at is not None)
                         try:
-                            await send_contact_input(self._send_input, neutral, **pressure_release_checks(check_sprint_coast))
+                            checks = release_checks(check_sprint_coast, recheck=checked_follow_stop)
+                            if checked_follow_stop:
+                                checks["follow_stop_blocks"] = blocks
+                            await send_contact_input(self._send_input, neutral, **checks)
                         except _StraightWalkUnsafe:
                             neutral = None
                             await release_without_prediction()
@@ -6889,8 +7064,7 @@ class Movement:
                         if neutral is not None and not sneak_changed and ladder_has_footing(self._input_position):
                             try:
                                 await self._send_input(False, move_vector=neutral, predict_grounded=True,
-                                                       **pressure_release_checks(partial(check_cruise_step,
-                                                                                        corridor=ladder_deck[1])))
+                                                       **release_checks(partial(check_cruise_step, corridor=ladder_deck[1])))
                             except _StraightWalkUnsafe:
                                 neutral = None
                                 await self._send_input(False)
@@ -6914,17 +7088,20 @@ class Movement:
                                     check_passage_runout(origin, proposal)
 
                                 coast_check = check_pressure_release
+                            recheck_cruise = (planning and follow_wake is not None and ordinary_land
+                                              and isinstance(validate, partial) and validate.func is check_cruise_coast)
+                            checks = release_checks(coast_check,
+                                                    recheck=validate is check_dry_planning_coast or recheck_cruise,
+                                                    retention=_ICE_RETENTION if release_ice_cruise else _GROUND_FRICTION)
                             if release_ice_cruise:
-                                await self._send_input(False, move_vector=neutral, ice_cruise=True,
-                                                       **pressure_release_checks(coast_check, retention=_ICE_RETENTION))
+                                await self._send_input(False, move_vector=neutral, ice_cruise=True, **checks)
                             elif parkour_ground_cells or (validate is not None
                                     and water_has_footing(self._foot_cell(self._input_position)[1])):
                                 await self._send_input(False, move_vector=neutral, walk_height=release_walk_height,
-                                                       predict_grounded=True, **pressure_release_checks(coast_check))
+                                                       predict_grounded=True, **checks)
                             elif release_walk_height is tread_walk_height and tread_uses_traversal:
                                 await send_traversal_input(self._send_input, neutral, walk_height=release_walk_height,
-                                                           contact_sweep=tread_contact_sweep,
-                                                           **pressure_release_checks(coast_check))
+                                                           contact_sweep=tread_contact_sweep, **checks)
                             else:
                                 await send_contact_input(self._send_input, neutral, walk_height=release_walk_height,
                                                          contact_sweep=tread_contact_sweep
@@ -6932,7 +7109,7 @@ class Movement:
                                                          supported_height=release_walk_height
                                                          is not None and release_walk_height in
                                                          (tread_walk_height, path_walk_height, carpet_walk_height),
-                                                         **pressure_release_checks(coast_check))
+                                                         **checks)
                             if self._input_position is ground_contact_position and self._input_position == origin:
                                 # A block update during a stationary send can revoke the transferred contact.
                                 feet = origin[0], origin[1] - 1.62, origin[2]
@@ -8269,7 +8446,7 @@ class Movement:
                 position = self._input_position
                 if not (owner.cancelling() <= initial_cancellations
                         and dimension_is_current() and not self._stop_requested and not expired()
-                        and (follow_wake is None or self._navigation_entity_feet(goal.entity_id, instances) is not None)
+                        and (follow_wake is None or self._navigation_entity_feet(goal, instances) is not None)
                         and self._can_send_input):
                     return False
                 if tower_launch is not None:
@@ -8469,7 +8646,9 @@ class Movement:
                     try:
                         await release(sneak_changed=sneak_changed, budgeted=budgeted, guard=guard,
                                       planning=(route is None or staging_window) and not legacy
-                                      and guard is None and not sneak_changed)
+                                      and guard is None and not sneak_changed,
+                                      follow_budget_exit=(follow_wake is not None and remaining <= 0 and not unwinding_error
+                                                          and guard is None and not sneak_changed and not self._stop_requested))
                     except (Exception, asyncio.CancelledError):
                         if not unwinding_error:
                             raise
@@ -10167,7 +10346,8 @@ class Movement:
                         self._water_swim_tick = self._tick
                         swim_tick = last_sent = await self._submit_swim(True, (0.0, forward),
                                                                        constrain_horizontal=constrain_step,
-                                                                       before_send=check_follow_target)
+                                                                       before_send=check_follow_target,
+                                                                       before_direction_submit=target_check)
                     else:
                         last_sent = await send_input(False, move_vector=(0.0, forward), sneak_changed=sneak_changed,
                                                      constrain_horizontal=constrain_step,
@@ -10738,7 +10918,8 @@ class Movement:
                     if phase == "swim_start" and swim_tick is None:
                         self._water_swim_tick = self._tick
                         swim_tick = await self._submit_swim(True, (0.0, forward), constrain_horizontal=constrain,
-                                                           before_send=check_follow_target)
+                                                           before_send=check_follow_target,
+                                                           before_direction_submit=target_check)
                     else:
                         tick = await send_input(False, move_vector=(0.0, forward), sneak_changed=sneak_changed,
                                                 jump_pressed=phase == "jump", jump_surface=dry_surface,
@@ -12182,6 +12363,7 @@ class Movement:
                             if isinstance(status, NavigationResult):
                                 return status
                             parked = False
+                            follow_wait = None
                             aimed_cell = None
                             invalidate(status)
 
@@ -12395,7 +12577,9 @@ class Movement:
                             if await finish_walk_segment():
                                 continue
                         requested_goal = goal if preferred_goal is None else preferred_goal
-                        if near_anchor is None:
+                        if follow_wake is not None:
+                            current_goal = resolve_search_goal(requested_goal)
+                        elif near_anchor is None:
                             current_goal = self._navigation_goal(blocks, requested_goal, instances,
                                                                   visibility_budget=visibility_budget)
                         else:
@@ -12512,6 +12696,15 @@ class Movement:
                                 resume_handoffs = proof_handoffs
                                 planned_edit = active_plan = aimed_cell = None
                                 continue
+                            if follow_approach is not None and active_plan is not None and current == active_plan.endpoint:
+                                if opened_passages:
+                                    await restore_passages(finishing=True)
+                                    if unrestored_passage is not None:
+                                        return outcome("unknown")
+                                if (result := await park_outside(follow_approach, current)) is not None:
+                                    return result
+                                follow_approach = None
+                                continue
                             if active_plan is not None and active_plan.status == "partial":
                                 if terrain_prefix or partial_advances(current_goal, current):
                                     if proof_handoffs:
@@ -12583,7 +12776,7 @@ class Movement:
                                 and self._ground_correction_tick == self._tick - 1
                                 and self._input_position is self.position and self._teleport_pending is None
                                 and at_center(current, x, z) and horizontal_speed() < _REST_SPEED
-                                and current_goal.check(current)[0] is True):
+                                and current_goal.check(current, eye=(x, y, z))[0] is True):
                             # The latest sent frame was corrected to an in-range stance on this leg.
                             await release_at_arrival(current)
                             continue
@@ -12604,7 +12797,9 @@ class Movement:
                             elif blocked_flat_suffix():
                                 invalidate("edge_unavailable", preserve_cruise=True)
                             elif active_plan is not None and active_plan.status == "partial":
-                                if not terrain_prefix and not partial_advances(current_goal, route[-1]):
+                                if follow_approach is not None and current_goal.point != follow_approach[1]:
+                                    invalidate("goal_unmatched", preserve_cruise=True)
+                                elif follow_approach is None and not terrain_prefix and not partial_advances(current_goal, route[-1]):
                                     invalidate("goal_unmatched")
                             elif (planned_edit is None and planned_passage is None and not passage_pause
                                   and graph.check_goal(current_goal, route[-1])[0] is not True):
@@ -12622,7 +12817,8 @@ class Movement:
                                 return interrupted()
                             contact_entry = self._navigation_contact_entry(graph, current, current_goal, edge_pose)
                             actual_footing = contact_entry or tread_standing
-                            start_eye = (x, y, z) if actual_footing or reached_cell(current, x, z) else None
+                            start_eye = ((x, y, z) if actual_footing or reached_cell(current, x, z)
+                                         or follow_wake is not None and horizontal_speed() < _REST_SPEED else None)
                             entry_edge = (partial(self._navigation_entry_edge, graph, (x, y, z), current,
                                                   offset_tread=offset_tread)
                                           if contact_entry else None)
@@ -12667,6 +12863,11 @@ class Movement:
                                 if (wait_for_announcement and not announced and len(frontier.nodes) > 1
                                         and frontier.nodes[-1] not in window_origins):
                                     plan = replace(plan, status="partial", nodes=frontier.nodes, cost=frontier.cost)
+                            approach = None
+                            if (follow_search is not None and plan.status == follow_search[0]
+                                    and plan.status in ("unknown", "unreachable", "range_limited")
+                                    and follow_search[3] is not None and not (announced or wait_for_announcement)):
+                                approach, plan = follow_search, follow_search[3]
                             has_route = plan.status in ("found", "partial")
                             # A delayed close can change collision while the player approaches again.
                             blocked_passages = tuple(lease for position, lease in opened_passages.items()
@@ -12683,7 +12884,8 @@ class Movement:
                                        and (remaining > 0 or (start_eye is not None and len(plan.nodes) == 1)))
                             if adopted:
                                 active_plan = plan
-                                terrain_prefix = frontier is not None
+                                follow_approach = approach
+                                terrain_prefix = frontier is not None and approach is None
                                 deferred_shared_passages.difference_update(
                                     cell for cell in tuple(deferred_shared_passages) if cell not in plan.nodes
                                 )
@@ -12781,6 +12983,11 @@ class Movement:
                                     await asyncio.sleep(0)
                                     if (result := interrupted()) is not None:
                                         return result
+                                if (follow_search is not None and plan.status == follow_search[0]
+                                        and plan.status in ("unknown", "unreachable", "range_limited")):
+                                    if (result := await park_outside(follow_search, current)) is not None:
+                                        return result
+                                    continue
                                 return outcome(plan.status)
                             # An earlier action's unresolved boost cannot select this route's walking model.
                             if (inherited_sprint and self._observed_sprint_speed_at is not None

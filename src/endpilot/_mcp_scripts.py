@@ -17,14 +17,14 @@ from pathlib import Path
 import re
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NotRequired, TypedDict
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from . import navigation
 from .beds import SleepRejected
 from .blocks import BlockMatch, BlockObservation, Blocks, BlockUpdate, ColumnCoverageInvalidated, MiningFaceUnavailable
 from .collection import BlockCollectionBatch, CountedBlockCollection, MixedCollectionBatch
 from .collection_storage import CollectionStorage
-from .entities import EntityState
+from .entities import EntityState, PlayerListChange
 from .inventory import _stack_snapshot
 from .placement import BoatPlacementResult, EntityPlacementResult, PlacementResult
 from .range_transfer import (
@@ -55,6 +55,7 @@ _OUTPUT_CHUNKS = 128
 _MAX_OBSERVE_WAIT = 30
 _CHUNK_SIZE = 2048
 _State = Literal["running", "succeeded", "failed", "stopped"]
+_StopReason = Literal["requested", "connection_released", "server_disconnect", "reader_end", "local_close"]
 _Stream = Literal["stdout", "stderr", "log"]
 
 _RANGE_TRANSFERS = {
@@ -76,7 +77,7 @@ _MEMBERS = {
     name: kind
     for kind, names in {
         "property": """
-            active_dimension_change is_changing_dimension boss_bars world_time weather world_rules
+            active_dimension_change is_changing_dimension session_end boss_bars world_time weather world_rules
             world_difficulty world_hardcore world_spawn player_id spawn_chunk_radius
             requested_chunk_radius accepted_chunk_radius published_chunk_bounds position position_observation
             movement_state manual_move_vector movement_prediction_enabled
@@ -90,7 +91,8 @@ _MEMBERS = {
             get_tick get_control_state get_pending_form plan_navigation observed_block observed_block_state block_light sky_light observed_biome
             find_blocks find_block find_block_vein raycast_block raycast_player_view raycast_entity_view raycast_block_towards
             can_see_block column_coverage observed_bed inventory_count mining_face best_harvest_tool estimate_mining_ticks
-            observed_player_equipment observed_entity_geometry entity_at_cursor nearest_player nearest_entity switch_follow_target
+            observed_player_equipment observed_entity_geometry observed_navigation_target
+            entity_at_cursor nearest_player nearest_entity switch_follow_target
             complete_command_name complete_command recipes_all recipes_for get_recipe plan_recipe_delta preview_anvil
             capture_simulation_state
         """,
@@ -137,8 +139,9 @@ _MEMBERS = {
             subscribe_particle subscribe_block_events
             subscribe_column_coverage subscribe_block_changes subscribe_inventory_changes
             subscribe_container_slot_changes subscribe_furnace_progress subscribe_spawns
-            subscribe_entity_lifecycle subscribe_entity_movement subscribe_vehicle_links
+            subscribe_entity_lifecycle subscribe_entity_movement subscribe_entity_health_events subscribe_vehicle_links
             subscribe_entity_placement_completions
+            subscribe_player_list_updates subscribe_session_end
         """,
     }.items()
     for name in names.split()
@@ -159,11 +162,12 @@ _RECORDS = {
     "dimension_transition": "DimensionTransition",
     "enchanting": "EnchantOption Enchantment",
     "entities": "EntityState EntityGeometry PaintingSnapshot EntityAttribute EntityAttributeModifier EntityMovementUpdate "
-                "EntityMovement EntityLifecycleEvent EntityCursorResult EntitySpawn ItemPickup "
-                "PlayerEquipmentSnapshot VehicleLink VehicleLinkChange",
+                "EntityMovement EntityLifecycleEvent EntityHealthEvent EntityCursorResult EntitySpawn ItemPickup "
+                "NavigationTarget PlayerEquipmentSnapshot VehicleLink VehicleLinkChange",
     "harvest": "HarvestTool HarvestToolAcquisition HarvestToolChest",
     "inventory": "CursorObservation HeldItemStack HeldItemSnapshot InventorySlotChange",
     "item_use": "ItemConsumption",
+    "login": "SessionEnd",
     "movement": "BlockApproach FlightResult MovementState PositionObservation PredictedLanding PredictionStep",
     "navigation": "NavigationPlan NavigationEdit NavigationPassage NavigationResult "
                   "BlockFaceMatch BlockInteractionMatch BlockPlacementMatch",
@@ -234,6 +238,7 @@ class _Observation(_Status):
     output: list[_Output]
     result: Any
     error: _Error | None
+    stop_reason: _StopReason | None
 
 
 async def _equip_creative_offhand_by_name(bot: "Bot", name: str, amount: int = 1, *, timeout: float = 15):
@@ -326,6 +331,9 @@ def _project(value, registry=None):
     if type(value) in (dict, MappingProxyType) and all(type(key) in (str, int) for key in value):
         return {str(key): _project(item, registry) for key, item in value.items()}
     kind = type(value)
+    if kind is PlayerListChange:
+        # A roster wake only needs identity; skin images are unnecessary and can fill a worker frame.
+        return _record({"action": value.action, "uuid": str(value.uuid)})
     if (kind.__module__, kind.__name__) in _RECORDS or _INPUT_RECORDS.get(kind.__name__) is kind:
         output = {field.name: _project(getattr(value, field.name), registry)
                   for field in fields(value) if not field.name.startswith("_") and field.name != "packet"}
@@ -448,6 +456,10 @@ def _bind(member, args, kwargs, *, allow_storage=False, allow_terrain_columns=Fa
             raise TypeError(f"{name} is unavailable through the MCP script Bot")
         if name in {"goal", "rules"}:
             value = _input_record(value)
+        elif name == "player_uuid" and value is not None:
+            if not isinstance(value, str):
+                raise TypeError("player_uuid must be UUID text")
+            value = UUID(value)
         elif name in {"sections", "source_slots", "destination_slots"}:
             value = _input_range(value, name)
         elif name == "slots" and allow_slot_range:
@@ -615,7 +627,7 @@ class _Run:
         self.id = uuid4().hex
         self.bot: Bot | None = bot
         self.state: _State = "running"
-        self.stopping = False
+        self.stop_reason: _StopReason | None = None
         self._settling = False
         self.error: _Error | None = None
         self.result = None
@@ -632,6 +644,10 @@ class _Run:
         self._writer = None
         self._io = None
         self.task = asyncio.create_task(self._run(source, filename, arguments, workspace), name=f"mcp-script-{self.id}")
+
+    @property
+    def stopping(self) -> bool:
+        return self.stop_reason is not None
 
     def append(self, stream: _Stream, text: str) -> None:
         chunks = (len(text) + _CHUNK_SIZE - 1) // _CHUNK_SIZE
@@ -662,12 +678,15 @@ class _Run:
         floor = self.cursor - len(self.output)
         return {"run_id": self.id, "state": self.state, "cursor": self.cursor, "lost": max(0, floor - cursor),
                 "result": self.result, "error": self.error,
+                "stop_reason": self.stop_reason if self.state == "stopped" else None,
                 "output": [{"stream": stream, "text": text} for index, (stream, text) in enumerate(self.output, floor)
                            if index >= cursor]}
 
-    def request_stop(self) -> None:
+    def request_stop(self, reason: _StopReason) -> None:
         if self.state == "running" and not self.stopping and not self._settling and self.error is None:
-            self.stopping = True
+            if reason == "connection_released" and self.bot is not None and (end := self.bot.session_end) is not None:
+                reason = end.kind
+            self.stop_reason = reason
             self._kill_worker()
             self._cancel_actions()
 
@@ -993,7 +1012,7 @@ class MCPScripts:
         A list passes positional arguments and a mapping passes keyword arguments.
         The Bot proxy copies gameplay data. Subscriptions deliver queued notifications
         to worker callbacks. Block searches and nearest-entity queries can also
-        run synchronous filters in the worker. Lifecycle, credentials and raw
+        run synchronous filters in the worker. Connection control, credentials and raw
         handles are unavailable through the proxy.
         """
         if (source is None) == (path is None):
@@ -1033,6 +1052,9 @@ class MCPScripts:
     async def observe_script(self, run_id: str, cursor: int = 0, wait_seconds: float = 0) -> _Observation:
         """Read output after a cursor, counting expired chunks in lost.
 
+        A host-stopped worker reports stop_reason after cleanup completes. This is
+        requested for stop_script, the session end's kind after disconnection, or
+        connection_released when MCP releases a live connection.
         Set wait_seconds between 0 and 30 to wait at the current cursor for output
         or script completion. The default of zero returns immediately.
         """
@@ -1046,7 +1068,7 @@ class MCPScripts:
         Forced worker termination can interrupt script finally blocks and callbacks.
         """
         run = self._get(run_id)
-        run.request_stop()
+        run.request_stop("requested")
         await asyncio.shield(run.task)
         return {"run_id": run.id, "state": run.state}
 
@@ -1056,7 +1078,7 @@ class MCPScripts:
         try:
             active = tuple(run for run in self._runs.values() if run.state == "running")
             for run in active:
-                run.request_stop()
+                run.request_stop("connection_released")
             if active:
                 await asyncio.wait(tuple(run.task for run in active))
         finally:

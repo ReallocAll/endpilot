@@ -37,7 +37,7 @@ from .entities import (
     ActorEquipmentSnapshot, EntityActorEvent, EntityAttribute, EntityAttributeModifier, EntityAttributeUpdate,
     EntityCriticalEffect, EntityCursorResult, EntityEffectUpdate, EntityGeometry, EntityHealthEvent, EntityLifecycleEvent,
     EntityMetadataUpdate, EntityMetadataValue, EntityMovementUpdate, EntitySwing, EntityVisibleEffectUpdate, ItemPickup,
-    PaintingSnapshot, PlayerEquipmentSnapshot,
+    NavigationTarget, PaintingSnapshot, PlayerEquipmentSnapshot,
     PlayerListChange, PlayerListEntry, PlayerMembershipEvent, ShieldBlockEvent, VehicleLink, VehicleLinkChange,
 )
 from .entity_registry import (
@@ -211,6 +211,7 @@ __all__ = [
     "NavigationPlan",
     "NavigationResult",
     "NavigationRules",
+    "NavigationTarget",
     "NearGoal",
     "NearXZGoal",
     "PaintingSnapshot",
