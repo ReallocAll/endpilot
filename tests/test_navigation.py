@@ -337,7 +337,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.bot.close()
 
-    def set_position(self, x, z, *, y=101.62, teleport=False, on_ground=False):
+    def set_position(self, x, z, *, y=101.62, teleport=False, on_ground=False, reported_tick=0):
         packet = self.binding.MovePlayerPacket()
         packet.player_id = 1
         packet.pos = self.binding.Vec3(x=x, y=y, z=z)
@@ -347,7 +347,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         packet.on_ground = on_ground
         packet.reset_position = 2 if teleport else 0
         packet.teleport_data = None
-        packet.tick = 0
+        packet.tick = reported_tick
         self.movement._on_packet(self.stream.protocol.encode(packet))
 
     def correct_position(self, x, y, z, *, on_ground, tick, delta=(0.0, 0.0, 0.0)):
@@ -4249,6 +4249,408 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.stream.on_send = None
         tick = await self.movement._send_input(False, move_vector=(0., 0.))
         self.report_sprint_speed(tick, .10)
+
+    async def finish_walk_with_stock_sprint_stop(self):
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        self.set_position(.5, .5, on_ground=True)
+        await self.report_idle_walk_speed()
+        await self.bot.set_sprinting(True)
+
+        def reply():
+            frame = self.stream.sent[-1]
+            if flags.START_SPRINTING in frame.input_data:
+                self.queue_sprint_speed(frame.client_tick, .13, vanilla=True)
+
+        self.stream.on_send = reply
+        with self.time_navigation():
+            self.assertEqual(await self.bot.walk_forward(2), 2)
+        self.stream.on_send = None
+        self.assertIsNone(self.movement._active_done)
+        self.assertAlmostEqual(self.movement._movement_speed, .13)
+        return next(frame for frame in reversed(self.stream.sent) if flags.STOP_SPRINTING in frame.input_data)
+
+    async def test_ground_speed_reconciles_a_completed_actions_real_stop_without_a_walk_stamp(self):
+        stop = await self.finish_walk_with_stock_sprint_stop()
+        self.assertEqual((stop.move.x, stop.move.y), (0., 0.))
+        await self.bot.set_sprinting(False)
+        self.assertEqual(self.movement._tick - stop.client_tick, 3)
+        stamp = self.movement._observed_walk_speed_at
+        self.report_sprint_speed(stop.client_tick, .10)
+        self.assertAlmostEqual(self.movement._movement_speed, .10)
+        self.assertIsNone(self.movement._observed_sprint_speed_at)
+        self.assertEqual(self.movement._observed_walk_speed_at, stamp)
+
+    async def test_ground_speed_rejects_invalid_receipts_for_completed_stop(self):
+        for mode in ("old", "wrong tick", "new position", "external motion", "new pose", "teleport", "new boost", "modified"):
+            with self.subTest(mode=mode):
+                stop = await self.finish_walk_with_stock_sprint_stop()
+                tick = stop.client_tick
+                if mode == "old":
+                    await self.bot.set_sprinting(False)
+                    await self.movement._send_input(False)
+                    self.assertEqual(self.movement._tick - tick, 4)
+                elif mode == "wrong tick":
+                    tick -= 1
+                elif mode == "new position":
+                    self.set_position(stop.pos.x, stop.pos.z, y=stop.pos.y, on_ground=True)
+                elif mode == "external motion":
+                    self.observe_sprint_reset_external_motion()
+                elif mode == "new pose":
+                    self.observe_swimming(tick, False, crawling=True)
+                    self.observe_swimming(tick, False, crawling=False)
+                elif mode == "teleport":
+                    self.set_position(stop.pos.x, stop.pos.z, y=stop.pos.y, teleport=True, on_ground=True)
+                    await self.movement._send_input(False)
+                elif mode == "new boost":
+                    self.report_sprint_speed(tick + 1, .13, vanilla=True)
+                self.report_sprint_speed(tick, .10, vanilla=mode == "modified")
+                self.assertAlmostEqual(self.movement._movement_speed, .13)
+
+    async def test_ground_speed_late_stop_accepts_first_clear_crawl_metadata_as_speed_only(self):
+        self.observe_swimming(0, False)
+        self.assertIsNone(self.movement.state.crawling)
+        stop = await self.finish_walk_with_stock_sprint_stop()
+        await self.bot.set_sprinting(False)
+        before = self.movement._observed_walk_speed_at
+        self.observe_swimming(stop.client_tick, None, crawling=False)
+        self.report_sprint_speed(stop.client_tick, .10)
+        self.assertAlmostEqual(self.movement._movement_speed, .10)
+        self.assertEqual(self.movement._observed_walk_speed_at, before)
+
+    def observe_sprint_reset_external_motion(self):
+        b = self.binding
+        self.movement._on_packet(self.stream.protocol.encode(b.SetActorMotionPacket(
+            runtime_id=1, motion=b.Vec3(x=.08),
+        )))
+
+    async def prepare_inherited_sprint_stance(self, x=.5, y=101.62, z=.5, *, ground=True,
+                                               delta=(0., 0., 0.), correction="after"):
+        self.stream.on_send = None
+        while correction in ("paired", "wrong pair") and self.movement._tick < 4:
+            await self.movement._send_input(False)
+        self.report_sprint_speed(self.movement._tick, .13, vanilla=True)
+        paired_tick = max(1, self.movement._tick - 2)
+        self.set_position(x, z, y=y, on_ground=ground, teleport=True, reported_tick=paired_tick - 1)
+        if correction in ("paired", "wrong pair"):
+            self.correct_position(x, y, z, on_ground=ground,
+                                  tick=paired_tick + (correction == "wrong pair"), delta=delta)
+        teleport_ack = await self.movement._send_input(False)
+        if correction == "after":
+            self.correct_position(x, y, z, on_ground=ground, tick=teleport_ack, delta=delta)
+        self.stream.sent.clear()
+
+    async def test_navigation_leaves_inherited_speed_alone_when_already_stopped_at_goal(self):
+        self.prepare_sprint_route()
+        goal = FootGoal((0, 100, 0))
+        for budget, timeout, status in ((0, 15, "reached"), (20, 15, "reached"), (20, 0, "budget")):
+            with self.subTest(budget=budget, timeout=timeout):
+                await self.prepare_inherited_sprint_stance()
+                result = await self.bot.navigate(goal, ticks=budget, timeout=timeout)
+                self.assertEqual((result.status, result.frames), (status, 0))
+                if status == "reached":
+                    self.assertEqual(result.stand_position, goal.position)
+                self.assertEqual(self.stream.sent, [])
+                self.assertAlmostEqual(self.movement._movement_speed, .13)
+
+    async def test_navigation_resets_inherited_speed_when_recentering_in_the_goal_cell(self):
+        self.prepare_sprint_route()
+        await self.prepare_inherited_sprint_stance(x=.32)
+        flag = self.binding.PlayerAuthInputPacket.InputData.STOP_SPRINTING
+
+        def reply():
+            frame = self.stream.sent[-1]
+            if flag in frame.input_data:
+                self.queue_sprint_speed(frame.client_tick, .10)
+
+        self.stream.on_send = reply
+        with self.time_navigation():
+            result = await self.bot.navigate(FootGoal((0, 100, 0)), ticks=20)
+        self.assertEqual(result.status, "reached")
+        self.assertGreater(result.frames, 0)
+        self.assertEqual(list(self.stream.sent[0].input_data), [flag])
+        self.assertEqual(self.stream.sent[0].pos_delta.x, 0)
+
+    async def test_follow_defers_inherited_speed_reset_until_an_arrived_target_moves(self):
+        self.prepare_sprint_route()
+        await self.prepare_inherited_sprint_stance()
+        entity, runtime_id = self.spawn_navigation_actor(x=.5)
+        initial_plan, direction = asyncio.Event(), asyncio.Event()
+        flag = self.binding.PlayerAuthInputPacket.InputData.STOP_SPRINTING
+
+        def observe():
+            frame = self.stream.sent[-1]
+            if flag in frame.input_data:
+                self.queue_sprint_speed(frame.client_tick, .10)
+            if max(abs(frame.move.x), abs(frame.move.y)) > .01:
+                direction.set()
+
+        self.stream.on_send = observe
+        with self.time_navigation():
+            async with asyncio.TaskGroup() as tasks:
+                action = tasks.create_task(self.bot.navigate(
+                    EntityNearGoal(entity, .25), follow=True, on_plan=lambda _: initial_plan.set(),
+                ))
+                await asyncio.wait_for(initial_plan.wait(), 1)
+                self.assertEqual(self.stream.sent, [])
+                self.assertAlmostEqual(self.movement._movement_speed, .13)
+                self.move_villager(runtime_id, x=3.5)
+                await asyncio.wait_for(direction.wait(), 1)
+                self.assertEqual(list(self.stream.sent[0].input_data), [flag])
+                await self.bot.stop_moving()
+                self.assertEqual((await action).status, "stopped")
+        self.assert_released()
+
+    async def test_navigation_requests_one_stock_speed_reset_before_moving_from_a_teleport(self):
+        self.prepare_sprint_route()
+        self.movement._gap_jump_allowed = lambda: False
+        await self.prepare_inherited_sprint_stance(correction="paired")
+        self.assertIsNone(self.movement._ground_correction_tick)
+        flag = self.binding.PlayerAuthInputPacket.InputData.STOP_SPRINTING
+        stamped = self.movement._observed_walk_speed_at
+
+        def reply():
+            frame = self.stream.sent[-1]
+            if flag in frame.input_data:
+                self.queue_sprint_speed(frame.client_tick, .10)
+
+        self.stream.on_send = reply
+        with self.time_navigation():
+            result = await self.bot.navigate(FootGoal((3, 100, 0)), rules=NavigationRules(6, 2))
+        self.assertEqual((result.status, result.stand_position), ("reached", (3, 100, 0)))
+        stops = [frame for frame in self.stream.sent if flag in frame.input_data]
+        self.assertEqual(len(stops), 1)
+        self.assertIs(stops[0], self.stream.sent[0])
+        self.assertEqual(list(stops[0].input_data), [flag])
+        self.assertEqual((stops[0].move.x, stops[0].move.y), (0., 0.))
+        self.assertEqual((stops[0].pos_delta.x, stops[0].pos_delta.y, stops[0].pos_delta.z), (0., 0., 0.))
+        self.assertAlmostEqual(stops[0].pos.x, .5)
+        self.assertAlmostEqual(stops[0].pos.y, 101.62, places=5)
+        self.assertEqual(self.movement._observed_walk_speed_at, stamped)
+        self.assertGreater(result.frames, 0)
+        self.assert_released()
+
+    async def check_ground_speed_first_clear_crawl_metadata(self, *, before_reply):
+        self.prepare_sprint_route()
+        self.observe_swimming(0, False)
+        self.assertIsNone(self.movement.state.crawling)
+        await self.prepare_inherited_sprint_stance(correction="paired" if before_reply else "after")
+        stop = self.binding.PlayerAuthInputPacket.InputData.STOP_SPRINTING
+
+        def receive(tick):
+            if before_reply:
+                self.observe_swimming(tick, None, crawling=False)
+            self.report_sprint_speed(tick, .10)
+            if not before_reply:
+                self.observe_swimming(tick, None, crawling=False)
+
+        def reply():
+            frame = self.stream.sent[-1]
+            if stop in frame.input_data:
+                asyncio.get_running_loop().call_soon(receive, frame.client_tick)
+
+        self.stream.on_send = reply
+        goal = FootGoal((3, 100, 0))
+        with self.time_navigation():
+            result = await self.bot.navigate(goal, rules=NavigationRules(6, 2))
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertEqual(list(self.stream.sent[0].input_data), [stop])
+        self.assertIs(self.movement.state.crawling, False)
+        self.assertTrue(self.moving_input())
+
+    async def test_ground_speed_accepts_first_clear_crawl_metadata_before_reply(self):
+        await self.check_ground_speed_first_clear_crawl_metadata(before_reply=True)
+
+    async def test_ground_speed_accepts_first_clear_crawl_metadata_after_reply(self):
+        await self.check_ground_speed_first_clear_crawl_metadata(before_reply=False)
+
+    async def test_ground_speed_rejects_crawl_and_clear_before_first_transport(self):
+        self.prepare_sprint_route()
+        self.observe_swimming(0, False, crawling=False)
+        await self.prepare_inherited_sprint_stance()
+        send = self.stream.send
+        stop = self.binding.PlayerAuthInputPacket.InputData.STOP_SPRINTING
+        attempted_direction = False
+
+        async def gate(frame, *, _before_send=None):
+            nonlocal attempted_direction
+            if any((frame.move.x, frame.move.y)):
+                self.assertAlmostEqual(self.movement._movement_speed, .10)
+                attempted_direction = True
+                self.observe_swimming(frame.client_tick, None, crawling=True)
+                self.observe_swimming(frame.client_tick, None, crawling=False)
+            await send(frame, _before_send=_before_send)
+            if stop in frame.input_data:
+                self.queue_sprint_speed(frame.client_tick, .10)
+
+        with patch.object(self.stream, "send", gate):
+            result = await self.bot.navigate(FootGoal((3, 100, 0)), rules=NavigationRules(6, 2))
+        self.assertTrue(attempted_direction)
+        self.assertEqual((result.status, result.frames), ("unknown", 0))
+        self.assertEqual([list(p.input_data) for p in self.stream.sent], [[stop]])
+        self.assertFalse(self.movement._action_lock.locked())
+
+    async def test_navigation_resets_inherited_stock_speed_before_an_offset_tread_start(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.prepare_edge_terrain(diagonal=True)
+        for x in range(-1, 3):
+            for z in range(-1, 3):
+                for layer in (0, 1):
+                    self.set_block((x, 102, z), self.AIR, layer=layer)
+        support = (0, 100, 0)
+        slab = vanilla_block_state_from_properties(
+            "minecraft:stone_brick_slab", {"minecraft:vertical_half": "bottom"}, hashed=True,
+        ).runtime_id
+        self.set_block(support, slab)
+        await self.prepare_inherited_sprint_stance(1., 102.12, 1.)
+        goal = FootGoal(support)
+        rules = NavigationRules(2, 1)
+        stopped = self.binding.PlayerAuthInputPacket.InputData.STOP_SPRINTING
+
+        def reply():
+            frame = self.stream.sent[-1]
+            if stopped in frame.input_data:
+                self.queue_sprint_speed(frame.client_tick, .10)
+
+        self.stream.on_send = reply
+        with self.time_navigation():
+            result = await self.bot.navigate(goal, rules=rules)
+        self.assertEqual((result.status, result.stand_position), ("reached", support))
+        self.assertEqual(list(self.stream.sent[0].input_data), [stopped])
+        self.assertLess(self.moving_input()[0].pos.x, 1.)
+        self.assertLess(self.moving_input()[0].pos.z, 1.)
+        self.assertFalse(self.jump_input())
+        self.assertAlmostEqual(self.bot.movement_state.feet_position[1], 100.5, places=4)
+
+    async def test_navigation_does_not_move_without_its_stock_speed_reset(self):
+        self.prepare_sprint_route()
+        flag = self.binding.PlayerAuthInputPacket.InputData.STOP_SPRINTING
+        for mode in ("no reply", "wrong tick", "before completion", "modified", "after reply motion",
+                     "after reply position", "after reply boost", "after reply lost support"):
+            with self.subTest(mode=mode):
+                self.set_block((0, 99, 0), self.STONE)
+                await self.prepare_inherited_sprint_stance()
+                send = self.stream.send
+
+                async def gate(frame, *, _before_send=None):
+                    await send(frame, _before_send=_before_send)
+                    if flag in frame.input_data:
+                        tick = frame.client_tick
+                        if mode == "before completion":
+                            self.report_sprint_speed(tick, .10)
+                        elif mode == "wrong tick":
+                            self.queue_sprint_speed(tick + 1, .10)
+                        elif mode == "modified":
+                            self.queue_sprint_speed(tick, .10, vanilla=True)
+                        elif mode.startswith("after reply"):
+                            self.queue_sprint_speed(tick, .10)
+
+                def change_after_reply(_):
+                    if mode == "after reply motion":
+                        self.observe_sprint_reset_external_motion()
+                    elif mode == "after reply position":
+                        self.set_position(.52, .5, on_ground=True)
+                    elif mode == "after reply boost":
+                        self.report_sprint_speed(self.stream.sent[0].client_tick, .13, vanilla=True)
+                    elif mode == "after reply lost support":
+                        self.set_block((0, 99, 0), self.AIR)
+
+                with self.time_navigation(), patch.object(self.stream, "send", gate):
+                    result = await self.bot.navigate(FootGoal((3, 100, 0)), rules=NavigationRules(6, 2),
+                                                     on_plan=change_after_reply)
+                self.assertEqual((result.status, result.frames), ("unknown", 0))
+                self.assertEqual([list(p.input_data) for p in self.stream.sent], [[flag]])
+                self.assertFalse(self.movement._action_lock.locked())
+
+    async def test_navigation_requires_real_still_known_footing_for_a_stock_speed_reset(self):
+        self.prepare_sprint_route()
+        goal = FootGoal((3, 100, 0))
+        for mode in ("airborne", "sliding", "teleport alone", "paired sliding", "wrong pair",
+                     "unreported movement", "unknown layer", "unknown headroom"):
+            with self.subTest(mode=mode):
+                await self.prepare_inherited_sprint_stance(
+                    ground=mode != "airborne", delta=(.03, 0., 0.) if "sliding" in mode else (0., 0., 0.),
+                    correction={"teleport alone": None, "paired sliding": "paired", "wrong pair": "wrong pair"}.get(mode, "after"),
+                )
+                if mode == "unreported movement":
+                    await self.movement._send_input(True)
+                    await self.movement._send_input(False, backward=True)
+                    await self.movement._send_input(False)
+                    self.assertEqual(self.movement.position, self.movement._input_position)
+                    self.assertEqual(self.movement._velocity, (0., 0., 0.))
+                    self.stream.sent.clear()
+                if mode == "unknown layer":
+                    self.blocks._updates.pop((0, 99, 0, 1))
+                if mode == "unknown headroom":
+                    self.blocks._updates.pop((0, 101, 0, 0))
+                result = await self.bot.navigate(goal, rules=NavigationRules(6, 2))
+                self.assertEqual((result.status, result.frames), ("unknown", 0))
+                self.assertEqual(self.stream.sent, [])
+                self.set_block((0, 99, 0), self.AIR, layer=1)
+                self.set_block((0, 101, 0), self.AIR)
+
+    async def test_navigation_leaves_a_nonstock_speed_untouched_at_a_teleport_stance(self):
+        self.prepare_sprint_route()
+        stopped = self.binding.PlayerAuthInputPacket.InputData.STOP_SPRINTING
+        for actual_speed in (.13, .19):
+            with self.subTest(actual_speed=actual_speed):
+                await self.prepare_inherited_sprint_stance()
+                self.report_sprint_speed(self.movement._tick, actual_speed)
+                with self.time_navigation():
+                    await self.bot.navigate(FootGoal((3, 100, 0)), rules=NavigationRules(6, 2))
+                self.assertAlmostEqual(self.movement._movement_speed, actual_speed)
+                self.assertFalse(any(stopped in frame.input_data for frame in self.stream.sent))
+
+    async def test_navigation_counts_the_speed_reset_in_its_frame_budget(self):
+        self.prepare_sprint_route()
+        flag = self.binding.PlayerAuthInputPacket.InputData.STOP_SPRINTING
+        goal = FootGoal((3, 100, 0))
+        for budget in (0, 1):
+            with self.subTest(budget=budget):
+                await self.prepare_inherited_sprint_stance()
+
+                def reply():
+                    frame = self.stream.sent[-1]
+                    if flag in frame.input_data:
+                        self.queue_sprint_speed(frame.client_tick, .10)
+
+                self.stream.on_send = reply
+                with self.time_navigation():
+                    result = await self.bot.navigate(goal, rules=NavigationRules(6, 2), ticks=budget)
+                self.assertEqual(result.frames, 0)
+                self.assertEqual([list(p.input_data) for p in self.stream.sent], [[flag]] if budget else [])
+                self.assertNotEqual(result.status, "reached")
+
+    async def test_navigation_releases_its_speed_request_on_stop_and_cancellation(self):
+        self.prepare_sprint_route()
+        flag = self.binding.PlayerAuthInputPacket.InputData.STOP_SPRINTING
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                await self.prepare_inherited_sprint_stance()
+                sent = asyncio.Event()
+
+                def observe():
+                    if flag in self.stream.sent[-1].input_data:
+                        sent.set()
+
+                self.stream.on_send = observe
+                task = asyncio.create_task(self.bot.navigate(FootGoal((3, 100, 0)), rules=NavigationRules(6, 2)))
+                try:
+                    await asyncio.wait_for(sent.wait(), 1)
+                    if cancel:
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    else:
+                        await self.bot.stop_moving()
+                        self.assertEqual((await task).status, "stopped")
+                finally:
+                    if not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                self.assertEqual([list(p.input_data) for p in self.stream.sent], [[flag]])
+                self.assertFalse(self.movement._action_lock.locked())
+                self.assertIsNone(self.movement._navigation_ground_speed)
 
     async def test_ground_speed_rejects_a_stale_walk_report_before_direction_or_jump(self):
         for gap in (False, True):

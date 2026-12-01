@@ -914,6 +914,18 @@ class _FollowTargetLost(Exception):
     pass
 
 
+class _NavigationGroundSpeedLost(Exception):
+    pass
+
+
+@dataclass(slots=True)
+class _NavigationGroundSpeed:
+    blocks: "Blocks"
+    stance: tuple
+    tick: int
+    confirmed: bool = False
+
+
 @dataclass(frozen=True, slots=True)
 class _StandingNearState(_GoalState):
     clearance: Callable[[Point, Point], bool | None] = field(kw_only=True)
@@ -1085,6 +1097,11 @@ class Movement:
         self._observed_sprint_speed_at = None
         self._observed_walk_speed_at = None
         self._ground_speed_inputs = deque(maxlen=3)
+        self._ground_stop_input = None
+        self._ground_speed_moved_sequence = None
+        self._teleport_speed_anchor = None
+        self._teleport_speed_rest = None
+        self._navigation_ground_speed: _NavigationGroundSpeed | None = None
         self._sprint_reset_walk_tick = None
         self._rotation = (0.0, 0.0)  # pitch, yaw in degrees
         self._last_submitted_rotation: tuple[float, float] | None = None
@@ -1436,8 +1453,9 @@ class Movement:
         return (position_sequence is None and sneaking is False and crawling is None and swimming is False
                 and current == (ride_epoch, revision, False, False, False, None))
 
-    def _ground_speed_pose_matches(self, submitted, current) -> bool:
-        return (submitted is not None and current is not None and submitted[:3] == current[:3]
+    def _ground_speed_pose_matches(self, submitted, current, *, same_action=True) -> bool:
+        return (submitted is not None and current is not None
+                and (not same_action or submitted[0] is current[0]) and submitted[1:3] == current[1:3]
                 and self._ground_speed_stance_matches(submitted[3], current[3]))
 
     def _ground_speed_input_current(self, frame) -> bool:
@@ -1472,9 +1490,30 @@ class Movement:
             return
         submitted = next((frame for frame in self._ground_speed_inputs
                           if frame[0] == tick and self._ground_speed_input_current(frame)), None)
+        stop = self._ground_stop_input
+        request = self._navigation_ground_speed
+        requested = walking and request is not None and tick == request.tick
+        if requested and (stop is None or submitted is not stop[0] or not self._navigation_speed_stance_current(request)):
+            return
+        late_stop = False
         if walk_speed and self._observed_sprint_speed_at is not None:
             released = submitted is not None and (submitted[3] or (submitted[2] and tick == self._sprint_reset_walk_tick))
-            if not walking or not released or tick <= self._movement_speed_tick:
+            if not walking or tick <= self._movement_speed_tick:
+                return
+            if not released and stop is not None:
+                frame, sequence, sprint = stop
+                owner = frame[1][0]
+                pose = self._ground_speed_pose()
+                # A completed action may receive its final speed reply after releasing the lock.
+                late_stop = (owner is not None and owner.is_set() and owner is not self._active_done
+                             and frame[0] == tick and 0 < self._tick - tick <= self._ground_speed_inputs.maxlen
+                             and any(item is frame for item in self._ground_speed_inputs)
+                             and self._observed_ground is True and self._teleport_pending is None
+                             and not (self._sprinting or self._jump_was_pressed)
+                             and self._ground_speed_pose_matches(frame[1], pose, same_action=False)
+                             and self._position_sequence == sequence and self._input_position == frame[4]
+                             and sprint is self._observed_sprint_speed_at)
+            if not (released or late_stop):
                 return
 
         self._movement_speed = speed
@@ -1483,8 +1522,13 @@ class Movement:
         self._observed_sprint_speed_at = None
         stamp = tick, self._pose_generation
         if walking:
-            if submitted is not None and submitted[5]:
-                # Clearing a sprint modifier in the air does not acknowledge a ground step.
+            if late_stop or (submitted is not None and submitted[5]):
+                # A release from the air or a finished action establishes speed alone.
+                return
+            if requested:
+                request.confirmed = True
+                if self._navigation_wake is not None:
+                    self._navigation_wake.set()
                 return
             previous = self._observed_walk_speed_at
             if previous is None or previous[1] != stamp[1] or tick > previous[0]:
@@ -1582,6 +1626,7 @@ class Movement:
                     self._last_submitted_rotation = None
                     self._sending_rotation = None
                 self._teleport_pending = self._tick
+                self._teleport_speed_anchor = int(packet.tick) + 1, self._position_sequence + 1
                 self._swim_epoch += 1
                 self._swim_submitted = None
                 self._water_swim_tick = None
@@ -1614,6 +1659,15 @@ class Movement:
             self._correction_count += 1
             tick = int(packet.tick)
             if tick <= self._last_correction_tick or tick >= self._tick:
+                # Stock can pair a teleport with a grounded rest report for the preceding tick.
+                # It confirms rest at the new anchor without making that tick a movement correction.
+                if (self._teleport_pending is not None and self._teleport_speed_anchor == (tick, self._position_sequence)
+                        and self._observed_ground is True and packet.on_ground
+                        and self.position == (packet.pos.x, packet.pos.y, packet.pos.z)
+                        and not any((packet.pos_delta.x, packet.pos_delta.y, packet.pos_delta.z))):
+                    pose = self._ground_speed_pose()
+                    if pose is not None:
+                        self._teleport_speed_rest = self._position_sequence, pose
                 return
             own_exit_pose = self._boat_input is None or tick >= self._boat_input.correction_tick
             if not own_exit_pose:
@@ -2065,7 +2119,8 @@ class Movement:
                           descent_blocks: "Blocks | None" = None, descent_footing: _PredictedDescent | None = None,
                           collision_motion: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
                           ordinary_step: PlayerSimulationState | None = None, hold_position: bool = False,
-                          idle_fall: bool = False, tread_fall: bool = False, ice_cruise: bool = False):
+                          idle_fall: bool = False, tread_fall: bool = False, ice_cruise: bool = False,
+                          request_sprint_stop: bool = False):
         """Submit one predicted frame; only a later server observation proves acceptance."""
         self._require_input()
         sneaking, sprint_key, release_sprint = self._sneaking, self._sprint_key, self._sprint_release_pending
@@ -2325,7 +2380,7 @@ class Movement:
             flags.append(b.PlayerAuthInputPacket.InputData.SPRINTING)
         if sprint_key and boat is None:
             flags.append(b.PlayerAuthInputPacket.InputData.SPRINT_DOWN)
-        if sprint_changed or (release_sprint and not sprinting):
+        if sprint_changed or ((release_sprint or request_sprint_stop) and not sprinting):
             flags.append(
                 b.PlayerAuthInputPacket.InputData.START_SPRINTING
                 if sprinting else b.PlayerAuthInputPacket.InputData.STOP_SPRINTING
@@ -2413,6 +2468,13 @@ class Movement:
             before_send()
         if validate_step is not None:
             validate_step(origin, next_pos)
+        speed_request = self._navigation_ground_speed
+        moves = bool(movement.x or movement.y or jump_down or next_pos != origin)
+        leaves_speed_stance = speed_request is not None and moves
+        position_sequence = self._position_sequence
+
+        if leaves_speed_stance and not self._navigation_speed_walk_current(speed_request):
+            raise _NavigationGroundSpeedLost
         blocks = self._predicted_jump_blocks
         stationary = move_vector in (None, (0.0, 0.0)) and not (forward or backward or strafe)
         track_launch = (track_stationary_jump and bool(self._predicted_landing_observers) and blocks is not None
@@ -2470,8 +2532,12 @@ class Movement:
         )
         speed_pose = self._ground_speed_pose(airborne_stop=airborne_stop)
         speed_input = None
+        ground_stop = None
         if speed_pose is not None and stop_sprint:
+            moving = bool(movement.x or movement.y or jump_down)
             speed_input = (tick, speed_pose, False, True, next_pos, airborne_stop)
+            if not moving and not airborne_stop and self._observed_ground is True and teleport_pending is None:
+                ground_stop = speed_input, self._position_sequence, self._observed_sprint_speed_at
         elif (speed_pose is not None and boat is None and flight is None and not sneaking and not jump_down
               and jump_floor is None and self._horse_input is None and supplied is None
               and not glide_press and swim_change is not True):
@@ -2489,9 +2555,15 @@ class Movement:
         track_tread_fall = tread_fall or (tread_release is not None and ordinary_step is not None)
         transport_started = False
         try:
-            if track_controls or on_transport_send is not None or track_tread_fall:
+            if moves and not leaves_speed_stance:
+                self._ground_speed_moved_sequence = position_sequence
+            if track_controls or on_transport_send is not None or track_tread_fall or leaves_speed_stance:
                 def mark_input_submission():
                     nonlocal may_have_sent, transport_started
+                    if leaves_speed_stance:
+                        if not self._navigation_speed_walk_current(speed_request):
+                            raise _NavigationGroundSpeedLost
+                        self._ground_speed_moved_sequence = position_sequence
                     may_have_sent = track_controls
                     transport_started = True
                     if on_transport_send is not None:
@@ -2505,6 +2577,10 @@ class Movement:
             # An asynchronous transport may suspend before enqueueing the frame.
             if speed_input is not None and self._ground_speed_input_current(speed_input):
                 self._ground_speed_inputs.append(speed_input)
+                if ground_stop is not None:
+                    self._ground_stop_input = ground_stop
+            if leaves_speed_stance and speed_request is self._navigation_ground_speed:
+                self._navigation_ground_speed = None
             if generation == self._pose_generation and self._teleport_pending == teleport_pending:
                 self._last_submitted_rotation = rotation
                 if look is not None:
@@ -4557,6 +4633,95 @@ class Movement:
         return (self._standard_motion(blocks, owns_sneak=owns_sneak)
                 and not (self._sprint_key or self._sprinting or self._swimming or self._incompatible_pose()))
 
+    def _navigation_speed_stance(self, blocks):
+        grounding = self._server_grounding
+        eye = self._input_position
+        flags = self.packets.protocol.binding.ActorFlags
+        if (blocks._protocol != 2225 or blocks._player_game_type != "SURVIVAL"
+                or self._input_source is not None or eye is None or eye != self.position
+                or self._observed_ground is not True or self._teleport_pending is not None
+                or self._pending_landing is not None or self._fall_velocity is not None
+                or self._unconfirmed_ground_release_tick is not None
+                or self._jump_floor_y is not None or self._jump_was_pressed or any(self._sprint_jump_extra)
+                or self._position_sequence == self._external_motion_position_sequence
+                or self._position_sequence == self._ground_speed_moved_sequence
+                or self._sprint_key or self._sprinting or self._swimming or self._incompatible_pose()
+                or self._sneaking or self._gliding_or_crawling()
+                or self._actor_flag(flags.SNEAKING) or self._actor_flag(flags.USINGITEM)
+                or self._held_controls or self._move_target is not None or any(self._manual_vector or ())):
+            return None
+        pose = self._ground_speed_pose()
+        if pose is None or not all(map(math.isfinite, eye)):
+            return None
+        rest = (0., 0., 0.)
+        if grounding is not None and grounding[2] is self.position and grounding[:2] == (self._ground_correction_tick, True):
+            vx, vy, vz = grounding[3]
+            if vx or vz or (vy and not math.isclose(vy, -0.0784, abs_tol=1e-6)):
+                return None
+            if self._velocity not in (grounding[3], rest):
+                return None
+        else:
+            teleport_rest = self._teleport_speed_rest
+            if (teleport_rest is None or teleport_rest[0] != self._position_sequence or self._velocity != rest
+                    or not self._ground_speed_pose_matches(teleport_rest[1], pose, same_action=False)):
+                return None
+        feet = (eye[0], eye[1] - 1.62, eye[2])
+        if blocks._level_walk_clearance(feet, feet) is not True:
+            return None
+        return blocks.dimension_id, pose, self._position_sequence, eye
+
+    def _navigation_speed_stance_current(self, request: _NavigationGroundSpeed) -> bool:
+        current = self._navigation_speed_stance(request.blocks)
+        return (current is not None and current[0] == request.stance[0] and current[2:] == request.stance[2:]
+                and self._ground_speed_pose_matches(request.stance[1], current[1]))
+
+    def _navigation_speed_walk_current(self, request: _NavigationGroundSpeed) -> bool:
+        return (request.confirmed and self._movement_speed_tick == request.tick
+                and self._observed_sprint_speed_at is None and math.isclose(self._movement_speed, .10, abs_tol=1e-6)
+                and self._navigation_speed_stance_current(request))
+
+    async def _request_navigation_ground_speed(self, blocks, stance, deadline, *, current):
+        loop = asyncio.get_running_loop()
+        if deadline is not None and loop.time() >= deadline:
+            return "budget"
+        previous_wake = self._navigation_wake
+        wake = previous_wake or asyncio.Event()
+        request = self._navigation_ground_speed = _NavigationGroundSpeed(blocks, stance, self._tick)
+
+        def check():
+            if not current() or not self._navigation_speed_stance_current(request):
+                raise _NavigationGroundSpeedLost
+
+        with ExitStack() as observers:
+            self._navigation_wake = wake
+            observers.callback(setattr, self, "_navigation_wake", previous_wake)
+            if previous_wake is None:
+                observers.callback(self.packets.subscribe_raw(lambda _: wake.set()))
+                observers.callback(self.packets.subscribe_reader_end(wake.set))
+            limit = loop.time() + _SPRINT_RESET_TIMEOUT
+            if deadline is not None:
+                limit = min(limit, deadline)
+            timeout = asyncio.timeout_at(limit)
+            try:
+                async with timeout:
+                    check()
+                    await self._send_input(False, hold_position=True, request_sprint_stop=True,
+                                           before_send=check, on_transport_send=lambda _: check())
+                    while True:
+                        wake.clear()
+                        check()
+                        if self._navigation_speed_walk_current(request):
+                            return None
+                        await wake.wait()
+            except _NavigationGroundSpeedLost:
+                if self._server_disconnected:
+                    raise ConnectionError("server disconnected during movement")
+                return "stopped" if self._stop_requested else "unknown"
+            except TimeoutError:
+                if not timeout.expired():
+                    raise
+                return "budget" if deadline is not None and loop.time() >= deadline else "unknown"
+
     def _flat_cruise_motion(self, blocks, level: int) -> bool:
         if self._standard_ground_motion(blocks):
             return True
@@ -4945,11 +5110,29 @@ class Movement:
 
                     cleanup.callback(self.packets.subscribe_raw(wake_navigation))
                     cleanup.callback(self.packets.subscribe_reader_end(wake_navigation))
+                def speed_start_current():
+                    return (not (self._stop_requested or self._server_disconnected or self._changing_dimension or self._closing)
+                            and blocks.dimension_id == dimension and self._dimension_epoch == epoch
+                            and (not follow or instances[goal.entity_id] is not None))
+
                 while True:
                     start = self._foot_cell(self._input_position)
-                    graph = self._navigation_graph(blocks, start, rules, legacy=legacy, ordinary_land=near_anchor is None)
+                    inherited_speed = not legacy and near_anchor is None and self._observed_sprint_speed_at is not None
                     with blocks._track_missing_sections() if local_windows and ticks else nullcontext(()) as missing:
+                        graph = self._navigation_graph(blocks, start, rules, legacy=legacy, ordinary_land=near_anchor is None)
                         start_status = self._navigation_start_status(graph, start)
+                        # Fractional starts can need the calibrated walking model even to check their footing.
+                        stance = (self._navigation_speed_stance(blocks)
+                                  if inherited_speed and ticks and start_status is not None else None)
+                    if stance is not None:
+                        if (status := await self._request_navigation_ground_speed(
+                            blocks, stance, deadline, current=speed_start_current,
+                        )) is not None:
+                            return NavigationResult(status, 0)
+                        ticks -= 1
+                        continue
+                    if inherited_speed and start_status == "unreachable":
+                        start_status = "unknown"
                     if start_status is None:
                         break
                     if start_status != "unknown" or not missing:
@@ -4987,11 +5170,12 @@ class Movement:
                     blocks, goal, rules, ticks, start, dimension, epoch, deadline, legacy,
                     instances=instances, preferred_goal=preferred_goal, on_plan=on_plan, emit_event=emit_event,
                     near_anchor=near_anchor, near_clearance=near_clearance, follow_wake=wake,
-                    graph=graph, local_windows=local_windows,
+                    graph=graph, local_windows=local_windows, speed_start_current=speed_start_current,
                     edit_resources=edit_resources, apply_edit=apply_edit,
                     click_passage=click_passage, passage_permission=passage_permission,
                 )
             finally:
+                self._navigation_ground_speed = None
                 self._navigation_wake = None
                 self._active_done = None
                 done.set()
@@ -5006,7 +5190,8 @@ class Movement:
                              instances, preferred_goal=None, on_plan: Callable[[NavigationPlan], None] | None = None,
                              emit_event: Callable[[NavigationEvent], None] | None = None,
                              near_anchor=None, near_clearance=None, follow_wake: asyncio.Event | None = None,
-                             graph, local_windows=False, edit_resources=None, apply_edit=None, click_passage=None,
+                             graph, speed_start_current, local_windows=False, edit_resources=None, apply_edit=None,
+                             click_passage=None,
                              passage_permission=None):
         calibrated = graph.allow_gap
         inherited_sprint = self._observed_sprint_speed_at is not None
@@ -6065,6 +6250,9 @@ class Movement:
                 return abandon("unknown", "dimension_changed")
             if self._stop_requested:
                 return outcome("stopped")
+            if (self._navigation_ground_speed is not None
+                    and not self._navigation_speed_walk_current(self._navigation_ground_speed)):
+                return abandon("unknown", "position_changed")
             if self._unconfirmed_ground_release_tick is not None:
                 status = "budget" if remaining <= 0 or (check_deadline and expired()) else "unknown"
                 return abandon(status, "input_release_unconfirmed")
@@ -11320,6 +11508,26 @@ class Movement:
                             stance, edge_pose = graph.walk_stance(current), False
                         status = stance_failure(stance, target)
                         settled = horizontal_speed() < _REST_SPEED if edge_pose else reached_cell(current, x, z)
+                        if (inherited_sprint and ordinary_land and not legacy and route is None and remaining > 0
+                                and self._observed_sprint_speed_at is not None
+                                and (speed_stance := self._navigation_speed_stance(blocks)) is not None):
+                            at_goal = graph.check_goal(
+                                current_goal, current, eye=(x, y, z), visibility_standing=visibility_standing,
+                                edge_pose=edge_pose,
+                            )[0]
+                            if at_goal is False or (at_goal is True and not settled):
+                                reset = await self._request_navigation_ground_speed(
+                                    blocks, speed_stance, deadline, current=speed_start_current,
+                                )
+                                if reset is not None:
+                                    return outcome(reset)
+                                remaining -= 1
+                                origin = graph.origin
+                                graph = self._navigation_graph(blocks, start, rules, ordinary_land=ordinary_land)
+                                graph.origin = origin
+                                calibrated = graph.allow_gap
+                                inherited_sprint = False
+                                continue
                         if budget_arrival and (status is not None or not (self._observed_ground is True or descent_walk)
                                                or not dry_cruise_stance(current)
                                                or not self._standard_ground_motion(blocks)):
@@ -11655,7 +11863,7 @@ class Movement:
                             if (inherited_sprint and self._observed_sprint_speed_at is not None
                                     and (len(plan.nodes) > 1 or start_eye is None or plan.status == "partial")):
                                 return abandon("unknown", "edge_unavailable")
-                            inherited_sprint = False
+                            inherited_sprint &= self._observed_sprint_speed_at is not None
                             if not legacy and remaining < 0:
                                 return outcome("budget")
                             if (rolling and self._ground_correction_tick == self._tick - 1
@@ -12359,6 +12567,8 @@ class Movement:
                 return stop.result
             except _FollowTargetLost:
                 return abandon("unknown", "goal_unmatched")
+            except _NavigationGroundSpeedLost:
+                return abandon("unknown", "position_changed")
             except _VisibilityBudgetExhausted as error:
                 if pending_error is error:
                     raise
