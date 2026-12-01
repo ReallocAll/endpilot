@@ -50,18 +50,11 @@ UTILITY_LAYOUTS = (
 )
 
 
-class RangePacketStream(PacketStream):
-    async def send(self, packet, *, _before_send=None):
-        if _before_send is not None:
-            _before_send()
-        await super().send(packet)
-
-
 class RangeTransferTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.bot = Bot("RangeTransfer", protocol=2225)
         self.b = self.bot.protocol.binding
-        self.stream = RangePacketStream(self.bot.protocol)
+        self.stream = PacketStream(self.bot.protocol)
         self.stream.close = AsyncMock()
         self.stream.subscribe_reader_end = lambda callback: lambda: None
         session = JoinSession(self.stream, self.bot.identity, "127.0.0.1")

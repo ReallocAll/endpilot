@@ -12,7 +12,8 @@ from endpilot.entities import Entities, EntityMovement, EntitySpawn, EntityState
 from endpilot.inventory import Inventory
 from endpilot.movement import Movement
 from endpilot.protocol import Protocol, RawPacket, write_batch
-from test_scheduled_input import ManualClock, ScheduledInputTests, Wire
+
+import test_scheduled_input
 
 
 def _movement_at(packets, position):
@@ -326,7 +327,7 @@ class EntityTests(unittest.IsolatedAsyncioTestCase):
     def item_drop_stream(self):
         protocol = Protocol(2225)
         b = protocol.binding
-        wire = Wire(protocol)
+        wire = test_scheduled_input.Wire(protocol)
         packets = PacketConnection(wire, protocol, b.NetworkSettingsPacket(
             compression_algorithm=b.PacketCompressionAlgorithm.NONE,
         ))
@@ -553,8 +554,8 @@ class EntityTests(unittest.IsolatedAsyncioTestCase):
 
 class EntityWorldInteractionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.enterContext(ManualClock().patch_scheduler())
-        self.input = ScheduledInputTests()
+        self.enterContext(test_scheduled_input.ManualClock().patch_scheduler())
+        self.input = test_scheduled_input.ScheduledInputTests()
 
     async def join(self):
         bot = Bot("WorldInteractor", protocol=2225)
@@ -639,7 +640,7 @@ class ItemPickupTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.protocol = Protocol(2225)
         self.b = b = self.protocol.binding
-        self.wire = Wire(self.protocol)
+        self.wire = test_scheduled_input.Wire(self.protocol)
         self.packets = PacketConnection(self.wire, self.protocol, b.NetworkSettingsPacket(
             compression_algorithm=b.PacketCompressionAlgorithm.NONE,
         ))

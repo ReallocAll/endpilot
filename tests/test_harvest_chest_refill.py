@@ -13,9 +13,9 @@ from endpilot.harvest import (
 from endpilot.inventory import _InventoryMoveNotSubmitted
 from endpilot.login import JoinSession
 
+from test_blocks import PacketStream
 from test_container_take import item
 from test_harvest import DIAMOND_ORE, DIRT, enchantment_data
-from test_range_transfer import RangePacketStream
 from test_subchunks import solid_sub_chunk
 
 
@@ -32,7 +32,7 @@ class HarvestChestRefillTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.bot = Bot("RefillTest", protocol=2225)
         self.b = self.bot.protocol.binding
-        self.stream = RangePacketStream(self.bot.protocol)
+        self.stream = PacketStream(self.bot.protocol)
         self.stream.subscribe_raw = lambda callback: PacketConnection._subscribe(self.stream.observers, callback)
         self.stream.close = AsyncMock()
         session = JoinSession(self.stream, self.bot.identity, "127.0.0.1")

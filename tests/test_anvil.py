@@ -41,18 +41,11 @@ def stack_response(b, request, *rows, result="SUCCESS"):
     )
 
 
-class AnvilPacketStream(PacketStream):
-    async def send(self, packet, *, _before_send=None):
-        if _before_send is not None:
-            _before_send()
-        await super().send(packet)
-
-
 class AnvilTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.bot = Bot("AnvilTest", protocol=2225)
         self.b = self.bot.protocol.binding
-        self.wire = AnvilPacketStream(self.bot.protocol)
+        self.wire = PacketStream(self.bot.protocol)
         inventory = self.bot._inventory = Inventory(self.wire, 1)
         containers = self.bot._containers = Containers(self.wire, None, inventory)
         self.bot._creative = CreativeInventory(self.wire, inventory, containers, 9, {}, (
