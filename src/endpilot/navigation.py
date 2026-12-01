@@ -1,5 +1,6 @@
 """Immutable goals and bounded planning over observed standing positions."""
 
+from collections import Counter
 from collections.abc import Callable, Generator, Iterable
 from contextlib import nullcontext
 from copy import copy
@@ -24,12 +25,10 @@ from .block_raycast import (
 )
 from .blocks import (
     FACE_OFFSETS, BlockObservation, Blocks, BlockState, BlockStateObservation, _RoofedWaterShore, _WadingShore,
-    _is_falling_block,
     _ORDINARY_MINING_REACH,
-    vanilla_block_state_from_properties,
 )
 from .entity_cursor import Box
-from .passages import _passage_hit, _read_passage
+from .passages import _direct_passage_target, _passage_hit, _read_passage
 
 
 Cell = tuple[int, int, int]
@@ -100,6 +99,51 @@ def _block_name(name: str) -> str:
     if re.fullmatch(r"[a-z0-9_.-]+:[a-z0-9_./-]+", qualified) is None:
         raise ValueError("expected a valid block name")
     return qualified
+
+
+def _navigation_dimension_id(dimension: int | str) -> int:
+    if isinstance(dimension, str):
+        dimensions = {"minecraft:overworld": 0, "minecraft:nether": 1, "minecraft:the_nether": 1,
+                      "minecraft:the_end": 2}
+        name = dimension if ":" in dimension else f"minecraft:{dimension}"
+        if name in dimensions:
+            return dimensions[name]
+        raise ValueError("expected a known dimension name or a dimension ID")
+    if type(dimension) is not int:
+        raise TypeError("expected a dimension name or an integer dimension ID")
+    if dimension < 0:
+        raise ValueError("dimension ID must be nonnegative")
+    return dimension
+
+
+def _permission_cell(position) -> Cell:
+    cell = _cell(position)
+    if any(type(value) is not int for value in cell):
+        raise ValueError("expected three integer block coordinates")
+    return cell
+
+
+@dataclass(frozen=True, slots=True)
+class BlockRef:
+    """Persistent block coordinates in a named or numeric world dimension.
+
+    The stored dimension is the numeric ID. Identify a wooden door by its
+    lower half and a fence gate by its own cell.
+    """
+
+    dimension: int | str
+    pos: Cell
+
+    def __post_init__(self):
+        object.__setattr__(self, "dimension", _navigation_dimension_id(self.dimension))
+        object.__setattr__(self, "pos", _permission_cell(self.pos))
+
+
+type _PermissionBlock = Cell | BlockRef
+
+
+def _permission_block(position) -> _PermissionBlock:
+    return position if isinstance(position, BlockRef) else _permission_cell(position)
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,9 +344,12 @@ class NavigationCosts:
             object.__setattr__(self, name, value)
 
 
+_DEFAULT_SUPPORT_BLOCKS = ("minecraft:dirt", "minecraft:cobblestone")
+
+
 @dataclass(frozen=True, slots=True)
 class NavigationRules:
-    """Search bounds and budgets with optional water crossings and block edits.
+    """Search bounds, action permissions, and optional edit limits.
 
     Goal navigation can advance its horizontal search window after confirmed progress.
     The vertical bounds remain relative to the initial feet height.
@@ -311,9 +358,13 @@ class NavigationRules:
     Swimming supports calibrated orthogonal crossings with supported banks,
     including gradual submerged approaches to a dry rise.
     An observed route without edits takes priority over an edited route.
-    Digging requires an allowed block name, usable mining equipment, and
-    observed clearance from adjacent fluid and falling blocks directly above.
-    Placement requires an available, stable full-cube support with a known state.
+    None edit limits impose no caller cap. A zero limit or an empty digging
+    allowlist disables the corresponding action. Protected block positions
+    cannot be dug. Default support materials are dirt and cobblestone. Use
+    None to select any verified support material from actual inventory.
+    Doors are opened only when explicitly permitted. Exclusions also block
+    pressure-plate activation. Unqualified coordinates bind to the starting
+    dimension of the navigation action.
     Sprinting is an execution option for verified straight dry ground in Survival.
     Parkour also requires sprint permission. It can cross a calibrated straight
     gap or connect two level jumps across observed, supported platforms.
@@ -323,15 +374,18 @@ class NavigationRules:
     vertical_radius: int = 4
     max_expansions: int = 16384
     costs: NavigationCosts = NavigationCosts()
-    allow_swimming: bool = False
-    max_digs: int = 0
-    max_placements: int = 0
-    dig_blocks: tuple[str, ...] = ()
-    support_block: str = "minecraft:stone"
-    allow_sprinting: bool = False
-    open_passages: tuple[Cell, ...] = ()
-    pressure_passages: tuple[tuple[Cell, Cell], ...] = ()
-    allow_parkour: bool = False
+    allow_swimming: bool = True
+    max_digs: int | None = None
+    max_placements: int | None = None
+    dig_blocks: tuple[str, ...] | None = None
+    support_block: str | tuple[Literal["minecraft:dirt"], Literal["minecraft:cobblestone"]] | None = _DEFAULT_SUPPORT_BLOCKS
+    allow_sprinting: bool = True
+    open_passages: tuple[_PermissionBlock, ...] = ()
+    pressure_passages: tuple[tuple[_PermissionBlock, _PermissionBlock], ...] = ()
+    allow_parkour: bool = True
+    allow_open_doors: bool = False
+    excluded_passages: tuple[_PermissionBlock, ...] = ()
+    protected_digs: tuple[_PermissionBlock, ...] = ()
 
     def __post_init__(self):
         for name in ("search_radius", "vertical_radius", "max_expansions"):
@@ -340,22 +394,74 @@ class NavigationRules:
                 raise ValueError(f"{name} must be a nonnegative integer")
         if not isinstance(self.costs, NavigationCosts):
             raise TypeError("expected NavigationCosts")
-        for name in ("allow_swimming", "allow_sprinting", "allow_parkour"):
+        for name in ("allow_swimming", "allow_sprinting", "allow_parkour", "allow_open_doors"):
             if not isinstance(getattr(self, name), bool):
                 raise TypeError(f"{name} must be a bool")
         for name in ("max_digs", "max_placements"):
             value = getattr(self, name)
-            if type(value) is not int or value < 0:
-                raise ValueError(f"{name} must be a nonnegative integer")
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(f"{name} must be None or a nonnegative integer")
         if isinstance(self.dig_blocks, str):
             raise TypeError("dig_blocks must be a sequence of block names")
-        object.__setattr__(self, "dig_blocks", tuple(map(_block_name, self.dig_blocks)))
-        object.__setattr__(self, "support_block", _block_name(self.support_block))
-        object.__setattr__(self, "open_passages", tuple(dict.fromkeys(map(_cell, self.open_passages))))
-        pairs = tuple(dict.fromkeys((_cell(plate), _cell(door)) for plate, door in self.pressure_passages))
+        if self.dig_blocks is not None:
+            object.__setattr__(self, "dig_blocks", tuple(dict.fromkeys(map(_block_name, self.dig_blocks))))
+        support = self.support_block
+        if support is not None and support != _DEFAULT_SUPPORT_BLOCKS:
+            object.__setattr__(self, "support_block", _block_name(support))
+        for name in ("open_passages", "excluded_passages", "protected_digs"):
+            locations = tuple(dict.fromkeys(map(_permission_block, getattr(self, name))))
+            object.__setattr__(self, name, locations)
+        pairs = tuple(dict.fromkeys((_permission_block(plate), _permission_block(door))
+                                    for plate, door in self.pressure_passages))
+        if any(isinstance(plate, BlockRef) and isinstance(door, BlockRef) and plate.dimension != door.dimension
+               for plate, door in pairs):
+            raise ValueError("a pressure plate and its door must be in the same dimension")
         if len({door for _, door in pairs}) != len(pairs):
             raise ValueError("pressure_passages requires one pressure plate per door")
         object.__setattr__(self, "pressure_passages", pairs)
+
+    @classmethod
+    def all_actions(cls, **overrides) -> "NavigationRules":
+        """Enable every navigation action, including opening ordinary doors."""
+        return cls(**({"allow_open_doors": True, "support_block": None} | overrides))
+
+    @property
+    def support_blocks(self) -> tuple[str, ...] | None:
+        """Support material choices in preference order, or None for automatic selection."""
+        support = self.support_block
+        return (support,) if isinstance(support, str) else support
+
+    def _bind_dimensions(self, start_dimension: int) -> "NavigationRules":
+        """Make legacy coordinates persistent while keeping every dimension's rules."""
+        dimension = _navigation_dimension_id(start_dimension)
+        if not (self.open_passages or self.excluded_passages or self.protected_digs or self.pressure_passages):
+            return self
+
+        def reference(location):
+            return location if isinstance(location, BlockRef) else BlockRef(dimension, location)
+
+        return replace(self, open_passages=tuple(map(reference, self.open_passages)),
+                       excluded_passages=tuple(map(reference, self.excluded_passages)),
+                       protected_digs=tuple(map(reference, self.protected_digs)),
+                       pressure_passages=tuple((reference(plate), reference(door))
+                                               for plate, door in self.pressure_passages))
+
+    def _resolve_dimensions(self, current_dimension: int) -> "NavigationRules":
+        """Project persistent rules to the coordinates used by one planning dimension."""
+        dimension = _navigation_dimension_id(current_dimension)
+        if not (self.open_passages or self.excluded_passages or self.protected_digs or self.pressure_passages):
+            return self
+        bound = self._bind_dimensions(dimension)
+
+        def local_cells(locations):
+            return tuple(ref.pos for ref in locations if ref.dimension == dimension)
+
+        # A denied pressure pair still identifies a plate the route must avoid triggering.
+        return replace(bound, open_passages=local_cells(bound.open_passages),
+                       excluded_passages=local_cells(bound.excluded_passages),
+                       protected_digs=local_cells(bound.protected_digs),
+                       pressure_passages=tuple((plate.pos, door.pos) for plate, door in bound.pressure_passages
+                                               if door.dimension == dimension))
 
 
 @dataclass(frozen=True, slots=True)
@@ -405,6 +511,13 @@ class NavigationEdit:
         object.__setattr__(self, "position", _cell(self.position))
         object.__setattr__(self, "block_name", _block_name(self.block_name))
 
+    @property
+    def _tower_landing(self) -> Cell | None:
+        if self.kind == "place" and self.position == self.stance:
+            x, y, z = self.stance
+            return x, y + 1, z
+        return None
+
 
 @dataclass(frozen=True, slots=True)
 class NavigationPassage:
@@ -417,7 +530,7 @@ class NavigationPassage:
 
 @dataclass(frozen=True, slots=True)
 class NavigationPlan:
-    """Read-only route snapshot including both endpoints and any conditional edits in traversal order."""
+    """Read-only route snapshot with conditional edits and reusable dimension-bound rules."""
 
     goal: NavigationGoal
     rules: NavigationRules
@@ -760,11 +873,31 @@ class _GoalState:
         return (None if any(value is None for value, _ in values) else False), ()
 
 
-def _placement_blocked(position: Cell, boxes: Iterable[Box]) -> bool:
+type _PlacementOccupancy = Iterable[Box] | Callable[[Cell], bool]
+
+
+def _placement_blocked(position: Cell, boxes: _PlacementOccupancy) -> bool:
+    if callable(boxes):
+        return boxes(position)
     return any(
         all(lo < cell + 1 and cell < hi for cell, lo, hi in zip(position, low, high, strict=True))
         for low, high in boxes
     )
+
+
+def _tower_column(blocks, source: Cell, *, placed: bool = False) -> bool | None:
+    x, y, z = source
+    destination = (blocks._dry_full_support(source, ordinary_friction=True) if placed
+                   else blocks._stance_clearance(source))
+    required = (blocks._dry_full_support((x, y - 1, z), ordinary_friction=True),
+                destination, *(blocks._stance_clearance((x, height, z)) for height in range(y + 1, y + 4)))
+    return False if False in required else True if all(required) else None
+
+
+def _tower_top_probe(blocks, source: Cell):
+    x, y, z = source
+    support = (x, y - 1, z)
+    return _interaction_face_probe(blocks, support, _ORDINARY_MINING_REACH, blocks._outline_at, face=1)
 
 
 def _interaction_face_probe(blocks, position, max_distance, outline_at, *, face=None, track_terrain=False):
@@ -1053,8 +1186,9 @@ class _RouteRank:
 @dataclass(frozen=True, slots=True)
 class _EditState:
     dug: frozenset[Cell] = frozenset()
-    placed: frozenset[Cell] = frozenset()
+    placed: frozenset[tuple[Cell, int]] = frozenset()
     opened: frozenset[tuple[Cell, int]] = frozenset()
+    dig_count: int = 0
 
 
 _NO_EDITS = _EditState()
@@ -1080,10 +1214,11 @@ class _TerrainFrontier:
 class _EditedBlocks(Blocks):
     """Apply conditional effects only to the read side of the standing graph."""
 
-    def __init__(self, source: Blocks, edits: _EditState, support: BlockState | None):
+    def __init__(self, source: Blocks, edits: _EditState, supports: tuple[tuple[BlockState, int], ...] | None):
         self._source = source
         self._edits = edits
-        self._support = support
+        available = {state.runtime_id: state for state, _ in supports or ()}
+        self._placed = {cell: available[runtime_id] for cell, runtime_id in edits.placed}
         self.dimension_id = source.dimension_id
         self.hashed_runtime_ids = source.hashed_runtime_ids
         self._protocol = source._protocol
@@ -1100,9 +1235,8 @@ class _EditedBlocks(Blocks):
                 return BlockObservation(position, self._opened[position], layer, False)
             if position in self._edits.dug:
                 return BlockObservation(position, None, layer, True)
-            if position in self._edits.placed:
-                assert self._support is not None
-                return BlockObservation(position, self._support.runtime_id, layer, False)
+            if (placed := self._placed.get(position)) is not None:
+                return BlockObservation(position, placed.runtime_id, layer, False)
         return self._source.observed_block(position, layer=layer)
 
     def observed_block_state(self, position, *, layer=0):
@@ -1114,10 +1248,8 @@ class _EditedBlocks(Blocks):
                     return BlockStateObservation(position, runtime_id, layer, *details)
             if position in self._edits.dug:
                 return BlockStateObservation(position, None, layer, "minecraft:air", {})
-            if position in self._edits.placed:
-                assert self._support is not None
-                return BlockStateObservation(position, self._support.runtime_id, layer, self._support.name,
-                                             self._support.properties)
+            if (placed := self._placed.get(position)) is not None:
+                return BlockStateObservation(position, placed.runtime_id, layer, placed.name, placed.properties)
         return self._source.observed_block_state(position, layer=layer)
 
 
@@ -1150,6 +1282,9 @@ class _StandingGraph:
         self._ladder_max_y = self._max_y if dimension is None else min(self._max_y, dimension.max_y_exclusive - 1)
         self.allow_short_descent = allow_short_descent
         self.allow_door = allow_door
+        self.shared_passages = ()
+        self.excluded_pressure_plates = frozenset(plate for plate, door in rules.pressure_passages
+                                                   if door in rules.excluded_passages)
         self.allow_water = allow_water
         self._water_entry_filter = None
         self.allow_lower_slab_lane = allow_lower_slab_lane
@@ -1160,8 +1295,21 @@ class _StandingGraph:
     def is_door(self, cell: Cell) -> bool:
         return self.allow_door and self.blocks._door(cell)
 
+    def passage_click_allowed(self, cell: Cell) -> bool:
+        return (self.allow_door and cell not in self.rules.excluded_passages and cell not in self.shared_passages
+                and (self.rules.allow_open_doors or cell in self.rules.open_passages))
+
+    def possible_passage_click(self, cell: Cell) -> bool:
+        if not self.passage_click_allowed(cell):
+            return False
+        if cell in self.rules.open_passages:
+            return True
+        target = _direct_passage_target(self.blocks, cell)
+        return target is not None and target[0] == cell
+
     def pressure_passage(self, plate, door):
-        if (not self.allow_door or (plate, door) not in self.rules.pressure_passages or plate[1] != door[1]
+        if (not self.allow_door or plate in self.excluded_pressure_plates
+                or (plate, door) not in self.rules.pressure_passages or plate[1] != door[1]
                 or abs(plate[0] - door[0]) + abs(plate[2] - door[2]) != 1):
             return None
         state = _read_passage(self.blocks, door)
@@ -1845,30 +1993,58 @@ class _StandingGraph:
         graph.origin = origin
         return graph
 
-    def _with_edits(self, edits: _EditState, support: BlockState | None) -> "_StandingGraph":
+    def _with_edits(self, edits: _EditState, support: tuple[tuple[BlockState, int], ...] | None) -> "_StandingGraph":
         if edits == _NO_EDITS:
             return self
         graph = copy(self)
         graph.blocks = _EditedBlocks(self.blocks, edits, support)
         return graph
 
-    def _support_to_place(self, place_count: int) -> BlockState | None:
-        if place_count <= 0 or self.blocks._protocol != 2225:
+    def _supports_to_place(self, place_count: int, placement_materials) -> tuple[tuple[BlockState, int], ...]:
+        if self.blocks._protocol != 2225:
+            return ()
+        names = self.rules.support_blocks
+        explicit = isinstance(self.rules.support_block, str)
+        options = placement_materials or (((names[0], place_count),) if explicit else ())
+        supports = []
+        for block, count in options:
+            if count <= 0 or names is not None and block not in names:
+                continue
+            # An automatically selected support must not power surrounding blocks.
+            if not explicit and block == "minecraft:redstone_block":
+                continue
+            support = self.blocks._navigation_support_state(block, ordinary_friction=not explicit)
+            if support is not None:
+                supports.append((support, count))
+        return tuple(supports)
+
+    def _tower_step(self, graph, source, edits, support, place_count, placement_boxes, eye):
+        x, y, z = source
+        above = x, y + 1, z
+        blocks = graph.blocks
+        if (not graph.allow_gap or not graph.allow_vertical or graph.ascent_jump_boost != 0
+                or not graph.in_bounds(above) or len(edits.placed) >= place_count or source in edits.dug
+                or _tower_column(blocks, source) is not True
+                or any(_placement_blocked((x, height, z), placement_boxes) for height in range(y, y + 4))):
             return None
-        name = self.rules.support_block
-        # A falling block may leave the destination immediately after placement.
-        if _is_falling_block(name):
-            return None
-        support = vanilla_block_state_from_properties(name, {}, hashed=self.blocks.hashed_runtime_ids)
-        material = None if support is None else self.blocks._vanilla_state(support.runtime_id)
-        if material is None or material.unsafe_support or not material.unit_cube or material.outline != _UNIT_BOX:
-            return None
-        return support
+        used = Counter(runtime_id for _, runtime_id in edits.placed)
+        for state, count in support:
+            if used[state.runtime_id] >= count:
+                continue
+            updated = replace(edits, placed=edits.placed | {(source, state.runtime_id)})
+            if _tower_column(self._with_edits(updated, support).blocks, source, placed=True) is not True:
+                continue
+            if eye is None:
+                eye = x + .5, y + 1.62, z + .5
+            if _tower_top_probe(blocks, source)(eye).status == "hit":
+                return above, updated, NavigationEdit("place", source, source, state.name)
+        return None
 
     def _edit_step(
         self, graph: "_StandingGraph", source: Cell, destination: Cell, edits: _EditState,
-        support: BlockState | None, eye: Point | None, can_dig: Callable[[Cell], bool] | None, place_count: int,
-        ascent_start: tuple[Point, tuple[float, float]] | None, placement_boxes: Iterable[Box],
+        support: tuple[tuple[BlockState, int], ...], eye: Point | None,
+        can_dig: Callable[[Cell], bool] | None, place_count: int,
+        ascent_start: tuple[Point, tuple[float, float]] | None, placement_boxes: _PlacementOccupancy,
         *, clear_runout: bool = False,
     ) -> tuple[_EditState, tuple[NavigationEdit, ...], bool] | None:
         sx, sy, sz = source
@@ -1908,29 +2084,43 @@ class _StandingGraph:
             ceiling = (x, y + 2, z)
             if blocks._ascent_low_roof(ceiling) is not True:
                 clearance.append((ceiling, False))
-        digs = []
+        digs = {}
+        placed_cells = {position for position, _ in edits.placed}
+        dig_limit = self.rules.max_digs
+        dig_materials = self.rules.dig_blocks
+        protected = self.rules._resolve_dimensions(blocks.dimension_id).protected_digs if self.rules.protected_digs else ()
         for position, vegetation in clearance:
             clear = blocks._stance_clearance(position, allow_vegetation=vegetation)
             if clear is not False:
                 continue
-            extra = blocks._stance_air(blocks.observed_block(position, layer=1))
-            if (can_dig is None or len(edits.dug) + len(digs) >= self.rules.max_digs
-                    or position in edits.placed or extra is False):
+            target = blocks._navigation_dig_target(position)
+            if can_dig is None or target is None:
                 return None
-            observed = blocks.observed_block(position)
-            material = None if observed is None else blocks._vanilla_state(observed.runtime_id)
+            material, parts = target
+            affected = tuple(part.position for part in parts)
+            edit = NavigationEdit("dig", source, affected[0], material.name)
+            if edit in digs:
+                continue
+            extra = tuple(blocks._stance_air(blocks.observed_block(cell, layer=1)) for cell in affected)
+            if (dig_limit is not None and edits.dig_count + len(digs) >= dig_limit or False in extra
+                    or any(cell in protected or cell in placed_cells for cell in affected)):
+                return None
             # Equipment eligibility is independent of the secondary layer checked here.
-            if (material is None or not material.unit_cube or material.name not in self.rules.dig_blocks
-                    or not can_dig(position)):
+            if dig_materials is not None and material.name not in dig_materials or not can_dig(edit.position):
                 return None
-            confirmed &= extra is True
-            digs.append(NavigationEdit("dig", source, position, material.name))
+            confirmed &= all(extra)
+            digs[edit] = affected
 
         place = not descending and blocks._stance_support(floor) is False
+        material_to_place = None
         if place:
-            if (support is None or len(edits.placed) >= place_count or floor in edits.dug
+            if (not support or len(edits.placed) >= place_count or floor in edits.dug
                     or blocks._stance_air(blocks.observed_block(floor)) is not True
                     or _placement_blocked(floor, placement_boxes)):
+                return None
+            counts = Counter(runtime_id for _, runtime_id in edits.placed)
+            material_to_place = next((state for state, count in support if counts[state.runtime_id] < count), None)
+            if material_to_place is None:
                 return None
         if not digs and not place:
             return None
@@ -1938,13 +2128,14 @@ class _StandingGraph:
         actions = []
         while digs:
             unresolved = None
-            for edit in digs:
-                safe = blocks._navigation_dig_clearance(edit.position)
-                if safe is False:
+            for edit, affected in digs.items():
+                safety = tuple(blocks._navigation_dig_clearance(cell) for cell in affected)
+                if False in safety:
                     continue
+                outline_at = blocks._navigation_door_outline_at if len(affected) > 1 else blocks._outline_at
                 hit = trace_mining_face(eye, edit.position, dimension_id=blocks.dimension_id,
-                                        max_distance=_ORDINARY_MINING_REACH, outline_at=blocks._outline_at)
-                if safe is True and hit.status == "hit":
+                                        max_distance=_ORDINARY_MINING_REACH, outline_at=outline_at)
+                if all(safety) and hit.status == "hit":
                     break
                 if hit.status in ("hit", "unknown"):
                     unresolved = edit
@@ -1953,12 +2144,11 @@ class _StandingGraph:
                     return None
                 edit = unresolved
                 confirmed = False
-            digs.remove(edit)
+            affected = digs.pop(edit)
             actions.append(edit)
-            edits = replace(edits, dug=edits.dug | {edit.position})
+            edits = replace(edits, dug=edits.dug.union(affected), dig_count=edits.dig_count + 1)
             blocks = self._with_edits(edits, support).blocks
-        if place:
-            assert support is not None
+        if material_to_place is not None:
             probe = _block_placement_probe(BlockPlacementGoal(floor), blocks)
             if probe is None:
                 return None
@@ -1966,8 +2156,8 @@ class _StandingGraph:
             if hit.status == "miss":
                 return None
             confirmed &= hit.status == "hit"
-            actions.append(NavigationEdit("place", source, floor, support.name))
-            edits = replace(edits, placed=edits.placed | {floor})
+            actions.append(NavigationEdit("place", source, floor, material_to_place.name))
+            edits = replace(edits, placed=edits.placed | {(floor, material_to_place.runtime_id)})
         edge = self._with_edits(edits, support).edge(source, destination, ascent_start=ascent_start)
         if edge is False:
             return None
@@ -1988,7 +2178,7 @@ class _StandingGraph:
         pressure = graph.pressure_passage(source, destination) is not None
         hit = None
         if not pressure:
-            if destination not in self.rules.open_passages:
+            if not graph.passage_click_allowed(destination):
                 return None
             hit = _passage_hit(graph.blocks, destination, passage, eye, include_unknown=True)
             if hit is None:
@@ -2028,7 +2218,8 @@ class _StandingGraph:
         dry_flat_stance: Callable[[Cell], bool] | None = None,
         window_origins: set[Cell] | frozenset[Cell] | None = None,
         can_dig: Callable[[Cell], bool] | None = None, place_count: int = 0,
-        placement_boxes: Iterable[Box] = (),
+        placement_materials: tuple[tuple[str, int], ...] = (),
+        placement_boxes: _PlacementOccupancy = (),
         handoffs: list[_WindowHandoff] | None = None, preferred_handoffs: tuple[Cell, ...] = (),
         require_edit: bool = True, accept_terrain: Callable[[_TerrainFrontier], bool] | None = None,
         should_pause: Callable[[], bool] | None = None,
@@ -2214,12 +2405,15 @@ class _StandingGraph:
             (required_foot is None or self.in_bounds(required_foot))
             and (goal_xz is None or self._in_horizontal_bounds((goal_xz[0], start[1], goal_xz[1])))
         )
-        place_count = min(self.rules.max_placements, place_count)
-        support = self._support_to_place(place_count) if goal_in_window else None
-        dig_enabled = can_dig is not None and self.rules.max_digs > 0 and bool(self.rules.dig_blocks)
-        can_edit = goal_in_window and (support is not None or dig_enabled)
-        passage_positions = (frozenset(self.rules.open_passages) | {door for _, door in self.rules.pressure_passages}
-                             if self.allow_door else frozenset())
+        support = self._supports_to_place(place_count, placement_materials) if goal_in_window else ()
+        place_count = sum(count for _, count in support)
+        if self.rules.max_placements is not None:
+            place_count = min(place_count, self.rules.max_placements)
+        dig_enabled = can_dig is not None and self.rules.max_digs != 0 and self.rules.dig_blocks != ()
+        can_edit = goal_in_window and (place_count > 0 or dig_enabled)
+        pressure_doors = ({door for _, door in self.rules.pressure_passages if door not in self.rules.excluded_passages}
+                          if self.allow_door else set())
+        can_use_passages = self.allow_door and bool(self.rules.allow_open_doors or self.rules.open_passages or pressure_doors)
         edit_costs = {"dig": Fraction(self.rules.costs.dig), "place": Fraction(self.rules.costs.place)} if can_edit else {}
         searches = [(False, self.allow_water, False)]
         if can_edit:
@@ -2248,9 +2442,9 @@ class _StandingGraph:
                 continue
             if optimistic and (not uncertain or (partial is not None and not goal_in_window)):
                 break
-            if allow_edits and support is not None:
+            if allow_edits and support is not None and not callable(placement_boxes):
                 placement_boxes = tuple(placement_boxes)
-            using_states = allow_edits or bool(passage_positions)
+            using_states = allow_edits or can_use_passages
             search_graph = self
             if allow_edits and self.allow_parkour:
                 search_graph = copy(self)
@@ -2369,7 +2563,7 @@ class _StandingGraph:
                         candidate = rank.cost + cost
                         can_edit_step = (not entering and not (dx and dz) and allow_edits and can_edit and stride == 1
                                          and (dy in (0, 1) or (dy == -1 and dig_enabled)))
-                        can_open = not entering and neighbor in passage_positions
+                        can_open = not entering and (neighbor in pressure_doors or graph.possible_passage_click(neighbor))
                         can_take_exit = can_handoff and graph._window_clips_edge(cell, neighbor, dx, dz)
                         old_rank = ranks.get(next_state)
                         move = i * moves_per_direction + j
@@ -2444,6 +2638,19 @@ class _StandingGraph:
                         previous[next_state] = state
                         ranks[next_state] = next_rank
                         heappush(queue, (candidate + lower_bound(neighbor), next_rank, next_state))
+                if not entering and allow_edits and place_count:
+                    tower = window._tower_step(graph, cell, edits, support, place_count, placement_boxes,
+                                               start_eye if is_start else None)
+                    if tower is not None:
+                        neighbor, updated, action = tower
+                        next_state = neighbor, updated, origin
+                        candidate = rank.cost + up + edit_costs["place"]
+                        next_rank = _RouteRank(candidate, rank, len(_ENTRY_STEPS) * moves_per_direction, rank.openings)
+                        if next_state not in ranks or next_rank < ranks[next_state]:
+                            edits_by_arrival[next_state] = (action,)
+                            previous[next_state] = state
+                            ranks[next_state] = next_rank
+                            heappush(queue, (candidate + lower_bound(neighbor), next_rank, next_state))
                 if not entering and not allow_edits and graph._parkour_chains is not None:
                     target_chain = {}
                     best_cost = None

@@ -75,6 +75,12 @@ _FALLING_BLOCKS = frozenset({
     "minecraft:suspicious_sand", "minecraft:suspicious_gravel",
 })
 _DIG_FLOW_OFFSETS = tuple(offset for offset in FACE_OFFSETS.values() if offset[1] >= 0)
+_NAVIGATION_DIG_CONTAINERS = frozenset({
+    "minecraft:barrel", "minecraft:brewing_stand", "minecraft:chiseled_bookshelf",
+    "minecraft:crafter", "minecraft:decorated_pot", "minecraft:dispenser", "minecraft:dropper", "minecraft:hopper",
+    "minecraft:furnace", "minecraft:lit_furnace", "minecraft:smoker", "minecraft:lit_smoker",
+    "minecraft:blast_furnace", "minecraft:lit_blast_furnace",
+})
 # Entry cost and allowed properties of observed dry permutations. None blocks propagation.
 _BLOCK_LIGHT_MATERIALS = {
     "minecraft:stone": (None, {}),
@@ -1604,9 +1610,9 @@ class Blocks:
         box = self._paired_wood_door_box(position, state.name, block.runtime_id)
         return outline if box is None else (box, False)
 
-    def _paired_wood_door_box(
-        self, position: tuple[int, int, int], name: str, runtime_id: int, *, require_dry: bool = False,
-    ) -> tuple[float, float, float, float, float, float] | None:
+    def _paired_wood_door_properties(
+        self, position: tuple[int, int, int], name: str, runtime_id: int,
+    ) -> tuple[tuple[int, int, int], Mapping[str, int | str], Mapping[str, int | str]] | None:
         half = _vanilla_state_properties(name, runtime_id, hashed=self.hashed_runtime_ids)
         x, y, z = position
         other_position = (x, y - 1 if half["upper_block_bit"] else y + 1, z)
@@ -1614,14 +1620,23 @@ class Blocks:
         if other is None or other.name != name:
             return None
         lower, upper = (other.properties, half) if half["upper_block_bit"] else (half, other.properties)
-        facing = lower["minecraft:cardinal_direction"]
         if lower["upper_block_bit"] or not upper["upper_block_bit"]:
             return None
-        mixed_facing = upper["minecraft:cardinal_direction"] != facing
         # Stock 2225 oak selection uses the lower facing even when the upper facing differs.
-        if mixed_facing and name != "minecraft:wooden_door":
+        if (name != "minecraft:wooden_door"
+                and lower["minecraft:cardinal_direction"] != upper["minecraft:cardinal_direction"]):
             return None
-        if require_dry or mixed_facing:
+        return other_position, lower, upper
+
+    def _paired_wood_door_box(
+        self, position: tuple[int, int, int], name: str, runtime_id: int, *, require_dry: bool = False,
+    ) -> tuple[float, float, float, float, float, float] | None:
+        pair = self._paired_wood_door_properties(position, name, runtime_id)
+        if pair is None:
+            return None
+        other_position, lower, upper = pair
+        facing = lower["minecraft:cardinal_direction"]
+        if require_dry or upper["minecraft:cardinal_direction"] != facing:
             for cell in (position, other_position):
                 extra = self.observed_block(cell, layer=1)
                 if extra is None or extra.is_air is not True:
@@ -1769,7 +1784,7 @@ class Blocks:
                        range(floor(z - half_width), ceil(z + half_width)))
         return all(self._stance_clearance(cell) is True for cell in body)
 
-    def _sample_mining_face(self, position, *, encoded: bool = False) -> MiningFaceResult:
+    def _sample_mining_face(self, position, *, encoded: bool = False, outline_at=None) -> MiningFaceResult:
         position = _mining_position(position)
         if self._closed or self.packets._reader_end_result()[0]:
             return MiningFaceResult("unknown", self.dimension_id, position)
@@ -1779,11 +1794,11 @@ class Blocks:
 
         def check_sample(sample):
             point = tuple(cell + local for cell, local in zip(position, sample.click_pos, strict=True))
-            _, status = self._encoded_mining_aim(eye, point, position, sample.face)
+            _, status = self._encoded_mining_aim(eye, point, position, sample.face, outline_at=outline_at)
             return status
 
         return trace_mining_face(eye, position, dimension_id=self.dimension_id,
-                                 max_distance=_ORDINARY_MINING_REACH, outline_at=self._outline_at,
+                                 max_distance=_ORDINARY_MINING_REACH, outline_at=outline_at or self._outline_at,
                                  check_sample=check_sample if encoded else None)
 
     def _observed_positions_in_sphere(
@@ -2061,6 +2076,32 @@ class Blocks:
         if observation.is_air:
             return True
         return False if self._vanilla_state(observation.runtime_id) is not None else None
+
+    def _navigation_dig_target(
+        self, position: tuple[int, int, int],
+    ) -> tuple[VanillaBlockState, tuple[BlockObservation, ...]] | None:
+        block = self.observed_block(position)
+        state = None if block is None or block.is_air is not False else self._vanilla_state(block.runtime_id)
+        if (state is None or state.mining_rule is None or state.name in _NAVIGATION_DIG_CONTAINERS
+                or state.name.endswith((":chest", "_chest", "_shulker_box"))):
+            return None
+        if state.name in _WOOD_DOOR_OUTLINE_NAMES and not self._custom_blocks:
+            # A known primary pair can still be a prospective dig while its liquid layers are missing.
+            pair = self._paired_wood_door_properties(position, state.name, block.runtime_id)
+            if pair is None:
+                return None
+            other_position, _, _ = pair
+            other = self.observed_block(other_position)
+            assert other is not None
+            return state, (block, other) if position[1] < other_position[1] else (other, block)
+        # These partial shapes have exact selection boxes and can be removed by a single block update.
+        if state.unit_cube or (state.outline and not state.unresolved_overhang
+                               and state.name.endswith(("_slab", ":fence_gate", "_fence_gate"))):
+            return state, (block,)
+        return None
+
+    def _navigation_door_outline_at(self, position: tuple[int, int, int]) -> OutlineObservation:
+        return self._public_raycast_outline_at(position, include_plant_outlines=False)
 
     def _navigation_dig_clearance(self, position: tuple[int, int, int]) -> bool | None:
         """Check for flow into the break and for a falling block directly above."""
@@ -2590,6 +2631,31 @@ class Blocks:
         if state is None or state.outline is None or extra is None or extra.is_air is None:
             return None
         return True
+
+    def _navigation_support_state(self, name: str, *, ordinary_friction: bool = False) -> BlockState | None:
+        if self._protocol != 2225 or _is_falling_block(name):
+            return None
+        _, by_name, hashes, *_ = _state_lookup()
+        entry = by_name.get(name)
+        if entry is None:
+            return None
+        first, layout = entry
+        stop = first + prod(len(values) for _, _, values in layout)
+        ids = hashes[first:stop] if self.hashed_runtime_ids else range(first, stop)
+        sample = self._vanilla_state(ids[0])
+        if sample is None or ordinary_friction and (sample.friction != 0.6 or name == "minecraft:soul_soil"):
+            return None
+        # The inventory identifies the block family. The server may select a
+        # different property state at the click, so every state must give the
+        # standing graph the same full cube and friction as this sample.
+        for state_id in ids:
+            state = self._vanilla_state(state_id)
+            if (state is None or state.name != name or not state.unit_cube
+                    or state.unsafe_support or state.unresolved_overhang or state.outline != _UNIT_BOX
+                    or state.collision_boxes != (_UNIT_BOX,) or state.dry_collision_boxes not in (None, (_UNIT_BOX,))
+                    or state.friction != sample.friction):
+                return None
+        return self.block_state_by_id(ids[0])
 
     def _flat_stance(self, position: tuple[int, int, int], *, allow_vegetation: bool = False) -> bool | None:
         """Classify a standing column, with optional vegetation in the primary feet layer."""
@@ -3366,16 +3432,17 @@ class Blocks:
         hit = self._encoded_mining_ray(eye, aim)
         return hit.status == "hit" and hit.position == target.position and hit.face == target.face
 
-    def _encoded_mining_ray(self, eye, aim) -> BlockRaycastResult:
+    def _encoded_mining_ray(self, eye, aim, *, outline_at=None) -> BlockRaycastResult:
         # Use the same native float32 position and rotation as PlayerAuthInput.
         wire_eye = self.packets.protocol.binding.Vec3(x=eye[0], y=eye[1], z=eye[2])
-        return self._raycast_view(((wire_eye.x, wire_eye.y, wire_eye.z), (aim.x, aim.y)), _ORDINARY_MINING_REACH)
+        return trace_blocks((wire_eye.x, wire_eye.y, wire_eye.z), (aim.x, aim.y), dimension_id=self.dimension_id,
+                            max_distance=_ORDINARY_MINING_REACH, outline_at=outline_at or self._outline_at)
 
-    def _encoded_mining_aim(self, eye, point, position, face):
+    def _encoded_mining_aim(self, eye, point, position, face, *, outline_at=None):
         b = self.packets.protocol.binding
         dx, dy, dz = (value - start for value, start in zip(point, eye, strict=True))
         aim = b.Vec2(x=degrees(-atan2(dy, hypot(dx, dz))), y=degrees(atan2(-dx, dz)))
-        hit = self._encoded_mining_ray(eye, aim)
+        hit = self._encoded_mining_ray(eye, aim, outline_at=outline_at)
         if hit.status == "unknown":
             status = "unknown"
         elif hit.position == position and hit.face == face:
@@ -3384,7 +3451,7 @@ class Blocks:
             status = "miss"
         return (float(aim.x), float(aim.y)), status
 
-    def _aim_mining_face(self, position, face, click_pos, *, encoded: bool = False) -> None:
+    def _aim_mining_face(self, position, face, click_pos, *, encoded: bool = False, outline_at=None) -> None:
         pose = self.movement._stationary_mining_pose()
         if pose is None:
             raise MiningFaceUnavailable("unknown")
@@ -3392,7 +3459,8 @@ class Blocks:
         point = tuple(cell + local for cell, local in zip(position, click_pos, strict=True))
         if dist(eye, point) > _ORDINARY_MINING_REACH:
             raise MiningFaceUnavailable("no_sample")
-        hit = self.raycast_block_towards(point, _ORDINARY_MINING_REACH)
+        hit = trace_blocks_towards(eye, point, dimension_id=self.dimension_id,
+                                   max_distance=_ORDINARY_MINING_REACH, outline_at=outline_at or self._outline_at)
         if hit.status == "unknown":
             raise MiningFaceUnavailable("unknown")
         if (hit.position != position or hit.face != face or hit.click_pos is None
@@ -3401,7 +3469,7 @@ class Blocks:
         if not encoded:
             self.movement._aim_at(point)
             return
-        rotation, status = self._encoded_mining_aim(eye, point, position, face)
+        rotation, status = self._encoded_mining_aim(eye, point, position, face, outline_at=outline_at)
         if status != "hit":
             raise MiningFaceUnavailable("unknown" if status == "unknown" else "no_sample")
         self.movement.set_rotation(*rotation)
@@ -3671,6 +3739,8 @@ class Blocks:
         _accept_update: Callable[[BlockUpdate], bool] | None = None,
         _send_actions: Callable | None = None,
         _advance: Callable | None = None,
+        _outline_at=None,
+        _paired_break: tuple[BlockObservation, ...] = (),
     ) -> BlockUpdate:
         """Hold a server-authoritative break until a block update is observed.
 
@@ -3696,7 +3766,7 @@ class Blocks:
                     raise TimeoutError("mining timed out before submitting START")
 
             if face is None:
-                match = self._sample_mining_face(position, encoded=True)
+                match = self._sample_mining_face(position, encoded=True, outline_at=_outline_at)
                 if match.status != "hit":
                     raise MiningFaceUnavailable(match.status)
                 position = match.position
@@ -3714,7 +3784,7 @@ class Blocks:
                         raise MiningFaceUnavailable("unknown")
                     if _prepare_start is not None:
                         _prepare_start()
-                    self._aim_mining_face(position, face, match.click_pos, encoded=True)
+                    self._aim_mining_face(position, face, match.click_pos, encoded=True, outline_at=_outline_at)
 
                 prepare_start = prepare_automatic_start
                 if replace_current and (before is None or before.is_air is not False or before.runtime_id is None):
@@ -3772,6 +3842,7 @@ class Blocks:
             self._mining_operation = operation
             return await self._mine_observed(
                 position, face, budget.when(), before_start, operation, prepare_start, _accept_update, water, _advance,
+                _paired_break,
             )
         finally:
             if unsubscribe is not None:
@@ -3779,7 +3850,7 @@ class Blocks:
             self._finish_mining_turn()
 
     async def _mine_observed(self, position, face, deadline, before_start, operation, prepare_start,
-                             accept_update, water: _SourceWaterMining | None, advance=None) -> BlockUpdate:
+                             accept_update, water: _SourceWaterMining | None, advance, paired_break) -> BlockUpdate:
         b = self.packets.protocol.binding
         target = MiningTarget(position, face)
         loop = asyncio.get_running_loop()
@@ -3809,21 +3880,53 @@ class Blocks:
         def remember_attempt():
             operation.attempt = self._mining_attempt
 
+        primary_receipt = None
+        removed = set()
+        original = {part.position: part.runtime_id for part in paired_break}
+        update_ids = (b.UpdateBlockPacket.ID, b.UpdateSubChunkBlocksPacket.ID)
+
+        def match_parts(packet, packet_id):
+            nonlocal primary_receipt
+            if packet_id == b.UpdateBlockPacket.ID and int(packet.layer) != 0:
+                return False
+            changes = (packet,) if packet_id == b.UpdateBlockPacket.ID else packet.blocks_changed.standards
+            for change in changes:
+                cell = (int(change.pos.x), int(change.pos.y), int(change.pos.z))
+                if cell not in original:
+                    continue
+                update = BlockUpdate(cell, int(change.runtime_id), 0)
+                if accept_update(update):
+                    removed.add(cell)
+                    if cell == position:
+                        primary_receipt = update
+                elif update.runtime_id != original[cell] or cell in removed:
+                    operation.accepts_stop = False
+                    raise MiningFaceUnavailable("target_changed")
+            return len(removed) == len(original)
+
         def matches(raw):
             if raw.packet_id == b.RespawnPacket.ID:
                 return self._own_ready_respawn(raw)
+            if paired_break and raw.packet_id in update_ids:
+                if operation.attempt is None or operation.interrupted.done():
+                    return False
+                if not match_parts(self.packets.protocol.decode(raw), raw.packet_id):
+                    return False
+                operation.accepts_stop = False
+                return True
             if raw.packet_id != b.UpdateBlockPacket.ID:
                 return True
             if operation.attempt is None or operation.interrupted.done():
                 return False
             packet = self.packets.protocol.decode(raw)
-            if (int(packet.pos.x), int(packet.pos.y), int(packet.pos.z)) != position or int(packet.layer) != 0:
+            cell = (int(packet.pos.x), int(packet.pos.y), int(packet.pos.z))
+            if cell != position or int(packet.layer) != 0:
                 return False
             runtime_id = int(packet.runtime_id)
             if accept_update is None:
                 accepted = not self.hashed_runtime_ids or runtime_id == HASHED_AIR_RUNTIME_ID
             else:
-                accepted = accept_update(BlockUpdate(position, runtime_id, 0))
+                accepted = accept_update(BlockUpdate(cell, runtime_id, 0))
             if (water is not None and water.receipt is raw and self._mining_attempt is operation.attempt
                     and self._mining_epoch == epoch):
                 # This receipt settles the call without publishing an air completion or an abort.
@@ -3856,10 +3959,10 @@ class Blocks:
             if operation.attempt is not None and self._mining_attempt is operation.attempt:
                 self._end_mining_attempt(reason=None if error is None else self._mining_abort_reason(error))
 
-        waiter = asyncio.create_task(self.packets.wait_for_packet(
-            (b.UpdateBlockPacket.ID, b.ChangeDimensionPacket.ID, b.DisconnectPacket.ID, b.RespawnPacket.ID),
-            timeout=None, match=matches,
-        ))
+        packet_ids = (b.UpdateBlockPacket.ID, b.ChangeDimensionPacket.ID, b.DisconnectPacket.ID, b.RespawnPacket.ID)
+        if paired_break:
+            packet_ids += (b.UpdateSubChunkBlocksPacket.ID,)
+        waiter = asyncio.create_task(self.packets.wait_for_packet(packet_ids, timeout=None, match=matches))
         submission = None
         update = None
         error = None
@@ -3893,10 +3996,13 @@ class Blocks:
             if raw.packet_id == b.DisconnectPacket.ID:
                 raise ConnectionError("server disconnected while mining")
             self._check_mining_epoch(epoch)
-            if raw.packet_id != b.UpdateBlockPacket.ID:
+            if primary_receipt is not None and raw.packet_id in update_ids:
+                update = primary_receipt
+            elif raw.packet_id != b.UpdateBlockPacket.ID:
                 raise RuntimeError("world changed while mining")
-            packet = self.packets.protocol.decode(raw)
-            update = BlockUpdate(position, int(packet.runtime_id), int(packet.layer))
+            else:
+                packet = self.packets.protocol.decode(raw)
+                update = BlockUpdate(position, int(packet.runtime_id), int(packet.layer))
         except BaseException as failure:
             error = failure
             end_attempt(failure)

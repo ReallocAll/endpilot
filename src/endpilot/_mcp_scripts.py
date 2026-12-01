@@ -180,7 +180,7 @@ _INPUT_RECORDS = {cls.__name__: cls for cls in (
     navigation.FootGoal, navigation.XZGoal, navigation.NearXZGoal, navigation.YGoal, navigation.NearGoal,
     navigation.BlockFaceGoal, navigation.BlockInteractionGoal, navigation.BlockPlacementGoal,
     navigation.EntityNearGoal, navigation.EntityVisibilityGoal, navigation.AnyGoal, navigation.AllGoal,
-    navigation.NavigationRules, navigation.NavigationCosts,
+    navigation.NavigationRules, navigation.NavigationCosts, navigation.BlockRef,
 )}
 _UNSUPPORTED_PARAMETERS = frozenset({"predicate", "match", "on_plan", "on_event", "tool_chest", "tool_chests"})
 _FILTER_PARAMETERS = dict.fromkeys(("find_block", "find_blocks"), "predicate") | {

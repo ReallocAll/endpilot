@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
-from endpilot import FootGoal, NavigationPassage, NavigationRules, PlayerAbilities
+from endpilot import FootGoal, NavigationEdit, NavigationPassage, NavigationRules, PlayerAbilities
 from endpilot.blocks import HASHED_AIR_RUNTIME_ID, vanilla_block_state_from_properties
 from endpilot.entities import Entities
 from endpilot.movement import Movement
@@ -18,7 +18,11 @@ from test_scheduled_input import ManualClock
 LOWER, UPPER = (2, 100, 0), (2, 101, 0)
 GOAL = FootGoal((4, 100, 0))
 WOOD_CLOSED, WOOD_OPEN, WOOD_UPPER = 1832207010, 2660215111, 2887513581
-RULES = NavigationRules(vertical_radius=0, open_passages=(LOWER,))
+WALK = NavigationRules(
+    vertical_radius=0, max_digs=0, max_placements=0,
+    allow_swimming=False, allow_sprinting=False, allow_parkour=False,
+)
+RULES = replace(WALK, open_passages=(LOWER,))
 
 
 def gate(opened, facing):
@@ -113,7 +117,7 @@ class NavigationPassageTests(_PlacementHarness):
 
     async def assert_forward_pressure_passage(self, radius, plan_status):
         plate, inactive, active = await self.pressure_corridor()
-        rules = NavigationRules(search_radius=radius, vertical_radius=0, pressure_passages=((plate, LOWER),))
+        rules = replace(WALK, search_radius=radius, pressure_passages=((plate, LOWER),))
         self.assertEqual(self.bot.plan_navigation(GOAL).status, "unreachable")
         preview = self.bot.plan_navigation(GOAL, rules=rules)
         self.assertEqual(preview.status, plan_status)
@@ -148,7 +152,7 @@ class NavigationPassageTests(_PlacementHarness):
     async def test_pressure_passage_reverse_click_then_leaves_plate_to_reset(self):
         plate, inactive, active = await self.pressure_corridor(reverse=True)
         goal = FootGoal((0, 100, 0))
-        rules = NavigationRules(vertical_radius=0, pressure_passages=((plate, LOWER),))
+        rules = replace(WALK, pressure_passages=((plate, LOWER),))
         self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
         self.assertEqual(self.bot.plan_navigation(goal, rules=RULES).status, "unreachable")
         rules = replace(rules, open_passages=(LOWER,))
@@ -181,7 +185,7 @@ class NavigationPassageTests(_PlacementHarness):
 
     async def test_pressure_passage_retains_partial_result_when_plate_stays_pressed(self):
         plate, inactive, active = await self.pressure_corridor()
-        rules = NavigationRules(vertical_radius=0, pressure_passages=((plate, LOWER),))
+        rules = replace(WALK, pressure_passages=((plate, LOWER),))
         send = self.packets.send
         events = []
         armed = False
@@ -272,7 +276,7 @@ class NavigationPassageTests(_PlacementHarness):
             *(self.block((5, y, 0), HASHED_AIR_RUNTIME_ID, layer=layer)
               for y, layer in product((100, 101), (0, 1))),
         )
-        rules = NavigationRules(vertical_radius=0, pressure_passages=((plate, LOWER), (pad2, door2)))
+        rules = replace(WALK, pressure_passages=((plate, LOWER), (pad2, door2)))
         self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
         route = await self.bot.navigate(goal, rules=rules, timeout=4)
         self.assertEqual((route.status, route.frames), ("unreachable", 0))
@@ -287,7 +291,7 @@ class NavigationPassageTests(_PlacementHarness):
         b = self.b
         self.bot._entities = self.movement._entities = Entities(self.packets, own_runtime_id=7)
         self.movement._entities.start()
-        rules = NavigationRules(vertical_radius=0, pressure_passages=((plate, LOWER),))
+        rules = replace(WALK, pressure_passages=((plate, LOWER),))
         send = self.packets.send
         events = []
         injected = False
@@ -315,7 +319,7 @@ class NavigationPassageTests(_PlacementHarness):
     async def test_players_share_a_pressed_plate_and_use_the_observed_opening(self):
         plate, inactive, active = await self.pressure_corridor()
         await self.passer(8.5)
-        rules = NavigationRules(vertical_radius=0, pressure_passages=((plate, LOWER),))
+        rules = replace(WALK, pressure_passages=((plate, LOWER),))
         send = self.packets.send
         events = []
         pressed = left = reset = False
@@ -422,7 +426,7 @@ class NavigationPassageTests(_PlacementHarness):
                     released = True
                     await self.deliver(self.block(plate, inactive), self.block(lower, WOOD_CLOSED))
 
-        rules = NavigationRules(vertical_radius=0, pressure_passages=((plate, lower),))
+        rules = replace(WALK, pressure_passages=((plate, lower),))
         goal = FootGoal((17, 100, 5))
         with patch.object(self.packets, "send", update), ExitStack() as scope:
             if announced:
@@ -450,7 +454,7 @@ class NavigationPassageTests(_PlacementHarness):
 
     async def test_pressure_passage_rejects_a_door_reclosed_before_entering(self):
         plate, inactive, active = await self.pressure_corridor()
-        rules = NavigationRules(vertical_radius=0, pressure_passages=((plate, LOWER),))
+        rules = replace(WALK, pressure_passages=((plate, LOWER),))
         send = self.packets.send
         events = []
         armed = False
@@ -476,7 +480,7 @@ class NavigationPassageTests(_PlacementHarness):
     async def test_pressure_passage_preserves_the_initially_open_door(self):
         plate, inactive, active = await self.pressure_corridor()
         await self.deliver(self.block(LOWER, WOOD_OPEN))
-        rules = NavigationRules(vertical_radius=0, pressure_passages=((plate, LOWER),))
+        rules = replace(WALK, pressure_passages=((plate, LOWER),))
         send = self.packets.send
         events = []
         armed = released = False
@@ -503,10 +507,16 @@ class NavigationPassageTests(_PlacementHarness):
 
     async def test_one_authorized_door_is_opened_crossed_and_restored(self):
         await self.corridor()
-        self.assertEqual(self.bot.plan_navigation(GOAL).status, "unreachable")
-        self.assertEqual((await self.bot.navigate(GOAL)).status, "unreachable")
+        default_plan = self.bot.plan_navigation(GOAL)
+        self.assertEqual(default_plan.status, "found")
+        self.assertEqual(default_plan.edits, (NavigationEdit("dig", (1, 100, 0), LOWER, "minecraft:acacia_door"),))
+        self.assertEqual(default_plan.passages, ())
+        blocked = self.bot.plan_navigation(GOAL, rules=WALK)
+        self.assertEqual((blocked.status, blocked.edits, blocked.passages), ("unreachable", (), ()))
+        self.assertEqual((await self.bot.navigate(GOAL, rules=WALK)).status, "unreachable")
         self.assertFalse(self.wire.sent)
         plan = self.bot.plan_navigation(GOAL, rules=RULES)
+        self.assertEqual(plan.edits, ())
         self.assertEqual(plan.passages, (NavigationPassage((1, 100, 0), LOWER, (WOOD_CLOSED, WOOD_UPPER)),))
         self.assertFalse(self.wire.sent)
         events = []

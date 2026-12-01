@@ -26,7 +26,7 @@ from .authentication import (
 from .beds import BedObservation, Beds, PlayerRespawnPoint, _BedEvent
 from .biome_data import BiomeDefinition
 from .block_data import BlockCollisionBoxes
-from .block_raycast import BlockRaycastResult, MiningFaceResult
+from .block_raycast import BlockRaycastResult, MiningFaceResult, _UNIT_BOX
 from .blocks import (
     Blocks, BlockChange, BlockEntityUpdate, BlockMatch, BlockObservation, BlockSearchResult, BlockState, BlockStateObservation,
     BlockUpdate, ColumnCoverage, ColumnCoverageEvent, ColumnCoverageInvalidated, DimensionBounds, MiningEvent,
@@ -86,7 +86,7 @@ from .movement import (
 )
 from .navigation import (
     BlockPlacementGoal, NavigationEdit, NavigationEvent, NavigationGoal, NavigationPlan, NavigationResult, NavigationRules,
-    _block_placement_probe,
+    _DEFAULT_SUPPORT_BLOCKS, _block_placement_probe, _tower_top_probe,
 )
 from .passages import _PassageClickUnavailable
 from .placement import (
@@ -2101,15 +2101,15 @@ class Bot:
 
     def _navigation_dig_rule(self, position, *, require_dry=True):
         blocks = self._blocks
-        if blocks is None or (require_dry and blocks._stance_air(blocks.observed_block(position, layer=1)) is not True):
+        target = None if blocks is None else blocks._navigation_dig_target(position)
+        if target is None or target[1][0].position != position:
             return None
-        block = blocks.observed_block(position)
-        state = None if block is None else blocks._vanilla_state(block.runtime_id)
-        if state is None or state.is_air or not state.unit_cube or state.mining_rule is None:
+        if require_dry and not all(
+            blocks._stance_air(blocks.observed_block(part.position, layer=1)) is True
+            and blocks._navigation_dig_clearance(part.position) is True for part in target[1]
+        ):
             return None
-        if require_dry and blocks._navigation_dig_clearance(position) is not True:
-            return None
-        return state
+        return target
 
     def _navigation_edit_resources(self, rules: NavigationRules, owned_request):
         if not self._navigation_edits_supported():
@@ -2122,20 +2122,34 @@ class Bot:
         stacks = Counter(replace(_stack_snapshot(item), net_id=None) for item in slots.values())
         resource_snapshot = (mine_denied, build_denied, registry, stacks)
 
+        protected = rules._resolve_dimensions(self._blocks.dimension_id).protected_digs if rules.protected_digs else ()
+
         def can_dig(position):
-            state = self._navigation_dig_rule(position, require_dry=False)
-            if state is None:
+            target = self._navigation_dig_rule(position, require_dry=False)
+            if target is None:
+                return False
+            state, parts = target
+            if any(part.position in protected for part in parts):
                 return False
             required = state.mining_rule.required
             return bool(slots) if required is None else any(
                 registry is not None and registry.name_for_id(item.id) in required for item in slots.values()
             )
 
-        digs = can_dig if rules.max_digs and rules.dig_blocks and slots else None
-        count = 0
-        if rules.max_placements and registry is not None and self._containers is not None:
-            count = sum(item.stack_size for item in slots.values() if registry.name_for_id(item.id) == rules.support_block)
-        return _NavigationEditResources(digs, count, resource_snapshot, mine_denied, build_denied)
+        digs = can_dig if rules.max_digs != 0 and rules.dig_blocks != () and slots else None
+        materials = ()
+        if rules.max_placements != 0 and registry is not None and self._containers is not None:
+            counts = Counter()
+            for item in slots.values():
+                name = registry.name_for_id(item.id) if item.id and item.stack_size > 0 else None
+                if name is not None:
+                    counts[name] += item.stack_size
+            names = rules.support_blocks
+            if names is None:
+                names = (*_DEFAULT_SUPPORT_BLOCKS, *sorted(counts.keys() - set(_DEFAULT_SUPPORT_BLOCKS)))
+            materials = tuple((name, counts[name]) for name in names if counts[name])
+        return _NavigationEditResources(can_dig=digs, snapshot=resource_snapshot, mine_denied=mine_denied,
+                                        build_denied=build_denied, placement_materials=materials)
 
     async def _transfer_navigation_item(self, inventory, source, destination, slots, admit, time_left):
         containers = self._containers
@@ -2261,23 +2275,31 @@ class Bot:
             return max(0, deadline - loop.time())
 
         dig = edit.kind == "dig"
-        dig_state = self._navigation_dig_rule(edit.position) if dig else None
-        if dig and (dig_state is None or dig_state.name != edit.block_name):
+        tower = edit._tower_landing
+        dig_target = self._navigation_dig_rule(edit.position) if dig else None
+        if dig and (dig_target is None or dig_target[0].name != edit.block_name):
+            validate_edit(None)
+            return "unknown"
+        if not dig and blocks._navigation_support_state(edit.block_name) is None:
             validate_edit(None)
             return "unknown"
         placement_goal = None if dig else BlockPlacementGoal(edit.position)
+        dig_parts = () if dig_target is None else dig_target[1]
+        paired_break = dig_parts if len(dig_parts) > 1 else ()
+        dig_outline = blocks._navigation_door_outline_at if paired_break else None
 
         def click_ray():
             if dig:
-                return blocks._sample_mining_face(edit.position, encoded=True)
-            probe = _block_placement_probe(placement_goal, blocks)
+                return blocks._sample_mining_face(edit.position, encoded=True, outline_at=dig_outline)
+            probe = (_tower_top_probe(blocks, edit.stance) if tower is not None
+                     else _block_placement_probe(placement_goal, blocks))
             return BlockRaycastResult("miss", blocks.dimension_id) if probe is None else probe(movement.input_position)
 
         def eligible(item):
             name = None if registry is None else registry.name_for_id(item.id)
             if not dig:
                 return name == edit.block_name and item.stack_size > 0
-            required = dig_state.mining_rule.required
+            required = dig_target[0].mining_rule.required
             return required is None or name in required
 
         selected = inventory.selected_slot
@@ -2369,7 +2391,7 @@ class Bot:
 
                 def check_start():
                     if held():
-                        if self._navigation_dig_rule(edit.position) != dig_state:
+                        if self._navigation_dig_rule(edit.position) != dig_target:
                             validate_edit(None)
                         elif mark():
                             return
@@ -2390,28 +2412,50 @@ class Bot:
 
                 async def advance_mining():
                     current_item = self._navigation_inventory_slot(inventory, slot)
-                    if (not current_edit() or self._navigation_dig_rule(edit.position) != dig_state
+                    if (not current_edit() or not target_still_safe()
                             or inventory.selection_revision != selection or inventory.selected_slot != slot
                             or current_item is None or not eligible(current_item)):
                         raise MiningFaceUnavailable("target_changed")
                     return await advance()
 
+                def target_still_safe():
+                    if not paired_break:
+                        return self._navigation_dig_rule(edit.position) == dig_target
+                    # The two valid removal packets can arrive in either order.
+                    for part in dig_parts:
+                        current = blocks.observed_block(part.position)
+                        if ((current != part and blocks._stance_air(current) is not True)
+                                or blocks._stance_air(blocks.observed_block(part.position, layer=1)) is not True
+                                or blocks._navigation_dig_clearance(part.position) is not True):
+                            return False
+                    return True
+
                 await blocks.mine_block(
                     edit.position, face=None, timeout=time_left(), before_start=check_start, _accept_update=accept_air,
-                    _send_actions=send_actions, _advance=advance_mining,
+                    _send_actions=send_actions, _advance=advance_mining, _outline_at=dig_outline,
+                    _paired_break=paired_break,
                 )
-                air = all(blocks._stance_air(blocks.observed_block(edit.position, layer=layer)) is True
-                          for layer in (0, 1))
-                return "confirmed" if air else "unknown"
+                air = all(blocks._stance_air(blocks.observed_block(part.position, layer=layer)) is True
+                          for part in dig_parts for layer in (0, 1))
+                return "confirmed" if air and (not paired_break or target_still_safe()) else "unknown"
             if self._containers is None:
                 return "unreachable"
+            if tower is not None:
+                hit = click_ray()
+                if hit.status != "hit" or not await refresh_edit():
+                    return "unknown"
+                await movement.look_at(tuple(cell + local for cell, local in zip(hit.position, hit.click_pos, strict=True)))
+                for i in range(4):
+                    await advance(takeoff=held if i == 0 else None)
+                if not movement._tower_above_placement(tower):
+                    return "unknown"
             eye = movement.input_position
             hit = click_ray()
             if hit.status != "hit":
                 return "unknown" if hit.status == "unknown" else "unreachable"
             assert hit.position is not None and hit.face is not None and hit.click_pos is not None
             await movement.look_at(tuple(cell + local for cell, local in zip(hit.position, hit.click_pos, strict=True)))
-            if not await refresh_edit():
+            if tower is None and not await refresh_edit():
                 return "unknown"
 
             def validate_click():
@@ -2428,7 +2472,13 @@ class Bot:
                 state = blocks._observed_2225_block_state(edit.position)
                 if (state is not None and state.name == edit.block_name
                         and blocks._stance_support(edit.position) is True
+                        and blocks.observed_block_collision_boxes(edit.position) == (_UNIT_BOX,)
                         and blocks._stance_air(blocks.observed_block(edit.position, layer=1)) is True):
+                    if tower is not None:
+                        while movement._jump_floor_y is not None:
+                            await advance()
+                        await advance()
+                        await advance()
                     self._notify_placement_completion(result, self._placement_completion_observers,
                                                       "placement completion observer failed")
                     return "confirmed"

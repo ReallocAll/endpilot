@@ -23,8 +23,11 @@ class NavigationEditPlanTests(unittest.IsolatedAsyncioTestCase):
     STONE = test_navigation.BlockApproachTests.STONE
     OBSIDIAN = vanilla_block_state_from_properties("minecraft:obsidian", {}, hashed=True).runtime_id
     WATER = vanilla_block_state_from_properties("minecraft:water", {"liquid_depth": 0}, hashed=True).runtime_id
-    RULES = NavigationRules(search_radius=4, vertical_radius=1, max_digs=1, max_placements=1,
-                            dig_blocks=("minecraft:stone",))
+    RULES = NavigationRules(
+        search_radius=4, vertical_radius=1, max_digs=1, max_placements=1,
+        dig_blocks=("minecraft:stone",), support_block="minecraft:stone",
+        allow_swimming=False, allow_sprinting=False, allow_parkour=False,
+    )
     START = (0, 100, 0)
 
     asyncSetUp = test_navigation.BlockApproachTests.asyncSetUp
@@ -56,8 +59,8 @@ class NavigationEditPlanTests(unittest.IsolatedAsyncioTestCase):
         names[0] = "dirt"
         self.assertEqual(rules.dig_blocks, ("minecraft:stone",))
         self.assertEqual(rules.support_block, "minecraft:cobblestone")
-        self.assertEqual(NavigationRules().max_digs, 0)
-        self.assertEqual(NavigationRules().max_placements, 0)
+        self.assertIsNone(NavigationRules().max_digs)
+        self.assertIsNone(NavigationRules().max_placements)
         for kwargs in ({"max_digs": -1}, {"max_placements": True}, {"max_placements": 1.5}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 NavigationRules(**kwargs)
@@ -70,7 +73,8 @@ class NavigationEditPlanTests(unittest.IsolatedAsyncioTestCase):
         obstacle = route[1]
         self.terrain(route, obstructions=(obstacle,))
         goal = FootGoal(route[-1])
-        self.assertEqual(self.bot.plan_navigation(goal).status, "unreachable")
+        self.assertEqual(self.bot.plan_navigation(goal, rules=replace(self.RULES, max_digs=0)).status,
+                         "unreachable")
         self.assertEqual(self.plan(goal, rules=replace(self.RULES, dig_blocks=())).status, "unreachable")
         self.assertEqual(self.plan(goal, can_dig=False).status, "unreachable")
 

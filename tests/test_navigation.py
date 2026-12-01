@@ -2133,6 +2133,62 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(self.moving_input()[0].pos.z, .70)
         self.assert_released()
 
+    async def test_cancel_during_first_ground_send_releases_only_a_handed_off_direction(self):
+        pillar = {(2, 220, 2): self.STONE, (2, 221, 2): self.STONE}
+        for accepted in (False, True):
+            with self.subTest(accepted=accepted):
+                self.prepare_diagonal_floor(blocked=pillar)
+                start = self.bot.movement_state.feet_position
+                self.stream.sent.clear()
+                entered = asyncio.Event()
+                send = self.stream.send
+                held_during_send = []
+
+                async def pause_first_send(packet, **kwargs):
+                    held_during_send.append(self.movement._action_lock.locked())
+                    if not entered.is_set():
+                        if accepted:
+                            await send(packet, **kwargs)
+                        entered.set()
+                        await asyncio.Future()
+                    await send(packet, **kwargs)
+
+                with patch.object(self.stream, "send", pause_first_send):
+                    task = asyncio.create_task(self.bot.navigate(FootGoal((6, 220, 3))))
+                    try:
+                        await asyncio.wait_for(entered.wait(), 1)
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    finally:
+                        if not task.done():
+                            task.cancel()
+                            await asyncio.gather(task, return_exceptions=True)
+                self.assertFalse(self.movement._action_lock.locked())
+
+                if not accepted:
+                    self.assertEqual(self.stream.sent, [])
+                    self.assertFalse(self.bot.movement_state.moving)
+                    continue
+                drive, = self.moving_input()
+                self.assertLess(drive.pos.z, .70)
+                self.assertEqual(held_during_send, [True, True, True])
+                self.assert_released()
+                self.assertTrue(all(p.pos_delta.x == p.pos_delta.z == 0 for p in self.stream.sent[1:]))
+                self.assertTrue(self.bot.movement_state.moving)
+                old_stance = NearGoal(start, .01)
+                self.assertEqual(self.bot.plan_navigation(old_stance).status, "unknown")
+                result = await self.bot.navigate(old_stance, ticks=0)
+                self.assertNotEqual(result.status, "reached")
+                x, y, z = start
+                self.correct_position(x, y + 1.62, z, on_ground=True, tick=drive.client_tick - 1)
+                self.assertTrue(self.bot.movement_state.moving)
+                self.assertEqual(self.bot.plan_navigation(old_stance).status, "unknown")
+                recovered_eye = (drive.pos.x, drive.pos.y, drive.pos.z)
+                self.correct_position(*recovered_eye, on_ground=True, tick=self.stream.sent[-1].client_tick)
+                self.assertFalse(self.bot.movement_state.moving)
+                self.assertAlmostEqual(self.bot.movement_state.feet_position[2], drive.pos.z)
+
     async def test_crosses_adjacent_dry_path_and_carpet_at_footprint_height(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
@@ -4008,12 +4064,12 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 attempts = []
                 send = self.stream.send
 
-                async def block_second_input(packet):
+                async def block_second_input(packet, **kwargs):
                     attempts.append(packet)
                     if len(attempts) == 2:
                         self.set_block((1, 99, 0), ice)
                         await resume.wait()
-                    await send(packet)
+                    await send(packet, **kwargs)
 
                 with patch.object(self.stream, "send", block_second_input):
                     result = await asyncio.wait_for(self.bot.navigate(goal, ticks=ticks, timeout=.35), 1)
@@ -4170,7 +4226,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                             self.queue_sprint_speed(tick, .10)
 
                 self.stream.on_send = report
-                result = await self.bot.navigate(FootGoal((7, 100, 0)))
+                result = await self.bot.navigate(FootGoal((7, 100, 0)), rules=NavigationRules(allow_sprinting=False))
                 self.assertIsNotNone(started)
                 self.assertIsNotNone(released)
                 self.assertEqual(released, started + 1)
@@ -4676,7 +4732,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
                 self.stream.on_send = report
                 with self.time_navigation():
-                    result = await self.bot.navigate(goal, rules=NavigationRules(8, 0))
+                    result = await self.bot.navigate(goal, rules=NavigationRules(8, 0, allow_sprinting=False))
                 self.assertIsNotNone(boost)
                 self.assertEqual(result.status, "unreachable" if gap else "unknown")
                 self.assertFalse(self.jump_input())
@@ -4704,30 +4760,30 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 early = mode in ("before send", "corrected before early reset")
                 accepted = mode in ("after return", "corrected then completed")
 
-                async def gate(frame):
+                async def gate(frame, *, _before_send=None):
                     nonlocal boosted, neutral
                     tick = int(frame.client_tick)
                     if boosted is not None and neutral is None:
                         self.assertLessEqual(max(abs(frame.move.x), abs(frame.move.y)), 1e-12)
                         neutral = tick
                         if corrected:
-                            await send(frame)
+                            await send(frame, _before_send=_before_send)
                             x = frame.pos.x + (.02 if mode == "different grounded correction" else 0.)
                             self.correct_position(x, frame.pos.y, frame.pos.z, on_ground=True, tick=tick)
                         suspended.set()
                         await resume.wait()
                         if not corrected:
-                            await send(frame)
+                            await send(frame, _before_send=_before_send)
                         if not early:
                             self.queue_sprint_speed(tick, .10)
                         return
-                    await send(frame)
+                    await send(frame, _before_send=_before_send)
                     if boosted is None and frame.pos.x >= .9:
                         boosted = tick
                         self.queue_sprint_speed(boosted, .13, vanilla=True)
 
                 with self.time_navigation(), patch.object(self.stream, "send", gate):
-                    action = asyncio.create_task(self.bot.navigate(goal, rules=NavigationRules(8, 0)))
+                    action = asyncio.create_task(self.bot.navigate(goal, rules=NavigationRules(8, 0, allow_sprinting=False)))
                     try:
                         await asyncio.wait_for(suspended.wait(), 2)
                         self.assertEqual(any(f.client_tick == neutral for f in self.stream.sent), corrected)
@@ -4878,7 +4934,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 settings = SimpleNamespace(compression_algorithm=65535, compression_threshold=0)
                 packets = PacketConnection(SimpleNamespace(send=send), self.stream.protocol, settings)
                 with self.time_navigation(), patch.object(self.stream, "send", packets.send):
-                    action = asyncio.create_task(self.bot.navigate(goal, rules=NavigationRules(8, 0)))
+                    action = asyncio.create_task(self.bot.navigate(goal, rules=NavigationRules(8, 0, allow_sprinting=False)))
                     try:
                         await asyncio.wait_for(waiting.wait(), 2)
                         self.assertFalse(any(frame.client_tick == pending for frame in self.stream.sent))
@@ -4888,7 +4944,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                             with self.assertRaises(asyncio.CancelledError):
                                 await action
                             self.assertFalse(any(frame.client_tick == pending for frame in self.stream.sent))
-                            next_route = await self.bot.navigate(goal, rules=NavigationRules(8, 0))
+                            next_route = await self.bot.navigate(goal, rules=NavigationRules(8, 0, allow_sprinting=False))
                             self.assertEqual(next_route.frames, 0)
                             self.assertNotEqual(next_route.status, "reached")
                         else:
@@ -4936,7 +4992,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
                 self.stream.on_send = report
                 with patch("endpilot.movement.asyncio.sleep", yield_frame):
-                    result = await self.bot.navigate(goal, rules=NavigationRules(8, 0))
+                    result = await self.bot.navigate(goal, rules=NavigationRules(8, 0, allow_sprinting=False))
                 if mode == "reset":
                     self.assertEqual((result.status, result.stand_position), ("reached", (8, 100, 0)))
                     self.assertEqual(neutrals, [tick + 1 for tick in boosts])
@@ -4986,7 +5042,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual((frame.move.x, frame.move.y), (0, 0))
 
                 self.stream.on_send = report
-                action = asyncio.create_task(self.bot.navigate(goal, rules=NavigationRules(8, 0)))
+                action = asyncio.create_task(self.bot.navigate(goal, rules=NavigationRules(8, 0, allow_sprinting=False)))
                 try:
                     await asyncio.wait_for(sent_release.wait(), 2)
                     if mode == "stop":
@@ -5064,7 +5120,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
                 self.stream.on_send = report
                 with patch.object(self.movement, "_ground_target_directions", center), self.time_navigation():
-                    result = await self.bot.navigate(goal, rules=NavigationRules(8, 0))
+                    result = await self.bot.navigate(goal, rules=NavigationRules(8, 0, allow_sprinting=False))
                 self.assertIsNotNone(released)
                 continued = any(max(abs(frame.move.x), abs(frame.move.y)) > .01
                                 for frame in self.stream.sent if frame.client_tick > released)
@@ -5075,7 +5131,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mixed_corner_waits_for_a_sprint_reset_with_checked_coasting(self):
         goal = self.prepare_sprint_route(turn=True)
-        rules = NavigationRules(8, 0)
+        rules = NavigationRules(8, 0, allow_sprinting=False)
         for z in (0, 1):
             for y in (100, 101):
                 self.set_block((7, y, z), self.AIR)
@@ -5860,7 +5916,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         plan = self.bot.plan_navigation(goal, rules=rules)
         self.assertEqual((plan.status, plan.nodes, plan.cost),
                          ("found", ((0, 100, 0), (0, 100, 6)), Fraction(6)))
-        dry = NavigationRules(search_radius=10, vertical_radius=0)
+        dry = replace(rules, allow_swimming=False)
         self.assertEqual(self.bot.plan_navigation(goal, rules=dry).status, "unreachable")
         short = NavigationRules(search_radius=5, vertical_radius=0, allow_swimming=True)
         self.assertEqual(self.bot.plan_navigation(goal, rules=short).status, "range_limited")
@@ -5923,14 +5979,14 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                                      ("found", ((0, 100, 0), goal.position), Fraction(3 * span, 2)))
         self.assertEqual(self.stream.sent, [])
 
-    async def test_long_water_requires_opt_in_and_all_source_water_and_runout_cells(self):
+    async def test_long_water_honors_opt_out_and_requires_source_water_and_runout_cells(self):
         rules = NavigationRules(search_radius=13, vertical_radius=0, allow_swimming=True)
         self.prepare_water(columns=7)
         self.assertEqual(self.bot.plan_navigation(FootGoal((0, 100, 9)), rules=rules).status, "unreachable")
         self.blocks._updates.clear()
         self.prepare_water(columns=6, single_lane=True)
         goal = FootGoal((0, 100, 8))
-        dry = NavigationRules(search_radius=13, vertical_radius=0)
+        dry = replace(rules, allow_swimming=False)
         result = await self.bot.navigate(goal, rules=dry, ticks=220)
         self.assertEqual((result.status, result.frames), ("unreachable", 0))
         for cell, layer, replacement, restore, status in (
@@ -6023,7 +6079,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         expected_dry = tuple((0, 100, z) for z in range(far, lower[2] + 1))
         self.assertEqual((plan.status, plan.nodes, plan.cost),
                          ("found", ((0, 100, 0), *expected_dry, upper), far + 9))
-        denied = NavigationRules(search_radius=26, vertical_radius=8)
+        denied = replace(allowed, allow_swimming=False)
         self.assertNotEqual(self.bot.plan_navigation(goal, rules=denied).status, "found")
 
         # Start over an unsupported cell, with only the west side of the
@@ -6040,7 +6096,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
     async def replay_wading_shelf(self, *, confirm_lip=True, contradict_jump=False, dry_step=False, confirm_dry=True):
         goal, allowed, far = self.prepare_wading_shelf()
-        denied = NavigationRules(22, 0)
+        denied = replace(allowed, allow_swimming=False)
         self.assertEqual(self.bot.plan_navigation(goal, rules=denied).status, "unreachable")
         self.assertEqual(self.bot.plan_navigation(goal, rules=allowed).nodes,
                          ((0, 100, 0), (0, 100, far), goal.position))
@@ -8763,7 +8819,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         goal, _ = await self.prepare_boosted_ascent()
         self.report_ascent_effect("ADD")
         self.set_block(goal.position, self.STONE)
-        rules = NavigationRules(search_radius=1, vertical_radius=1, max_digs=1, dig_blocks=("minecraft:stone",))
+        rules = NavigationRules(
+            search_radius=1, vertical_radius=1, max_digs=1, max_placements=0, dig_blocks=("minecraft:stone",),
+        )
         resources = _NavigationEditResources(can_dig=lambda position: position == goal.position)
         with patch.object(self.bot, "_navigation_edit_resources", return_value=resources):
             plan = self.bot.plan_navigation(goal, rules=rules)
@@ -9031,7 +9089,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.set_block(cell, self.AIR, layer=1)
 
         rules = NavigationRules(allow_sprinting=True, allow_parkour=True, vertical_radius=2)
-        self.assertNotEqual(self.bot.plan_navigation(goal).status, "found")
+        self.assertNotEqual(self.bot.plan_navigation(goal, rules=replace(rules, allow_parkour=False)).status, "found")
         plan = self.bot.plan_navigation(goal, rules=rules)
         self.assertEqual((plan.status, plan.nodes, plan.edits), ("found", (source, goal.position), ()))
         column = XZGoal((goal.position[0], goal.position[2]))
@@ -9072,7 +9130,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((plan.status, plan.nodes), ("found", (source, goal.position)))
         graph = self.movement._navigation_graph(self.blocks, source, rules)
         self.assertEqual(graph.parkour_chains(source, destination=goal.position)[goal.position].middle, middle)
-        self.assertNotEqual(self.bot.plan_navigation(goal).status, "found")
+        self.assertNotEqual(self.bot.plan_navigation(goal, rules=replace(rules, allow_parkour=False)).status, "found")
         self.set_block((-4, 26, -1), self.STONE)
         self.assertNotEqual(self.bot.plan_navigation(goal, rules=rules).nodes, (source, goal.position))
 
@@ -9296,7 +9354,8 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_parkour_keeps_verified_route_when_terrain_edits_are_permitted(self):
         goal, original = self.prepare_parkour_chain()
-        rules = replace(original, max_digs=1, dig_blocks=("minecraft:stone",), max_placements=1)
+        rules = replace(original, max_digs=1, dig_blocks=("minecraft:stone",),
+                        max_placements=1, support_block="minecraft:stone")
         resources = _NavigationEditResources(lambda _: True, place_count=1)
         plan = self.movement.plan_navigation(self.blocks, goal, rules, edit_resources=lambda *_: resources)
         self.assertEqual((plan.status, plan.nodes, plan.edits),
@@ -9419,7 +9478,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.set_block(cell, self.STONE if cell in high | low else self.AIR)
                     self.set_block(cell, self.AIR, layer=1)
         goal = FootGoal((7, 24, 2))
-        ordinary = self.bot.plan_navigation(goal, rules=NavigationRules(vertical_radius=2))
+        ordinary = self.bot.plan_navigation(goal, rules=NavigationRules(vertical_radius=2, allow_parkour=False))
         self.assertEqual(ordinary.status, "found")
         self.assertTrue(any(y == 23 for _, y, _ in ordinary.nodes))
         rules = NavigationRules(allow_sprinting=True, allow_parkour=True, vertical_radius=2)
@@ -9486,7 +9545,8 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.set_block(cell, self.AIR, layer=1)
         self.set_block(gate, closed)
         self.set_position(-11.5, 5.5, y=25.62, on_ground=True)
-        options = dict(allow_sprinting=True, allow_parkour=True, vertical_radius=2, search_radius=12)
+        options = dict(allow_sprinting=True, allow_parkour=True, vertical_radius=2, search_radius=12,
+                       max_digs=0, max_placements=0)
 
         blocked = self.bot.plan_navigation(goal, rules=NavigationRules(**options))
         self.assertNotEqual(blocked.status, "found")
@@ -9519,11 +9579,11 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.set_block((-9, 25, 4), upper)
 
         options = dict(search_radius=12, vertical_radius=0, allow_sprinting=True,
-                       max_digs=1, dig_blocks=("minecraft:stone",))
+                       max_digs=1, max_placements=0, dig_blocks=("minecraft:stone",))
         both = NavigationRules(**options, allow_parkour=True, pressure_passages=((plate, door),))
-        pressure = NavigationRules(**options, pressure_passages=((plate, door),))
+        pressure = NavigationRules(**options, allow_parkour=False, pressure_passages=((plate, door),))
         parkour = NavigationRules(**options, allow_parkour=True)
-        neither = NavigationRules(**options)
+        neither = NavigationRules(**options, allow_parkour=False)
 
         preferred = self.bot.plan_navigation(goal, rules=both)
         self.assertEqual((preferred.status, preferred.nodes, preferred.edits, preferred.passages),
@@ -9948,9 +10008,10 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.queue_sprint_speed(frame.client_tick, .13, vanilla=True)
 
         with patch.object(transport, "send", gate):
-            # Default navigation may not drive or jump on the isolated route.
+            # With parkour forbidden, the isolated route sends no drive or jump.
             action = asyncio.current_task()
-            denied = await self.bot.navigate(goal, ticks=120, timeout=2.75)
+            denied = await self.bot.navigate(goal, rules=replace(rules, allow_parkour=False),
+                                             ticks=120, timeout=2.75)
             self.assertNotEqual(denied.status, "reached")
             self.assertFalse(attempts)
             action = asyncio.create_task(self.bot.navigate(goal, rules=rules, ticks=120, timeout=2.75))
@@ -13630,10 +13691,10 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         release_error = ConnectionError("neutral send failed")
         events = []
 
-        async def fail_neutral_send(packet):
+        async def fail_neutral_send(packet, **kwargs):
             if packet.move.x == packet.move.y == 0.0:
                 raise release_error
-            await send(packet)
+            await send(packet, **kwargs)
 
         with patch.object(self.stream, "send", fail_neutral_send):
             with self.assertRaises(ConnectionError) as caught:
@@ -16714,11 +16775,11 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 resume = asyncio.Event()
                 attempts = []
 
-                async def send_with_gate(packet):
+                async def send_with_gate(packet, **kwargs):
                     attempts.append(packet)
                     if len(attempts) == blocked_send:
                         await resume.wait()
-                    await send(packet)
+                    await send(packet, **kwargs)
 
                 self.stream.send = send_with_gate
                 try:

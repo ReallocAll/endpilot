@@ -31,8 +31,13 @@ STONE_ID = 101
 OTHER_ITEM_ID = 102
 STONE_NAME = "minecraft:stone"
 WATER = vanilla_block_state_from_properties("minecraft:water", {"liquid_depth": 0}, hashed=True).runtime_id
-DIG = NavigationRules(search_radius=5, vertical_radius=1, max_digs=1, dig_blocks=(STONE_NAME,))
-PLACE = NavigationRules(search_radius=5, vertical_radius=1, max_placements=1)
+EDIT_RULES = NavigationRules(
+    search_radius=5, vertical_radius=1, max_digs=0, max_placements=0,
+    allow_swimming=False, allow_sprinting=False, allow_parkour=False,
+    dig_blocks=(STONE_NAME,), support_block=STONE_NAME,
+)
+DIG = replace(EDIT_RULES, max_digs=1)
+PLACE = replace(EDIT_RULES, max_placements=1)
 
 
 class NavigationEditExecutionTests(_PlacementHarness):

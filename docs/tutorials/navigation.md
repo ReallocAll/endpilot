@@ -5,6 +5,49 @@ Use `Bot.plan_navigation()` to inspect a route around an obstacle and
 This tutorial uses a stone block to obstruct the view of a furnace and verifies
 the click by reading a slot from the window opened by the server.
 
+## Choose navigation rules
+
+With no rules argument, `plan_navigation()` and `navigate()` can use
+swimming, sprinting, and parkour. They can also plan digs and placements
+without a caller-specified count limit. Placement uses dirt or cobblestone
+from inventory by default. Active door opening needs permission. Planning
+reads the cache, and execution still checks the route, available resources,
+and server permissions.
+
+In your own survival world, use `NavigationRules.all_actions()` to also
+allow ordinary wooden doors and fence gates, and let the bot choose any
+verified support material from its inventory.
+
+```python
+from endpilot import FootGoal, NavigationRules
+
+goal = FootGoal((10, 220, 5))
+result = await bot.navigate(goal, rules=NavigationRules.all_actions())
+```
+
+For a route that must leave blocks intact, explicitly set both edit limits
+to zero. This configuration still allows the default movement options.
+
+```python
+rules = NavigationRules(max_digs=0, max_placements=0)
+```
+
+For the MCP tools `plan_block_interaction` and `start_block_interaction`,
+pass both edit limits inside `rules`. Use these arguments to target the
+furnace in this tutorial without digging or placing blocks.
+
+```json
+{
+  "x": 9,
+  "y": 221,
+  "z": 8,
+  "rules": {
+    "max_digs": 0,
+    "max_placements": 0
+  }
+}
+```
+
 ## Prepare the world
 
 Complete the [quickstart](../../README.md#try-it-offline) with the NetherNet
@@ -73,7 +116,11 @@ async def run(stop: bool) -> None:
         await bot.wait_for_position_sync()
 
         goal = BlockInteractionGoal(TARGET, max_distance=5.0)
-        rules = NavigationRules(search_radius=3, vertical_radius=0)
+        rules = NavigationRules(
+            search_radius=3, vertical_radius=0,
+            allow_swimming=False, allow_sprinting=False, allow_parkour=False,
+            max_digs=0, max_placements=0,
+        )
         plan = bot.plan_navigation(goal, rules=rules)
         print("Plan:", plan.status, plan.nodes, plan.cost, plan.expanded)
 
@@ -139,10 +186,10 @@ With the desired block item selected in survival mode, pass the final match to
 identifies the clicked support.
 
 ```python
-from endpilot import BlockPlacementGoal
+from endpilot import BlockPlacementGoal, NavigationRules
 
 goal = BlockPlacementGoal((10, 220, 8))
-route = await bot.navigate(goal)
+route = await bot.navigate(goal, rules=NavigationRules(max_digs=0, max_placements=0))
 if route.status == "reached":
     hit, = route.matches
     placement = await bot.place_block(
@@ -157,12 +204,14 @@ and reports the resulting server observations. [Placement reference](../referenc
 
 ## Clear an obstacle and bridge a missing block
 
-Both edit limits default to zero. Set `max_digs` and `max_placements` to the
-maximum number of each edit the navigation call may make. `dig_blocks`
-authorizes exact block names. The bot still needs a usable tool and a reachable
-mining face. `support_block` selects a stable full block from inventory to fill
-an observed air gap using a reachable supporting face. Navigation requires
-a complete observed route to the original goal under the proposed edits.
+Set `max_digs` and `max_placements` to cap each type of edit for the entire
+navigation call. Both default to `None` for no caller-specified count limit.
+Use `dig_blocks` to limit mining to exact block names, `()` to allow no
+materials, or `None` to permit any eligible material. The bot still needs a
+usable tool and a reachable mining face. Pass a block name as `support_block`
+to use a particular support or `None` to select a verified support from
+inventory. Navigation requires a complete observed route to the original goal
+under the proposed edits.
 The execution search can prove this route across windows. The preview in
 this example stays in one window and permits one stone break and one
 cobblestone placement.
@@ -194,6 +243,7 @@ await bot.wait_for_column_coverage((0, 0), range(13, 14))
 goal = FootGoal((8, 220, 2))
 rules = NavigationRules(
     search_radius=8, vertical_radius=1, max_digs=1, max_placements=1,
+    allow_swimming=False, allow_sprinting=False, allow_parkour=False,
     dig_blocks=("minecraft:stone",), support_block="minecraft:cobblestone",
 )
 plan = bot.plan_navigation(goal, rules=rules)
@@ -238,10 +288,39 @@ destination coordinates from your route.
 ```python
 from endpilot import FootGoal, NavigationRules
 
-rules = NavigationRules(open_passages=((8, 220, 5),))
+rules = NavigationRules(
+    open_passages=((8, 220, 5),), max_digs=0, max_placements=0,
+)
 result = await bot.navigate(FootGoal((10, 220, 5)), rules=rules)
 print(result.status, result.stand_position, result.reason)
 ```
+
+Use `allow_open_doors=True` to let the bot open ordinary wooden doors and
+fence gates it encounters, including those absent from the initial cache.
+Use `excluded_passages` to prohibit both empty-hand opening and authorized
+pressure-plate operation of specific passages. An exclusion takes priority
+over both the global permission and a matching entry in `open_passages`.
+
+Use `BlockRef` to keep a stored exception bound to its dimension. This example
+allows door operation during transit through shared terrain, protects the barn
+gate in the Overworld, and sets both edit limits to zero. The same coordinates
+elsewhere follow that dimension's passage rules. Bare coordinate triples bind
+to the dimension where the call starts. Use `protected_digs` to protect
+specific blocks in routes that allow digging.
+
+```python
+from endpilot import BlockRef, FootGoal, NavigationRules
+
+barn_gate = BlockRef(dimension="minecraft:overworld", pos=(20, 220, 4))
+rules = NavigationRules(
+    allow_open_doors=True, excluded_passages=(barn_gate,),
+    max_digs=0, max_placements=0,
+)
+result = await bot.navigate(FootGoal((22, 220, 4)), rules=rules)
+```
+
+If a player opens the excluded gate, the bot can walk through after checking
+clearance. It leaves the player's door state alone.
 
 For a self-resetting wooden pressure plate beside a wooden door, set
 `NavigationRules.pressure_passages` to pairs of plate and door-lower-half
@@ -253,8 +332,13 @@ approached from the other side, also list the door in `open_passages` to
 allow an empty-hand click.
 
 ```python
-rules = NavigationRules(pressure_passages=(((7, 220, 5), (8, 220, 5)),))
+rules = NavigationRules(
+    pressure_passages=(((7, 220, 5), (8, 220, 5)),),
+    max_digs=0, max_placements=0,
+)
 ```
+
+Both sides of a pressure-passage pair must refer to the same dimension.
 
 After clearing the plate and door, navigation checks that the plate is
 unpowered and the door has returned to its initial state. If a reverse
@@ -413,8 +497,9 @@ submitted frame. Cancellation or timeout ends a gradual turn at its last
 submitted aim.
 
 The [chest approach example](../../examples/approach_chest.py) uses the
-`approach_block()` shortcut and opens the chest from the selected face. For
-window lifecycle and item transfers, see [Work with containers](containers.md).
+`approach_block()` shortcut, which keeps its dry, zero-edit route, and opens
+the chest from the selected face. For window lifecycle and item transfers,
+see [Work with containers](containers.md).
 
 ## Follow an entity around obstacles
 
@@ -423,10 +508,11 @@ arrival. The action follows the same observed entity instance for its entire
 lifetime.
 
 ```python
-from endpilot import EntityNearGoal
+from endpilot import EntityNearGoal, NavigationRules
 
 goal = EntityNearGoal(entity.entity_id, radius=1.5)
-result = await bot.navigate(goal, follow=True, ticks=200, timeout=25)
+rules = NavigationRules(max_digs=0, max_placements=0)
+result = await bot.navigate(goal, rules=rules, follow=True, ticks=200, timeout=25)
 print(result.status, result.stand_position, result.frames)
 ```
 
@@ -540,8 +626,9 @@ reach the ladder, and clear, dry support where the bot steps off. Set
 `vertical_radius` high enough to include the landing. Allow time and frames
 for the climb or descent as well as the walks on either side.
 
-Use `NavigationRules(allow_sprinting=True)` to let `Bot.navigate()` sprint on
-verified straight stretches of dry, full-height ground in ordinary Survival.
+By default, `Bot.navigate()` can sprint on verified straight stretches
+of dry, full-height ground in ordinary Survival. Set `allow_sprinting=False`
+to require walking speed on those stretches.
 The bot chooses sprinting from the route and current movement conditions for
 all supported goal types. It walks when its observed food level is six or
 less, when the level is unknown, or when the route needs a slower approach.
@@ -553,9 +640,10 @@ effective movement speed reported by the server when it agrees with the
 observed Speed effect and base walk speed. Support, clearance and the
 stopping path are checked as the route or terrain changes.
 
-On protocol 2225, set both `allow_parkour=True` and `allow_sprinting=True`
-to enable parkour in ordinary Adventure or Survival. Both options default to
-`False`. The planner considers parkour while looking for a route that needs
+On protocol 2225, parkour in ordinary Adventure or Survival requires both
+`allow_parkour` and `allow_sprinting`, which default to `True`. Set
+`allow_parkour=False` to keep ordinary jumps and sprinting while prohibiting
+parkour. The planner considers parkour while looking for a route that needs
 no digging or placement. Parkour uses the original goal's timeout and frame
 budget.
 
@@ -609,12 +697,11 @@ The crossing requires grounded server corrections at slab height and then bank
 height, each matched to a submitted input. The bot releases movement input and
 settles on the far bank before resuming ordinary walking.
 
-Set `NavigationRules(allow_swimming=True)` to let `Bot.navigate()` consider
-straight source-water crossings on protocol 2225. Swimming is off by
-default. The planner compares verified dry and permitted water routes in
-the same search. A crossing costs the configured walking cost times the
-horizontal distance between its endpoints. Block edits and passage openings
-still require their own authorization.
+On protocol 2225, `Bot.navigate()` considers verified source-water crossings
+by default. Use `NavigationRules(allow_swimming=False)` to prohibit swimming.
+The planner compares verified dry and permitted water routes in the same
+search. A crossing costs the configured walking cost times the horizontal
+distance between its endpoints.
 
 Navigation checks for source water in the primary layer and air in the
 extra layer along the crossing. It also checks body clearance, the shape

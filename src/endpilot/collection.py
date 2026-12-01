@@ -685,7 +685,8 @@ class _BlockCollector:
         deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
         visible = BlockInteractionGoal(position, max_distance=_ORDINARY_MINING_REACH)
         adjacent = AllGoal((BlockFaceGoal(position), visible))
-        rules = NavigationRules(search_radius=int(search_radius))
+        rules = NavigationRules(search_radius=int(search_radius), allow_swimming=False,
+                                allow_sprinting=False, allow_parkour=False, max_digs=0, max_placements=0)
         route = await self.movement._navigate_goal(
             self.blocks, visible, rules, ticks, deadline=deadline, preferred_goal=adjacent, settle_epoch=settle_epoch,
         )
@@ -704,7 +705,8 @@ class _BlockCollector:
         if (busy := self.harvest._window_busy()) is not None:
             return HarvestToolAcquisition(busy)
         goal = BlockInteractionGoal(chest.position, max_distance=_ORDINARY_MINING_REACH)
-        rules = NavigationRules(search_radius=int(search_radius))
+        rules = NavigationRules(search_radius=int(search_radius), allow_swimming=False,
+                                allow_sprinting=False, allow_parkour=False, max_digs=0, max_placements=0)
         async with asyncio.timeout(timeout):
             route = await self.movement._navigate_goal(self.blocks, goal, rules, ticks)
         self._check_connection()
@@ -1571,9 +1573,12 @@ async def _observe_mined_block(
                     if result.status == "pickup_unconfirmed" and follow_ticks:
                         movement = blocks.movement
                         start_tick = movement._tick
+                        rules = NavigationRules(search_radius=int(search_radius), allow_swimming=False,
+                                                allow_sprinting=False, allow_parkour=False,
+                                                max_digs=0, max_placements=0)
                         route = await movement._navigate_drop(
                             blocks, drop.entity_id, lambda: observation.drop_anchor(drop),
-                            NavigationRules(search_radius=int(search_radius)), follow_ticks, deadline=deadline.when(),
+                            rules, follow_ticks, deadline=deadline.when(),
                         )
                         result = observation.result()
                         reached = route.status == "reached"

@@ -21,7 +21,7 @@ from .blocks import BlockChange, BlockUpdate
 from .bot import Bot
 from .inventory import HeldItemStack
 from .login import LoginRefused, SessionEnd
-from .navigation import BlockInteractionGoal, BlockInteractionMatch, NavigationResult, NavigationRules
+from .navigation import BlockInteractionGoal, BlockInteractionMatch, BlockRef, NavigationResult, NavigationRules
 from .protocol import DEFAULT_PROTOCOL, _supports_feature
 from .resource_packs import ResourcePackDecision, ResourcePackError
 from .skin import Skin
@@ -84,6 +84,54 @@ class _JoinFailure(TypedDict):
     message: str | None
     diagnostic: str
     attempts: NotRequired[list[_JoinAttempt]]
+
+
+class _NavigationBlockRef(TypedDict):
+    __pydantic_config__ = {"strict": True, "extra": "forbid"}
+
+    dimension: int | str
+    pos: list[int]
+
+
+_NavigationPosition = list[int] | _NavigationBlockRef
+
+
+class _NavigationOptions(TypedDict, total=False):
+    __pydantic_config__ = {"strict": True, "extra": "forbid"}
+
+    all_actions: bool
+    allow_swimming: bool
+    allow_sprinting: bool
+    allow_parkour: bool
+    allow_open_doors: bool
+    max_digs: int | None
+    max_placements: int | None
+    dig_blocks: list[str] | None
+    support_block: str | None
+    open_passages: list[_NavigationPosition]
+    excluded_passages: list[_NavigationPosition]
+    pressure_passages: list[list[_NavigationPosition]]
+    protected_digs: list[_NavigationPosition]
+
+
+def _navigation_position(value: _NavigationPosition) -> tuple[int, ...] | BlockRef:
+    if isinstance(value, dict):
+        return BlockRef(dimension=value["dimension"], pos=tuple(value["pos"]))
+    return tuple(value)
+
+
+def _interaction_rules(search_radius: int, vertical_radius: int, max_expansions: int,
+                       options: _NavigationOptions | None) -> NavigationRules:
+    changes = dict(options or {})
+    make_rules = NavigationRules.all_actions if changes.pop("all_actions", False) else NavigationRules
+    for name in ("open_passages", "excluded_passages", "protected_digs"):
+        if name in changes:
+            changes[name] = tuple(map(_navigation_position, changes[name]))
+    if "pressure_passages" in changes:
+        changes["pressure_passages"] = tuple(tuple(map(_navigation_position, pair))
+                                             for pair in changes["pressure_passages"])
+    return make_rules(search_radius=search_radius, vertical_radius=vertical_radius,
+                      max_expansions=max_expansions, **changes)
 
 
 class _JoinError(RuntimeError):
@@ -578,11 +626,22 @@ class MCPPlayer:
 
     async def plan_block_interaction(
         self, x: int, y: int, z: int, max_distance: float = 5.0, search_radius: int = 8,
-        vertical_radius: int = 4, max_expansions: int = 16384,
+        vertical_radius: int = 4, max_expansions: int = 16384, *, rules: _NavigationOptions | None = None,
     ) -> _InteractionPlan:
-        """Plan a standing position with a clear hit on the target using observed terrain."""
+        """Plan a standing position with a clear hit on the target using observed terrain.
+
+        The optional rules object overrides SDK action defaults. Set all_actions to
+        true to start with every SDK action permitted, then set any exceptions.
+        Null dig or placement limits mean unlimited. Null dig_blocks means any
+        diggable material, an empty array permits none, and null support_block
+        selects material from inventory. Coordinate lists accept [x, y, z] for the
+        starting dimension or {"dimension": ..., "pos": [x, y, z]} for a fixed one.
+        Each pressure_passages entry contains a plate coordinate followed by its door.
+        Excluded passages cannot be opened by the bot. Protected digs mark cells
+        that cannot be mined during navigation.
+        """
         goal = BlockInteractionGoal((x, y, z), max_distance)
-        rules = NavigationRules(search_radius, vertical_radius, max_expansions)
+        rules = _interaction_rules(search_radius, vertical_radius, max_expansions, rules)
         plan = self.connected_bot().plan_navigation(goal, rules=rules)
         cost = None if plan.cost is None else {"numerator": plan.cost.numerator,
                                                "denominator": plan.cost.denominator}
@@ -592,13 +651,17 @@ class MCPPlayer:
 
     async def start_block_interaction(
         self, x: int, y: int, z: int, max_distance: float = 5.0, search_radius: int = 8,
-        vertical_radius: int = 4, max_expansions: int = 16384, ticks: int = 160, timeout: float = 15,
+        vertical_radius: int = 4, max_expansions: int = 16384, ticks: int = 160, timeout: float = 15, *,
+        rules: _NavigationOptions | None = None,
     ) -> _InteractionStart:
-        """Start bounded navigation to a block hit. Read its outcome with observe_walk."""
+        """Start bounded navigation to a block hit. Read its outcome with observe_walk.
+
+        The optional rules object has the same action permissions as plan_block_interaction.
+        """
         bot = self.connected_bot()
         self._check_movement_slot()
         goal = BlockInteractionGoal((x, y, z), max_distance)
-        rules = NavigationRules(search_radius, vertical_radius, max_expansions)
+        rules = _interaction_rules(search_radius, vertical_radius, max_expansions, rules)
         task = asyncio.create_task(bot.navigate(goal, rules=rules, ticks=ticks, timeout=timeout))
         self._movement = _MovementAction(bot, task, goal)
         await asyncio.sleep(0)
@@ -786,15 +849,25 @@ def create_server(*extensions: Callable[["MCPServer", MCPPlayer], None],
     """Register extra tools against the same player as the built-in tools."""
     from mcp.server.mcpserver import MCPServer
     from mcp.server.mcpserver.exceptions import ToolError
+    from mcp.server.mcpserver.tools import Tool
     from mcp_types import CallToolResult, TextContent
-    from pydantic import StrictBool, StrictInt
+    from pydantic import ConfigDict, StrictBool, StrictInt, create_model
 
     from ._mcp_scripts import MCPScripts
 
     player = MCPPlayer(chat_languages=chat_languages)
     scripts = MCPScripts(player)
     player.add_connection_cleanup(scripts.close)
-    server = MCPServer("EndPilot", lifespan=player.lifespan)
+    navigation_tools = []
+    for action in (player.plan_block_interaction, player.start_block_interaction):
+        tool = Tool.from_function(action)
+        # A misplaced permission must be rejected before MCP drops extra arguments.
+        model = tool.fn_metadata.arg_model
+        strict_model = create_model(model.__name__, __base__=model, __config__=ConfigDict(extra="forbid"))
+        tool.fn_metadata.arg_model = strict_model
+        tool.parameters = strict_model.model_json_schema(by_alias=True)
+        navigation_tools.append(tool)
+    server = MCPServer("EndPilot", lifespan=player.lifespan, tools=navigation_tools)
 
     async def connect(url: str, name: str = "EndPilot", xuid: str | None = None, *,
                       accept_resource_packs: StrictBool = False, locale: str = DEFAULT_LOCALE,
@@ -844,8 +917,6 @@ def create_server(*extensions: Callable[["MCPServer", MCPPlayer], None],
     server.tool()(player.disconnect)
     server.tool()(player.observed_block)
     server.tool()(player.place_block)
-    server.tool()(player.plan_block_interaction)
-    server.tool()(player.start_block_interaction)
     server.tool()(player.request_sub_chunk)
     player._accounts.register(server)
     scripts.register(server)

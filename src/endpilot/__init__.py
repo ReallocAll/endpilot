@@ -54,7 +54,7 @@ from .login import LoginRefused, SessionEnd, WorldStart, WorldStartDeclined
 from .movement import BlockApproach, ForwardInput, MovementState, PositionObservation, PredictedLanding, PredictionStep
 from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, BlockFaceMatch, BlockInteractionGoal, BlockInteractionMatch,
-    BlockPlacementGoal, BlockPlacementMatch, EntityNearGoal, EntityVisibilityGoal, FootGoal, NavigationCosts,
+    BlockPlacementGoal, BlockPlacementMatch, BlockRef, EntityNearGoal, EntityVisibilityGoal, FootGoal, NavigationCosts,
     NavigationEdit, NavigationEvent, NavigationGoal, NavigationPassage, NavigationPlan, NavigationResult, NavigationRules, NearGoal,
     NearXZGoal, XZGoal, YGoal,
 )
@@ -111,6 +111,7 @@ __all__ = [
     "BlockPlacementGoal",
     "BlockPlacementMatch",
     "BlockRaycastResult",
+    "BlockRef",
     "BlockSearchResult",
     "BlockState",
     "BlockStateObservation",
