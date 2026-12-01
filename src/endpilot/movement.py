@@ -5138,7 +5138,7 @@ class Movement:
             # Other transitions can depend on more than their node columns;
             # they retain their existing per-action checks.
             if all(a[1] == b[1] and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
-                   for a, b in zip(nodes, nodes[1:])):
+                   for a, b in pairwise(nodes)):
                 for x, y, z in nodes:
                     column = (x, z)
                     flat_columns.add(column)
@@ -11949,15 +11949,53 @@ class Movement:
                             if not isinstance(edge, _OrdinaryEdge):
                                 invalidate("edge_unavailable")
                                 continue
-                            result = await cross_ordinary(edge, route[0])
+                            landing = route[0]
+                            result = await cross_ordinary(edge, landing)
                             if isinstance(result, NavigationResult):
                                 return result
                             if result is not None:
                                 invalidate(result)
                             else:
+                                landing_pose = self._input_position
+                                landing_stamp = None
+                                if (_is_gap_jump(anchor, landing) and len(route) > 1 and isinstance(goal, FootGoal)
+                                        and active_plan is not None and active_plan.status == "found"
+                                        and not (active_plan.edits or active_plan.passages or terrain_prefix
+                                                 or planned_edit or planned_passage or edit_submitted or proof_handoffs
+                                                 or passage_pause or passage_hold or opened_passages or pressure_passages
+                                                 or unrestored_passage)
+                                        and self._foot_cell(landing_pose) == landing and horizontal_speed() < _REST_SPEED):
+                                    landing_stamp = gap_prediction_stamp()
+                                    if landing_stamp is not None:
+                                        # Observe changes to the new flat suffix even during the completion callback.
+                                        update_flat_watch(route)
                                 if emit_event is not None:
                                     emit_event(NavigationEvent("transition_completed", original_goal,
                                                                plan=active_plan))
+                                    if landing_stamp is not None:
+                                        await asyncio.sleep(0)
+                                if landing_stamp is not None:
+                                    if (self._input_position is not landing_pose or self._teleport_pending is not None
+                                            or gap_prediction_stamp() != landing_stamp):
+                                        invalidate("position_changed")
+                                        continue
+                                    first = route[1]
+                                    if (direct_route((landing, first)) and dry_cruise_stance(landing)
+                                            and dry_cruise_stance(first)):
+                                        lx, ly, lz = landing_pose
+                                        feet = lx, ly - 1.62, lz
+                                        target = first[0] + .5, feet[1], first[2] + .5
+                                        if blocks._level_walk_clearance(feet, target) is not True:
+                                            invalidate("edge_unavailable")
+                                            continue
+                                    # Keep the landing at the head so the ordinary arrival and next-edge checks run.
+                                    anchor = landing
+                                    aimed_cell = corner_corridor = last_cruise_corridor = recenter_corridor = skipped_corner = None
+                                    gap_walk_origin = flat_walk_origin = walk_origin = last_ground_release = None
+                                    ground_contact_pose = ground_contact_position = None
+                                    path_frames = ()
+                                    rolling = False
+                                    continue
                                 active_plan = route = None
                             continue
                         elif is_stair_ascent(anchor, route[0]):

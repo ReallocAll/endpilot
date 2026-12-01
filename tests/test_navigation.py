@@ -9918,6 +9918,111 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(walked.cost, Fraction(5))
         self.assertEqual(self.stream.sent, [])
 
+    def prepare_gap_suffix(self):
+        self.prepare_gap()
+        tuff = vanilla_block_state_from_properties("minecraft:polished_tuff", {}, hashed=True).runtime_id
+        for x in range(-2, 10):
+            for z in range(-2, 4):
+                for y in range(99, 104):
+                    support = y == 99 and (z == 0 and (x == 0 or 2 <= x <= 8) or (x, z) == (0, 2))
+                    cell = x, y, z
+                    self.set_block(cell, tuff if support else self.AIR)
+                    self.set_block(cell, self.AIR, layer=1)
+        self.set_position(.5, .5, on_ground=True)
+        self.assertIs(self.blocks._gap_jump((0, 100, 0), (2, 100, 0)), False)
+        return FootGoal((8, 100, 0)), NavigationRules(9, 0)
+
+    async def test_ordinary_gap_keeps_its_checked_suffix_after_a_settled_landing(self):
+        goal, rules = self.prepare_gap_suffix()
+        landings, searches = [], []
+        plan_steps = _StandingGraph._plan_steps
+
+        def observe_search(graph, start, *args, **kwargs):
+            searches.append(start)
+            return plan_steps(graph, start, *args, **kwargs)
+
+        def event(row):
+            if row.kind == "transition_completed":
+                landings.append(len(self.stream.sent))
+                self.assertEqual(self.movement._foot_cell(self.movement._input_position), (2, 100, 0))
+
+        with self.time_navigation(), patch.object(_StandingGraph, "_plan_steps", observe_search):
+            result = await self.bot.navigate(goal, rules=rules, on_event=event)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertEqual(searches, [(0, 100, 0)])
+        after, = landings
+        self.assertTrue(any(frame.move.y > .01 for frame in self.stream.sent[after:]))
+        self.assertEqual(len(self.jump_input()), 1)
+        self.assert_released()
+
+    async def test_ordinary_gap_suffix_replans_before_walking_into_changed_terrain(self):
+        plan_steps = _StandingGraph._plan_steps
+        for wall_x in (3, 6):
+            with self.subTest(wall_x=wall_x):
+                goal, rules = self.prepare_gap_suffix()
+                searches, landings = [], []
+                self.stream.sent.clear()
+
+                def observe_search(graph, start, *args, **kwargs):
+                    searches.append((start, len(self.stream.sent)))
+                    return plan_steps(graph, start, *args, **kwargs)
+
+                def event(row):
+                    if row.kind == "transition_completed":
+                        landings.append(len(self.stream.sent))
+                        self.set_block((wall_x, 100, 0), self.STONE)
+                        self.set_block((wall_x, 101, 0), self.STONE)
+
+                with self.time_navigation(), patch.object(_StandingGraph, "_plan_steps", observe_search):
+                    result = await self.bot.navigate(goal, rules=rules, on_event=event)
+                after, = landings
+                self.assertEqual(searches[:2], [((0, 100, 0), 0), ((2, 100, 0), after)])
+                self.assertIn(result.status, ("unreachable", "unknown"))
+                self.assertFalse(any(any((frame.move.x, frame.move.y)) for frame in self.stream.sent[after:]))
+                self.assert_released()
+
+    async def check_gap_suffix_pose_change(self, change):
+        goal, rules = self.prepare_gap_suffix()
+        events, landings = [], []
+
+        def event(row):
+            events.append((row.kind, row.reason, len(self.stream.sent)))
+            if row.kind != "transition_completed" or landings:
+                return
+            landings.append(len(self.stream.sent))
+            change()
+
+        with self.time_navigation():
+            await self.bot.navigate(goal, rules=rules, on_event=event)
+        self.assertIn(("invalidated", "position_changed", landings[0]), events)
+        self.assertFalse(self.movement._action_lock.locked())
+
+    async def test_ordinary_gap_suffix_does_not_survive_teleport(self):
+        await self.check_gap_suffix_pose_change(lambda: self.set_position(.5, 2.5, teleport=True, on_ground=True))
+        self.assertAlmostEqual(self.movement.position[2], 2.5)
+
+    async def test_ordinary_gap_suffix_does_not_survive_external_motion(self):
+        binding = self.binding
+        impulse = self.stream.protocol.encode(binding.SetActorMotionPacket(runtime_id=1, motion=binding.Vec3(x=.2)))
+        await self.check_gap_suffix_pose_change(lambda: self.movement._on_packet(impulse))
+
+    async def test_ordinary_gap_suffix_yields_to_cancel_before_the_next_frame(self):
+        goal, rules = self.prepare_gap_suffix()
+        landings = []
+
+        def event(row):
+            if row.kind == "transition_completed":
+                landings.append(len(self.stream.sent))
+                asyncio.get_running_loop().call_soon(task.cancel)
+
+        with self.time_navigation():
+            task = asyncio.create_task(self.bot.navigate(goal, rules=rules, on_event=event))
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(landings, [len(self.stream.sent)])
+        self.assertFalse(self.movement._action_lock.locked())
+        self.assert_released()
+
     def prepare_ordinary_corner_jump(self):
         self.prepare_gap()
         self.set_block((0, 99, 0), self.AIR)
