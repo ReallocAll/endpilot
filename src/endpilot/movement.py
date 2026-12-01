@@ -5112,6 +5112,11 @@ class Movement:
                     or any((graph.walk_stance(cell) if graph.is_door(cell)
                             else blocks._carpet_walk_stance(cell, allow_path=True)) is not True for cell in cells)):
                 raise _StraightWalkUnsafe
+            passage_footprint = predicted and any(
+                graph.is_door(cell) or ((state := blocks.observed_block_state(cell)) is not None
+                                        and state.name.endswith("_pressure_plate"))
+                for cell in cells
+            )
 
             def height(px, pz):
                 footprint = _walking_footprint(cells[0][1], px, pz)
@@ -5121,8 +5126,9 @@ class Movement:
                 support = max(1 if blocks._walking_carpet(cell) else
                               -1 if blocks._dry_grass_path_stance(cell) is True else 0 for cell in footprint)
                 feet = (px, cells[0][1] + support / 16, pz)
+                # Plain carpet walking shares the ordinary dry-floor contact checks.
                 if predicted and (blocks._level_walk_clearance(feet, feet) is not True
-                                  or any(not carpet_column_clear(cell) for cell in footprint)):
+                                  or passage_footprint and any(not carpet_column_clear(cell) for cell in footprint)):
                     raise _StraightWalkUnsafe
                 return feet[1] + 1.62
 

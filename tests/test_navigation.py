@@ -2604,7 +2604,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(self.jump_input())
                 self.assert_released()
 
-    async def test_unreported_carpet_does_not_drive_after_contact_is_invalidated(self):
+    async def test_unreported_carpet_rechecks_contact_after_live_updates(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
         for fault in ("support", "airborne", "external", "position_only", "crawling", "unknown_actor", "cancel"):
@@ -2655,6 +2655,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                         if fault == "cancel":
                             with self.assertRaises(asyncio.CancelledError):
                                 await action
+                        elif fault == "unknown_actor":
+                            result = await action
+                            self.assertEqual((result.status, result.stand_position), ("reached", (2, 100, 0)))
                         else:
                             self.assertIn((await action).status, ("unknown", "unreachable"))
                     finally:
@@ -2665,7 +2668,10 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                             self.bot._entities = self.movement._entities = None
                 self.assertIsNotNone(cutoff)
                 self.assert_released()
-                self.assertTrue(all(not frame.input_data for frame in self.stream.sent[cutoff:]))
+                if fault == "unknown_actor":
+                    self.assertTrue(any(self.up in frame.input_data for frame in self.stream.sent[cutoff:]))
+                else:
+                    self.assertTrue(all(not frame.input_data for frame in self.stream.sent[cutoff:]))
                 self.assertIs(self.bot.movement_state.on_ground, False if fault == "airborne" else None)
 
     async def test_unreported_carpet_waits_for_grounding_after_uncommitted_transport_send(self):
