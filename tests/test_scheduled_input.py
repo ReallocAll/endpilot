@@ -1938,6 +1938,82 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await bot.close()
 
+    async def check_grounded_move_navigation(self, case, *, follow=False):
+        clock, bot = ManualClock(), Bot("GroundedMove")
+        b = bot.protocol.binding
+        cell = (6, 220, 8)
+        floor = b.Vec3(x=6.5, y=221.62, z=8.5)
+        rules = NavigationRules(search_radius=3, vertical_radius=0)
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(6.5, 221.82, 8.5))
+            try:
+                await self.observe_simulation_player(bot, wire)
+                await self.observe_simulation_section(bot, wire)
+                for x in (5, 6, 7):
+                    await self.observe_simulation_block(bot, wire, (x, 219, 8))
+                goal = FootGoal(cell)
+                if follow:
+                    uuid, peer = UUID(int=12), -21
+                    await self.observe(bot, wire, b.PlayerListPacket(entries=[b.PlayerListPacket.AddEntry(
+                        action=b.PlayerListPacketType.ADD, uuid=uuid, id=peer, name="Peer",
+                    )]))
+                    await self.observe(bot, wire, b.AddPlayerPacket(
+                        uuid=uuid, runtime_id=21, name="Peer", pos=b.Vec3(x=7.5, y=220., z=8.5),
+                        abilities_data=b.SerializedAbilitiesData(target_player=peer),
+                    ))
+                    goal = EntityNearGoal(peer, 1.05, expected_actor_type="minecraft:player",
+                                          expected_player_uuid=uuid)
+                for ms in (50, 100):
+                    await clock.wake_at(ms)
+                self.assertEqual([frame.client_tick for frame in wire.sent], [1, 2])
+                await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                    tick=1, on_ground=False, pos=b.Vec3(x=6.5, y=221.82, z=8.5), pos_delta=b.Vec3(y=-.5),
+                ))
+                self.assertIs(bot.movement_state.on_ground, False)
+                if case != "position_only":
+                    tick = {"stale": 1, "unsent": 3, "unticked": 0}.get(case, 2)
+                    await self.observe(bot, wire, b.MovePlayerPacket(
+                        player_id=1, pos=floor, on_ground=True, tick=tick,
+                        reset_position=int(case == "nonordinary"), riding_id=21 if case == "riding" else 0,
+                    ))
+                if case in ("position_only", "replacement_position"):
+                    await self.observe(bot, wire, b.ServerPlayerPostMovePositionPacket(pos=floor))
+                if case == "unknown_support":
+                    await self.observe_simulation_block(bot, wire, (6, 219, 8), 0xFFFFFFFE, layer=1)
+                if case == "newer_airborne":
+                    await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                        tick=2, on_ground=False, pos=floor,
+                    ))
+                observation = bot.position_observation
+                on_ground = case not in ("position_only", "newer_airborne")
+                self.assertIs(bot.movement_state.on_ground, on_ground)
+                before = len(wire.sent)
+                valid = case in ("current", "unticked")
+                with patch("endpilot.movement.perf_counter_ns", perf_counter_ns):
+                    plan = bot.plan_navigation(goal, rules=rules)
+                    # Planning does not retire the superseded correction for other actions.
+                    self.assertFalse(bot._movement._at_standing_height(cell[1]))
+                    result = await bot.navigate(goal, rules=rules, follow=follow, ticks=20, timeout=.2)
+                self.assertEqual(len(wire.sent), before)
+                self.assertIs(bot.position_observation, observation)
+                self.assertIs(bot.movement_state.on_ground, on_ground)
+                self.assertEqual((plan.status, result.status, result.frames, result.expanded),
+                                 ("found", "reached", 0, 1) if valid else ("unreachable", "unreachable", 0, 0))
+                self.assertEqual(result.stand_position, cell if valid else None)
+            finally:
+                await bot.close()
+
+    async def test_grounded_move_recovers_start_after_airborne_correction(self):
+        for case, follow in (("current", False), ("current", True), ("unticked", False)):
+            with self.subTest(case=case, follow=follow):
+                await self.check_grounded_move_navigation(case, follow=follow)
+
+    async def test_navigation_rejects_unusable_grounded_move_after_airborne_correction(self):
+        for case in ("stale", "unsent", "riding", "nonordinary", "unknown_support",
+                     "position_only", "replacement_position", "newer_airborne"):
+            with self.subTest(case=case):
+                await self.check_grounded_move_navigation(case)
+
     async def test_idle_fall_follows_correction_and_clips_to_observed_support(self):
         clock, bot = ManualClock(), Bot("IdleFall")
         b = bot.protocol.binding

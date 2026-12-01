@@ -1090,6 +1090,7 @@ class Movement:
         self._input_position: tuple[float, float, float] | None = None
         self._ground_correction_tick: int | None = None
         self._server_grounding: _PlayerCorrection | None = None
+        self._grounded_move_landing: PositionObservation | None = None
         self._observe_travel_position: Callable[[int | None, bool | None, tuple[float, float, float], float], None] | None = None
         self._observed_ground: bool | None = None
         self._fall_velocity: float | None = None
@@ -1212,6 +1213,7 @@ class Movement:
     def _clear_pose_observations(self, *, keep_actor_flags: bool = False) -> None:
         self._fall_velocity = None
         self._predicted_descent = None
+        self._grounded_move_landing = None
         if not keep_actor_flags:
             self._actor_flag_words.clear()
         self._pose_intents.clear()
@@ -1427,6 +1429,7 @@ class Movement:
     def _invalidate_prediction_pose(self) -> None:
         # Remember a disqualifying pose even if it clears before send returns.
         self._prediction_pose_revision += 1
+        self._grounded_move_landing = None
         self._discard_predicted_jump()
         self._predicted_descent = None
         self._idle_fall_contact = None
@@ -1648,6 +1651,7 @@ class Movement:
         return self._position_observation
 
     def _accept_position(self, position, source) -> None:
+        self._grounded_move_landing = None
         self._discard_predicted_jump()
         self._idle_fall_contact = None
         self._tread_fall_release = None
@@ -1662,6 +1666,7 @@ class Movement:
         b = self.packets.protocol.binding
         ground_tick = None
         own_exit_pose = False
+        landed_by_move = False
         if raw.packet_id == b.DisconnectPacket.ID:
             # A kick may arrive before the transport itself closes.
             self._server_disconnected = True
@@ -1678,6 +1683,9 @@ class Movement:
             own_exit_pose = not packet.riding_id and int(packet.reset_position) != 3
             if self._awaiting_dismount_pose and not own_exit_pose:
                 return
+            grounding = self._server_grounding
+            landed_by_move = (grounding is not None and not grounding[1]
+                              and self._is_grounded_move(packet, after_tick=grounding[0]))
             self._observed_ground = bool(packet.on_ground)
             if packet.on_ground:
                 self._fall_velocity = None
@@ -1781,6 +1789,8 @@ class Movement:
                     if not stale_swimming:
                         self._swimming = observed
                         self._swim_metadata_tick = tick
+                        if observed and self._grounded_move_landing is not None:
+                            self._invalidate_prediction_pose()
                 for entry in packet.packed_items.data:
                     index = int(entry.id)
                     if index in (_ACTOR_FLAGS, _ACTOR_FLAGS_EXTENDED) and isinstance(entry.payload, b.DataItemInt64Payload):
@@ -1892,6 +1902,8 @@ class Movement:
         self._ray_pose_current = True
         self._ground_correction_tick = ground_tick
         self._awaiting_dismount_pose = False
+        if landed_by_move and self._grounded_move_pose():
+            self._grounded_move_landing = self._position_observation
         self._updated.set()
         if self._boat_input is not None:
             boat = self._active_boat()
@@ -2747,9 +2759,13 @@ class Movement:
             self._manual_vector = control_update.vector
             self._sneaking = sneaking
             self._sprint_key = sprint_key
+        if flight_switch is True or swim_change is True:
+            self._grounded_move_landing = None
         if boat is None:
             if self._input_position is origin:
                 self._input_position = next_pos
+                if next_pos != origin:
+                    self._grounded_move_landing = None
             if self._last_correction_tick == correction_tick:
                 self._velocity = next_velocity
         if fall_pose is not None and ordinary_step is not None and self._input_position is next_pos:
@@ -4304,6 +4320,8 @@ class Movement:
                 or (graph.allow_water and self._position_sequence == self._external_motion_position_sequence)):
             return "unknown"
         blocks = graph.blocks
+        if graph.grass_path_walking is not None and self._navigation_grounded_move(blocks):
+            return None
         carpet = graph.carpet_walking and blocks._walking_carpet(cell)
         if carpet and blocks._carpet_walk_stance(cell) is None:
             return "unknown"
@@ -4587,6 +4605,35 @@ class Movement:
             for other in _walking_footprint(cell[1], x, z)
         )
 
+    def _is_grounded_move(self, packet, *, after_tick: int) -> bool:
+        tick = int(packet.tick)
+        return (int(packet.player_id) == self.player_id and int(packet.reset_position) == 0
+                and not packet.riding_id and packet.on_ground
+                and (tick == 0 or max(after_tick, self._last_correction_tick) < tick < self._tick))
+
+    def _grounded_move_pose(self) -> bool:
+        return (self._ordinary_prediction_pose() is not None
+                and not (self._incompatible_pose() or self._gliding_or_crawling() or self._swimming))
+
+    def _navigation_grounded_move(self, blocks) -> bool:
+        report = self._grounded_move_landing
+        grounding = self._server_grounding
+        if (report is None or blocks._closed or report is not self._position_observation
+                or self._input_position != report.position or self._observed_ground is not True
+                or grounding is None or grounding[1] or self._unconfirmed_ground_release_tick is not None
+                or not self._grounded_move_pose()):
+            return False
+        feet = self.observed_feet_position
+        return feet is not None and blocks._level_walk_clearance(feet, feet) is True
+
+    def _rebase_grounded_move(self) -> None:
+        # The newer normal MovePlayer pose supersedes the older airborne prediction.
+        self._grounded_move_landing = None
+        self._server_grounding = None
+        self._finish_jump()
+        self._pending_landing = None
+        self._sprint_jump_extra = (0.0, 0.0)
+
     async def _acquire_recovery_stance(self, blocks, mining_epoch: int) -> bool:
         """Acquire the action lock at a standing pose after a routed pickup."""
         after_tick = None
@@ -4631,9 +4678,7 @@ class Movement:
             if raw.packet_id == b.MovePlayerPacket.ID:
                 packet = self.packets.protocol.decode(raw)
                 if int(packet.player_id) == self.player_id:
-                    tick = int(packet.tick)
-                    landed = (int(packet.reset_position) == 0 and not packet.riding_id and packet.on_ground
-                              and (tick == 0 or max(after_tick, self._last_correction_tick) < tick < self._tick))
+                    landed = self._is_grounded_move(packet, after_tick=after_tick)
                     move_landing = (self.position, self._server_grounding) if landed else None
             return ready()
 
@@ -4651,11 +4696,7 @@ class Movement:
                     acquired = world_is_current() and ready()
                     if acquired:
                         if landed_by_move():
-                            # The newer normal MovePlayer pose supersedes an older airborne prediction.
-                            self._server_grounding = None
-                            self._finish_jump()
-                            self._pending_landing = None
-                            self._sprint_jump_extra = (0.0, 0.0)
+                            self._rebase_grounded_move()
                         return True
                 finally:
                     if not acquired:
@@ -5268,6 +5309,8 @@ class Movement:
                     start = self._foot_cell(self._input_position)
                     inherited_speed = not legacy and near_anchor is None and self._observed_sprint_speed_at is not None
                     with blocks._track_missing_sections() if local_windows and ticks else nullcontext(()) as missing:
+                        if not legacy and near_anchor is None and self._navigation_grounded_move(blocks):
+                            self._rebase_grounded_move()
                         graph = self._navigation_graph(blocks, start, rules, legacy=legacy, ordinary_land=near_anchor is None)
                         start_status = self._navigation_start_status(graph, start)
                         # Fractional starts can need the calibrated walking model even to check their footing.
