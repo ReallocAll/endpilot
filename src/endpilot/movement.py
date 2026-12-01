@@ -5594,10 +5594,7 @@ class Movement:
             dx, dz = (dx > 0) - (dx < 0), (dz > 0) - (dz < 0)
             graph.ascent_jump_boost = self._navigation_ascent_boost(blocks)
             ascent_start = self._navigation_ascent_start(graph.ascent_jump_boost)
-            return (graph._window_clips_edge(source, destination, dx, dz)
-                    and graph.edge(source, destination, ascent_start=ascent_start) is False
-                    and graph.edge(source, destination, bounded=False, ascent_start=ascent_start) is True
-                    and graph._with_origin(source).edge(source, destination, ascent_start=ascent_start) is True)
+            return graph._window_handoff_open(source, destination, dx, dz, ascent_start=ascent_start)
 
         dry_cruise_stance = partial(_dry_cruise_stance, blocks)
 
@@ -7212,10 +7209,7 @@ class Movement:
         def direct_exit_open(window, next_window, stance, exit_cell):
             dx, dz = exit_cell[0] - stance[0], exit_cell[2] - stance[2]
             return (dry_cruise_stance(stance) and dry_cruise_stance(exit_cell)
-                    and window._window_clips_edge(stance, exit_cell, dx, dz)
-                    and window.edge(stance, exit_cell) is False
-                    and window.edge(stance, exit_cell, bounded=False) is True
-                    and next_window.edge(stance, exit_cell) is True)
+                    and window._window_handoff_open(stance, exit_cell, dx, dz, next_window=next_window))
 
         def direct_window_clear(level, start, end, next_window):
             if not next_window.in_bounds((math.floor(end[0]), level, math.floor(end[1]))):

@@ -2116,6 +2116,18 @@ class _StandingGraph:
             return False
         return not self.in_bounds((x + dx * extra, y, z + dz * extra))
 
+    def _window_handoff_open(
+        self, source: Cell, destination: Cell, dx: int, dz: int, *,
+        next_window: "_StandingGraph | None" = None, **edge_options,
+    ) -> bool:
+        if (not self._window_clips_edge(source, destination, dx, dz)
+                or self.edge(source, destination, **edge_options) is not False
+                or self.edge(source, destination, bounded=False, **edge_options) is not True):
+            return False
+        if next_window is None:
+            next_window = self._with_origin(source)
+        return next_window.edge(source, destination, **edge_options) is True
+
     def _with_origin(self, origin: Cell) -> "_StandingGraph":
         graph = copy(self)
         graph.origin = origin
