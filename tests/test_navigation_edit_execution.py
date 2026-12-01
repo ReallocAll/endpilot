@@ -14,6 +14,7 @@ from endpilot.blocks import HASHED_AIR_RUNTIME_ID, vanilla_block_state_from_prop
 from endpilot.entities import Entities
 from endpilot.movement import Movement
 from test_placement import STONE, _PlacementHarness
+from test_scheduled_input import ManualClock
 
 
 START = (0, 100, 0)
@@ -845,6 +846,7 @@ class NavigationEditExecutionTests(_PlacementHarness):
         self.assertEqual(self.inventory._observed_stack(1).count, 0)
 
     async def test_combined_route_replans_between_placement_and_dig(self):
+        self.enterContext(ManualClock().patch_movement())
         await self.corridor(obstacle=OBSTACLE, gap=GAP, support=1)
         rules = replace(DIG, max_placements=1)
         plans = []
@@ -919,6 +921,7 @@ class NavigationEditExecutionTests(_PlacementHarness):
                 self.assertFalse(self.movement._action_lock.locked())
 
     async def test_close_drains_inflight_placement(self):
+        self.enterContext(ManualClock().patch_movement())
         await self.corridor(gap=GAP, support=1)
         pending = await self.arm_click(self.bot.navigate(self.goal, rules=PLACE))
         await asyncio.wait_for(self.bot.close(), 1)
@@ -1096,6 +1099,7 @@ class NavigationEditExecutionTests(_PlacementHarness):
         self.assertEqual(self.wire.sent, [])
 
     async def test_carried_tool_swaps_into_a_full_hotbar_without_losing_displaced_item(self):
+        self.enterContext(ManualClock().patch_movement())
         await self.corridor(obstacle=OBSTACLE, tool=False)
         full = [self.slot(1, slot=index, item_id=OTHER_ITEM_ID, net_id=index + 101).item for index in range(36)]
         full[35] = self.slot(1, item_id=PICKAXE_ID, net_id=500, block_runtime_id=0).item
@@ -1117,6 +1121,7 @@ class NavigationEditExecutionTests(_PlacementHarness):
         self.assertEqual((await asyncio.wait_for(pending, 3)).status, "reached")
 
     async def test_two_carried_stacks_count_toward_plan_and_existing_hotbar_takes_priority(self):
+        self.enterContext(ManualClock().patch_movement())
         await self.corridor(gaps=(GAP, (3, 99, 0)))
         rules = replace(PLACE, max_placements=2)
         await self.deliver(self.slot(1, slot=10, item_id=STONE_ID, net_id=71, block_runtime_id=STONE))

@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from endpilot import Bot, ForwardInput, PlayerSimulationControls, PredictedLanding, simulate_player_step
+from endpilot import Bot, ForwardInput, PlayerSimulationControls, PredictedLanding, movement, simulate_player_step
 from endpilot.blocks import BlockUpdate, HASHED_AIR_RUNTIME_ID
 from endpilot.compression import PacketConnection
 from endpilot.login import JoinSession
@@ -48,6 +48,21 @@ class ManualClock:
         scope.enter_context(patch("endpilot.client_clock.perf_counter_ns", lambda: self.now_ns))
         scope.enter_context(patch("endpilot.movement.perf_counter_ns", lambda: self.now_ns))
         scope.enter_context(patch("endpilot.client_clock.sleep", self.sleep))
+        return scope
+
+    def patch_movement(self):
+        clock = self
+
+        class MovementAsyncio:
+            async def sleep(self, seconds):
+                clock.now_ns += max(0, round(seconds * 1_000_000_000))
+                await asyncio.sleep(0)
+
+            def __getattr__(self, name):
+                return getattr(asyncio, name)
+
+        scope = self.patch_scheduler()
+        scope.enter_context(patch.object(movement, "asyncio", MovementAsyncio()))
         return scope
 
     async def sleep(self, seconds):

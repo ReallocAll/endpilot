@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import ExitStack
 from dataclasses import replace
 from itertools import product
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from endpilot.entities import Entities
 from endpilot.movement import Movement
 from endpilot.protocol import write_batch
 from test_placement import STONE, _PlacementHarness
+from test_scheduled_input import ManualClock
 
 
 LOWER, UPPER = (2, 100, 0), (2, 101, 0)
@@ -362,15 +364,27 @@ class NavigationPassageTests(_PlacementHarness):
 
         rules = NavigationRules(vertical_radius=0, pressure_passages=((plate, lower),))
         goal = FootGoal((17, 100, 5))
-        with patch.object(self.packets, "send", update):
+        with patch.object(self.packets, "send", update), ExitStack() as scope:
+            if announced:
+                clock = ManualClock()
+                loop = asyncio.get_running_loop()
+                wall_time = loop.time
+                start = wall_time()
+                scope.enter_context(clock.patch_movement())
+                # Real time still advances if a packet wait stalls the simulated input.
+                scope.enter_context(patch.object(loop, "time", lambda: max(wall_time(), start + clock.now_ns / 1e9)))
             result = await self.bot.navigate(goal, rules=rules, timeout=5)
         self.assertFalse(self.clicks())
+        frames = [packet for packet in self.wire.sent if isinstance(packet, b.PlayerAuthInputPacket)]
         self.assertEqual(requested and pressed and released, announced)
         if announced:
             self.assertEqual((result.status, result.stand_position), ("reached", goal.position), result)
+            self.assertTrue(any(frame.raw_move_vector.x or frame.raw_move_vector.y for frame in frames))
+            self.assertEqual((frames[-1].raw_move_vector.x, frames[-1].raw_move_vector.y), (0, 0))
         else:
             self.assertIn(result.status, ("unknown", "budget"), result)
             self.assertFalse(pressed)
+            self.assertFalse(any(frame.raw_move_vector.x or frame.raw_move_vector.y for frame in frames))
         self.assertEqual(self.bot.observed_block_state(plate).runtime_id, inactive)
         self.assertEqual(self.bot.observed_block_state(lower).runtime_id, WOOD_CLOSED)
 
