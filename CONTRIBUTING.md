@@ -1,15 +1,14 @@
 # Contributing
 
-Follow the [installation guide](README.md#install) to set up Python and install
-the native codec. From the repository root, install both transport extras and
-the MCP extra used in CI.
+Use the same Python environment for the editable install and all tests. Install
+the transport and MCP extras used in CI from the checkout root.
+[Installation guide](docs/getting-started/install.md)
 
 ```sh
-python -m pip install -e ".[nethernet,raknet,mcp]"
+python -m pip install --only-binary=bedrock-protocol -e ".[nethernet,raknet,mcp]"
 ```
 
-On Windows, append `"aiortc==1.16.0" "aioice==0.14.1"` to the install command
-to use the NetherNet dependency pins from the installation guide.
+On Windows, use the NetherNet pins from the installation guide.
 
 For additional PNG skin and Xbox sign-in and account storage coverage, install
 the optional extras before running the suite.

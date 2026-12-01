@@ -1,17 +1,64 @@
 # Use custom skins and skin packs
 
-Complete the [SDK and NetherNet installation](../../README.md#install) for
-your platform. This example uses a local offline-mode NetherNet server.
-From a source checkout, add the `skin` extra for Pillow.
+Join a local offline-mode BDS on protocol 2225 with a custom PNG skin.
+The example then switches to a second PNG without reconnecting. Install the
+`skin` and `nethernet` extras in the Python environment where you run the
+script. For RakNet, use the `skin` and `raknet` extras instead.
+[Installation guide](../getting-started/install.md)
 
-```sh
-python -m pip install -e ".[nethernet,skin]"
+## Change the skin after joining
+
+Save the following as `skin_demo.py`, then run `python skin_demo.py` in the
+directory containing the script. The script creates
+a blue PNG in a temporary directory and loads it for login. After the bot
+spawns, it overwrites the PNG with an orange texture, loads a new snapshot, and
+then restores the original snapshot. The temporary file is removed at exit.
+
+```python
+import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from PIL import Image
+
+from endpilot import Bot, Skin
+
+
+async def main():
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "demo.png"
+        Image.new("RGBA", (64, 64), (40, 110, 220, 255)).save(path)
+        original = Skin.from_png(path)
+        bot = Bot("Knight", skin=original)
+        try:
+            await bot.join_nethernet("http://127.0.0.1:19132")
+            print(f"Spawned with runtime ID {bot.player_id}")
+            await asyncio.to_thread(input, "Press Enter to switch to orange. ")
+            Image.new("RGBA", (128, 128), (235, 125, 40, 255)).save(path)
+            await bot.change_skin(Skin.from_png(path))
+            await asyncio.to_thread(input, "Press Enter to switch back to blue. ")
+            await bot.change_skin(original)
+            await asyncio.to_thread(input, "Press Enter to leave. ")
+        finally:
+            await bot.close()
+
+
+asyncio.run(main())
 ```
 
-Use `.[raknet,skin]` for RakNet or select the corresponding extras when
-installing an EndPilot wheel. For Xbox login, include `xbox` in the same
-install, for example `python -m pip install -e ".[xbox,raknet,skin]"`.
-See the [Xbox login setup](login.md#sign-in-to-xbox-with-the-cli).
+For an offline RakNet listener at `127.0.0.1:19132`, replace the join call with
+`await bot.join_raknet("127.0.0.1", 19132)`. For a server that requires Xbox
+authentication, follow the [login tutorial](login.md) to pass a credential
+provider.
+
+Each `change_skin()` call returns after sending the update for the active
+session. Watch from a second client on a server that relays skin updates to see
+the bot go from blue to orange and back to blue. Overwriting the PNG leaves the
+earlier in-memory snapshot intact, so the last update can reuse `original`.
+
+Pass a skin pack entry to the same method with
+`await bot.change_skin(Skin.from_pack("outfits.mcpack", entry="ForestKnight"))`.
+The `change_skin(skin_id, rgba)` form also submits a solid-color 64×32 skin.
 
 ## Load a skin at login
 
@@ -20,8 +67,10 @@ to 8 bits per color sample. Choose `wide` for four-pixel arms (the default)
 or `slim` for three-pixel arms. Classic 64×32 Steve textures typically use
 `wide`.
 
-Pass `--skin` to use a PNG, `.mcpack` file, or unpacked skin-pack directory for
-one join. `--skin-model` chooses the arm width for a standalone PNG. A pack
+Use the `skin` extra with the extra for the endpoint below. Add `xbox` for
+the Xbox example. Pass `--skin` to use a PNG, `.mcpack` file, or unpacked
+skin-pack directory for one join.
+`--skin-model` chooses the arm width for a standalone PNG. A pack
 entry supplies its texture and geometry. These options work with both offline
 and Xbox login.
 
@@ -55,8 +104,10 @@ declared version for one login. In Python, call
 
 ## Save a skin for an Xbox account
 
-Use `account skin set` to attach a PNG or skin pack to a saved Xbox account
-with a verified XUID. Use `account skin clear` to remove the binding.
+With the `xbox` and `skin` extras installed, use `account skin set` to attach
+a PNG or skin pack to a saved Xbox account
+with a verified XUID. Use `account skin clear` to remove the binding. The
+join command below also needs the `raknet` extra and your server's host and port.
 
 ```sh
 python -m endpilot account skin set knight.png --name Knight --model slim
@@ -96,56 +147,3 @@ for a pack or `model` for a standalone PNG, and the account's `xuid` or
 to `true`. Use `account_skin_clear` to remove the saved binding. The CLI and
 MCP share the same account cache. The saved skin is applied on the next MCP
 join with that account, including `connect` and `switch_account`.
-
-## Change the skin after joining
-
-Save the following as `skin_demo.py`, then run `python skin_demo.py`. It creates
-a blue PNG in a temporary directory and loads it for login. After the bot
-spawns, it overwrites the PNG with an orange texture, loads a new snapshot, and
-then restores the original snapshot. The temporary file is removed at exit.
-
-```python
-import asyncio
-from pathlib import Path
-from tempfile import TemporaryDirectory
-
-from PIL import Image
-
-from endpilot import Bot, Skin
-
-
-async def main():
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / "demo.png"
-        Image.new("RGBA", (64, 64), (40, 110, 220, 255)).save(path)
-        original = Skin.from_png(path)
-        bot = Bot("Knight", skin=original)
-        try:
-            await bot.join_nethernet("http://127.0.0.1:19132")
-            print(f"Spawned with runtime ID {bot.player_id}")
-            await asyncio.to_thread(input, "Press Enter to switch to orange. ")
-            Image.new("RGBA", (128, 128), (235, 125, 40, 255)).save(path)
-            await bot.change_skin(Skin.from_png(path))
-            await asyncio.to_thread(input, "Press Enter to switch back to blue. ")
-            await bot.change_skin(original)
-            await asyncio.to_thread(input, "Press Enter to leave. ")
-        finally:
-            await bot.close()
-
-
-asyncio.run(main())
-```
-
-For RakNet, replace the join call with
-`await bot.join_raknet("127.0.0.1", 19132)`. For a server that requires Xbox
-authentication, follow the [login tutorial](login.md) to pass a credential
-provider.
-
-Each `change_skin()` call returns after sending the update for the active
-session. Watch from a second client on a server that relays skin updates to see
-the bot go from blue to orange and back to blue. Overwriting the PNG leaves the
-earlier in-memory snapshot intact, so the last update can reuse `original`.
-
-Pass a skin pack entry to the same method with
-`await bot.change_skin(Skin.from_pack("outfits.mcpack", entry="ForestKnight"))`.
-The `change_skin(skin_id, rgba)` form also submits a solid-color 64×32 skin.

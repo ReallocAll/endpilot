@@ -1,0 +1,108 @@
+# Start EndPilot over MCP
+
+Use the Python environment where you installed EndPilot with the `mcp` extra.
+Install the extra for your server's transport if you want to connect a player.
+For example, from the checkout root, install MCP and RakNet together.
+[Installation guide](install.md)
+
+```sh
+python -m pip install --only-binary=bedrock-protocol -e ".[mcp,raknet]"
+```
+
+Configure your MCP client to launch this command over stdio. Use the absolute
+path to the environment's Python executable if your client has a separate
+`PATH`. Set the server working directory to the directory containing any
+scripts you plan to pass by path to `run_script`.
+
+```sh
+python -m endpilot.mcp_server
+```
+
+You can initialize the MCP connection and list tools before starting BDS.
+
+## Connect and disconnect a player
+
+1. For a local BDS with `online-mode=false` and a RakNet listener, call
+   `connect` with `{"url": "raknet://127.0.0.1:19132"}`. Use your server's
+   actual host and port. The tool returns after spawn and reports the
+   transport and runtime player ID.
+2. Call `session_status` and look for `state="connected"`. The status includes
+   the selected protocol and server authority.
+3. Call `disconnect` with no arguments to leave the player session. The
+   stdio server stays available for the next connection.
+
+For NetherNet, install the `nethernet` extra and pass a full `https://` or
+`http://` signaling URL. A bare `host:port` or `[IPv6]:port` uses the SDK's
+HTTPS, HTTP, then RakNet selection rules. A port number alone does not
+identify the transport. [Server addresses](../tutorials/login.md#choose-a-server-address)
+
+`connect` defaults to the player name `EndPilot`, locale `en_US` and Bedrock
+protocol 2225. Pass an integer such as `{"protocol": 2193}` along with the URL
+to select another protocol supported by the installed codec. Gameplay support
+depends on the protocol. Xbox login requires 2225.
+[Protocol selection](../reference/session.md#select-a-protocol-for-one-server)
+
+If a join fails, inspect the tool error and
+`session_status.last_join_failure.diagnostic` for the known transport, stage
+and machine codes when available. Refusal messages are omitted for URLs that
+contain user information, a non-root path, a query or a fragment.
+
+`reconnect` opens a fresh connection using the last address and identity.
+With the `xbox` extra, call `account_list` to find a remembered XUID for
+`connect(url=..., xuid=...)`. Use `switch_account(xuid=...)` to join the last
+server with another remembered account. Both `reconnect` and `switch_account`
+retain the selected protocol and locale. [Xbox account setup](../tutorials/login.md#manage-saved-xbox-accounts)
+
+For offline login, pass a host-local PNG, single-entry `.mcpack`, or
+single-entry skin-pack directory as `skin_path` and install the `skin` extra.
+`reconnect` reads the source again. Switching identities clears the explicit
+path. Use `account_skin_set` for a remembered Xbox account.
+[Custom skins](../tutorials/skins.md#load-a-skin-at-login)
+
+## Observe chat in a script
+
+With the player connected, pass this Python snippet as the `source` argument
+to `run_script`.
+
+```python
+import asyncio
+
+
+async def main(bot):
+    def record(entry):
+        print(entry.kind, entry.author, entry.message, entry.translation_key, flush=True)
+
+    unsubscribe = bot.subscribe_chat(record)
+    try:
+        print("Observing chat for 10 seconds.", flush=True)
+        await asyncio.sleep(10)
+    finally:
+        unsubscribe()
+```
+
+Call `observe_script` with the returned `run_id`. After the readiness line
+appears, send a chat message from another player on the server. Pass the
+returned `cursor` to the next observation to read just the new output. The default
+`wait_seconds=0` returns the current snapshot immediately. A value from 0 to
+30 seconds lets you wait at the current cursor until more output arrives,
+the script finishes or the wait expires. `lost` counts expired output
+chunks. Cancelling an observation leaves the script and other observers
+running. Use `stop_script` with the run ID to end a running script.
+
+To render translated chat, add a local Bedrock `.lang` file to the launch
+arguments, then pass `locale="zh_CN"` to `connect`. Repeat `--chat-language`
+to provide more locales.
+
+```sh
+python -m endpilot.mcp_server --chat-language zh_CN /path/to/zh_CN.lang
+```
+
+The callback keeps ordinary text and exposes the original translation key and
+parameters when a translation is unavailable. Inspect compound or preformatted
+text through `raw_message`. Player command output arrives one record at a
+time in receive order, including repeats and errors. Formatted messages retain
+Bedrock formatting codes.
+[Chat entries](../reference/display.md#subscribe-to-chat-entries)
+
+Use the separately installable form extension to watch and answer server forms
+over MCP. [Action-form extension](../../examples/form_extension/README.md)

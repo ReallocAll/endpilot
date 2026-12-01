@@ -90,7 +90,7 @@ Use `await bot.wait_for_container_slots()` after opening the window. The
 helper fills compatible stacks before using observed empty slots and can
 move items across multiple stacks. Check `confirmed_count` and
 `stop_reason` before continuing, especially after a partial move.
-[Choose ranges and interpret partial results](../tutorials/containers.md#choose-ranges-and-interpret-partial-results)
+[Choose ranges and interpret partial results](#choose-ranges-and-interpret-partial-results)
 
 ### Move ranges from MCP scripts
 
@@ -142,6 +142,127 @@ the script cancels the call, the cancellation carries that result. An uncaught
 error reports the snapshot under
 `error.attributes.transfer_progress` in `observe_script`. Use `stop_script`
 to terminate the worker and drain its actions on the resident connection.
+
+## Transfer through dispensers, droppers, and powered hoppers
+
+Open the block with `open_container()` and wait for
+`wait_for_container_slots()`. The bot needs an observation of the primary
+block at the window position. Use `range(9)` for the dispenser or dropper
+side of `transfer_range()`, and `range(5)` for the hopper side. Narrow
+the range to select particular slots, or call `transfer_item()` to wait for
+and use the full window.
+
+Power a block hopper before transferring and keep it powered during the
+operation. You can check `bot.observed_block_state(position)` for
+`minecraft:hopper` with `properties["toggle_bit"] == 1`. A known unpowered
+hopper raises `RuntimeError` and an unknown state returns `unobserved`.
+If the observed block, power, or window changes before a step is sent,
+the result is `window_changed` and keeps any earlier confirmed steps.
+
+## Use a workstation
+
+Range transfers apply to the storage layouts above. For a workstation, read
+the observed slots and use the operations listed for that window.
+
+| Server window | Public slots and operations |
+| --- | --- |
+| Furnace, smoker, or blast furnace | Use exact-slot `put_into_container()` and `take_from_container()`: `0` is ingredient, `1` fuel, and `2` the result. Take the result rather than placing into that slot. |
+| Brewing stand | Put the ingredient in `0`, bottles in `1` through `3`, and fuel in `4` with `put_into_container()`. Use `take_from_container()` to retrieve bottles from `1` through `3`. |
+| Anvil | Use `put_into_container()` for input `1` and material `2`. These are EndPilot's logical slots; the window's content packet lists the inputs at `0` and `1`. Call `apply_anvil()` with a confirmed empty main inventory slot as the destination. |
+
+Check the matching server verdict for a slot move. For ongoing processing,
+read `bot.furnace_progress` or `bot.brewing_progress` separately. See the item
+reference for [crafting grids](#craft-from-the-observed-recipe-book),
+[enchanting](#observe-enchanting-choices), and
+[anvil previews](#preview-anvil-costs). For villager
+exchanges, use `open_trade()` and the current server quote with
+`execute_trade()` or `trade_many()`. For supported native economy quotes,
+`trade_many()` uses the payable count advertised by the server, including
+a discounted first ingredient such as a Hero of the Village quote.
+It prefers a compatible output stack, then an observed empty slot. With a
+full bag, it can reuse a source slot that the current payment fully empties.
+The matching staging receipts and the observed empty slot are required before
+it sends the exchange.
+
+For a visible `minecraft:villager_v2`, match `TradeOffers.trader_unique_id`
+to an `entity_id` in `bot.observed_entities` to read the villager's latest
+`trade_tier` and `trade_experience` metadata. Each field is `None` until
+observed for that actor instance. `TradeOffers.trader_tier` describes the
+window's last server quote. The actor can level up while that quote still
+reports the earlier tier. Use the server verdict to confirm an exchange.
+
+### Trade with a villager from MCP scripts
+
+In a script started with `run_script`, find the trader in
+`bot.observed_entities` and call `await bot.open_trade(trader.runtime_id)`.
+Read the latest window quote from `bot.trade_offers`. It is `None` when
+there is no current quote. Select an offer from `bot.trade_offers.offers` and use its `recipe_net_id` with
+`await bot.trade_many(recipe_net_id, count)`.
+
+The result's `confirmed_count` counts completed exchanges. Check
+`stop_reason` for an early stop and `requests` for the ordered stages and
+exchanges, their request IDs, and their verdicts. A request ID can be assigned
+before submission. A `not_sent` step was blocked before sending, while an
+`unconfirmed` step may still receive a verdict. Inspect `bot.inventory_slots`
+for observed stock.
+When the SDK attaches progress to a timeout or local cancellation, read
+`error.trade_progress`. If uncaught, it is reported in
+`observe_script.error.attributes.trade_progress`. Close the window with
+`await bot.close_container()`.
+
+## Choose ranges and interpret partial results
+
+- With `direction="take"`, the source range is in the open container and
+  the destination range is in the player's main inventory. With
+  `direction="put"`, supply those ranges in the opposite order.
+- Use forward, half-open ranges within the observed window's slots.
+  Ordinary single chests, barrels, and chest minecarts use `range(27)`.
+  Hopper minecarts use `range(5)`.
+  A double chest uses its server-reported 54-slot order. Main inventory
+  slots are in `range(36)`. For `transfer_inventory_range()`, use two
+  non-overlapping main inventory ranges. Open the player inventory screen,
+  or in protocol 2225 survival keep an observed ordinary single chest open
+  after its 27 slots arrive.
+- Use `transfer_container_range()` to move items within the open window
+  of a 27-slot ordinary chest, trapped chest, barrel, vanilla shulker box,
+  personal ender chest, or a 54-slot ordinary double chest with two
+  non-overlapping ranges.
+  For example, `await transfer_container_range(bot, item="minecraft:paper",
+  count=6, source_slots=range(20, 22), destination_slots=range(2, 4))`
+  fills compatible stacks first, then uses observed empty container slots.
+  For an ordinary double chest, observe both halves and their pairing before
+  opening the window. Use its 54-slot order even when opening from the other
+  half. Reopen the window after an observed split or replacement.
+  For an ender chest, observe the block before opening and wait for the
+  complete 27-slot contents. Within one connection, ender chests at
+  different positions or in different dimensions open the same personal
+  slots. Reopen the window after an observed block replacement.
+- Use the exact registered item name. The range helpers accept an optional
+  synchronous `match` that sees immutable `HeldItemStack` observations
+  with fields such as `aux_value` and `user_data_buffer`. Keep the
+  predicate free of side effects because it can run again before each step.
+- `confirmed_count` sums quantities confirmed at both ends of each request.
+  Check `stop_reason` and `steps` even when some items moved. For example,
+  `destination_full` can follow successful steps when the remaining items
+  do not fit. Predicate errors, wait failures, and cancellation can carry
+  `transfer_progress` on the original exception. This snapshot does not change
+  if a late reply updates the slots.
+- After a timeout or cancellation, a step without a `request_id` never went
+  out. An ID with no `verdict` means the request may still be sent or receive a
+  reply, not that the server received it. `verdict="SUCCESS"` with
+  `confirmed=None` means the server accepted the request but the available
+  slot evidence cannot establish how many items moved.
+- Before retrying an unsettled step, check `bot.session_end`, the active
+  `bot.open_window`, and the latest `bot.inventory_slots` and
+  `bot.container_slots`; do not blindly replay the original count.
+  If necessary, watch for fresh observations with
+  `subscribe_inventory_changes()` or `subscribe_container_slot_changes()`.
+  For packet-level diagnostics, subscribe before the transfer with
+  `bot.packets.subscribe_raw()` and match the decoded
+  `ItemStackResponsePacket` by the step's request ID in that session.
+
+To walk to a block and choose the interaction face before opening the
+container, see [Navigate to a furnace](../tutorials/navigation.md#interact-from-a-navigation-stance).
 
 ## Swap occupied slots in a chest or chest minecart
 

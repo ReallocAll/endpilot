@@ -182,6 +182,20 @@ Exceptions raised by the callback propagate to the caller. A failed decision
 ends the attempt before player initialization and the initial spawn event.
 Use spawn subscriptions for gameplay access after the join.
 
+## Pin a NetherNet server identity
+
+To pin a server, ask the operator for the lowercase SHA-256 hex digest of
+the server public key in DER SubjectPublicKeyInfo (SPKI) form. Obtain the
+digest through a trusted channel. Pass its 64 hex characters as
+`--server-key-sha256 HEX` to `join`. In Python, pass the digest as
+`server_key_sha256` to `Bot.join_address()` or `Bot.join_nethernet()`.
+For a bare address, pinning limits transport selection to NetherNet.
+
+With a pin, a missing, invalid, or mismatched NetherNet server identity fails
+the join. The pin check happens after the signaling offer is sent. On RakNet,
+the initial login precedes session encryption. Raw packet captures and login
+diagnostics can contain identity material on either transport.
+
 ## Inspect a join failure
 
 Join exceptions can carry an immutable `endpilot.JoinFailureDetails` in
@@ -382,7 +396,7 @@ a verdict. Reconnect with the same player identity and observe the affected
 slots before deciding whether to retry. In an active session, a matching late verdict settles its pending
 request; fresh slot observations can make a slot usable after incomplete
 corrections, but they neither settle an outstanding request nor change an earlier
-[`transfer_progress` snapshot](../tutorials/containers.md#choose-ranges-and-interpret-partial-results).
+[`transfer_progress` snapshot](items.md#choose-ranges-and-interpret-partial-results).
 
 If you need the native `DisconnectPacket`, call
 `await bot.wait_for_server_disconnect(timeout=10)` on an active bot. It raises

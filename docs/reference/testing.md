@@ -1,4 +1,6 @@
-# Testing and MCP
+# Testing and packet inspection
+
+<a name="testing-and-mcp"></a>
 
 ## Record a packet timeline
 
@@ -217,66 +219,8 @@ The second can include `"ep_alpha"` while that objective is advertised.
 
 ## Run the MCP server
 
-Follow the [SDK installation guide](../../README.md#install) for the codec and
-transport requirements, then install the MCP extra from the checkout.
-
-```sh
-python -m pip install -e ".[mcp]"
-```
-
-Configure your MCP client to launch `python -m endpilot.mcp_server` over stdio
-using the Python environment where you installed the SDK. Call `connect` with
-`host:port` or `[IPv6]:port` to use the SDK's HTTPS, HTTP, then RakNet selection
-rules. Use `https://host:port` or `http://host:port` for explicit NetherNet
-signaling, or `raknet://host:port` for explicit RakNet. A port number alone does
-not identify the transport. The default player name is `EndPilot` and the
-default locale is `en_US`. The default Bedrock protocol is 2225. Pass an
-integer such as `protocol=2193` to select a version supported by the installed
-codec for the resident player and its scripts. Xbox login requires protocol
-2225. Call `disconnect` when finished.
-
-When a join fails, the tool error and `session_status.last_join_failure.diagnostic`
-describe the known transport and failure stage, with machine codes when
-available. Session status shows the selected protocol and server authority.
-It omits refusal messages for URLs containing user information, a non-root
-path, a query or a fragment.
-If the server requires Xbox
-authentication, use `account_list` to find a remembered XUID, then call
-`switch_account(xuid=...)` for the last server or `connect(url=..., xuid=...)`.
-`reconnect` reuses the last address and identity. Both `reconnect` and
-`switch_account` retain the selected protocol.
-
-For offline login, pass a host-local PNG, single-entry `.mcpack`, or single-entry
-skin-pack directory as `skin_path`. Install the `skin` extra to load images.
-`reconnect` reads the source again. Switching to a different identity clears the
-explicit path. For a remembered Xbox account, use `account_skin_set` instead.
-
-To render translated chat entries, add a local Bedrock `.lang` file to the MCP
-server's launch arguments. Repeat `--chat-language` to provide other locales.
-
-```sh
-python -m endpilot.mcp_server --chat-language zh_CN /path/to/zh_CN.lang
-```
-
-Pass `locale="zh_CN"` to `connect` to use that language for the player.
-`reconnect` and `switch_account` retain the connection locale. File paths are
-configured in the host launch arguments. `subscribe_chat` keeps ordinary text
-and the original translation keys and parameters when no translation is
-available. Inspect compound or preformatted text through `raw_message`. Player
-command output is delivered one record at a time in the order received,
-including repeated records and errors. Formatted messages retain Bedrock
-formatting codes.
-
-Use `observe_script` to read script output after a cursor. Pass the returned
-`cursor` to the next observation. The default `wait_seconds=0` returns the
-current snapshot immediately. Use a JSON number from 0 to 30 seconds. A
-positive value waits when a running script has no output after that cursor.
-New output, script completion or the timeout returns a snapshot from the
-supplied cursor. Earlier cursors return the buffered output immediately.
-`lost` counts expired output chunks. Cancelling one observation allows the
-script and other observers to continue.
-
-[MCP tests](../../tests/test_mcp.py)
+Install the stdio server, connect a player and run scripts using the MCP
+getting-started guide. [Start EndPilot over MCP](../getting-started/mcp.md)
 
 ## Place a block
 
@@ -286,7 +230,7 @@ In Python, pass the support coordinates and face to `await bot.place_block()`.
 Supply either `expected_runtime_id` from the current session or a fully
 qualified vanilla `expected_block_name` such as `"minecraft:stone"`.
 Use `BlockPlacementGoal(destination)` to find a stance and get the support,
-face, and click point for an adjacent placement. [Navigation tutorial](../tutorials/navigation.md#navigate-to-place-a-block)
+face, and click point for an adjacent placement. [Placement goals](navigation.md#navigate-to-place-a-block)
 
 By default, the target is the observed air cell adjacent to the clicked face.
 Pass `replace=True` to target the clicked cell when its main layer is known
@@ -561,4 +505,4 @@ Use a server that sends the player a form through a plugin. Wait for
 `ModalFormRequestPacket` through `bot.packets`, pass that packet to
 `bot.get_pending_form()`, then answer or close the pending form. Check the
 server's form callback to confirm it handled the response.
-[Form reference](display.md#answer-player-forms) · [Form tests](../../tests/test_forms.py)
+[Form reference](display.md#answer-player-forms) · [Action-form MCP extension](../../examples/form_extension/README.md) · [Form tests](../../tests/test_forms.py)

@@ -384,6 +384,104 @@ attempt ended before an outcome was observed. The exception's
 `collection_progress` includes known refill evidence in the attempted
 results and the active target.
 
+## Replenish a missing harvest tool
+
+Use a local BDS with NetherNet HTTP signaling and the `nethernet` extra.
+Prepare the platform and single chest at the positions from the container
+tutorial. [Prepare a chest](../tutorials/containers.md#prepare-a-chest)
+
+Save the example below as `replenish_pickaxe.py` and run
+`python replenish_pickaxe.py` from the script directory. At the prompt,
+prepare the chest, clear the bot's inventory, put an iron pickaxe in chest
+slot 4, and place a diamond ore block nearby. Press Enter to transfer.
+
+```text
+replaceitem block 9 220 8 slot.container 4 minecraft:iron_pickaxe 1
+setblock 12 220 8 minecraft:diamond_ore
+```
+
+```python
+import asyncio
+
+from endpilot import Bot
+from endpilot.harvest import equip_harvest_tool_from_chest
+
+
+async def main() -> None:
+    chest = (9, 220, 8)
+    ore = (12, 220, 8)
+    bot = Bot("Knight")
+    try:
+        await bot.join_nethernet("http://127.0.0.1:19132")
+        await asyncio.to_thread(input, "Prepare the tool chest and ore, then press Enter. ")
+        await bot.wait_for_position_sync()
+        await bot.request_sub_chunk(ore)
+        await bot.wait_for_column_coverage((0, 0), range(13, 14))
+
+        result = await equip_harvest_tool_from_chest(
+            bot, ore, chest=chest, face=4,
+            chest_slots=range(4, 5), inventory_slots=range(14, 16),
+        )
+        print("Tool:", result.status, result.tool)
+        if result.transfer is not None:
+            print("From tool chest:", result.transfer.confirmed_count, result.transfer.stop_reason)
+        if result.status == "equipped":
+            collected = await bot.collect_block(ore)
+            print("Collect:", collected.status, collected.inventory_delta)
+    finally:
+        await bot.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+With an empty inventory and the prepared chest, expect one confirmed pickaxe
+transfer and `equipped`. The separate collection step reports `collected`
+and an inventory increase of one when the server confirms the bot picked up
+the diamond. A suitable tool already in the main inventory is equipped
+without opening the chest.
+
+Supply a currently reachable chest, its face, and the allowed source and
+destination slots. The destination range constrains the take. Equipping
+then uses normal hotbar selection. The helper closes a window it opens.
+If you pass a chest you already opened, close that window yourself before
+starting another activity. Check `status` and `transfer` together because a
+confirmed take can precede an equipment failure. A timeout, cancellation, or
+connection failure can carry the known outcome on the exception as
+`harvest_progress`.
+
+To check reachable supply chests in order, pass them to
+`equip_harvest_tool_from_chests` with their own authorized ranges.
+
+```python
+from endpilot.harvest import HarvestToolChest, equip_harvest_tool_from_chests
+
+result = await equip_harvest_tool_from_chests(
+    bot,
+    ore,
+    chests=[
+        HarvestToolChest(first_chest, range(4, 5), range(3, 4)),
+        HarvestToolChest(second_chest, range(6, 7), range(3, 4)),
+    ],
+)
+print(result.status, result.attempts)
+```
+
+The caller supplies chests reachable from the current position. After a
+confirmed shortage, the next chest is considered once an operation-owned
+window has closed with server confirmation. A borrowed chest stays open
+and ends this call. Supply stops after an equipped tool or any uncertain
+result. Start collection separately after checking `result.status`.
+
+Pass `max_tools=2` to either helper to request one equipped tool and an
+optional spare. Authorize sufficient destination slots to receive both.
+The helpers take up to that number from the first chest that supplies a
+tool. If its stock falls short, examine `transfer.confirmed_count` and
+`transfer.stop_reason` on the acquisition. In the ordered helper, that
+acquisition is in `result.attempts`. A suitable tool already in the main
+inventory ends supply before opening a chest.
+
 ## Free inventory space during collection
 
 Pass a `CollectionStorage` to `collect_targets`, `collect_by_count`, or

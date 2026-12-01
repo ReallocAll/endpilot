@@ -6,7 +6,7 @@ EndPilot is a Python SDK for headless Bedrock players. Scripts and MCP tools sha
 
 ## Build and test
 
-Use Python 3.12 or later. Follow the [installation guide](README.md#install) for the native codec and transport dependencies, then run these commands from the repository root.
+Use Python 3.12 or later. Follow the [installation guide](docs/getting-started/install.md) for the native codec and transport dependencies, then run these commands from the repository root.
 
 ```sh
 python -m pip install -e ".[nethernet,raknet]"

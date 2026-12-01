@@ -75,7 +75,9 @@ Supply a namespaced name and every property of the state. Byte properties
 accept booleans or their integer values `0` and `1`. Returned byte properties
 are integers. Int and String properties require Python `int` and `str`
 values. Unknown names, missing or extra keys, and invalid values return `None`.
-An unsupported protocol raises `ValueError`.
+The offline lookup supports protocol 2225. An unsupported protocol raises
+`ValueError`. For protocol 2193, use the joined session's observed block
+queries with a matching registry. [Protocol 2193 block identities](block-data.md#regenerate-the-protocol-2193-block-identities)
 
 ```python
 from endpilot import vanilla_block_state_from_properties

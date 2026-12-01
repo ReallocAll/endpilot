@@ -2,11 +2,12 @@
 
 ## Walk on NetherNet or RakNet
 
-From the SDK checkout, run the walk example with either transport. Press
-Enter after it reports spawn to start walking.
+From the checkout root, run the walk example against an offline-mode BDS.
+Install the `nethernet` extra for the HTTP endpoint or the `raknet` extra
+for the RakNet listener. Press Enter after the example reports spawn to
+start walking. [Installation guide](../getting-started/install.md)
 
 ```sh
-python -m pip install -e ".[nethernet,raknet]"
 python examples/walk.py http://localhost:19132
 python examples/walk.py raknet://127.0.0.1:19132
 ```

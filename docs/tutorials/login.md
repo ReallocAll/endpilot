@@ -1,18 +1,63 @@
 # Join a Bedrock server
 
-Use `python -m endpilot join` to connect to a Bedrock server. It defaults to a
-self-signed offline player named `EndPilot`. Use offline login on a server
-configured to accept unauthenticated players. Add `--xbox` when the server
-requires an Xbox account.
+Connect to a local Bedrock Dedicated Server (BDS) from the CLI, then join
+and read the player's runtime ID from Python. Start a server with
+`online-mode=false` that supports protocol 2225. Install the extra for your
+server's transport in the Python environment where you installed EndPilot.
+Use `nethernet` for HTTP signaling or `raknet` for a RakNet endpoint.
+[Installation guide](../getting-started/install.md)
 
-Follow the [SDK installation instructions](../../README.md#install) for
-Python 3.12 or later and the native `bedrock-protocol` wheel. Install the
-extra for your server's transport, either `nethernet` or `raknet`. For a bare
-`host:port`, install at least one extra for a transport the server offers.
-Install both extras to enable all transport choices. For NetherNet on Windows,
-follow the pinned dependency instructions in the SDK installation guide. Run
-editable installs from the source checkout. If you install an EndPilot wheel,
-choose the same extras. The server must support the SDK's default protocol 2225.
+## Join an offline-mode server
+
+For NetherNet HTTP signaling, run the CLI with the server's URL. Run the CLI
+from any directory using the Python environment where you installed the SDK.
+
+```sh
+python -m endpilot join http://127.0.0.1:19132 --hold 10
+```
+
+For a local offline RakNet server, install the `raknet` extra and use this URL.
+
+```sh
+python -m endpilot join raknet://127.0.0.1:19132 --hold 10
+```
+
+After spawning, the CLI prints `Joined.` and then `Disconnected.` after the
+hold time. The default hold is two seconds. If the connection ends early, the
+command stops waiting, reports the disconnect and exits with status 1.
+Press Ctrl+C to cancel.
+Run `python -m endpilot join --help` for all join options. To join with a PNG
+skin, see [Load a skin at login](skins.md#load-a-skin-at-login).
+
+To join as `Knight` from Python, save this as `offline_join.py`. Run
+`python offline_join.py` from the directory where you saved it. The
+script uses NetherNet HTTP. Omitting the credential provider selects
+offline login.
+If you call `Bot()` without a name, it uses `EndPilot` for offline login.
+
+```python
+import asyncio
+
+from endpilot import Bot
+
+
+async def main():
+    bot = Bot("Knight")
+    try:
+        await bot.join_nethernet("http://127.0.0.1:19132")
+        print(f"Spawned with runtime ID {bot.player_id}")
+        await asyncio.sleep(10)
+    finally:
+        await bot.close()
+
+
+asyncio.run(main())
+```
+
+`Bot.join_address(address)` accepts the same addresses as the CLI. To choose
+the transport directly in Python, pass the full signaling URL to
+`Bot.join_nethernet(url)` or the host and integer port to
+`Bot.join_raknet(host, port)`.
 
 ## Choose a server address
 
@@ -32,60 +77,12 @@ next candidate when the current transport is unavailable. An explicit rejection
 during NetherNet signaling ends the join. Once a transport opens, EndPilot
 performs Bedrock login on that connection.
 
-## Join an offline-mode server
-
-Use this command for a local offline server with NetherNet HTTP signaling.
-
-```sh
-python -m endpilot join http://127.0.0.1:19132 --hold 10
-```
-
-For a local offline RakNet server, install the `raknet` extra and use this URL.
-
-```sh
-python -m endpilot join raknet://127.0.0.1:19132 --hold 10
-```
-
-After spawning, the CLI prints `Joined.` and then `Disconnected.` after the
-hold time. The default hold is two seconds. If the connection ends early, the
-command stops waiting, reports the disconnect and exits with status 1.
-Press Ctrl+C to cancel.
-Run `python -m endpilot join --help` for all join options. To join with a PNG
-skin, see [Load a skin at login](skins.md#load-a-skin-at-login).
-
-To join as `Knight` from Python, save this as `offline_join.py` and run
-`python offline_join.py`. Omitting the credential provider selects offline login.
-If you call `Bot()` without a name, it uses `EndPilot` for offline login.
-
-```python
-import asyncio
-
-from endpilot import Bot
-
-
-async def main():
-    bot = Bot("Knight")
-    try:
-        await bot.join_nethernet("http://localhost:19132")
-        print(f"Spawned with runtime ID {bot.player_id}")
-        await asyncio.sleep(10)
-    finally:
-        await bot.close()
-
-
-asyncio.run(main())
-```
-
-`Bot.join_address(address)` accepts the same addresses as the CLI. To choose
-the transport directly in Python, pass the full signaling URL to
-`Bot.join_nethernet(url)` or the host and integer port to
-`Bot.join_raknet(host, port)`.
-
 ## Sign in to Xbox with the CLI
 
-Install the `xbox` extra alongside your transport. For RakNet, use
-`python -m pip install -e ".[xbox,raknet]"`. For NetherNet, use
-`python -m pip install -e ".[xbox,nethernet]"`.
+Xbox login requires protocol 2225. Install the `xbox` extra alongside your
+transport. For RakNet, install `.[xbox,raknet]` from the checkout root. For
+NetherNet, use `.[xbox,nethernet]` and follow the Windows pins if applicable.
+[Installation guide](../getting-started/install.md)
 
 The CLI uses the Microsoft Authentication Library (MSAL) and EndPilot's
 registered Microsoft application (`e7cfcfa2-c0bb-419c-bf4a-fd966b7fe716`).
@@ -212,10 +209,11 @@ Both helpers are in `endpilot.xbox`.
 
 ## Accept server resource packs
 
-The CLI refuses server resource pack offers by default. Add
+The CLI refuses server resource pack offers by default. With the `xbox`
+and `raknet` extras installed, add
 `--accept-resource-packs` to accept supported packs for that join over RakNet
 or NetherNet. The flag also works in a non-interactive Xbox join with silent
-authorization.
+authorization. Use the `nethernet` extra and a signaling URL for NetherNet.
 
 ```sh
 python -m endpilot join raknet://bedrock.example:19132 --xbox --accept-resource-packs
@@ -226,17 +224,7 @@ for the equivalent Python callback.
 
 ## Pin a NetherNet server identity
 
-To pin a server, ask the operator for the lowercase SHA-256 hex digest of
-the server public key in DER SubjectPublicKeyInfo (SPKI) form. Obtain the
-digest through a trusted channel. Pass its 64 hex characters as
-`--server-key-sha256 HEX` to `join`. In Python, pass the digest as
-`server_key_sha256` to `Bot.join_address()` or `Bot.join_nethernet()`.
-For a bare address, pinning limits transport selection to NetherNet.
-
-With a pin, a missing, invalid, or mismatched NetherNet server identity fails
-the join. The pin check happens after the signaling offer is sent. On RakNet,
-the initial login precedes session encryption. Raw packet captures and login
-diagnostics can contain identity material on either transport.
+See [Pin a NetherNet server identity](../reference/session.md#pin-a-nethernet-server-identity) in Sessions and resource packs.
 
 ## Handle a refused join
 

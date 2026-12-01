@@ -57,6 +57,8 @@ footer. Native command output carries `successful` even when a translation is
 unavailable. Unsuccessful rendered output uses the red `§c` formatting prefix.
 Events without a native result flag have `successful=None`.
 
+MCP scripts can subscribe through the worker's Bot proxy. [Observe chat in a script](../getting-started/mcp.md#observe-chat-in-a-script)
+
 ## Match display text
 
 Use `add_display_pattern()` to match incoming player chat formatted as
@@ -347,4 +349,4 @@ request. Use the server's form callback to confirm that it handled the answer.
 A server close-form packet clears all pending forms. Pending forms belong to
 one connection. An extension watching the public packet stream can pass the
 received `RawPacket` to select that exact request even when the server later
-reuses the form ID. [Testing forms](testing.md#observe-and-answer-forms)
+reuses the form ID. [Testing forms](testing.md#observe-and-answer-forms) · [Action-form MCP extension](../../examples/form_extension/README.md)

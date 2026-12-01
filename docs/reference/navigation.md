@@ -1,0 +1,344 @@
+# Navigation
+
+The Python SDK plans from observed terrain and executes a route to one goal.
+The [furnace tutorial](../tutorials/navigation.md) shows a complete route and
+the server observations for a subsequent click.
+
+## Plan and execute a route
+
+```text
+Bot.plan_navigation(goal, *, rules=NavigationRules()) -> NavigationPlan
+Bot.navigate(
+    goal, *, rules=NavigationRules(), ticks=160, timeout=15,
+    follow=False, on_plan=None, on_event=None,
+) -> NavigationResult
+```
+
+Use these methods with a joined bot. A preview searches one window from the current
+feet block. It reads the cache and sends zero packets. To fill missing
+observations yourself, use
+[`request_sub_chunk()` and a coverage wait](world.md#wait-for-terrain-coverage).
+
+Execution starts from the actual stance, checks movement against current
+terrain and rechecks the goal at arrival. It can request missing announced
+sections and replan on newly observed terrain or a change to the remaining
+route. If a verified prefix leads out of the local window, execution can
+recenter the horizontal search and continue toward the same goal. The
+vertical bounds stay relative to the original start. On verified dry,
+level routes, the bot can keep walking across a window boundary when the
+next route and stopping path are clear.
+
+For a dry, zero-edit approach to the side of a chest, use
+`await bot.approach_block(position, ticks=160, search_radius=8, vertical_radius=4)`.
+It keeps the initial search bounds and returns a `BlockApproach` with the
+matched stance and face on predicted arrival. Its status is `reached`,
+`unobserved`, `unreachable`, `stopped`, or `budget_exhausted`. See the
+[chest example](../../examples/approach_chest.py) and
+[container tutorial](../tutorials/containers.md).
+
+## Choose a goal
+
+| Constructor | Arrival condition |
+| --- | --- |
+| `FootGoal(position)` | The bot settles at the center of the specified feet block. The feet stand at the support height, which can be fractional on a stair tread, slab or lily pad. |
+| `XZGoal(position)`, `NearXZGoal(position, radius)`, `YGoal(y)` | A feet column `(x, z)`, an inclusive horizontal radius around a column, or a feet block height. |
+| `NearGoal(position, radius)` | An inclusive three-dimensional radius around a world point. The search measures from the candidate feet point. A current settled stance can use the actual feet position, including at a supported edge. |
+| `BlockFaceGoal(position)` | A stance beside a horizontal face of an observed non-air block on the same level. The match contains the target `position` and Bedrock `face`. |
+| `BlockInteractionGoal(position, max_distance=5.0)` | A clear ray to a supported sampled point on the target outline from the standing eye. The match adds a block-local `click_pos` for `use_item_on()`. |
+| `BlockPlacementGoal(destination, max_distance=5.0)` | A clear ray to a supported face adjoining the observed air destination. The match adds `destination` to the support `position`, `face`, and `click_pos`. |
+| `EntityNearGoal(entity_id, radius, *, expected_actor_type=None, expected_player_uuid=None)` | A stance within a three-dimensional radius of the verified feet of the observed remote player or ordinary villager identified by unique actor ID. The optional keywords verify the actor type or player identity. |
+| `EntityVisibilityGoal(entity_id, *, aim_offset, max_distance)` | A stance with a clear block ray to a world-axis offset from the observed entity's latest verified feet. |
+| `AnyGoal(goals)`, `AllGoal(goals)` | One stance that satisfies any or all children in a nonempty goal sequence. Matching block faces follow child order. |
+
+For an entity visibility goal, the ray starts 1.52 blocks above standing
+feet and can reach exactly `max_distance`. An unresolved target or block
+outline can yield `unknown`. A current crouched or explicitly airborne
+stance also needs to change before it can satisfy this goal. Visibility
+checks share a ray-cell limit of `rules.max_expansions` per plan or
+execution. Exhaustion yields `budget`. The `expanded` count measures standing nodes.
+
+`bot.position_observation` is the latest accepted server position report,
+with its packet kind and session-local sequence. It can be `None`.
+`bot.movement_state.feet_position` gives the movement controller's predicted
+feet position. To submit facing before a follow-up action, use
+`await bot.look_at_and_wait(point)`. Its returned tick confirms input
+submission. Check the interaction's own server result. If another action
+replaces the aim before submission, the call returns `None`. The default
+15-second timeout raises `TimeoutError`.
+
+Use `max_step=(pitch_step, yaw_step)` with `look_at_and_wait()` or
+`set_rotation_and_wait()` to limit a turn in positive finite degrees per
+submitted input frame. The turn follows the shortest yaw arc with a
+negative direction for a 180-degree tie. A point aim resolves its angles
+once. A step too small to advance at protocol precision raises
+`ValueError`. Cancellation or timeout leaves the last submitted aim.
+
+### Navigate to place a block
+
+A placement goal needs observed air in both layers of the destination and
+a support with a trusted vanilla full-cube collision shape and outline. The
+support's extra layer must be observed air. The stance keeps the bot clear
+of the destination.
+
+With an already connected `bot` and the block selected in Survival,
+navigate to an aiming stance and use the returned match in the separate
+placement call.
+
+```python
+from endpilot import BlockPlacementGoal, NavigationRules
+
+goal = BlockPlacementGoal((10, 220, 8))
+route = await bot.navigate(goal, rules=NavigationRules(max_digs=0, max_placements=0))
+if route.status == "reached":
+    hit, = route.matches
+    placement = await bot.place_block(
+        against=hit.position, face=hit.face, click_pos=hit.click_pos,
+        expected_block_name="minecraft:stone",
+    )
+    print(hit.destination, placement.reason, placement.world_change)
+```
+
+See [placement results and server observations](testing.md#place-a-block).
+
+## Choose navigation rules
+
+Both route entry points default to `NavigationRules()`. The defaults permit
+digging and placement, along with swimming, sprinting and parkour. Set
+`max_digs=0` and `max_placements=0` for a route that leaves blocks intact.
+Active door, gate and linked pressure-plate operation require permission.
+All actions still depend on world observations, available inventory,
+game mode and server permissions.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `search_radius` | `8` | Horizontal radius in blocks along each axis for one search window. |
+| `vertical_radius` | `4` | Vertical radius in blocks relative to the initial feet block. |
+| `max_expansions` | `16384` | Search work limit, shared across replans in execution. |
+| `costs` | `NavigationCosts(walk=1.0, up=1.0, down=1.0, dig=8.0, place=4.0)` | Positive, finite route costs for movement steps and conditional edits. |
+| `allow_swimming`, `allow_sprinting`, `allow_parkour` | `True` | Permit the corresponding movement where verified. Parkour also requires sprinting permission. |
+| `max_digs`, `max_placements` | `None` | Independent edit limits for the call. `None` means no caller-specified count limit. `0` prohibits that edit. |
+| `dig_blocks` | `None` | Allow any eligible material or supply an exact block-name allowlist. `()` prohibits digging. |
+| `support_block` | `("minecraft:dirt", "minecraft:cobblestone")` | Use the default materials in order, an exact block name, or `None` to select any verified support material from inventory. |
+| `protected_digs` | `()` | Block positions prohibited for mining. |
+| `open_passages` | `()` | Individual wooden door lower halves or fence gate cells the bot may open. |
+| `allow_open_doors` | `False` | Permit opening ordinary wooden doors and fence gates, including newly observed ones. |
+| `excluded_passages` | `()` | Passage positions the bot may neither open by hand nor operate with a linked plate. Exclusions take priority over global and individual permission. |
+| `pressure_passages` | `()` | Authorized pairs of wooden pressure plate and wooden door lower half. |
+
+`NavigationRules.all_actions(**overrides)` enables global door and gate
+opening and automatic support-material selection. All other fields use the
+same defaults unless overridden.
+
+Bare coordinates in permission lists bind to the starting dimension.
+Use `BlockRef(dimension="minecraft:overworld", pos=(20, 220, 4))` or pass
+a numeric dimension ID to keep a permission or exclusion tied to that
+dimension. Each pressure-passage pair must refer to one dimension, and each
+door can have one linked plate.
+
+The MCP `plan_block_interaction` and `start_block_interaction` tools take
+the same permission fields in a `rules` object and the search limits as
+top-level arguments. Use `"all_actions": true` in `rules` to start from
+`NavigationRules.all_actions()`. JSON coordinates use `[x, y, z]` or
+`{"dimension": "...", "pos": [x, y, z]}`. A pressure pair contains the
+plate followed by its door. To prevent edits along the route to the
+tutorial's furnace, pass these tool arguments.
+
+```json
+{
+  "x": 9,
+  "y": 221,
+  "z": 8,
+  "rules": {"max_digs": 0, "max_placements": 0}
+}
+```
+
+Read the movement outcome with `observe_walk` after
+`start_block_interaction`. Use the final match for a separate interaction.
+
+### Clear an obstacle and bridge a missing block
+
+An edit must be part of a complete route to the original goal. The preview
+lists conditional `edits` in route order on a `found` plan. Execution
+can prove the remaining route through observed exits across multiple
+windows. It rechecks the stance, goal, resources and placement clearance
+before each edit, equips from observed inventory when necessary and replans
+after observing success.
+
+A dig needs the block change to air. A placement needs both the expected
+block change and a one-item inventory decrease. An uncertain outcome ends
+with `unknown`. A known denial on an otherwise viable route can return
+`rejected` with `mine_permission` or `build_permission`. A rejected equip
+operation can report a reason such as `inventory_move:ERROR` or
+`inventory_swap:ERROR`.
+
+### Walk through an authorized door or fence gate
+
+Choose an observed empty hotbar slot to let navigation open a permitted
+passage by hand. A preview's `passages` lists conditional openings with
+the stance, passage position and observed runtime IDs. Execution checks
+clearance, reach, the empty hand and the current passage state before a
+click. An explicit denial returns `rejected` with `passage_permission`.
+
+A linked pressure passage needs dry stopping space on both sides clear of
+other plates. On a plate-side approach, the bot waits for the opening
+before entering. For a closed-door approach from the other side, authorize
+an empty-hand opening as well.
+
+The bot can walk through an already-open passage when observations confirm
+clearance, including at an excluded passage. It can wait within the same
+budget for a player to clear the path or replan when a passage changes.
+It tries to restore openings attributable to its own action when the
+expected state and clearance still hold. For a plate cycle it checks that
+the plate becomes unpowered and the door returns to its initial state.
+Another player's takeover or an unattributed opening leaves the observed
+state intact and records `external_change`. Unconfirmed restoration of
+the bot's own operation can return `unknown` even with a reached feet block
+in `stand_position`.
+
+### Movement boundaries
+
+Routes depend on observed support and swept body clearance in both block
+layers. At an edge, support can come from a neighboring block under the
+actual foot footprint. Stair treads, slabs and supported thin surfaces can
+have fractional standing heights.
+
+On protocol 2225, verified routes can use source-water crossings, calibrated
+parkour gaps and connected level jumps, and supported lily pads. Water
+crossings need known source water and extra-layer air, submerged clearance,
+dry exit footing and room to stop. Execution checks the observed air supply
+and remaining budgets before entering. Parkour requires ordinary Adventure or
+Survival movement and sprinting permission. Setting `allow_parkour=False`
+preserves ordinary jumps.
+
+Sprinting uses eligible straight, dry, full-height stretches in Survival.
+The bot can use ordinary walking when food is unknown or six or less, or when
+a turn or approach needs less speed. Ladder routes need observed rungs with
+dry full-block backing, clearance on the approach and dry footing on exit.
+
+## Read the result
+
+| Status | Where it appears | Meaning |
+| --- | --- | --- |
+| `found` | Plan | The endpoint matches the goal if any conditional actions succeed. |
+| `partial` | Plan | An observed route prefix toward the goal. Its `matches` and `edits` are empty. It can list required authorized openings in `passages`. |
+| `reached` | Execution | The latest settled stance satisfies the original goal. Use final `matches` for a subsequent action and check that action's server effect separately. |
+| `unknown` | Both | Missing terrain or state could affect the route, or an action or restoration could not be confirmed. |
+| `range_limited` | Both | A search window limits progress and the search found no usable exit that advances the goal. |
+| `unreachable` | Both | The search ruled out a route under the current observations and constraints. |
+| `budget` | Both | An applicable search, frame or time limit ran out. |
+| `stopped` | Execution | An explicit stop interrupted the active navigation. |
+| `rejected` | Execution | The route needs an operation with a known denial. Read `reason` for details. |
+
+A `NavigationPlan` includes the goal, the dimension-bound rules,
+`dimension_id`, `start`, `nodes`, `endpoint`, `matches`, `cost`,
+`expanded`, `edits` and `passages`. A found or partial route includes
+both its start and endpoint in `nodes`, with total cost as a `Fraction`.
+
+`NavigationResult` includes `stand_position` when available, final
+`matches`, moving `frames`, total search work in `expanded`, and an
+optional `reason`. The frame budget also includes landing waits and
+braking before a replan. Terminal input release can take additional
+frames within `timeout`.
+
+## Stop a route
+
+Call `await bot.stop_moving()` while a navigation is active to request a stop
+and wait for release of its input. Await the navigation task to read its
+`stopped` result. A route that already completed retains its result. A new
+call begins at the current stance. Cancelling the navigation task interrupts
+the route, releases its input and propagates `asyncio.CancelledError` to its
+awaiting caller.
+
+## Observe adopted routes
+
+`on_plan` runs synchronously with an immutable `NavigationPlan` each time
+the call adopts a route, before movement continues. Collect snapshots with
+`on_plan=plans.append` on a call with `plans = []`. A successful plan can
+contain just the current feet block. With zero movement frames available
+a snapshot is delivered only if the current stance matches the goal.
+Unsuccessful searches deliver no snapshot. The callback's time counts toward
+`timeout`. An exception propagates to the caller after movement cleanup.
+
+## Observe a navigation action
+
+`on_event` receives immutable `NavigationEvent` snapshots, each carrying the
+original `goal`. The synchronous callback's time counts toward `timeout`
+before completion. Observer errors go to the event loop's exception handler
+while navigation continues.
+
+| Event | When it runs |
+| --- | --- |
+| `started` | After argument validation, before waiting for the movement lock. |
+| `plan` | After each execution search, including unsuccessful ones. `adopted` marks a route eligible for `on_plan`. This event comes first. |
+| `invalidated` | When execution abandons an adopted plan. `reason` is `position_changed`, `stance_unavailable`, `edge_unavailable`, `goal_unmatched`, or `dimension_changed`. A dimension reload can invalidate a route under the same ID. |
+| `transition_completed` | After a special edge completes, such as a confirmed ascent or descent, before planning from the observed landing. |
+| `passage` | On an authorized passage action. `passage_phase` is `opened`, `passed`, `restored`, `open_unknown`, `restore_unknown`, or `external_change`. |
+| `finished` | Once the call exits and releases any movement lock it acquired. `result` is the returned result if available. An exception or cancellation sets `reason` to `error` or `cancelled` and still propagates. |
+
+## Follow an entity around obstacles
+
+`navigate(goal, follow=True)` takes an `EntityNearGoal` directly. It holds
+the movement lock, releases route input while settled in range and can replan
+for the same observed actor with the remaining budgets. At the deadline,
+`reached` requires a confirmed arrival and a current matching stance. An
+observed death of that actor ends the action with `unknown`.
+
+[The follow example](../../examples/follow_navigation.py) repeats bounded
+rounds until stopped. It follows an observed player by exact initial name
+and subsequent server UUID, or the closest observed ordinary villager
+(`minecraft:villager_v2`) with verified feet. A villager is tracked by its
+actor type and session-local unique ID. If sight is lost, the example waits
+for the same identity and verified feet. Conflicting identity, observed
+death or disconnection ends the example with a reason.
+
+The example defaults to a radius of two blocks measured between feet in
+three dimensions, with swimming, sprinting and parkour enabled and both edit
+limits zero. Set `rules` to override those options. A reached round keeps the
+follow task alive while it waits for target movement or route observations.
+Use an entity visibility goal when line of sight is required.
+
+### Local server and SDK
+
+From the repository root, install the RakNet extra in your SDK Python
+environment with `python -m pip install -e ".[raknet]"`. Use a local offline
+server listening on the RakNet host and port passed to the example. In the
+first command a player named Runner must be visible to the bot. In the
+second, place an ordinary villager within observation range. Press Ctrl+C
+to stop.
+
+```sh
+python examples/follow_navigation.py --host 127.0.0.1 --port 19132 --player Runner
+python examples/follow_navigation.py --host 127.0.0.1 --port 19132 --entity-type villager --radius 1.5
+```
+
+With this checkout on the Python import path and a connected SDK `bot`, start
+the same function from your async application. On stop, cancel and await the
+task. The connection stays available.
+
+```python
+import asyncio
+from examples.follow_navigation import main
+
+follow = asyncio.create_task(main(bot, player="Runner", rules={"allow_parkour": False}))
+
+# When the caller asks to stop:
+follow.cancel()
+await asyncio.gather(follow, return_exceptions=True)
+```
+
+### MCP
+
+[Start the MCP server and connect a player](testing.md#run-the-mcp-server).
+Use the checkout as the MCP server's working directory and call
+`run_script` with these arguments.
+
+```json
+{
+  "path": "examples/follow_navigation.py",
+  "args": {"entity_type": "minecraft:villager_v2", "radius": 2}
+}
+```
+
+To choose a named player, use `"args": {"player": "Runner"}`. Pass the
+returned `run_id` to `observe_script` to read output or `stop_script` to
+cancel. Use the same connection for subsequent actions.
