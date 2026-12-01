@@ -3986,6 +3986,91 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(continued, accepted)
                 self.assert_released()
 
+    async def test_airborne_sprint_stop_requires_a_matching_completed_submission(self):
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        send = self.stream.send
+        self.set_block((0, 99, 0), self.STONE)
+        for mode in ("matching", "repeat after position", "jump with old ground", "before completion",
+                     "cancelled", "other tick", "new pose", "modified speed"):
+            with self.subTest(mode=mode):
+                self.set_position(.5, .5, on_ground=True, teleport=True)
+                await self.report_idle_walk_speed()
+                self.movement._sprint_key = True
+                sprint = await self.movement._send_input(False, move_vector=(0., 1.))
+                self.report_sprint_speed(sprint, .13, vanilla=True)
+                if mode == "jump with old ground":
+                    await self.movement._send_input(False, move_vector=(0., 1.), jump_pressed=True)
+                    launch = self.stream.sent[-1]
+                    self.assertIn(flags.START_JUMPING, launch.input_data)
+                else:
+                    x, y, z = self.movement._input_position
+                    self.correct_position(x, y + .2, z, on_ground=False, tick=sprint, delta=(0., -.1, 0.))
+                self.movement._sprint_key = False
+                self.movement._sprint_release_pending = True
+                waiting, resume = asyncio.Event(), asyncio.Event()
+
+                async def send_stop(frame):
+                    await send(frame)
+                    waiting.set()
+                    await resume.wait()
+
+                if mode in ("before completion", "cancelled"):
+                    with patch.object(self.stream, "send", send_stop):
+                        pending = asyncio.create_task(self.movement._send_input(False, move_vector=(0., 0.)))
+                        try:
+                            await asyncio.wait_for(waiting.wait(), 2)
+                            stop = self.stream.sent[-1]
+                            if mode == "before completion":
+                                self.report_sprint_speed(stop.client_tick, .10)
+                                self.assertAlmostEqual(self.movement._movement_speed, .13)
+                                resume.set()
+                                await pending
+                            else:
+                                pending.cancel()
+                                with self.assertRaises(asyncio.CancelledError):
+                                    await pending
+                        finally:
+                            if not pending.done():
+                                pending.cancel()
+                                await asyncio.gather(pending, return_exceptions=True)
+                else:
+                    await self.movement._send_input(False, move_vector=(0., 0.))
+                    stop = self.stream.sent[-1]
+                self.assertIn(flags.STOP_SPRINTING, stop.input_data)
+                if mode == "jump with old ground":
+                    self.assertGreater(stop.pos.y, launch.pos.y)
+                    self.assertIsNotNone(self.movement._jump_start_tick)
+                    self.assertIs(self.movement._observed_ground, True)
+
+                tick = stop.client_tick
+                if mode == "other tick":
+                    tick = await self.movement._send_input(False, move_vector=(0., 0.))
+                    self.assertNotIn(flags.STOP_SPRINTING, self.stream.sent[-1].input_data)
+                elif mode == "new pose":
+                    self.set_position(.5, .5, teleport=True)
+                walk_stamp = self.movement._observed_walk_speed_at
+                grounding = self.movement._observed_ground, self.movement._fall_velocity
+                if mode != "before completion":
+                    self.report_sprint_speed(tick, .10, vanilla=mode == "modified speed")
+
+                accepted = mode in ("matching", "repeat after position", "jump with old ground")
+                self.assertAlmostEqual(self.movement._movement_speed, .10 if accepted else .13)
+                self.assertEqual(self.movement._observed_walk_speed_at, walk_stamp)
+                self.assertEqual((self.movement._observed_ground, self.movement._fall_velocity), grounding)
+                if accepted:
+                    self.assertIsNone(self.movement._observed_sprint_speed_at)
+                if mode == "repeat after position":
+                    self.set_position(stop.pos.x + .01, stop.pos.z, y=stop.pos.y, on_ground=False)
+                    self.assertIs(self.movement._observed_ground, False)
+                    self.report_sprint_speed(tick, .10)
+                    self.assertEqual(self.movement._observed_walk_speed_at, walk_stamp)
+
+    def test_startup_walk_speed_establishes_the_initial_observation(self):
+        self.assertFalse(self.movement._movement_speed_reported)
+        self.report_sprint_speed(0, .10)
+        self.assertTrue(self.movement._movement_speed_reported)
+        self.assertEqual(self.movement._observed_walk_speed_at, (0, self.movement._pose_generation))
+
     async def test_ground_speed_ignores_a_future_walk_reset_between_actions(self):
         goal = self.prepare_gap()
         self.movement._tick = 2

@@ -1379,22 +1379,23 @@ class Movement:
         return (ride_epoch, self._prediction_pose_revision, self._actor_flag(flags.SNEAKING),
                 self._actor_flag(flags.CRAWLING), self._swimming)
 
-    def _ground_speed_pose(self):
-        if self._observed_ground is False or self._server_disconnected or self._swimming:
+    def _ground_speed_pose(self, *, airborne_stop=False):
+        if self._server_disconnected or self._swimming or (self._observed_ground is False and not airborne_stop):
             return None
         pose = self._ordinary_prediction_pose()
         if pose is not None:
-            unreported_position = self._position_sequence if self._observed_ground is None else None
-            return self._active_done, self._pose_generation, self._correction_count, (*pose, unreported_position)
+            position_sequence = self._position_sequence if airborne_stop or self._observed_ground is not True else None
+            return self._active_done, self._pose_generation, self._correction_count, (*pose, position_sequence)
         return None
 
-    def _ground_speed_input_current(self, frame, pose) -> bool:
-        tick, submitted_pose, moving, can_reset, proposed = frame
+    def _ground_speed_input_current(self, frame) -> bool:
+        tick, submitted_pose, moving, can_reset, proposed, airborne_stop = frame
+        pose = self._ground_speed_pose(airborne_stop=airborne_stop)
         if submitted_pose == pose:
             return True
         # An accepted release may be corrected on the same footing before or after send returns.
         grounding = self._server_grounding
-        return (not moving and can_reset and pose is not None and grounding is not None
+        return (not airborne_stop and not moving and can_reset and pose is not None and grounding is not None
                 and grounding[:2] == (tick, True) and grounding[2] is self.position
                 and pose[:2] == submitted_pose[:2] and pose[2] == submitted_pose[2] + 1
                 and pose[3] == submitted_pose[3] and math.dist(grounding[2], proposed) <= .001)
@@ -1412,12 +1413,14 @@ class Movement:
         vanilla = math.isclose(attr.default_value, .10, abs_tol=1e-6)
         walk_speed = math.isclose(speed, .10, abs_tol=1e-6)
         walking = vanilla and not mods and walk_speed
-        pose = self._ground_speed_pose()
-        directional, checked_walk = next((frame[2:4] for frame in self._ground_speed_inputs
-                                          if frame[0] == tick and self._ground_speed_input_current(frame, pose)),
-                                         (False, False))
+        # A repeated reply cannot become ground evidence after its input pose expires.
+        if (walking and tick and tick == self._movement_speed_tick
+                and math.isclose(self._movement_speed, .10, abs_tol=1e-6)):
+            return
+        submitted = next((frame for frame in self._ground_speed_inputs
+                          if frame[0] == tick and self._ground_speed_input_current(frame)), None)
         if walk_speed and self._observed_sprint_speed_at is not None:
-            released = checked_walk or (directional and tick == self._sprint_reset_walk_tick)
+            released = submitted is not None and (submitted[3] or (submitted[2] and tick == self._sprint_reset_walk_tick))
             if not walking or not released or tick <= self._movement_speed_tick:
                 return
 
@@ -1427,6 +1430,9 @@ class Movement:
         self._observed_sprint_speed_at = None
         stamp = tick, self._pose_generation
         if walking:
+            if submitted is not None and submitted[5]:
+                # Clearing a sprint modifier in the air does not acknowledge a ground step.
+                return
             previous = self._observed_walk_speed_at
             if previous is None or previous[1] != stamp[1] or tick > previous[0]:
                 self._observed_walk_speed_at = stamp
@@ -1440,7 +1446,7 @@ class Movement:
                     and mod.operation == b.AttributeModifierOperation.OPERATION_MULTIPLY_TOTAL
                     and mod.operand == b.AttributeOperands.OPERAND_CURRENT
                     and math.isclose(mod.amount, .30, abs_tol=1e-6)):
-                self._observed_sprint_speed_at = (*stamp, self._tick, pose if directional else None)
+                self._observed_sprint_speed_at = (*stamp, self._tick, submitted[1] if submitted and submitted[2] else None)
 
     def _observe_pose_intent(self, flag: int) -> None:
         value = self._actor_flag(flag)
@@ -2376,10 +2382,17 @@ class Movement:
                     descent_blocks, descent_blocks.dimension_id, pose,
                 )
         self._sending_rotation = rotation
-        speed_pose = self._ground_speed_pose()
+        stop_sprint = b.PlayerAuthInputPacket.InputData.STOP_SPRINTING in flags
+        # The last server ground bit can predate a locally submitted takeoff.
+        airborne_stop = stop_sprint and (
+            self._observed_ground is False or jump_floor is not None or reached_jump_floor
+            or (hold_position and original_jump_tick is not None)
+            or (ordinary_step is not None and not ordinary_step.on_ground)
+        )
+        speed_pose = self._ground_speed_pose(airborne_stop=airborne_stop)
         speed_input = None
-        if speed_pose is not None and b.PlayerAuthInputPacket.InputData.STOP_SPRINTING in flags:
-            speed_input = (tick, speed_pose, False, True, next_pos)
+        if speed_pose is not None and stop_sprint:
+            speed_input = (tick, speed_pose, False, True, next_pos, airborne_stop)
         elif (speed_pose is not None and boat is None and flight is None and not sneaking and not jump_down
               and jump_floor is None and self._horse_input is None and supplied is None
               and not glide_press and swim_change is not True):
@@ -2390,7 +2403,7 @@ class Movement:
                 boost = self._observed_sprint_speed_at
                 checked_walk = not sprinting and (idle_release or (validate_step is not None
                                 and (not moving or (boost is not None and boost[3] == speed_pose))))
-                speed_input = (tick, speed_pose, moving, checked_walk, next_pos)
+                speed_input = (tick, speed_pose, moving, checked_walk, next_pos, False)
 
         may_have_sent = False
         try:
@@ -2405,7 +2418,7 @@ class Movement:
             else:
                 await self.packets.send(packet)
             # An asynchronous transport may suspend before enqueueing the frame.
-            if speed_input is not None and self._ground_speed_input_current(speed_input, self._ground_speed_pose()):
+            if speed_input is not None and self._ground_speed_input_current(speed_input):
                 self._ground_speed_inputs.append(speed_input)
             if generation == self._pose_generation and self._teleport_pending == teleport_pending:
                 self._last_submitted_rotation = rotation
