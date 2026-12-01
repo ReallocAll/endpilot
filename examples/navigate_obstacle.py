@@ -4,7 +4,7 @@ import asyncio
 import json
 import sys
 
-from endpilot import Bot
+from endpilot import Bot, FootGoal, NavigationRules
 
 
 async def main(url: str):
@@ -36,10 +36,14 @@ async def main(url: str):
             "floor": bot.observed_block((0, 99, 0)).is_air,
         }), flush=True)
         await asyncio.to_thread(sys.stdin.readline)
-        frames = await bot.navigate_to((3, 100, 0), ticks=120)
-        print("navigation_submitted=" + json.dumps({
-            "frames": frames, "last_observed_position": bot.position
+        rules = NavigationRules(vertical_radius=0, allow_swimming=False, allow_sprinting=False,
+                                allow_parkour=False, max_digs=0, max_placements=0)
+        result = await bot.navigate(FootGoal((3, 100, 0)), rules=rules, ticks=120)
+        print("navigation_result=" + json.dumps({
+            "status": result.status, "frames": result.frames, "stand_position": result.stand_position,
         }), flush=True)
+        if result.status != "reached":
+            raise RuntimeError(f"Obstacle route ended with {result.status}")
         await asyncio.to_thread(sys.stdin.readline)
     finally:
         await bot.close()

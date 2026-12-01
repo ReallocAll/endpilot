@@ -108,7 +108,7 @@ _MEMBERS = {
             jump jump_forward jump_backward jump_left jump_right jump_forward_left jump_forward_right
             jump_backward_left jump_backward_right hop_forward hop_backward hop_left hop_right
             hop_forward_left hop_forward_right hop_backward_left hop_backward_right stop_moving
-            follow_entity navigate_to navigate approach_block wait_for_block_update wait_for_column_coverage
+            follow_entity navigate approach_block wait_for_block_update wait_for_column_coverage
             wait_for_terrain_coverage request_sub_chunk sleep stop_sleeping wake
             wait_for_inventory_item_count select_hotbar wait_for_held_item_change move_inventory_item
             swap_inventory_items swap_cursor_with_inventory swap_cursor_with_container click_window_slot drop_cursor_item

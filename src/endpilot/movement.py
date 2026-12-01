@@ -99,7 +99,6 @@ _ApplyEdit = Callable[
 ]
 
 
-_HORIZONTAL_STEPS = ((0, 1), (1, 0), (0, -1), (-1, 0))
 _DOOR_PANEL_INSET = _DOOR_PANEL_THICKNESS + _PLAYER_HALF_WIDTH
 _SPRINT_FORWARD_THRESHOLD = 0.8
 _SPRINT_RESET_TIMEOUT = 4 * TICK_PERIOD_NS / 1e9
@@ -4127,109 +4126,6 @@ class Movement:
         await self.follow_entity(entities, runtime_id, ticks=remaining, stop_distance=_PLAYER_HALF_WIDTH,
                                  _resolve=resolve_near, _clearance=blocks._flight_clearance)
 
-
-    @classmethod
-    def _find_flat_route(cls, start, goals, clear, origin, radius):
-        def neighbors(cell):
-            for dx, dz in _HORIZONTAL_STEPS:
-                neighbor = cell[0] + dx, cell[1] + dz
-                if (abs(neighbor[0] - origin[0]) <= radius
-                        and abs(neighbor[1] - origin[1]) <= radius and clear(neighbor)):
-                    yield neighbor
-
-        return cls._find_route(start, goals, neighbors)
-
-    @staticmethod
-    def _find_route(start, goals, neighbors):
-        queue = deque([start])
-        previous = {start: None}
-        while queue:
-            current = queue.popleft()
-            if current in goals:
-                route = []
-                while previous[current] is not None:
-                    route.append(current)
-                    current = previous[current]
-                return list(reversed(route))
-            for neighbor in neighbors(current):
-                if neighbor not in previous:
-                    previous[neighbor] = current
-                    queue.append(neighbor)
-        return None
-
-    async def navigate_to(self, blocks, target: tuple[float, float, float], *,
-                          ticks: int = 160, search_radius: int = 8) -> int:
-        """Walk to a block's center on observed flat ground.
-
-        Unknown cells are impassable. Return submitted moving input frames,
-        not a server-confirmed arrival. On 2225, enter only cells classified as
-        safe standing terrain by goal navigation. Stop/cancellation releases input.
-        """
-        async with self._action_lock:
-            if self._closing:
-                raise ConnectionError("movement is closed")
-            self._require_ground_input()
-            self._require_prediction()
-            if self._input_position is None:
-                await self.wait_for_position_sync()
-            x, y, z = self._input_position
-            # PlayerAuthInput and MovePlayer positions are at eye height.
-            feet_y = math.floor(y - 1.62 + 0.001)
-            if math.floor(target[1]) != feet_y:
-                raise ValueError("flat navigation cannot change elevation")
-            start = (math.floor(x), math.floor(z))
-            goal = (math.floor(target[0]), math.floor(target[2]))
-
-            def clear(cell):
-                x, z = cell
-                if self.packets.protocol.number == 2225:
-                    standing = blocks._flat_stance((x, feet_y, z), allow_vegetation=True)
-                    if cell != start or standing is True:
-                        return standing is True
-                # Keep the original air check at the start so the bot can leave a hazard.
-                body = blocks.observed_block((x, feet_y, z))
-                head = blocks.observed_block((x, feet_y + 1, z))
-                floor = blocks.observed_block((x, feet_y - 1, z))
-                return (body is not None and body.is_air is True
-                        and head is not None and head.is_air is True
-                        and floor is not None and floor.is_air is False)
-
-            if not clear(start):
-                raise RuntimeError("starting terrain is not known walkable")
-            route = self._find_flat_route(start, {goal}, clear, start, search_radius)
-            if route is None:
-                raise RuntimeError("no route through observed flat terrain")
-            self._clear_manual_input()
-            self._stop_requested = False
-            done = self._active_done = asyncio.Event()
-            submitted = 0
-            try:
-                for cell_x, cell_z in route:
-                    while submitted < ticks:
-                        if self._server_disconnected:
-                            raise ConnectionError("server disconnected during movement")
-                        if self._stop_requested:
-                            return submitted
-                        px, py, pz = self._input_position
-                        waypoint = (cell_x + 0.5, py, cell_z + 0.5)
-                        if math.hypot(waypoint[0] - px, waypoint[2] - pz) <= 0.12:
-                            break
-                        # Do not enter a cell that changed or became unknown.
-                        if not clear((cell_x, cell_z)):
-                            return submitted
-                        await self.look_at(waypoint)
-                        await self._send_input(True)
-                        submitted += 1
-                        await asyncio.sleep(0.05)
-                    else:
-                        return submitted
-                return submitted
-            finally:
-                try:
-                    await self._release_input()
-                finally:
-                    self._active_done = None
-                    done.set()
 
     @staticmethod
     def _foot_cell(position: tuple[float, float, float]) -> Cell:

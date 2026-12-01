@@ -38,27 +38,6 @@ from test_scheduled_input import ManualClock
 from test_subchunks import signed_varint
 
 
-class BlocksSnapshot:
-    def __init__(self, blocked=(), unknown=()):
-        self.blocked = set(blocked)
-        self.unknown = set(unknown)
-
-    def observed_block(self, pos):
-        if pos in self.unknown:
-            return None
-        x, y, z = pos
-        if y == 99:
-            air = False
-        elif y in (100, 101):
-            air = pos not in self.blocked
-        else:
-            return None
-        return SimpleNamespace(is_air=air)
-
-    def close(self):
-        pass
-
-
 class Sink:
     _subscribe = staticmethod(PacketConnection._subscribe)
     _notify = staticmethod(PacketConnection._notify)
@@ -138,176 +117,6 @@ class EntityVisibilityGoalValidationTests(unittest.TestCase):
                 EntityVisibilityGoal(-21, aim_offset=offset, max_distance=distance)
 
 
-class NavigationTests(unittest.IsolatedAsyncioTestCase):
-    async def test_detours_around_observed_obstacle_and_releases_input(self):
-        stream = Sink()
-        movement = Movement(stream, 1)
-        movement.position = movement._input_position = (0.5, 101.62, 0.5)
-        movement._updated.set()
-        blocks = BlocksSnapshot(blocked={(1, 100, 0), (1, 101, 0)})
-        count = await movement.navigate_to(blocks, (3, 100, 0), ticks=100)
-        self.assertGreater(count, 35)
-        self.assertLess(count, 100)
-        b = stream.protocol.binding
-        moving = stream.sent[:count]
-        self.assertTrue(all(b.PlayerAuthInputPacket.InputData.UP in p.input_data
-                            for p in moving))
-        self.assertEqual([list(p.input_data) for p in stream.sent[-2:]], [[], []])
-        self.assertEqual([p.client_tick for p in stream.sent],
-                         list(range(1, len(stream.sent) + 1)))
-        self.assertGreater(max(p.pos.z for p in moving), 1.3)
-        self.assertTrue(all(not (1.0 <= p.pos.x < 2.0 and p.pos.z < 1.0)
-                            for p in moving))
-        self.assertAlmostEqual(stream.sent[-1].pos.x, 3.5, delta=0.15)
-        self.assertAlmostEqual(stream.sent[-1].pos.z, 0.5, delta=0.15)
-        self.assertEqual(movement.position, (0.5, 101.62, 0.5))
-
-    async def test_unknown_terrain_never_becomes_air_or_input(self):
-        stream = Sink()
-        movement = Movement(stream, 1)
-        movement.position = movement._input_position = (0.5, 101.62, 0.5)
-        movement._updated.set()
-        blocks = BlocksSnapshot(unknown={(1, 100, 0), (0, 100, 1),
-                                         (0, 100, -1), (-1, 100, 0)})
-        with self.assertRaisesRegex(RuntimeError, "no route"):
-            await movement.navigate_to(blocks, (2, 100, 0), search_radius=2)
-        self.assertEqual(stream.sent, [])
-
-    async def test_explicit_stop_releases_navigation_and_allows_new_walk(self):
-        stream = Sink()
-        movement = Movement(stream, 1)
-        movement.position = movement._input_position = (0.5, 101.62, 0.5)
-        movement._updated.set()
-        task = asyncio.create_task(movement.navigate_to(
-            BlocksSnapshot(), (5, 100, 0), ticks=160
-        ))
-        await asyncio.sleep(0.15)
-        await movement.stop_moving()
-        count = await task
-        self.assertGreater(count, 0)
-        self.assertLess(count, 160)
-        self.assertEqual([list(p.input_data) for p in stream.sent[-2:]], [[], []])
-        self.assertEqual(await movement.walk_forward(1), 1)
-
-    async def test_bot_close_drains_active_navigation_and_queued_input(self):
-        bot = Bot("ClosingNavigator")
-        stream = Sink()
-        movement = Movement(stream, 1)
-        movement.position = movement._input_position = (0.5, 101.62, 0.5)
-        movement._updated.set()
-        movement.start()
-        ticker = movement._ticker
-        bot._movement = movement
-        bot._blocks = BlocksSnapshot()
-
-        class Session:
-            closed = False
-
-            async def close(self):
-                self.closed = True
-
-        session = Session()
-        bot._session = session
-        moving = asyncio.Event()
-        up = stream.protocol.binding.PlayerAuthInputPacket.InputData.UP
-
-        def on_send():
-            if up in stream.sent[-1].input_data:
-                moving.set()
-
-        stream.on_send = on_send
-        navigation = asyncio.create_task(bot.navigate_to((7, 100, 0), ticks=180))
-        await asyncio.wait_for(moving.wait(), 2)
-        queued_jump = asyncio.create_task(bot.jump())
-        await asyncio.sleep(0)
-        await asyncio.wait_for(bot.close(), 2)
-
-        frames = await asyncio.wait_for(navigation, 2)
-        self.assertGreater(frames, 0)
-        self.assertLess(frames, 180)
-        with self.assertRaisesRegex(ConnectionError, "movement is closed"):
-            await queued_jump
-        self.assertTrue(session.closed)
-        self.assertTrue(ticker.done())
-        self.assertIsNone(movement._active_done)
-        sent_at_close = len(stream.sent)
-        await asyncio.sleep(0.1)
-        self.assertEqual(len(stream.sent), sent_at_close)
-        with self.assertRaises(RuntimeError):
-            await bot.navigate_to((1, 100, 0))
-
-    async def test_cancelling_public_navigation_releases_input_for_next_action(self):
-        bot = Bot("CancelNavigator")
-        stream = Sink()
-        movement = Movement(stream, 1)
-        movement.position = movement._input_position = (0.5, 101.62, 0.5)
-        movement._updated.set()
-        movement.start()
-        ticker = movement._ticker
-        bot._movement = movement
-        bot._blocks = BlocksSnapshot()
-        moving = asyncio.Event()
-        up = stream.protocol.binding.PlayerAuthInputPacket.InputData.UP
-
-        def on_send():
-            if up in stream.sent[-1].input_data:
-                moving.set()
-
-        stream.on_send = on_send
-        try:
-            task = asyncio.create_task(bot.navigate_to((7, 100, 0), ticks=180))
-            await asyncio.wait_for(moving.wait(), 2)
-            task.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await asyncio.wait_for(task, 2)
-            self.assertIsNone(movement._active_done)
-            self.assertEqual([list(p.input_data) for p in stream.sent[-2:]], [[], []])
-            moving_frames = sum(up in p.input_data for p in stream.sent)
-            await asyncio.sleep(0.15)
-            self.assertEqual(sum(up in p.input_data for p in stream.sent), moving_frames)
-
-            self.assertEqual(await bot.walk_forward(2), 2)
-            self.assertIsNone(movement._active_done)
-            self.assertEqual([list(p.input_data) for p in stream.sent[-2:]], [[], []])
-        finally:
-            await bot.close()
-        self.assertTrue(ticker.done())
-        sent = len(stream.sent)
-        await asyncio.sleep(0.1)
-        self.assertEqual(len(stream.sent), sent)
-
-    async def test_server_kick_interrupts_navigation_and_drains_ticker(self):
-        stream = Sink()
-        movement = Movement(stream, 1)
-        movement.position = movement._input_position = (0.5, 101.62, 0.5)
-        movement._updated.set()
-        movement.start()
-        ticker = movement._ticker
-        moving = asyncio.Event()
-        up = stream.protocol.binding.PlayerAuthInputPacket.InputData.UP
-
-        def on_send():
-            if up in stream.sent[-1].input_data:
-                moving.set()
-
-        stream.on_send = on_send
-        task = asyncio.create_task(movement.navigate_to(
-            BlocksSnapshot(), (7, 100, 0), ticks=180
-        ))
-        await asyncio.wait_for(moving.wait(), 2)
-        stream.observe(RawPacket(stream.protocol.binding.DisconnectPacket.ID, b""))
-        with self.assertRaisesRegex(ConnectionError, "server disconnected"):
-            await asyncio.wait_for(task, 2)
-        self.assertIsNone(movement._active_done)
-        await movement.aclose()
-        self.assertTrue(ticker.done())
-        sent = len(stream.sent)
-        await asyncio.sleep(0.1)
-        self.assertEqual(len(stream.sent), sent)
-        with self.assertRaisesRegex(ConnectionError, "movement is closed"):
-            await movement.navigate_to(BlocksSnapshot(), (1, 100, 0))
-
-
 class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
     AIR = 0xDBF44120
     STONE = 0x80310E21
@@ -336,6 +145,27 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.bot.close()
+
+    async def test_bot_close_drains_active_navigation_and_queued_input(self):
+        self.prepare_terrain()
+        moving = asyncio.Event()
+
+        def observe_frame():
+            if self.up in self.stream.sent[-1].input_data:
+                moving.set()
+
+        self.stream.on_send = observe_frame
+        navigation = asyncio.create_task(self.bot.navigate(FootGoal((3, 100, 0))))
+        await asyncio.wait_for(moving.wait(), 2)
+        queued_jump = asyncio.create_task(self.bot.jump())
+        await asyncio.sleep(0)
+        await asyncio.wait_for(self.bot.close(), 2)
+        result = await asyncio.wait_for(navigation, 2)
+        self.assertEqual(result.status, "stopped")
+        self.assertGreater(result.frames, 0)
+        with self.assertRaisesRegex(ConnectionError, "movement is closed"):
+            await queued_jump
+        self.assertIsNone(self.movement._active_done)
 
     def set_position(self, x, z, *, y=101.62, teleport=False, on_ground=False, reported_tick=0):
         packet = self.binding.MovePlayerPacket()
@@ -2514,12 +2344,6 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     result = await self.bot.navigate(goal, rules=rules)
                     self.assertEqual((result.status, result.stand_position), ("reached", destination))
                     self.assertGreater(result.frames, 0)
-                    self.assert_released()
-
-                    self.set_position(1.5, 0.5, on_ground=True)
-                    self.stream.sent.clear()
-                    self.assertGreater(await self.bot.navigate_to(destination, search_radius=1), 0)
-                    self.assertGreater(self.moving_input()[-1].pos.x, 2.0)
                     self.assert_released()
 
     async def test_foot_goal_walks_dry_grass_path_at_either_reported_height(self):
@@ -5612,28 +5436,6 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.moving_input()), 1)
         self.assertTrue(all(frame.pos.x < 1.0 for frame in self.stream.sent))
         self.assert_released()
-
-    async def test_flat_navigation_can_leave_but_not_enter_magma(self):
-        self.prepare_terrain()
-        self.set_block((1, 99, 0), 0x6680F5C9)  # magma
-        with self.assertRaisesRegex(RuntimeError, "no route"):
-            await self.bot.navigate_to((1, 100, 0), search_radius=1)
-        self.assertFalse(self.stream.sent)
-        self.set_block((1, 99, 0), self.STONE)
-        self.set_block((0, 99, 0), 0x6680F5C9)
-        self.assertGreater(await self.bot.navigate_to((1, 100, 0), search_radius=1), 0)
-
-    async def test_flat_navigation_stops_if_the_next_cell_floods(self):
-        self.prepare_terrain()
-
-        def flood():
-            if self.up in self.stream.sent[-1].input_data:
-                self.set_block((1, 100, 0), 0x483B8B2A, layer=1)  # water
-                self.stream.on_send = None
-
-        self.stream.on_send = flood
-        self.assertEqual(await self.bot.navigate_to((1, 100, 0), ticks=20), 1)
-        self.assertFalse(any(self.up in p.input_data for p in self.stream.sent[1:]))
 
     def prepare_descent(self, target=(3, 99, 0)):
         solids = {(0, 99, 0), (1, 98, 0), (2, 98, 0), target}
@@ -15359,8 +15161,6 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
     async def test_navigation_partial_prefix_obeys_frame_budget_legacy_scope_and_stop(self):
         self.prepare_window_corridor({(x, 0) for x in range(12)})
         goal = FootGoal((10, 100, 0))
-        with self.assertRaisesRegex(RuntimeError, "no route"):
-            await self.bot.navigate_to(goal.position, search_radius=8)
         self.assertEqual(await self.bot.approach_block((12, 100, 0), search_radius=8), BlockApproach("unreachable", 0))
         fixed = NavigationRules(search_radius=0, vertical_radius=0)
         self.assertEqual(self.bot.plan_navigation(goal, rules=fixed).status, "range_limited")

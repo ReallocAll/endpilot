@@ -2752,7 +2752,7 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
                     (bot.set_move_vector, (0, 1)), (bot.set_control_state, ("forward", True)),
                     (bot.set_control_state, ("jump", True)), (bot.set_sprinting, (True,)),
                     (bot.set_sneaking, (True,)), (bot.walk_forward, (1,)), (bot.jump, ()),
-                    (bot.move_to, ((1.5, 100, 1.5),)), (bot.navigate_to, ((1.5, 100, 1.5),)),
+                    (bot.move_to, ((1.5, 100, 1.5),)),
                     (bot.navigate, (FootGoal((1, 100, 1)),)), (bot.set_swimming, (True,)),
                 ):
                     with self.subTest(method=method.__name__), self.assertRaisesRegex(RuntimeError, "prediction is disabled"):

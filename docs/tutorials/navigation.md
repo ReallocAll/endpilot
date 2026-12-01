@@ -596,7 +596,7 @@ footprint and the stopping path. Other handoffs can require a stop before
 the next window. The horizontal radius stays the same as the window moves,
 and `vertical_radius` stays relative to the initial feet height. A result of
 `reached` means the arrival stance satisfies the original goal.
-`navigate_to()` and `approach_block()` retain their initial search bounds.
+`approach_block()` retains its initial search bounds.
 
 If the current window provides neither a complete route nor an adopted
 prefix, an execution search with available edit resources can prove a
