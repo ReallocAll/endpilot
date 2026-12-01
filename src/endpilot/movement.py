@@ -5435,6 +5435,16 @@ class Movement:
         tread_uses_traversal = False
         path_frames = ()
 
+        def report_adopted_plan(plan: NavigationPlan) -> None:
+            nonlocal pending_error
+            assert on_plan is not None
+            try:
+                on_plan(plan)
+            except (Exception, asyncio.CancelledError) as error:
+                # Keep the callback failure if the deadline interrupts cleanup.
+                pending_error = error
+                raise
+
         async def wait_walk_slot(slot_ns):
             while True:
                 now_ns = perf_counter_ns()
@@ -7277,7 +7287,7 @@ class Movement:
         async def walk_direct(cell, *, across_windows=False, ascent_landing=None, local_crossing=None, ice=False, bypass=None):
             nonlocal remaining, submitted, release_input, release_ground_step, release_walk_height
             nonlocal walk_slot_ns, walk_completed_ns, direct_walk_failed
-            nonlocal active_plan, pending_error, release_ice_cruise, unsettled_walkoff
+            nonlocal active_plan, release_ice_cruise, unsettled_walkoff
             nonlocal anchor, route, rolling, corner_corridor, last_cruise_corridor, recenter_corridor
             level = cell[1]
             target = (cell[0] + .5, cell[2] + .5) if bypass is None else bypass[1]
@@ -7453,11 +7463,7 @@ class Movement:
                     if emit_event is not None:
                         emit_event(NavigationEvent("plan", original_goal, plan=active_plan, adopted=True))
                     if on_plan is not None:
-                        try:
-                            on_plan(active_plan)
-                        except (Exception, asyncio.CancelledError) as error:
-                            pending_error = error
-                            raise
+                        report_adopted_plan(active_plan)
                     if local_crossing is not None:
                         return True
             if not sent and reason != "goal_unmatched":
@@ -13071,12 +13077,7 @@ class Movement:
                                 update_flat_watch(prefix)
                             notify_plan = on_plan is not None and adopted
                             if notify_plan:
-                                try:
-                                    on_plan(plan)
-                                except (Exception, asyncio.CancelledError) as error:
-                                    # Keep an explicit callback failure if the deadline interrupts cleanup.
-                                    pending_error = error
-                                    raise
+                                report_adopted_plan(plan)
                             if emit_event is not None or notify_plan:
                                 result = interrupted()
                                 if result is not None:
