@@ -248,9 +248,9 @@ For a self-resetting wooden pressure plate beside a wooden door, set
 coordinates in the starting dimension. The default is empty. Each door
 can be paired with one plate. The two sides need verified dry stopping
 space clear of other plates. From the plate side, navigation waits for
-the observed opening before entering
-the doorway. For a closed door approached from the other side, also list
-the door in `open_passages` to allow an empty-hand click.
+the observed opening before entering the doorway. For a closed door
+approached from the other side, also list the door in `open_passages` to
+allow an empty-hand click.
 
 ```python
 rules = NavigationRules(pressure_passages=(((7, 220, 5), (8, 220, 5)),))
@@ -260,8 +260,8 @@ After clearing the plate and door, navigation checks that the plate is
 unpowered and the door has returned to its initial state. If a reverse
 crossing is cancelled after an empty-hand click, navigation can try
 to restore its own opening from a safe stance within the remaining
-budget. A held plate, an external change, or an unconfirmed reset can
-leave an `unknown` result with the reached feet block recorded.
+budget. If the bot's own plate cycle cannot be confirmed, an `unknown`
+result can record the reached feet block.
 
 A preview lists conditional openings in `plan.passages`. Each entry gives
 the opening stance, passage position and observed runtime IDs. Before a
@@ -269,11 +269,17 @@ click, navigation rechecks its stance, reach, empty hand and clearance.
 An explicit denial of the server's door permission returns `rejected`
 with `reason="passage_permission"`.
 
-Navigation tries to restore a passage it opened while the expected open
-state is still observed and the doorway is clear. If someone else changes
-the passage during the action, navigation leaves that state alone. If
-the bot reaches its goal but cannot confirm full restoration, the result
-can be `unknown` with `stand_position` set to the reached feet block.
+In multiplayer, navigation uses the latest observed door, plate and player
+positions. It can wait for a player to clear the passage within the same
+navigation budget. If a door changes state, it can continue through a
+verified opening or replan along an available route.
+
+Navigation tries to restore an opening it can attribute to its own
+submitted click while the expected state and clearance still hold. If
+another player takes over the passage or the opening cannot be attributed,
+navigation leaves the observed state alone and records `external_change`.
+An unconfirmed restoration of the bot's own opening can return `unknown`
+with `stand_position` set to the reached feet block.
 For example, `reason="passage_closed_orientation_changed"` records a gate
 that closed facing a different direction. The `passage` events record
 opening, crossing and restoration separately.

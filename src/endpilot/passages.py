@@ -47,6 +47,9 @@ class _PassageState:
         return (other is not None and other.name == self.name and other.parts[1:] == self.parts[1:]
                 and other.parts[0] in (self.toggled_id, self.reversed_open_id))
 
+    def same_passage(self, other):
+        return other is not None and (self == other or self.matches_toggle(other) or other.matches_toggle(self))
+
 
 def _read_passage(blocks, position) -> _PassageState | None:
     if blocks._protocol != 2225 or blocks._custom_blocks:
@@ -122,6 +125,7 @@ class _PassageObservation:
         self.before = None
         self.submitted = False
         self._armed_revision = 0
+        self._observed_opening = None
         self.permission = permission
         self._allowed = None if permission is None else permission()
         self._game_type = blocks._player_game_type
@@ -161,12 +165,23 @@ class _PassageObservation:
     def current(self):
         return _read_passage(self.blocks, self.position) if self.blocks.dimension_id == self.dimension else None
 
+    def opening_still_known(self):
+        if self._observed_opening is None:
+            return False
+        current = self.current()
+        return any(state.same_passage(current) for state in self._observed_opening)
+
     def _change(self, change):
         if change.after.position in self.pressure_plates:
             self._last_pressure_change = change, self.revision
-            self._invalidate()
+            plate = self.blocks._wood_pressure_plate(change.after.position)
+            previous = None if change.before is None else self.blocks._vanilla_state(change.before.runtime_id)
+            self._invalidate(passage_known=change.after.layer == 0 and plate is not None
+                             and previous is not None and previous.name == plate.name)
         elif change.after.position in self.cells:
             self.revision += 1
+            if not self.opening_still_known():
+                self._observed_opening = None
 
     def pressure_changed_from(self, change, revision):
         previous = self._last_pressure_change
@@ -176,8 +191,10 @@ class _PassageObservation:
         if dimension == self.dimension and section in self.sections:
             self._invalidate()
 
-    def _invalidate(self):
+    def _invalidate(self, *, passage_known=False):
         self.revision += 1
+        if not passage_known:
+            self._observed_opening = None
         if self.receipt is not None and not self.receipt.done():
             self.receipt.set_result(None)
 
@@ -200,6 +217,8 @@ class _PassageObservation:
             return
         state = self.current()
         if state is not None and state != self.before and (self.before is not None or self.revision != self._armed_revision):
+            if self.before is not None and self.before.matches_toggle(state):
+                self._observed_opening = self.before, state
             self.receipt.set_result((state, self.revision))
         elif (state is None and self.revision != self._armed_revision
               and self.blocks.observed_block_state(self.position) is not None
@@ -211,6 +230,7 @@ class _PassageObservation:
         self.receipt = asyncio.get_running_loop().create_future()
         self.submitted = False
         self._armed_revision = self.revision
+        self._observed_opening = (before,) if before is not None else None
 
     def disarm(self):
         self.receipt.cancel()
@@ -237,6 +257,7 @@ class _PressurePassageObservation:
         self.open_notice = False
         self.pressed = self.released = False
         self.external = bool(plate.properties["redstone_signal"])
+        self.unsafe = False
         self.entered = False if click is None else click.entered
         self.passed = False if click is None else click.passed
         self.reports_reset = not door.opened or click is not None
@@ -257,17 +278,25 @@ class _PressurePassageObservation:
 
     def _replace(self, dimension, section):
         if dimension == self.dimension and section in self.sections:
-            self.external = True
+            self.external = self.unsafe = True
+
+    def observe_actors(self):
+        actor = self.actor_present()
+        self.external |= actor is not None
+        self.unsafe |= actor == "actor"
+
+    def usable_opening(self):
+        return (not self.unsafe and self.current.opened and (self.external or self.current == self.opened)
+                and _read_passage(self.blocks, self.action.position) == self.current)
 
     def _change(self, change):
         if change.after.position not in self.cells:
             return
-        if self.actor_present():
-            self.external = True
+        self.observe_actors()
         plate = self.blocks._wood_pressure_plate(self.plate.position)
         door = _read_passage(self.blocks, self.action.position)
-        if plate is None or plate.name != self.plate.name or door is None:
-            self.external = True
+        if plate is None or plate.name != self.plate.name or not self.original.same_passage(door):
+            self.external = self.unsafe = True
             return
         if change.after.position == self.plate.position:
             on = bool(plate.properties["redstone_signal"])
