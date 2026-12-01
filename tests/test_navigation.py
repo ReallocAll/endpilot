@@ -1344,6 +1344,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
     async def test_tread_descent_continues_on_proven_dry_ground_without_a_new_report(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
+        self.movement._predicted_jump_blocks = self.blocks
         goal = FootGoal((-3, 100, 0))
         for unknown in (False, True):
             with self.subTest(unknown=unknown):
@@ -1379,6 +1380,28 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
                     self.assertAlmostEqual(self.movement.input_position[0], -2.5, delta=.05)
                     self.assertAlmostEqual(self.movement.input_position[1], 101.62, delta=.005)
+                    position = self.movement.input_position
+                    self.stream.on_send = None
+                    # Idle submissions can replace the tuple holding the same feet.
+                    await self.movement._send_input(False)
+                    await self.movement._send_input(False, idle_fall=True)
+                    self.assertEqual(self.movement.input_position, position)
+                    self.assertFalse(self.movement.state.on_ground)
+                    followup = FootGoal((-1, 100, 0))
+                    confirmed = []
+
+                    def confirm_followup():
+                        frame = self.stream.sent[-1]
+                        if not confirmed and (frame.move.x or frame.move.y):
+                            confirmed.append(frame.client_tick)
+                            self.correct_position(frame.pos.x, frame.pos.y, frame.pos.z,
+                                                  on_ground=True, tick=frame.client_tick)
+
+                    self.stream.on_send = confirm_followup
+                    with self.time_navigation():
+                        follow = await self.bot.navigate(followup, ticks=100)
+                    self.assertEqual(len(confirmed), 1)
+                    self.assertEqual((follow.status, follow.stand_position), ("reached", followup.position))
 
     async def test_tread_descent_at_goal_waits_for_zero_vertical_displacement(self):
         self.blocks._player_game_type = "SURVIVAL"

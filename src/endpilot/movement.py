@@ -52,7 +52,7 @@ from .simulation import (
 )
 
 if TYPE_CHECKING:
-    from .blocks import Blocks
+    from .blocks import Blocks, _NavigationTerrainReads
 
 
 @dataclass(frozen=True, slots=True)
@@ -965,6 +965,7 @@ class _IdleFallContact:
     sequence: int
     grounding: _PlayerCorrection
     position: Point
+    terrain: "_NavigationTerrainReads | None" = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2085,7 +2086,7 @@ class Movement:
         origin = self._input_position
         fall_pose = None
         tread_release = None
-        idle_contact = self._idle_contact_at(self._predicted_jump_blocks) if idle_fall else None
+        idle_contact = self._idle_contact_at(self._predicted_jump_blocks) if idle_fall else self._idle_fall_contact
         if idle_fall:
             fall = self._idle_fall_step()
             if fall is not None:
@@ -2578,7 +2579,9 @@ class Movement:
             if (settled and (tread_release is not None or next_pos[1] - origin[1] > fall_velocity + 1e-9)
                     and fall_blocks._level_walk_clearance(ordinary_step.feet_position, ordinary_step.feet_position) is True):
                 self._idle_fall_contact = _IdleFallContact(fall_blocks, dimension, pose, sequence, grounding, next_pos)
-        elif (idle_contact is not None and self._idle_fall_contact is idle_contact and self._input_position is next_pos
+        elif (idle_contact is not None and (idle_fall or self._active_done is None and idle_contact.terrain is not None)
+              and idle_contact.position is origin
+              and self._idle_fall_contact is idle_contact and self._input_position is next_pos
               and next_pos == origin and next_velocity == (0., 0., 0.)):
             self._transfer_idle_contact(idle_contact, next_pos)
         self._sprinting = sprinting
@@ -2664,6 +2667,7 @@ class Movement:
     def _idle_contact_current(self, contact: _IdleFallContact) -> bool:
         return (self._idle_fall_contact is contact and self._idle_fall_allowed(contact.blocks, walking=True)
                 and contact.blocks.dimension_id == contact.dimension and self._ordinary_prediction_pose() == contact.pose
+                and (contact.terrain is None or contact.blocks._navigation_terrain_current(contact.terrain))
                 and self._position_sequence == contact.sequence and self._server_grounding is contact.grounding)
 
     def _idle_contact_at(self, blocks, level=None) -> _IdleFallContact | None:
@@ -2684,8 +2688,14 @@ class Movement:
         if self._idle_contact_current(contact):
             x, eye, z = position
             feet = x, eye - 1.62, z
-            if contact.blocks._level_walk_clearance(feet, feet) is True:
-                self._idle_fall_contact = replace(contact, position=position)
+            blocks, terrain = contact.blocks, contact.terrain
+            refresh = terrain is not None and position != contact.position
+            if refresh:
+                terrain = blocks._new_navigation_terrain_reads()
+            with blocks._track_navigation_terrain(terrain) if refresh else nullcontext():
+                clear = blocks._level_walk_clearance(feet, feet)
+            if clear is True:
+                self._idle_fall_contact = replace(contact, position=position, terrain=terrain)
                 return
         if self._idle_fall_contact is contact:
             self._idle_fall_contact = None
@@ -9229,6 +9239,8 @@ class Movement:
                     height, preceding = floor, cell
             drop_tick = None
             fall_report = fall_position = fall_contact = None
+            fall_terrain = None
+            committed_contact = False
             fall_speed = 0.
             dry_runout = ()
             last_refinement = None
@@ -9312,6 +9324,8 @@ class Movement:
                             return abandon("unknown", "position_changed")
                         fall_report, fall_position = correction, position
                         fall_speed, fall_contact = velocity[1], None
+                        fall_terrain = blocks._new_navigation_terrain_reads()
+                        committed_contact = False
                     elif self._input_position is not fall_position:
                         return abandon("unknown", "position_changed")
 
@@ -9337,6 +9351,16 @@ class Movement:
                                 and tread_footing(blocks, (x, eye_y - 1.62, z)) == fall_contact)
                     if grounded and fall_goal is not None and not release_input and settled_at_end:
                         if not runout and graph.check_goal(fall_goal, landing, eye=self._input_position)[0] is True:
+                            feet = x, eye_y - 1.62, z
+                            if (dry_runout and committed_contact and blocks._navigation_terrain_current(fall_terrain)
+                                    and self._velocity == (0., 0., 0.) and self._idle_fall_allowed(blocks, walking=True)):
+                                terrain = blocks._new_navigation_terrain_reads()
+                                with blocks._track_navigation_terrain(terrain):
+                                    clear = blocks._level_walk_clearance(feet, feet)
+                                if clear is True:
+                                    self._idle_fall_contact = _IdleFallContact(
+                                        blocks, dimension, pose, self._position_sequence, fall_report, fall_position, terrain,
+                                    )
                             return outcome("reached", landing)
                         if runout:
                             corridor = (landing, *runout)
@@ -9375,20 +9399,27 @@ class Movement:
                         height = partial(mixed_surface_height, dry_runout, predicted_contact=True)
                         validate = partial(check_surface_coast, height)
                     handoff = None
+                    proposal_position = None
                     dx, dz = landing[0] - source[0], landing[2] - source[2]
                     forward = ((dx > 0) - (dx < 0), (dz > 0) - (dz < 0))
 
                     def check_fall_submission(origin, proposal):
-                        nonlocal handoff
+                        nonlocal handoff, proposal_position
                         if validate is not None:
-                            validate(origin, proposal)
+                            with blocks._track_navigation_terrain(fall_terrain):
+                                validate(origin, proposal)
+                        proposal_position = proposal
                         if (not any(directions) and not grounded and fall_contact is None
                                 and proposal[1] < origin[1] and end <= initial_y - 1.62
                                 and sum(map(abs, forward)) == 1):
                             handoff = proposal
 
+                    def checked_height(next_x, next_z):
+                        with blocks._track_navigation_terrain(fall_terrain):
+                            return height(next_x, next_z)
+
                     try:
-                        await send_input(False, move_vector=directions, walk_height=height, predict_grounded=grounded,
+                        await send_input(False, move_vector=directions, walk_height=checked_height, predict_grounded=grounded,
                                          validate_step=check_fall_submission, tread_fall=True)
                     except _StraightWalkUnsafe:
                         return abandon("unknown", "edge_unavailable")
@@ -9397,6 +9428,12 @@ class Movement:
                             release_input = moving and self._unconfirmed_ground_release_tick != tick
                     if self._server_grounding is fall_report and self.position is fall_report[2]:
                         fall_position = self._input_position
+                        if (proposal_position is not fall_position or not blocks._navigation_terrain_current(fall_terrain)
+                                or self._ordinary_prediction_pose() != pose):
+                            committed_contact = False
+                        elif not grounded and fall_contact is not None and not moving and fall_position[1] < eye_y:
+                            # Only the successful frame that clips onto the tread establishes contact.
+                            committed_contact = True
                         if handoff is fall_position and self._ordinary_prediction_pose() == pose:
                             vx, _, vz = self._velocity
                             self._tread_fall_release = _TreadFallRelease(
