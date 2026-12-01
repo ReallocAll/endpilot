@@ -12,7 +12,7 @@ from bedrock_protocol import nbt
 from ._stack_limits_2225 import STACK_LIMITS
 from .block_data import lookup_vanilla_block_state, vanilla_block_state
 from .containers import _same_slot
-from .inventory import _PLAYER_CONTAINERS, _correct_observed_item, _response_item
+from .inventory import _PLAYER_CONTAINERS, _correct_observed_item, _receipt_slot, _response_item
 from .range_transfer import _merge_key
 
 
@@ -245,10 +245,7 @@ def _recipe_terms(recipe, *, economy_price: bool = False, block_id_mode: _BlockI
 
 
 def _response_slot(reply, names, index):
-    matches = [slot for container in reply.containers or ()
-               if container.full_container_name.name.name in names
-               for slot in container.slots if int(slot.slot) == index]
-    return matches[0] if len(matches) == 1 else None
+    return _receipt_slot(reply, names, index, coerce_index=True)
 
 
 def _count_at(slot, expected):

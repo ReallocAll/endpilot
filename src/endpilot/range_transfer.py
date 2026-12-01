@@ -18,7 +18,7 @@ from .containers import (
 )
 from .inventory import (
     HeldItemStack, _CraftingGridEndpoint, _DAMAGE_ARMOR_SLOTS, _DAMAGE_OFFHAND_SLOT, _InventoryMoveNotSubmitted,
-    _normal_armor_fits_slot, _stack_snapshot, _valid_transfer_stack,
+    _normal_armor_fits_slot, _receipt_slot, _stack_snapshot, _valid_transfer_stack,
 )
 from .item_user_data import _read_name_only_item_data
 from .recipes import _PERSONAL_GRID_SLOTS, _WORKBENCH_GRID_SLOTS
@@ -205,13 +205,6 @@ def _plan_step(source, destination, item_id, remaining, limit, source_slots, des
     if source_unknown or len(destination) < len(destination_slots) or capacity_unknown:
         return "unobserved"
     return "destination_full"
-
-
-def _receipt_slot(response, names, index: int):
-    matches = [slot for group in response.containers or ()
-               if group.full_container_name.name.name in names
-               for slot in group.slots if slot.slot == index]
-    return matches[0] if len(matches) == 1 else None
 
 
 def _receipt_count(response, names, index: int) -> int | None:

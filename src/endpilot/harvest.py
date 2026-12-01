@@ -16,12 +16,12 @@ from .blocks import BlockObservation, Blocks, _ORDINARY_MINING_REACH
 from .containers import Containers, ContainerWindow, _same_slot
 from .inventory import (
     HeldItemStack, Inventory, _DAMAGE_ARMOR_SLOTS, _InventoryMoveNotSubmitted, _MAIN_INVENTORY_SIZE,
-    _PLAYER_CONTAINERS, _stack_snapshot,
+    _PLAYER_CONTAINERS, _receipt_slot, _stack_snapshot,
 )
 from .item_user_data import read_item_user_data
 from .player_state import PlayerEffect, _effect_from_packet
 from .range_transfer import (
-    RangeTransferResult, _check_range, _DOUBLE_CHEST_SIZE, _known_slots, _receipt_slot, _receipt_stack,
+    RangeTransferResult, _check_range, _DOUBLE_CHEST_SIZE, _known_slots, _receipt_stack,
     _SINGLE_CONTAINER_SIZE, _transfer_range,
 )
 

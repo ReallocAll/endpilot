@@ -9,9 +9,9 @@ from math import dist
 from typing import TYPE_CHECKING
 
 from ._stack_limits_2225 import STACK_LIMITS
-from .inventory import _InventoryMoveNotSubmitted, _PLAYER_CONTAINERS, _stack_snapshot
+from .inventory import _InventoryMoveNotSubmitted, _PLAYER_CONTAINERS, _receipt_slot, _stack_snapshot
 from .range_transfer import (
-    RangeTransferResult, _check_range, _DOUBLE_CHEST_SIZE, _known_slots, _merge_key, _PLAYER_SIZE, _receipt_slot, _receipt_stack,
+    RangeTransferResult, _check_range, _DOUBLE_CHEST_SIZE, _known_slots, _merge_key, _PLAYER_SIZE, _receipt_stack,
     _SINGLE_CONTAINER_SIZE, _TRANSFER_BLOCKS, _transfer_range,
 )
 

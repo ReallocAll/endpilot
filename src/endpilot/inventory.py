@@ -251,6 +251,14 @@ def _stack_id_in_use(item, other_slots) -> bool:
     return any(other is not None and other.id and other.net_id_variant == item.net_id_variant for other in other_slots)
 
 
+def _receipt_slot(response, names, index: int, *, coerce_index: bool = False):
+    """Return the unique correction for a physical slot in the allowed containers."""
+    matches = [slot for group in response.containers or ()
+               if group.full_container_name.name.name in names
+               for slot in group.slots if (int(slot.slot) if coerce_index else slot.slot) == index]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _exchange_receipt(response, names, index, *, required_name=None):
     matches = [(group, slot) for group in response.containers or ()
                if group.full_container_name.name.name in names
