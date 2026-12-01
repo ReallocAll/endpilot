@@ -258,7 +258,6 @@ class ResourcePackExchange:
         self._phase = "initial"
         self._required = False
         self.plain_pack_info = False
-        self.plain_pack_stack = False
         self.index = _EMPTY_INDEX
         b = self._binding
         self.packet_ids = (
@@ -427,7 +426,6 @@ class ResourcePackExchange:
         refusal_message = "server still requires a resource-pack stack after refusal"
         if refused and (self._required or packet.texture_pack_required):
             raise ResourcePackError(refusal_message)
-        self.plain_pack_stack = not any(toggle.enabled for toggle in packet.experiments.toggles)
         downloaded = []
         downloaded_builtin_keys: set[tuple[UUID, str]] = set()
         builtin = []

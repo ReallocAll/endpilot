@@ -636,8 +636,8 @@ class JoinSession:
                 packet = protocol.decode(raw)
                 await packs.handle(packet)
                 if protocol.number == 2225 and raw.packet_id == binding.ResourcePackStackPacket.ID:
-                    stack_allows_vanilla_recipe_tags = (
-                        packs.plain_pack_stack or _experiments_allow_vanilla_recipe_tags(packet.experiments)
+                    stack_allows_vanilla_recipe_tags = _experiments_allow_vanilla_recipe_tags(
+                        packet.experiments,
                     )
             elif raw.packet_id in (binding.CraftingDataPacket.ID, binding.UnlockedRecipesPacket.ID):
                 # Retain the recipe catalog and recipe-book updates in wire order.
