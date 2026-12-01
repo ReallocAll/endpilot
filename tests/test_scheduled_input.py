@@ -2527,6 +2527,147 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(bot.movement_state.moving)
             self.assertTrue(bot.movement_state.on_ground)
 
+    async def test_idle_landing_cruises_across_a_level_lane_and_rechecks_changes(self):
+        goal = FootGoal((11, 220, 8))
+        rules = NavigationRules(search_radius=8, vertical_radius=0, allow_swimming=False)
+        ice = vanilla_block_state_from_properties("minecraft:packed_ice", {}, hashed=False)
+        for case in ("walk", "grounded", "grounded_impulse", "rest_impulse", "airborne", "support", "friction", "follow"):
+            with self.subTest(case=case):
+                impulse = case in ("grounded_impulse", "rest_impulse")
+                grounded = case == "grounded" or impulse
+                clock, bot = ManualClock(), Bot("IdleLandingCruise")
+                b = bot.protocol.binding
+                with clock.patch_movement():
+                    wire = await self.join(bot, position=(4.5, 221.82, 8.5))
+                    self.addAsyncCleanup(bot.close)
+                    await self.observe_simulation_player(bot, wire)
+                    await self.observe_simulation_section(bot, wire)
+                    for x in range(4, 13):
+                        await self.observe_simulation_block(bot, wire, (x, 219, 8))
+                    await clock.wake_at(50)
+                    ack = wire.sent[-1]
+                    await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                        pos=ack.pos, pos_delta=b.Vec3(y=-.5), on_ground=False, tick=ack.client_tick,
+                    ))
+                    await clock.wake_at(100)
+                    await clock.wake_at(150)
+                    self.assertAlmostEqual(bot.movement_state.feet_position[1], 220., places=5)
+                    self.assertIs(bot.movement_state.on_ground, False)
+                    self.assertEqual(bot.movement_state.velocity, (0., 0., 0.))
+                    observation = bot.position_observation
+                    begin = len(wire.sent)
+                    send = wire.send
+                    changed_at = None
+                    grounded_observation = None
+                    direction_frames = 0
+
+                    async def change_while_walking(batch):
+                        nonlocal changed_at, direction_frames, grounded_observation
+                        await send(batch)
+                        frame = wire.sent[-1]
+                        if changed_at is not None or frame.move.y <= .01:
+                            return
+                        direction_frames += 1
+                        ready = direction_frames == 10 if grounded else frame.pos.x >= 6.3
+                        if not ready:
+                            return
+                        changed_at = len(wire.sent)
+                        if grounded:
+                            velocity = 0. if case == "rest_impulse" else .12
+                            await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                                pos=frame.pos, pos_delta=b.Vec3(x=velocity), on_ground=True, tick=frame.client_tick,
+                            ))
+                            grounded_observation = bot.position_observation
+                            self.assertIsNot(grounded_observation, observation)
+                            self.assertEqual(grounded_observation.position, (frame.pos.x, frame.pos.y, frame.pos.z))
+                            self.assertIs(bot.movement_state.on_ground, True)
+                            self.assertAlmostEqual(bot.movement_state.velocity[0], velocity)
+                            if impulse:
+                                await self.observe(bot, wire, b.SetActorMotionPacket(runtime_id=1, motion=b.Vec3(x=.2)))
+                        elif case == "airborne":
+                            await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                                pos=b.Vec3(x=frame.pos.x, y=frame.pos.y + .125, z=frame.pos.z),
+                                pos_delta=b.Vec3(y=.125), on_ground=False, tick=frame.client_tick,
+                            ))
+                        else:
+                            await self.observe_simulation_block(
+                                bot, wire, (7, 219, 8), 18894 if case == "support" else ice.runtime_id,
+                            )
+
+                    if case == "follow":
+                        player_uuid, target = UUID(int=12), -21
+                        await self.observe(bot, wire, b.PlayerListPacket(entries=[b.PlayerListPacket.AddEntry(
+                            action=b.PlayerListPacketType.ADD, uuid=player_uuid, id=target, name="Peer",
+                        )]))
+                        await self.observe(bot, wire, b.AddPlayerPacket(
+                            uuid=player_uuid, runtime_id=21, name="Peer", pos=b.Vec3(x=11.5, y=220., z=8.5),
+                            abilities_data=b.SerializedAbilitiesData(target_player=target),
+                        ))
+                        parked = asyncio.Event()
+
+                        async def observe_release(batch):
+                            await send(batch)
+                            frame = wire.sent[-1]
+                            if (abs(frame.pos.x - 11.5) < .08 and (frame.move.x, frame.move.y) == (0., 0.)
+                                    and (frame.pos_delta.x, frame.pos_delta.z) == (0., 0.)):
+                                parked.set()
+
+                        wire.send = observe_release
+                        async with asyncio.TaskGroup() as tasks:
+                            action = tasks.create_task(bot.navigate(
+                                EntityNearGoal(target, .25), follow=True, rules=rules, ticks=100, timeout=4,
+                            ))
+                            await asyncio.wait_for(parked.wait(), 2)
+                            self.assertFalse(action.done())
+                            await bot.stop_moving()
+                        result = action.result()
+                    else:
+                        if case != "walk":
+                            wire.send = change_while_walking
+                        result = await bot.navigate(goal, rules=rules, ticks=100, timeout=4)
+                    wire.send = send
+                    frames = wire.sent[begin:]
+                    self.assertIs(bot.movement_state.on_ground, grounded)
+                    self.assertTrue(any(frame.move.y for frame in frames))
+                    self.assertEqual((frames[-1].move.x, frames[-1].move.y), (0., 0.))
+                    if case in ("walk", "grounded", "follow"):
+                        if case == "follow":
+                            self.assertEqual(result.status, "stopped")
+                        else:
+                            self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                        if case == "grounded":
+                            self.assertIsNotNone(changed_at)
+                            self.assertTrue(any(frame.move.y > .01 for frame in wire.sent[changed_at:]))
+                            self.assertIs(bot.position_observation, grounded_observation)
+                        else:
+                            intermediate = [frame for frame in frames if 5.0 <= frame.pos.x < 10.0]
+                            self.assertEqual({math.floor(frame.pos.x) for frame in intermediate}, set(range(5, 10)))
+                            self.assertGreater(min(frame.pos_delta.x for frame in intermediate), .13)
+                            self.assertTrue(all(frame.move.y > .9 for frame in intermediate))
+                            self.assertIs(bot.position_observation, observation)
+                        self.assertAlmostEqual(bot.movement_state.feet_position[0], 11.5, delta=.08)
+                        self.assertAlmostEqual(bot.movement_state.feet_position[1], 220., places=5)
+                        self.assertFalse(bot.movement_state.moving)
+                        self.assertEqual(bot.movement_state.velocity, (0., 0., 0.))
+                    else:
+                        self.assertIsNotNone(changed_at)
+                        later = wire.sent[changed_at:]
+                        resumed = next((i for i, frame in enumerate(later)
+                                        if math.hypot(frame.move.x, frame.move.y) > .01), len(later))
+                        if impulse:
+                            self.assertEqual(resumed, len(later), result)
+                            self.assertTrue(bot.movement_state.moving)
+                        release = later[:resumed]
+                        self.assertTrue(release)
+                        self.assertTrue(all(frame.pos.x + .30 <= 7 for frame in release))
+                        if resumed < len(later):
+                            self.assertEqual(case, "friction")
+                            # A route over ice can resume on a new plan after braking safely on stone.
+                            self.assertLess(abs(release[-1].pos_delta.x), .006)
+                        else:
+                            self.assertIn(result.status, ("unreachable", "unknown"))
+                    await bot.close()
+
     async def test_idle_landing_admits_only_a_rechecked_adjacent_ordinary_hop(self):
         for change in (None, "two_hops", "remote_gap", "landing_removed", "new_airborne", "cancelled_jump"):
             with self.subTest(change=change):

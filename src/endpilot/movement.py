@@ -5714,9 +5714,11 @@ class Movement:
 
         def cruise_target(anchor, route):
             if (not ordinary_land or not use_ground_velocity
-                    or not cruise_has_footing(anchor[1])
-                    or not (sprint_motion() if sprint_start is not None else self._flat_cruise_motion(blocks, anchor[1]))
                     or len(route) < 2):
+                return None
+            footing = cruise_has_footing(anchor[1])
+            if (not footing and self._idle_contact_at(blocks, anchor[1]) is None
+                    or not (sprint_motion() if sprint_start is not None else self._flat_cruise_motion(blocks, anchor[1]))):
                 return None
             x, eye_y, z = self._input_position
             # Start lowered-path cruising from a settled stance, not while
@@ -5727,10 +5729,14 @@ class Movement:
             dx, dz = first[0] - anchor[0], first[2] - anchor[2]
             if (abs(dx) + abs(dz) == 1 and anchor[1] == first[1] == second[1]
                     and second == (first[0] + dx, first[1], first[2] + dz)
-                    and graph.edge(first, second) is True
-                    and (all(map(cruise_stance(anchor[1], eye_y), (anchor, first, second)))
-                         or (calibrated and mixed_cruise((anchor, first, second))))):
-                return second
+                    and graph.edge(first, second) is True):
+                corridor = anchor, first, second
+                if not footing:
+                    if all(map(dry_cruise_stance, corridor)):
+                        return second
+                elif (all(map(cruise_stance(anchor[1], eye_y), corridor))
+                      or (calibrated and mixed_cruise(corridor))):
+                    return second
             return None
 
         def sprint_runout(anchor, route, extra, *, deck_walk, descent_walk, idle_contact):
@@ -6011,9 +6017,9 @@ class Movement:
                 raise _StraightWalkUnsafe
             check_cruise_coast(origin, proposal, corridor)
 
-        def check_cruise_coast(origin, proposal, corridor=None):
+        def check_cruise_coast(origin, proposal, corridor=None, *, idle_contact=False):
             y = self._foot_cell(origin)[1] if corridor is None else corridor[0][1]
-            if proposal[1] != origin[1] or not cruise_has_footing(y):
+            if proposal[1] != origin[1] or not (idle_contact or cruise_has_footing(y)):
                 raise _StraightWalkUnsafe
             bounds = []
             for axis in (0, 2):
@@ -6022,12 +6028,18 @@ class Movement:
                 bounds.append(range(math.floor(min(start, end) - _PLAYER_HALF_WIDTH),
                                     math.floor(max(start, end) + _PLAYER_HALF_WIDTH) + 1))
             allows_cell = graph.in_bounds if corridor is None else corridor.__contains__
-            stance = dry_cruise_stance if corridor is None else cruise_stance(y, origin[1])
+            stance = dry_cruise_stance if corridor is None or idle_contact else cruise_stance(y, origin[1])
             for x in bounds[0]:
                 for z in bounds[1]:
                     cell = (x, y, z)
                     if not allows_cell(cell) or not stance(cell):
                         raise _StraightWalkUnsafe
+
+        def check_contact_cruise(origin, proposal, corridor):
+            if not all(graph.in_bounds(cell) and dry_cruise_stance(cell) for cell in corridor):
+                raise _StraightWalkUnsafe
+            check_cruise_coast(origin, proposal, corridor, idle_contact=True)
+            check_level_coast(origin, proposal)
 
         def check_dry_planning_coast(origin, proposal):
             if (self._observed_ground is not True or not neutral_sprint_motion()
@@ -6764,11 +6776,13 @@ class Movement:
                 raise
 
         async def send_contact_input(sender, directions, *, validate_step=None, supported_height=False,
-                                     contact_sweep=None, **args):
-            nonlocal ground_contact_pose, ground_contact_position, release_input
+                                     contact_sweep=None, contact_cruise=None, **args):
+            nonlocal ground_contact_pose, ground_contact_position, release_input, release_ground_step
             # Speed selects the next input model. Contact follows the submitted sweep.
             stamp = self._unreported_ground_pose(blocks)
             contact = self._idle_contact_at(blocks) if ordinary_land else None
+            if contact_cruise is not None and contact is None:
+                raise _StraightWalkUnsafe
             if (contact is not None and contact_sweep is None
                     and (supported_height or args.get("walk_height") is not None)):
                 raise _StraightWalkUnsafe
@@ -6778,7 +6792,7 @@ class Movement:
             trusted = unreported_contact()
             supported = None
             revision = blocks._navigation_revision
-            check_support = check_level_coast if contact_sweep is None else contact_sweep
+            check_support = contact_cruise or contact_sweep or check_level_coast
 
             def check_contact(before, proposal):
                 nonlocal supported
@@ -6804,39 +6818,58 @@ class Movement:
                 tick = await sender(False, move_vector=directions, validate_step=check_contact, **args)
             else:
                 submitted_tick = None
+                directional = max(map(abs, directions)) > .01
+                sent_pose = self._pose_generation, self._teleport_pending
+                transferred = False
                 mark_transport = args.pop("on_transport_send", None)
 
                 def mark_contact_submission(tick):
-                    nonlocal submitted_tick, release_input, revision
+                    nonlocal submitted_tick, release_input, release_ground_step, revision
                     if not self._idle_contact_current(contact) or self._input_position is not origin:
                         raise _StraightWalkUnsafe
+                    if contact_cruise is not None and directional:
+                        if (result := interrupted()) is not None:
+                            raise _WalkInterrupted(result)
                     if revision != blocks._navigation_revision:
                         check_support(origin, supported)
                         revision = blocks._navigation_revision
                     if mark_transport is not None:
                         mark_transport(tick)
-                    if supported != origin or max(map(abs, directions)) > .01:
+                    if supported != origin or directional:
                         submitted_tick = tick
                         release_input = True
+                        if contact_cruise is not None:
+                            release_ground_step = contact_cruise
 
                 try:
                     args["predict_grounded"] = True
                     tick = await sender(False, move_vector=directions, validate_step=check_contact,
                                         on_transport_send=mark_contact_submission, **args)
                     if self._position_sequence != contact.sequence:
-                        # A newer observation owns the pose and the next step's decision.
+                        if contact_cruise is not None and directional and submitted_tick is not None:
+                            # A grounded correction covering this direction can take over while still moving.
+                            grounding = self._server_grounding
+                            transferred = (grounding is not None and grounding[0] >= submitted_tick and grounding[1]
+                                           and grounding[2] is self.position is self._input_position
+                                           and self._position_sequence != self._external_motion_position_sequence)
                         return tick
                     if supported is not self._input_position or not self._idle_contact_current(contact):
                         raise _StraightWalkUnsafe
                     if revision != blocks._navigation_revision:
                         check_support(origin, supported)
                     self._transfer_idle_contact(contact, supported)
+                    transferred = self._idle_fall_contact is not None
                 except (Exception, asyncio.CancelledError):
                     if self._idle_fall_contact is contact and submitted_tick is not None:
-                        if self._idle_contact_current(contact) and can_release_input():
+                        if contact_cruise is None and self._idle_contact_current(contact) and can_release_input():
                             require_ground_release_since(submitted_tick)
                         self._idle_fall_contact = None
                     raise
+                finally:
+                    if (contact_cruise is not None and not transferred and submitted_tick is not None
+                            and sent_pose == (self._pose_generation, self._teleport_pending) and can_release_input()):
+                        # A frame already handed to the transport may still carry motion.
+                        require_ground_release_since(submitted_tick)
             if contact is None and supported is self._input_position and stamp == self._unreported_ground_pose(blocks):
                 ground_contact_pose, ground_contact_position = stamp, supported
             return tick
@@ -6848,12 +6881,13 @@ class Movement:
 
         def require_ground_release_since(tick):
             grounding = self._server_grounding
-            if (grounding is None or grounding[2] is not self.position
+            if (self._position_sequence == self._external_motion_position_sequence
+                    or grounding is None or grounding[2] is not self.position
                     or not _ground_release_confirmed(grounding, tick)):
                 self._unconfirmed_ground_release_tick = tick
 
         async def send_ground_frame(directions, walk_args, validate, slot_ns, *, bypass=False, passage_validate=None,
-                                    track_walk=False):
+                                    track_walk=False, contact_cruise=None):
             nonlocal last_ground_release, path_frames, release_input
             # Centering can leave roundoff in an otherwise neutral direction vector.
             release_pose = None
@@ -6928,7 +6962,8 @@ class Movement:
                     if checked_carpet and max(map(abs, directions)) > .01:
                         walk_args = {**walk_args, "on_transport_send": mark_carpet_submission}
                     tick = await send_contact_input(send_input, directions, **watch_runout(walk_args), validate_step=check_step,
-                                                    supported_height=checked_path or checked_carpet)
+                                                    supported_height=checked_path or checked_carpet,
+                                                    contact_cruise=contact_cruise)
             except (Exception, asyncio.CancelledError) as error:
                 if (carpet_submission is not None and can_release_input()
                         and carpet_submission[1:] == (self._pose_generation, self._teleport_pending)):
@@ -6962,6 +6997,8 @@ class Movement:
             nonlocal remaining, release_input, release_walk_height, release_ground_step, release_direct_coast
             nonlocal sprint_start, sprint_corridor, ground_contact_pose, ground_contact_position, release_ice_cruise
             active_sprint, checked_strip = sprint_start, sprint_corridor
+            contact_cruise = (release_ground_step if isinstance(release_ground_step, partial)
+                              and release_ground_step.func is check_contact_cruise else None)
             if active_sprint is not None:
                 self._sprint_key = False
                 self._sprint_release_pending |= self._sprinting
@@ -7000,7 +7037,7 @@ class Movement:
             async def release_without_prediction():
                 # A neutral packet releases input, but unverified terrain can still carry momentum.
                 self._unconfirmed_ground_release_tick = self._tick
-                await self._send_input(False)
+                await self._send_input(False, hold_position=contact_cruise is not None)
 
             neutral = ((0.0, 0.0) if (use_ground_velocity and not passage_hold
                                     and self._unconfirmed_ground_release_tick is None) else None)
@@ -7018,7 +7055,8 @@ class Movement:
             # A correction to an earlier input can leave unacknowledged movement after it.
             if (planning and neutral is not None and ordinary_land
                     and release_walk_height is None and not parkour_ground_cells
-                    and isinstance(release_ground_step, partial) and release_ground_step.func is check_cruise_coast
+                    and isinstance(release_ground_step, partial)
+                    and release_ground_step.func in (check_cruise_coast, check_contact_cruise)
                     and correction is not None and observation is not None
                     and observation.source == "CorrectPlayerMovePrediction"
                     and correction[0] == self._last_correction_tick == self._ground_correction_tick == release_tick - 1
@@ -7059,7 +7097,7 @@ class Movement:
                                 if horizontal_speed() >= _REST_SPEED:
                                     await release_without_prediction()
                                 else:
-                                    await self._send_input(False)
+                                    await self._send_input(False, hold_position=contact_cruise is not None)
                             release_input = False
                             return True
                         return planning
@@ -7097,6 +7135,10 @@ class Movement:
                             validate = partial(check_surface_coast, release_walk_height)
                         if parkour_ground_cells:
                             validate = check_parkour_ground_step
+                        contact_check = (contact_cruise if validate is contact_cruise
+                                         and self._observed_ground is not True else None)
+                        if contact_check is not None:
+                            validate = None
                         try:
                             coast_check = validate
                             if has_passage_permissions:
@@ -7124,6 +7166,7 @@ class Movement:
                                 await send_contact_input(self._send_input, neutral, walk_height=release_walk_height,
                                                          contact_sweep=tread_contact_sweep
                                                          if release_walk_height is tread_walk_height else None,
+                                                          contact_cruise=contact_check,
                                                          supported_height=release_walk_height
                                                          is not None and release_walk_height in
                                                          (tread_walk_height, path_walk_height, carpet_walk_height),
@@ -7146,6 +7189,8 @@ class Movement:
                             await release_without_prediction()
                     elif passage_hold and not sneak_changed and horizontal_speed() >= _REST_SPEED:
                         await release_without_prediction()
+                    elif contact_cruise is not None and not sneak_changed:
+                        await self._send_input(False, hold_position=True)
                     else:
                         await self._send_input(False, move_vector=neutral, sneak_changed=sneak_changed and frame == 0)
                     # A release counts against ticks if navigation subsequently continues.
@@ -13162,6 +13207,9 @@ class Movement:
                                             await asyncio.sleep(0)
                                     continue
                                 if route:
+                                    if (not edge_pose and not parkour_ground_cells and not cruise_has_footing(current_y)
+                                            and reached_cell(current, x, z) and cruise_target(anchor, route) is not None):
+                                        continue
                                     entry = self._navigation_entry_motion(graph, self._input_position, current, route[0])
                                     if isinstance(entry, _OrdinaryEdge) and entry.kind == "walk":
                                         edge_entry = deque(entry.path)
@@ -13652,6 +13700,7 @@ class Movement:
                                 directions = tuple(max(-.65, min(.65, v)) for v in directions)
                             rolling |= extra is not None
                             validate = corridor = passage_validate = None
+                            contact_cruise = None
                             chained_proposal = None
                             if parkour_ground_cells:
                                 if remaining < 3:
@@ -13682,9 +13731,12 @@ class Movement:
                                 corridor = (anchor, route[0], aim)
                                 if anchor == route[0] and recenter_corridor is not None:
                                     corridor += recenter_corridor
+                                if (idle_contact is not None and walk_height is None
+                                        and not cruise_has_footing(anchor[1])):
+                                    contact_cruise = partial(check_contact_cruise, corridor=corridor)
                             elif walk_height is not None:
                                 validate = partial(check_surface_coast, walk_height)
-                            if corridor is not None and not deck_walk:
+                            if corridor is not None and not deck_walk and contact_cruise is None:
                                 if (not all(map(cruise_stance(anchor[1], y), corridor))
                                         and mixed_cruise(corridor)):
                                     gap_walk_origin = None
@@ -13745,7 +13797,7 @@ class Movement:
                                 if not parkour_ground_cells:
                                     send_slot_ns = await send_ground_frame(
                                         directions, walk_args, validate, send_slot_ns,
-                                        passage_validate=passage_validate, track_walk=track_walk,
+                                        passage_validate=passage_validate, track_walk=track_walk, contact_cruise=contact_cruise,
                                     )
                                 else:
                                     if max(map(abs, directions)) > .01:
@@ -13799,7 +13851,7 @@ class Movement:
                                 anchor = route.popleft()
                             if not (door_entry or door_exit):
                                 release_ground_step = (
-                                    partial(check_cruise_coast, corridor=corridor)
+                                    contact_cruise or partial(check_cruise_coast, corridor=corridor)
                                     if corridor is not None and walk_height is None and not deck_walk else None
                                 )
                             submitted += int(max(map(abs, directions)) > 0.01)
