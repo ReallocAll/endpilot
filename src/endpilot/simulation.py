@@ -263,7 +263,8 @@ def _capture_terrain(
             cells.append(((), False))
             continue
         state = blocks._vanilla_state(primary.runtime_id)
-        if (state is None or state.unsafe_support or state.unresolved_overhang
+        if (state is None or state.unsafe_support
+                or (state.unresolved_overhang and state.dry_collision_boxes is None)
                 or state.name in _ORDINARY_FLUID_BLOCKS
                 or not (ladder or ordinary or state.unit_cube or state.name in _ORDINARY_SUPPORT)):
             cells.append(None)
@@ -277,6 +278,11 @@ def _capture_terrain(
         if boxes is None:
             cells.append(None)
             continue
+        if boxes and state.name == "minecraft:snow_layer":
+            support = blocks._snow_layer_support(cell)
+            if support is not True:
+                cells.append(support)
+                continue
         world_boxes = tuple(tuple(value + cell[i % 3] for i, value in enumerate(box)) for box in boxes)
         if ordinary:
             # Tall barriers can clip the body but do not provide ordinary landing support.

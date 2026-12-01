@@ -1,12 +1,13 @@
 import asyncio
 from contextlib import ExitStack
 import math
+from time import perf_counter_ns
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from endpilot import Bot, ForwardInput, PlayerSimulationControls, PredictedLanding, movement, simulate_player_step
-from endpilot.blocks import BlockUpdate, HASHED_AIR_RUNTIME_ID
+from endpilot import Bot, FootGoal, ForwardInput, PlayerSimulationControls, PredictedLanding, movement, simulate_player_step
+from endpilot.blocks import BlockUpdate, HASHED_AIR_RUNTIME_ID, vanilla_block_state_from_properties
 from endpilot.compression import PacketConnection
 from endpilot.login import JoinSession
 from endpilot.protocol import _write_uint, read_batch, write_batch
@@ -1932,6 +1933,575 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sum(flags.START_JUMPING in frame.input_data for frame in wire.sent), 1)
             finally:
                 await bot.close()
+
+    async def test_idle_fall_follows_correction_and_clips_to_observed_support(self):
+        clock, bot = ManualClock(), Bot("IdleFall")
+        b = bot.protocol.binding
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(6.5, 223.12, 8.5))
+            self.addAsyncCleanup(bot.close)
+            await self.observe_simulation_player(bot, wire)
+            await self.observe_simulation_section(bot, wire)
+            await self.observe_simulation_block(bot, wire, (6, 219, 8))
+            await clock.wake_at(50)
+            ack = wire.sent[-1]
+            self.assertIn(b.PlayerAuthInputPacket.InputData.HANDLED_TELEPORT, ack.input_data)
+            self.assertEqual(ack.pos_delta.y, 0)
+            await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                pos=ack.pos, pos_delta=b.Vec3(y=-.5), on_ground=False, tick=ack.client_tick,
+            ))
+            observation = bot.position_observation
+            for ms in (100, 150, 200, 250):
+                await clock.wake_at(ms)
+            descent = wire.sent[-4:]
+            for frame, expected in zip(descent, (222.62, 222.0516, 221.62, 221.62), strict=True):
+                self.assertAlmostEqual(frame.pos.y, expected, places=4)
+                self.assertEqual((frame.move.x, frame.move.y, frame.pos_delta.x, frame.pos_delta.z), (0, 0, 0, 0))
+                self.assertNotIn(b.PlayerAuthInputPacket.InputData.START_JUMPING, frame.input_data)
+            self.assertEqual(descent[-1].pos_delta.y, 0)
+            self.assertFalse(bot.movement_state.on_ground)
+            self.assertIs(bot.position_observation, observation)
+            await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                pos=descent[-1].pos, on_ground=True, tick=descent[-1].client_tick,
+            ))
+            self.assertTrue(bot.movement_state.on_ground)
+            await clock.wake_at(300)
+            self.assertEqual(wire.sent[-1].pos.y, descent[-1].pos.y)
+
+    async def test_idle_fall_preserves_reported_motion_until_terrain_is_known(self):
+        clock, bot = ManualClock(), Bot("IdleFallUnknown")
+        b = bot.protocol.binding
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(6.5, 221.82, 8.5))
+            self.addAsyncCleanup(bot.close)
+            await self.observe_simulation_player(bot, wire)
+            await clock.wake_at(50)
+            report = wire.sent[-1]
+            await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                pos=report.pos, pos_delta=b.Vec3(y=-.5), on_ground=False, tick=report.client_tick,
+            ))
+            await clock.wake_at(100)
+            self.assertEqual(wire.sent[-1].pos.y, report.pos.y)
+            self.assertEqual(wire.sent[-1].pos_delta.y, 0)
+            self.assertEqual(bot.movement_state.velocity, (0, -.5, 0))
+            await self.observe_simulation_section(bot, wire)
+            await self.observe_simulation_block(bot, wire, (6, 219, 8))
+            await self.observe_simulation_block(bot, wire, (6, 220, 8), 14122, layer=1)
+            await clock.wake_at(150)
+            self.assertEqual(wire.sent[-1].pos.y, report.pos.y)
+            self.assertFalse(bot.movement_state.on_ground)
+            await self.observe_simulation_block(bot, wire, (6, 220, 8), 18894, layer=1)
+            await clock.wake_at(200)
+            self.assertAlmostEqual(wire.sent[-1].pos.y, 221.62, places=4)
+            self.assertFalse(bot.movement_state.on_ground)
+
+    async def test_idle_long_fall_rechecks_only_its_sweep_and_current_motion(self):
+        for change in ("outside", "support", "slow_falling", "creative"):
+            with self.subTest(change=change):
+                clock, bot = ManualClock(), Bot("LongIdleFall")
+                b = bot.protocol.binding
+                with clock.patch_scheduler():
+                    wire = await self.join(bot, position=(6., 222.87, 8.5))
+                    self.addAsyncCleanup(bot.close)
+                    await self.observe_simulation_player(bot, wire)
+                    await self.observe_simulation_section(bot, wire)
+                    await self.observe_simulation_block(bot, wire, (5, 219, 8))
+                    await clock.wake_at(50)
+                    ack = wire.sent[-1]
+                    await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                        pos=ack.pos, pos_delta=b.Vec3(y=-3.9), on_ground=False, tick=ack.client_tick,
+                    ))
+                    received = asyncio.Event()
+
+                    async def change_during_send():
+                        wire.before_send = None
+                        if change == "outside":
+                            await self.observe_simulation_block(bot, wire, (13, 216, 13))
+                        elif change == "support":
+                            await self.observe_simulation_block(bot, wire, (5, 219, 8), 18894)
+                        elif change == "slow_falling":
+                            await self.observe(bot, wire, b.MobEffectPacket(
+                                runtime_id=1, event_id=b.MobEffectPacket.Event.ADD, effect_id=27,
+                                effect_duration_ticks=60,
+                            ))
+                        else:
+                            await self.observe(bot, wire, b.SetPlayerGameTypePacket(player_game_type=b.GameType.CREATIVE))
+                        received.set()
+
+                    wire.before_send = change_during_send
+                    await clock.wake_at(100)
+                    await asyncio.wait_for(received.wait(), 1)
+                    await asyncio.sleep(0)
+                    wire_frame = wire.sent[-1]
+                    self.assertAlmostEqual(wire_frame.pos.y, 221.62, places=4)
+                    self.assertAlmostEqual(wire_frame.pos_delta.y, -1.25, places=4)
+                    self.assertEqual((wire_frame.move.x, wire_frame.move.y), (0., 0.))
+                    state = bot.movement_state
+                    self.assertFalse(state.on_ground)
+                    if change == "outside":
+                        self.assertAlmostEqual(state.feet_position[1], 220., places=4)
+                        self.assertEqual(state.velocity, (0., 0., 0.))
+                    else:
+                        self.assertAlmostEqual(state.feet_position[1], 221.25, places=4)
+                        self.assertAlmostEqual(state.velocity[1], -3.9, places=4)
+                    await bot.close()
+
+    async def test_idle_landing_hands_neighbour_support_to_ordinary_navigation(self):
+        for change in (None, "removed_support", "unknown_overlay", "airborne"):
+            with self.subTest(change=change):
+                clock, bot = ManualClock(), Bot("NeighbourFallContact")
+                b = bot.protocol.binding
+                with clock.patch_scheduler():
+                    wire = await self.join(bot, position=(6., 221.82, 8.5))
+                    self.addAsyncCleanup(bot.close)
+                    await self.observe_simulation_player(bot, wire)
+                    await self.observe_simulation_section(bot, wire)
+                    await self.observe_simulation_block(bot, wire, (5, 219, 8))
+                    await self.observe_simulation_block(bot, wire, (4, 219, 8))
+                    await clock.wake_at(50)
+                    ack = wire.sent[-1]
+                    await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                        pos=ack.pos, pos_delta=b.Vec3(y=-.5), on_ground=False, tick=ack.client_tick,
+                    ))
+                    await clock.wake_at(100)
+                    await clock.wake_at(150)
+                    landed = wire.sent[-1]
+                    self.assertAlmostEqual(landed.pos.y, 221.62, places=4)
+                    observation = bot.position_observation
+                    if change == "removed_support":
+                        await self.observe_simulation_block(bot, wire, (5, 219, 8), 18894)
+                    elif change == "unknown_overlay":
+                        await self.observe_simulation_block(bot, wire, (6, 220, 8), 4294967294, layer=1)
+                    elif change == "airborne":
+                        await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                            pos=ack.pos, pos_delta=b.Vec3(y=-.25), on_ground=False, tick=landed.client_tick,
+                        ))
+                        observation = bot.position_observation
+                    emitted = len(wire.sent)
+                    goal = FootGoal((4, 220, 8))
+                    plan = bot.plan_navigation(goal)
+                    events = []
+                    with patch("endpilot.movement.perf_counter_ns", perf_counter_ns):
+                        result = await bot.navigate(goal, ticks=32, timeout=3, on_event=events.append)
+                    self.assertFalse(bot.movement_state.on_ground)
+                    self.assertIs(bot.position_observation, observation)
+                    if change is None:
+                        self.assertEqual((plan.status, result.status), ("found", "reached"),
+                                         (result, bot.movement_state, [(event.kind, event.reason) for event in events]))
+                        self.assertGreater(result.frames, 0)
+                        self.assertEqual((wire.sent[-1].move.x, wire.sent[-1].move.y), (0., 0.))
+                        self.assertLess(abs(bot.movement_state.feet_position[0] - 4.5), .1)
+                    else:
+                        self.assertIn(result.status, ("unreachable", "unknown"))
+                        self.assertEqual(len(wire.sent), emitted)
+                    await bot.close()
+
+    async def test_idle_landing_direction_cancelled_after_transport_keeps_release_pending(self):
+        clock, bot = ManualClock(), Bot("UnconfirmedContactStep")
+        b = bot.protocol.binding
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(6., 221.82, 8.5))
+            self.addAsyncCleanup(bot.close)
+            await self.observe_simulation_player(bot, wire)
+            await self.observe_simulation_section(bot, wire)
+            await self.observe_simulation_block(bot, wire, (5, 219, 8))
+            await clock.wake_at(50)
+            ack = wire.sent[-1]
+            await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                pos=ack.pos, pos_delta=b.Vec3(y=-.5), on_ground=False, tick=ack.client_tick,
+            ))
+            await clock.wake_at(100)
+            accepted = asyncio.Event()
+            send = wire.send
+
+            async def accepted_direction(batch):
+                await send(batch)
+                if not accepted.is_set() and (wire.sent[-1].move.x or wire.sent[-1].move.y):
+                    accepted.set()
+                    await asyncio.Future()
+
+            wire.send = accepted_direction
+            goal = FootGoal((5, 220, 8))
+            before = len(wire.sent)
+            action = asyncio.create_task(bot.navigate(goal, timeout=3))
+            try:
+                await asyncio.wait_for(accepted.wait(), 1)
+            finally:
+                action.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await action
+            direction, *release = wire.sent[before:]
+            self.assertNotEqual((direction.move.x, direction.move.y), (0., 0.))
+            self.assertTrue(release)
+            self.assertTrue(all((frame.move.x, frame.move.y) == (0., 0.) for frame in release))
+            self.assertTrue(bot.movement_state.moving)
+            self.assertFalse(bot.movement_state.on_ground)
+            before = len(wire.sent)
+            result = await bot.navigate(goal, timeout=3)
+            self.assertEqual((result.status, result.frames, len(wire.sent)), ("unknown", 0, before))
+            await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                pos=release[-1].pos, on_ground=True, tick=release[-1].client_tick,
+            ))
+            self.assertFalse(bot.movement_state.moving)
+            self.assertTrue(bot.movement_state.on_ground)
+
+    async def test_idle_landing_admits_only_a_rechecked_adjacent_ordinary_hop(self):
+        for change in (None, "two_hops", "remote_gap", "landing_removed", "new_airborne", "cancelled_jump"):
+            with self.subTest(change=change):
+                clock, bot = ManualClock(), Bot("IdleContactHop")
+                b = bot.protocol.binding
+                flags = b.PlayerAuthInputPacket.InputData
+                with clock.patch_scheduler():
+                    wire = await self.join(bot, position=(6., 221.82, 8.))
+                    self.addAsyncCleanup(bot.close)
+                    await self.observe_simulation_player(bot, wire)
+                    await self.observe_simulation_section(bot, wire)
+                    await self.observe_simulation_block(bot, wire, (5, 219, 8))
+                    destination = (8, 220, 8) if change == "remote_gap" else (7, 220, 7)
+                    support = (destination[0], 219, destination[2])
+                    await self.observe_simulation_block(bot, wire, support)
+                    if change == "two_hops":
+                        destination = (8, 219, 6)
+                        await self.observe_simulation_block(bot, wire, (8, 218, 6))
+                    await clock.wake_at(50)
+                    ack = wire.sent[-1]
+                    await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                        pos=ack.pos, pos_delta=b.Vec3(y=-.5), on_ground=False, tick=ack.client_tick,
+                    ))
+                    await clock.wake_at(100)
+                    observation = bot.position_observation
+                    begin = len(wire.sent)
+                    goal = FootGoal(destination)
+                    plan = bot.plan_navigation(goal)
+                    self.assertEqual(len(wire.sent), begin)
+                    self.assertEqual(plan.status == "found", change != "remote_gap")
+
+                    async def change_after_approach(batch):
+                        await send(batch)
+                        if not (wire.sent[-1].move.x or wire.sent[-1].move.y):
+                            return
+                        wire.send = send
+                        if change == "landing_removed":
+                            await self.observe_simulation_block(bot, wire, support, 18894)
+                        else:
+                            await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                                pos=ack.pos, pos_delta=b.Vec3(y=-.25), on_ground=False,
+                                tick=wire.sent[-1].client_tick,
+                            ))
+
+                    send = wire.send
+                    if change in ("landing_removed", "new_airborne"):
+                        wire.send = change_after_approach
+                    if change == "cancelled_jump":
+                        accepted = asyncio.Event()
+
+                        async def suppress_jump_return(batch):
+                            await send(batch)
+                            if flags.START_JUMPING in wire.sent[-1].input_data:
+                                accepted.set()
+                                await asyncio.Future()
+
+                        wire.send = suppress_jump_return
+                    with patch("endpilot.movement.perf_counter_ns", perf_counter_ns):
+                        if change == "cancelled_jump":
+                            action = asyncio.create_task(bot.navigate(goal, ticks=55, timeout=4))
+                            try:
+                                await asyncio.wait_for(accepted.wait(), 2)
+                            finally:
+                                action.cancel()
+                                with self.assertRaises(asyncio.CancelledError):
+                                    await action
+                            resume = len(wire.sent)
+                            result = await bot.navigate(goal, timeout=2)
+                            self.assertEqual((result.status, result.frames, len(wire.sent)), ("unknown", 0, resume))
+                        else:
+                            result = await bot.navigate(goal, ticks=55, timeout=4)
+                    issued = wire.sent[begin:]
+                    jumps = sum(flags.START_JUMPING in frame.input_data for frame in issued)
+                    self.assertFalse(bot.movement_state.on_ground)
+                    if change in (None, "two_hops"):
+                        self.assertEqual((result.status, jumps), ("reached", 2 if change == "two_hops" else 1))
+                        self.assertFalse(bot.movement_state.moving)
+                        self.assertIs(bot.position_observation, observation)
+                    elif change == "remote_gap":
+                        self.assertEqual((result.frames, len(issued), jumps), (0, 0, 0))
+                    elif change == "cancelled_jump":
+                        self.assertEqual(jumps, 1)
+                        self.assertIn(flags.JUMP_RELEASED_RAW, issued[-1].input_data)
+                        self.assertEqual((issued[-1].move.x, issued[-1].move.y), (0., 0.))
+                        self.assertTrue(bot.movement_state.moving)
+                    else:
+                        self.assertIn(result.status, ("unknown", "unreachable"))
+                        self.assertGreater(len(issued), 0)
+                        self.assertEqual(jumps, 0)
+                    await bot.close()
+
+    async def test_idle_landing_transfers_only_proved_tread_contact(self):
+        for change in (None, "removed_tread", "unknown_overlay", "braking_support_removed"):
+            with self.subTest(change=change):
+                clock, bot = ManualClock(), Bot("IdleTreadContact")
+                b = bot.protocol.binding
+                stair = (5, 220, 8)
+                with clock.patch_scheduler():
+                    wire = await self.join(bot, position=(6.5, 222.82, 8.5))
+                    self.addAsyncCleanup(bot.close)
+                    await self.observe_simulation_player(bot, wire)
+                    await self.observe_simulation_section(bot, wire)
+                    for block in ((6, 220, 8), (5, 219, 8), (4, 219, 8)):
+                        await self.observe_simulation_block(bot, wire, block)
+                    # Upright oak stair rising east, matching the dry high bank.
+                    oak_stair = vanilla_block_state_from_properties("minecraft:oak_stairs", {
+                        "minecraft:corner": "none", "weirdo_direction": 0, "upside_down_bit": 0,
+                    }, hashed=False)
+                    await self.observe_simulation_block(bot, wire, stair, oak_stair.runtime_id)
+                    await clock.wake_at(50)
+                    ack = wire.sent[-1]
+                    await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                        pos=ack.pos, pos_delta=b.Vec3(y=-.5), on_ground=False, tick=ack.client_tick,
+                    ))
+                    await clock.wake_at(100)
+                    self.assertAlmostEqual(wire.sent[-1].pos.y, 222.62, places=4)
+                    observation = bot.position_observation
+                    send = wire.send
+                    changed = None
+
+                    async def change_tread(batch):
+                        nonlocal changed
+                        await send(batch)
+                        frame = wire.sent[-1]
+                        if not (frame.move.x or frame.move.y):
+                            return
+                        if change == "braking_support_removed" and frame.pos.x >= 6:
+                            return
+                        wire.send = send
+                        changed = len(wire.sent)
+                        await self.observe_simulation_block(bot, wire, stair, 18894)
+                        if change == "braking_support_removed":
+                            feet = (frame.pos.x, 221., frame.pos.z)
+                            # The submitted frame can still stand. Its neutral coast meets the missing tread.
+                            self.assertIs(bot._blocks._level_walk_clearance(feet, feet), True)
+
+                    if change == "unknown_overlay":
+                        await self.observe_simulation_block(bot, wire, stair, 4294967294, layer=1)
+                    elif change is not None:
+                        wire.send = change_tread
+                    begin = len(wire.sent)
+                    goal = FootGoal((4, 220, 8))
+                    events = []
+                    with patch("endpilot.movement.perf_counter_ns", perf_counter_ns):
+                        result = await bot.navigate(goal, ticks=70, timeout=5, on_event=events.append)
+                    detail = (result, [(event.kind, event.reason, event.plan.nodes if event.plan else None)
+                                       for event in events])
+                    self.assertFalse(bot.movement_state.on_ground)
+                    self.assertIs(bot.position_observation, observation)
+                    self.assertFalse(any(b.PlayerAuthInputPacket.InputData.START_JUMPING in frame.input_data
+                                         for frame in wire.sent[begin:]))
+                    if change is None:
+                        self.assertEqual((result.status, result.stand_position), ("reached", goal.position), detail)
+                        self.assertFalse(bot.movement_state.moving)
+                        self.assertAlmostEqual(bot.movement_state.feet_position[1], 220., places=5)
+                    elif change == "unknown_overlay":
+                        self.assertEqual((result.status, result.frames, len(wire.sent)), ("unknown", 0, begin))
+                    else:
+                        self.assertIsNotNone(changed, detail)
+                        self.assertIn(result.status, ("unknown", "unreachable"))
+                        self.assertTrue(wire.sent[changed:])
+                        self.assertFalse(any(frame.move.x or frame.move.y for frame in wire.sent[changed:]))
+                        if change == "braking_support_removed":
+                            self.assertTrue(bot.movement_state.moving)
+                    await bot.close()
+
+    async def test_idle_contact_hop_releases_after_external_motion_or_sneaking(self):
+        for change in ("impulse", "sneaking"):
+            with self.subTest(change=change):
+                clock, bot = ManualClock(), Bot("InterruptedContactHop")
+                b = bot.protocol.binding
+                flags = b.PlayerAuthInputPacket.InputData
+                with clock.patch_scheduler():
+                    wire = await self.join(bot, position=(6., 221.82, 8.))
+                    self.addAsyncCleanup(bot.close)
+                    await self.observe_simulation_player(bot, wire)
+                    await self.observe_simulation_section(bot, wire)
+                    await self.observe_simulation_block(bot, wire, (5, 219, 8))
+                    await self.observe_simulation_block(bot, wire, (7, 219, 7))
+                    await clock.wake_at(50)
+                    ack = wire.sent[-1]
+                    await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                        pos=ack.pos, pos_delta=b.Vec3(y=-.5), on_ground=False, tick=ack.client_tick,
+                    ))
+                    await clock.wake_at(100)
+                    observed = bot.position_observation
+                    takeoff = None
+                    send = wire.send
+
+                    async def interrupt_takeoff(batch):
+                        nonlocal takeoff
+                        await send(batch)
+                        if flags.START_JUMPING not in wire.sent[-1].input_data:
+                            return
+                        wire.send = send
+                        takeoff = len(wire.sent) - 1
+                        if change == "impulse":
+                            packet = b.SetActorMotionPacket(runtime_id=1, motion=b.Vec3(x=.5, y=.25))
+                        else:
+                            word = b.DataItemInt64Payload(value=1 << int(b.ActorFlags.SNEAKING))
+                            packet = b.SetActorDataPacket(id=1, packed_items=b.SynchedActorData.CopyableDataList(
+                                data=[b.DataItemEntry(id=0, payload=word)],
+                            ))
+                        await self.observe(bot, wire, packet)
+
+                    wire.send = interrupt_takeoff
+                    goal = FootGoal((7, 220, 7))
+                    result = await bot.navigate(goal, ticks=40, timeout=4)
+                    self.assertIsNotNone(takeoff)
+                    release = wire.sent[takeoff + 1:]
+                    self.assertTrue(release)
+                    self.assertEqual(sum(bool(frame.move.x or frame.move.y) for frame in release), 0)
+                    self.assertIn(flags.JUMP_RELEASED_RAW, release[0].input_data)
+                    self.assertEqual((result.status, result.reason), ("unknown", "input_release_unconfirmed"))
+                    self.assertTrue(bot.movement_state.moving)
+                    self.assertFalse(bot.movement_state.on_ground)
+                    self.assertIs(bot.position_observation, observed)
+                    before = len(wire.sent)
+                    result = await bot.navigate(goal, ticks=40, timeout=4)
+                    self.assertEqual((result.status, result.frames, len(wire.sent)), ("unknown", 0, before))
+                    await bot.close()
+
+    async def test_idle_fall_uses_only_verified_dry_short_grass_collision(self):
+        for overlay in (None, 14122, 4294967294):
+            with self.subTest(overlay=overlay):
+                clock, bot = ManualClock(), Bot("IdleFallDryGrass")
+                b = bot.protocol.binding
+                cell = (6, 220, 8)
+                with clock.patch_scheduler():
+                    wire = await self.join(bot, position=(6.5, 221.97, 8.5))
+                    self.addAsyncCleanup(bot.close)
+                    await self.observe_simulation_player(bot, wire)
+                    await self.observe_simulation_section(bot, wire)
+                    await self.observe_simulation_block(bot, wire, (6, 219, 8))
+                    await self.observe_simulation_block(bot, wire, cell, 18720)
+                    if overlay is not None:
+                        await self.observe_simulation_block(bot, wire, cell, overlay, layer=1)
+                    await clock.wake_at(50)
+                    ack = wire.sent[-1]
+                    await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                        pos=ack.pos, pos_delta=b.Vec3(y=-.5), on_ground=False, tick=ack.client_tick,
+                    ))
+                    await clock.wake_at(100)
+                    fall = wire.sent[-1]
+                    self.assertEqual((fall.move.x, fall.move.y), (0., 0.))
+                    if overlay is None:
+                        self.assertEqual(bot.observed_block_collision_boxes(cell), ())
+                        self.assertAlmostEqual(fall.pos.y, 221.62, places=4)
+                        self.assertEqual(bot.movement_state.velocity, (0., 0., 0.))
+                    else:
+                        self.assertEqual(fall.pos.y, ack.pos.y)
+                        self.assertEqual(bot.movement_state.velocity, (0., -.5, 0.))
+                    self.assertFalse(bot.movement_state.on_ground)
+                    await bot.close()
+
+    async def test_idle_snow_landing_rechecks_the_foundation_at_commit_and_handoff(self):
+        snow = vanilla_block_state_from_properties("minecraft:snow_layer", {"height": 1, "covered_bit": 0}, hashed=False)
+        for change in (None, "in_flight", "before_navigation"):
+            with self.subTest(change=change):
+                clock, bot = ManualClock(), Bot("IdleSnowFoundation")
+                b = bot.protocol.binding
+                foundation = (6, 219, 8)
+                with clock.patch_scheduler():
+                    wire = await self.join(bot, position=(6.5, 221.97, 8.5))
+                    self.addAsyncCleanup(bot.close)
+                    await self.observe_simulation_player(bot, wire)
+                    await self.observe_simulation_section(bot, wire)
+                    await self.observe_simulation_block(bot, wire, foundation)
+                    await self.observe_simulation_block(bot, wire, (6, 220, 8), snow.runtime_id)
+                    await clock.wake_at(50)
+                    ack = wire.sent[-1]
+                    await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                        pos=ack.pos, pos_delta=b.Vec3(y=-.5), on_ground=False, tick=ack.client_tick,
+                    ))
+                    sent = wire.send
+                    removed = asyncio.Event()
+
+                    async def remove_foundation_after_send(batch):
+                        await sent(batch)
+                        wire.send = sent
+                        await self.observe_simulation_block(bot, wire, foundation, 18894)
+                        removed.set()
+
+                    if change == "in_flight":
+                        wire.send = remove_foundation_after_send
+                    await clock.wake_at(100)
+                    if change == "in_flight":
+                        await asyncio.wait_for(removed.wait(), 1)
+                        await asyncio.sleep(0)
+                    self.assertAlmostEqual(wire.sent[-1].pos.y, 221.745, places=4)
+                    self.assertFalse(bot.movement_state.on_ground)
+                    if change == "in_flight":
+                        self.assertAlmostEqual(bot.movement_state.feet_position[1], 220.35, places=4)
+                        self.assertEqual(bot.movement_state.velocity, (0., -.5, 0.))
+                        await clock.wake_at(150)
+                        self.assertEqual(wire.sent[-1].pos.y, ack.pos.y)
+                    else:
+                        self.assertEqual(bot.movement_state.feet_position[1], 220.125)
+                        self.assertEqual(bot.movement_state.velocity, (0., 0., 0.))
+                    if change == "before_navigation":
+                        await self.observe_simulation_block(bot, wire, foundation, 18894)
+                    before = len(wire.sent)
+                    result = await bot.navigate(FootGoal((6, 220, 8)), ticks=20, timeout=2)
+                    self.assertEqual((result.status, result.frames, len(wire.sent)),
+                                     ("reached" if change is None else "unreachable", 0, before))
+                    if change == "before_navigation":
+                        await self.observe_simulation_block(bot, wire, foundation)
+                        result = await bot.navigate(FootGoal((6, 220, 8)), ticks=20, timeout=2)
+                        self.assertEqual((result.status, result.frames, len(wire.sent)), ("unreachable", 0, before))
+                    await bot.close()
+
+    async def test_idle_fall_does_not_commit_over_a_new_position_or_impulse(self):
+        for change in ("position", "grounding", "impulse"):
+            with self.subTest(change=change):
+                clock, bot = ManualClock(), Bot("IdleFallSuperseded")
+                b = bot.protocol.binding
+                with clock.patch_scheduler():
+                    wire = await self.join(bot, position=(6.5, 223.12, 8.5))
+                    self.addAsyncCleanup(bot.close)
+                    await self.observe_simulation_player(bot, wire)
+                    await self.observe_simulation_section(bot, wire)
+                    await self.observe_simulation_block(bot, wire, (6, 219, 8))
+                    await clock.wake_at(50)
+                    ack = wire.sent[-1]
+                    await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                        pos=ack.pos, pos_delta=b.Vec3(y=-.5), on_ground=False, tick=ack.client_tick,
+                    ))
+                    received = asyncio.Event()
+                    replacement = b.Vec3(x=6.55, y=221.62, z=8.5)
+
+                    async def interrupt_send():
+                        wire.before_send = None
+                        if change == "position":
+                            packet = b.ServerPlayerPostMovePositionPacket(pos=replacement)
+                        elif change == "grounding":
+                            packet = b.CorrectPlayerMovePredictionPacket(
+                                pos=replacement, on_ground=True, tick=ack.client_tick + 1,
+                            )
+                        else:
+                            packet = b.SetActorMotionPacket(runtime_id=1, motion=b.Vec3(x=.2))
+                        await self.observe(bot, wire, packet)
+                        received.set()
+
+                    wire.before_send = interrupt_send
+                    await clock.wake_at(100)
+                    await asyncio.wait_for(received.wait(), 1)
+                    await asyncio.sleep(0)
+                    state = bot.movement_state
+                    if change == "impulse":
+                        self.assertAlmostEqual(state.feet_position[1], 221.5, places=4)
+                        self.assertEqual(state.velocity, (0, -.5, 0))
+                    else:
+                        self.assertAlmostEqual(state.feet_position[0], replacement.x, places=4)
+                        self.assertAlmostEqual(state.feet_position[1], 220, places=4)
+                        self.assertEqual(state.velocity, (0, 0, 0) if change == "grounding" else (0, -.5, 0))
+                    self.assertIs(state.on_ground, change == "grounding")
+                    await bot.close()
 
     async def test_held_directions_and_sprint_key_share_the_scheduled_frames(self):
         clock = ManualClock()

@@ -2365,6 +2365,11 @@ class Blocks:
                     if sweeps_box and abs(top - feet_y) <= _POSE_TOLERANCE:
                         if state.unsafe_support:
                             return False
+                        if state.name == "minecraft:snow_layer":
+                            backing = self._snow_layer_support(cell)
+                            if backing is not True:
+                                unknown |= backing is None
+                                continue
                         support.append((enter, leave))
 
         if blockers:
@@ -2491,6 +2496,16 @@ class Blocks:
         if support.name.endswith("_slab") and support.outline == (0, 0.5, 0, 1, 1, 1):
             return self._stance_air(self.observed_block(position, layer=1))
         return False
+
+    def _snow_layer_support(self, position: tuple[int, int, int]) -> bool | None:
+        # Snow can remain visible while an update removing its foundation arrives.
+        x, y, z = position
+        below = x, y - 1, z
+        support = self._stance_support(below)
+        dry = self._stance_air(self.observed_block(below, layer=1))
+        if support is False or dry is False:
+            return False
+        return None if support is None or dry is None else True
 
     def _placement_support(self, position: tuple[int, int, int]) -> bool | None:
         main = self.observed_block(position)

@@ -43,15 +43,9 @@ def _tread_shapes(blocks):
         if boxes is None:
             return None
         if boxes and state is not None and state.name == "minecraft:snow_layer":
-            # A layer can still be visible while the update removing its foundation arrives.
-            x, y, z = cell
-            below = x, y - 1, z
-            support = blocks._stance_support(below)
-            dry = blocks._stance_air(blocks.observed_block(below, layer=1))
-            if support is False or dry is False:
-                return False
-            if support is None or dry is None:
-                return None
+            support = blocks._snow_layer_support(cell)
+            if support is not True:
+                return support
         world = tuple(tuple(bound + cell[i % 3] for i, bound in enumerate(box)) for box in boxes)
         return (*world, None) if overlay is None else world
 
