@@ -3905,9 +3905,9 @@ class Movement:
                 and self._input_position == self.position
                 and blocks._flat_stance(cell, allow_vegetation=True) is True)
 
-    def _carpet_overlap(self, graph: _StandingGraph, cell: Cell) -> tuple[Cell, Cell] | None:
+    def _carpet_overlap(self, graph: _StandingGraph, cell: Cell, *, predicted=False) -> tuple[Cell, Cell] | None:
         blocks = graph.blocks
-        if (not graph.carpet_walking or self._observed_ground is not True
+        if (not graph.carpet_walking or not (self._observed_ground is True or predicted)
                 or not self._at_standing_height(cell[1] + 1 / 16, tolerance=.001)
                 or not self._standard_ground_motion(blocks)):
             return None
@@ -4749,11 +4749,11 @@ class Movement:
         direct_walk_failed = False
         local_window_attempt = None
         staging_window = False
-        pressure_contact = ((self._input_position, self._pose_generation)
-                            if rules.pressure_passages and self._supported_pressure_carpet_start(graph, start)
-                            else None)
         ground_contact_pose = ground_contact_position = None
-        tread_walk_height = path_walk_height = None
+        if rules.pressure_passages and self._supported_pressure_carpet_start(graph, start):
+            ground_contact_pose = self._unreported_ground_pose(blocks)
+            ground_contact_position = self._input_position
+        tread_walk_height = path_walk_height = carpet_walk_height = None
         path_frames = ()
 
         async def wait_walk_slot(slot_ns):
@@ -5106,20 +5106,48 @@ class Movement:
                     and self._navigation_start_is_standing(blocks, cell, grass_path_walking, carpet=carpet))
 
         def carpet_height(cells, x, z):
-            # The feet stay raised while any of the body footprint overlaps carpet.
-            footprint = _walking_footprint(cells[0][1], x, z)
-            pressure_ground = (pressure_contact is not None and pressure_contact[0] is self._input_position
-                               and pressure_contact[1] == self._pose_generation
-                               and self._observed_ground is not False)
-            if (not self._standard_ground_motion(blocks) or not (self._observed_ground is True or pressure_ground)
-                    or self._jump_floor_y is not None or not footprint.issubset(cells)
+            predicted = self._observed_ground is None
+            if (not self._standard_ground_motion(blocks) or self._observed_ground is False
+                    or self._jump_floor_y is not None or predicted and not unreported_contact()
                     or any((graph.walk_stance(cell) if graph.is_door(cell)
                             else blocks._carpet_walk_stance(cell, allow_path=True)) is not True for cell in cells)):
                 raise _StraightWalkUnsafe
-            # The highest supporting surface inside the player's footprint determines its height.
-            support = max(1 if blocks._walking_carpet(cell) else
-                          -1 if blocks._dry_grass_path_stance(cell) is True else 0 for cell in footprint)
-            return cells[0][1] + 1.62 + support / 16
+
+            def height(px, pz):
+                footprint = _walking_footprint(cells[0][1], px, pz)
+                if not footprint.issubset(cells):
+                    raise _StraightWalkUnsafe
+                # The feet stay raised while any of their footprint overlaps carpet.
+                support = max(1 if blocks._walking_carpet(cell) else
+                              -1 if blocks._dry_grass_path_stance(cell) is True else 0 for cell in footprint)
+                feet = (px, cells[0][1] + support / 16, pz)
+                if predicted and (blocks._level_walk_clearance(feet, feet) is not True
+                                  or any(not carpet_column_clear(cell) for cell in footprint)):
+                    raise _StraightWalkUnsafe
+                return feet[1] + 1.62
+
+            if predicted:
+                ox, oy, oz = self._input_position
+                if abs(oy - height(ox, oz)) > .001:
+                    raise _StraightWalkUnsafe
+            return height(x, z)
+
+        def carpet_column_clear(cell):
+            x, y, z = cell
+            boxes = tuple(self._navigation_placement_boxes(blocks, unresolved_near=cell))
+            return not any(_placement_blocked((x, level, z), boxes) for level in (y, y + 1))
+
+        def carpet_has_footing(cell):
+            if self._observed_ground is not None or not graph.carpet_walking:
+                return False
+            x, y, z = self._input_position
+            footprint = _walking_footprint(cell[1], x, z)
+            if not any(map(blocks._walking_carpet, footprint)):
+                return False
+            try:
+                return abs(y - carpet_height(tuple(footprint), x, z)) <= .001
+            except _StraightWalkUnsafe:
+                return False
 
         def path_height(path, full, x, z, *, neutral_sprint=False):
             eligible = neutral_sprint_motion() if neutral_sprint else grass_path_walking()
@@ -5717,7 +5745,7 @@ class Movement:
                 edge_pose = False
             else:
                 stance, edge_pose = self._navigation_walk_stance(graph, cell)
-                standing = (path_has_footing(cell[1])
+                standing = (path_has_footing(cell[1]) or carpet_has_footing(cell)
                             or self._navigation_start_is_standing(blocks, cell, grass_path_walking, carpet=on_carpet))
             if (not graph.in_bounds(cell) or not (ladder_has_footing(position) or standing)
                     or (not edge_pose and not at_center(cell, position[0], position[2]))
@@ -5787,22 +5815,34 @@ class Movement:
             release_input = True
             unsettled_walkoff = (tick, self._pose_generation, self._teleport_pending)
 
+        def require_ground_release_since(tick):
+            grounding = self._server_grounding
+            if (grounding is None or grounding[2] is not self.position
+                    or not _ground_release_confirmed(grounding, tick)):
+                self._unconfirmed_ground_release_tick = tick
+
         async def send_ground_frame(directions, walk_args, validate, slot_ns):
-            nonlocal last_ground_release, pressure_contact, path_frames
+            nonlocal last_ground_release, path_frames
             # Centering can leave roundoff in an otherwise neutral direction vector.
             release_pose = None
             if (validate is not None and self._teleport_pending is None and not (self._sprint_key or self._sneaking)
                     and max(map(abs, directions)) <= 1e-12):
                 release_pose = gap_prediction_stamp()
-            proposal_ground = None
-            checked_path = path_walk_height is not None and walk_args.get("walk_height") is path_walk_height
+            height = walk_args.get("walk_height")
+            checked_path = height is not None and height is path_walk_height
+            checked_carpet = height is not None and height is carpet_walk_height and validate is not None
             path_pose = self._unreported_ground_pose(blocks) if checked_path else None
             plan = active_plan
+            carpet_submission = None
+
+            def mark_carpet_submission(tick):
+                nonlocal carpet_submission, release_input, release_walk_height
+                carpet_submission = tick, self._pose_generation, self._teleport_pending
+                release_input = True
+                release_walk_height = height
 
             def check_step(origin, proposal):
-                nonlocal proposal_ground, slot_ns
-                if walk_args.get("walk_height") is not None and pressure_contact is not None and pressure_contact[0] is origin:
-                    proposal_ground = proposal, pressure_contact[1]
+                nonlocal slot_ns
                 if validate is not None:
                     validate(origin, proposal)
                 if slot_ns is not None and perf_counter_ns() - slot_ns >= TICK_PERIOD_NS:
@@ -5813,19 +5853,26 @@ class Movement:
                 if rules.pressure_passages:
                     check_pressure_step(origin, proposal)
 
-            if walk_args and not checked_path:
+            if walk_args and not (checked_path or checked_carpet):
                 tick = await send_input(False, move_vector=directions, **walk_args, validate_step=check_step)
             else:
-                tick = await send_contact_input(send_input, directions, **walk_args, validate_step=check_step,
-                                                supported_height=checked_path)
+                if checked_carpet and max(map(abs, directions)) > .01:
+                    walk_args = {**walk_args, "on_transport_send": mark_carpet_submission}
+                try:
+                    tick = await send_contact_input(send_input, directions, **walk_args, validate_step=check_step,
+                                                    supported_height=checked_path or checked_carpet)
+                except (Exception, asyncio.CancelledError):
+                    if (carpet_submission is not None and can_release_input()
+                            and carpet_submission[1:] == (self._pose_generation, self._teleport_pending)):
+                        # The transport may hold a raised-foot frame that never committed locally.
+                        require_ground_release_since(carpet_submission[0])
+                    raise
                 if (plan is not None and path_pose is not None and path_pose == self._unreported_ground_pose(blocks)
                         and plan is active_plan and unreported_contact()):
                     strength = max(map(abs, directions))
                     neutral = validate is not None and strength <= 1e-12
                     if neutral or strength > .01:
                         path_frames = (*path_frames[-1:], (tick, plan, path_pose, neutral))
-            if proposal_ground is not None and proposal_ground[0] is self._input_position:
-                pressure_contact = proposal_ground
             if release_pose is not None and release_pose == gap_prediction_stamp() and plan is active_plan:
                 last_ground_release = tick, release_pose, plan
             return slot_ns
@@ -5837,7 +5884,7 @@ class Movement:
 
         async def release(*, budgeted=False, sneak_changed=False, guard=None, planning=False) -> bool:
             nonlocal remaining, release_input, release_walk_height, release_ground_step, release_direct_coast
-            nonlocal sprint_start, sprint_corridor, pressure_contact
+            nonlocal sprint_start, sprint_corridor, ground_contact_pose, ground_contact_position
             active_sprint, checked_strip = sprint_start, sprint_corridor
             if active_sprint is not None:
                 self._sprint_key = False
@@ -5931,8 +5978,6 @@ class Movement:
                             await self._send_input(False, sneak_changed=sneak_changed and frame == 0)
                     elif neutral is not None and not sneak_changed:
                         origin = self._input_position
-                        pressure_pose = (self._unreported_ground_pose(blocks) if pressure_contact is not None
-                                         and pressure_contact[0] is origin and pressure_contact[1] == generation else None)
                         validate = release_ground_step
                         if corrected_pose is not None:
                             validate = check_corrected_coast
@@ -5957,13 +6002,12 @@ class Movement:
                                 await send_contact_input(self._send_input, neutral, walk_height=release_walk_height,
                                                          validate_step=coast_check, supported_height=release_walk_height
                                                          is not None and release_walk_height in
-                                                         (tread_walk_height, path_walk_height))
-                            if (pressure_pose is not None and self._input_position == origin
-                                    and self._unreported_ground_pose(blocks) == pressure_pose):
-                                # A stationary submission can replace the position without changing support.
+                                                         (tread_walk_height, path_walk_height, carpet_walk_height))
+                            if self._input_position is ground_contact_position and self._input_position == origin:
+                                # A block update during a stationary send can revoke the transferred contact.
                                 feet = origin[0], origin[1] - 1.62, origin[2]
-                                if blocks._level_walk_clearance(feet, feet) is True:
-                                    pressure_contact = self._input_position, generation
+                                if blocks._level_walk_clearance(feet, feet) is not True:
+                                    ground_contact_pose = ground_contact_position = None
                         except _StraightWalkUnsafe:
                             neutral = None
                             release_walk_height = None
@@ -6000,11 +6044,7 @@ class Movement:
                         and self._pose_generation == generation and can_release_input()):
                     if unsettled_walkoff is not None and unsettled_walkoff[1:] == (generation, self._teleport_pending):
                         # The transport could have accepted the direction before local velocity was committed.
-                        tick = unsettled_walkoff[0]
-                        grounding = self._server_grounding
-                        if (grounding is None or grounding[2] is not self.position
-                                or not _ground_release_confirmed(grounding, tick)):
-                            self._unconfirmed_ground_release_tick = tick
+                        require_ground_release_since(unsettled_walkoff[0])
                     elif checked_ground and horizontal_speed() >= _REST_SPEED:
                         # An interrupted release leaves idle input in charge before coasting was settled.
                         self._unconfirmed_ground_release_tick = release_tick
@@ -6534,7 +6574,8 @@ class Movement:
                         passage_event(watch.action, "restored")
 
         async def cross_pressure_passage(watch):
-            nonlocal remaining, submitted, release_input, release_walk_height, release_ground_step, pressure_contact
+            nonlocal remaining, submitted, release_input, release_walk_height, release_ground_step
+            nonlocal ground_contact_pose, ground_contact_position
             plate, door = watch.plate.position, watch.action.position
             exit_cell = tuple(2 * end - start for start, end in zip(plate, door, strict=True))
             corridor = (plate, door, exit_cell)
@@ -6553,6 +6594,7 @@ class Movement:
                     or graph.edge(door, exit_cell, bounded=keeps_window) is not True):
                 return "unknown"
             level = plate[1]
+            contact_pose = self._unreported_ground_pose(blocks)
             tx, tz = exit_cell[0] + .5, exit_cell[2] + .5
 
             def check_cells(footprint):
@@ -6598,7 +6640,10 @@ class Movement:
                                 return "unknown"
                             graph.origin = exit_cell
                             window_origins.add(exit_cell)
-                        pressure_contact = self._input_position, self._pose_generation
+                        feet = (x, y - 1.62, z)
+                        if (contact_pose is not None and contact_pose == self._unreported_ground_pose(blocks)
+                                and not watch.external and blocks._level_walk_clearance(feet, feet) is True):
+                            ground_contact_pose, ground_contact_position = contact_pose, self._input_position
                         return "confirmed"
                     if remaining <= 0:
                         return "budget"
@@ -10551,7 +10596,9 @@ class Movement:
                                 continue
                         if water_runout is not None and current not in water_runout[2]:
                             water_runout = None
-                        carpet_overlap = self._carpet_overlap(graph, current) if not route or anchor == route[0] else None
+                        carpet_footing = carpet_has_footing(current)
+                        carpet_overlap = (self._carpet_overlap(graph, current, predicted=carpet_footing)
+                                          if not route or anchor == route[0] else None)
                         if self._observed_ground is True:
                             ladder_deck = None
                         deck_walk = ladder_has_footing(self._input_position)
@@ -10592,7 +10639,8 @@ class Movement:
                             except _StraightWalkUnsafe:
                                 return abandon("unknown", "stance_unavailable")
                             standing = True
-                        elif deck_walk or descent_walk or water_walk or mixed_footing or path_has_footing(current_y):
+                        elif (deck_walk or descent_walk or water_walk or mixed_footing or path_has_footing(current_y)
+                              or carpet_footing):
                             standing = True
                         elif route and carpet_leg(anchor, route[0]):
                             try:
@@ -10600,7 +10648,7 @@ class Movement:
                             except _StraightWalkUnsafe:
                                 return abandon("unknown", "edge_unavailable")
                             standing = abs(y - floor_y) <= .001
-                        elif graph.carpet_walking and blocks._walking_carpet(current):
+                        elif graph.carpet_walking and blocks._walking_carpet(current) and self._observed_ground is True:
                             standing = self._at_standing_height(current_y + 1 / 16, tolerance=.001)
                         elif graph.tread_kind(current) is not None:
                             footing = tread_contact()
@@ -11385,9 +11433,9 @@ class Movement:
                         cell_x, _, cell_z = aim
                         walk_height = None
                         if anchor == route[0] and carpet_overlap is not None:
-                            walk_height = partial(carpet_height, carpet_overlap)
+                            walk_height = carpet_walk_height = partial(carpet_height, carpet_overlap)
                         elif carpet_leg(anchor, route[0]):
-                            walk_height = partial(carpet_height, (anchor, route[0]))
+                            walk_height = carpet_walk_height = partial(carpet_height, (anchor, route[0]))
                         elif grass_path_walking is not None and anchor[1] == route[0][1]:
                             first, second = anchor, route[0]
                             if (blocks._dry_grass_path_stance(first) is True

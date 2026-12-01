@@ -2571,6 +2571,174 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(all(frame.pos.x < 1.3 for frame in released))
                 self.assertIs(self.bot.movement_state.on_ground, False if feedback == "airborne" else None)
 
+    async def test_unreported_carpet_uses_contact_across_dry_height_changes(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        for rotate in (False, True):
+            with self.subTest(rotate=rotate):
+                self.prepare_vegetation_corridor(hashed=True, along_z=rotate)
+                carpet = (0, 100, 1) if rotate else (1, 100, 0)
+                self.set_block(carpet, 1037929218)
+                if rotate:
+                    self.set_block((0, 99, 2), 0x73C709FB)
+                x, z = (.5, .505) if rotate else (.505, .5)
+                b = self.binding
+                self.movement._on_packet(self.stream.protocol.encode(b.RespawnPacket(
+                    pos=b.Vec3(x=x, y=101.62, z=z),
+                    state=b.PlayerRespawnState.READY_TO_SPAWN, runtime_id=1,
+                )))
+                self.stream.sent.clear()
+                goal = FootGoal((0, 100, 2) if rotate else (2, 100, 0))
+                preview = self.bot.plan_navigation(goal, rules=NavigationRules(2, 0))
+                self.assertEqual(preview.status, "found")
+                self.assertEqual(self.stream.sent, [])
+                with self.time_navigation():
+                    result = await self.bot.navigate(goal, rules=NavigationRules(2, 0))
+                self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                raised = [frame for frame in self.moving_input() if frame.pos.y > 101.65]
+                self.assertTrue(raised)
+                for frame in raised:
+                    self.assertAlmostEqual(frame.pos.y, 101.6825, places=4)
+                self.assertAlmostEqual(self.stream.sent[-1].pos.y, 101.62 - int(rotate) / 16, places=4)
+                self.assertIsNone(self.bot.movement_state.on_ground)
+                self.assertFalse(self.jump_input())
+                self.assert_released()
+
+    async def test_unreported_carpet_does_not_drive_after_contact_is_invalidated(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        for fault in ("support", "airborne", "external", "position_only", "crawling", "unknown_actor", "cancel"):
+            with self.subTest(fault=fault):
+                ids = self.prepare_vegetation_corridor(hashed=True)
+                self.set_block((1, 100, 0), 1037929218)
+                b = self.binding
+                if fault == "unknown_actor":
+                    self.bot._entities = self.movement._entities = Entities(self.stream, own_runtime_id=1)
+                    self.bot._entities.start()
+                self.movement._on_packet(self.stream.protocol.encode(b.RespawnPacket(
+                    pos=b.Vec3(x=.505, y=101.62, z=.5),
+                    state=b.PlayerRespawnState.READY_TO_SPAWN, runtime_id=1,
+                )))
+                self.stream.sent.clear()
+                cutoff = None
+
+                def receive():
+                    nonlocal cutoff
+                    frame = self.stream.sent[-1]
+                    if cutoff is not None or self.up not in frame.input_data or frame.pos.y < 101.65:
+                        return
+                    cutoff = len(self.stream.sent)
+                    if fault == "support":
+                        self.set_block((1, 99, 0), ids["air"])
+                    elif fault == "airborne":
+                        self.correct_position(frame.pos.x, frame.pos.y, frame.pos.z, on_ground=False,
+                                              tick=frame.client_tick)
+                    elif fault == "external":
+                        self.movement._on_packet(self.stream.protocol.encode(b.SetActorMotionPacket(
+                            runtime_id=1, motion=b.Vec3(x=.25))))
+                    elif fault == "position_only":
+                        self.movement._on_packet(self.stream.protocol.encode(b.ServerPlayerPostMovePositionPacket(
+                            pos=frame.pos)))
+                    elif fault == "crawling":
+                        self.observe_swimming(frame.client_tick, None, crawling=True)
+                    elif fault == "unknown_actor":
+                        self.stream.observe(self.stream.protocol.encode(b.AddActorPacket(
+                            entity_id=41, runtime_id=42, actor_type="minecraft:armor_stand",
+                            pos=b.Vec3(x=1.5, y=100, z=.5))))
+                    else:
+                        action.cancel()
+
+                with self.time_navigation():
+                    self.stream.on_send = receive
+                    action = asyncio.create_task(self.bot.navigate(FootGoal((2, 100, 0)), rules=NavigationRules(2, 0)))
+                    try:
+                        if fault == "cancel":
+                            with self.assertRaises(asyncio.CancelledError):
+                                await action
+                        else:
+                            self.assertIn((await action).status, ("unknown", "unreachable"))
+                    finally:
+                        self.stream.on_send = None
+                        self.movement._actor_flag_words.clear()
+                        if fault == "unknown_actor":
+                            self.bot._entities.close()
+                            self.bot._entities = self.movement._entities = None
+                self.assertIsNotNone(cutoff)
+                self.assert_released()
+                self.assertTrue(all(not frame.input_data for frame in self.stream.sent[cutoff:]))
+                self.assertIs(self.bot.movement_state.on_ground, False if fault == "airborne" else None)
+
+    async def test_unreported_carpet_waits_for_grounding_after_uncommitted_transport_send(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.prepare_vegetation_corridor(hashed=True)
+        self.set_block((1, 100, 0), 1037929218)
+        goal = FootGoal((2, 100, 0))
+        rules = NavigationRules(2, 0)
+        b = self.binding
+        protocol = self.stream.protocol
+        for accepted in (False, True):
+            with self.subTest(accepted=accepted):
+                self.movement._on_packet(protocol.encode(b.RespawnPacket(
+                    pos=b.Vec3(x=.615, y=101.62, z=.5),
+                    state=b.PlayerRespawnState.READY_TO_SPAWN, runtime_id=1,
+                )))
+                await self.movement._send_input(False)
+                entered = asyncio.Event()
+                attempted = None
+                received = []
+
+                async def transmit(data):
+                    raw, = read_batch(data)
+                    frame = protocol.decode(raw)
+                    received.append(frame)
+                    if frame.move.x or frame.move.y:
+                        entered.set()
+                        await asyncio.Future()
+
+                wire = PacketConnection(SimpleNamespace(send=transmit), protocol,
+                                        SimpleNamespace(compression_algorithm=65535, compression_threshold=0))
+
+                async def dispatch(frame, *, _before_send=None):
+                    nonlocal attempted
+                    if (frame.move.x or frame.move.y) and attempted is None:
+                        attempted = frame
+                        if not accepted:
+                            entered.set()
+                            await asyncio.Future()
+                    await wire.send(frame, _before_send=_before_send)
+
+                with patch.object(self.stream, "send", dispatch):
+                    action = asyncio.create_task(self.bot.navigate(goal, rules=rules))
+                    try:
+                        await asyncio.wait_for(entered.wait(), 1)
+                        self.assertAlmostEqual(attempted.pos.y, 101.6825, places=4)
+                        self.assertEqual(self.bot.movement_state.velocity, (0., 0., 0.))
+                        action.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await asyncio.wait_for(asyncio.shield(action), 1)
+                        self.assertFalse(self.movement._action_lock.locked())
+                        self.assertEqual([bool(frame.move.x or frame.move.y) for frame in received],
+                                         [True, False, False] if accepted else [])
+                        self.assertIs(self.bot.movement_state.moving, accepted)
+                        self.assertIsNone(self.bot.movement_state.on_ground)
+                        if accepted:
+                            for ground, tick in ((True, attempted.client_tick - 1), (False, attempted.client_tick)):
+                                self.correct_position(*self.movement._input_position, on_ground=ground, tick=tick)
+                                result = await self.bot.navigate(goal, rules=rules)
+                                self.assertEqual((result.status, result.frames, len(received)), ("unknown", 0, 3))
+                                self.assertTrue(self.bot.movement_state.moving)
+                            self.correct_position(attempted.pos.x, attempted.pos.y, attempted.pos.z, on_ground=True,
+                                                  tick=received[-1].client_tick)
+                            self.assertFalse(self.bot.movement_state.moving)
+                    finally:
+                        if not action.done():
+                            action.cancel()
+                        await asyncio.gather(action, return_exceptions=True)
+                with self.time_navigation():
+                    self.assertEqual((await self.bot.navigate(goal, rules=rules)).status, "reached")
+                self.assertFalse(self.bot.movement_state.moving)
+
     async def test_unreported_grass_path_resumes_only_after_a_verified_sprint_release(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
@@ -2785,10 +2953,10 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 on_wait(clock)
             await sleep(0)
 
-        async def send_with_cost(packet):
+        async def send_with_cost(packet, **kwargs):
             clock.now_ns += (120 if stall and len(sent_ms) == 3 else send_ms) * 1_000_000
             sent_ms.append(clock.now_ns // 1_000_000)
-            await send(packet)
+            await send(packet, **kwargs)
 
         check_goal = _StandingGraph.check_goal
 
