@@ -29,17 +29,18 @@ _WOOL_CARPETS = frozenset(f"{color}_carpet" for color in (
 _SOLID_BLOCKS = frozenset("""
     amethyst_block andesite barrier bedrock blackstone brick_block calcite chiseled_deepslate chiseled_nether_bricks
     chiseled_polished_blackstone chiseled_quartz_block chiseled_red_sandstone chiseled_sandstone
-    chiseled_stone_bricks clay coal_block coarse_dirt cobbled_deepslate cobblestone copper_block cracked_deepslate_bricks
+    chiseled_stone_bricks chiseled_tuff chiseled_tuff_bricks clay coal_block coarse_dirt cobbled_deepslate
+    cobblestone copper_block cracked_deepslate_bricks
     cracked_deepslate_tiles cracked_nether_bricks cracked_polished_blackstone_bricks cracked_stone_bricks
     crimson_stem crying_obsidian deepslate deepslate_bricks deepslate_tiles diamond_block diorite dirt dirt_with_roots
     dripstone_block emerald_block end_bricks end_stone glass gold_block granite grass_block gravel hardened_clay
     ice invisible_bedrock iron_block lapis_block magma moss_block mossy_cobblestone mossy_stone_bricks
     mycelium nether_brick netherite_block netherrack obsidian
     packed_ice pale_moss_block podzol polished_andesite polished_basalt polished_blackstone
-    polished_blackstone_bricks polished_deepslate polished_diorite polished_granite prismarine purpur_block
+    polished_blackstone_bricks polished_deepslate polished_diorite polished_granite polished_tuff prismarine purpur_block
     quartz_block quartz_bricks raw_copper_block raw_gold_block raw_iron_block red_nether_brick red_poplar_leaves
     red_sand red_sandstone redstone_block reinforced_deepslate sand sandstone smooth_stone snow stone stone_bricks
-    stripped_crimson_stem stripped_warped_stem tuff warped_stem
+    stripped_crimson_stem stripped_warped_stem tuff tuff_bricks warped_stem
     barrel blast_furnace crafting_table furnace lit_blast_furnace lit_furnace lit_smoker smithing_table smoker
 """.split())
 _SOLID_FAMILIES = (

@@ -103,6 +103,29 @@ class BlockSupportTests(unittest.TestCase):
                 self.install(HEAD, GLASS)
                 self.assertIs(self.blocks._flat_stance(POSITION), False)
 
+    def test_full_tuff_variants_have_static_collision_and_require_dry_support(self):
+        variants = ("tuff", "tuff_bricks", "polished_tuff", "chiseled_tuff", "chiseled_tuff_bricks")
+        feet = (4.5, 100., -8.5)
+        for hashed in (True, False):
+            for variant in variants:
+                with self.subTest(hashed=hashed, material=variant):
+                    self.prepare_stance(hashed=hashed, explicit_extra=False)
+                    self.install(POSITION, AIR, layer=1)
+                    self.install(HEAD, AIR, layer=1)
+                    self.install_state(FLOOR, f"minecraft:{variant}", {})
+                    self.assertEqual(self.blocks.observed_block_collision_boxes(FLOOR),
+                                     ((0, 0, 0, 1, 1, 1),))
+                    self.assertIsNone(self.blocks._level_walk_clearance(feet, feet))
+                    self.install(FLOOR, WATER, layer=1)
+                    self.assertIs(self.blocks._level_walk_clearance(feet, feet), False)
+                    self.install(FLOOR, AIR, layer=1)
+                    self.assertIs(self.blocks._level_walk_clearance(feet, feet), True)
+
+        self.prepare_stance(hashed=False, custom=True)
+        self.install_state(FLOOR, "minecraft:tuff_bricks", {})
+        self.assertIsNone(self.blocks.observed_block_collision_boxes(FLOOR))
+        self.assertIsNone(self.blocks._flat_stance(POSITION))
+
     def test_snow_layer_collision_and_selection_heights_are_distinct(self):
         for hashed in (True, False):
             self.prepare_stance(hashed=hashed)
