@@ -2143,6 +2143,38 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(bot.position_observation, correction)
             self.assertIs(bot.movement_state.on_ground, False)
 
+    async def test_jump_ascent_correction_cannot_prove_a_later_landing(self):
+        clock, bot = ManualClock(), Bot("JumpAscentCorrection")
+        goal = FootGoal((6, 220, 8))
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(6.5, 221.62, 8.5))
+            self.addAsyncCleanup(bot.close)
+            await self.observe_simulation_player(bot, wire)
+            await self.observe_simulation_section(bot, wire)
+            await self.observe_simulation_block(bot, wire, (6, 219, 8))
+            await clock.wake_at(50)
+            await bot.jump()
+            await clock.wake_at(100)
+            self.assertGreater(wire.sent[-1].pos_delta.y, 0)
+            await self.report_jump_correction(bot, wire, eye_y=222.22, z=8.5, dz=0)
+            correction = bot.position_observation
+            await clock.wake_at(150)
+            self.assertGreater(wire.sent[-1].pos_delta.y, 0)
+            after_correction = len(wire.sent)
+            for ms in range(200, 1601, 50):
+                await clock.wake_at(ms)
+            self.assertTrue(any(frame.pos_delta.y < 0 for frame in wire.sent[after_correction:]))
+            self.assertAlmostEqual(wire.sent[-1].pos.y, 221.62, places=4)
+            self.assertEqual(wire.sent[-1].pos_delta.y, 0)
+            self.assertIs(bot.position_observation, correction)
+            self.assertIs(bot.movement_state.on_ground, False)
+
+            before = len(wire.sent)
+            self.assertNotEqual(bot.plan_navigation(goal).status, "found")
+            result = await bot.navigate(goal, ticks=20, timeout=.1)
+            self.assertIn(result.status, ("unknown", "unreachable"))
+            self.assertEqual((result.frames, len(wire.sent)), (0, before))
+
     async def test_jump_floor_does_not_count_as_landing_during_corrected_airborne_motion(self):
         goal = FootGoal((6, 220, 8))
         for dy in (.12, -.02):

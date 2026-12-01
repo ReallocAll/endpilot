@@ -1091,6 +1091,7 @@ class Movement:
         self._ground_correction_tick: int | None = None
         self._server_grounding: _PlayerCorrection | None = None
         self._grounded_move_landing: PositionObservation | None = None
+        self._jump_descent_correction: _PlayerCorrection | None = None
         self._observe_travel_position: Callable[[int | None, bool | None, tuple[float, float, float], float], None] | None = None
         self._observed_ground: bool | None = None
         self._fall_velocity: float | None = None
@@ -1214,6 +1215,7 @@ class Movement:
         self._fall_velocity = None
         self._predicted_descent = None
         self._grounded_move_landing = None
+        self._jump_descent_correction = None
         if not keep_actor_flags:
             self._actor_flag_words.clear()
         self._pose_intents.clear()
@@ -1224,6 +1226,7 @@ class Movement:
         self._sending_rotation = None
 
     def _finish_jump(self) -> None:
+        self._jump_descent_correction = None
         self._discard_predicted_jump()
         self._jump_floor_y = None
         self._jump_start_tick = None
@@ -1430,6 +1433,7 @@ class Movement:
         # Remember a disqualifying pose even if it clears before send returns.
         self._prediction_pose_revision += 1
         self._grounded_move_landing = None
+        self._jump_descent_correction = None
         self._discard_predicted_jump()
         self._predicted_descent = None
         self._idle_fall_contact = None
@@ -1652,6 +1656,8 @@ class Movement:
 
     def _accept_position(self, position, source) -> None:
         self._grounded_move_landing = None
+        if source != "CorrectPlayerMovePrediction":
+            self._jump_descent_correction = None
         self._discard_predicted_jump()
         self._idle_fall_contact = None
         self._tread_fall_release = None
@@ -2239,12 +2245,18 @@ class Movement:
         active_surface = self._jump_surface
         jump_velocity = self._jump_velocity
         grounding = self._server_grounding
-        if (jump_floor is not None and active_surface is None and original_jump_tick is not None
+        descent_correction = self._jump_descent_correction
+        landing_blocks = self._predicted_jump_blocks
+        if (idle_fall and not jump_pressed and not (forward or backward or strafe or any(move_vector or ()))
+                and jump_floor is not None and active_surface is None and original_jump_tick is not None
+                and (jump_velocity <= 0 or descent_correction is not None)
                 and original_jump_tick <= correction_tick and grounding is not None
                 and grounding[:2] == (correction_tick, False) and grounding[2] is origin
-                and math.isfinite(grounding[3][1])):
-            # The correction replaces the origin and velocity of the next jump frame.
+                and math.isfinite(grounding[3][1]) and landing_blocks is not None
+                and self._standard_ground_motion(landing_blocks) and self._ordinary_prediction_pose() is not None):
+            # Once a jump is descending, neutral frames can follow a corrected trajectory.
             jump_velocity = grounding[3][1]
+            descent_correction = grounding
         initial_jump_velocity = jump_velocity
         reached_jump_floor = False
         sprint_jump_extra = self._sprint_jump_extra
@@ -2563,7 +2575,7 @@ class Movement:
         jump_contact = None
         if (idle_fall and stationary and reached_jump_floor and blocks is not None
                 and original_jump_tick is not None and original_jump_tick <= correction_tick < tick
-                and self._observed_ground is False and grounding is not None
+                and self._observed_ground is False and grounding is not None and descent_correction is grounding
                 and grounding[:2] == (correction_tick, False) and grounding[2] is self.position
                 and grounding[2][1] > next_pos[1] + _POSE_TOLERANCE and math.isfinite(grounding[3][1])
                 and initial_jump_velocity < dy - _POSE_TOLERANCE and self._standard_ground_motion(blocks)):
@@ -2825,6 +2837,12 @@ class Movement:
             self._jump_surface = active_surface
             self._jump_velocity = jump_velocity
             self._sprint_jump_extra = sprint_jump_extra
+            if jump_floor is None or jump_tick != original_jump_tick:
+                self._jump_descent_correction = None
+            elif (descent_correction is not None and descent_correction is self._server_grounding
+                    and self._input_position is next_pos and self._position_sequence == position_sequence
+                    and prediction_pose is not None and self._ordinary_prediction_pose() == prediction_pose):
+                self._jump_descent_correction = descent_correction
         if jump_contact is not None:
             pose, dimension, grounding, terrain = jump_contact
             if (self._position_sequence == position_sequence and self._server_grounding is grounding
