@@ -1,6 +1,7 @@
 """Block clearance and full-height support from the vanilla 2225 palette."""
 
 import hashlib
+from itertools import product
 import unittest
 from unittest.mock import patch
 
@@ -260,6 +261,47 @@ class BlockSupportTests(unittest.TestCase):
                         )
                         self.assertEqual(self.blocks.observed_block_collision_boxes(POSITION),
                                          ((0, 0, 0, 1, 1, 1),))
+
+    def test_verified_canopy_has_full_collision_only_with_observed_air_overlay(self):
+        feet = (4.5, 100., -8.5)
+        variants = ("minecraft:oak_leaves", "minecraft:cherry_leaves")
+        for hashed in (True, False):
+            for name, persistent, update in product(variants, (0, 1), (0, 1)):
+                flags = {"persistent_bit": persistent, "update_bit": update}
+                with self.subTest(hashed=hashed, name=name, flags=flags):
+                    self.prepare_stance(hashed=hashed, explicit_extra=False)
+                    self.install(POSITION, AIR, layer=1)
+                    self.install(HEAD, AIR, layer=1)
+                    self.install_state(FLOOR, name, flags)
+                    self.assertIsNone(self.blocks.observed_block_collision_boxes(FLOOR))
+                    self.assertIsNone(self.blocks._level_walk_clearance(feet, feet))
+                    self.install(FLOOR, UNKNOWN, layer=1)
+                    self.assertIsNone(self.blocks.observed_block_collision_boxes(FLOOR))
+                    self.install(FLOOR, WATER, layer=1)
+                    self.assertIsNone(self.blocks.observed_block_collision_boxes(FLOOR))
+                    self.assertIs(self.blocks._level_walk_clearance(feet, feet), False)
+                    self.install(FLOOR, AIR, layer=1)
+                    self.assertEqual(self.blocks.observed_block_collision_boxes(FLOOR),
+                                     ((0, 0, 0, 1, 1, 1),))
+                    self.assertIs(self.blocks._level_walk_clearance(feet, feet), True)
+                    self.install(FLOOR, AIR)
+                    self.assertEqual(self.blocks.observed_block_collision_boxes(FLOOR), ())
+                    self.assertIs(self.blocks._level_walk_clearance(feet, feet), False)
+                    self.install(FLOOR, GLASS)
+                    self.install_state(HEAD, name, flags)
+                    self.assertEqual(self.blocks.observed_block_collision_boxes(HEAD),
+                                     ((0, 0, 0, 1, 1, 1),))
+                    self.assertIs(self.blocks._level_walk_clearance(feet, feet), False)
+
+            self.prepare_stance(hashed=hashed)
+            flags = {"persistent_bit": 0, "update_bit": 0}
+            self.install_state(FLOOR, "minecraft:birch_leaves", flags)
+            self.assertIsNone(self.blocks.observed_block_collision_boxes(FLOOR))
+            self.prepare_stance(hashed=hashed, custom=True)
+            for name in variants:
+                with self.subTest(hashed=hashed, custom=True, name=name):
+                    self.install_state(FLOOR, name, flags)
+                    self.assertIsNone(self.blocks.observed_block_collision_boxes(FLOOR))
 
     def test_only_a_complete_subchunk_can_confirm_an_omitted_extra_layer(self):
         for hashed in (True, False):

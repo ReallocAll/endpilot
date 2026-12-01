@@ -236,14 +236,22 @@ def _dry_builtin_collisions(rows):
     iron_chain = "minecraft:iron_chain"
     leaf_litter = "minecraft:leaf_litter"
     litter_direction = "minecraft:cardinal_direction"
+    canopy_leaves = {"minecraft:oak_leaves", "minecraft:cherry_leaves"}
+    leaf_flags = ("persistent_bit", "update_bit")
+    eligible = empty.keys() | canopy_leaves | {iron_chain, leaf_litter}
     remaining = {(name, None) for name in empty} | {(iron_chain, axis) for axis in "xyz"}
     remaining.update(
         (leaf_litter, (("int", growth), ("string", direction)))
         for growth, direction in product(range(8), ("north", "south", "east", "west"))
     )
+    remaining.update(
+        (name, flags)
+        for name in canopy_leaves
+        for flags in product((("byte", 0), ("byte", 1)), repeat=len(leaf_flags))
+    )
     for index, row in enumerate(rows):
         name = row["name"]
-        if name not in (iron_chain, leaf_litter) and name not in empty:
+        if name not in eligible:
             continue
         states = parse_properties(row["states"])
         variant = None
@@ -260,6 +268,12 @@ def _dry_builtin_collisions(rows):
             if states.keys() != {"growth", litter_direction}:
                 raise ValueError("unexpected leaf litter state properties")
             variant = states["growth"], states[litter_direction]
+        elif name in canopy_leaves:
+            # Stock BDS reports a full body box in all four states of these two leaves.
+            if states.keys() != set(leaf_flags):
+                raise ValueError(f"unexpected {name} state properties")
+            variant = tuple(states[key] for key in leaf_flags)
+            expected = (tuple(_UNIT_COLLISION[0]),)
         elif states != empty[name]:
             if not empty[name]:
                 raise ValueError(f"unexpected {name} state")
