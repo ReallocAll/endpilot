@@ -13914,6 +13914,61 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((result.status, result.frames), (status, 0))
                 self.assertEqual(self.stream.sent, [])
 
+    async def test_unannounced_neighbor_support_honors_stop_scheduled_by_plan_observer(self):
+        self.blocks.start()
+        self.chunk_navigation_announcement(17, 17, limit=1)
+        self.set_position(272.1, 272.5, on_ground=True)
+        goal = FootGoal((270, 100, 272))
+        events, stops = [], []
+
+        def observe(event):
+            events.append(event)
+            if event.kind == "plan":
+                stops.append(asyncio.create_task(self.bot.stop_moving()))
+
+        result = await self.bot.navigate(goal, on_event=observe)
+
+        stop, = stops
+        await asyncio.wait_for(stop, 1)
+        self.assertEqual([event.kind for event in events], ["started", "plan", "finished"])
+        self.assertEqual(events[1].plan.status, "unknown")
+        self.assertIs(events[-1].result, result)
+        self.assertEqual((result.status, result.frames), ("stopped", 0))
+        self.assertEqual(self.stream.sent, [])
+
+    async def test_unannounced_neighbor_support_counts_plan_observer_time_toward_deadline(self):
+        self.blocks.start()
+        self.chunk_navigation_announcement(17, 17, limit=1)
+        self.set_position(272.1, 272.5, on_ground=True)
+        goal = FootGoal((270, 100, 272))
+        loop = asyncio.get_running_loop()
+        time = loop.time
+
+        for delay, request_stop, status in ((0, False, "unknown"), (12, False, "budget"), (12, True, "stopped")):
+            with self.subTest(delay=delay, request_stop=request_stop):
+                offset = 0
+                events, stops = [], []
+
+                def observe(event):
+                    nonlocal offset
+                    events.append(event)
+                    if event.kind == "plan":
+                        offset = delay
+                        if request_stop:
+                            stops.append(asyncio.create_task(self.bot.stop_moving()))
+
+                with patch.object(loop, "time", lambda: time() + offset), patch.object(loop, "slow_callback_duration", 20):
+                    result = await self.bot.navigate(goal, on_event=observe, timeout=10)
+
+                if request_stop:
+                    stop, = stops
+                    await asyncio.wait_for(stop, 1)
+                self.assertEqual([event.kind for event in events], ["started", "plan", "finished"])
+                self.assertEqual(events[1].plan.status, "unknown")
+                self.assertIs(events[-1].result, result)
+                self.assertEqual((result.status, result.frames), (status, 0))
+                self.assertEqual(self.stream.sent, [])
+
     async def test_neighbor_support_requests_the_stair_column_and_enters_its_tread(self):
         self.blocks.start()
         self.blocks._player_game_type = "SURVIVAL"

@@ -5552,14 +5552,15 @@ class Movement:
                         return None
                     slice_end = perf_counter_ns() + _NAVIGATION_SEARCH_SLICE_NS
 
-        def terrain_coverage(frontier):
+        def terrain_coverage(frontier, *, start_confirmed):
             fx, fy, fz = (axis >> 4 for axis in frontier.nodes[-1])
             announced = any(blocks._requestable_column(tuple(axis << 4 for axis in section)) is not None
                             for section in frontier.sections)
-            approach = blocks._navigation_section_observed((fx, fy, fz)) and any(
-                (sx, sz) != (fx, fz) and not blocks.column_coverage((sx, sz)).announced
-                for sx, _, sz in frontier.sections
-            )
+            # An observed section may be air even when the starting footprint still lacks known support.
+            approach = ((start_confirmed or len(frontier.nodes) > 1)
+                        and blocks._navigation_section_observed((fx, fy, fz))
+                        and any((sx, sz) != (fx, fz) and not blocks.column_coverage((sx, sz)).announced
+                                for sx, _, sz in frontier.sections))
             return announced, approach
 
         def interrupted(*, check_deadline=True):
@@ -10657,7 +10658,7 @@ class Movement:
 
                             def accept_terrain(frontier: _TerrainFrontier):
                                 nonlocal terrain, waiting_terrain
-                                requestable, approach = terrain_coverage(frontier)
+                                requestable, approach = terrain_coverage(frontier, start_confirmed=stance is True)
                                 if requestable:
                                     terrain = frontier
                                     return True
@@ -10687,7 +10688,7 @@ class Movement:
                             frontier = (terrain or waiting_terrain) if plan.status == "unknown" else None
                             wait_for_announcement = announced = False
                             if frontier is not None:
-                                announced, wait_for_announcement = terrain_coverage(frontier)
+                                announced, wait_for_announcement = terrain_coverage(frontier, start_confirmed=stance is True)
                                 if (wait_for_announcement and not announced and len(frontier.nodes) > 1
                                         and frontier.nodes[-1] not in window_origins):
                                     plan = replace(plan, status="partial", nodes=frontier.nodes, cost=frontier.cost)
@@ -10791,6 +10792,11 @@ class Movement:
                                     if self._server_disconnected and unrestored_passage is not None:
                                         return outcome("unknown")
                                     if (result := interrupted(check_deadline=False)) is not None:
+                                        return result
+                                if emit_event is not None and plan.status == "unknown":
+                                    # Give a stop scheduled by the plan observer a turn before returning.
+                                    await asyncio.sleep(0)
+                                    if (result := interrupted()) is not None:
                                         return result
                                 return outcome(plan.status)
                             if not legacy and remaining < 0:

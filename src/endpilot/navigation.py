@@ -2065,9 +2065,9 @@ class _StandingGraph:
                 and self.rules.search_radius and self._window_metric(terrain_goal, start=start) is not None):
             if (limit is not None and limit <= 0) or (expired is not None and expired()):
                 return NavigationPlan(*args, "budget")
-            # A cold start is also required to prove an exit toward a goal beyond this window.
-            if capture_start_frontier():
-                return NavigationPlan(*args, "unknown")
+            # Every route, including an exit to another window, needs the same starting stance.
+            capture_start_frontier()
+            return NavigationPlan(*args, "unknown")
 
         def walk_edge(graph, source, destination, *, first, bounded=True):
             tread_origin = None
