@@ -916,15 +916,16 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
         bot = await self.public_bot()
         loop = asyncio.get_running_loop()
         now = loop.time()
-        plan = _StandingGraph.plan
+        plan_steps = _StandingGraph._plan_steps
 
-        def inspect(*args, **kwargs):
+        def advance_clock_after_plan(*args, **kwargs):
             nonlocal now
-            result = plan(*args, **kwargs)
+            result = yield from plan_steps(*args, **kwargs)
             now += 1
             return result
 
-        with patch.object(loop, "time", lambda: now), patch.object(_StandingGraph, "plan", inspect):
+        with (patch.object(loop, "time", lambda: now),
+              patch.object(_StandingGraph, "_plan_steps", advance_clock_after_plan)):
             result = await bot.collect_block(TARGET, ticks=0, search_radius=0, timeout=1)
         self.assertEqual((result.status, result.approach.frames), ("budget_exhausted", 0))
         self.assertIsNone(result.tool)
