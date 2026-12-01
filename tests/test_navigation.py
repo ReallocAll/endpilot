@@ -3,7 +3,7 @@ import asyncio
 from contextlib import contextmanager
 from dataclasses import FrozenInstanceError, replace
 from fractions import Fraction
-from itertools import pairwise
+from itertools import pairwise, product
 import math
 import struct
 from types import SimpleNamespace
@@ -13396,6 +13396,90 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.stream.sent, [])
                 if trigger != "close":
                     self.observe_entity(self.binding.RemoveActorPacket(entity_id=unique_id))
+
+    async def test_navigation_follow_leaves_old_window_before_target_removal(self):
+        await self.assert_follow_window_order("observer")
+
+    async def test_navigation_follow_target_removal_precedes_observer_departure(self):
+        await self.assert_follow_window_order("removal")
+
+    async def test_navigation_follow_target_departure_gets_a_bounded_search(self):
+        await self.assert_follow_window_order("target")
+
+    def observe_follow_window_departure(self):
+        b = self.binding
+        raw = self.stream.protocol.encode(b.MovePlayerPacket(
+            player_id=1, pos=b.Vec3(x=64.5, y=101.62, z=.5), on_ground=True, reset_position=2,
+        ))
+        self.movement._on_packet(raw)
+        self.stream.observe(raw)
+
+    async def assert_follow_window_order(self, order):
+        for x, z in product(range(-3, 4), repeat=2):
+            for y in (99, 100, 101):
+                solid = y == 99 or max(abs(x), abs(z)) >= 2
+                self.set_block((x, y, z), self.STONE if solid else self.AIR)
+                self.set_block((x, y, z), self.AIR, layer=1)
+        rules = NavigationRules(search_radius=2, vertical_radius=0)
+        self.set_position(.5, .5, on_ground=True)
+        unique_id, runtime_id = self.spawn_navigation_actor(x=.5)
+        goal = EntityNearGoal(unique_id, .25)
+        removal = self.binding.RemoveActorPacket(entity_id=unique_id)
+        planned = asyncio.Event()
+        events = []
+        async with asyncio.TaskGroup() as tasks:
+            follow = tasks.create_task(self.bot.navigate(goal, follow=True, rules=rules, on_plan=lambda _: planned.set(),
+                                                          on_event=events.append))
+            await asyncio.wait_for(planned.wait(), 1)
+            self.assertFalse(follow.done())
+            if order == "observer":
+                self.observe_follow_window_departure()
+            elif order == "removal":
+                self.observe_entity(removal)
+            else:
+                self.move_villager(runtime_id, x=64.5)
+            result = await asyncio.wait_for(follow, 1)
+        plans = [item.plan for item in events if item.kind == "plan"]
+        reasons = [item.reason for item in events if item.kind == "invalidated"]
+        if order == "target":
+            self.assertEqual(result.status, "unreachable")
+            self.assertEqual([plan.status for plan in plans], ["found", "unreachable"])
+            self.assertGreater(result.expanded, plans[0].expanded)
+        else:
+            self.assertEqual(result, NavigationResult("unknown", 0, 1))
+            self.assertEqual([plan.status for plan in plans], ["found"])
+            self.assertEqual(reasons, ["position_changed" if order == "observer" else "goal_unmatched"])
+        self.assertEqual([item.result for item in events if item.kind == "finished"], [result])
+        self.assertEqual(result.frames, 0)
+        self.assertEqual(self.moving_input(), [])
+        if order == "removal":
+            self.observe_follow_window_departure()
+        else:
+            self.observe_entity(removal)
+
+    async def test_navigation_follow_releases_after_active_observer_leaves_window(self):
+        self.prepare_terrain()
+        unique_id, _ = self.spawn_navigation_actor(x=3.5)
+        rules = NavigationRules(search_radius=4, vertical_radius=0)
+        first_direction = asyncio.Event()
+        self.stream.on_send = first_direction.set
+        events = []
+        async with asyncio.TaskGroup() as tasks:
+            follow = tasks.create_task(self.bot.navigate(EntityNearGoal(unique_id, .25), follow=True,
+                                                          rules=rules, on_event=events.append))
+            await asyncio.wait_for(first_direction.wait(), 1)
+            self.assertEqual(len(self.moving_input()), 1)
+            self.observe_follow_window_departure()
+            result = await asyncio.wait_for(follow, 1)
+        self.assertEqual((result.status, result.frames), ("unknown", 1))
+        plans = [item.plan for item in events if item.kind == "plan"]
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(result.expanded, plans[0].expanded)
+        self.assertEqual([item.reason for item in events if item.kind == "invalidated"], ["position_changed"])
+        flags = self.binding.PlayerAuthInputPacket.InputData
+        self.assertEqual([list(frame.input_data) for frame in self.stream.sent[-2:]], [[flags.HANDLED_TELEPORT], []])
+        self.assertTrue(all((frame.move.x, frame.move.y) == (0, 0) for frame in self.stream.sent[-2:]))
+        self.assertEqual(len(self.moving_input()), 1)
 
     def stock_follow_death(self, *, x):
         entity_id, runtime_id = self.spawn_navigation_actor(entity_id=-4294967290, runtime_id=6, x=x)

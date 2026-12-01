@@ -11084,8 +11084,10 @@ class Movement:
                             except _StraightWalkUnsafe:
                                 return abandon("unknown", "edge_unavailable")
                             continue
-                        if not standing or not graph.in_bounds(current):
-                            return abandon("unknown" if ladder_deck is not None else "unreachable", "position_changed")
+                        in_bounds = graph.in_bounds(current)
+                        if not standing or not in_bounds:
+                            uncertain = ladder_deck is not None or (follow_wake is not None and not in_bounds)
+                            return abandon("unknown" if uncertain else "unreachable", "position_changed")
                         if self._teleport_pending is not None or resuming:
                             accepted_level = current_y
                             use_ground_velocity |= current_y > start[1]
