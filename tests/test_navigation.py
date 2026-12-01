@@ -8822,6 +8822,8 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     frame = self.stream.sent[-1]
                     if len(self.stream.sent) == 2:
                         self.queue_sprint_speed(frame.client_tick, .13, vanilla=True)
+                    elif flags.STOP_SPRINTING in frame.input_data:
+                        self.queue_sprint_speed(frame.client_tick, .10)
                     if flags.START_JUMPING in frame.input_data:
                         launches += 1
                     if (not injected and launches == 2 and self.movement._foot_cell(
@@ -13080,15 +13082,16 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 limit = initial.expanded + 1 if resource == "expansions" else 16384
                 rules = NavigationRules(vertical_radius=0, max_expansions=limit)
                 ticks = 20 if resource == "frames" else 160
-                async with asyncio.TaskGroup() as tasks:
-                    follow = tasks.create_task(self.bot.navigate(goal, follow=True, rules=rules, ticks=ticks))
-                    first = await asyncio.wait_for(arrivals.get(), 2)
-                    approached = len(self.moving_input())
-                    self.assertGreater(approached, 0)
-                    self.assertEqual(first - approached, 2)
-                    self.assertFalse(follow.done())
-                    self.move_villager(runtime_id, x=3.5)
-                    result = await asyncio.wait_for(follow, 1)
+                with self.time_navigation():
+                    async with asyncio.TaskGroup() as tasks:
+                        follow = tasks.create_task(self.bot.navigate(goal, follow=True, rules=rules, ticks=ticks))
+                        first = await asyncio.wait_for(arrivals.get(), 2)
+                        approached = len(self.moving_input())
+                        self.assertGreater(approached, 0)
+                        self.assertEqual(first - approached, 2)
+                        self.assertFalse(follow.done())
+                        self.move_villager(runtime_id, x=3.5)
+                        result = await asyncio.wait_for(follow, 1)
                 self.assertEqual((result.status, result.stand_position), ("budget", None))
                 if resource == "frames":
                     self.assertEqual(result.frames - approached, ticks - first)
