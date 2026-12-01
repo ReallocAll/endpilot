@@ -1416,17 +1416,31 @@ class Movement:
             return self._active_done, self._pose_generation, self._correction_count, (*pose, position_sequence)
         return None
 
+    @staticmethod
+    def _ground_speed_stance_matches(submitted, current) -> bool:
+        if submitted == current:
+            return True
+        ride_epoch, revision, sneaking, crawling, swimming, position_sequence = submitted
+        # The first clear crawl flag can confirm an already grounded, unsneaking walk.
+        return (position_sequence is None and sneaking is False and crawling is None and swimming is False
+                and current == (ride_epoch, revision, False, False, False, None))
+
+    def _ground_speed_pose_matches(self, submitted, current) -> bool:
+        return (submitted is not None and current is not None and submitted[:3] == current[:3]
+                and self._ground_speed_stance_matches(submitted[3], current[3]))
+
     def _ground_speed_input_current(self, frame) -> bool:
         tick, submitted_pose, moving, can_reset, proposed, airborne_stop = frame
         pose = self._ground_speed_pose(airborne_stop=airborne_stop)
-        if submitted_pose == pose:
+        if self._ground_speed_pose_matches(submitted_pose, pose):
             return True
         # An accepted release may be corrected on the same footing before or after send returns.
         grounding = self._server_grounding
         return (not airborne_stop and not moving and can_reset and pose is not None and grounding is not None
                 and grounding[:2] == (tick, True) and grounding[2] is self.position
                 and pose[:2] == submitted_pose[:2] and pose[2] == submitted_pose[2] + 1
-                and pose[3] == submitted_pose[3] and math.dist(grounding[2], proposed) <= .001)
+                and self._ground_speed_stance_matches(submitted_pose[3], pose[3])
+                and math.dist(grounding[2], proposed) <= .001)
 
     def _observe_movement_speed(self, packet) -> None:
         speed = movement_speed_attribute(packet)
@@ -1630,6 +1644,7 @@ class Movement:
         elif raw.packet_id == b.SetActorDataPacket.ID:
             packet = self.packets.protocol.decode(raw)
             if int(packet.id) == self.player_id and (startup or not self._respawn_pending):
+                was_crawling = self._actor_flag(b.ActorFlags.CRAWLING)
                 observed = swimming_metadata(packet, b)
                 stale_swimming = False
                 if observed is not None:
@@ -1652,6 +1667,8 @@ class Movement:
                             self._invalidate_prediction_pose()
                         flag = b.ActorFlags.GLIDING if index == _ACTOR_FLAGS else b.ActorFlags.CRAWLING
                         self._observe_pose_intent(flag)
+                if was_crawling is not True and self._actor_flag(b.ActorFlags.CRAWLING) is True:
+                    self._invalidate_prediction_pose()
                 if self._predicted_jump is not None and not self._standing_jump_pose():
                     self._discard_predicted_jump()
             return
@@ -2448,7 +2465,8 @@ class Movement:
                 # A checked approach can already be sending walk inputs with the boost released.
                 boost = self._observed_sprint_speed_at
                 checked_walk = not sprinting and (idle_release or (validate_step is not None
-                                and (not moving or (boost is not None and boost[3] == speed_pose))))
+                                and (not moving or (boost is not None
+                                     and self._ground_speed_pose_matches(boost[3], speed_pose)))))
                 speed_input = (tick, speed_pose, moving, checked_walk, next_pos, False)
 
         may_have_sent = False
@@ -5244,9 +5262,9 @@ class Movement:
             if sprint_start is None or self._pose_generation != sprint_start[1]:
                 return False
             boost = self._observed_sprint_speed_at
-            owned_boost = (boost is not None and boost[3] is not None
+            owned_boost = (boost is not None
                            and boost[1] == sprint_start[1] and boost[0] >= sprint_start[0]
-                           and boost[3] == self._ground_speed_pose())
+                           and self._ground_speed_pose_matches(boost[3], self._ground_speed_pose()))
             return (self._standard_motion(blocks, owns_sprint=owned_boost)
                     and not (self._swimming or self._incompatible_pose()))
 
@@ -5584,7 +5602,7 @@ class Movement:
 
         def recoverable_sprint(corridor=None):
             marker = self._observed_sprint_speed_at
-            if (marker is None or marker[3] is None or marker[3] != self._ground_speed_pose()
+            if (marker is None or not self._ground_speed_pose_matches(marker[3], self._ground_speed_pose())
                     or not math.isclose(self._movement_speed, .13, abs_tol=1e-6)):
                 return False
             tick, generation, received_tick, _ = marker
@@ -5610,6 +5628,7 @@ class Movement:
         async def release_sprint(corridor, walk_args, *, mixed_surface=False, last_walk_tick=None, path_walk=None):
             nonlocal recovered_sprint, remaining, release_input, release_ground_step, release_walk_height
             marker = self._observed_sprint_speed_at
+            pose_revision = self._prediction_pose_revision
             plan = active_plan
             path_pose = self._unreported_ground_pose(blocks) if path_walk is not None else None
             prior = path_frames[-1] if path_walk is not None and path_frames else None
@@ -5660,6 +5679,9 @@ class Movement:
                         await asyncio.sleep(TICK_PERIOD_NS / 1e9)
                         while can_wait():
                             wake.clear()
+                            # A reset can wake this task just before an impulse or a pose change.
+                            if self._prediction_pose_revision != pose_revision:
+                                raise _StraightWalkUnsafe
                             if path_walk is not None and (active_plan is not plan
                                     or path_pose != self._unreported_ground_pose(blocks) or not unreported_contact()):
                                 raise _StraightWalkUnsafe

@@ -3914,17 +3914,39 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         goal = FootGoal((4, 100, 3))
         rules = NavigationRules(7, 0)
         modes = ("reset", "delayed", "persistent", "unmarked", "stale", "blocked", "missing")
+        recovering = ("reset", "delayed", "preceding_walk_reset", "first_crawl_clear")
+        crawl_feedback = ("first_crawl_clear", "crawl_then_clear")
+        delayed = ("delayed", "preceding_walk_reset", *crawl_feedback)
+        invalidated_after_reset = ("impulse_after_reset", "crawl_after_reset")
         if not lowered:
-            modes += ("preceding_walk_reset",)
+            modes += ("preceding_walk_reset", *crawl_feedback, *invalidated_after_reset)
         for mode in modes:
             with self.subTest(mode=mode):
                 self.set_block((4, 99, 0), floor)
                 self.set_block((4, 99, 0), self.AIR, layer=1)
                 self.set_position(.5, .5, y=101.62 - (1 / 16 if lowered else 0), on_ground=True, teleport=True)
+                if mode in crawl_feedback:
+                    self.movement._actor_flag_words.pop(92, None)
+                    self.observe_swimming(self.movement._tick, False)
+                    self.assertIsNone(self.movement._actor_flag(self.binding.ActorFlags.CRAWLING))
                 await self.report_idle_walk_speed()
                 self.stream.sent.clear()
                 started = None
                 releases = []
+                confirmed_resets = []
+
+                def interrupt_reset(tick):
+                    reset = self.movement._observed_walk_speed_at
+                    self.assertIsNotNone(reset)
+                    self.assertEqual(reset[0], tick)
+                    confirmed_resets.append(tick)
+                    if mode == "impulse_after_reset":
+                        b = self.binding
+                        packet = b.SetActorMotionPacket(runtime_id=1, motion=b.Vec3(x=.03))
+                        self.movement._on_packet(self.stream.protocol.encode(packet))
+                    else:
+                        self.observe_swimming(tick, False, crawling=True)
+                        self.observe_swimming(tick, False, crawling=False)
 
                 def report():
                     nonlocal started
@@ -3932,8 +3954,13 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     tick = int(frame.client_tick)
                     if started is None and frame.pos.z > .55 and frame.pos_delta.x > .02:
                         started = len(self.stream.sent)
-                        delay = {"stale": 4, "delayed": 2, "preceding_walk_reset": 2}.get(mode, 0)
-                        self.queue_sprint_speed(max(0, tick - delay), .13, vanilla=mode != "unmarked")
+                        delay = 2 if mode in delayed else (4 if mode == "stale" else 0)
+                        report_tick = max(0, tick - delay)
+                        if mode in crawl_feedback:
+                            if mode == "crawl_then_clear":
+                                self.observe_swimming(report_tick, False, crawling=True)
+                            self.observe_swimming(report_tick, False, crawling=False)
+                        self.queue_sprint_speed(report_tick, .13, vanilla=mode != "unmarked")
                         if mode == "blocked":
                             self.set_block((4, 99, 0), self.AIR)
                         elif mode == "missing":
@@ -3941,20 +3968,26 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     elif (started is not None and not releases
                           and max(abs(frame.move.x), abs(frame.move.y)) == 0):
                         releases.append(len(self.stream.sent))
-                        if mode in ("reset", "delayed", "preceding_walk_reset"):
+                        if mode in recovering or mode in invalidated_after_reset:
                             reset_tick = tick - 1 if mode == "preceding_walk_reset" else tick
                             self.queue_sprint_speed(reset_tick, .10)
+                            if mode in invalidated_after_reset:
+                                asyncio.get_running_loop().call_soon(interrupt_reset, reset_tick)
 
                 self.stream.on_send = report
                 result = await self.bot.navigate(goal, ticks=160, rules=rules)
                 self.assertIsNotNone(started)
                 after = self.stream.sent[started:]
-                if mode in ("reset", "delayed", "preceding_walk_reset"):
+                if mode in recovering:
                     self.assertEqual(result.status, "reached")
                     self.assertEqual(releases, [started + 1])
                     self.assertTrue(any(max(abs(p.move.x), abs(p.move.y)) > .01 for p in after[1:]))
                 else:
-                    self.assertIn(result.status, ("unknown", "unreachable"))
+                    if mode in invalidated_after_reset:
+                        self.assertEqual(len(confirmed_resets), 1)
+                        self.assertEqual(result.status, "unknown")
+                    else:
+                        self.assertIn(result.status, ("unknown", "unreachable"))
                     self.assertFalse(any(max(abs(p.move.x), abs(p.move.y)) > .01 for p in after))
                 self.assert_released()
         self.stream.on_send = None
