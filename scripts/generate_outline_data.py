@@ -27,7 +27,7 @@ _WOOL_CARPETS = frozenset(f"{color}_carpet" for color in (
     "lime", "magenta", "orange", "pink", "purple", "red", "white", "yellow",
 ))
 _SOLID_BLOCKS = frozenset("""
-    amethyst_block andesite barrier bedrock blackstone brick_block calcite chiseled_deepslate chiseled_nether_bricks
+    amethyst_block andesite barrier bedrock blackstone brick_block calcite carved_pumpkin chiseled_deepslate chiseled_nether_bricks
     chiseled_polished_blackstone chiseled_quartz_block chiseled_red_sandstone chiseled_sandstone
     chiseled_stone_bricks chiseled_tuff chiseled_tuff_bricks clay coal_block coarse_dirt cobbled_deepslate
     cobblestone copper_block cracked_deepslate_bricks
@@ -39,7 +39,7 @@ _SOLID_BLOCKS = frozenset("""
     packed_ice pale_moss_block podzol polished_andesite polished_basalt polished_blackstone
     polished_blackstone_bricks polished_deepslate polished_diorite polished_granite polished_tuff prismarine purpur_block
     quartz_block quartz_bricks raw_copper_block raw_gold_block raw_iron_block red_nether_brick red_poplar_leaves
-    red_sand red_sandstone redstone_block reinforced_deepslate sand sandstone smooth_stone snow stone stone_bricks
+    red_sand red_sandstone redstone_block reinforced_deepslate sand sandstone sea_lantern smooth_stone snow stone stone_bricks
     stripped_crimson_stem stripped_warped_stem tuff tuff_bricks warped_stem
     barrel blast_furnace crafting_table furnace lit_blast_furnace lit_furnace lit_smoker smithing_table smoker
 """.split())
@@ -228,12 +228,17 @@ def _dry_pane_collisions(rows):
 
 
 def _dry_builtin_collisions(rows):
-    short_grass = "minecraft:short_grass"
+    empty = {
+        "minecraft:short_grass": {},
+        "minecraft:cornflower": {},
+        "minecraft:leaf_litter": {"growth": ("int", 1), "minecraft:cardinal_direction": ("string", "east")},
+        "minecraft:rail": {"rail_direction": ("int", 0)},
+    }
     iron_chain = "minecraft:iron_chain"
-    remaining = {(short_grass, None), (iron_chain, "x"), (iron_chain, "y"), (iron_chain, "z")}
+    remaining = {(name, None) for name in empty} | {(iron_chain, axis) for axis in "xyz"}
     for index, row in enumerate(rows):
         name = row["name"]
-        if name not in (short_grass, iron_chain):
+        if name != iron_chain and name not in empty:
             continue
         states = parse_properties(row["states"])
         axis = None
@@ -246,8 +251,10 @@ def _dry_builtin_collisions(rows):
             axis = states["pillar_axis"][1]
             expected = (tuple(0 if member == axis else .40625 for member in "xyz")
                         + tuple(1 if member == axis else .59375 for member in "xyz"),)
-        elif states:
-            raise ValueError("unexpected short grass state")
+        elif states != empty[name]:
+            if not empty[name]:
+                raise ValueError(f"unexpected {name} state")
+            continue
         shape = _exported_collision_shape(row)
         if (name, axis) not in remaining or shape != expected:
             raise ValueError(f"unexpected dry collision for {name} {states}")

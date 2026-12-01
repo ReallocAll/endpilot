@@ -139,6 +139,63 @@ class BlockSupportTests(unittest.TestCase):
                                          (0, 0, 0, 1, (height + 1) / 8, 1))
                         self.assertIs(self.blocks._flat_stance(POSITION, allow_vegetation=True), height == 0)
 
+    def test_verified_full_blocks_support_dry_feet_and_block_the_body(self):
+        feet = (4.5, 100., -8.5)
+        cases = [("minecraft:carved_pumpkin", {"minecraft:cardinal_direction": direction})
+                 for direction in ("north", "south", "east", "west")]
+        cases.append(("minecraft:sea_lantern", {}))
+        for hashed in (True, False):
+            for name, properties in cases:
+                with self.subTest(hashed=hashed, name=name, properties=properties):
+                    self.prepare_stance(hashed=hashed, explicit_extra=False)
+                    self.install(POSITION, AIR, layer=1)
+                    self.install(HEAD, AIR, layer=1)
+                    self.install_state(FLOOR, name, properties)
+                    self.assertEqual(self.blocks.observed_block_collision_boxes(FLOOR), ((0, 0, 0, 1, 1, 1),))
+                    self.assertIsNone(self.blocks._level_walk_clearance(feet, feet))
+                    self.install(FLOOR, WATER, layer=1)
+                    self.assertIs(self.blocks._level_walk_clearance(feet, feet), False)
+                    self.install(FLOOR, AIR, layer=1)
+                    self.assertIs(self.blocks._level_walk_clearance(feet, feet), True)
+                    self.install_state(POSITION, name, properties)
+                    self.assertIs(self.blocks._level_walk_clearance(feet, feet), False)
+
+    def test_verified_dry_states_have_empty_collision_with_known_air_overlay(self):
+        start, end = (3.5, 100., -8.5), (4.5, 100., -8.5)
+        cases = (
+            ("minecraft:cornflower", {}, None),
+            ("minecraft:leaf_litter", {"growth": 1, "minecraft:cardinal_direction": "east"},
+             {"growth": 2, "minecraft:cardinal_direction": "east"}),
+            ("minecraft:rail", {"rail_direction": 0}, {"rail_direction": 1}),
+        )
+        for name, verified, other in cases:
+            for hashed in (True, False):
+                with self.subTest(name=name, hashed=hashed):
+                    self.prepare_stance(hashed=hashed, explicit_extra=False)
+                    for cell, ids in ((FLOOR, GLASS), (POSITION, AIR), (HEAD, AIR)):
+                        adjacent = (cell[0] - 1, cell[1], cell[2])
+                        self.install(adjacent, ids)
+                        self.install(adjacent, AIR, layer=1)
+                        if cell != POSITION:
+                            self.install(cell, AIR, layer=1)
+                    self.install_state(POSITION, name, verified)
+                    self.assertIsNone(self.blocks.observed_block_collision_boxes(POSITION))
+                    self.assertIsNone(self.blocks._level_walk_clearance(start, end))
+                    self.install(POSITION, WATER, layer=1)
+                    self.assertIsNone(self.blocks.observed_block_collision_boxes(POSITION))
+                    self.assertIs(self.blocks._level_walk_clearance(start, end), False)
+                    self.install(POSITION, AIR, layer=1)
+                    self.assertEqual(self.blocks.observed_block_collision_boxes(POSITION), ())
+                    self.assertIs(self.blocks._level_walk_clearance(start, end), True)
+                    if other is not None:
+                        self.assertEqual(self.blocks._outline_at(POSITION)[0], (0, 0, 0, 1, .0625, 1))
+                        self.install_state(POSITION, name, other)
+                        self.assertIsNone(self.blocks.observed_block_collision_boxes(POSITION))
+                        self.assertIsNone(self.blocks._level_walk_clearance(start, end))
+            self.prepare_stance(hashed=True, custom=True)
+            self.install_state(POSITION, name, verified)
+            self.assertIsNone(self.blocks.observed_block_collision_boxes(POSITION))
+
     def test_thin_snow_clearance_checks_both_layers_and_excludes_powder_snow(self):
         snow = (3699616834, 1179)
         powder_snow = (0x0BB85623, 351)
