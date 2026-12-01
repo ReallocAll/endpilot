@@ -4312,24 +4312,36 @@ class Movement:
                 and not (self._incompatible_pose() or self._gliding_or_crawling() or self._swimming)
                 and self._at_standing_height(level, tolerance=_POSE_TOLERANCE))
 
+    def _navigation_shore_pose(self, blocks, level: int):
+        if (self._observed_ground is not True or self._teleport_pending is not None
+                or self._position_sequence == self._external_motion_position_sequence
+                or self._jump_was_pressed or self._jump_floor_y is not None
+                or not self._navigation_edge_pose(level) or not self._standard_ground_motion(blocks)):
+            return None
+        pose = self._ordinary_prediction_pose()
+        if pose is not None:
+            return pose, self._pose_generation, self._position_sequence, self._correction_count
+
     def _navigation_walk_stance(self, graph: _StandingGraph, cell: Cell) -> tuple[bool | None, bool]:
         if self._navigation_offset_tread(graph, cell):
             footing = self._navigation_tread_footing(graph)
             return (None if footing is None else footing is not False), True
         stance = graph.walk_stance(cell)
+        x, y, z = self._input_position
+        feet = (x, y - 1.62, z)
+        if graph.grass_path_walking is not None and graph.blocks._overhangs_water(feet):
+            shore_pose = self._navigation_shore_pose(graph.blocks, cell[1])
+            return (False if shore_pose is None else graph.blocks._level_walk_clearance(feet, feet, shore=True)), True
         if graph.grass_path_walking is not None and self._idle_contact_at(graph.blocks, cell[1]) is not None:
-            x, _, z = self._input_position
             return True, stance is not True or math.hypot(cell[0] + .5 - x, cell[2] + .5 - z) > .12
         if stance is True or graph.grass_path_walking is None or not self._navigation_edge_pose(cell[1]):
             return stance, False
-        x, y, z = self._input_position
         if len(_walking_footprint(cell[1], x, z)) == 1:
             return stance, False
-        feet = (x, y - 1.62, z)
         return graph.blocks._level_walk_clearance(feet, feet), True
 
     @staticmethod
-    def _navigation_entry_path(blocks, origin: Point, destination: Cell) -> tuple[Point, ...] | Literal[False] | None:
+    def _navigation_entry_path(blocks, origin: Point, destination: Cell, *, shore=False) -> tuple[Point, ...] | Literal[False] | None:
         x, level, z = destination
         feet = (origin[0], origin[1] - 1.62, origin[2])
         stance = blocks._flat_stance(destination, allow_vegetation=True)
@@ -4339,20 +4351,29 @@ class Movement:
             return None
         target = (x + .5, feet[1], z + .5)
         tracking = blocks._missing_sections is not None
+        unknown = False
 
         def clear(start, end):
+            nonlocal unknown
             with blocks._track_missing_sections() if tracking else nullcontext(()) as missing:
-                status = blocks._level_walk_clearance(start, end)
+                status = blocks._level_walk_clearance(start, end, shore=shore)
             if tracking and status is None:
                 blocks._record_missing_sections(missing)
+            unknown |= status is None
             return status
 
+        if shore and (dry_target := blocks._level_walk_clearance(target, target)) is not True:
+            return dry_target
         if clear(feet, target) is True:
             return (target,)
 
         def via(axis, coordinate):
             aligned = (coordinate, feet[1], feet[2]) if axis == 0 else (feet[0], feet[1], coordinate)
             if aligned == feet or clear(feet, aligned) is not True:
+                return None
+            # Establish a dry footprint before changing direction. A turn
+            # still over the water would depend on canceling lateral drift.
+            if shore and blocks._overhangs_water(aligned):
                 return None
             if clear(aligned, target) is True:
                 return aligned, target
@@ -4362,10 +4383,13 @@ class Movement:
                 return aligned, crossed, target
             return None
 
-        for axis in (0, 2):
-            if math.floor(target[axis]) == math.floor(feet[axis]):
+        axes = sorted((0, 2), key=lambda axis: -abs(feet[axis] - target[axis])) if shore else (0, 2)
+        for axis in axes:
+            if shore or math.floor(target[axis]) == math.floor(feet[axis]):
                 if (path := via(axis, target[axis])) is not None:
                     return path
+        if shore:
+            return None if unknown else False
         # Offset sampling proposes sweeps. Only unresolved sweeps establish terrain dependencies.
         with blocks._track_missing_sections() if tracking else nullcontext():
             candidates = blocks._level_walk_alignment_offsets(feet, target)
@@ -4400,9 +4424,14 @@ class Movement:
 
     def _navigation_entry_motion(self, graph, origin: Point, source: Cell, destination: Cell):
         blocks = graph.blocks
-        path = self._navigation_entry_path(blocks, origin, destination)
+        shore = blocks._overhangs_water((origin[0], origin[1] - 1.62, origin[2]))
+        if shore and (source[1] != destination[1] or self._navigation_shore_pose(blocks, source[1]) is None):
+            return False
+        path = self._navigation_entry_path(blocks, origin, destination, shore=shore)
         if isinstance(path, tuple) and max(abs(source[0] - destination[0]), abs(source[2] - destination[2])) == 1:
             return _OrdinaryEdge("walk", path=path)
+        if shore:
+            return None if path is None else False
         contact = self._idle_contact_at(blocks, source[1])
         if contact is None:
             transition = graph.ordinary_edge(source, destination, start=partial(self._navigation_ordinary_start, blocks))
@@ -4450,7 +4479,10 @@ class Movement:
         if destination == source:
             # The graph's initial node names the mover's actual pose here.
             feet = (origin[0], origin[1] - 1.62, origin[2])
-            return graph.blocks._level_walk_clearance(feet, feet)
+            shore = graph.blocks._overhangs_water(feet)
+            if shore and self._navigation_shore_pose(graph.blocks, source[1]) is None:
+                return False
+            return graph.blocks._level_walk_clearance(feet, feet, shore=shore)
         motion = self._navigation_entry_motion(graph, origin, source, destination)
         return True if isinstance(motion, _OrdinaryEdge) else motion
 
@@ -5225,6 +5257,7 @@ class Movement:
         release_sneak = False
         release_walk_height = None
         edge_entry = None
+        shore_entry = None
         stair_release_unconfirmed = False
         release_ground_step = None
         release_direct_coast = False
@@ -5373,7 +5406,7 @@ class Movement:
 
         def invalidate(reason, *, preserve_cruise=False):
             nonlocal route, active_plan, corner_corridor, last_cruise_corridor, recenter_corridor, planned_edit
-            nonlocal terrain_prefix, edge_entry, water_window_approach
+            nonlocal terrain_prefix, edge_entry, shore_entry, water_window_approach
             nonlocal planned_passage, passage_pause
             # A new target can replace the path while the current footprint still
             # straddles a cell from the previous, already checked cruise.
@@ -5386,6 +5419,7 @@ class Movement:
             route = corner_corridor = last_cruise_corridor = None
             water_window_approach = None
             edge_entry = None
+            shore_entry = None
             planned_edit = None
             terrain_prefix = False
             planned_passage = None
@@ -5563,8 +5597,10 @@ class Movement:
                 return wide
             return (pivot, exit_cell) if flat_turn else None
 
-        def ground_directions(dx, dz, *, ice=False):
+        def ground_directions(dx, dz, *, ice=False, sideways=False):
             yaw = math.atan2(-dx, dz)
+            if sideways:
+                yaw += math.pi / 2
             self._set_facing(self._rotation[0], math.degrees(yaw))
             if ice:
                 return self._ground_target_directions(dx, dz, yaw, ice_cruise=True)
@@ -5824,8 +5860,21 @@ class Movement:
                     break
                 feet = end
 
-        def check_entry_coast(origin, proposal, *, stay_in=None):
-            if not self._navigation_edge_pose(self._foot_cell(origin)[1], blocks):
+        def check_entry_coast(origin, proposal, *, stay_in=None, shore=None):
+            level = self._foot_cell(origin)[1]
+            if shore is not None:
+                if self._navigation_shore_pose(blocks, level) != shore or proposal[1] != origin[1]:
+                    raise _StraightWalkUnsafe
+                feet = (origin[0], origin[1] - 1.62, origin[2])
+                # Friction can change while leaving the water column. Prove
+                # the whole neutral runout at the slower observed ice decay.
+                stop = tuple(origin[i] + (proposal[i] - origin[i]) / (1 - _ICE_RETENTION) for i in (0, 2))
+                if (not graph.in_bounds((math.floor(stop[0]), level, math.floor(stop[1])))
+                        or blocks._level_walk_clearance(feet, (stop[0], feet[1], stop[1]),
+                                                       shore=blocks._overhangs_water(feet)) is not True):
+                    raise _StraightWalkUnsafe
+                return
+            if not self._navigation_edge_pose(level, blocks):
                 raise _StraightWalkUnsafe
             check_level_coast(origin, proposal, stay_in=stay_in)
 
@@ -11369,6 +11418,9 @@ class Movement:
                         if edge_entry is not None:
                             destination = route[0]
                             ty = destination[1]
+                            shore = shore_entry is not None
+                            if shore and self._navigation_shore_pose(blocks, ty) != shore_entry:
+                                return abandon("unknown", "position_changed")
                             if (not self._navigation_edge_pose(ty, blocks)
                                     or any(current[i] not in (anchor[i], destination[i]) for i in (0, 2))):
                                 invalidate("position_changed")
@@ -11376,8 +11428,9 @@ class Movement:
                             tx, _, tz = edge_entry[0]
                             feet = (x, y - 1.62, z)
                             waypoint = (tx, feet[1], tz)
+                            wet_footprint = shore and blocks._overhangs_water(feet)
                             if (blocks._flat_stance(destination, allow_vegetation=True) is not True
-                                    or blocks._level_walk_clearance(feet, waypoint) is not True):
+                                    or blocks._level_walk_clearance(feet, waypoint, shore=wet_footprint) is not True):
                                 invalidate("edge_unavailable")
                                 continue
                             intermediate = len(edge_entry) > 1
@@ -11385,27 +11438,35 @@ class Movement:
                                     and self._teleport_pending is None):
                                 anchor = destination
                                 edge_entry = None
+                                shore_entry = None
                             else:
                                 if intermediate:
                                     nx, _, nz = edge_entry[1]
                                     following = (nx, feet[1], nz)
-                                    if blocks._level_walk_clearance(waypoint, following) is not True:
+                                    if blocks._level_walk_clearance(waypoint, following,
+                                                                   shore=shore and blocks._overhangs_water(waypoint)) is not True:
                                         invalidate("edge_unavailable")
                                         continue
                                     if (math.hypot(tx - x, tz - z) <= .12 and horizontal_speed() < _REST_SPEED
-                                            and blocks._level_walk_clearance(feet, following) is True):
+                                            and blocks._level_walk_clearance(feet, following, shore=wet_footprint) is True):
                                         edge_entry.popleft()
                                         continue
                                 if remaining <= 0:
                                     return outcome("budget")
-                                directions = ground_directions(tx - x, tz - z)
+                                ice = shore and _dry_ice_stance(blocks, current)
+                                # A forward tap after braking or turning can
+                                # activate stock sprint without a sprint flag.
+                                directions = ground_directions(tx - x, tz - z, ice=ice, sideways=shore)
                                 if directions is None:
                                     return abandon("unreachable", "edge_unavailable")
+                                if shore and directions[1] >= _SPRINT_FORWARD_THRESHOLD:
+                                    return abandon("unknown", "edge_unavailable")
                                 stay_in = (anchor if intermediate and self._foot_cell((tx, y, tz)) == anchor else None)
+                                coast = partial(check_entry_coast, shore=shore_entry) if shore else check_entry_coast
                                 frame_tick = self._tick
                                 try:
-                                    await send_ground_frame(directions, {},
-                                                            partial(check_entry_coast, stay_in=stay_in), None)
+                                    await send_ground_frame(directions, {"ice_cruise": True} if ice else {},
+                                                            partial(coast, stay_in=stay_in), None)
                                 except _StraightWalkUnsafe:
                                     return abandon("unknown", "edge_unavailable")
                                 finally:
@@ -11413,7 +11474,9 @@ class Movement:
                                     if self._tick != frame_tick:
                                         release_input = True
                                         release_walk_height = None
-                                        release_ground_step = check_entry_coast
+                                        release_ground_step = coast
+                                        if shore:
+                                            release_ice_cruise = ice
                                 submitted += int(max(map(abs, directions)) > .01)
                                 remaining -= 1
                                 await asyncio.sleep(.05)
@@ -11967,6 +12030,9 @@ class Movement:
                                     entry = self._navigation_entry_motion(graph, self._input_position, current, route[0])
                                     if isinstance(entry, _OrdinaryEdge) and entry.kind == "walk":
                                         edge_entry = deque(entry.path)
+                                        feet = (x, y - 1.62, z)
+                                        if blocks._overhangs_water(feet):
+                                            shore_entry = self._navigation_shore_pose(blocks, current[1])
                                     elif isinstance(entry, _OrdinaryEdge):
                                         result = await cross_ordinary(entry, route[0])
                                         if isinstance(result, NavigationResult):

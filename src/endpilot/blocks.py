@@ -2295,14 +2295,29 @@ class Blocks:
                             return False
         return True if known else None
 
+    def _overhangs_water(self, feet: tuple[float, float, float]) -> bool:
+        x, y, z = feet
+        level = round(y)
+        if abs(y - level) > _POSE_TOLERANCE:
+            return False
+        w = _PLAYER_HALF_WIDTH
+        for a, b in product(range(floor(x - w), ceil(x + w)), range(floor(z - w), ceil(z + w))):
+            block = self.observed_block((a, level - 1, b))
+            state = None if block is None else self._vanilla_state(block.runtime_id)
+            if state is not None and state.name in ("minecraft:water", "minecraft:flowing_water"):
+                return True
+        return False
+
     def _level_walk_clearance(
-        self, start: tuple[float, float, float], end: tuple[float, float, float],
+        self, start: tuple[float, float, float], end: tuple[float, float, float], *, shore=False,
     ) -> bool | None:
         """Prove continuous dry support and clearance for both horizontal collision orders."""
         feet_y = start[1]
         head_y = feet_y + 1.8
         dx, dz = end[0] - start[0], end[2] - start[2]
         diagonal = abs(dx) > _EPSILON and abs(dz) > _EPSILON
+        if shore and diagonal:
+            return False
 
         def horizontal_overlap(axis, low, high):
             a, b = start[axis], end[axis]
@@ -2324,6 +2339,8 @@ class Blocks:
         # Include shapes that extend above or below their owning cell.
         layers = range(floor(feet_y - 0.5 - _POSE_TOLERANCE), ceil(head_y + 0.0625))
         support = []
+        shore_support = []
+        water = []
         blockers = []
         unknown = False
         for x, z in product(columns, rows):
@@ -2345,6 +2362,11 @@ class Blocks:
                     unknown = True
                     continue
                 if state.name in _ORDINARY_FLUID_BLOCKS:
+                    if (shore and state.name == "minecraft:water" and y + 1 <= feet_y + _POSE_TOLERANCE
+                            and _vanilla_state_properties(state.name, block.runtime_id,
+                                                          hashed=self.hashed_runtime_ids) == {"liquid_depth": 0}):
+                        water.append((x, x + 1, z, z + 1))
+                        continue
                     return False
                 boxes = self.observed_block_collision_boxes(cell)
                 if boxes is None and state.unit_cube and not state.unresolved_overhang:
@@ -2365,12 +2387,17 @@ class Blocks:
                     if sweeps_box and abs(top - feet_y) <= _POSE_TOLERANCE:
                         if state.unsafe_support:
                             return False
+                        if shore and (state.name == "minecraft:soul_soil"
+                                      or state.friction != 0.6 and state.name != "minecraft:ice"):
+                            return False
                         if state.name == "minecraft:snow_layer":
                             backing = self._snow_layer_support(cell)
                             if backing is not True:
                                 unknown |= backing is None
                                 continue
                         support.append((enter, leave))
+                        if shore:
+                            shore_support.append((x + x0, x + x1, z + z0, z + z1))
 
         if blockers:
             x, _, z = start
@@ -2386,8 +2413,53 @@ class Blocks:
                 break
             covered = max(covered, leave)
             if covered > 1:
-                return None if unknown else True
+                if unknown:
+                    return None
+                return not shore or self._shore_coverage_increases(start, end, shore_support, water)
         return None if unknown else False
+
+    @staticmethod
+    def _shore_coverage_increases(start, end, support, water) -> bool:
+        # On a cardinal sweep the clipped areas are piecewise linear. Split
+        # where a foot edge crosses a box edge and compare the exact union areas.
+        w = _PLAYER_HALF_WIDTH
+        axis = 0 if abs(end[0] - start[0]) > _EPSILON else 2
+        delta = end[axis] - start[axis]
+        if abs(delta) <= _EPSILON:
+            return True
+        boundaries = {0., 1.}
+        for rect in (*support, *water):
+            for edge in rect[axis:axis + 2]:
+                for center in (edge - w, edge + w):
+                    t = (center - start[axis]) / delta
+                    if 0 < t < 1:
+                        boundaries.add(t)
+
+        def coverage(rectangles, x, z):
+            clipped = []
+            for a, b, c, d in rectangles:
+                left, right, near, far = max(a, x - w), min(b, x + w), max(c, z - w), min(d, z + w)
+                if left < right and near < far:
+                    clipped.append((left, right, near, far))
+            edges = sorted({x for a, b, _, _ in clipped for x in (a, b)})
+            area = 0.
+            for a, b in zip(edges, edges[1:]):
+                end_z = float("-inf")
+                for near, far in sorted((c, d) for left, right, c, d in clipped if left <= a and right >= b):
+                    if far > end_z:
+                        area += (b - a) * (far - max(near, end_z))
+                        end_z = far
+            return area
+
+        previous_support, previous_water = 0., float("inf")
+        for t in sorted(boundaries):
+            x = start[0] + t * (end[0] - start[0])
+            z = start[2] + t * (end[2] - start[2])
+            dry, wet = coverage(support, x, z), coverage(water, x, z)
+            if dry < previous_support - _EPSILON or wet > previous_water + _EPSILON:
+                return False
+            previous_support, previous_water = dry, wet
+        return True
 
     def _level_walk_alignment_offsets(
         self, start: tuple[float, float, float], end: tuple[float, float, float],

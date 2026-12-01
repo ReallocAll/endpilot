@@ -11143,6 +11143,73 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                         self.set_block(cell, self.STONE if cell in solids else self.AIR)
                     self.set_block(cell, self.AIR, layer=1)
 
+    async def test_ordinary_navigation_egresses_partial_source_water_support(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        goal = FootGoal((2, 100, 0))
+        self.prepare_multilevel((4, 103, 4), ((x, 99, 0) for x in range(3)), 5)
+        self.set_block((-1, 99, 0), 0x483B8B2A)
+        self.set_position(-.17, .5, on_ground=True)
+        self.assertEqual(self.bot.plan_navigation(goal, rules=NavigationRules(4, 1)).status, "found")
+        result = await self.bot.navigate(goal, rules=NavigationRules(4, 1), ticks=75)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertTrue(self.stream.sent)
+        self.assertTrue(all(frame.pos.x >= -.17001 for frame in self.stream.sent))
+        self.assertTrue(all(abs(frame.pos.y - 101.62) < .001 for frame in self.stream.sent))
+
+    async def test_dry_egress_rejects_wet_goal_outward_inertia_and_lost_contact(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.prepare_multilevel((4, 103, 4), ((0, 99, 0), (1, 99, 0)), 5)
+        self.set_block((-1, 99, 0), 0x483B8B2A)
+        for case in ("wet goal", "outward inertia", "airborne", "removed support", "blocked body", "unknown layer"):
+            with self.subTest(case=case):
+                self.set_position(-.17, .5, on_ground=case != "airborne")
+                if case == "outward inertia":
+                    tick = await self.movement._send_input(False)
+                    self.correct_position(-.17, 101.62, .5, on_ground=True, tick=tick,
+                                          delta=(-.4, 0., 0.))
+                    self.assertAlmostEqual(self.movement._velocity[0], -.4)
+                elif case == "removed support":
+                    self.set_block((0, 99, 0), self.AIR)
+                elif case == "blocked body":
+                    self.set_block((0, 100, 0), 0x483B8B2A)
+                elif case == "unknown layer":
+                    self.blocks._updates.pop((0, 99, 0, 1))
+                    self.assertIsNone(self.blocks.observed_block((0, 99, 0), layer=1))
+                self.stream.sent.clear()
+                target = (-1, 100, 0) if case == "wet goal" else (1, 100, 0)
+                result = await self.bot.navigate(FootGoal(target), rules=NavigationRules(3, 1), ticks=24)
+                self.assertIn(result.status, ("unknown", "unreachable"))
+                self.assertFalse(any(f.move.x or f.move.y for f in self.stream.sent))
+                self.set_block((0, 99, 0), self.STONE)
+                self.set_block((0, 100, 0), self.AIR)
+                self.set_block((0, 99, 0), self.AIR, layer=1)
+
+    async def test_dry_egress_stops_after_new_server_correction(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.prepare_multilevel((4, 103, 4), ((x, 99, 0) for x in range(4)), 5)
+        self.set_block((-1, 99, 0), 0x483B8B2A)
+        self.set_position(-.17, .5, on_ground=True)
+        receipt = None
+
+        def correct():
+            nonlocal receipt
+            frame = self.stream.sent[-1]
+            if receipt is None and (frame.move.x or frame.move.y):
+                receipt = len(self.stream.sent)
+                self.correct_position(-.22, 101.62, .5, on_ground=True, tick=frame.client_tick)
+
+        self.stream.on_send = correct
+        events = []
+        result = await self.bot.navigate(FootGoal((2, 100, 0)), rules=NavigationRules(4, 1), ticks=60,
+                                         on_event=events.append)
+        self.assertEqual(result.status, "unknown")
+        self.assertTrue(any(event.kind == "invalidated" and event.reason == "position_changed" for event in events))
+        self.assertIsNotNone(receipt)
+        self.assertFalse(any(f.move.x or f.move.y for f in self.stream.sent[receipt:]))
+
     def ascent_route(self, steps=2):
         target = (steps + 1, 100 + steps, 0)
         self.prepare_multilevel(target, ((x, 99 + x, 0) for x in range(steps + 1)), steps + 1)
