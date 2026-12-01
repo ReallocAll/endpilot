@@ -3778,6 +3778,133 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         active = [i for i, frame in enumerate(self.stream.sent) if self.up in frame.input_data]
         self.assertGreater(active[-1] - active[0] + 1, len(active))
 
+    def prepare_ice_cruise(self, columns, *, start=(0, 0), floor=107547877):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.set_position(start[0] + .5, start[1] + .5, on_ground=True)
+        for x in range(-4, 17):
+            for z in range(-4, 13):
+                for y in range(99, 103):
+                    cell = x, y, z
+                    self.set_block(cell, floor if y == 99 and (x, z) in columns else self.AIR)
+                    self.set_block(cell, self.AIR, layer=1)
+
+    async def test_ice_cruise_crosses_intermediate_cells_with_measured_ground_motion(self):
+        self.prepare_ice_cruise({(x, 0) for x in range(15)})
+        goal = FootGoal((13, 100, 0))
+        result = await self.bot.navigate(goal, rules=NavigationRules(15, 0), ticks=120)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        frames = self.stream.sent
+        self.assertAlmostEqual(frames[0].pos_delta.x, .02249064, places=7)
+        self.assertAlmostEqual(frames[1].pos_delta.x - frames[0].pos_delta.x * .8918, .02249064, places=7)
+        for x in range(1, 10):
+            cross = next(frame for frame in frames if frame.pos.x >= x + .5)
+            self.assertGreater(cross.pos_delta.x, .13)
+            self.assertGreater(cross.move.y, .9)
+        self.assertLessEqual(abs(self.movement.state.feet_position[0] - 13.5), .08)
+        self.assertEqual(self.movement.state.velocity, (0., 0., 0.))
+        self.assert_released()
+
+    async def test_ice_cruise_brakes_before_turning_on_a_rotated_narrow_lane(self):
+        lane = {(0, z) for z in range(8)} | {(x, 7) for x in range(-3, 1)}
+        self.prepare_ice_cruise(lane)
+        goal = FootGoal((-3, 100, 7))
+        with self.time_navigation():
+            result = await self.bot.navigate(goal, rules=NavigationRules(14, 0), ticks=160)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        inputs = self.stream.sent
+        entering = next(i for i, frame in enumerate(inputs) if frame.pos_delta.x < -.01)
+        self.assertAlmostEqual(inputs[entering - 1].pos.z, 7.5, delta=.08)
+        self.assertEqual(inputs[entering - 1].pos_delta.z, 0.)
+        self.assertLess(abs(inputs[entering].pos_delta.z), .002)
+        for frame in inputs:
+            cells = _walking_segment_cells(100, frame.pos.x - frame.pos_delta.x, frame.pos.z - frame.pos_delta.z,
+                                            frame.pos_delta.x, frame.pos_delta.z)
+            self.assertTrue(all((cell[0], cell[2]) in lane for cell in cells))
+        self.assertEqual(self.movement.state.velocity, (0., 0., 0.))
+        self.assert_released()
+
+    async def test_ice_cruise_rejects_a_clear_next_frame_when_its_neutral_tail_leaves_the_ice(self):
+        from endpilot.movement import _StraightWalkUnsafe
+
+        lane = {(x, 0) for x in range(11)}
+        self.prepare_ice_cruise(lane)
+        rejected = []
+        send = self.movement._send_input
+
+        def carry_sideways():
+            self.stream.on_send = None
+            packet = self.stream.sent[-1]
+            self.correct_position(packet.pos.x, packet.pos.y, packet.pos.z, on_ground=True,
+                                  tick=packet.client_tick, delta=(0., 0., .12))
+
+        async def observe(*args, **kwargs):
+            validate = kwargs.get("validate_step")
+            if kwargs.get("ice_cruise") and validate is not None and any(kwargs["move_vector"]):
+                def record(origin, proposal):
+                    try:
+                        validate(origin, proposal)
+                    except _StraightWalkUnsafe:
+                        rejected.append((origin, proposal))
+                        raise
+                kwargs["validate_step"] = record
+            return await send(*args, **kwargs)
+
+        self.stream.on_send = carry_sideways
+        with patch.object(self.movement, "_send_input", observe):
+            result = await self.bot.navigate(FootGoal((9, 100, 0)), rules=NavigationRules(12, 0), ticks=100)
+        self.assertEqual(result.status, "unknown")
+        before, next_step = rejected[0]
+        dx, dz = next_step[0] - before[0], next_step[2] - before[2]
+        def covered(dx, dz):
+            return all((x, z) in lane for x, _, z in _walking_segment_cells(100, before[0], before[2], dx, dz))
+        self.assertTrue(covered(dx, dz))
+        self.assertFalse(covered(dx / (1 - .8918), dz / (1 - .8918)))
+        self.assertEqual(len(self.moving_input()), 1)
+        self.assertIsNotNone(self.movement._unconfirmed_ground_release_tick)
+
+    async def test_ice_cruise_releases_when_the_first_direction_send_is_cancelled(self):
+        self.prepare_ice_cruise({(x, 0) for x in range(11)})
+        send = self.stream.send
+        entered = asyncio.Event()
+
+        async def hold_first(frame, *, _before_send=None):
+            await send(frame, _before_send=_before_send)
+            if not entered.is_set():
+                self.assertGreater(frame.move.y, .9)
+                entered.set()
+                await asyncio.Future()
+
+        with patch.object(self.stream, "send", hold_first):
+            task = asyncio.create_task(self.bot.navigate(FootGoal((9, 100, 0)), rules=NavigationRules(12, 0)))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 2)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(len(self.moving_input()), 1)
+        self.assertEqual(len(self.stream.sent), 3)
+        self.assert_released()
+        self.assertFalse(self.movement._action_lock.locked())
+
+    async def test_ice_cruise_does_not_extend_its_motion_model_to_other_slippery_floors(self):
+        points = {(x, 0) for x in range(10)}
+        packed = vanilla_block_state_from_properties("minecraft:packed_ice", {}, hashed=True).runtime_id
+        self.prepare_ice_cruise(points, floor=packed)
+        send = self.movement._send_input
+
+        async def observe(*args, **kwargs):
+            self.assertFalse(kwargs.get("ice_cruise"))
+            return await send(*args, **kwargs)
+
+        with patch.object(self.movement, "_send_input", observe):
+            result = await self.bot.navigate(FootGoal((8, 100, 0)), rules=NavigationRules(10, 0), ticks=130)
+        self.assertEqual(result.status, "reached")
+
     async def test_flat_cruise_rechecks_sprint_eligibility_after_plan_callback(self):
         self.prepare_speed_effect_floor(length=8)
         self.movement._navigation_hunger = lambda: 20

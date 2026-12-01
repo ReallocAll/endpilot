@@ -100,6 +100,10 @@ _HORIZONTAL_STEPS = ((0, 1), (1, 0), (0, -1), (-1, 0))
 _DOOR_PANEL_INSET = _DOOR_PANEL_THICKNESS + _PLAYER_HALF_WIDTH
 _SPRINT_FORWARD_THRESHOLD = 0.8
 _SPRINT_RESET_TIMEOUT = 4 * TICK_PERIOD_NS / 1e9
+# Protocol 2225, vanilla Survival on ordinary dry ice.
+_ICE_RETENTION = 0.8918
+_ICE_ACCELERATION = 0.02249064
+_ICE_REST_SPEED = 0.001 * (1 - _ICE_RETENTION)
 # A due timer and its waiter can need several turns before the next client tick.
 _NAVIGATION_SEARCH_SLICE_NS = TICK_PERIOD_NS // 4
 _PARKOUR_FLIGHT_LIMIT = 14
@@ -764,6 +768,12 @@ def _dry_cruise_stance(blocks, cell):
     return (_dry_cruise_floor(blocks, (x, y - 1, z))
             and blocks._flat_stance(cell, allow_vegetation=(
                 cover is not None and cover.name in ("minecraft:fern", "minecraft:short_grass"))) is True)
+
+
+def _dry_ice_stance(blocks, cell):
+    x, y, z = cell
+    return (blocks._dry_full_support((x, y - 1, z), ("minecraft:ice",)) is True
+            and blocks._flat_stance(cell) is True)
 
 
 def _walking_sweep(y: int, x: float, z: float, dx: float, dz: float) -> Iterator[Cell]:
@@ -2054,7 +2064,7 @@ class Movement:
                           descent_blocks: "Blocks | None" = None, descent_footing: _PredictedDescent | None = None,
                           collision_motion: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
                           ordinary_step: PlayerSimulationState | None = None, hold_position: bool = False,
-                          idle_fall: bool = False, tread_fall: bool = False):
+                          idle_fall: bool = False, tread_fall: bool = False, ice_cruise: bool = False):
         """Submit one predicted frame; only a later server observation proves acceptance."""
         self._require_input()
         sneaking, sprint_key, release_sprint = self._sneaking, self._sprint_key, self._sprint_release_pending
@@ -2178,7 +2188,8 @@ class Movement:
             step = (0.09 if supplied is None else supplied.distance) * scale * (1.3 if sprinting else 1.0)
             if move_vector is not None:
                 grounded = (self._observed_ground is not False or predict_grounded) and jump_floor is None
-                step = _manual_acceleration(self._movement_speed, grounded, sprinting) * scale
+                step = (_ICE_ACCELERATION if ice_cruise and grounded
+                        else _manual_acceleration(self._movement_speed, grounded, sprinting) * scale)
             dx, dz = _horizontal_delta(strafe, direction, y_rad, step, scale)
             if move_vector is not None:
                 dx += self._velocity[0]
@@ -2258,7 +2269,11 @@ class Movement:
             if move_vector is None:
                 next_velocity = (dx, dy, dz)
             else:
-                vx, vz = _horizontal_velocity(dx, dz, grounded)
+                if ice_cruise and grounded:
+                    vx, vz = (v if abs(v) >= _ICE_REST_SPEED else 0.0 for v in
+                              (dx * _ICE_RETENTION, dz * _ICE_RETENTION))
+                else:
+                    vx, vz = _horizontal_velocity(dx, dz, grounded)
                 next_velocity = (vx, dy, vz)
         else:
             if forward or backward or strafe or jump_pressed or supplied is not None or pose_action is not None:
@@ -2954,18 +2969,19 @@ class Movement:
         return self._ground_target_directions(dx, dz, math.radians(self._rotation[1]), sneaking=sneaking) or vector
 
     def _ground_target_directions(
-        self, dx: float, dz: float, yaw: float, *, sneaking: bool | None = None,
+        self, dx: float, dz: float, yaw: float, *, sneaking: bool | None = None, ice_cruise: bool = False,
     ) -> tuple[float, float] | None:
         if sneaking is None:
             sneaking = self._sneaking
         scale = 0.3 if sneaking else 1.0
-        acceleration = self._movement_speed * _GROUND_ACCELERATION * scale
+        acceleration = _ICE_ACCELERATION if ice_cruise else self._movement_speed * _GROUND_ACCELERATION * scale
+        retention = _ICE_RETENTION if ice_cruise else _GROUND_FRICTION
         if acceleration <= 0:
             return None
         # Steer for the total remaining ground travel, including the coasting
         # distance of the velocity carried into this input.
-        ax = (dx * (1 - _GROUND_FRICTION) - self._velocity[0]) / acceleration
-        az = (dz * (1 - _GROUND_FRICTION) - self._velocity[2]) / acceleration
+        ax = (dx * (1 - retention) - self._velocity[0]) / acceleration
+        az = (dz * (1 - retention) - self._velocity[2]) / acceleration
         cap = max(1.0, math.hypot(ax, az))
         return ((ax * math.cos(yaw) + az * math.sin(yaw)) / cap,
                 (-ax * math.sin(yaw) + az * math.cos(yaw)) / cap)
@@ -5002,6 +5018,7 @@ class Movement:
         stair_release_unconfirmed = False
         release_ground_step = None
         release_direct_coast = False
+        release_ice_cruise = False
         ladder_deck = None
         water_runout = None
         water_footing = None
@@ -5336,9 +5353,11 @@ class Movement:
                 return wide
             return (pivot, exit_cell) if flat_turn else None
 
-        def ground_directions(dx, dz):
+        def ground_directions(dx, dz, *, ice=False):
             yaw = math.atan2(-dx, dz)
             self._set_facing(self._rotation[0], math.degrees(yaw))
+            if ice:
+                return self._ground_target_directions(dx, dz, yaw, ice_cruise=True)
             return self._ground_target_directions(dx, dz, yaw)
 
         def check_parkour_ground_step(origin, proposal):
@@ -6254,7 +6273,7 @@ class Movement:
 
         async def release(*, budgeted=False, sneak_changed=False, guard=None, planning=False) -> bool:
             nonlocal remaining, release_input, release_walk_height, release_ground_step, release_direct_coast
-            nonlocal sprint_start, sprint_corridor, ground_contact_pose, ground_contact_position
+            nonlocal sprint_start, sprint_corridor, ground_contact_pose, ground_contact_position, release_ice_cruise
             active_sprint, checked_strip = sprint_start, sprint_corridor
             if active_sprint is not None:
                 self._sprint_key = False
@@ -6307,7 +6326,7 @@ class Movement:
 
             def coasting():
                 return (release_direct_coast and not sneak_changed and neutral is not None
-                        and horizontal_speed() >= _REST_SPEED)
+                        and horizontal_speed() >= (_ICE_REST_SPEED if release_ice_cruise else _REST_SPEED))
 
             finished = False
             try:
@@ -6364,7 +6383,10 @@ class Movement:
                                     check_pressure_step(origin, proposal, acquire=False)
 
                                 coast_check = check_pressure_release
-                            if parkour_ground_cells or (validate is not None
+                            if release_ice_cruise:
+                                await self._send_input(False, move_vector=neutral, ice_cruise=True,
+                                                       validate_step=coast_check)
+                            elif parkour_ground_cells or (validate is not None
                                     and water_has_footing(self._foot_cell(self._input_position)[1])):
                                 await self._send_input(False, move_vector=neutral, walk_height=release_walk_height,
                                                        predict_grounded=True, validate_step=coast_check)
@@ -6417,9 +6439,10 @@ class Movement:
                     if unsettled_walkoff is not None and unsettled_walkoff[1:] == (generation, self._teleport_pending):
                         # The transport could have accepted the direction before local velocity was committed.
                         require_ground_release_since(unsettled_walkoff[0])
-                    elif checked_ground and horizontal_speed() >= _REST_SPEED:
+                    elif checked_ground and horizontal_speed() >= (_ICE_REST_SPEED if release_ice_cruise else _REST_SPEED):
                         # An interrupted release leaves idle input in charge before coasting was settled.
                         self._unconfirmed_ground_release_tick = release_tick
+                release_ice_cruise = False
 
         async def brake_sprint():
             if remaining <= 0 or not await release(budgeted=True):
@@ -6438,32 +6461,40 @@ class Movement:
             aimed_cell = cell
             route = None
 
-        def direct_grounded(level):
+        def direct_grounded(level, *, ice=False):
+            if ice and (blocks._protocol != 2225 or self._observed_ground is not True
+                        or self._position_sequence == self._external_motion_position_sequence
+                        or self._unconfirmed_ground_release_tick is not None
+                        or self._predicted_descent is not None
+                        or not all(map(math.isfinite, self._velocity))):
+                return False
             return (self._teleport_pending is None and self._pending_landing is None
                     and self._jump_floor_y is None and self._fall_velocity is None
                     and self._observed_ground is not False
                     and self._at_standing_height(level, tolerance=.001) and cruise_has_footing(level)
                     and self._standard_ground_motion(blocks))
 
-        def direct_clear(level, x, z, dx, dz, checked, *, in_bounds=None):
+        def direct_clear(level, x, z, dx, dz, checked, *, in_bounds=None, ice=False):
             in_bounds = graph.in_bounds if in_bounds is None else in_bounds
+            stance = partial(_dry_ice_stance, blocks) if ice else dry_cruise_stance
             for cell in _walking_segment_cells(level, x, z, dx, dz):
                 if not in_bounds(cell):
                     return False
                 if cell not in checked:
-                    if not dry_cruise_stance(cell):
+                    if not stance(cell):
                         return False
                     checked.add(cell)
             return True
 
-        def check_direct_step(origin, proposal, level, checked=None, *, in_bounds=None):
-            if proposal[1] != origin[1] or not direct_grounded(level):
+        def check_direct_step(origin, proposal, level, checked=None, *, in_bounds=None, ice=False):
+            if proposal[1] != origin[1] or not direct_grounded(level, ice=ice):
                 raise _StraightWalkUnsafe
             checked = set() if checked is None else checked
             x, _, z = origin
             dx, dz = proposal[0] - x, proposal[2] - z
-            drag_loss = 1 - _GROUND_FRICTION
-            clear = partial(direct_clear, level, checked=checked, in_bounds=in_bounds)
+            retention = _ICE_RETENTION if ice else _GROUND_FRICTION
+            drag_loss = 1 - retention
+            clear = partial(direct_clear, level, checked=checked, in_bounds=in_bounds, ice=ice)
             if not clear(x, z, dx / drag_loss, dz / drag_loss):
                 raise _StraightWalkUnsafe
             # Bedrock can resolve either horizontal axis first, including while coasting.
@@ -6477,7 +6508,24 @@ class Movement:
                 if tail:
                     break
                 x, z = x + dx, z + dz
-                dx, dz = dx * _GROUND_FRICTION, dz * _GROUND_FRICTION
+                dx, dz = dx * retention, dz * retention
+
+        def ice_straight_leg(anchor, cells):
+            nodes = iter(cells)
+            first = next(nodes, None)
+            if first == anchor:
+                first = next(nodes, None)
+            if first is None:
+                return None
+            dx, dy, dz = (b - a for a, b in zip(anchor, first, strict=True))
+            if dy or abs(dx) + abs(dz) != 1 or not _dry_ice_stance(blocks, first):
+                return None
+            last = first
+            for cell in nodes:
+                if cell != (last[0] + dx, last[1], last[2] + dz) or not _dry_ice_stance(blocks, cell):
+                    break
+                last = cell
+            return last if last != first else None
 
         def direct_route(nodes):
             return (len(nodes) > 1 and all(a[1] == b[1] and abs(a[0] - b[0]) + abs(a[2] - b[2]) == 1
@@ -6558,10 +6606,10 @@ class Movement:
             return (not 0 <= along <= dx * dx + dz * dz
                     or abs(sx * dz - sz * dx) > 1e-6 * math.hypot(dx, dz))
 
-        async def walk_direct(cell, *, across_windows=False, ascent_landing=None, local_crossing=None):
+        async def walk_direct(cell, *, across_windows=False, ascent_landing=None, local_crossing=None, ice=False):
             nonlocal remaining, submitted, release_input, release_ground_step, release_walk_height
             nonlocal walk_slot_ns, walk_completed_ns, direct_walk_failed
-            nonlocal active_plan, pending_error
+            nonlocal active_plan, pending_error, release_ice_cruise, unsettled_walkoff
             nonlocal anchor, route, rolling, corner_corridor, last_cruise_corridor, recenter_corridor
             level = cell[1]
             target = cell[0] + .5, cell[2] + .5
@@ -6573,7 +6621,8 @@ class Movement:
                 return graph.in_bounds(cell) or (next_window is not None and next_window.in_bounds(cell))
 
             bounds = within_verified_windows if across_windows or local_crossing is not None else None
-            coast_guard = partial(check_direct_step, level=level, in_bounds=bounds)
+            coast_guard = partial(check_direct_step, level=level, in_bounds=bounds, ice=ice)
+            inputs = dict(ice_cruise=True, on_transport_send=mark_walkoff_submission) if ice else {}
             sent = False
             reason = "edge_unavailable"
             verified_line = verified_revision = verified_pose = None
@@ -6583,10 +6632,10 @@ class Movement:
                 position = self._input_position
                 if position is None:
                     return abandon("unknown", "position_changed")
-                if not direct_grounded(level):
+                if not direct_grounded(level, ice=ice):
                     break
                 x, _, z = position
-                if (not sent and ascent_edge is None and not across_windows and local_crossing is None
+                if (not ice and not sent and ascent_edge is None and not across_windows and local_crossing is None
                         and min(abs(target[0] - x), abs(target[1] - z)) <= 1e-8):
                     return False
                 if ascent_edge is not None and self._foot_cell(position) not in ascent_edge:
@@ -6597,17 +6646,26 @@ class Movement:
                     if ascent_edge is not None:
                         if graph.edge(*ascent_edge) is not True:
                             break
-                    elif local_crossing is None:
+                    elif local_crossing is None and not ice:
                         current_goal = self._navigation_goal(blocks, goal, instances, visibility_budget=visibility_budget)
                         if graph.check_goal(current_goal, cell)[0] is not True:
                             reason = "goal_unmatched"
                             break
-                if reached_cell(cell, x, z):
+                close_to_target = (math.hypot(target[0] - x, target[1] - z) <= .08
+                                   if ice else at_center(cell, x, z))
+                arrived = close_to_target and horizontal_speed() == 0.0 if ice else reached_cell(cell, x, z)
+                if arrived:
                     if ascent_edge is not None:
                         return True
                     if await finish_walk_segment():
                         continue
-                    await release_at_arrival(cell)
+                    if ice:
+                        if remaining < 2 or not await release(budgeted=True):
+                            return outcome("budget")
+                        release_input = False
+                        release_ground_step = None
+                    else:
+                        await release_at_arrival(cell)
                     return True
                 if remaining <= 0:
                     return outcome("budget")
@@ -6624,40 +6682,47 @@ class Movement:
                 if (revision != verified_revision or pose != verified_pose
                         or outside_direct_line(verified_line, x, z)):
                     if not (direct_handoff_clear(level, (x, z), target, handoff, next_window) if handoff
-                            else direct_clear(level, x, z, dx, dz, checked)):
+                            else direct_clear(level, x, z, dx, dz, checked, ice=ice)):
                         break
                     verified_revision, verified_pose = revision, pose
                     verified_line = x, z, dx, dz
                 previous_rotation = self._rotation
-                if (isinstance(goal, FootGoal) and cell == goal.position and local_crossing is None
-                        and ascent_edge is None and handoff is None and self._observed_ground is True
-                        and self._foot_cell(self._input_position) == cell and at_center(cell, x, z)):
+                if ((ice or isinstance(goal, FootGoal) and cell == goal.position and local_crossing is None
+                     and ascent_edge is None and handoff is None and self._observed_ground is True)
+                        and self._foot_cell(self._input_position) == cell and close_to_target):
                     # Keep the packet's facing fixed while countering the remaining motion.
                     self._set_facing(*previous_rotation)
-                    directions = self._ground_target_directions(0., 0., math.radians(previous_rotation[1]))
+                    yaw = math.radians(previous_rotation[1])
+                    if ice:
+                        directions = self._ground_target_directions(0., 0., yaw, ice_cruise=True)
+                    else:
+                        directions = self._ground_target_directions(0., 0., yaw)
                 else:
-                    directions = ground_directions(dx, dz)
+                    directions = ground_directions(dx, dz, ice=ice)
                 if directions is None:
                     self._rotation = previous_rotation
                     break
                 def validate(origin, proposal):
-                    nonlocal release_input, release_ground_step, release_walk_height, release_direct_coast
+                    nonlocal release_input, release_ground_step, release_walk_height, release_direct_coast, release_ice_cruise
                     if ascent_edge is not None and self._foot_cell(proposal) not in ascent_edge:
                         raise _StraightWalkUnsafe
                     if handoff and not graph.in_bounds(self._foot_cell(proposal)):
                         crossing = _direct_window_exit(graph, level, origin[::2], proposal[::2])
                         if crossing is None or crossing[:2] != (handoff.stance, handoff.next_cell):
                             raise _StraightWalkUnsafe
-                    check_direct_step(origin, proposal, level, checked, in_bounds=bounds)
+                    check_direct_step(origin, proposal, level, checked, in_bounds=bounds, ice=ice)
                     # A cancellation can interrupt transport after the frame has been sent.
                     release_input = True
                     release_walk_height = None
                     release_ground_step = coast_guard
                     release_direct_coast = ascent_edge is None
+                    release_ice_cruise = ice
 
                 slot = perf_counter_ns() if walk_slot_ns is None else walk_slot_ns
                 try:
-                    slot = await send_ground_frame(directions, {}, validate, slot)
+                    slot = await send_ground_frame(directions, inputs, validate, slot)
+                    if ice:
+                        unsettled_walkoff = None
                 except _StraightWalkUnsafe:
                     self._rotation = previous_rotation
                     break
@@ -11679,6 +11744,40 @@ class Movement:
                                         if route is not None:
                                             route.popleft()
                                         continue
+
+                        if (ordinary_land and use_ground_velocity and not direct_walk_failed
+                                and not terrain_prefix and active_plan is not None and not active_plan.edits
+                                and not active_plan.passages and not passage_pause and not proof_handoffs
+                                and follow_wake is None and near_anchor is None and not current_goal.moving_anchors()
+                                and self._velocity == (0., 0., 0.) and direct_grounded(anchor[1], ice=True)
+                                and _dry_ice_stance(blocks, anchor)):
+                            leg = ice_straight_leg(anchor, route)
+                            if leg is not None:
+                                # A fully observed ice field can also use the existing direct shortcut.
+                                destination = route[-1]
+                                if (destination != leg and active_plan.status == "found"
+                                        and isinstance(current_goal.goal, FootGoal)
+                                        and destination == current_goal.goal.position
+                                        and all(node[1] == anchor[1] and _dry_ice_stance(blocks, node) for node in route)):
+                                    advanced = await walk_direct(destination, ice=True)
+                                    if advanced:
+                                        leg = destination
+                                else:
+                                    advanced = False
+                                if not advanced:
+                                    advanced = await walk_direct(leg, ice=True)
+                                if isinstance(advanced, NavigationResult):
+                                    return advanced
+                                if advanced:
+                                    if route is not None:
+                                        while route[0] != leg:
+                                            route.popleft()
+                                        anchor = leg
+                                        rolling = False
+                                        corner_corridor = last_cruise_corridor = recenter_corridor = None
+                                        if len(route) > 1:
+                                            route.popleft()
+                                    continue
 
                         extra = None if parkour_ground_cells else cruise_target(anchor, route)
                         corner = None
