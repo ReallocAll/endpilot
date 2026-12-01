@@ -1,4 +1,4 @@
-"""Observed support and clearance for walking over stair treads."""
+"""Observed support and clearance for walking over partial-height surfaces."""
 
 from functools import cache
 from itertools import product
@@ -24,6 +24,10 @@ def tread_kind(blocks, cell):
             return "stair"
         if state is not None and state.name.endswith("_slab") and not state.unit_cube:
             return "slab"
+        if state is not None and state.name == "minecraft:snow_layer" and state.collision_boxes:
+            top = position[1] + max(box[4] for box in state.collision_boxes)
+            if round(top) == y:
+                return "snow"
     return None
 
 
@@ -38,6 +42,16 @@ def _tread_shapes(blocks):
         boxes = blocks.observed_block_collision_boxes(cell)
         if boxes is None:
             return None
+        if boxes and state is not None and state.name == "minecraft:snow_layer":
+            # A layer can still be visible while the update removing its foundation arrives.
+            x, y, z = cell
+            below = x, y - 1, z
+            support = blocks._stance_support(below)
+            dry = blocks._stance_air(blocks.observed_block(below, layer=1))
+            if support is False or dry is False:
+                return False
+            if support is None or dry is None:
+                return None
         world = tuple(tuple(bound + cell[i % 3] for i, bound in enumerate(box)) for box in boxes)
         return (*world, None) if overlay is None else world
 

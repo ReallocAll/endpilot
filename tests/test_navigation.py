@@ -1660,6 +1660,86 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.stream.sent, [])
                 self.set_block(cell, ids[restore], layer=layer)
 
+    async def test_snow_layer_uses_the_observed_supported_tread_height(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        ids = self.prepare_vegetation_corridor(hashed=True)
+        cell, floor = (1, 100, 0), (1, 99, 0)
+        rules = NavigationRules(2, 0)
+        goal = FootGoal(cell)
+        for x in range(3):
+            for layer in (0, 1):
+                self.set_block((x, 102, 0), ids["air"], layer=layer)
+        for depth in (1, 2, 0):
+            with self.subTest(depth=depth):
+                snow = vanilla_block_state_from_properties(
+                    "minecraft:snow_layer", {"height": depth, "covered_bit": 0}, hashed=True,
+                ).runtime_id
+                self.set_block(cell, snow)
+                self.set_position(.5, .5, on_ground=True)
+                self.stream.sent.clear()
+                plan = self.bot.plan_navigation(goal, rules=rules)
+                self.assertEqual((plan.status, plan.nodes), ("found", ((0, 100, 0), cell)))
+                with self.time_navigation():
+                    result = await self.bot.navigate(goal, rules=rules)
+                boxes = self.bot.observed_block_collision_boxes(cell)
+                top = cell[1] + max((box[4] for box in boxes), default=0)
+                self.assertEqual((result.status, result.stand_position), ("reached", cell))
+                self.assertAlmostEqual(self.bot.movement_state.feet_position[1], top, places=4)
+                self.assertTrue(self.moving_input())
+                self.assertFalse(self.jump_input())
+                self.assert_released()
+
+        self.set_block(cell, vanilla_block_state_from_properties(
+            "minecraft:snow_layer", {"height": 2, "covered_bit": 0}, hashed=True,
+        ).runtime_id)
+        for blocked, layer, state, expected in (
+            (floor, 0, "air", "unreachable"),
+            (floor, 1, "unknown", "unknown"),
+            (cell, 1, "unknown", "unknown"),
+            ((1, 102, 0), 0, "stone", "unreachable"),
+        ):
+            with self.subTest(blocked=blocked, layer=layer, state=state):
+                before = self.bot.observed_block(blocked, layer=layer).runtime_id
+                self.set_block(blocked, ids[state], layer=layer)
+                self.set_position(.5, .5, on_ground=True)
+                self.stream.sent.clear()
+                with self.time_navigation():
+                    result = await self.bot.navigate(goal, rules=rules)
+                self.assertEqual((result.status, result.frames), (expected, 0))
+                self.assertFalse(self.moving_input())
+                self.set_block(blocked, before, layer=layer)
+
+    async def test_snow_layer_rechecks_its_support_after_the_last_direction_input(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        ids = self.prepare_vegetation_corridor(hashed=True)
+        cell, floor = (1, 100, 0), (1, 99, 0)
+        self.set_block(cell, vanilla_block_state_from_properties(
+            "minecraft:snow_layer", {"height": 1, "covered_bit": 0}, hashed=True,
+        ).runtime_id)
+        self.set_position(.5, .5, on_ground=True)
+        cutoff = None
+
+        def remove_support():
+            nonlocal cutoff
+            frame = self.stream.sent[-1]
+            if frame.pos.y > 101.70 and frame.pos.x >= 1.3 and cutoff is None:
+                cutoff = len(self.stream.sent)
+                self.set_block(floor, ids["air"])
+
+        self.stream.on_send = remove_support
+        try:
+            with self.time_navigation():
+                result = await self.bot.navigate(FootGoal(cell), rules=NavigationRules(2, 0))
+        finally:
+            self.stream.on_send = None
+        self.assertIsNotNone(cutoff)
+        self.assertIn(result.status, ("unknown", "unreachable"))
+        self.assertIsNone(result.stand_position)
+        self.assertFalse(any(frame.move.x or frame.move.y for frame in self.stream.sent[cutoff:]))
+        self.assert_released()
+
     async def test_equivalent_foot_goals_keep_supported_standing_surfaces(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
