@@ -418,6 +418,32 @@ def _ordinary_coast(state, floor):
     return False
 
 
+def _axial_drop_coast(state, source, landing, *, upper_only=False):
+    coast = _ordinary_coast(state, source[1] if upper_only else landing[1])
+    if not isinstance(coast, tuple):
+        return coast
+    # The footprint may straddle the upper lip or the reserved lower runout.
+    runout = source if upper_only else (2 * landing[0] - source[0], landing[1], 2 * landing[2] - source[2])
+    for frame in (state, *(frame for _, frame in coast)):
+        if upper_only and (not frame.on_ground or abs(frame.feet_position[1] - source[1]) > _POSE_TOLERANCE):
+            return False
+        body = frame._terrain.body(frame.feet_position)
+        if any(body[axis] < min(source[axis], runout[axis]) - _POSE_TOLERANCE
+               or body[axis + 3] > max(source[axis], runout[axis]) + 1 + _POSE_TOLERANCE
+               for axis in (0, 2)):
+            return False
+    end = coast[-1][1] if coast else state
+    _, y, _ = end.feet_position
+    body = end._terrain.body(end.feet_position)
+    on_upper = abs(y - source[1]) <= _POSE_TOLERANCE and all(
+        body[axis] < source[axis] + 1 and body[axis + 3] > source[axis] for axis in (0, 2)
+    )
+    on_lower = abs(y - landing[1]) <= _POSE_TOLERANCE and _ordinary_pose_cell(end) == landing
+    if not (on_upper or on_lower):
+        return False
+    return coast
+
+
 def _ordinary_launch_pose(blocks, source, start) -> PlayerSimulationState | Literal[False] | None:
     if callable(start):
         start = start()
@@ -437,7 +463,9 @@ def _ordinary_launch_pose(blocks, source, start) -> PlayerSimulationState | Lite
     return replace(state, velocity=(velocity[0], 0.0, velocity[1]))
 
 
-def _ordinary_step_edge(blocks, destination, kind, state: PlayerSimulationState) -> _OrdinaryEdge | Literal[False] | None:
+def _ordinary_step_edge(
+    blocks, destination, kind, state: PlayerSimulationState, *, axial_source=None,
+) -> _OrdinaryEdge | Literal[False] | None:
     feet = state.feet_position
     x, y, z = destination
     height = y - 1 / 16 if blocks._dry_grass_path_stance(destination) is True else y
@@ -456,10 +484,16 @@ def _ordinary_step_edge(blocks, destination, kind, state: PlayerSimulationState)
         return False
     if kind == "drop" and not .5 < state.feet_position[1] - height <= 1.0625:
         return False
+    if axial_source is not None:
+        coast = _axial_drop_coast(state, axial_source, destination)
+        if not isinstance(coast, tuple):
+            return coast
     unknown = False
     patterns = ((1, 1.), (0, 1.), (2, 1.), (3, 1.)) if kind == "jump" else ((0, 1.), (0, .65), (0, .4))
-    for ox, oz in ((0., 0.), (-.18, 0.), (.18, 0.), (0., -.18), (0., .18)):
-        dx, dz = center[0] + ox - feet[0], center[2] + oz - feet[2]
+    offsets = ((0., 0.),) if axial_source is not None else ((0., 0.), (-.18, 0.), (.18, 0.), (0., -.18), (0., .18))
+    for ox, oz in offsets:
+        dx, dz = (center[0] + ox - feet[0], center[2] + oz - feet[2]) if axial_source is None else (
+            destination[0] - axial_source[0], destination[2] - axial_source[2])
         yaw = math.degrees(math.atan2(-dx, dz))
         for approach, strength in patterns:
             current = state
@@ -475,11 +509,16 @@ def _ordinary_step_edge(blocks, destination, kind, state: PlayerSimulationState)
                     break
                 if proposed is False or proposed.feet_position[1] < floor - _POSE_TOLERANCE:
                     break
+                if axial_source is not None and (
+                    not proposed.on_ground or abs(proposed.feet_position[1] - axial_source[1]) > _POSE_TOLERANCE
+                ):
+                    break
                 if kind == "jump" and not launched and not jump and not proposed.on_ground:
                     break
                 if jump and proposed.feet_position[1] <= current.feet_position[1]:
                     break
-                coast = _ordinary_coast(proposed, floor)
+                coast = (_ordinary_coast(proposed, floor) if axial_source is None
+                         else _axial_drop_coast(proposed, axial_source, destination))
                 if coast is None:
                     unknown = True
                     break

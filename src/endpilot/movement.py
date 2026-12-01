@@ -45,7 +45,7 @@ from .simulation import (
     PlayerSimulationControls, PlayerSimulationState, _AIR_FRICTION, _CAPTURE_HEIGHT, _GROUND_ACCELERATION,
     _GROUND_FRICTION, _JUMP_GRAVITY, _JUMP_VERTICAL_DRAG,
     _JUMP_BOOST_PER_LEVEL, _JUMP_TAKEOFF_SPEED, _PLAYER_HALF_WIDTH, _POSE_TOLERANCE, _REST_SPEED,
-    _OrdinaryEdge, _capture_pose, _capture_simulation_pose, _capture_terrain, _clip_ladder_step, _collision_pose,
+    _OrdinaryEdge, _axial_drop_coast, _capture_pose, _capture_simulation_pose, _capture_terrain, _clip_ladder_step, _collision_pose,
     _feet_support, _horizontal_delta, _horizontal_velocity, _jump_step, _manual_acceleration, _ordinary_coast,
     _ordinary_launch_pose, _ordinary_step_edge,
     _simulate_dry_step, simulate_player_step,
@@ -8667,6 +8667,50 @@ class Movement:
                       and blocks._short_descent(source, landing, buffer) is True)
             short |= direct_stop or path_landing
             dx, dz = landing[0] - source[0], landing[2] - source[2]
+            if ordinary_land and not short and source[1] - landing[1] == 1 and abs(dx) + abs(dz) == 1:
+                if (not self._standard_ground_motion(blocks) or self._ordinary_prediction_pose() is None
+                        or self._position_sequence == self._external_motion_position_sequence
+                        or self._unconfirmed_ground_release_tick is not None
+                        or not graph.in_bounds(buffer) or graph.edge(source, landing, allow_ordinary=False) is not True):
+                    return abandon("unknown", "edge_unavailable")
+                launch = _ordinary_launch_pose(blocks, source, ordinary_departure)
+                if not isinstance(launch, PlayerSimulationState):
+                    return abandon("unknown", "edge_unavailable")
+                edge = _ordinary_step_edge(blocks, landing, "drop", launch, axial_source=source)
+                if not isinstance(edge, _OrdinaryEdge):
+                    # The ordinary cell-arrival tolerance can leave too much offset for a drop.
+                    # Center using one checked input and its full neutral stop on the upper cell.
+                    cx, _, cz = launch.feet_position
+                    align_x, align_z = source[0] + .5 - cx, source[2] + .5 - cz
+                    if (math.hypot(align_x, align_z) <= .01
+                            or not isinstance(_axial_drop_coast(launch, source, landing, upper_only=True), tuple)):
+                        return abandon("unknown", "edge_unavailable")
+                    yaw = math.atan2(-align_x, align_z)
+                    directions = self._ground_target_directions(align_x, align_z, yaw)
+                    if directions is None:
+                        return abandon("unknown", "edge_unavailable")
+                    strafe, forward = directions
+                    control = PlayerSimulationControls(strafe=strafe, forward=forward, yaw=math.degrees(yaw))
+                    step = _simulate_dry_step(launch, control)
+                    if not isinstance(step, PlayerSimulationState):
+                        return abandon("unknown", "edge_unavailable")
+                    coast = _axial_drop_coast(step, source, landing, upper_only=True)
+                    if not isinstance(coast, tuple):
+                        return abandon("unknown", "edge_unavailable")
+                    end = coast[-1][1] if coast else step
+                    if math.hypot(end.feet_position[0] - source[0] - .5, end.feet_position[2] - source[2] - .5) > .01:
+                        return abandon("unknown", "edge_unavailable")
+                    frames = ((control, step),) + (coast or ((PlayerSimulationControls(), end),))
+                    alignment = _OrdinaryEdge("walk", frames, stop_frames=len(frames))
+                    if (result := await cross_ordinary(alignment, landing, axial_source=source)) is not None:
+                        return result
+                    launch = _ordinary_launch_pose(blocks, source, ordinary_departure)
+                    if not isinstance(launch, PlayerSimulationState):
+                        return abandon("unknown", "edge_unavailable")
+                    edge = _ordinary_step_edge(blocks, landing, "drop", launch, axial_source=source)
+                    if not isinstance(edge, _OrdinaryEdge):
+                        return abandon("unknown", "edge_unavailable")
+                return await cross_ordinary(edge, landing, axial_source=source)
             yaw = math.atan2(-dx, dz)
             lip = 0.5 + _PLAYER_HALF_WIDTH
             clearance = 0.5 - _PLAYER_HALF_WIDTH
@@ -12100,7 +12144,7 @@ class Movement:
                     silent_settled_frames += 1
                 await asyncio.sleep(0.05)
 
-        async def cross_ordinary(edge, landing):
+        async def cross_ordinary(edge, landing, *, axial_source=None):
             nonlocal accepted_level, remaining, submitted, release_input, use_ground_velocity
             nonlocal release_ground_step, release_walk_height
             contact = self._idle_contact_at(blocks)
@@ -12113,7 +12157,9 @@ class Movement:
             landing_pose = self._ordinary_prediction_pose() if from_descent else None
             landing_report = self._server_grounding if from_descent else None
             landing_terrain = blocks._new_navigation_terrain_reads() if from_descent else None
-            witnessed = contact is not None or from_descent
+            axial_pose = self._ordinary_prediction_pose() if axial_source is not None else None
+            aligning = axial_source is not None and edge.kind == "walk"
+            witnessed = contact is not None or from_descent or axial_source is not None
             clipped_to_floor = False
             predicted = None
             submitted_position = None
@@ -12121,6 +12167,7 @@ class Movement:
             observed_sequence = self._position_sequence
             sent = indeterminate = completed = False
             neutral_sent = uncertain_jump = False
+            axial_landing = None
             floor = min(self._input_position[1] - 1.62, edge.frames[-1][1].feet_position[1])
             # Keep the takeoff and landing floors in bounds when refreshing at the apex.
             terrain_origin = edge.frames[0][1]._terrain.origin
@@ -12137,6 +12184,10 @@ class Movement:
 
             def prediction_pose_current():
                 # The launch contact is no longer underfoot in the air. Its pose still owns the prediction.
+                if axial_source is not None:
+                    if (self._ordinary_prediction_pose() != axial_pose
+                            or self._position_sequence == self._external_motion_position_sequence):
+                        return False
                 if from_descent:
                     return self._ordinary_prediction_pose() == landing_pose
                 return contact is None or self._ordinary_prediction_pose() == contact.pose
@@ -12165,6 +12216,31 @@ class Movement:
                         and math.dist(actual.feet_position, expected.feet_position) <= _POSE_TOLERANCE
                         and math.dist(actual.velocity, expected.velocity) <= _POSE_TOLERANCE)
 
+            def coast_from(state):
+                return (_ordinary_coast(state, floor) if axial_source is None
+                        else _axial_drop_coast(state, axial_source, landing, upper_only=aligning))
+
+            def approach_current(control):
+                return (axial_source is None or not (control.forward or control.strafe)
+                        or (blocks._descent_landing(_runout(axial_source, landing), runout=True) is True
+                            and graph.edge(axial_source, landing, allow_ordinary=False, check_descent_source=False) is True))
+
+            def record_axial_contact(current):
+                if (axial_landing is None or not neutral_sent or not isinstance(current, PlayerSimulationState)
+                        or not current.on_ground or current.velocity != (0., 0., 0.)
+                        or self._input_position is not submitted_position or not prediction_pose_current()):
+                    return
+                tick, report = axial_landing
+                if report is None or report[1] or self._server_grounding is not report:
+                    return
+                runout = _runout(axial_source, landing)
+                target = (tick, landing[1], frozenset((landing[::2], runout[::2])))
+                receipt = _PredictedDescent(target, axial_source[::2], blocks, dimension, axial_pose,
+                                            correction=report, position=submitted_position)
+                if receipt.landed and receipt.supports(submitted_position):
+                    self._predicted_descent = receipt
+                    self._fall_velocity = None
+
             def proves_contact_hop(start, frames):
                 if (not self._idle_contact_current(contact)
                         or self._input_position is not (contact.position if predicted is None else submitted_position)
@@ -12184,12 +12260,12 @@ class Movement:
                 if not matches(before, current):
                     return False
                 step = _simulate_dry_step(current, control)
-                return matches(expected, step) and isinstance(_ordinary_coast(step, floor), tuple)
+                return matches(expected, step) and isinstance(coast_from(step), tuple)
 
             async def submit(control, state, *, releasing=False, before=None, launch_frames=()):
                 nonlocal remaining, submitted, release_input, predicted, correction, observed_sequence
                 nonlocal sent, indeterminate, neutral_sent, uncertain_jump, use_ground_velocity, submitted_position
-                nonlocal release_ground_step, release_walk_height, clipped_to_floor
+                nonlocal release_ground_step, release_walk_height, clipped_to_floor, axial_landing
                 if control.yaw is not None:
                     self._set_facing(0., control.yaw)
                 tick = self._tick
@@ -12203,11 +12279,13 @@ class Movement:
                     nonlocal transport_tick, revision
                     if (not pose_current() or not prediction_pose_current() or observed_since_prediction()
                             or not self._standard_ground_motion(blocks)
+                            or axial_source is not None and (control.forward or control.strafe)
+                            and (self._stop_requested or expired())
                             or launch_frames and (self._stop_requested or expired()
                                                   or not self._idle_contact_current(contact))):
                         raise _StraightWalkUnsafe
                     if revision != blocks._navigation_revision:
-                        if (not recheck_ordinary_frame(before, control, state)
+                        if (not approach_current(control) or not recheck_ordinary_frame(before, control, state)
                                 or launch_frames and not proves_contact_hop(current_pose(), launch_frames)):
                             raise _StraightWalkUnsafe
                         revision = blocks._navigation_revision
@@ -12245,9 +12323,12 @@ class Movement:
                     return False
                 predicted = state
                 submitted_position = self._input_position
-                if (from_descent and transport_tick is not None and not observed_since_prediction()
+                if ((from_descent or axial_source is not None)
+                        and transport_tick is not None and not observed_since_prediction()
                         and not before.on_ground and state.on_ground and state.feet_position[1] < before.feet_position[1]):
                     clipped_to_floor = True
+                    if axial_source is not None:
+                        axial_landing = tick, self._server_grounding
                 return True
 
             async def settle():
@@ -12256,7 +12337,7 @@ class Movement:
                     current = current_pose()
                     if not isinstance(current, PlayerSimulationState):
                         break
-                    coast = _ordinary_coast(current, floor)
+                    coast = coast_from(current)
                     if not isinstance(coast, tuple):
                         break
                     if not coast:
@@ -12295,7 +12376,8 @@ class Movement:
                         result = "position_changed"
                         break
                     step = _simulate_dry_step(current, controls)
-                    if not matches(expected, step) or not isinstance(_ordinary_coast(step, floor), tuple):
+                    if (not approach_current(controls) or not matches(expected, step)
+                            or not isinstance(coast_from(step), tuple)):
                         break
                     launch_frames = ()
                     if contact is not None and (predicted is None or controls.jump):
@@ -12310,7 +12392,7 @@ class Movement:
                     if (matches(predicted, current) and (contact is None or (current.on_ground
                             and max(map(abs, current.velocity)) < _REST_SPEED
                             and blocks._level_walk_clearance(current.feet_position, current.feet_position) is True))):
-                        accepted_level = landing[1]
+                        accepted_level = axial_source[1] if aligning else landing[1]
                         completed = True
                         if contact is not None and self._input_position is submitted_position:
                             self._transfer_idle_contact(contact, submitted_position)
@@ -12335,6 +12417,8 @@ class Movement:
                         if not unwinding:
                             raise
             if completed:
+                if axial_source is not None and interrupted() is None:
+                    record_axial_contact(current_pose())
                 return None
             if sent and not settled:
                 if isinstance(result, NavigationResult):
@@ -12342,6 +12426,8 @@ class Movement:
                 invalidate("input_release_unconfirmed")
                 return outcome("unknown", reason="input_release_unconfirmed")
             if sent and pose_current():
+                if axial_source is not None and interrupted() is None:
+                    record_axial_contact(current_pose())
                 accepted_level = self._foot_cell(self._input_position)[1]
             return result
 
