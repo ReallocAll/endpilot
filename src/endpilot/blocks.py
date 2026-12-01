@@ -2186,7 +2186,9 @@ class Blocks:
                     return True
         return None if unknown else False
 
-    def _stance_clearance(self, position: tuple[int, int, int], *, allow_vegetation: bool = False) -> bool | None:
+    def _stance_clearance(
+        self, position: tuple[int, int, int], *, allow_vegetation: bool = False, headroom: bool = False,
+    ) -> bool | None:
         block = self.observed_block(position)
         body = None if block is None else block.is_air
         if body is False:
@@ -2195,6 +2197,10 @@ class Blocks:
                 body = None
             elif state.name == "minecraft:snow_layer":
                 body = state.collision_boxes == ()
+            elif (headroom and not self._custom_blocks
+                  and (state.collision_boxes == () or state.dry_collision_boxes == ())):
+                shapes = self._static_traversal_shapes(position)
+                body = shapes if shapes is None or shapes is False else not shapes[1]
             elif allow_vegetation:
                 body = state.name in (
                     "minecraft:dandelion", "minecraft:fern", "minecraft:short_grass", "minecraft:wildflowers",
@@ -2714,8 +2720,9 @@ class Blocks:
             return False
 
         known = support is True
-        for cell, vegetation in ((position, allow_vegetation), ((x, y + 1, z), False)):
-            clear = self._stance_clearance(cell, allow_vegetation=vegetation)
+        for height in (0, 1):
+            clear = self._stance_clearance((x, y + height, z), allow_vegetation=not height and allow_vegetation,
+                                           headroom=height == 1)
             if clear is False:
                 return False
             known = known and clear is True

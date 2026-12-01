@@ -2326,6 +2326,80 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                         self.assertAlmostEqual(frame.pos.z, 0.5, places=4)
                     self.assert_released()
 
+    async def test_flat_navigation_crosses_observed_static_empty_headroom(self):
+        feet = (0, 100, 1)
+        head = (0, 101, 1)
+        path = ((0, 100, 0), feet, (0, 100, 2))
+        goal = FootGoal(path[-1])
+        face_goal = BlockFaceGoal((1, 100, 1))
+        rules = NavigationRules(search_radius=2, vertical_radius=0)
+        states = (
+            ("minecraft:torch", {"torch_facing_direction": "west"}),
+            ("minecraft:stone_button", {"facing_direction": 4, "button_pressed_bit": 0}),
+            ("minecraft:short_grass", {}),
+        )
+        for hashed, (name, properties) in product((False, True), states):
+            with self.subTest(hashed=hashed, head=name):
+                self.prepare_vegetation_corridor(hashed=hashed, along_z=True)
+                self.set_position(.5, .5, on_ground=True)
+                self.stream.sent.clear()
+                state = vanilla_block_state_from_properties(name, properties, hashed=hashed)
+                self.set_block(head, state.runtime_id)
+                observed = self.bot.observed_block_state(head)
+                self.assertEqual(self.bot.observed_block_collision_boxes(head), ())
+                plan = self.bot.plan_navigation(goal, rules=rules)
+                self.assertEqual((plan.status, plan.nodes), ("found", path))
+                face = self.bot.plan_navigation(face_goal, rules=rules)
+                self.assertEqual((face.status, face.nodes, face.matches),
+                                 ("found", path[:2], (BlockFaceMatch(face_goal.position, 4),)))
+                with self.time_navigation():
+                    result = await self.bot.navigate(goal, rules=rules)
+                self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                self.assertTrue(any(1.0 <= frame.pos.z < 2.0 for frame in self.moving_input()))
+                self.assertEqual(self.bot.observed_block_state(head), observed)
+                self.assert_released()
+
+    def test_static_empty_headroom_preserves_unknown_and_blocked_stances(self):
+        feet, head, floor = (0, 100, 1), (0, 101, 1), (0, 99, 1)
+        for hashed in (False, True):
+            with self.subTest(hashed=hashed):
+                ids = self.prepare_vegetation_corridor(hashed=hashed, along_z=True)
+                west = {"torch_facing_direction": "west"}
+                torch = vanilla_block_state_from_properties("minecraft:torch", west, hashed=hashed).runtime_id
+                self.set_block(head, torch)
+                self.assertIs(self.blocks._flat_stance(feet), True)
+                self.blocks._updates.pop((*head, 1))
+                self.assertIsNone(self.blocks._flat_stance(feet))
+                self.set_block(head, ids["water"], layer=1)
+                self.assertIs(self.blocks._flat_stance(feet), False)
+                self.set_block(head, ids["air"], layer=1)
+                for unsupported in (ids["air"], torch):
+                    self.set_block(floor, unsupported)
+                    self.assertIs(self.blocks._flat_stance(feet), False)
+                self.set_block(floor, ids["stone"])
+                self.blocks._custom_blocks = True
+                self.assertIs(self.blocks._flat_stance(feet), False if hashed else None)
+                self.blocks._custom_blocks = False
+                self.set_block(head, ids["unknown"])
+                self.assertIsNone(self.blocks._flat_stance(feet))
+                self.set_block(head, ids["stone"])
+                self.assertIs(self.blocks._flat_stance(feet), False)
+
+                for name, props in (
+                    ("redstone_torch", west),
+                    ("unlit_redstone_torch", west),
+                    ("fire", {"age": 0, **{f"minecraft:connection_{side}": 0
+                                        for side in ("up", "west", "south", "east", "north")}}),
+                    ("fence_gate", {"minecraft:cardinal_direction": "east", "open_bit": 1, "in_wall_bit": 0}),
+                    ("fern", {}),
+                ):
+                    with self.subTest(name=name):
+                        state = vanilla_block_state_from_properties(f"minecraft:{name}", props, hashed=hashed)
+                        self.set_block(head, state.runtime_id)
+                        if name == "fence_gate":
+                            self.assertEqual(self.bot.observed_block_collision_boxes(head), ())
+                        self.assertIs(self.blocks._flat_stance(feet, allow_vegetation=True), False)
+
     async def test_flat_navigation_can_start_in_passable_vegetation(self):
         start, destination = (1, 100, 0), (2, 100, 0)
         goal = FootGoal(destination)
@@ -5379,7 +5453,6 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 (plant, 1, "dandelion", "air", "unreachable"),
                 (plant, 1, "wildflowers", "air", "unreachable"),
                 (plant, 1, "unknown", "air", "unknown"),
-                (head, 0, "short_grass", "air", "unreachable"),
                 (head, 1, "short_grass", "air", "unreachable"),
                 (support, 0, "air", "stone", "unreachable"),
             ):
