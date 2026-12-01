@@ -1995,6 +1995,127 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(wire.sent[-1].pos.y, 221.62, places=4)
             self.assertFalse(bot.movement_state.on_ground)
 
+    async def test_interrupted_tread_descent_resumes_only_proven_neutral_coast(self):
+        class RejectedLanding(RuntimeError):
+            pass
+
+        for change in (None, "stop", "rejected", "uncertain", "unknown", "water", "new_correction", "impulse", "reverse"):
+            with self.subTest(change=change):
+                clock, bot = ManualClock(), Bot("InterruptedTreadDescent")
+                b = bot.protocol.binding
+                with clock.patch_scheduler():
+                    wire = await self.join(bot, position=(6.5, 222.62, 8.5))
+                    self.addAsyncCleanup(bot.close)
+                    await self.observe_simulation_player(bot, wire)
+                    await self.observe_simulation_section(bot, wire)
+                    await self.observe_simulation_block(bot, wire, (6, 220, 8))
+                    oak_stair = vanilla_block_state_from_properties("minecraft:oak_stairs", {
+                        "minecraft:corner": "none", "weirdo_direction": 0, "upside_down_bit": 0,
+                    }, hashed=False)
+                    await self.observe_simulation_block(bot, wire, (5, 220, 8), oak_stair.runtime_id)
+                    grass = vanilla_block_state_from_properties("minecraft:grass_path", {}, hashed=False)
+                    for x in (3, 4, 5):
+                        await self.observe_simulation_block(bot, wire, (x, 219, 8), grass.runtime_id)
+                    await clock.wake_at(50)
+                    submit = bot.packets.send
+                    airborne = None
+                    landings = []
+                    landing_ready = asyncio.Event()
+
+                    async def guarded_send(packet, **args):
+                        nonlocal airborne
+                        if isinstance(packet, b.PlayerAuthInputPacket) and airborne is not None:
+                            if abs(packet.pos.y - 221.5575) <= .0001 and packet.pos_delta.y < 0:
+                                landings.append(packet.client_tick)
+                                if change == "rejected":
+                                    raise RejectedLanding
+                                if change == "uncertain":
+                                    await submit(packet, **args)
+                                landing_ready.set()
+                                await asyncio.Future()
+                        await submit(packet, **args)
+                        if (change == "stop" and isinstance(packet, b.PlayerAuthInputPacket) and airborne is not None
+                                and 221.7 < packet.pos.y < 221.85 and packet.pos_delta.y < 0):
+                            landing_ready.set()
+                        if (isinstance(packet, b.PlayerAuthInputPacket) and airborne is None
+                                and packet.pos.y < 222.61):
+                            airborne = packet.client_tick
+                            await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                                pos=b.Vec3(x=4.5, y=222.02, z=8.5),
+                                pos_delta=b.Vec3(x=.045 if change == "reverse" else -.045, y=-.08),
+                                on_ground=False, tick=airborne,
+                            ))
+
+                    bot.packets.send = guarded_send
+                    with patch("endpilot.movement.perf_counter_ns", perf_counter_ns):
+                        if change == "rejected":
+                            with self.assertRaises(RejectedLanding):
+                                await bot.navigate(FootGoal((4, 220, 8)), ticks=70, timeout=4)
+                        else:
+                            navigation = asyncio.create_task(bot.navigate(FootGoal((4, 220, 8)), ticks=70, timeout=4))
+                            try:
+                                await asyncio.wait_for(landing_ready.wait(), 4)
+                                if change == "stop":
+                                    await bot.stop_moving()
+                                    self.assertEqual((await navigation).status, "stopped")
+                            finally:
+                                if not navigation.done():
+                                    navigation.cancel()
+                            if change != "stop":
+                                with self.assertRaises(asyncio.CancelledError):
+                                    await navigation
+                            bot.packets.send = submit
+                    self.assertEqual(len(landings), 0 if change == "stop" else 1)
+                    self.assertFalse(bot._movement._action_lock.locked())
+                    self.assertEqual(any(frame.client_tick in landings for frame in wire.sent), change == "uncertain")
+                    start = bot.movement_state
+                    self.assertGreater(start.feet_position[1], 219.9375)
+                    self.assertLess(start.velocity[1], 0.)
+                    observation = bot.position_observation
+                    if change in ("unknown", "water"):
+                        await self.observe_simulation_block(bot, wire, (4, 220, 8),
+                                                            14122 if change == "water" else 4294967294, layer=1)
+                    elif change == "new_correction":
+                        await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                            pos=b.Vec3(x=4.5, y=222.07, z=8.5), pos_delta=b.Vec3(y=.1),
+                            on_ground=False, tick=wire.sent[-1].client_tick,
+                        ))
+                        observation = bot.position_observation
+                    elif change == "impulse":
+                        await self.observe(bot, wire, b.SetActorMotionPacket(runtime_id=1, motion=b.Vec3(x=.5, y=.25)))
+                    begin = len(wire.sent)
+                    for ms in range(100, 650, 50):
+                        await clock.wake_at(ms)
+                    self.assertTrue(wire.sent[begin:])
+                    self.assertTrue(all((frame.move.x, frame.move.y) == (0., 0.) for frame in wire.sent[begin:]))
+                    self.assertIs(bot.position_observation, observation)
+                    self.assertFalse(bot.movement_state.on_ground)
+                    if change in (None, "stop"):
+                        self.assertAlmostEqual(wire.sent[begin].pos.y, 221.5575, places=4)
+                        self.assertAlmostEqual(bot.movement_state.feet_position[1], 219.9375, places=5)
+                        self.assertFalse(bot.movement_state.moving)
+                        self.assertEqual(bot.movement_state.velocity, (0., 0., 0.))
+                    else:
+                        self.assertTrue(all(frame.pos_delta.y == 0 for frame in wire.sent[begin:]))
+                        if change in ("rejected", "uncertain", "unknown", "water", "reverse"):
+                            self.assertEqual(bot.movement_state.velocity, start.velocity)
+                    if change in ("rejected", "uncertain"):
+                        self.assertEqual(len(landings), 1)
+                        self.assertEqual(bot.movement_state.feet_position, start.feet_position)
+                        self.assertTrue(all((frame.pos_delta.x, frame.pos_delta.y, frame.pos_delta.z) == (0., 0., 0.)
+                                            for frame in wire.sent[begin:]))
+                        count = len(wire.sent)
+                        pending = await bot.navigate(FootGoal((4, 220, 8)), ticks=5)
+                        self.assertEqual(pending.status, "unknown")
+                        self.assertEqual(len(wire.sent), count)
+                        await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                            pos=b.Vec3(x=4.5, y=221.5575, z=8.5), pos_delta=b.Vec3(),
+                            on_ground=True, tick=wire.sent[-1].client_tick,
+                        ))
+                        confirmed = await bot.navigate(FootGoal((4, 220, 8)), ticks=5)
+                        self.assertEqual(confirmed.status, "reached")
+                    await bot.close()
+
     async def test_idle_long_fall_rechecks_only_its_sweep_and_current_motion(self):
         for change in ("outside", "support", "slow_falling", "creative"):
             with self.subTest(change=change):
