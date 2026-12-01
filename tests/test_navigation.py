@@ -1,6 +1,6 @@
 """Known-flat-ground route selection and input release behavior."""
 import asyncio
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import FrozenInstanceError, replace
 from fractions import Fraction
 from itertools import pairwise, product
@@ -9158,13 +9158,16 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             drive_count += 1
             if drive_count == (2 if interrupt_release else 1):
                 self.assertGreater(max(abs(frame.pos_delta.x), abs(frame.pos_delta.z)), .01)
+                self.assertTrue(self.movement._action_lock.locked())
                 entered.set()
                 await asyncio.Future()
 
-        with patch.object(self.stream, "send", gate):
+        with ManualClock().patch_movement(), patch.object(self.stream, "send", gate):
             task = asyncio.create_task(self.bot.navigate(goal, rules=rules, ticks=120, timeout=8, on_event=observe))
             try:
                 await asyncio.wait_for(entered.wait(), 4)
+                accepted = len(self.stream.sent)
+                drive = self.stream.sent[-1]
                 if stop:
                     await asyncio.wait_for(self.bot.stop_moving(), 1)
                     self.assertEqual(task.result().status, "stopped")
@@ -9178,10 +9181,15 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(finished_chain)
                 self.assertEqual(len(self.jump_input()), 2)
                 self.assertEqual(len(releases), 1 if interrupt_release else 2)
+                self.assertEqual(self.stream.sent[accepted:], releases)
+                self.assertEqual([frame.client_tick for frame in releases],
+                                 list(range(drive.client_tick + 1, drive.client_tick + 1 + len(releases))))
                 if interrupt_release:
                     self.assertGreater(max(map(abs, self.movement.state.velocity)), .01)
                     self.assertEqual(self.movement._unconfirmed_ground_release_tick, releases[0].client_tick)
                 else:
+                    self.assert_released()
+                    self.assertEqual(self.movement.state.velocity, (0., 0., 0.))
                     self.assertIsNone(self.movement._unconfirmed_ground_release_tick)
                 self.assertFalse(self.movement._action_lock.locked())
             finally:
@@ -9786,6 +9794,20 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         gate = asyncio.Event()
         timeout = 2.45
         attempts, owners, cancelled, events = [], [], [], []
+        active_timeouts = []
+        action_deadline = send_deadline = None
+
+        class ActiveTimeout(asyncio.Timeout):
+            async def __aenter__(self):
+                await super().__aenter__()
+                active_timeouts.append(self)
+                return self
+
+            async def __aexit__(self, *exc):
+                try:
+                    return await super().__aexit__(*exc)
+                finally:
+                    active_timeouts.remove(self)
 
         async def send_with_gate(frame, *, _before_send=None):
             attempts.append(frame)
@@ -9798,11 +9820,21 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 except asyncio.CancelledError:
                     cancelled.append(index)
                     if index == 2 and transport_error is not None:
+                        self.assertEqual(active_timeouts, [action_deadline, send_deadline])
+                        self.assertTrue(send_deadline.expired())
+                        self.assertFalse(action_deadline.expired())
                         raise transport_error
                     raise
+            if index > 2 and transport_error is not None:
+                self.assertEqual(active_timeouts, [action_deadline])
+                self.assertFalse(action_deadline.expired())
             await send(frame, _before_send=_before_send)
 
-        with patch.object(self.stream, "send", send_with_gate):
+        with ExitStack() as scope:
+            scope.enter_context(patch.object(self.stream, "send", send_with_gate))
+            if transport_error is not None:
+                scope.enter_context(ManualClock().patch_movement())
+                scope.enter_context(patch("endpilot.movement.asyncio.timeout_at", ActiveTimeout))
             task = asyncio.create_task(self.bot.navigate(goal, rules=rules, ticks=120, timeout=timeout,
                                                         on_event=events.append))
             try:
@@ -9813,9 +9845,19 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                         await asyncio.wait_for(asyncio.shield(task), timeout + .75)
                     self.assertEqual(events[-1].reason, "cancelled")
                 elif transport_error is not None:
+                    self.assertEqual(self.stream.sent, attempts[:1])
+                    # The lock acquisition timeout has already left its context.
+                    self.assertEqual(len(active_timeouts), 2)
+                    action_deadline, send_deadline = active_timeouts
+                    self.assertIs(self.movement._parkour_control, send_deadline)
+                    self.assertAlmostEqual(action_deadline.when() - send_deadline.when(), .15)
+                    # Expire the armed send timer while the second frame is parked in the transport.
+                    send_deadline.reschedule(asyncio.get_running_loop().time())
                     with self.assertRaises(TimeoutError) as raised:
                         await asyncio.wait_for(asyncio.shield(task), timeout + .75)
                     self.assertIs(raised.exception, transport_error)
+                    self.assertTrue(send_deadline.expired())
+                    self.assertFalse(action_deadline.expired())
                     self.assertEqual(events[-1].reason, "error")
                 else:
                     result = await asyncio.wait_for(asyncio.shield(task), timeout + .75)
