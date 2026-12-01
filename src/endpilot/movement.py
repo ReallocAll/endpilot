@@ -941,10 +941,8 @@ class _NavigationGroundSpeed:
 class _StandingNearState(_GoalState):
     clearance: Callable[[Point, Point], bool | None] = field(kw_only=True)
 
-    def check(self, cell, *, eye=None, visibility_standing=None, interaction_stance=None, edited_blocks=None,
-              edge_pose=False, feet=None):
-        near, matches = _GoalState.check(self, cell, eye=eye, visibility_standing=visibility_standing,
-                                         edge_pose=edge_pose, feet=feet)
+    def check(self, cell, *, eye=None, feet=None, **options):
+        near, matches = _GoalState.check(self, cell, eye=eye, feet=feet, **options)
         if near is not True:
             return near, matches
         x, feet_y, z = cell

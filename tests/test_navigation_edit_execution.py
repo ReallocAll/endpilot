@@ -89,7 +89,11 @@ class NavigationEditExecutionTests(_PlacementHarness):
         pose = self.b.MovePlayerPacket(
             player_id=7, pos=self.b.Vec3(x=0.5, y=102.62, z=0.5), on_ground=on_ground, reset_position=0,
         )
-        await self.deliver(*terrain, pose, self.slot(1, item_id=PICKAXE_ID, block_runtime_id=0))
+        self.movement._gap_jump_allowed = lambda: True
+        await self.deliver(
+            *terrain, self.b.SetPlayerGameTypePacket(player_game_type=self.b.GameType.SURVIVAL), pose,
+            self.slot(1, item_id=PICKAXE_ID, block_runtime_id=0),
+        )
         self.wire.sent.clear()
 
     @property
@@ -226,11 +230,15 @@ class NavigationEditExecutionTests(_PlacementHarness):
         self.assertIsNone(self.blocks.mining_target)
 
     async def test_descent_dig_waits_for_air_then_landing_and_continues_to_goal(self):
+        self.enterContext(ManualClock().patch_movement())
         await self.descent()
         plans = []
         mining = asyncio.Event()
-        airborne = False
-        neutral_frames = 0
+        upper_y = self.movement.position[1]
+        airborne_y = None
+        landing_moves = []
+        grounded_tick = None
+        resumed = None
 
         def report_position(frame, *, x, y, on_ground):
             self.wire.push(self.b.CorrectPlayerMovePredictionPacket(
@@ -239,19 +247,26 @@ class NavigationEditExecutionTests(_PlacementHarness):
             ))
 
         def observe(packet_id):
-            nonlocal airborne, neutral_frames
+            nonlocal airborne_y, grounded_tick, resumed
             if packet_id != self.b.PlayerAuthInputPacket.ID:
                 return
             frame = self.wire.sent[-1]
             if frame.player_block_actions:
                 mining.set()
-            elif not airborne and frame.pos.x >= 1.0:
-                airborne = True
-                report_position(frame, x=1.6, y=102.38, on_ground=False)
-            elif airborne and not frame.move.y:
-                neutral_frames += 1
-                if neutral_frames in (1, 3):
-                    report_position(frame, x=1.5, y=101.62, on_ground=neutral_frames == 3)
+            elif airborne_y is None:
+                # The first direction frame can report a tiny negative delta from wire rounding.
+                if frame.pos.y < upper_y - 0.01:
+                    airborne_y = frame.pos.y
+                    report_position(frame, x=1.6, y=102.38, on_ground=False)
+            elif grounded_tick is None:
+                direction = (frame.move.x, frame.move.y)
+                landing_moves.append(direction)
+                if direction == (0.0, 0.0) and len(landing_moves) in (1, 3):
+                    if len(landing_moves) == 3:
+                        grounded_tick = frame.client_tick
+                    report_position(frame, x=1.5, y=101.62, on_ground=grounded_tick is not None)
+            elif resumed is None and (frame.move.x or frame.move.y):
+                resumed = frame.client_tick, self.movement._observed_ground, self.movement._last_correction_tick
 
         unsubscribe = self.packets.subscribe_sent(observe)
         self.addCleanup(unsubscribe)
@@ -264,11 +279,19 @@ class NavigationEditExecutionTests(_PlacementHarness):
         self.assertEqual(plans[0].edits, (NavigationEdit("dig", DESCENT_START, DESCENT_OBSTACLE, STONE_NAME),))
         await self.deliver(self.block(DESCENT_OBSTACLE, STONE))
         self.assertFalse(pending.done())
-        self.assertFalse(airborne)
+        self.assertIsNone(airborne_y)
 
         await self.deliver(self.block(DESCENT_OBSTACLE))
         result = await asyncio.wait_for(pending, 4)
-        self.assertGreaterEqual(neutral_frames, 3)
+        self.assertIsNotNone(airborne_y)
+        self.assertLess(airborne_y, upper_y - 0.01)
+        self.assertGreaterEqual(len(landing_moves), 3)
+        self.assertEqual(landing_moves, [(0.0, 0.0)] * len(landing_moves))
+        self.assertIsNotNone(grounded_tick)
+        self.assertIsNotNone(resumed)
+        resumed_tick, on_ground, correction_tick = resumed
+        self.assertGreater(resumed_tick, grounded_tick)
+        self.assertEqual((on_ground, correction_tick), (True, grounded_tick))
         self.assertEqual((result.status, result.stand_position), ("reached", DESCENT_GOAL.position))
         self.assertTrue(all(plan.goal == DESCENT_GOAL for plan in plans))
         self.assertEqual((plans[1].start, plans[1].edits), (DESCENT_START, ()))

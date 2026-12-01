@@ -32,7 +32,7 @@ from .blocks import (
     _ORDINARY_MINING_REACH,
 )
 from .entity_cursor import Box
-from .passages import _direct_passage_target, _passage_hit, _read_passage
+from .passages import _direct_passage_target, _fence_gate, _passage_hit, _read_passage
 
 
 Cell = tuple[int, int, int]
@@ -1402,6 +1402,9 @@ class _StandingGraph:
             block = self.blocks.observed_block(position)
             if block is not None and block.is_air is not True:
                 state = self.blocks._vanilla_state(block.runtime_id)
+                if position == cell and state is not None and _fence_gate(state.name):
+                    # The flat passage check preserves uncertainty about the gate's extra layer.
+                    return False
                 if position != cell and (state is None or state.name == "minecraft:grass_path"
                                          or not (state.collision_boxes or state.dry_collision_boxes)):
                     # The calibrated path keeps its existing dry-stance rules. A floor without
