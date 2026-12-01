@@ -10,6 +10,7 @@ from endpilot import Bot, EntityNearGoal, NavigationCosts, NavigationRules
 
 _PLAYER = "minecraft:player"
 _VILLAGER = "minecraft:villager_v2"
+_TARGET_POLL_INTERVAL = 0.5
 _DEFAULT_RULES = {
     "allow_swimming": True,
     "allow_sprinting": True,
@@ -52,8 +53,6 @@ async def main(bot, *, player=None, entity_type=None, radius=2.0,
     player_uuid = None
     target_visible = False
     replacement_reason = None
-    pending_player_runtimes = set()
-    last_motion = {}
     changed = set()
     window = None
     round_pending = False
@@ -105,26 +104,12 @@ async def main(bot, *, player=None, entity_type=None, radius=2.0,
                 elif event.reason == "replaced":
                     replacement_reason = event.reason
         if interested(entity):
-            last_motion.pop(entity.runtime_id, None)
             signal("lifecycle")
 
     def player_list(changes):
         # The roster can establish an ID for an AddPlayer already in the actor cache.
         if selected is None or any(str(change.uuid) == player_uuid for change in changes):
             signal("player_list")
-
-    def movement(event):
-        entity = event.entity
-        if ((selected is None and interested(entity)) or
-                (selected is not None and entity.entity_id == selected.entity_id) or
-                entity.runtime_id in pending_player_runtimes):
-            current = (tuple(entity.position), event.on_ground)
-            previous = last_motion.get(entity.runtime_id)
-            last_motion[entity.runtime_id] = current
-            if previous is not None and previous[0] != current[0]:
-                signal("target_moved")
-            elif previous is None or (previous[1] is not None and previous[1] != current[1]):
-                signal("target")
 
     def health(event):
         entity = event.entity
@@ -179,7 +164,6 @@ async def main(bot, *, player=None, entity_type=None, radius=2.0,
 
     def find_target(origin):
         entities = bot.observed_entities
-        pending_player_runtimes.clear()
         if selected is not None:
             for entity in entities:
                 if entity.entity_id != selected.entity_id:
@@ -210,8 +194,6 @@ async def main(bot, *, player=None, entity_type=None, radius=2.0,
             current = bot.observed_navigation_target(entity.runtime_id)
             if (current is None or current.entity.entity_id != entity.entity_id
                     or current.entity.actor_type != entity.actor_type):
-                if selected is not None:
-                    pending_player_runtimes.add(entity.runtime_id)
                 continue
             if player is not None:
                 if current.player_uuid is None:
@@ -226,6 +208,24 @@ async def main(bot, *, player=None, entity_type=None, radius=2.0,
             return None
         return min(candidates, key=lambda target: (dist(origin, target.feet_position), target.entity.entity_id),
                    default=None)
+
+    async def wait_for_update(target=None):
+        while not wake.is_set():
+            if target is not None:
+                entity = target.entity
+                current = bot.observed_navigation_target(entity.runtime_id)
+                if (current is None or current.feet_position != target.feet_position
+                        or current.entity.entity_id != entity.entity_id
+                        or current.entity.runtime_id != entity.runtime_id
+                        or current.entity.actor_type != entity.actor_type
+                        or current.player_uuid != target.player_uuid):
+                    return
+            try:
+                async with asyncio.timeout(_TARGET_POLL_INTERVAL):
+                    await wake.wait()
+            except TimeoutError:
+                if target is None:
+                    return
 
     async def navigate(goal):
         action = asyncio.create_task(bot.navigate(goal, rules=rules, follow=True, ticks=ticks, timeout=timeout))
@@ -250,7 +250,6 @@ async def main(bot, *, player=None, entity_type=None, radius=2.0,
                 return result("dimension_unconfirmed")
             dimension = bounds.dimension_id
             subscriptions.callback(bot.subscribe_entity_lifecycle(lifecycle))
-            subscriptions.callback(bot.subscribe_entity_movement(movement))
             if player is not None:
                 subscriptions.callback(bot.subscribe_player_list_updates(player_list, action="add"))
             subscriptions.callback(bot.subscribe_entity_health_events(health, kind="death"))
@@ -274,7 +273,7 @@ async def main(bot, *, player=None, entity_type=None, radius=2.0,
                     parked = False
                     window = None
                     report_wait("target", "Waiting for a confirmed observation of the target")
-                    await wake.wait()
+                    await wait_for_update()
                     continue
 
                 entity, feet = target.entity, target.feet_position
@@ -282,15 +281,13 @@ async def main(bot, *, player=None, entity_type=None, radius=2.0,
                     player_uuid = target.player_uuid
                     print(f"Following {entity.name or entity.actor_type} (entity {entity.entity_id})", flush=True)
                 if selected is None or (entity.entity_id, entity.runtime_id) != (selected.entity_id, selected.runtime_id):
-                    last_motion.clear()
-                    last_motion[entity.runtime_id] = (tuple(entity.position), None)
                     parked = False
                 selected = entity
                 replacement_reason = None
                 window = tuple(map(floor, origin))
                 if parked and not own.moving and own.on_ground and dist(origin, feet) <= radius:
                     report_wait("reached", f"Reached {origin}, {dist(origin, feet):.2f} blocks from the target")
-                    await wake.wait()
+                    await wait_for_update(target)
                     continue
 
                 parked = False
@@ -325,7 +322,8 @@ async def main(bot, *, player=None, entity_type=None, radius=2.0,
                 if changed:
                     continue
                 report_wait(outcome.status, f"Waiting for a route ({outcome.status})")
-                await wake.wait()
+                # Compare with the observation used to start this round.
+                await wait_for_update(target)
             return ended.result()
     except ConnectionError:
         event = bot.session_end

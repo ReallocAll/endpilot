@@ -50,9 +50,6 @@ class FollowBot:
     def subscribe_entity_lifecycle(self, callback):
         return self._subscribe("lifecycle", callback)
 
-    def subscribe_entity_movement(self, callback):
-        return self._subscribe("movement", callback)
-
     def subscribe_player_list_updates(self, callback, *, action):
         assert action == "add"
         return self._subscribe("player_list", callback)
@@ -111,9 +108,6 @@ class FollowBot:
         self.actors.pop(runtime_id)
         self.uuids.pop(runtime_id)
         self.subscriptions["lifecycle"](EntityLifecycleEvent("left", entity, reason))
-
-    def move(self, entity):
-        self.subscriptions["movement"](SimpleNamespace(entity=entity, on_ground=True))
 
     def open_door(self, x, *, dimension=0):
         self.subscriptions["blocks"](BlockChange(dimension, None, BlockObservation((x, 100, 0), 19, 0, False)))
@@ -177,7 +171,7 @@ class FollowExampleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_named_player_waits_in_range_then_resumes_after_movement(self):
         self.bot.actor(3, 13, 1, name="Other")
-        original = self.bot.actor(1, 11, 1, name="Runner")
+        self.bot.actor(1, 11, 1, name="Runner")
         task = self.start(player="Runner")
         goal, _, outcome = await self.next_round()
         self.assertEqual(goal.entity_id, 1)
@@ -186,14 +180,13 @@ class FollowExampleTests(unittest.IsolatedAsyncioTestCase):
 
         reads = self.bot.reads
         self.bot.open_door(2)
-        self.bot.move(self.bot.actor(3, 13, 4, name="Other"))
-        self.bot.move(original)
+        self.bot.actor(3, 13, 4, name="Other")
         await self.settle()
         self.assertEqual(self.bot.reads, reads)
         self.assertTrue(self.bot.use.empty())
         self.assertIn("0.50 blocks from the target", self.output.getvalue())
 
-        self.bot.move(self.bot.actor(1, 11, 4, name="Runner"))
+        self.bot.actor(1, 11, 4, name="Runner")
         moved, _, _ = await self.next_round()
         self.assertEqual(moved.entity_id, 1)
         task.cancel()
@@ -228,7 +221,7 @@ class FollowExampleTests(unittest.IsolatedAsyncioTestCase):
         self.bot.actor(1, 11, 6, name="Runner")
         task = self.start(player="Runner", ticks=20, timeout=2)
         _, options, outcome = await self.next_round()
-        self.bot.move(self.bot.actor(1, 11, 8, name="Runner"))
+        self.bot.actor(1, 11, 8, name="Runner")
         self.bot.movement_state = replace(self.bot.movement_state, feet_position=(2.5, 100, 0.5))
         outcome.set_result(NavigationResult("budget", 20))
         goal, next_options, outcome = await self.next_round()
@@ -302,15 +295,10 @@ class FollowExampleTests(unittest.IsolatedAsyncioTestCase):
         self.bot.actor(2, 12, 3, name="Runner", appears=True)
         await self.settle()
         self.assertTrue(self.bot.use.empty())
-        reads = self.bot.reads
-        self.bot.move(self.bot.actor(2, 12, 4, name="Runner"))
-        await self.settle()
-        self.assertEqual(self.bot.reads, reads)
-
         self.bot.actor(3, 13, 5, name="RenamedRunner", feet=False, appears=True, player_uuid=player_uuid)
         await self.settle()
         self.assertTrue(self.bot.use.empty())
-        self.bot.move(self.bot.actor(3, 13, 5, name="RenamedRunner", player_uuid=player_uuid))
+        self.bot.actor(3, 13, 5, name="RenamedRunner", player_uuid=player_uuid)
         goal, _, outcome = await self.next_round()
         self.assertEqual(goal.entity_id, 3)
         self.assertEqual(goal.expected_player_uuid, player_uuid)
@@ -322,7 +310,7 @@ class FollowExampleTests(unittest.IsolatedAsyncioTestCase):
         self.start(player="Runner")
         _, _, outcome = await self.next_round()
         outcome.set_result(NavigationResult("unreachable", 0))
-        self.bot.move(self.bot.actor(1, 11, 1, name="Runner"))
+        self.bot.actor(1, 11, 1, name="Runner")
         _, _, outcome = await self.next_round()
         outcome.set_result(NavigationResult("reached", 0))
         await self.settle()
