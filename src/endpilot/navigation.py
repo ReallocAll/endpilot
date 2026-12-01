@@ -2562,10 +2562,11 @@ class _StandingGraph:
                           if self.allow_door else set())
         can_use_passages = self.allow_door and bool(self.rules.allow_open_doors or self.rules.open_passages or pressure_doors)
         edit_costs = {"dig": Fraction(self.rules.costs.dig), "place": Fraction(self.rules.costs.place)} if can_edit else {}
-        searches = [(False, self.allow_water, False)]
+        water = self.allow_water
+        searches = [(False, False)]
         if can_edit:
-            searches.append((False, self.allow_water, True))
-        searches.append((True, self.allow_water, can_edit))
+            searches.append((False, True))
+        searches.append((True, can_edit))
         proof_metric = proof_start_distance = None
         preferred_exits = None
         if prove_across_windows:
@@ -2577,7 +2578,7 @@ class _StandingGraph:
             proof_start_distance = proof_metric(start)
             if preferred_handoffs:
                 preferred_exits = dict(zip((self.origin, *preferred_handoffs[:-1]), preferred_handoffs, strict=True))
-            searches = [(False, self.allow_water, True)]
+            searches = [(False, True)]
         origin_distance = distance_to_goal = None
         partial = None
         clipped = unresolved_exit = foot_unmatched = optimistic_match = False
@@ -2623,12 +2624,12 @@ class _StandingGraph:
 
         # Search verified dry and water edges together before considering edits
         # or routes that need more terrain observations.
-        for optimistic, water, allow_edits in searches:
+        for optimistic, allow_edits in searches:
             if not optimistic and stance is None:
                 continue
             if optimistic and (not uncertain or (partial is not None and not goal_in_window)):
                 break
-            if allow_edits and support is not None and not callable(placement_boxes):
+            if allow_edits and not callable(placement_boxes):
                 placement_boxes = tuple(placement_boxes)
             using_states = allow_edits or can_use_passages
             search_graph = self
