@@ -57,13 +57,13 @@ def _footprint(coordinate):
                  floor(coordinate + _HALF_WIDTH - _TREAD_CONTACT_EPSILON) + 1)
 
 
-def _tread_level(shapes, x, z, low, high, *, previous=None):
+def _tread_level(shapes, x, z, low, high, *, previous=None, clearance=None):
     columns = tuple(product(_footprint(x), _footprint(z)))
 
-    def overlapping(bottom, top):
+    def overlapping(cell_shapes, bottom, top):
         for bx, bz in columns:
             for by in range(bottom, top):
-                boxes = shapes((bx, by, bz))
+                boxes = cell_shapes((bx, by, bz))
                 if boxes is None or boxes is False:
                     yield boxes
                     continue
@@ -73,7 +73,7 @@ def _tread_level(shapes, x, z, low, high, *, previous=None):
                             and box[2] < z + _HALF_WIDTH - _TREAD_CONTACT_EPSILON
                             and box[5] > z - _HALF_WIDTH + _TREAD_CONTACT_EPSILON))
 
-    support = tuple(overlapping(floor(low - _EPSILON), ceil(high)))
+    support = tuple(overlapping(shapes, floor(low - _EPSILON), ceil(high)))
     if False in support:
         return False
     if None in support:
@@ -83,7 +83,8 @@ def _tread_level(shapes, x, z, low, high, *, previous=None):
         return False
     # The collision export reaches half a block above and 1/16 below its cell.
     head = max(level, previous) + _HEIGHT if previous is not None else level + _HEIGHT
-    body = tuple(overlapping(floor(level - .5 + _EPSILON), ceil(head + 1 / 16)))
+    body = tuple(overlapping(shapes if clearance is None else clearance,
+                             floor(level - .5 + _EPSILON), ceil(head + 1 / 16)))
     if False in body or any(box is not None and box[1] < head - _EPSILON and box[4] > level + _EPSILON
                             for box in body):
         return False
@@ -102,7 +103,7 @@ def tread_footing(blocks, feet):
     return _tread_level(_tread_shapes(blocks), x, z, height - _LEVEL_TOLERANCE, height + _LEVEL_TOLERANCE)
 
 
-def _tread_samples(shapes, start, destination, low, high):
+def _tread_samples(shapes, start, destination, low, high, *, contact_epsilon=0.):
     x, z = start
     end_x, end_z = destination
     dx, dz = end_x - x, end_z - z
@@ -122,7 +123,7 @@ def _tread_samples(shapes, start, destination, low, high):
         for start, delta, bounds in zip((x, z), (dx, dz), faces, strict=True):
             if delta:
                 for face in bounds:
-                    for offset in (-_HALF_WIDTH, _HALF_WIDTH):
+                    for offset in (-_HALF_WIDTH + contact_epsilon, _HALF_WIDTH - contact_epsilon):
                         fraction = (face + offset - start) / delta
                         if 0 < fraction < 1:
                             samples.add(fraction)
@@ -148,29 +149,76 @@ def tread_fall_floors(blocks, origin, destination, *, falling_to):
     return lowest, highest
 
 
-def tread_sweep(blocks, origin, destination, *, end_height=None, axis_orders=False):
-    """Walk a segment in contact with known surfaces, resolving each support change along the way."""
+def _tread_sweep(shapes, origin, destination, *, end_height=None, axis_orders=False, clearance=None):
     x, height, z = origin
-    shapes = _tread_shapes(blocks)
     end_height = height if end_height is None else end_height
-    points = _tread_samples(shapes, (x, z), destination, min(height, end_height), max(height, end_height))
+    points = _tread_samples(shapes if clearance is None else clearance, (x, z), destination,
+                            min(height, end_height), max(height, end_height),
+                            contact_epsilon=0. if clearance is None else _TREAD_CONTACT_EPSILON)
     for index, (px, pz) in enumerate(points):
         step = _MAX_RISE if index else 0.
-        height = _tread_level(shapes, px, pz, height - step, height + step, previous=height)
+        height = _tread_level(shapes, px, pz, height - step, height + step, previous=height, clearance=clearance)
         if height is None or height is False:
             return height
     end_x, end_z = destination
     if axis_orders and x != end_x and z != end_z:
         for mx, mz in ((end_x, z), (x, end_z)):
-            middle = tread_sweep(blocks, origin, (mx, mz), end_height=end_height)
+            middle = _tread_sweep(shapes, origin, (mx, mz), end_height=end_height, clearance=clearance)
             if middle is None or middle is False:
                 return middle
-            level = tread_sweep(blocks, (mx, middle, mz), destination, end_height=end_height)
+            level = _tread_sweep(shapes, (mx, middle, mz), destination, end_height=end_height, clearance=clearance)
             if level is None or level is False:
                 return level
             if level != height:
                 return False
     return height
+
+
+def tread_sweep(blocks, origin, destination, *, end_height=None, axis_orders=False):
+    """Walk a segment in contact with known surfaces, resolving each support change along the way."""
+    return _tread_sweep(_tread_shapes(blocks), origin, destination, end_height=end_height, axis_orders=axis_orders)
+
+
+def _traversal_shapes(blocks):
+    @cache
+    def geometry(cell):
+        shapes = blocks._static_traversal_shapes(cell)
+        if shapes is None or shapes is False:
+            return shapes, shapes
+        return tuple(tuple(tuple(value + cell[axis % 3] for axis, value in enumerate(box)) for box in boxes)
+                     for boxes in shapes)
+
+    return lambda cell: geometry(cell)[0], lambda cell: geometry(cell)[1]
+
+
+def traversal_stance(blocks, cell):
+    """Return the verified static feet height at the cell center, or False/None."""
+    x, y, z = cell
+    support, body = _traversal_shapes(blocks)
+    height = _tread_level(support, x + .5, z + .5, y - .5, y + .5, clearance=body)
+    return height if height is None or height is False or round(height) == y else False
+
+
+def traversal_footing(blocks, feet):
+    """Confirm static support and clearance at the actual feet, allowing wire rounding."""
+    x, height, z = feet
+    support, body = _traversal_shapes(blocks)
+    return _tread_level(support, x, z, height - _LEVEL_TOLERANCE, height + _LEVEL_TOLERANCE, clearance=body)
+
+
+def traversal_sweep(blocks, origin, destination, *, end_height=None, axis_orders=False):
+    """Resolve a dry sweep to horizontal coordinates, optionally requiring its end height."""
+    x, height, z = origin
+    support, body = _traversal_shapes(blocks)
+    start = _tread_level(support, x, z, height - _LEVEL_TOLERANCE, height + _LEVEL_TOLERANCE, clearance=body)
+    if start is None or start is False:
+        return start
+    result = _tread_sweep(support, (x, start, z), destination, end_height=end_height,
+                         axis_orders=axis_orders, clearance=body)
+    if (end_height is not None and result is not None and result is not False
+            and abs(result - end_height) > _LEVEL_TOLERANCE):
+        return False
+    return result
 
 
 def tread_direct(blocks, origin, cell, *, axis_orders=False):

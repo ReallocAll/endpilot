@@ -70,6 +70,17 @@ _ORDINARY_MINING_REACH = 4.5
 _ORDINARY_FLUID_BLOCKS = frozenset({
     "minecraft:water", "minecraft:flowing_water", "minecraft:lava", "minecraft:flowing_lava",
 })
+_CONDITIONAL_TRAVERSAL_BLOCKS = frozenset({
+    "minecraft:big_dripleaf", "minecraft:small_dripleaf_block", "minecraft:powder_snow",
+    "minecraft:frosted_ice", "minecraft:scaffolding", "minecraft:ladder", "minecraft:vine",
+    "minecraft:weeping_vines", "minecraft:twisting_vines", "minecraft:cave_vines",
+    "minecraft:cave_vines_body_with_berries", "minecraft:cave_vines_head_with_berries",
+    "minecraft:fire", "minecraft:soul_fire", "minecraft:cactus", "minecraft:sweet_berry_bush", "minecraft:farmland",
+    "minecraft:pointed_dripstone", "minecraft:web", "minecraft:portal", "minecraft:end_portal",
+    "minecraft:end_gateway", "minecraft:bubble_column", "minecraft:trip_wire",
+    "minecraft:moving_block", "minecraft:piston_arm_collision", "minecraft:sticky_piston_arm_collision",
+})
+_CONDITIONAL_TRAVERSAL_SUFFIXES = ("_door", "trapdoor", "fence_gate", "_pressure_plate", "campfire", "_egg")
 _FALLING_BLOCKS = frozenset({
     "minecraft:sand", "minecraft:red_sand", "minecraft:gravel",
     "minecraft:suspicious_sand", "minecraft:suspicious_gravel",
@@ -1562,6 +1573,44 @@ class Blocks:
             return None
         extra = self.observed_block(position, layer=1)
         return state.dry_collision_boxes if extra is not None and extra.is_air is True else None
+
+    def _static_traversal_shapes(
+        self, position: tuple[int, int, int],
+    ) -> tuple[BlockCollisionBoxes, BlockCollisionBoxes] | Literal[False] | None:
+        """Return support and body shapes for ordinary dry movement through a cell."""
+        if self._protocol != 2225 or self._custom_blocks:
+            return None
+        support, body = [], []
+        for layer in (0, 1):
+            observed = self.observed_block(position, layer=layer)
+            if observed is None:
+                return None
+            if observed.is_air is True:
+                continue
+            state = self._vanilla_state(observed.runtime_id)
+            if state is None:
+                return None
+            if (state.unsafe_support or state.piston_face is not None or _is_falling_block(state.name)
+                    or state.name in _CONDITIONAL_TRAVERSAL_BLOCKS
+                    or state.name.endswith(_CONDITIONAL_TRAVERSAL_SUFFIXES)):
+                return False
+            if state.name in _ORDINARY_FLUID_BLOCKS:
+                # Dry traversal may overhang a fluid below the feet, but cannot enter it or stand on it.
+                body.append(_UNIT_BOX)
+                continue
+            boxes = self.observed_block_collision_boxes(position, layer=layer)
+            if boxes is None:
+                return None
+            solids = tuple(box for box in boxes if all(box[i] < box[i + 3] for i in range(3)))
+            body.extend(solids)
+            if state.friction != 0.6:
+                continue
+            if solids and state.name == "minecraft:snow_layer":
+                backing = self._snow_layer_support(position)
+                if backing is not True:
+                    return backing
+            support.extend(solids)
+        return tuple(support), tuple(body)
 
     def observed_biome(self, position: tuple[int, int, int]) -> int | None:
         """Return the current column's observed biome ID at an integer block position."""

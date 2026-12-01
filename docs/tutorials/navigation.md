@@ -441,7 +441,7 @@ the observer before completion counts toward `timeout`.
 
 | Goal | What it matches |
 | --- | --- |
-| `FootGoal((x, y, z))` | A supported stance at the center of the specified feet block. The feet stand at the surface height, which can be fractional on a stair tread or slab. |
+| `FootGoal((x, y, z))` | A supported stance at the center of the specified feet block. The feet stand at the surface height, which can be fractional on a stair tread, slab, or lily pad. |
 | `XZGoal((x, z))`, `NearXZGoal((x, z), radius)`, `YGoal(y)` | A feet column, a horizontal radius around a column, or a feet block height. |
 | `NearGoal((x, y, z), radius)` | An inclusive three-dimensional radius around a world point. The search measures from the candidate feet point. |
 | `BlockFaceGoal(position)` | A stance at a horizontal face of an observed block on the same level. Pass the resulting position and face to `open_container()` when approaching an ordinary chest. |
@@ -592,12 +592,34 @@ around the body, then checks a path from that pose to a supported stance.
 An ordinary short jump or one-block descent can use an off-center start
 when navigation verifies support, the swept path, and the landing.
 
-Navigation can walk over connected stair treads and supported slab
-landings. It checks the swept footprint as the surface height changes and
-uses the actual standing height at the landing. Thin snow with an empty
-collision shape can be traversed above dry support when the remaining
-clearance is observed. One-block gaps and platform drops still have their
-own support and landing checks.
+Navigation can walk over connected stair treads, supported slab landings,
+and verified stable thin surfaces. Planning and movement use the observed
+collision geometry to check the support height, the space swept by the body
+in both block layers, and the footing needed to stop. A ceiling can block
+the step between two individually clear stances.
+
+On protocol 2225, the bot can walk across a row of observed lily pads over
+water and settle on the far bank or on a supported pad. In this example,
+the bot starts at `(46.5, 200, 48.5)`. Seven pads in cells `(47..53, 200, 48)`
+sit above source water and connect the two banks. Give navigation the far
+bank as the only goal, with swimming, sprinting, parkour, digging, and
+placement disabled.
+
+```python
+from endpilot import FootGoal, NavigationRules
+
+rules = NavigationRules(
+    allow_swimming=False, allow_sprinting=False, allow_parkour=False,
+    max_digs=0, max_placements=0,
+)
+result = await bot.navigate(FootGoal((54, 200, 48)), rules=rules)
+print(result.status, result.stand_position)
+```
+
+To stop on a lily pad in the same layout, use its cell `(51, 200, 48)` as
+the sole goal. The result reports the feet block at Y200, and the bot
+stands on the leaf at Y200.09375. A break in the row with no verified
+crossing or alternate route can make the goal `unreachable`.
 
 `plan_navigation()` can route across a one-block gap with observed stone
 support on both banks and observed jump clearance. `navigate()` can continue
@@ -658,17 +680,20 @@ a settled stance within 0.12 blocks horizontally of the target block's center.
 When the landing is along the route, navigation continues toward the original
 goal.
 
-On protocol 2225, ordinary same-level walking can pass through observed vanilla
-`minecraft:dandelion`, `minecraft:short_grass`, and `minecraft:wildflowers`
-in the primary feet layer.
-The extra feet layer and both head layers must contain observed air, and the
-floor must provide safe support. The same vegetation is allowed at the
-launch stance of a one-block descent, but not at its landing or runout.
-Ordinary walking also admits the supported dry ground-cover blocks, including
-leaf litter, pink petals, small flowers, mushrooms, and Nether roots, only in
-the primary feet layer and with observed air in the support's extra layer.
-Passable ground cover does not imply that slowing, damaging, or interactive
-blocks are treated as air.
+On protocol 2225, ordinary walking can pass through observed, harmless
+ground cover with known empty collision, such as `minecraft:short_grass`.
+Thin snow with known empty collision can also provide clearance. In both
+cases, the bot needs verified support underneath and room for its body along
+the step. Ground cover such as leaf litter, pink petals, small flowers,
+mushrooms, and Nether roots is checked in the primary feet layer with
+observed clearance around and below the stance. The one-block descent
+model admits supported vegetation at takeoff and requires clear, supported
+footing on landing and along the runout.
+
+Missing collision data that could affect support or clearance can yield
+`unknown`. The ordinary walking model keeps conditional surfaces such as
+tilting big dripleaf out of its stable footholds. Hazardous and interactive
+blocks keep their own movement and interaction rules.
 A one-block ascent can enter beneath a known full-cell vanilla leaf canopy
 when the launch and both landing body layers still have clear space.
 With standard Survival movement, ordinary routes can cross observed dry grass

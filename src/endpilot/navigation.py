@@ -13,10 +13,13 @@ import math
 import re
 from typing import Literal
 
-from .stair_motion import is_stair_ascent, stair_edge, tread_direct, tread_footing, tread_kind, tread_stance
+from .stair_motion import (
+    _footprint, is_stair_ascent, stair_edge, tread_direct, tread_footing, tread_kind, tread_stance,
+    traversal_footing, traversal_stance, traversal_sweep,
+)
 from .simulation import (
     PlayerSimulationControls, PlayerSimulationState, _GROUND_FRICTION, _JUMP_BOOST_PER_LEVEL, _JUMP_TAKEOFF_SPEED,
-    _PLAYER_HALF_WIDTH, _OrdinaryEdge, _capture_terrain, _collision_pose, _feet_support, _jump_step,
+    _PLAYER_HALF_WIDTH, _POSE_TOLERANCE, _OrdinaryEdge, _capture_terrain, _collision_pose, _feet_support, _jump_step,
     _manual_acceleration, _ordinary_launch_pose, _ordinary_step_edge, simulate_player_step,
 )
 from .block_raycast import (
@@ -792,11 +795,15 @@ class _GoalState:
         interaction_stance: Callable[[Cell], bool | None] | None = None,
         edge_pose: bool = False,
         feet: Point | None = None,
+        traversal_only: Callable[[Cell, Point | None], bool] | None = None,
     ) -> tuple[bool | None, tuple[BlockFaceMatch, ...]]:
         goal = self.goal
+        if (isinstance(goal, (BlockFaceGoal, BlockInteractionGoal, BlockPlacementGoal))
+                and (edge_pose or traversal_only is not None and traversal_only(cell, eye))):
+            return False, ()
         if edge_pose:
             assert eye is not None
-            if isinstance(goal, (FootGoal, BlockFaceGoal, BlockInteractionGoal, BlockPlacementGoal)):
+            if isinstance(goal, FootGoal):
                 return False, ()
         if isinstance(goal, FootGoal):
             return cell == goal.position, ()
@@ -860,7 +867,7 @@ class _GoalState:
 
         values = tuple(child.check(cell, eye=eye, visibility_standing=visibility_standing,
                                    edited_blocks=edited_blocks, interaction_stance=interaction_stance,
-                                   edge_pose=edge_pose, feet=feet)
+                                   edge_pose=edge_pose, feet=feet, traversal_only=traversal_only)
                        for child in self.children)
         if isinstance(goal, AllGoal):
             if any(value is False for value, _ in values):
@@ -1369,6 +1376,55 @@ class _StandingGraph:
                 and abs(source[0] - destination[0]) + abs(source[2] - destination[2]) == 1
                 and (self.tread_kind(source) is not None or self.tread_kind(destination) is not None))
 
+    def _traversal_shape_cell(self, cell: Cell) -> bool:
+        if (not self._fractional_feet or self.is_door(cell)
+                or any(plate == cell for plate, _ in self.rules.pressure_passages)):
+            return False
+        x, y, z = cell
+        for position in (cell, (x, y - 1, z)):
+            block = self.blocks.observed_block(position)
+            if block is not None and block.is_air is not True:
+                state = self.blocks._vanilla_state(block.runtime_id)
+                if position != cell and (state is None or state.name == "minecraft:grass_path"
+                                         or not (state.collision_boxes or state.dry_collision_boxes)):
+                    # The calibrated path keeps its existing dry-stance rules. A floor without
+                    # any reported solids supplies no other surface to consider for traversal.
+                    continue
+                if state is None or not state.unit_cube:
+                    return True
+        return False
+
+    def traversal_cell(self, cell: Cell) -> bool:
+        return (self._traversal_shape_cell(cell) and self.tread_kind(cell) is None
+                and not (self.carpet_walking and self.blocks._walking_carpet(cell))
+                and self._level_stance(cell) is not True)
+
+    def traversal_pose(self, cell: Cell, feet: Point) -> bool:
+        if self.traversal_cell(cell):
+            return True
+        x, height, z = feet
+        return (abs(height - cell[1]) > _POSE_TOLERANCE
+                and any(self.traversal_cell((bx, cell[1], bz))
+                        for bx in _footprint(x) for bz in _footprint(z) if (bx, bz) != cell[::2]))
+
+    def uses_traversal(self, source: Cell, destination: Cell) -> bool:
+        return (abs(source[1] - destination[1]) <= 1
+                and abs(source[0] - destination[0]) + abs(source[2] - destination[2]) == 1
+                and (self.traversal_cell(source) or self.traversal_cell(destination)))
+
+    def traversal_edge(self, source: Cell, destination: Cell, *, feet: Point | None = None) -> bool | None:
+        if feet is None:
+            height = traversal_stance(self.blocks, source)
+            if height is False or height is None:
+                return height
+            feet = source[0] + .5, height, source[2] + .5
+        height = traversal_stance(self.blocks, destination)
+        if height is False or height is None:
+            return height
+        end = destination[0] + .5, destination[2] + .5
+        swept = traversal_sweep(self.blocks, feet, end, end_height=height, axis_orders=True)
+        return None if swept is None else swept is not False
+
     def walk_stance(self, cell: Cell) -> bool | None:
         if self.is_door(cell):
             panel = self.blocks._open_door_panel(cell)
@@ -1383,6 +1439,9 @@ class _StandingGraph:
         if self.tread_kind(cell) is not None:
             level = tread_stance(self.blocks, cell)
             return None if level is None else level is not False
+        if self.traversal_cell(cell):
+            level = traversal_stance(self.blocks, cell)
+            return None if level is None else level is not False
         return self._level_stance(cell)
 
     def _level_stance(self, cell: Cell) -> bool | None:
@@ -1394,6 +1453,8 @@ class _StandingGraph:
     def _observed_goal_tread_height(self, cell: Cell) -> float | Literal[False] | None:
         if self.tread_kind(cell) is not None:
             return tread_stance(self.blocks, cell)
+        if self._traversal_shape_cell(cell):
+            return traversal_stance(self.blocks, cell)
         x, y, z = cell
         if self.blocks.observed_block(cell) is None or self.blocks.observed_block((x, y - 1, z)) is None:
             return None
@@ -1401,13 +1462,26 @@ class _StandingGraph:
 
     def _goal_feet(self, cell: Cell, eye: Point | None, *, edge_pose: bool = False) -> Point | None:
         tread = not edge_pose and self.tread_kind(cell) is not None
-        if eye is not None and (edge_pose or tread):
-            return eye[0], eye[1] - 1.62, eye[2]
-        if tread:
-            height = tread_stance(self.blocks, cell)
+        traversal = not (edge_pose or tread) and self._traversal_shape_cell(cell)
+        if eye is not None:
+            feet = eye[0], eye[1] - 1.62, eye[2]
+            if edge_pose or tread or traversal or self.traversal_pose(cell, feet):
+                return feet
+        if tread or traversal:
+            height = (traversal_stance if traversal else tread_stance)(self.blocks, cell)
             if height is not None and height is not False:
                 return cell[0] + .5, height, cell[2] + .5
         return None
+
+    def _traversal_only_stance(self, cell: Cell, eye: Point | None) -> bool:
+        feet = None if eye is None else (eye[0], eye[1] - 1.62, eye[2])
+        if feet is not None and self.traversal_pose(cell, feet):
+            height = traversal_footing(self.blocks, feet)
+        elif self.traversal_cell(cell):
+            height = traversal_stance(self.blocks, cell)
+        else:
+            return False
+        return height is not None and height is not False
 
     def check_goal(
         self, goal: _GoalState, cell: Cell, *, eye: Point | None = None,
@@ -1416,11 +1490,11 @@ class _StandingGraph:
     ) -> tuple[bool | None, tuple[BlockFaceMatch, ...]]:
         # Traversal over partial-height surfaces does not establish a block interaction stance.
         edited_blocks = self.blocks if isinstance(self.blocks, _EditedBlocks) else None
-        feet = self._goal_feet(cell, eye, edge_pose=edge_pose)
+        feet = self._goal_feet(cell, eye, edge_pose=edge_pose) if goal.has_near_goal() else None
         return goal.check(cell, eye=eye, visibility_standing=visibility_standing,
                           edited_blocks=edited_blocks,
                           interaction_stance=self._interaction_stance if self.grass_path_walking else None,
-                          edge_pose=edge_pose, feet=feet)
+                          edge_pose=edge_pose, feet=feet, traversal_only=self._traversal_only_stance)
 
     def _interaction_stance(self, cell: Cell) -> bool | None:
         return self.blocks._flat_stance(cell, allow_vegetation=True)
@@ -1621,6 +1695,11 @@ class _StandingGraph:
                 return False
             checks = self.walk_stance(source), self.walk_stance(destination)
             return False if False in checks else True if all(checks) else None
+        uses_traversal = self.uses_traversal(source, destination)
+        if uses_traversal:
+            traversed = self.traversal_edge(source, destination, feet=tread_origin)
+            if traversed is True or source[1] == destination[1]:
+                return traversed
         if self.carpet_walking and (self.blocks._walking_carpet(source) or self.blocks._walking_carpet(destination)):
             if source[1] != destination[1] or abs(source[0] - destination[0]) + abs(source[2] - destination[2]) != 1:
                 return False
@@ -2229,15 +2308,16 @@ class _StandingGraph:
         if not self.in_bounds(start):
             return NavigationPlan(*args, "unreachable")
         tread_start = self.tread_kind(start) is not None
-        actual_feet = None
-        if start_eye is not None and (entry_edge is not None or tread_start):
-            actual_feet = start_eye[0], start_eye[1] - 1.62, start_eye[2]
+        actual_feet = None if start_eye is None else (start_eye[0], start_eye[1] - 1.62, start_eye[2])
+        traversal_start = actual_feet is not None and self.traversal_pose(start, actual_feet)
+        if entry_edge is None and not (tread_start or traversal_start):
+            actual_feet = None
 
         def start_stance():
             if entry_edge is not None:
                 return entry_edge(start)
-            if actual_feet is not None and tread_start:
-                height = tread_footing(self.blocks, actual_feet)
+            if actual_feet is not None and (tread_start or traversal_start):
+                height = (traversal_footing if traversal_start else tread_footing)(self.blocks, actual_feet)
                 return None if height is None else height is not False
             return self.walk_stance(start)
 
@@ -2268,13 +2348,26 @@ class _StandingGraph:
             if first and offset_tread and entry_edge is not None:
                 # Its actual footprint defines entry, including an adjacent diagonal tread.
                 return entry_edge(destination)
-            if first and actual_feet is not None and graph.uses_tread(source, destination):
-                height = tread_footing(graph.blocks, actual_feet)
-                if height is None or height is False:
-                    return height
-                tread_origin = actual_feet[0], height, actual_feet[2]
-            elif first and entry_edge is not None:
-                return entry_edge(destination)
+            if first and traversal_start and entry_edge is None:
+                if (abs(source[1] - destination[1]) > 1
+                        or abs(source[0] - destination[0]) + abs(source[2] - destination[2]) != 1
+                        or graph.is_door(destination)
+                        or any(plate == destination for plate, _ in graph.rules.pressure_passages)):
+                    return False
+                # An observed contact may stand across the edge of this cell. Its center
+                # cannot authorize a departure towards some other standing cell.
+                return graph.traversal_edge(source, destination, feet=actual_feet)
+            if first:
+                if actual_feet is not None:
+                    traversal = graph.uses_traversal(source, destination)
+                    if traversal or graph.uses_tread(source, destination):
+                        footing = traversal_footing if traversal else tread_footing
+                        height = footing(graph.blocks, actual_feet)
+                        if height is None or height is False:
+                            return height
+                        tread_origin = actual_feet[0], height, actual_feet[2]
+                if tread_origin is None and entry_edge is not None:
+                    return entry_edge(destination)
             return graph.edge(source, destination, bounded=bounded, ascent_start=ascent_start if first else None,
                               tread_origin=tread_origin, ordinary_start=ordinary_start if first else None)
 

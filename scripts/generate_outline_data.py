@@ -297,6 +297,9 @@ def collision_shape(row):
     elif name in _WOOL_CARPETS:
         if row["states"] != "{}" or row["collision_shapes"] != _WOOL_CARPET_COLLISION:
             raise ValueError(f"unexpected wool carpet state or collision geometry for {row['name']}")
+    elif name == "waterlily":
+        if row["states"] != "{}" or row["collision_shapes"] != [[1 / 16, 0, 1 / 16, 15 / 16, 3 / 32, 15 / 16]]:
+            raise ValueError(f"unexpected waterlily state or collision geometry for {row['name']}")
     elif name == "grass_path":
         if row["states"] != "{}" or row["collision_shapes"] != [[0, 0, 0, 1, 0.9375, 1]]:
             raise ValueError(f"unexpected grass path state or collision geometry for {row['name']}")
