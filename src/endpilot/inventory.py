@@ -8,7 +8,7 @@ from itertools import count
 from math import isfinite
 from typing import Literal
 
-from ._armor_values_2225 import ARMOR_VALUES
+from .data.v2225.armor_values import ARMOR_VALUES
 
 
 @dataclass(frozen=True, slots=True)

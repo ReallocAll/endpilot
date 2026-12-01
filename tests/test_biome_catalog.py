@@ -62,7 +62,7 @@ class BiomeCatalogTests(unittest.TestCase):
             vanilla_biomes(protocol=2193)
 
     def test_packaged_catalog_records_its_source_and_generator_rejects_unpinned_bytes(self):
-        data = json.loads(files("endpilot").joinpath("data", "biomes-2225.json").read_bytes())
+        data = json.loads(files("endpilot").joinpath("data", "v2225", "biomes.json").read_bytes())
         self.assertEqual(data["source"], "EndstoneMC/bedrock-data@40570f03ef64e37c71a81388b52fd55da5d73521:biomes.json")
         self.assertEqual(data["protocol"], 2225)
         generator = Path(__file__).resolve().parents[1] / "scripts/generate_biome_data.py"

@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from struct import Struct
 
-from ._painting_motifs_2225 import MOTIF_SIZES as _MOTIF_SIZES
+from .data.v2225.painting_motifs import MOTIF_SIZES as _MOTIF_SIZES
 from .entities import PaintingSnapshot
 
 

@@ -79,7 +79,7 @@ class EntityCrouchTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(waiting, return_exceptions=True)
 
     async def test_stock_spawn_seeds_crouch_and_metadata_publishes_a_complete_snapshot(self):
-        fixture = Path(__file__).with_name("fixtures") / "remote-player-add-2225.hex"
+        fixture = Path(__file__).with_name("fixtures") / "v2225/remote-player-add.hex"
         raw = RawPacket(12, bytes.fromhex(fixture.read_text(encoding="ascii")))
         await self.join(raw)
         initial = self.entity(1)

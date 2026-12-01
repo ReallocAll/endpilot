@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from endpilot import Bot, ItemRegistrySnapshot, vanilla_item_stack_limits
-from endpilot._stack_limits_2225 import STACK_LIMITS
+from endpilot.data.v2225.stack_limits import STACK_LIMITS
 from endpilot.protocol import write_batch
 
 from test_scheduled_input import Wire

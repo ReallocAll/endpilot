@@ -7,8 +7,8 @@ from typing import NamedTuple
 
 from bedrock_protocol import nbt
 
-from ._entity_dimensions_2225 import ENTITY_DIMENSIONS as _DIMENSIONS_2225
-from ._entity_type_families_2225 import ENTITY_TYPE_FAMILIES as _FAMILIES_2225
+from .data.v2225.entity_dimensions import ENTITY_DIMENSIONS as _DIMENSIONS_2225
+from .data.v2225.entity_type_families import ENTITY_TYPE_FAMILIES as _FAMILIES_2225
 
 
 class VanillaEntityDimensions(NamedTuple):

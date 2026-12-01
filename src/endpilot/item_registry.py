@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from ._stack_limits_2225 import STACK_LIMITS as _STACK_LIMITS_2225
+from .data.v2225.stack_limits import STACK_LIMITS as _STACK_LIMITS_2225
 
 
 def vanilla_item_stack_limits(protocol: int = 2225) -> Mapping[str, int]:

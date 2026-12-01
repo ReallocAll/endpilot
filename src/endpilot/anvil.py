@@ -39,7 +39,7 @@ class _EnchantmentRules(TypedDict):
 
 @cache
 def _anvil_catalogue() -> tuple[dict[str, _ItemRules], dict[int, _EnchantmentRules]]:
-    data = json.loads(files("endpilot").joinpath("data", "anvil-2225.json").read_bytes())
+    data = json.loads(files("endpilot").joinpath("data", "v2225", "anvil.json").read_bytes())
     return data["items"], {int(kind): rules for kind, rules in data["enchantments"].items()}
 
 

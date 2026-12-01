@@ -8,7 +8,7 @@ from math import isfinite
 from pathlib import Path
 
 
-_OBSERVATIONS = Path(__file__).with_name("mining-observations-2225.json")
+_OBSERVATIONS = Path(__file__).with_name("data") / "v2225/mining-observations.json"
 _BEDROCK_DATA_REVISION = "40570f03ef64e37c71a81388b52fd55da5d73521"
 _BDS_VERSION = "1.26.66.1"
 _NATIVE_BUILD = 53696239

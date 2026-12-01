@@ -8,7 +8,7 @@ from pathlib import Path
 from bedrock_source import SOURCE_REVISION, load_json
 
 
-OUTPUT = Path(__file__).resolve().parents[1] / "src/endpilot/data/biomes-2225.json"
+OUTPUT = Path(__file__).resolve().parents[1] / "src/endpilot/data/v2225/biomes.json"
 
 
 def generate(checkout: Path) -> bytes:

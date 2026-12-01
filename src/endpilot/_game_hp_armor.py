@@ -1,6 +1,6 @@
 """Fixed vanilla armor fields and ordinary armor damage reduction."""
 
-from ._armor_values_2225 import ARMOR_VALUES
+from .data.v2225.armor_values import ARMOR_VALUES
 from .item_registry import ItemRegistrySnapshot
 
 

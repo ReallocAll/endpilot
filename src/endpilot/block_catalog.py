@@ -37,7 +37,7 @@ class VanillaBlock:
 
 @cache
 def _blocks_2225() -> Mapping[str, VanillaBlock]:
-    data = json.loads(files("endpilot").joinpath("data", "harvest-2225.json").read_bytes())
+    data = json.loads(files("endpilot").joinpath("data", "v2225", "harvest.json").read_bytes())
     metadata = data["block_catalog"]
     tools = metadata["tools"]
     unknown_qualification = set(metadata["unknown_qualification"])
@@ -79,7 +79,7 @@ def vanilla_blocks(protocol: int = 2225) -> Mapping[str, VanillaBlock]:
 
 @cache
 def _block_drops_2225():
-    data = json.loads(files("endpilot").joinpath("data", "block-drops-2225.json").read_bytes())
+    data = json.loads(files("endpilot").joinpath("data", "v2225", "block-drops.json").read_bytes())
     columns = {tool: column for column, tool in enumerate(data["tools"])}
     profiles = data["profiles"]
     return columns, {block: ((item,), profiles[profile]) for block, (item, profile) in data["blocks"].items()}

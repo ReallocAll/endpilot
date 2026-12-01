@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from endpilot import Bot
-from endpilot._armor_values_2225 import ARMOR_VALUES
+from endpilot.data.v2225.armor_values import ARMOR_VALUES
 
 import test_creative_inventory as fixture
 

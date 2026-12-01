@@ -7,8 +7,8 @@ from typing import Literal
 
 from bedrock_protocol import GameType
 
-from ._armor_values_2225 import ARMOR_VALUES
-from ._stack_limits_2225 import STACK_LIMITS
+from .data.v2225.armor_values import ARMOR_VALUES
+from .data.v2225.stack_limits import STACK_LIMITS
 from .compression import PacketConnection
 from .inventory import (
     _ARMOR_SLOT_NAMES, _DAMAGE_OFFHAND_SLOT, _CraftingGridEndpoint, _armor_slot_index, _correct_observed_item,

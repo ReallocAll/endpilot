@@ -71,13 +71,13 @@ class VanillaBlockState:
 
 @cache
 def _catalog() -> tuple[tuple[VanillaBlockState | None, ...], dict[int, int]]:
-    resource = files("endpilot").joinpath("data", "harvest-2225.json")
+    resource = files("endpilot").joinpath("data", "v2225", "harvest.json")
     data = json.loads(resource.read_text(encoding="utf-8"))
-    resource = files("endpilot").joinpath("data", "outline-2225.json")
+    resource = files("endpilot").joinpath("data", "v2225", "outline.json")
     outlines = json.loads(resource.read_text(encoding="utf-8"))
     boxes = tuple(None if box is None else tuple(box) for box in outlines["boxes"])
     unresolved_overhang_id = outlines["unresolved_overhang_id"]
-    resource = files("endpilot").joinpath("data", "collision-2225.json")
+    resource = files("endpilot").joinpath("data", "v2225", "collision.json")
     collision = json.loads(resource.read_text(encoding="utf-8"))
     collision_shapes = tuple(None if shape is None else tuple(map(tuple, shape)) for shape in collision["shapes"])
     dry_collision_shapes = {index: collision_shapes[shape_id] for index, shape_id in collision["dry_shape_ids"]}
@@ -122,7 +122,7 @@ def vanilla_block_state(runtime_id: int, *, hashed: bool) -> VanillaBlockState |
 
 @cache
 def _state_lookup():
-    resource = files("endpilot").joinpath("data", "harvest-2225.json")
+    resource = files("endpilot").joinpath("data", "v2225", "harvest.json")
     data = json.loads(resource.read_text(encoding="utf-8"))
     lookup = data["state_lookup"]
     by_name = {}
@@ -154,7 +154,7 @@ def _vanilla_state_properties(name: str, runtime_id: int, *, hashed: bool) -> di
 
 @cache
 def _block_identities_2193():
-    table = files("endpilot").joinpath("data", "block-states-2193.json")
+    table = files("endpilot").joinpath("data", "v2193", "block-states.json")
     data = json.loads(table.read_bytes())
     by_index, by_hash = {}, {}
     for index, (name, properties, _, block_hash) in data["states"]:

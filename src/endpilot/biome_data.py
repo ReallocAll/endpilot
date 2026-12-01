@@ -53,7 +53,7 @@ def _read_biome_definitions(packet) -> Mapping[str, BiomeDefinition] | None:
 
 @cache
 def _biomes_2225() -> Mapping[int, VanillaBiome]:
-    data = json.loads(files("endpilot").joinpath("data", "biomes-2225.json").read_bytes())
+    data = json.loads(files("endpilot").joinpath("data", "v2225", "biomes.json").read_bytes())
     return MappingProxyType({
         biome_id: VanillaBiome(biome_id, name, float(temperature), float(downfall), rain, tuple(tags))
         for biome_id, name, temperature, downfall, rain, tags in data["biomes"]

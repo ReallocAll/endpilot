@@ -831,7 +831,7 @@ class RemotePlayerViewTests(unittest.TestCase):
 
     def test_reads_initial_stance_from_an_anonymized_stock_add_player_body(self):
         # Protocol 2225 AddPlayer before PLAYER_SPAWN, with synthetic identity fields.
-        fixture = Path(__file__).with_name("fixtures") / "remote-player-add-2225.hex"
+        fixture = Path(__file__).with_name("fixtures") / "v2225/remote-player-add.hex"
         raw = RawPacket(self.b.AddPlayerPacket.ID, bytes.fromhex(fixture.read_text(encoding="ascii")))
         player = self.protocol.decode(raw)
         self.assertTrue(player.uuid == UUID("00000000-0000-4000-8000-000000000001"), "Expected the fixture UUID")

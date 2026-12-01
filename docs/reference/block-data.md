@@ -1,5 +1,11 @@
 # Bedrock data tables
 
+The SDK bundles its runtime tables by protocol in
+[`data/v2225/`](../../src/endpilot/data/v2225) and
+[`data/v2193/`](../../src/endpilot/data/v2193). The source distribution also
+includes the [generator inputs](../../scripts/data/v2225) and the
+[packet test fixtures](../../tests/fixtures/v2225).
+
 ## Look up vanilla block properties
 
 `vanilla_blocks(protocol=2225)` returns a cached read-only mapping of canonical
@@ -43,13 +49,13 @@ the source distribution. The data records tool qualification and survival
 crack progress from Windows vanilla Bedrock Dedicated Server `1.26.66.1`,
 build `53696234`, and per-state mining speeds from Linux vanilla Bedrock
 Dedicated Server `1.26.66.1`, build `53696239`. Both builds use protocol `2225`.
-[Packaged mining observations](../../scripts/mining-observations-2225.json)
+[Packaged mining observations](../../scripts/data/v2225/mining-observations.json)
 
 The same table packages exact block states observed to break in stock
 survival. The generator verifies each recorded palette index and network
 hash against the pinned palette. The observations cover each recorded
 permutation individually and include confirmed breaks that left a different
-block such as water in the same cell. [Survival break observations](../../scripts/survival-break-observations-2225.json)
+block such as water in the same cell. [Survival break observations](../../scripts/data/v2225/survival-break-observations.json)
 
 From the source tree or unpacked source distribution, pass a checkout at the
 pinned revision to the generators. Python 3.12 or later and the packaged
@@ -72,10 +78,19 @@ The session lookup table uses a native registry export from stock Windows
 BDS 1.26.52.3, build 51798905, with Endstone 0.11.14. Open `/devtools` and
 choose **File → Export All** to capture `block_palette.nbt` and
 `block_states.json`. The generator verifies the exported identities and the
-bundled 2225 table against their pinned digests. It writes sequential index
-ranges for identical states and the remaining 2193 identities.
+original 2225 base against their pinned digests. It writes sequential index
+ranges for identical states and the remaining 2193 identities. The SDK
+resolves those ranges against the bundled 2225 harvest table.
 [Endstone DevTools exporter](https://github.com/EndstoneMC/endstone/blob/v0.11.14/src/endstone/core/devtools/vanilla_data.cpp)
 
+From a full EndPilot checkout, extract the original base table from Git. The
+Python command preserves the bytes used for the digest. Use the resulting
+file with `--base` when running the generator from either the checkout or
+an unpacked source distribution.
+
 ```sh
-python scripts/generate_block_states.py /path/to/bds/data
+python -c "import subprocess; from pathlib import Path; Path('harvest-base.json').write_bytes(subprocess.check_output(['git', 'cat-file', 'blob', '56f3b5ccbabd8ca915d41a6784ea5c1cc21f4ca5']))"
+python scripts/generate_block_states.py /path/to/bds/data --base /path/to/harvest-base.json --check
 ```
+
+Omit `--check` to write the delta to `src/endpilot/data/v2193/block-states.json`.

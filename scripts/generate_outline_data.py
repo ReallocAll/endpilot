@@ -13,7 +13,7 @@ from bedrock_source import SOURCE_REVISION, load_json
 from generate_harvest_data import parse_properties
 
 
-DATA = Path(__file__).resolve().parents[1] / "src/endpilot/data"
+DATA = Path(__file__).resolve().parents[1] / "src/endpilot/data/v2225"
 _LIQUIDS = {"minecraft:water", "minecraft:flowing_water", "minecraft:lava", "minecraft:flowing_lava"}
 _DYNAMIC = {
     "minecraft:piston", "minecraft:sticky_piston", "minecraft:piston_arm_collision",
@@ -431,7 +431,7 @@ def main():
     block_types = load_json(args.bedrock_data_checkout, "block_types.json")["block_types"]
     outline, report = generate(rows)
     collision, supported, shapes = generate_collision(rows, block_types)
-    for filename, expected in (("outline-2225.json", outline), ("collision-2225.json", collision)):
+    for filename, expected in (("outline.json", outline), ("collision.json", collision)):
         output = DATA / filename
         if args.check:
             if output.read_text(encoding="utf-8") != expected:
@@ -441,8 +441,8 @@ def main():
     if args.report:
         args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     counts = {reason: group["states"] for reason, group in report["classes"].items()}
-    print(f"outline-2225.json: {len(outline)} bytes, {report['unique_boxes']} distinct boxes, {counts}")
-    print(f"collision-2225.json: {len(collision)} bytes, {shapes} distinct shapes, {supported} supported states")
+    print(f"outline.json: {len(outline)} bytes, {report['unique_boxes']} distinct boxes, {counts}")
+    print(f"collision.json: {len(collision)} bytes, {shapes} distinct shapes, {supported} supported states")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
-scripts/mining-observations-2225.json text eol=lf
-src/endpilot/data/biomes-2225.json text eol=lf
-src/endpilot/data/block-states-2193.json text eol=lf
-src/endpilot/data/harvest-2225.json text eol=lf
-src/endpilot/data/outline-2225.json text eol=lf
+scripts/data/v2225/mining-observations.json text eol=lf
+src/endpilot/data/v2225/biomes.json text eol=lf
+src/endpilot/data/v2193/block-states.json text eol=lf
+src/endpilot/data/v2225/harvest.json text eol=lf
+src/endpilot/data/v2225/outline.json text eol=lf

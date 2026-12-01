@@ -619,7 +619,7 @@ class EntityLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_all_add_families_publish_immutable_physical_snapshots(self):
         await self.join()
         b = self.b
-        player_fixture = Path(__file__).with_name("fixtures") / "remote-player-add-2225.hex"
+        player_fixture = Path(__file__).with_name("fixtures") / "v2225/remote-player-add.hex"
         raw_player = RawPacket(b.AddPlayerPacket.ID, bytes.fromhex(player_fixture.read_text(encoding="ascii")))
         player = UUID("00000000-0000-4000-8000-000000000001")
         painting = PaintingSnapshot(-4294967287, 10, (8.0, 223.0, 13.96875), 2, "unpacked")

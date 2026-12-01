@@ -12,8 +12,8 @@ from bedrock_source import SOURCE_REVISION, load_json
 
 STATE_VERSION = 18168865
 STATE_COUNT = 23960
-OUTPUT = Path(__file__).resolve().parents[1] / "src" / "endpilot" / "data" / "harvest-2225.json"
-_BREAK_OBSERVATIONS = Path(__file__).with_name("survival-break-observations-2225.json")
+OUTPUT = Path(__file__).resolve().parents[1] / "src/endpilot/data/v2225/harvest.json"
+_BREAK_OBSERVATIONS = Path(__file__).with_name("data") / "v2225/survival-break-observations.json"
 
 # The pinned palette stores block properties as flat SNBT compounds.
 _PROPERTY = re.compile(r"(?P<name>'[^'\\]+'|[A-Za-z0-9_]+):(?P<value>'[^'\\]*'|-?[0-9]+b?)(?P<end>[,}])")

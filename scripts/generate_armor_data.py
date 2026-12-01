@@ -6,7 +6,7 @@ from pathlib import Path
 from bedrock_source import SOURCE_REVISION, load_json
 
 
-OUTPUT = Path(__file__).resolve().parents[1] / "src/endpilot/_armor_values_2225.py"
+OUTPUT = Path(__file__).resolve().parents[1] / "src/endpilot/data/v2225/armor_values.py"
 
 
 def generate(checkout: Path) -> str:

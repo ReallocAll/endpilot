@@ -9,7 +9,7 @@ from typing import Literal
 
 from bedrock_protocol import nbt
 
-from ._stack_limits_2225 import STACK_LIMITS
+from .data.v2225.stack_limits import STACK_LIMITS
 from .block_data import lookup_vanilla_block_state, vanilla_block_state
 from .containers import _same_slot
 from .inventory import _PLAYER_CONTAINERS, _correct_observed_item, _receipt_slot, _response_item

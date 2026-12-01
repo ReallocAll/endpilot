@@ -7,7 +7,7 @@ from functools import partial
 import math
 from typing import TYPE_CHECKING
 
-from ._stack_limits_2225 import STACK_LIMITS
+from .data.v2225.stack_limits import STACK_LIMITS
 from .blocks import BlockObservation, BlockSearchResult, Blocks, BlockUpdate, MiningFaceUnavailable, _ORDINARY_MINING_REACH
 from .collection_storage import (
     CollectionStorage, CollectionStorageResult, _registered_storage_items, _store_for_collection,

@@ -774,7 +774,7 @@ class SessionTerminationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.placement_transactions(replacement)), 1)
 
     async def test_receive_budget_ends_placement_and_same_bot_can_replay_after_close(self):
-        fixture = Path(__file__).with_name("fixtures") / "stock-subchunk-2225.hex"
+        fixture = Path(__file__).with_name("fixtures") / "v2225/stock-subchunk.hex"
         raw = RawPacket(self.b.SubChunkPacket.ID, bytes.fromhex(fixture.read_text(encoding="ascii")))
         batch = write_batch([raw])
         frame = b"\x00" + zlib.compress(batch, wbits=-15)

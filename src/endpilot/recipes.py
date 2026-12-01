@@ -11,7 +11,7 @@ from math import gcd
 from operator import index
 from typing import TYPE_CHECKING, Literal, Protocol
 
-from ._stack_limits_2225 import STACK_LIMITS
+from .data.v2225.stack_limits import STACK_LIMITS
 from .compression import PacketConnection
 from .inventory import (
     HeldItemStack, _CURSOR_CONTAINER, _MAIN_INVENTORY_SIZE, _PLAYER_CONTAINERS, _CraftingGridEndpoint,
@@ -46,7 +46,7 @@ type RecipeCatalogFactory = Callable[[PacketConnection, tuple[RawPacket, ...]], 
 
 @cache
 def _vanilla_recipe_tags() -> dict[str, frozenset[str]]:
-    data = files("endpilot").joinpath("data", "recipe-tags-2225.json").read_text(encoding="utf-8")
+    data = files("endpilot").joinpath("data", "v2225", "recipe-tags.json").read_text(encoding="utf-8")
     return {tag: frozenset(items) for tag, items in json.loads(data).items()}
 
 

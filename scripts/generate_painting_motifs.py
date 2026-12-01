@@ -7,8 +7,8 @@ from pathlib import Path
 
 
 CATALOG_SHA256 = "cb30e0d1b4b8c614ce68a2f694a6d320c881bf992776424827a54fbd075f9b3f"
-CATALOG = Path(__file__).with_name("painting-motifs-2225.json")
-OUTPUT = Path(__file__).resolve().parents[1] / "src/endpilot/_painting_motifs_2225.py"
+CATALOG = Path(__file__).with_name("data") / "v2225/painting-motifs.json"
+OUTPUT = Path(__file__).resolve().parents[1] / "src/endpilot/data/v2225/painting_motifs.py"
 
 
 def generate(catalog: Path) -> str:
@@ -33,7 +33,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "catalog", type=Path, nargs="?", default=CATALOG,
-        help=f"BDS painting catalog JSON (default: {CATALOG.name} beside this script)",
+        help=f"BDS painting catalog JSON (default: {CATALOG})",
     )
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()

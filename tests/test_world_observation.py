@@ -1186,7 +1186,7 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
     async def test_stock_2225_subchunk_makes_chests_known_without_extending_coverage(self):
         # Vanilla BDS 1.26.66.1, build 53696234. Capture: double-lid-90c4752-02,
         # verification.json, before_open.LidA.raw_packets[0], timeline index 656.
-        fixture = Path(__file__).with_name("fixtures") / "stock-subchunk-2225.hex"
+        fixture = Path(__file__).with_name("fixtures") / "v2225/stock-subchunk.hex"
         body = bytes.fromhex(fixture.read_text(encoding="ascii"))
         self.assertEqual(sha256(body).hexdigest(),
                          "a6501bc0ff651f8de62b081507d9b06c261f79357d851ab81d53335d6ce6e88e")

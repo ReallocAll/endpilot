@@ -10,8 +10,8 @@ from struct import Struct
 
 
 DATA = Path(__file__).resolve().parents[1] / "src/endpilot/data"
-BASE = DATA / "harvest-2225.json"
-OUTPUT = DATA / "block-states-2193.json"
+BASE = DATA / "v2225/harvest.json"
+OUTPUT = DATA / "v2193/block-states.json"
 BASE_SHA256 = "8ebeb4102cfdfc4c840d8a56ca3f995874994eb8a3e674512ec0262a787ab76e"
 NATIVE_SHA256 = "d776f1374b5a5693c04a5c362ef8b9eb46f60a138dfd62e226bb85d29ae176a8"
 
@@ -95,8 +95,8 @@ def read_native(export):
         yield name, props, version, native_hash
 
 
-def read_base(path):
-    table = json.loads(path.read_bytes())
+def read_base(payload: bytes):
+    table = json.loads(payload)
     layout_tables = table["state_lookup"]
     first = 0
     for (last, name), layout_index in zip(table["block_names"], layout_tables["layout_ids"], strict=True):
@@ -124,15 +124,19 @@ def create_delta(native, base):
     return {"count": len(native), "ranges": ranges, "states": changed}
 
 
-def generate(export: Path) -> bytes:
+def generate(export: Path, *, base: Path = BASE) -> bytes:
     native = tuple(read_native(export))
     digest = sha256(json.dumps(native, separators=(",", ":")).encode()).hexdigest()
     if digest != NATIVE_SHA256:
         raise ValueError(f"unexpected native palette identity digest {digest}")
-    base_digest = sha256(BASE.read_bytes()).hexdigest()
+    base_payload = base.read_bytes()
+    base_digest = sha256(base_payload).hexdigest()
     if base_digest != BASE_SHA256:
-        raise ValueError(f"unexpected packaged 2225 table digest {base_digest}")
-    data = create_delta(native, tuple(read_base(BASE)))
+        raise ValueError(
+            f"unexpected protocol 2225 base digest {base_digest}; "
+            f"pass the original table via --base (expected {BASE_SHA256})"
+        )
+    data = create_delta(native, tuple(read_base(base_payload)))
     data["native_sha256"] = digest
     data["base_sha256"] = base_digest
     return (json.dumps(data, separators=(",", ":")) + "\n").encode()
@@ -141,9 +145,10 @@ def generate(export: Path) -> bytes:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
+    parser.add_argument("--base", type=Path, default=BASE, help="original protocol 2225 harvest table")
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    expected = generate(args.export)
+    expected = generate(args.export, base=args.base)
     if args.check:
         if OUTPUT.read_bytes() != expected:
             raise SystemExit(f"{OUTPUT.name} differs from generated data")

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Literal
 
 from bedrock_protocol import GameType
 
-from ._stack_limits_2225 import STACK_LIMITS
+from .data.v2225.stack_limits import STACK_LIMITS
 from .containers import (
     _BREWING_FUEL, _BREWING_INPUT, _BREWING_RESULT, _BREWING_SLOTS, _ENDER_CHEST, _FURNACE_SLOTS, _LLAMA, _PACK_ANIMALS,
     _PAIRED_CHEST_BLOCKS, _PLAYER_CONTAINERS, _SHULKER_BOXES, _SHULKER_CONTAINER, _same_slot, _storage_window_domain,

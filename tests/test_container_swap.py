@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from endpilot import RecipeItemAmount, transfer_container_range, transfer_inventory_range, transfer_item, transfer_range
-from endpilot._stack_limits_2225 import STACK_LIMITS
+from endpilot.data.v2225.stack_limits import STACK_LIMITS
 from endpilot.harvest import equip_harvest_tool_from_chest
 from endpilot.protocol import RawPacket
 

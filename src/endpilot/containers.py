@@ -9,7 +9,7 @@ from weakref import ref
 
 from bedrock_protocol import nbt
 
-from ._stack_limits_2225 import STACK_LIMITS
+from .data.v2225.stack_limits import STACK_LIMITS
 from .anvil import AnvilPreview, _anvil_catalogue, _custom_name, _estimate_anvil
 from .block_data import _vanilla_state_properties
 from .blocks import (
