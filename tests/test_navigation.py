@@ -2390,6 +2390,240 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_released()
         self.stream.on_send = None
 
+    async def test_dry_grass_path_reuses_unreported_contact_from_approach_and_respawn(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        for along_z in (False, True):
+            with self.subTest(along_z=along_z):
+                self.prepare_vegetation_corridor(hashed=True, along_z=along_z)
+                path = (0, 99, 1) if along_z else (1, 99, 0)
+                self.set_block(path, 0x73C709FB)
+                goal = FootGoal((0, 100, 2) if along_z else (2, 100, 0))
+                if along_z:
+                    binding = self.binding
+                    self.movement._on_packet(self.stream.protocol.encode(binding.RespawnPacket(
+                        pos=binding.Vec3(x=.5, y=101.62, z=.50518798828125),
+                        state=binding.PlayerRespawnState.READY_TO_SPAWN, runtime_id=1,
+                    )))
+                else:
+                    self.set_position(.34, .5, teleport=True)
+                await self.movement._send_input(False)
+                self.stream.sent.clear()
+
+                with self.time_navigation():
+                    result = await self.bot.navigate(goal, rules=NavigationRules(2, 0))
+                self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                direction = "z" if along_z else "x"
+                for frame in self.stream.sent:
+                    center = getattr(frame.pos, direction)
+                    expected = 101.62 - (1 / 16 if 1.3 < center < 1.7 else 0)
+                    self.assertAlmostEqual(frame.pos.y, expected, places=4)
+                self.assertTrue(any(float(frame.pos.y) < 101.6 for frame in self.moving_input()))
+                self.assertIsNone(self.bot.movement_state.on_ground)
+                self.assertFalse(self.jump_input())
+                self.assert_released()
+
+    async def test_unreported_grass_path_releases_after_feedback_support_change_or_cancel(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        for feedback in ("airborne", "external", "position_only", "support_removed", "overlay_unknown", "cancel"):
+            with self.subTest(feedback=feedback):
+                ids = self.prepare_vegetation_corridor(hashed=True)
+                self.set_block((1, 99, 0), 0x73C709FB)
+                self.set_position(.5, .5, teleport=True)
+                await self.movement._send_input(False)
+                self.stream.sent.clear()
+                goal = FootGoal((2, 100, 0))
+                binding = self.binding
+                first_path_frame = None
+
+                def receive():
+                    nonlocal first_path_frame
+                    frame = self.stream.sent[-1]
+                    if first_path_frame is not None or not (self.up in frame.input_data and frame.pos.x > .72):
+                        return
+                    first_path_frame = len(self.stream.sent)
+                    if feedback == "airborne":
+                        self.correct_position(frame.pos.x, frame.pos.y, frame.pos.z, on_ground=False,
+                                              tick=frame.client_tick)
+                    elif feedback == "external":
+                        self.movement._on_packet(self.stream.protocol.encode(binding.SetActorMotionPacket(
+                            runtime_id=1, motion=binding.Vec3(x=.25))))
+                    elif feedback == "position_only":
+                        self.movement._on_packet(self.stream.protocol.encode(binding.ServerPlayerPostMovePositionPacket(
+                            pos=frame.pos)))
+                    elif feedback == "support_removed":
+                        self.set_block((1, 99, 0), self.AIR)
+                    elif feedback == "overlay_unknown":
+                        self.set_block((1, 99, 0), ids["unknown"], layer=1)
+                    else:
+                        action.cancel()
+
+                with self.time_navigation():
+                    self.stream.on_send = receive
+                    action = asyncio.create_task(self.bot.navigate(goal, rules=NavigationRules(2, 0)))
+                    try:
+                        if feedback == "cancel":
+                            with self.assertRaises(asyncio.CancelledError):
+                                await action
+                        else:
+                            self.assertIn((await action).status, ("unknown", "unreachable"))
+                    finally:
+                        self.stream.on_send = None
+                self.assertIsNotNone(first_path_frame)
+                released = self.stream.sent[first_path_frame:]
+                self.assertGreaterEqual(len(released), 2)
+                self.assertTrue(all(not frame.input_data for frame in released))
+                self.assertTrue(all(frame.pos.x < 1.3 for frame in released))
+                self.assertIs(self.bot.movement_state.on_ground, False if feedback == "airborne" else None)
+
+    async def test_unreported_grass_path_resumes_only_after_a_verified_sprint_release(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        for mode in ("marked", "unmarked", "stale"):
+            with self.subTest(mode=mode):
+                self.prepare_vegetation_corridor(hashed=True)
+                self.set_block((1, 99, 0), 0x73C709FB)
+                self.report_sprint_speed(0, .1)
+                self.set_position(.5, .5, teleport=True)
+                await self.movement._send_input(False)
+                self.stream.sent.clear()
+                start = None
+                releases = []
+
+                def receive():
+                    nonlocal start
+                    frame = self.stream.sent[-1]
+                    if start is None and self.up in frame.input_data:
+                        start = len(self.stream.sent)
+                        tick = frame.client_tick - (4 if mode == "stale" else 0)
+                        self.report_sprint_speed(max(0, tick), .13, vanilla=mode != "unmarked")
+                    elif start is not None and not releases and not (frame.move.x or frame.move.y):
+                        releases.append(len(self.stream.sent))
+                        self.report_sprint_speed(frame.client_tick, .1)
+
+                self.stream.on_send = receive
+                goal = FootGoal((2, 100, 0))
+                try:
+                    result = await self.bot.navigate(goal, rules=NavigationRules(2, 0))
+                finally:
+                    self.stream.on_send = None
+                self.assertEqual(releases, [start + 1])
+                self.assertIsNone(self.bot.movement_state.on_ground)
+                if mode == "marked":
+                    self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+                    self.assertGreater(len(self.moving_input()), 1)
+                else:
+                    self.assertIn(result.status, ("unknown", "unreachable"))
+                    self.assertEqual(len(self.moving_input()), 1)
+                self.assert_released()
+
+    async def test_unreported_grass_path_binds_the_speed_reset_to_the_submitted_neutral(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        for case in ("older before release", "future before release", "new position", "late boost",
+                     "older after reset", "previous checked neutral"):
+            with self.subTest(case=case):
+                self.prepare_vegetation_corridor(hashed=True)
+                self.set_block((1, 99, 0), 0x73C709FB)
+                self.report_sprint_speed(self.movement._tick - 1, .10)
+                self.set_position(.5, .5, teleport=True)
+                await self.movement._send_input(False)
+                self.stream.sent.clear()
+                directions = []
+                release = predecessor = None
+                steer = self.movement._ground_target_directions
+
+                def steer_neutral_once(*args, **kwargs):
+                    if case == "previous checked neutral" and len(self.stream.sent) == 1:
+                        return 0., 0.
+                    return steer(*args, **kwargs)
+
+                def receive():
+                    nonlocal predecessor, release
+                    frame = self.stream.sent[-1]
+                    tick = frame.client_tick
+                    if max(abs(frame.move.x), abs(frame.move.y)) > .01:
+                        directions.append(tick)
+                        if case != "previous checked neutral" and len(directions) == (2 if case == "late boost" else 1):
+                            self.report_sprint_speed(directions[0], .13, vanilla=True)
+                            if case == "older before release":
+                                self.report_sprint_speed(directions[0] - 1, .10)
+                            elif case == "future before release":
+                                self.report_sprint_speed(tick + 1, .10)
+                    elif directions and release is None:
+                        if case == "previous checked neutral" and predecessor is None:
+                            predecessor = tick
+                            self.report_sprint_speed(directions[0], .13, vanilla=True)
+                            return
+                        release = tick
+                        if case == "future before release":
+                            self.report_sprint_speed(directions[0] - 1, .10)
+                        elif case != "older before release":
+                            if case == "new position":
+                                packet = self.binding.ServerPlayerPostMovePositionPacket(pos=frame.pos)
+                                self.movement._on_packet(self.stream.protocol.encode(packet))
+                            self.report_sprint_speed(predecessor if predecessor is not None else tick, .10)
+                            if case == "older after reset":
+                                self.report_sprint_speed(directions[0], .13, vanilla=True)
+
+                self.stream.on_send = receive
+                goal = FootGoal((2, 100, 0))
+                try:
+                    with patch.object(self.movement, "_ground_target_directions", steer_neutral_once):
+                        result = await self.bot.navigate(goal, rules=NavigationRules(2, 0))
+                finally:
+                    self.stream.on_send = None
+                self.assertIsNotNone(release)
+                accepted = case in ("late boost", "older after reset", "previous checked neutral")
+                self.assertEqual(result.status, "reached" if accepted else "unknown")
+                self.assertEqual(any(tick > release for tick in directions), accepted)
+                self.assertIsNone(self.movement._observed_ground)
+                self.assert_released()
+
+    async def test_unreported_grass_path_cannot_recover_from_a_tick_owned_by_another_plan(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        self.prepare_vegetation_corridor(hashed=True)
+        self.set_block((1, 99, 0), 0x73C709FB)
+        self.set_position(.5, .5, teleport=True)
+        await self.movement._send_input(False)
+        rules = NavigationRules(2, 0)
+        result = await self.bot.navigate(FootGoal((2, 100, 0)), rules=rules)
+        self.assertEqual(result.status, "reached")
+        old_release = self.stream.sent[-1].client_tick
+        self.assert_released()
+
+        binding = self.binding
+        self.movement._on_packet(self.stream.protocol.encode(binding.RespawnPacket(
+            pos=binding.Vec3(x=2.5, y=101.62, z=.5),
+            state=binding.PlayerRespawnState.READY_TO_SPAWN, runtime_id=1,
+        )))
+        self.stream.sent.clear()
+        directions = []
+        neutral = None
+
+        def receive():
+            nonlocal neutral
+            frame = self.stream.sent[-1]
+            if max(abs(frame.move.x), abs(frame.move.y)) > .01:
+                directions.append(frame.client_tick)
+                if len(directions) == 1:
+                    self.report_sprint_speed(old_release, .13, vanilla=True)
+            elif directions and neutral is None:
+                neutral = frame.client_tick
+                self.report_sprint_speed(neutral, .10)
+
+        self.stream.on_send = receive
+        try:
+            result = await self.bot.navigate(FootGoal((0, 100, 0)), rules=rules)
+        finally:
+            self.stream.on_send = None
+        self.assertEqual(directions, [old_release + 1])
+        self.assertEqual(neutral, old_release + 2)
+        self.assertIn(result.status, ("unknown", "unreachable"))
+        self.assert_released()
+
     async def test_foot_goal_cruises_from_the_lowered_grass_path_plane_across_the_dry_seam(self):
         self.prepare_vegetation_corridor(hashed=True)
         self.blocks._player_game_type = "SURVIVAL"

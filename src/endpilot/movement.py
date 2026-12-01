@@ -3996,7 +3996,7 @@ class Movement:
         motion = self._navigation_entry_motion(graph, origin, source, destination)
         return True if isinstance(motion, _OrdinaryEdge) else motion
 
-    def _unreported_tread_pose(self, blocks):
+    def _unreported_ground_pose(self, blocks):
         if (self._observed_ground is not None or self._input_position is None or not self._can_send_input
                 or not self._prediction_enabled or not self._ray_pose_current or self._teleport_pending is not None
                 or self._jump_floor_y is not None or self._jump_was_pressed or self._pending_landing is not None
@@ -4011,14 +4011,15 @@ class Movement:
     def _settled_unreported_ground_origin(self) -> bool:
         observation = self.position_observation
         return (self._input_position == self.position and max(map(abs, self._velocity)) < _REST_SPEED
-                and (observation is None or observation.source == "Respawn"))
+                # With unreported grounding, MovePlayer can only be an acknowledged teleport.
+                and (observation is None or observation.source in ("Respawn", "MovePlayer")))
 
     def _navigation_tread_footing(self, graph: _StandingGraph, *, predicted=False):
         if (self._observed_ground is False or self._jump_floor_y is not None or self._pending_landing is not None
                 or self._fall_velocity is not None
                 or not self._standard_ground_motion(graph.blocks)):
             return False
-        if self._observed_ground is None and (self._unreported_tread_pose(graph.blocks) is None
+        if self._observed_ground is None and (self._unreported_ground_pose(graph.blocks) is None
                 or not predicted and not self._settled_unreported_ground_origin()):
             return False
         x, eye_y, z = self._input_position
@@ -4690,8 +4691,9 @@ class Movement:
         pressure_contact = ((self._input_position, self._pose_generation)
                             if rules.pressure_passages and self._supported_pressure_carpet_start(graph, start)
                             else None)
-        tread_motion_pose = tread_motion_position = None
-        tread_walk_height = None
+        ground_contact_pose = ground_contact_position = None
+        tread_walk_height = path_walk_height = None
+        path_frames = ()
 
         async def wait_walk_slot(slot_ns):
             while True:
@@ -4879,6 +4881,8 @@ class Movement:
                 return True
             if self._observed_ground is not None:
                 return self._observed_ground
+            if path_has_footing(level):
+                return True
             # A centered teleport can leave grounding unreported on stock BDS.
             # Ordinary flat cruise can prove its present support without
             # changing the server-derived grounding state.
@@ -5054,15 +5058,38 @@ class Movement:
                           -1 if blocks._dry_grass_path_stance(cell) is True else 0 for cell in footprint)
             return cells[0][1] + 1.62 + support / 16
 
-        def path_height(path, full, x, z):
-            footprint = _walking_footprint(path[1], x, z)
-            if (not grass_path_walking() or self._observed_ground is not True
-                    or self._jump_floor_y is not None or not footprint.issubset((path, full))
+        def path_height(path, full, x, z, *, neutral_sprint=False):
+            eligible = neutral_sprint_motion() if neutral_sprint else grass_path_walking()
+            if (not eligible or self._observed_ground is False or self._jump_floor_y is not None
                     or blocks._dry_grass_path_stance(path) is not True
                     or blocks._flat_stance(full, allow_vegetation=True) is not True):
                 raise _StraightWalkUnsafe
-            # Ordinary support wins until the whole footprint is on the lower path.
-            return path[1] + 1.62 - (0 if full in footprint else 1 / 16)
+
+            def height(px, pz):
+                footprint = _walking_footprint(path[1], px, pz)
+                if not footprint.issubset((path, full)):
+                    raise _StraightWalkUnsafe
+                # Ordinary support wins until the whole footprint is on the lower path.
+                return path[1] + 1.62 - (0 if full in footprint else 1 / 16)
+
+            if self._observed_ground is None:
+                ox, oy, oz = self._input_position
+                if (not unreported_contact() or not dry_cruise_stance(full)
+                        or not graph.in_bounds(path) or not graph.in_bounds(full)
+                        or abs(oy - height(ox, oz)) > .001):
+                    raise _StraightWalkUnsafe
+            return height(x, z)
+
+        def path_has_footing(level):
+            if grass_path_walking is None or not unreported_contact() or not grass_path_walking():
+                return False
+            x, y, z = self._input_position
+            footprint = _walking_footprint(level, x, z)
+            paths = {cell for cell in footprint if blocks._dry_grass_path_stance(cell) is True}
+            full = footprint - paths
+            height = level + 1.62 - (0 if full else 1 / 16)
+            return (bool(paths) and abs(y - height) <= .001 and all(map(dry_cruise_stance, full))
+                    and all(map(graph.in_bounds, footprint)))
 
         def dry_surface_level(cell):
             if graph.carpet_walking and blocks._walking_carpet(cell):
@@ -5191,9 +5218,12 @@ class Movement:
             reset = self._observed_walk_speed_at
             return reset is not None and reset[1] == generation and recovered_sprint[0] < reset[0] < tick
 
-        async def release_sprint(corridor, walk_args, *, mixed_surface=False, last_walk_tick=None):
+        async def release_sprint(corridor, walk_args, *, mixed_surface=False, last_walk_tick=None, path_walk=None):
             nonlocal recovered_sprint, remaining, release_input, release_ground_step, release_walk_height
             marker = self._observed_sprint_speed_at
+            plan = active_plan
+            path_pose = self._unreported_ground_pose(blocks) if path_walk is not None else None
+            prior = path_frames[-1] if path_walk is not None and path_frames else None
             previous_wake = self._navigation_wake
             wake = self._navigation_wake = previous_wake or asyncio.Event()
 
@@ -5201,20 +5231,31 @@ class Movement:
                 return (not (self._stop_requested or self._server_disconnected)
                         and self._pose_generation == marker[1] and dimension_is_current())
 
+            def matches_release(reset_tick):
+                if reset_tick in (tick, last_walk_tick):
+                    return True
+                if prior is None:
+                    return False
+                prior_tick, prior_plan, prior_pose, neutral = prior
+                return (neutral and prior_tick == reset_tick == tick - 1
+                        and prior_plan is plan and prior_pose == path_pose)
+
             try:
-                if mixed_surface:
-                    height = partial(mixed_surface_height, corridor, neutral_sprint=True)
+                if mixed_surface or path_walk is not None:
+                    height = (partial(mixed_surface_height, corridor, neutral_sprint=True) if path_walk is None
+                              else partial(path_walk, neutral_sprint=True))
                     walk_args = {"walk_height": height}
                     validate = partial(check_surface_coast, height)
                 else:
                     validate = partial(check_cruise_step, corridor=corridor, neutral_sprint=True)
-                tick = await send_contact_input(send_input, (0., 0.), validate_step=validate, **walk_args)
+                tick = await send_contact_input(send_input, (0., 0.), validate_step=validate, **walk_args,
+                                                supported_height=path_walk is not None)
                 recovered_sprint = marker
                 remaining -= 1
                 release_input = True
-                if mixed_surface:
+                if mixed_surface or path_walk is not None:
                     release_ground_step = None
-                    release_walk_height = partial(mixed_surface_height, corridor)
+                    release_walk_height = partial(mixed_surface_height, corridor) if path_walk is None else path_walk
                 else:
                     release_ground_step = partial(check_cruise_coast, corridor=corridor)
                     release_walk_height = None
@@ -5224,9 +5265,12 @@ class Movement:
                         await asyncio.sleep(TICK_PERIOD_NS / 1e9)
                         while can_wait():
                             wake.clear()
+                            if path_walk is not None and (active_plan is not plan
+                                    or path_pose != self._unreported_ground_pose(blocks) or not unreported_contact()):
+                                raise _StraightWalkUnsafe
                             reset = self._observed_walk_speed_at
                             if (reset is not None and reset[1] == marker[1]
-                                    and reset[0] in (tick, last_walk_tick) and reset[0] > marker[0]
+                                    and reset[0] > marker[0] and matches_release(reset[0])
                                     and self._standard_ground_motion(blocks)):
                                 return
                             await wake.wait()
@@ -5603,7 +5647,8 @@ class Movement:
                 edge_pose = False
             else:
                 stance, edge_pose = self._navigation_walk_stance(graph, cell)
-                standing = self._navigation_start_is_standing(blocks, cell, grass_path_walking, carpet=on_carpet)
+                standing = (path_has_footing(cell[1])
+                            or self._navigation_start_is_standing(blocks, cell, grass_path_walking, carpet=on_carpet))
             if (not graph.in_bounds(cell) or not (ladder_has_footing(position) or standing)
                     or (not edge_pose and not at_center(cell, position[0], position[2]))
                     or horizontal_speed() >= _REST_SPEED
@@ -5630,20 +5675,22 @@ class Movement:
         send_input = (partial(self._send_input, before_send=check_follow_target)
                       if near_anchor is not None or follow_wake is not None else self._send_input)
 
-        def tread_contact():
-            predicted = (tread_motion_position is self._input_position
-                         and tread_motion_pose == self._unreported_tread_pose(blocks))
-            return self._navigation_tread_footing(graph, predicted=predicted)
+        def unreported_contact():
+            stamp = self._unreported_ground_pose(blocks)
+            return stamp is not None and ((ground_contact_pose == stamp and ground_contact_position is self._input_position)
+                                          or self._settled_unreported_ground_origin())
 
-        async def send_contact_input(sender, directions, *, validate_step=None, tread=False, **args):
-            nonlocal tread_motion_pose, tread_motion_position
+        def tread_contact():
+            return self._navigation_tread_footing(graph, predicted=unreported_contact())
+
+        async def send_contact_input(sender, directions, *, validate_step=None, supported_height=False, **args):
+            nonlocal ground_contact_pose, ground_contact_position
             # Speed selects the next input model. Contact follows the submitted sweep.
-            stamp = self._unreported_tread_pose(blocks)
+            stamp = self._unreported_ground_pose(blocks)
             if stamp is None or not ordinary_land:
                 return await sender(False, move_vector=directions, validate_step=validate_step, **args)
             origin = self._input_position
-            trusted = ((tread_motion_pose == stamp and tread_motion_position is origin)
-                       or self._settled_unreported_ground_origin())
+            trusted = unreported_contact()
             supported = None
 
             def check_contact(before, proposal):
@@ -5651,14 +5698,18 @@ class Movement:
                 if validate_step is not None:
                     validate_step(before, proposal)
                 if trusted and before is origin:
-                    if tread or (before[1] == proposal[1] and blocks._level_walk_clearance(
+                    level = self._foot_cell(before)[1]
+                    path_plane = (lowered_path_plane(level, before[1]) and grass_path_walking()
+                                  and all(blocks._dry_grass_path_stance(cell) is True for cell in _walking_sweep(
+                                      level, before[0], before[2], proposal[0] - before[0], proposal[2] - before[2])))
+                    if supported_height or (before[1] == proposal[1] and (path_plane or blocks._level_walk_clearance(
                             (before[0], before[1] - 1.62, before[2]),
-                            (proposal[0], proposal[1] - 1.62, proposal[2])) is True):
+                            (proposal[0], proposal[1] - 1.62, proposal[2])) is True)):
                         supported = proposal
 
             tick = await sender(False, move_vector=directions, validate_step=check_contact, **args)
-            if (supported is self._input_position and stamp == self._unreported_tread_pose(blocks)):
-                tread_motion_pose, tread_motion_position = stamp, supported
+            if supported is self._input_position and stamp == self._unreported_ground_pose(blocks):
+                ground_contact_pose, ground_contact_position = stamp, supported
             return tick
 
         def mark_walkoff_submission(tick):
@@ -5667,14 +5718,16 @@ class Movement:
             unsettled_walkoff = (tick, self._pose_generation, self._teleport_pending)
 
         async def send_ground_frame(directions, walk_args, validate, slot_ns):
-            nonlocal pressure_contact
+            nonlocal pressure_contact, path_frames
             proposal_ground = None
+            checked_path = path_walk_height is not None and walk_args.get("walk_height") is path_walk_height
+            path_pose = self._unreported_ground_pose(blocks) if checked_path else None
+            plan = active_plan
 
             def check_step(origin, proposal):
-                nonlocal proposal_ground
+                nonlocal proposal_ground, slot_ns
                 if walk_args.get("walk_height") is not None and pressure_contact is not None and pressure_contact[0] is origin:
                     proposal_ground = proposal, pressure_contact[1]
-                nonlocal slot_ns
                 if validate is not None:
                     validate(origin, proposal)
                 if slot_ns is not None and perf_counter_ns() - slot_ns >= TICK_PERIOD_NS:
@@ -5685,10 +5738,17 @@ class Movement:
                 if rules.pressure_passages:
                     check_pressure_step(origin, proposal)
 
-            if walk_args:
+            if walk_args and not checked_path:
                 await send_input(False, move_vector=directions, **walk_args, validate_step=check_step)
             else:
-                await send_contact_input(send_input, directions, validate_step=check_step)
+                tick = await send_contact_input(send_input, directions, **walk_args, validate_step=check_step,
+                                                supported_height=checked_path)
+                if (plan is not None and path_pose is not None and path_pose == self._unreported_ground_pose(blocks)
+                        and plan is active_plan and unreported_contact()):
+                    strength = max(map(abs, directions))
+                    neutral = validate is not None and strength <= 1e-12
+                    if neutral or strength > .01:
+                        path_frames = (*path_frames[-1:], (tick, plan, path_pose, neutral))
             if proposal_ground is not None and proposal_ground[0] is self._input_position:
                 pressure_contact = proposal_ground
             return slot_ns
@@ -5788,8 +5848,9 @@ class Movement:
                                                        predict_grounded=True, validate_step=coast_check)
                             else:
                                 await send_contact_input(self._send_input, neutral, walk_height=release_walk_height,
-                                                         validate_step=coast_check, tread=release_walk_height is not None
-                                                         and release_walk_height is tread_walk_height)
+                                                         validate_step=coast_check, supported_height=release_walk_height
+                                                         is not None and release_walk_height in
+                                                         (tread_walk_height, path_walk_height))
                         except _StraightWalkUnsafe:
                             neutral = None
                             release_walk_height = None
@@ -8741,7 +8802,7 @@ class Movement:
 
                     try:
                         await send_contact_input(send_input, directions, walk_height=walk_height,
-                                                 validate_step=validate, tread=True)
+                                                 validate_step=validate, supported_height=True)
                     finally:
                         release_input |= (moving or refining) and self._tick != tick
                     if dropped and drop_tick is None:
@@ -10383,6 +10444,18 @@ class Movement:
                         deck_walk = ladder_has_footing(self._input_position)
                         descent_walk = ordinary_land and self._descent_has_footing(blocks, current_y)
                         water_walk = water_footing is not None and self._observed_ground is not True
+                        if (route and release_walk_height is not None and release_walk_height is path_walk_height
+                                and self._observed_ground is None and remaining > 0 and recoverable_sprint()
+                                and any(tick == self._observed_sprint_speed_at[0] and plan is active_plan
+                                        and pose == self._unreported_ground_pose(blocks) and not neutral
+                                        for tick, plan, pose, neutral in path_frames)):
+                            if await finish_walk_segment():
+                                continue
+                            try:
+                                await release_sprint(None, {}, path_walk=path_walk_height)
+                            except _StraightWalkUnsafe:
+                                return abandon("unknown", "edge_unavailable")
+                            continue
                         mixed_footing = False
                         if route and last_cruise_corridor is not None and release_walk_height is not None:
                             try:
@@ -10406,7 +10479,7 @@ class Movement:
                             except _StraightWalkUnsafe:
                                 return abandon("unknown", "stance_unavailable")
                             standing = True
-                        elif deck_walk or descent_walk or water_walk or mixed_footing:
+                        elif deck_walk or descent_walk or water_walk or mixed_footing or path_has_footing(current_y):
                             standing = True
                         elif route and carpet_leg(anchor, route[0]):
                             try:
@@ -11201,10 +11274,10 @@ class Movement:
                             first, second = anchor, route[0]
                             if (blocks._dry_grass_path_stance(first) is True
                                     and blocks._flat_stance(second, allow_vegetation=True) is True):
-                                walk_height = partial(path_height, first, second)
+                                walk_height = path_walk_height = partial(path_height, first, second)
                             elif (blocks._dry_grass_path_stance(second) is True
                                     and blocks._flat_stance(first, allow_vegetation=True) is True):
-                                walk_height = partial(path_height, second, first)
+                                walk_height = path_walk_height = partial(path_height, second, first)
                         walk_args = {} if walk_height is None else {"walk_height": walk_height}
                         door_exit = graph.is_door(anchor)
                         door_entry = graph.is_door(route[0])
@@ -11321,6 +11394,7 @@ class Movement:
                             if paced_walk:
                                 send_slot_ns = perf_counter_ns() if walk_slot_ns is None else walk_slot_ns
                                 walk_pose = self._last_correction_tick, self._pose_generation
+                            frame_tick = self._tick
                             try:
                                 if not parkour_ground_cells:
                                     send_slot_ns = await send_ground_frame(directions, walk_args, validate, send_slot_ns)
@@ -11348,6 +11422,10 @@ class Movement:
                                     send_slot_ns = await send_ground_frame(directions, {}, validate, send_slot_ns)
                                 except _StraightWalkUnsafe:
                                     return abandon("unknown", "edge_unavailable")
+                            finally:
+                                if walk_height is not None and walk_height is path_walk_height and self._tick != frame_tick:
+                                    release_input = True
+                                    release_walk_height = walk_height
                             if chained_proposal is not None and self._input_position is not chained_proposal:
                                 # A synchronized pose superseded the proposed turn during its send.
                                 turning = False
