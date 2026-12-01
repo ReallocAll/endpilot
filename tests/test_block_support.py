@@ -164,8 +164,6 @@ class BlockSupportTests(unittest.TestCase):
         start, end = (3.5, 100., -8.5), (4.5, 100., -8.5)
         cases = (
             ("minecraft:cornflower", {}, None),
-            ("minecraft:leaf_litter", {"growth": 1, "minecraft:cardinal_direction": "east"},
-             {"growth": 2, "minecraft:cardinal_direction": "east"}),
             ("minecraft:rail", {"rail_direction": 0}, {"rail_direction": 1}),
         )
         for name, verified, other in cases:
@@ -195,6 +193,35 @@ class BlockSupportTests(unittest.TestCase):
             self.prepare_stance(hashed=True, custom=True)
             self.install_state(POSITION, name, verified)
             self.assertIsNone(self.blocks.observed_block_collision_boxes(POSITION))
+
+    def test_all_leaf_litter_states_keep_selection_and_require_observed_dry_support(self):
+        start, end = (4.4, 100., -8.5), (4.6, 100., -8.5)
+        name = "minecraft:leaf_litter"
+        for hashed in (True, False):
+            self.prepare_stance(hashed=hashed)
+            for growth in range(8):
+                for direction in ("north", "south", "east", "west"):
+                    properties = {"growth": growth, "minecraft:cardinal_direction": direction}
+                    with self.subTest(hashed=hashed, growth=growth, direction=direction):
+                        self.install_state(POSITION, name, properties)
+                        self.assertEqual(self.blocks._outline_at(POSITION)[0], (0, 0, 0, 1, .0625, 1))
+                        self.assertEqual(self.blocks.observed_block_collision_boxes(POSITION), ())
+                        self.assertIs(self.blocks._level_walk_clearance(start, end), True)
+                        self.install(FLOOR, AIR)
+                        self.assertIs(self.blocks._level_walk_clearance(start, end), False)
+                        self.install(FLOOR, GLASS)
+                        self.install(POSITION, WATER, layer=1)
+                        self.assertIsNone(self.blocks.observed_block_collision_boxes(POSITION))
+                        self.assertIs(self.blocks._level_walk_clearance(start, end), False)
+                        self.blocks._updates.pop((*POSITION, 1))
+                        self.assertIsNone(self.blocks.observed_block_collision_boxes(POSITION))
+                        self.assertIsNone(self.blocks._level_walk_clearance(start, end))
+                        self.install(POSITION, AIR, layer=1)
+
+        self.prepare_stance(hashed=True, custom=True)
+        self.install_state(POSITION, name, {"growth": 7, "minecraft:cardinal_direction": "north"})
+        self.assertIsNone(self.blocks.observed_block_collision_boxes(POSITION))
+        self.assertIsNot(self.blocks._level_walk_clearance(start, end), True)
 
     def test_thin_snow_clearance_checks_both_layers_and_excludes_powder_snow(self):
         snow = (3699616834, 1179)

@@ -231,34 +231,43 @@ def _dry_builtin_collisions(rows):
     empty = {
         "minecraft:short_grass": {},
         "minecraft:cornflower": {},
-        "minecraft:leaf_litter": {"growth": ("int", 1), "minecraft:cardinal_direction": ("string", "east")},
         "minecraft:rail": {"rail_direction": ("int", 0)},
     }
     iron_chain = "minecraft:iron_chain"
+    leaf_litter = "minecraft:leaf_litter"
+    litter_direction = "minecraft:cardinal_direction"
     remaining = {(name, None) for name in empty} | {(iron_chain, axis) for axis in "xyz"}
+    remaining.update(
+        (leaf_litter, (("int", growth), ("string", direction)))
+        for growth, direction in product(range(8), ("north", "south", "east", "west"))
+    )
     for index, row in enumerate(rows):
         name = row["name"]
-        if name != iron_chain and name not in empty:
+        if name not in (iron_chain, leaf_litter) and name not in empty:
             continue
         states = parse_properties(row["states"])
-        axis = None
+        variant = None
         expected = ()
         if name == iron_chain:
             if states.keys() != {"pillar_axis"} or states["pillar_axis"] not in (
                 ("string", "x"), ("string", "y"), ("string", "z"),
             ):
                 raise ValueError("unexpected iron chain axis")
-            axis = states["pillar_axis"][1]
+            axis = variant = states["pillar_axis"][1]
             expected = (tuple(0 if member == axis else .40625 for member in "xyz")
                         + tuple(1 if member == axis else .59375 for member in "xyz"),)
+        elif name == leaf_litter:
+            if states.keys() != {"growth", litter_direction}:
+                raise ValueError("unexpected leaf litter state properties")
+            variant = states["growth"], states[litter_direction]
         elif states != empty[name]:
             if not empty[name]:
                 raise ValueError(f"unexpected {name} state")
             continue
         shape = _exported_collision_shape(row)
-        if (name, axis) not in remaining or shape != expected:
+        if (name, variant) not in remaining or shape != expected:
             raise ValueError(f"unexpected dry collision for {name} {states}")
-        remaining.remove((name, axis))
+        remaining.remove((name, variant))
         yield index, shape
     if remaining:
         raise ValueError("missing dry built-in collision states")
