@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from inspect import isawaitable, iscoroutine
 from math import isfinite
 from typing import TYPE_CHECKING, Literal
@@ -90,6 +90,34 @@ class RangeTransferResult:
     def confirmed_count(self) -> int:
         """Total quantity established by the matching server verdicts."""
         return sum(step.confirmed for step in self.steps if step.confirmed is not None)
+
+
+@dataclass(slots=True)
+class _TransferProgress:
+    """Build immutable results from the steps attempted by one transfer."""
+
+    requested: int
+    steps: list[RangeTransferStep] = field(default_factory=list)
+
+    def add_step(self, source: int, destination: int, amount: int) -> None:
+        self.steps.append(RangeTransferStep(source, destination, amount, None, None, None))
+
+    def record_request(self, request_id: int) -> None:
+        self.steps[-1] = replace(self.steps[-1], request_id=request_id)
+
+    def record_reply(self, reply, verdict: str, confirmed: int | None = None) -> None:
+        self.steps[-1] = replace(
+            self.steps[-1], request_id=int(reply.client_request_id.raw_id), verdict=verdict, confirmed=confirmed,
+        )
+
+    def record_count(self, confirmed: int) -> None:
+        self.steps[-1] = replace(self.steps[-1], confirmed=confirmed)
+
+    def result(self, reason: str) -> RangeTransferResult:
+        return RangeTransferResult(self.requested, tuple(self.steps), reason)
+
+    def attach_to(self, error: BaseException) -> None:
+        error.transfer_progress = self.result("cancelled" if isinstance(error, asyncio.CancelledError) else "unconfirmed")
 
 
 def _check_range(slots: range, limit: int, name: str, *, start: int = 0) -> None:
@@ -644,11 +672,8 @@ async def _organize_cursor(
         share = 1 if mode == "one" else remaining // len(selected)
         selected = [(index, peer, min(capacity, share)) for index, peer, capacity in selected] if share else []
 
-    requested = sum(amount for _, _, amount in selected)
-    steps = []
-
-    def result(reason):
-        return RangeTransferResult(requested, tuple(steps), reason)
+    progress = _TransferProgress(sum(amount for _, _, amount in selected))
+    result = progress.result
 
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
@@ -664,8 +689,7 @@ async def _organize_cursor(
             if time_left <= 0:
                 raise TimeoutError("cursor organization timed out before the next step")
             source, destination = (index, 0) if collect else (0, index)
-            step = RangeTransferStep(source, destination, amount, None, None, None)
-            steps.append(step)
+            progress.add_step(source, destination, amount)
             confirmed = None
 
             def validate():
@@ -678,8 +702,7 @@ async def _organize_cursor(
 
             def record_reply(reply):
                 verdict = reply.result.name
-                steps[-1] = replace(step, request_id=int(reply.client_request_id.raw_id), verdict=verdict,
-                                    confirmed=confirmed if verdict == "SUCCESS" else 0)
+                progress.record_reply(reply, verdict, confirmed if verdict == "SUCCESS" else 0)
                 if not current():
                     return "window_changed"
                 if verdict != "SUCCESS":
@@ -695,19 +718,19 @@ async def _organize_cursor(
                     deadline=deadline, on_confirmed=confirm, require_stack_identity=True, validate_at_write=validate,
                 )
             except _InventoryMoveNotSubmitted as aborted:
-                steps.pop()
+                progress.steps.pop()
                 return result(str(aborted))
             except (TimeoutError, asyncio.CancelledError, ConnectionError) as error:
                 if (reply := getattr(error, "_item_stack_response", None)) is not None:
                     record_reply(reply)
                 elif (request_id := getattr(error, "_item_stack_request_id", None)) is not None:
-                    steps[-1] = replace(step, request_id=request_id)
+                    progress.record_request(request_id)
                 raise
             if (stop := record_reply(reply)) is not None:
                 return result(stop)
         return result("complete")
     except (Exception, asyncio.CancelledError) as error:
-        error.transfer_progress = result("cancelled" if isinstance(error, asyncio.CancelledError) else "unconfirmed")
+        progress.attach_to(error)
         raise
 
 
@@ -776,7 +799,6 @@ async def _transfer_cursor(
                 and (not workstation or (inventory._game_mode_generation() is mode_generation
                                          and _is_survival_cursor_workstation(bot, window))))
 
-    steps = []
     read_peer = containers._known_container_cursor_slot if to_chest_slot else inventory._known_main_transfer_slot
     writable = containers._can_plan_container_slot_write if to_chest_slot else inventory._can_plan_main_slot_write
     peer_item = read_peer(slots) if take and (not chest or chest_width is not None) else None
@@ -789,8 +811,8 @@ async def _transfer_cursor(
     elif place_one:
         requested = 1
 
-    def result(reason):
-        return RangeTransferResult(requested, tuple(steps), reason)
+    progress = _TransferProgress(requested)
+    result = progress.result
 
     if inventory._cursor_window is not window:
         return result("window_changed")
@@ -844,12 +866,8 @@ async def _transfer_cursor(
                 raise TimeoutError("cursor transfer timed out before the next step")
 
             origin, target = (index, 0) if take else (0, index)
-            step = RangeTransferStep(origin, target, amount, None, None, None)
-            steps.append(step)
+            progress.add_step(origin, target, amount)
             confirmed = None
-
-            def record_submission(request_id):
-                steps[-1] = replace(step, request_id=request_id)
 
             def confirm(moved, cursor_after):
                 nonlocal confirmed, expected_cursor
@@ -867,8 +885,7 @@ async def _transfer_cursor(
                 verdict = reply.result.name
                 current = window_is_current()
                 count = 0 if current and verdict != "SUCCESS" else confirmed
-                steps[-1] = replace(step, request_id=int(reply.client_request_id.raw_id), verdict=verdict,
-                                    confirmed=count)
+                progress.record_reply(reply, verdict, count)
                 if not current:
                     return "window_changed"
                 if verdict != "SUCCESS":
@@ -878,13 +895,13 @@ async def _transfer_cursor(
             try:
                 reply = await inventory._move_cursor_step(
                     window, index, amount, take=take, peer_item=peer_item, cursor_item=cursor_item,
-                    timeout=time_left, on_submitted=record_submission, on_confirmed=confirm,
+                    timeout=time_left, on_submitted=progress.record_request, on_confirmed=confirm,
                     window_is_current=window_is_current, containers=containers if to_chest_slot else None,
                     strict=workstation, furnace=furnace_return,
                     validate_at_write=validate_station_placement if workstation and not take else None,
                 )
             except _InventoryMoveNotSubmitted as stopped:
-                steps.pop()
+                progress.steps.pop()
                 return result(str(stopped))
             except (TimeoutError, asyncio.CancelledError) as error:
                 if (reply := getattr(error, "_item_stack_response", None)) is not None:
@@ -896,7 +913,7 @@ async def _transfer_cursor(
             remaining -= confirmed
         return result("complete")
     except (Exception, asyncio.CancelledError) as error:
-        error.transfer_progress = result("cancelled" if isinstance(error, asyncio.CancelledError) else "unconfirmed")
+        progress.attach_to(error)
         raise
 
 
@@ -989,10 +1006,8 @@ async def _transfer_range(
     if count == 0:
         return RangeTransferResult(0, (), "complete")
 
-    steps = []
-
-    def result(reason):
-        return RangeTransferResult(count, tuple(steps), reason)
+    progress = _TransferProgress(count)
+    result = progress.result
 
     def mark_unconfirmed():
         nonlocal overlapped
@@ -1207,8 +1222,7 @@ async def _transfer_range(
             )
             container_name = (_SHULKER_CONTAINER if shulker else
                               containers._container_slot_name(window, target if into_container else origin))
-            step = RangeTransferStep(origin, target, amount, None, None, None)
-            steps.append(step)
+            progress.add_step(origin, target, amount)
             overlapped = False
             strict_confirmation = None
 
@@ -1217,16 +1231,16 @@ async def _transfer_range(
                 strict_confirmation = moved, destination_receipt
 
             def record_reply(reply):
-                observed = replace(step, request_id=int(reply.client_request_id.raw_id), verdict=reply.result.name)
-                steps[-1] = observed
-                if observed.verdict != "SUCCESS":
-                    steps[-1] = replace(observed, confirmed=0)
+                verdict = reply.result.name
+                progress.record_reply(reply, verdict)
+                if verdict != "SUCCESS":
+                    progress.record_count(0)
                     return None
                 if overlapped:
                     return None
                 if strict_receipts:
                     if strict_confirmation is not None:
-                        steps[-1] = replace(observed, confirmed=strict_confirmation[0])
+                        progress.record_count(strict_confirmation[0])
                     return strict_confirmation
 
                 # Receipt counts belong to the request, independently of current slots.
@@ -1241,7 +1255,7 @@ async def _transfer_range(
                 moved = source_before - source_after
                 if not 0 < moved <= amount or moved != int(destination_receipt.amount) - destination_before:
                     return None
-                steps[-1] = replace(observed, confirmed=moved)
+                progress.record_count(moved)
                 return moved, destination_receipt
 
             try:
@@ -1262,22 +1276,22 @@ async def _transfer_range(
                     _require_stack_identity=exact_source is not None,
                 )
             except _InventoryMoveNotSubmitted as stopped:
-                steps.pop()
+                progress.steps.pop()
                 return result(str(stopped))
             except (TimeoutError, asyncio.CancelledError, ConnectionError) as error:
                 receipt = getattr(error, "_item_stack_response", None)
                 if receipt is not None:
                     record_reply(receipt)
                 elif (request_id := getattr(error, "_item_stack_request_id", None)) is not None:
-                    steps[-1] = replace(step, request_id=request_id)
+                    progress.record_request(request_id)
                 raise
             if reply is None:
                 # The single-step path declined the conflicting request before sending.
-                steps.pop()
+                progress.steps.pop()
                 return result("unconfirmed")
             confirmed = record_reply(reply)
             if confirmed is None:
-                return result("rejected" if steps[-1].confirmed == 0 else "unconfirmed")
+                return result("rejected" if progress.steps[-1].confirmed == 0 else "unconfirmed")
             moved, destination_receipt = confirmed
             if on_confirmed is not None:
                 # The matched response establishes identity independently of later slot updates.
@@ -1285,7 +1299,7 @@ async def _transfer_range(
             remaining -= moved
         return result("complete")
     except (Exception, asyncio.CancelledError) as error:
-        error.transfer_progress = result("cancelled" if isinstance(error, asyncio.CancelledError) else "unconfirmed")
+        progress.attach_to(error)
         raise
 
 
@@ -1369,10 +1383,8 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
     if not count:
         return RangeTransferResult(0, (), "complete")
 
-    steps = []
-
-    def result(reason):
-        return RangeTransferResult(count, tuple(steps), reason)
+    progress = _TransferProgress(count)
+    result = progress.result
 
     stop_watching = None
     submitted_reply = None
@@ -1527,8 +1539,7 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
             if time_left <= 0:
                 raise TimeoutError("range transfer timed out before the next step")
 
-            step = RangeTransferStep(origin, target, amount, None, None, None)
-            steps.append(step)
+            progress.add_step(origin, target, amount)
             confirmed = None
 
             def confirm_step(moved):
@@ -1536,13 +1547,12 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
                 confirmed = moved
 
             def record_reply(reply):
-                observed = replace(step, request_id=int(reply.client_request_id.raw_id), verdict=reply.result.name,
-                                   confirmed=confirmed)
-                steps[-1] = observed
+                verdict = reply.result.name
+                progress.record_reply(reply, verdict, confirmed)
                 if not window_is_current():
                     return "window_changed"
-                if observed.verdict != "SUCCESS":
-                    steps[-1] = replace(observed, confirmed=0)
+                if verdict != "SUCCESS":
+                    progress.record_count(0)
                     return "rejected"
                 return "unconfirmed" if confirmed is None else None
 
@@ -1560,26 +1570,26 @@ async def _transfer_within(bot, *, item, count, source_slots, destination_slots,
                         _expected_slots=tuple(map(_stack_snapshot, expected)), _on_range_confirmed=confirm_step,
                     )
             except _InventoryMoveNotSubmitted as stopped:
-                steps.pop()
+                progress.steps.pop()
                 return result(str(stopped))
             except (TimeoutError, asyncio.CancelledError, ConnectionError) as error:
                 receipt = getattr(error, "_item_stack_response", None)
                 if receipt is not None:
                     record_reply(receipt)
                 elif (request_id := getattr(error, "_item_stack_request_id", None)) is not None:
-                    steps[-1] = replace(step, request_id=request_id)
+                    progress.record_request(request_id)
                 raise
             if reply is None:
-                steps.pop()
+                progress.steps.pop()
                 return result("unconfirmed")
 
             stop = record_reply(reply)
             if stop is not None:
                 return result(stop)
-            remaining -= steps[-1].confirmed
+            remaining -= progress.steps[-1].confirmed
         return result("complete")
     except (Exception, asyncio.CancelledError) as error:
-        error.transfer_progress = result("cancelled" if isinstance(error, asyncio.CancelledError) else "unconfirmed")
+        progress.attach_to(error)
         raise
     finally:
         if stop_watching is not None:
