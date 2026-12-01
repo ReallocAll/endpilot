@@ -443,6 +443,38 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result.status, result.frames), ("unknown", 0))
         self.assertEqual(self.stream.sent, [])
 
+    async def test_neighbor_support_sweeps_past_dry_short_grass_with_an_unknown_outline(self):
+        self.prepare_edge_terrain()
+        grass = (0, 100, 0)
+        self.set_block(grass, 2827903781)
+        self.set_position(1.1, .5, on_ground=True)
+        goal = FootGoal((-1, 100, 0))
+        self.set_block(grass, 1211861802, layer=1)
+        refused = await self.bot.navigate(goal)
+        self.assertNotEqual(refused.status, "reached")
+        self.assertEqual(refused.frames, 0)
+        self.assertEqual(self.stream.sent, [])
+
+        self.set_block(grass, self.AIR, layer=1)
+        reached = await self.bot.navigate(goal)
+        self.assertEqual((reached.status, reached.stand_position), ("reached", goal.position))
+        self.assertGreater(reached.frames, 0)
+
+    async def test_neighbor_support_respects_the_actual_iron_chain_volume(self):
+        self.prepare_edge_terrain()
+        for level in (100, 101):
+            self.set_block((1, level, 1), 3830269682)
+        goal = FootGoal((0, 100, 1))
+        self.set_position(1.15, 1.15, on_ground=True)
+        refused = await self.bot.navigate(goal)
+        self.assertEqual((refused.status, refused.frames), ("unreachable", 0))
+        self.assertEqual(self.stream.sent, [])
+
+        self.set_position(1.0, 1.0, on_ground=True)
+        reached = await self.bot.navigate(goal)
+        self.assertEqual((reached.status, reached.stand_position), ("reached", goal.position))
+        self.assertGreater(reached.frames, 0)
+
     async def test_neighbor_support_uses_the_stair_collision_top_at_the_actual_feet(self):
         self.prepare_edge_terrain()
         self.set_position(1.1, .5, on_ground=True)

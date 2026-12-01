@@ -226,6 +226,36 @@ def _dry_pane_collisions(rows):
         raise ValueError("missing glass pane connection states")
 
 
+def _dry_builtin_collisions(rows):
+    short_grass = "minecraft:short_grass"
+    iron_chain = "minecraft:iron_chain"
+    remaining = {(short_grass, None), (iron_chain, "x"), (iron_chain, "y"), (iron_chain, "z")}
+    for index, row in enumerate(rows):
+        name = row["name"]
+        if name not in (short_grass, iron_chain):
+            continue
+        states = parse_properties(row["states"])
+        axis = None
+        expected = ()
+        if name == iron_chain:
+            if states.keys() != {"pillar_axis"} or states["pillar_axis"] not in (
+                ("string", "x"), ("string", "y"), ("string", "z"),
+            ):
+                raise ValueError("unexpected iron chain axis")
+            axis = states["pillar_axis"][1]
+            expected = (tuple(0 if member == axis else .40625 for member in "xyz")
+                        + tuple(1 if member == axis else .59375 for member in "xyz"),)
+        elif states:
+            raise ValueError("unexpected short grass state")
+        shape = _exported_collision_shape(row)
+        if (name, axis) not in remaining or shape != expected:
+            raise ValueError(f"unexpected dry collision for {name} {states}")
+        remaining.remove((name, axis))
+        yield index, shape
+    if remaining:
+        raise ValueError("missing dry built-in collision states")
+
+
 def collision_shape(row):
     # An empty or full box at the export's sample position alone cannot identify
     # a static shape. Only the named materials and state-encoded families qualify.
@@ -274,7 +304,8 @@ def generate_collision(rows, block_types):
     for row in rows:
         shape = collision_shape(row)
         shape_ids.append(shapes.setdefault(shape, len(shapes)))
-    dry_shapes = chain(_dry_declared_collisions(rows, block_types), _dry_pane_collisions(rows))
+    dry_shapes = chain(_dry_declared_collisions(rows, block_types), _dry_pane_collisions(rows),
+                       _dry_builtin_collisions(rows))
     dry_shape_ids = [[index, shapes.setdefault(shape, len(shapes))]
                      for index, shape in dry_shapes if shape_ids[index] == 0]
     shape_rows = ",\n".join("    " + json.dumps(shape) for shape in shapes)

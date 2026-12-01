@@ -684,6 +684,38 @@ class WorldObservationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.bot.observed_block_collision_boxes(position))
         self.assertEqual(self.transport.sent, [])
 
+    async def test_builtin_dry_shapes_require_the_current_stock_primary_and_air_extra(self):
+        position = (-13, 64, -9)
+        shapes = (
+            (18720, 2827903781, ()),
+            (20935, 3830269682, ((.40625, 0, .40625, .59375, 1, .59375),)),
+            (20936, 590608957, ((0, .40625, .40625, 1, .59375, .59375),)),
+            (20937, 2774963111, ((.40625, .40625, 0, .59375, .59375, 1),)),
+        )
+        for hashed, custom in ((False, False), (True, False), (True, True)):
+            with self.subTest(hashed=hashed, custom=custom):
+                await self.connect(hashed_runtime_ids=hashed, custom_blocks=custom)
+                pos = self.b.BlockPos(x=-13, y=64, z=-9)
+
+                def update(ids, layer=0):
+                    return self.b.UpdateBlockPacket(pos=pos, runtime_id=ids[hashed], layer=layer)
+
+                await self.deliver(update(shapes[0]))
+                self.assertIsNone(self.bot.observed_block_collision_boxes(position))
+                await self.deliver(update((18894, 3690217760), layer=1))
+                for sequential, network_hash, expected in shapes:
+                    await self.deliver(update((sequential, network_hash)))
+                    self.assertEqual(self.bot.observed_block_collision_boxes(position), None if custom else expected)
+                await self.deliver(update((14122, 1211861802), layer=1))
+                self.assertIsNone(self.bot.observed_block_collision_boxes(position))
+                await self.deliver(update((20935, 3830269682), layer=1))
+                self.assertIsNone(self.bot.observed_block_collision_boxes(position))
+                self.assertIsNone(self.bot.observed_block_collision_boxes(position, layer=1))
+                await self.deliver(update((18894, 3690217760), layer=1), update((17492, 3148548874)))
+                self.assertIsNone(self.bot.observed_block_collision_boxes(position))
+                self.assertEqual(self.transport.sent, [])
+                await self.bot.close()
+
     async def test_glass_pane_collision_follows_dry_observed_connections(self):
         position = (8, 221, 8)
         isolated, east, northeast = (13146, 1582595964), (13148, 723880213), (13149, 242943528)

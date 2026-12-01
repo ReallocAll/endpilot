@@ -2341,15 +2341,16 @@ class Blocks:
                 if block is not None and block.is_air is True:
                     continue
                 state = None if block is None else self._vanilla_state(block.runtime_id)
-                if state is None or state.unresolved_overhang:
+                if state is None:
                     unknown = True
                     continue
                 if state.name in _ORDINARY_FLUID_BLOCKS:
                     return False
                 boxes = self.observed_block_collision_boxes(cell)
-                if boxes is None and state.unit_cube:
+                if boxes is None and state.unit_cube and not state.unresolved_overhang:
                     boxes = (_UNIT_BOX,)
-                if boxes is None:
+                # A verified dry collision can resolve body clearance independently of the selection outline.
+                if boxes is None or (state.unresolved_overhang and state.dry_collision_boxes is None):
                     unknown = True
                     continue
                 for x0, y0, z0, x1, y1, z1 in boxes:
