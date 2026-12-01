@@ -107,13 +107,16 @@ def _passage_hit(blocks, position, state: _PassageState, eye, *, include_unknown
 class _PassageObservation:
     """Observe complete click receipts and retain the order of later changes."""
 
-    def __init__(self, blocks, position, parts: int, permission=None):
+    def __init__(self, blocks, position, parts: int, permission=None, *, pressure_plates=()):
         self.blocks = blocks
         self.position = position
         self.dimension = blocks.dimension_id
         x, y, z = position
         self.cells = frozenset((x, y + dy, z) for dy in range(parts))
-        self.sections = frozenset((x >> 4, level >> 4, z >> 4) for _, level, _ in self.cells)
+        self.pressure_plates = frozenset(pressure_plates)
+        self._last_pressure_change = None
+        self.sections = frozenset((px >> 4, level >> 4, pz >> 4)
+                                  for px, level, pz in self.cells | self.pressure_plates)
         self.revision = 0
         self.receipt = None
         self.before = None
@@ -159,8 +162,15 @@ class _PassageObservation:
         return _read_passage(self.blocks, self.position) if self.blocks.dimension_id == self.dimension else None
 
     def _change(self, change):
-        if change.after.position in self.cells:
+        if change.after.position in self.pressure_plates:
+            self._last_pressure_change = change, self.revision
+            self._invalidate()
+        elif change.after.position in self.cells:
             self.revision += 1
+
+    def pressure_changed_from(self, change, revision):
+        previous = self._last_pressure_change
+        return previous is not None and previous[0] is change and previous[1] == revision
 
     def _replace(self, dimension, section):
         if dimension == self.dimension and section in self.sections:
@@ -206,3 +216,86 @@ class _PassageObservation:
         self.receipt.cancel()
         self.receipt = None
         self.before = None
+
+
+class _PressurePassageObservation:
+    """Record a plate cycle from the first submitted supporting footprint."""
+
+    def __init__(self, blocks, action, plate, door, generation, actor_present, plate_contact, *,
+                 click=None, transfer_click=None):
+        self.blocks = blocks
+        self.generation = generation
+        self.actor_present = actor_present
+        self.plate_contact = plate_contact
+        self.proposal = None
+        self.pending_click = click
+        self.transfer_click = transfer_click
+        self.action = action
+        self.plate = plate
+        self.original = door if click is None else click.original
+        self.opened = door if door.opened else None
+        self.open_notice = False
+        self.pressed = self.released = False
+        self.external = bool(plate.properties["redstone_signal"])
+        self.entered = False if click is None else click.entered
+        self.passed = False if click is None else click.passed
+        self.reports_reset = not door.opened or click is not None
+        self.current = door
+        self.dimension = blocks.dimension_id
+        self.cells = (plate.position, action.position, (action.position[0], action.position[1] + 1, action.position[2]))
+        self.sections = {tuple(value >> 4 for value in cell) for cell in self.cells}
+        with ExitStack() as cleanup:
+            if click is None:
+                claim = _PassageObservation(blocks, action.position, 2)
+                cleanup.callback(claim.release)
+            cleanup.callback(blocks.subscribe_block_changes(self._change, dimension_id=self.dimension))
+            cleanup.callback(blocks._subscribe_section_replacements(self._replace))
+            self._cleanup = cleanup.pop_all()
+
+    def close(self):
+        self._cleanup.close()
+
+    def _replace(self, dimension, section):
+        if dimension == self.dimension and section in self.sections:
+            self.external = True
+
+    def _change(self, change):
+        if change.after.position not in self.cells:
+            return
+        if self.actor_present():
+            self.external = True
+        plate = self.blocks._wood_pressure_plate(self.plate.position)
+        door = _read_passage(self.blocks, self.action.position)
+        if plate is None or plate.name != self.plate.name or door is None:
+            self.external = True
+            return
+        if change.after.position == self.plate.position:
+            on = bool(plate.properties["redstone_signal"])
+            if on:
+                if self.released or not self.plate_contact(self):
+                    self.external = True
+                if self.pending_click is not None and not self.external:
+                    click = self.pending_click
+                    if (change.after.layer != 0 or door != click.opened
+                            or not self.transfer_click(click, change)):
+                        self.external = True
+                    else:
+                        self.entered |= click.entered
+                        self.passed |= click.passed
+                        self.pending_click = None
+                        self._cleanup.callback(click.observation.release)
+                self.pressed = True
+            elif self.pressed:
+                self.released = True
+        if door == self.current:
+            return
+        if door.opened and self.opened is None and self.pressed and self.original.matches_toggle(door):
+            self.opened = door
+        elif door != self.original or not self.released or self.opened is None:
+            self.external = True
+        self.current = door
+
+    def reset(self):
+        return (self.blocks.dimension_id == self.dimension and not self.external and self.released
+                and self.current == self.original and _read_passage(self.blocks, self.action.position) == self.original
+                and self.blocks._wood_pressure_plate(self.plate.position) == self.plate)

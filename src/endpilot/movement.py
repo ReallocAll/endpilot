@@ -36,7 +36,10 @@ from .navigation import (
     _ladder_descent_geometry, _ladder_platform_geometry, _ladder_platform_jump,
     _placement_blocked, _require_goal, _resolve_goal, _runout, _water_crossing_span,
 )
-from .passages import _PassageClickUnavailable, _PassageObservation, _PassageState, _passage_hit, _read_passage
+from .passages import (
+    _PassageClickUnavailable, _PassageObservation, _PassageState, _PressurePassageObservation,
+    _passage_hit, _read_passage,
+)
 from .player_state import PlayerState, movement_speed_attribute, swimming_metadata
 from .simulation import (
     PlayerSimulationControls, PlayerSimulationState, _AIR_FRICTION, _GROUND_ACCELERATION, _GROUND_FRICTION,
@@ -358,13 +361,7 @@ class ForwardInput:
 
 
 def _dry_cruise_floor(blocks, floor):
-    block = blocks.observed_block(floor)
-    state = None if block is None else blocks._vanilla_state(block.runtime_id)
-    return (state is not None
-            and state.friction == 0.6 and state.unit_cube and not state.unsafe_support and not state.unresolved_overhang
-            # Soul Speed can change travel on soul soil despite its ordinary exported friction.
-            and state.name != "minecraft:soul_soil"
-            and blocks._stance_air(blocks.observed_block(floor, layer=1)) is True)
+    return blocks._dry_full_support(floor, ordinary_friction=True) is True
 
 
 def _dry_cruise_stance(blocks, cell):
@@ -3453,6 +3450,17 @@ class Movement:
             return cell, neighbor
         return None
 
+    def _supported_pressure_carpet_start(self, graph, cell):
+        blocks = graph.blocks
+        if (not graph.carpet_walking or not graph.pressure_approach(cell) or not blocks._walking_carpet(cell)
+                or self._input_position != self.position or max(map(abs, self._velocity)) >= _REST_SPEED
+                or self._unreported_tread_pose(blocks) is None
+                or not self._at_standing_height(cell[1] + 1 / 16, tolerance=.001)):
+            return False
+        x, eye, z = self._input_position
+        feet = (x, eye - 1.62, z)
+        return blocks._level_walk_clearance(feet, feet) is True
+
     def _navigation_start_status(self, graph: _StandingGraph, cell: Cell) -> Literal["unknown", "unreachable"] | None:
         if (self._unconfirmed_ground_release_tick is not None
                 or (graph.allow_water and self._position_sequence == self._external_motion_position_sequence)):
@@ -3465,7 +3473,8 @@ class Movement:
             footing = self._navigation_tread_footing(graph)
             return "unknown" if footing is None else "unreachable" if footing is False else None
         grass_path_walking = graph.grass_path_walking
-        if self._navigation_start_is_standing(blocks, cell, grass_path_walking, carpet=carpet):
+        if (self._navigation_start_is_standing(blocks, cell, grass_path_walking, carpet=carpet)
+                or carpet and self._supported_pressure_carpet_start(graph, cell)):
             return None
         if self._pending_landing is None and self._carpet_overlap(graph, cell) is not None:
             return None
@@ -4227,6 +4236,7 @@ class Movement:
         passage_pause = False
         passage_hold = False
         opened_passages = {}
+        pressure_passages = {}
         unrestored_passage = None
         passage_arrival = None
         passage_cleanup = ExitStack()
@@ -4243,6 +4253,9 @@ class Movement:
         direct_walk_failed = False
         local_window_attempt = None
         staging_window = False
+        pressure_contact = ((self._input_position, self._pose_generation)
+                            if rules.pressure_passages and self._supported_pressure_carpet_start(graph, start)
+                            else None)
         tread_motion_pose = tread_motion_position = None
         tread_walk_height = None
 
@@ -4318,7 +4331,9 @@ class Movement:
             return False
 
         def outcome(status, cell=None, matches=(), *, reason=None):
-            restoration = unrestored_passage or ("passage_restore_unconfirmed" if opened_passages else None)
+            restoration = unrestored_passage
+            if restoration is None and (opened_passages or pressure_passages):
+                restoration = "passage_restore_unconfirmed"
             if restoration is not None:
                 reason = reason or restoration
                 if status not in ("stopped", "rejected"):
@@ -4577,7 +4592,10 @@ class Movement:
         def carpet_height(cells, x, z):
             # The feet stay raised while any of the body footprint overlaps carpet.
             footprint = _walking_footprint(cells[0][1], x, z)
-            if (not self._standard_ground_motion(blocks) or self._observed_ground is not True
+            pressure_ground = (pressure_contact is not None and pressure_contact[0] is self._input_position
+                               and pressure_contact[1] == self._pose_generation
+                               and self._observed_ground is not False)
+            if (not self._standard_ground_motion(blocks) or not (self._observed_ground is True or pressure_ground)
                     or self._jump_floor_y is not None or not footprint.issubset(cells)
                     or any((graph.walk_stance(cell) if graph.is_door(cell)
                             else blocks._carpet_walk_stance(cell, allow_path=True)) is not True for cell in cells)):
@@ -4802,22 +4820,27 @@ class Movement:
                    for i in (0, 2)):
                 raise _StraightWalkUnsafe
             for cell in (source, destination):
-                if not graph.is_door(cell):
-                    continue
-                axis, low_side = blocks._open_door_panel(cell)
-                along = 2 - axis
-                low = cell[along] - _PLAYER_HALF_WIDTH
-                high = cell[along] + 1 + _PLAYER_HALF_WIDTH
-                a, b = origin[along], end[along]
-                if max(a, b) <= low or min(a, b) >= high:
-                    continue
-                enter, leave = (0, 1) if a == b else sorted(((low - a) / (b - a), (high - a) / (b - a)))
-                x0 = origin[axis] + (end[axis] - origin[axis]) * max(0, enter)
-                x1 = origin[axis] + (end[axis] - origin[axis]) * min(1, leave)
-                clear = (min(x0, x1) >= cell[axis] + _DOOR_PANEL_INSET if low_side
-                         else max(x0, x1) <= cell[axis] + 1 - _DOOR_PANEL_INSET)
-                if not clear:
-                    raise _StraightWalkUnsafe
+                if graph.is_door(cell):
+                    check_door_panel(cell, origin, end)
+
+        def check_door_panel(cell, origin, end):
+            panel = blocks._open_door_panel(cell)
+            if not isinstance(panel, tuple):
+                raise _StraightWalkUnsafe
+            axis, low_side = panel
+            along = 2 - axis
+            low = cell[along] - _PLAYER_HALF_WIDTH
+            high = cell[along] + 1 + _PLAYER_HALF_WIDTH
+            a, b = origin[along], end[along]
+            if max(a, b) <= low or min(a, b) >= high:
+                return
+            enter, leave = (0, 1) if a == b else sorted(((low - a) / (b - a), (high - a) / (b - a)))
+            x0 = origin[axis] + (end[axis] - origin[axis]) * max(0, enter)
+            x1 = origin[axis] + (end[axis] - origin[axis]) * min(1, leave)
+            clear = (min(x0, x1) >= cell[axis] + _DOOR_PANEL_INSET if low_side
+                     else max(x0, x1) <= cell[axis] + 1 - _DOOR_PANEL_INSET)
+            if not clear:
+                raise _StraightWalkUnsafe
 
         def stance_failure(clear: bool | None, target: bool | None = True):
             if target is False or clear is False:
@@ -5173,28 +5196,30 @@ class Movement:
             return tick
 
         async def send_ground_frame(directions, walk_args, validate, slot_ns):
-            if slot_ns is None:
-                if walk_args:
-                    await send_input(False, move_vector=directions, **walk_args, validate_step=validate)
-                else:
-                    await send_contact_input(send_input, directions, validate_step=validate)
-                return None
+            nonlocal pressure_contact
+            proposal_ground = None
 
             def check_step(origin, proposal):
+                nonlocal proposal_ground
+                if walk_args.get("walk_height") is not None and pressure_contact is not None and pressure_contact[0] is origin:
+                    proposal_ground = proposal, pressure_contact[1]
                 nonlocal slot_ns
                 if validate is not None:
                     validate(origin, proposal)
-                now_ns = perf_counter_ns()
-                if now_ns - slot_ns >= TICK_PERIOD_NS:
+                if slot_ns is not None and perf_counter_ns() - slot_ns >= TICK_PERIOD_NS:
                     # Validation ran past the slot. Start a new grid at this frame.
                     if (result := interrupted()) is not None:
                         raise _WalkInterrupted(result)
                     slot_ns = perf_counter_ns()
+                if rules.pressure_passages:
+                    check_pressure_step(origin, proposal)
 
             if walk_args:
                 await send_input(False, move_vector=directions, **walk_args, validate_step=check_step)
             else:
                 await send_contact_input(send_input, directions, validate_step=check_step)
+            if proposal_ground is not None and proposal_ground[0] is self._input_position:
+                pressure_contact = proposal_ground
             return slot_ns
 
         def can_release_input() -> bool:
@@ -5275,12 +5300,20 @@ class Movement:
                         if validate is None and release_walk_height is not None:
                             validate = partial(check_surface_coast, release_walk_height)
                         try:
+                            coast_check = validate
+                            if rules.pressure_passages:
+                                def check_pressure_release(origin, proposal):
+                                    if validate is not None:
+                                        validate(origin, proposal)
+                                    check_pressure_step(origin, proposal, acquire=False)
+
+                                coast_check = check_pressure_release
                             if validate is not None and water_has_footing(self._foot_cell(self._input_position)[1]):
                                 await self._send_input(False, move_vector=neutral, walk_height=release_walk_height,
-                                                       predict_grounded=True, validate_step=validate)
+                                                       predict_grounded=True, validate_step=coast_check)
                             else:
                                 await send_contact_input(self._send_input, neutral, walk_height=release_walk_height,
-                                                         validate_step=validate, tread=release_walk_height is not None
+                                                         validate_step=coast_check, tread=release_walk_height is not None
                                                          and release_walk_height is tread_walk_height)
                         except _StraightWalkUnsafe:
                             neutral = None
@@ -5681,11 +5714,28 @@ class Movement:
         async def watch_passages():
             try:
                 yield
+            except asyncio.CancelledError:
+                if not timeout.expired() and opened_passages and rules.pressure_passages:
+                    try:
+                        async with asyncio.timeout(.6):
+                            for lease in tuple(opened_passages.values()):
+                                if not any(door == lease.action.position for _, door in rules.pressure_passages):
+                                    continue
+                                if not lease.restoring and remaining >= 2:
+                                    await execute_passage(lease.action, lease)
+                                if lease.restoring and not lease.observation.receipt.done():
+                                    await asyncio.wait((lease.observation.receipt,))
+                    except (TimeoutError, OSError, asyncio.CancelledError):
+                        pass
+                raise
             finally:
                 finish_passage_restorations()
                 for lease in opened_passages.values():
                     phase = "restore_unknown" if passage_unchanged(lease) else "external_change"
                     passage_event(lease.action, phase)
+                for watch in pressure_passages.values():
+                    if watch.pending_click is None:
+                        passage_event(watch.action, "external_change" if watch.external else "restore_unknown")
                 passage_cleanup.close()
 
         def passage_stance(cell, eye):
@@ -5715,6 +5765,241 @@ class Movement:
                     lease.passed = True
                     passage_event(lease.action, "passed")
 
+        def pressure_footprint(plate, eye):
+            return (eye is not None and abs(eye[1] - (plate[1] + 1.62)) <= .063
+                    and plate in _walking_footprint(plate[1], eye[0], eye[2]))
+
+        def check_pressure_step(origin, proposal, *, acquire=True):
+            if origin is None or proposal is None:
+                return
+            level = self._foot_cell(origin)[1]
+            end = tuple(a + (b - a) / (1 - _GROUND_FRICTION) for a, b in zip(origin, proposal))
+            touching = set(_walking_sweep(level, origin[0], origin[2], proposal[0] - origin[0], proposal[2] - origin[2]))
+            coast = tuple(_walking_sweep(level, origin[0], origin[2], end[0] - origin[0], end[2] - origin[2]))
+            for plate in coast:
+                block = blocks.observed_block_state(plate)
+                if block is None or not block.name.endswith("_pressure_plate"):
+                    continue
+                pairs = tuple((door, state) for pad, door in rules.pressure_passages
+                              if pad == plate and (state := graph.pressure_passage(pad, door)) is not None)
+                if (not pairs or graph.pressure_stance(plate) is not True or self._observed_ground is False
+                        or any(graph.walk_stance(cell) is not True or blocks._door_walk_support(cell) is not True
+                               for cell in coast)):
+                    raise _StraightWalkUnsafe
+                for door, state in pairs:
+                    if graph.pressure_space(plate, door) is not True:
+                        raise _StraightWalkUnsafe
+                    if door in coast:
+                        check_door_panel(door, origin, end)
+                    watch = pressure_passages.get((plate, door))
+                    if watch is not None:
+                        watch.proposal = origin, proposal, self._tick
+                        continue
+                    if not acquire or not route or route[0] != plate:
+                        raise _StraightWalkUnsafe
+                    if plate not in touching:
+                        continue
+                    click = opened_passages.get(door)
+                    if click is not None and (click.restoring or not passage_unchanged(click)):
+                        raise _StraightWalkUnsafe
+                    action = click.action if click is not None else NavigationPassage(plate, door, state.parts)
+                    pad = blocks._wood_pressure_plate(plate)
+                    try:
+                        watch = _PressurePassageObservation(
+                            blocks, action, pad, state, self._pose_generation,
+                            partial(pressure_actor_present, plate, door), pressure_contact_at_update,
+                            click=click, transfer_click=transfer_pressure_click,
+                        )
+                    except _PassageClickUnavailable:
+                        raise _StraightWalkUnsafe from None
+                    watch.proposal = origin, proposal, self._tick
+                    pressure_passages[plate, door] = watch
+                    passage_cleanup.callback(watch.close)
+                    watch.external |= pressure_actor_present(plate, door)
+
+        def transfer_pressure_click(click, change):
+            door = click.action.position
+            # The earlier click observer consumes this same update first.
+            # Any change before the attributed press invalidates the lease.
+            if (opened_passages.get(door) is not click or click.restoring
+                    or not click.observation.pressure_changed_from(change, click.revision)):
+                return False
+            opened_passages.pop(door)
+            return True
+
+        def pending_pressure_watch(lease):
+            return next((watch for watch in pressure_passages.values() if watch.pending_click is lease), None)
+
+        def pressure_contact_at_update(watch):
+            position = self._input_position
+            plate = watch.plate.position
+            if (self._pose_generation != watch.generation or self._observed_ground is False
+                    or self._teleport_pending is not None):
+                return False
+            if pressure_footprint(plate, position):
+                return True
+            if watch.proposal is not None:
+                before, after, tick = watch.proposal
+                # A receipt can be dispatched while the corresponding write
+                # still owns the reserved input tick and pose publication is pending.
+                return position is before and self._tick == tick + 1 and pressure_footprint(plate, after)
+            return False
+
+        def pressure_actor_present(plate, door):
+            boxes = tuple(self._navigation_placement_boxes(blocks, unresolved_near=plate))
+            return _placement_blocked(plate, boxes) or _placement_blocked(door, boxes)
+
+        def pressure_progress():
+            eye = self._input_position
+            if eye is None:
+                return
+            for (plate, door), watch in tuple(pressure_passages.items()):
+                if watch.pending_click is not None:
+                    continue
+                watch.external |= pressure_actor_present(plate, door)
+                if watch.external:
+                    continue
+                if watch.opened and not watch.open_notice:
+                    watch.open_notice = True
+                    if not watch.original.opened and watch.action.stance == plate:
+                        passage_event(watch.action, "opened")
+                if watch.opened:
+                    watch.entered |= self._foot_cell(eye) == door
+                    axis = watch.opened.travel_axis
+                    forward = 1 if watch.action.stance[axis] < door[axis] else -1
+                    edge = door[axis] + (1 if forward > 0 else 0)
+                    if watch.entered and not watch.passed and forward * (eye[axis] - edge) >= _PLAYER_HALF_WIDTH:
+                        watch.passed = True
+                        passage_event(watch.action, "passed")
+                if watch.reset() and not any(pressure_footprint(cell, eye) for cell in (plate, door)):
+                    watch.close()
+                    del pressure_passages[plate, door]
+                    if watch.reports_reset:
+                        passage_event(watch.action, "restored")
+
+        async def cross_pressure_passage(watch):
+            nonlocal remaining, submitted, release_input, release_walk_height, release_ground_step, pressure_contact
+            plate, door = watch.plate.position, watch.action.position
+            exit_cell = tuple(2 * end - start for start, end in zip(plate, door, strict=True))
+            corridor = (plate, door, exit_cell)
+            if active_plan is None:
+                return "unknown"
+            keeps_window = exit_cell in active_plan.nodes
+            if not keeps_window:
+                # The required doorway runout may be a known cell just outside a partial plan.
+                dx, _, dz = (b - a for a, b in zip(door, exit_cell, strict=True))
+                if (window_origins is None or exit_cell in window_origins or active_plan.status != "partial"
+                        or active_plan.endpoint != door or not graph._window_clips_edge(door, exit_cell, dx, dz)
+                        or not partial_advances(current_goal, exit_cell)
+                        or graph._with_origin(exit_cell).edge(door, exit_cell) is not True):
+                    return "unknown"
+            if (graph.pressure_runout(exit_cell) is not True
+                    or graph.edge(door, exit_cell, bounded=keeps_window) is not True):
+                return "unknown"
+            level = plate[1]
+            tx, tz = exit_cell[0] + .5, exit_cell[2] + .5
+
+            def check_cells(footprint):
+                if (self._pose_generation != watch.generation or self._observed_ground is False
+                        or self._teleport_pending is not None or not self._standard_ground_motion(blocks)
+                        or not set(footprint).issubset(corridor)):
+                    raise _StraightWalkUnsafe
+                for cell in footprint:
+                    if cell == exit_cell:
+                        if graph.pressure_runout(cell) is not True:
+                            raise _StraightWalkUnsafe
+                    elif (graph.walk_stance(cell) is not True or blocks._door_walk_support(cell) is not True
+                          or cell == door and (_read_passage(blocks, door) != watch.opened or watch.external)):
+                        raise _StraightWalkUnsafe
+
+            def height(x, z):
+                footprint = _walking_footprint(level, x, z)
+                check_cells(footprint)
+                return level + 1.62 + (1 / 16 if any(map(blocks._walking_carpet, footprint)) else 0)
+
+            def coast(origin, proposal):
+                x, y, z = origin
+                dx, dz = ((proposal[i] - origin[i]) / (1 - _GROUND_FRICTION) for i in (0, 2))
+                end = x + dx, proposal[1], z + dz
+                footprint = tuple(_walking_sweep(level, x, z, dx, dz))
+                check_cells(footprint)
+                if (abs(y - height(x, z)) > .001
+                        or abs(proposal[1] - height(proposal[0], proposal[2])) > .001):
+                    raise _StraightWalkUnsafe
+                if door in footprint:
+                    check_door_panel(door, origin, end)
+
+            while interrupted() is None:
+                pressure_progress()
+                x, y, z = self._input_position
+                try:
+                    if abs(y - height(x, z)) > .001:
+                        return "unknown"
+                    if (at_center(exit_cell, x, z) and horizontal_speed() < _REST_SPEED
+                            and self._foot_cell(self._input_position) == exit_cell):
+                        if not keeps_window:
+                            if not partial_advances(current_goal, exit_cell):
+                                return "unknown"
+                            graph.origin = exit_cell
+                            window_origins.add(exit_cell)
+                        pressure_contact = self._input_position, self._pose_generation
+                        return "confirmed"
+                    if remaining <= 0:
+                        return "budget"
+                    directions = ground_directions(tx - x, tz - z)
+                    if directions is None:
+                        return "unknown"
+                    tick = self._tick
+                    try:
+                        await send_ground_frame(directions, {"walk_height": height}, coast, None)
+                    finally:
+                        if self._tick != tick:
+                            release_input = True
+                            release_walk_height = height
+                            release_ground_step = coast
+                except _StraightWalkUnsafe:
+                    return "unknown"
+                submitted += int(max(map(abs, directions)) > .01)
+                remaining -= 1
+                await asyncio.sleep(.05)
+            return "unknown"
+
+        async def execute_pressure_passage(action):
+            nonlocal remaining
+            key = action.stance, action.position
+            watch = pressure_passages.get(key)
+            if watch is None:
+                return "unknown"
+            while interrupted() is None and passage_stance(action.stance, self._input_position):
+                pressure_progress()
+                if (watch.opened is not None and watch.current == watch.opened and not watch.external
+                        and graph.edge(action.stance, action.position) is True):
+                    await asyncio.sleep(0)
+                    return await cross_pressure_passage(watch)
+                if watch.external or self._pose_generation != watch.generation:
+                    break
+                if remaining <= 0:
+                    return "budget"
+                await send_ground_frame((0., 0.), {}, None, None)
+                remaining -= 1
+                await asyncio.sleep(.05)
+            return "unknown"
+
+        async def settle_pressure_passages():
+            nonlocal unrestored_passage
+            while interrupted() is None:
+                pressure_progress()
+                active = tuple(watch for watch in pressure_passages.values() if watch.pending_click is None)
+                if not active:
+                    return
+                if any(watch.external for watch in active):
+                    unrestored_passage = "passage_external_change"
+                    return
+                if any(pressure_footprint(watch.plate.position, self._input_position) for watch in active):
+                    unrestored_passage = "passage_restore_unconfirmed"
+                    return
+                await asyncio.sleep(.05)
+
         async def finish_navigation_action(task):
             self._cancel_navigation_edit()
             cancellation = None
@@ -5731,20 +6016,29 @@ class Movement:
             finally:
                 self._navigation_edit = None
 
+        def pressure_plates_idle(door):
+            for plate, paired_door in rules.pressure_passages:
+                if paired_door == door:
+                    state = blocks._wood_pressure_plate(plate)
+                    watch = pressure_passages.get((plate, door))
+                    if (state is None or state.properties["redstone_signal"]
+                            or pressure_actor_present(plate, door) or pressure_footprint(plate, self._input_position)
+                            or watch is not None and watch.pending_click is not None and pressure_contact_at_update(watch)):
+                        return False
+            return True
+
         async def execute_passage(action, lease=None):
             nonlocal remaining, unrestored_passage
             await asyncio.sleep(0)
             position = action.position
             restoring = lease is not None
             state = lease.opened if restoring else _read_passage(blocks, position)
-            if state is None or click_passage is None:
+            if state is None or click_passage is None or not pressure_plates_idle(position):
                 return "unknown"
             if not restoring and (state.opened or state.parts != action.runtime_ids or position in opened_passages):
                 return "unknown"
             if restoring and not passage_unchanged(lease):
-                passage_event(action, "external_change")
-                unrestored_passage = "passage_external_change"
-                return "unknown"
+                return "changed"
             if remaining < 2:
                 return "budget"
             if interrupted() is not None:
@@ -5763,7 +6057,9 @@ class Movement:
                 watch = lease.observation
             else:
                 try:
-                    watch = _PassageObservation(blocks, position, len(state.parts), passage_permission)
+                    paired_plates = tuple(plate for plate, door in rules.pressure_passages if position == door)
+                    watch = _PassageObservation(blocks, position, len(state.parts), passage_permission,
+                                                pressure_plates=paired_plates)
                 except _PassageClickUnavailable:
                     return "busy"
                 passage_cleanup.callback(watch.release)
@@ -5775,12 +6071,15 @@ class Movement:
                 if (owner.cancelling() > cancellations or interrupted() is not None or remaining < 2
                         or not dimension_is_current() or watch.revision != revision or watch.current() != state
                         or self._input_position != eye or not passage_stance(cell, eye)
-                        or not passage_clear(position, eye)
+                        or not passage_clear(position, eye) or not pressure_plates_idle(position)
                         or _passage_hit(blocks, position, state, eye) != hit):
                     return False
                 if not restoring and not graph.passage_edge_current(
                         action, eye, self._navigation_ascent_start(self._navigation_ascent_boost(blocks))):
                     return False
+                if restoring and (pending := pending_pressure_watch(lease)) is not None:
+                    pressure_passages.pop((pending.plate.position, position))
+                    pending.close()
                 watch.submitted = True
                 remaining -= 1
                 return True
@@ -5845,13 +6144,19 @@ class Movement:
             nonlocal unrestored_passage
             for lease in tuple(opened_passages.values()):
                 if not lease.restoring and (lease.passed or finishing):
+                    pending = pending_pressure_watch(lease)
+                    if pending is not None and pressure_contact_at_update(pending):
+                        continue
                     position = lease.action.position
-                    unchanged = passage_unchanged(lease)
                     result = await execute_passage(lease.action, lease)
                     if result != "sent":
+                        changed = not passage_unchanged(lease)
                         opened_passages.pop(position)
                         lease.observation.release()
-                        if unchanged:
+                        if changed:
+                            unrestored_passage = "passage_external_change"
+                            passage_event(lease.action, "external_change")
+                        else:
                             unrestored_passage = ("passage_restore_permission" if result == "rejected"
                                                   else "passage_restore_unconfirmed")
                             passage_event(lease.action, "restore_unknown")
@@ -8974,6 +9279,8 @@ class Movement:
                         if result is not None:
                             return result
                         passage_arrival = None
+                        if pressure_passages:
+                            pressure_progress()
                         if opened_passages:
                             if any(not lease.restoring and not passage_unchanged(lease)
                                    for lease in opened_passages.values()):
@@ -9160,11 +9467,15 @@ class Movement:
                             if planned_passage is not None:
                                 if remaining <= 0:
                                     return outcome("budget")
-                                state = _read_passage(blocks, planned_passage.position)
-                                if state is not None and state.opened and planned_passage.position not in opened_passages:
-                                    invalidate("edge_unavailable")
-                                    continue
-                                result = await execute_passage(planned_passage)
+                                pair = planned_passage.stance, planned_passage.position
+                                if pair in rules.pressure_passages:
+                                    result = await execute_pressure_passage(planned_passage)
+                                else:
+                                    state = _read_passage(blocks, planned_passage.position)
+                                    if state is not None and state.opened and planned_passage.position not in opened_passages:
+                                        invalidate("edge_unavailable")
+                                        continue
+                                    result = await execute_passage(planned_passage)
                                 if self._server_disconnected and unrestored_passage is not None:
                                     return outcome("unknown")
                                 if (status := interrupted(check_deadline=False)) is not None:
@@ -9225,6 +9536,15 @@ class Movement:
                                                                   visibility_standing=visibility_standing,
                                                                   edge_pose=edge_pose)
                                 if matches is True:
+                                    if (unrestored_passage is None
+                                            and any(watch.pending_click is None for watch in pressure_passages.values())):
+                                        passage_arrival = (current, faces, self._input_position,
+                                                           blocks._navigation_revision, passage_target_points())
+                                        await settle_pressure_passages()
+                                        if (result := interrupted()) is not None:
+                                            return result
+                                        if unrestored_passage is None:
+                                            continue
                                     if opened_passages:
                                         await restore_passages(finishing=True)
                                         if self._server_disconnected and unrestored_passage is not None:

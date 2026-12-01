@@ -70,6 +70,363 @@ class NavigationPassageTests(_PlacementHarness):
 
         return patch.object(self.packets, "send", record)
 
+    async def pressure_corridor(self, *, reverse=False):
+        await self.corridor(west=not reverse)
+        plate = 1, 100, 0
+        def state(signal):
+            return vanilla_block_state_from_properties(
+                "minecraft:spruce_pressure_plate", {"redstone_signal": signal}, hashed=True,
+            ).runtime_id
+        await self.deliver(self.block(plate, state(0)))
+        return plate, state(0), state(1)
+
+    async def test_pressure_passage_observes_opening_and_reset_without_click(self):
+        await self.assert_forward_pressure_passage(8, "found")
+
+    async def test_pressure_passage_crosses_a_known_runout_at_a_window_boundary(self):
+        await self.assert_forward_pressure_passage(2, "partial")
+
+    async def assert_forward_pressure_passage(self, radius, plan_status):
+        plate, inactive, active = await self.pressure_corridor()
+        rules = NavigationRules(search_radius=radius, vertical_radius=0, pressure_passages=((plate, LOWER),))
+        self.assertEqual(self.bot.plan_navigation(GOAL).status, "unreachable")
+        preview = self.bot.plan_navigation(GOAL, rules=rules)
+        self.assertEqual(preview.status, plan_status)
+        self.assertTrue(preview.passages)
+        if plan_status == "partial":
+            self.assertEqual(preview.endpoint, LOWER)
+        send = self.packets.send
+        events = []
+        armed = released = False
+
+        async def update(packet, **kwargs):
+            nonlocal armed, released
+            await send(packet, **kwargs)
+            if not isinstance(packet, self.b.PlayerAuthInputPacket):
+                return
+            if not armed and 1.1 <= packet.pos.x <= 1.8:
+                armed = True
+                await self.deliver(self.block(plate, active), self.block(LOWER, WOOD_OPEN))
+            if armed and not released and packet.pos.x > 3.4:
+                released = True
+                await self.deliver(self.block(plate, inactive), self.block(LOWER, WOOD_CLOSED))
+
+        with patch.object(self.packets, "send", update):
+            result = await self.bot.navigate(GOAL, rules=rules, on_event=events.append, timeout=8)
+        self.assertEqual(result.status, "reached", result)
+        self.assertEqual([event.passage_phase for event in events if event.kind == "passage"],
+                         ["opened", "passed", "restored"])
+        self.assertFalse(self.clicks())
+        self.assertTrue(armed and released)
+        self.assertFalse(self.blocks._passage_clicks)
+
+    async def test_pressure_passage_reverse_click_then_leaves_plate_to_reset(self):
+        plate, inactive, active = await self.pressure_corridor(reverse=True)
+        goal = FootGoal((0, 100, 0))
+        rules = NavigationRules(vertical_radius=0, pressure_passages=((plate, LOWER),))
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
+        self.assertEqual(self.bot.plan_navigation(goal, rules=RULES).status, "unreachable")
+        rules = replace(rules, open_passages=(LOWER,))
+        send = self.packets.send
+        events = []
+        armed = released = False
+
+        async def update(packet, **kwargs):
+            nonlocal armed, released
+            await send(packet, **kwargs)
+            if isinstance(packet, self.b.InventoryTransactionPacket):
+                if len(self.clicks()) == 1:
+                    await self.deliver(self.block(LOWER, WOOD_OPEN))
+            elif isinstance(packet, self.b.PlayerAuthInputPacket):
+                if not armed and 1.1 <= packet.pos.x < 2:
+                    armed = True
+                    await self.deliver(self.block(plate, active))
+                if armed and not released and packet.pos.x < .7:
+                    released = True
+                    await self.deliver(self.block(plate, inactive), self.block(LOWER, WOOD_CLOSED))
+
+        with patch.object(self.packets, "send", update):
+            result = await self.bot.navigate(goal, rules=rules, on_event=events.append, timeout=8)
+        self.assertEqual(result.status, "reached", result)
+        self.assertEqual([event.passage_phase for event in events if event.kind == "passage"],
+                         ["opened", "passed", "restored"])
+        self.assertEqual(len(self.clicks()), 1)
+        self.assertTrue(armed and released)
+        self.assertFalse(self.blocks._passage_clicks)
+
+    async def test_pressure_passage_retains_partial_result_when_plate_stays_pressed(self):
+        plate, inactive, active = await self.pressure_corridor()
+        rules = NavigationRules(vertical_radius=0, pressure_passages=((plate, LOWER),))
+        send = self.packets.send
+        events = []
+        armed = False
+
+        async def update(packet, **kwargs):
+            nonlocal armed
+            await send(packet, **kwargs)
+            if not armed and isinstance(packet, self.b.PlayerAuthInputPacket) and packet.pos.x > 1.1:
+                armed = True
+                await self.deliver(self.block(plate, active), self.block(LOWER, WOOD_OPEN))
+
+        with patch.object(self.packets, "send", update):
+            result = await self.bot.navigate(FootGoal(plate), rules=rules, on_event=events.append, timeout=8)
+        self.assertEqual((result.status, result.stand_position, result.reason),
+                         ("unknown", plate, "passage_restore_unconfirmed"))
+        self.assertNotIn("restored", [event.passage_phase for event in events])
+        self.assertEqual(self.bot.observed_block_state(plate).runtime_id, active)
+        self.assertFalse(self.clicks())
+        self.assertFalse(self.blocks._passage_clicks)
+
+    async def test_pressure_passage_cancel_restores_safely_before_propagating(self):
+        await self.assert_pressure_cancel_restoration(changed=False)
+
+    async def test_pressure_passage_cancel_preserves_a_later_plate_change(self):
+        await self.assert_pressure_cancel_restoration(changed=True)
+
+    async def assert_pressure_cancel_restoration(self, *, changed):
+        plate, inactive, active = await self.pressure_corridor(reverse=True)
+        rules = replace(RULES, pressure_passages=((plate, LOWER),))
+        events = []
+
+        def cancel(event):
+            events.append(event)
+            if event.passage_phase == "opened":
+                if changed:
+                    updates = (self.block(plate, active), self.block(plate, inactive))
+                    self.wire.incoming.put_nowait(write_batch(self.bot.protocol.encode(p) for p in updates))
+                asyncio.current_task().cancel()
+
+        with self.receipts(WOOD_OPEN, WOOD_CLOSED), self.assertRaises(asyncio.CancelledError):
+            await self.bot.navigate(FootGoal((0, 100, 0)), rules=rules, on_event=cancel, timeout=8)
+        phases = [event.passage_phase for event in events if event.kind == "passage"]
+        self.assertEqual(phases, ["opened", "external_change" if changed else "restored"])
+        self.assertEqual(self.bot.observed_block_state(plate).runtime_id, inactive)
+        self.assertEqual(self.bot.observed_block_state(LOWER).runtime_id, WOOD_OPEN if changed else WOOD_CLOSED)
+        self.assertEqual(len(self.clicks()), 1 if changed else 2)
+        self.assertTrue(all(frame.pos.x > 3 for frame in self.wire.sent if isinstance(frame, self.b.PlayerAuthInputPacket)))
+        self.assertFalse(self.blocks._passage_clicks)
+
+    async def test_pressure_passage_cancel_restores_after_first_plate_frame_is_corrected(self):
+        plate, inactive, _ = await self.pressure_corridor(reverse=True)
+        rules = replace(RULES, pressure_passages=((plate, LOWER),))
+        b = self.b
+        sent = self.packets.send
+        events = []
+        corrected = False
+
+        async def correct_first_approach(packet, **kwargs):
+            nonlocal corrected
+            await sent(packet, **kwargs)
+            if isinstance(packet, b.InventoryTransactionPacket):
+                await self.deliver(self.block(LOWER, WOOD_OPEN if len(self.clicks()) == 1 else WOOD_CLOSED))
+            elif (isinstance(packet, b.PlayerAuthInputPacket) and not corrected
+                  and self.clicks() and packet.pos.x < 2.3):
+                corrected = True
+                await self.deliver(b.CorrectPlayerMovePredictionPacket(
+                    pos=b.Vec3(x=3.505, y=101.62, z=.5), pos_delta=b.Vec3(x=0, y=0, z=0),
+                    on_ground=True, tick=packet.client_tick,
+                ))
+                asyncio.current_task().cancel()
+
+        with patch.object(self.packets, "send", correct_first_approach), self.assertRaises(asyncio.CancelledError):
+            await self.bot.navigate(FootGoal((0, 100, 0)), rules=rules, on_event=events.append, timeout=8)
+        self.assertTrue(corrected)
+        self.assertEqual(len(self.clicks()), 2)
+        self.assertEqual([event.passage_phase for event in events if event.kind == "passage"],
+                         ["opened", "restored"])
+        self.assertAlmostEqual(self.movement.state.feet_position[0], 3.505, places=3)
+        self.assertEqual(self.bot.observed_block_state(plate).runtime_id, inactive)
+        self.assertEqual(self.bot.observed_block_state(LOWER).runtime_id, WOOD_CLOSED)
+        self.assertFalse(self.blocks._passage_clicks)
+
+    async def test_pressure_passages_require_a_dry_stopping_cell_between_doors(self):
+        plate, inactive, _ = await self.pressure_corridor()
+        pad2, door2, goal = (3, 100, 0), (4, 100, 0), FootGoal((5, 100, 0))
+        await self.deliver(
+            self.block(pad2, inactive), self.block(door2, WOOD_CLOSED), self.block((4, 101, 0), WOOD_UPPER),
+            *(self.block((5, y, 0), HASHED_AIR_RUNTIME_ID, layer=layer)
+              for y, layer in product((100, 101), (0, 1))),
+        )
+        rules = NavigationRules(vertical_radius=0, pressure_passages=((plate, LOWER), (pad2, door2)))
+        self.assertEqual(self.bot.plan_navigation(goal, rules=rules).status, "unreachable")
+        route = await self.bot.navigate(goal, rules=rules, timeout=4)
+        self.assertEqual((route.status, route.frames), ("unreachable", 0))
+        self.assertTrue(all(frame.pos.x < .7 for frame in self.wire.sent
+                            if isinstance(frame, self.b.PlayerAuthInputPacket)))
+        self.assertFalse(self.clicks())
+        self.assertEqual([self.bot.observed_block_state(cell).runtime_id for cell in (plate, LOWER, pad2, door2)],
+                         [inactive, WOOD_CLOSED, inactive, WOOD_CLOSED])
+
+    async def test_pressure_passage_records_an_actor_present_at_the_plate_update(self):
+        plate, _, active = await self.pressure_corridor()
+        b = self.b
+        self.bot._entities = self.movement._entities = Entities(self.packets, own_runtime_id=7)
+        self.movement._entities.start()
+        rules = NavigationRules(vertical_radius=0, pressure_passages=((plate, LOWER),))
+        send = self.packets.send
+        events = []
+        injected = False
+
+        async def update(packet, **kwargs):
+            nonlocal injected
+            await send(packet, **kwargs)
+            if (not injected and isinstance(packet, b.PlayerAuthInputPacket) and packet.pos.x > .7):
+                self.assertLess(self.movement.state.feet_position[0], .7)
+                injected = True
+                await self.deliver(
+                    b.AddActorPacket(entity_id=41, runtime_id=42, actor_type="minecraft:armor_stand",
+                                     pos=b.Vec3(x=1.5, y=100, z=.5)),
+                    self.block(plate, active), self.block(LOWER, WOOD_OPEN), b.RemoveActorPacket(entity_id=41),
+                )
+
+        with patch.object(self.packets, "send", update):
+            result = await self.bot.navigate(GOAL, rules=rules, on_event=events.append, timeout=8)
+        self.assertTrue(injected)
+        self.assertEqual(result.status, "unknown", result)
+        self.assertEqual([event.passage_phase for event in events if event.kind == "passage"], ["external_change"])
+        self.assertTrue(all(frame.pos.x < 1.7 for frame in self.wire.sent if isinstance(frame, b.PlayerAuthInputPacket)))
+        self.assertFalse(self.clicks())
+
+    def test_pressure_passages_require_one_plate_for_each_door(self):
+        pair = (1, 100, 0), LOWER
+        self.assertEqual(NavigationRules(pressure_passages=(pair, pair)).pressure_passages, (pair,))
+        with self.assertRaisesRegex(ValueError, "one pressure plate per door"):
+            NavigationRules(pressure_passages=(pair, ((3, 100, 0), LOWER)))
+
+    async def test_pressure_passage_keeps_footprint_off_plate_for_an_unannounced_runout(self):
+        await self.assert_pressure_seam(announced=False)
+
+    async def test_pressure_passage_requests_announced_runout_before_touching_plate(self):
+        await self.assert_pressure_seam(announced=True)
+
+    async def assert_pressure_seam(self, *, announced):
+        b = self.b
+        plate, lower, upper = (14, 100, 5), (15, 100, 5), (15, 101, 5)
+        inactive, active = (
+            vanilla_block_state_from_properties("minecraft:spruce_pressure_plate", {"redstone_signal": signal},
+                                                hashed=True).runtime_id for signal in (0, 1)
+        )
+        terrain = [b.SubChunkPacket(
+            dimension_type=0, center_pos=b.SubChunkPos(x=0, y=6, z=0),
+            sub_chunk_data=[b.SubChunkPacket.SubChunkPacketData(
+                sub_chunk_pos_offset=b.SubChunkPacket.SubChunkPosOffset(x=0, y=0, z=0),
+                result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR,
+            )],
+        )]
+        for cell in product(range(10, 16), range(98, 104), range(4, 7)):
+            x, y, z = cell
+            walkable = x >= 11 and y in (100, 101) and z == 5
+            block = {plate: inactive, lower: WOOD_CLOSED, upper: WOOD_UPPER}.get(
+                cell, HASHED_AIR_RUNTIME_ID if walkable else STONE,
+            )
+            terrain.extend((self.block(cell, block), self.block(cell, layer=1)))
+        if announced:
+            terrain.append(b.LevelChunkPacket(pos=b.ChunkPos(x=1, z=0), dimension_id=0,
+                                              client_request_sub_chunk_limit=-1))
+        await self.deliver(*terrain, b.MovePlayerPacket(
+            player_id=7, pos=b.Vec3(x=12.5, y=101.62, z=5.5), on_ground=True,
+        ))
+        self.wire.sent.clear()
+        send = self.packets.send
+        requested = pressed = released = False
+
+        async def update(packet, **kwargs):
+            nonlocal requested, pressed, released
+            await send(packet, **kwargs)
+            if isinstance(packet, b.SubChunkRequestPacket):
+                self.assertTrue(announced)
+                self.assertFalse(requested)
+                requested = True
+                walls = [(x, y, z) for x, y, z in product(range(16, 19), (100, 101), range(4, 7))
+                         if z != 5 or x == 18]
+                await self.deliver(
+                    b.SubChunkPacket(
+                        dimension_type=0, center_pos=b.SubChunkPos(x=1, y=6, z=0),
+                        sub_chunk_data=[b.SubChunkPacket.SubChunkPacketData(
+                            sub_chunk_pos_offset=b.SubChunkPacket.SubChunkPosOffset(x=0, y=0, z=0),
+                            result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR,
+                        )],
+                    ),
+                    *(self.block(cell, STONE) for cell in ((16, 99, 5), (17, 99, 5), *walls)),
+                )
+            elif isinstance(packet, b.PlayerAuthInputPacket):
+                if packet.pos.x > 13.7:
+                    self.assertTrue(requested)
+                    self.assertIsNotNone(self.blocks.observed_block((16, 100, 5), layer=1))
+                if not pressed and packet.pos.x > 14.1:
+                    pressed = True
+                    await self.deliver(self.block(plate, active), self.block(lower, WOOD_OPEN))
+                if pressed and not released and packet.pos.x > 16.4:
+                    released = True
+                    await self.deliver(self.block(plate, inactive), self.block(lower, WOOD_CLOSED))
+
+        rules = NavigationRules(vertical_radius=0, pressure_passages=((plate, lower),))
+        goal = FootGoal((17, 100, 5))
+        with patch.object(self.packets, "send", update):
+            result = await self.bot.navigate(goal, rules=rules, timeout=5)
+        self.assertFalse(self.clicks())
+        self.assertEqual(requested and pressed and released, announced)
+        if announced:
+            self.assertEqual((result.status, result.stand_position), ("reached", goal.position), result)
+        else:
+            self.assertIn(result.status, ("unknown", "budget"), result)
+            self.assertFalse(pressed)
+        self.assertEqual(self.bot.observed_block_state(plate).runtime_id, inactive)
+        self.assertEqual(self.bot.observed_block_state(lower).runtime_id, WOOD_CLOSED)
+
+    async def test_pressure_passage_rejects_a_door_reclosed_before_entering(self):
+        plate, inactive, active = await self.pressure_corridor()
+        rules = NavigationRules(vertical_radius=0, pressure_passages=((plate, LOWER),))
+        send = self.packets.send
+        events = []
+        armed = False
+
+        async def update(packet, **kwargs):
+            nonlocal armed
+            await send(packet, **kwargs)
+            if not armed and isinstance(packet, self.b.PlayerAuthInputPacket) and packet.pos.x > 1.1:
+                armed = True
+                await self.deliver(self.block(plate, active), self.block(LOWER, WOOD_OPEN),
+                                   self.block(LOWER, WOOD_CLOSED))
+
+        with patch.object(self.packets, "send", update):
+            result = await self.bot.navigate(GOAL, rules=rules, on_event=events.append, timeout=8)
+        self.assertEqual(result.status, "unknown", result)
+        self.assertIn("external_change", [event.passage_phase for event in events])
+        self.assertNotIn("restored", [event.passage_phase for event in events])
+        self.assertTrue(all(packet.pos.x < 1.7 for packet in self.wire.sent
+                            if isinstance(packet, self.b.PlayerAuthInputPacket)))
+        self.assertFalse(self.clicks())
+        self.assertFalse(self.blocks._passage_clicks)
+
+    async def test_pressure_passage_preserves_the_initially_open_door(self):
+        plate, inactive, active = await self.pressure_corridor()
+        await self.deliver(self.block(LOWER, WOOD_OPEN))
+        rules = NavigationRules(vertical_radius=0, pressure_passages=((plate, LOWER),))
+        send = self.packets.send
+        events = []
+        armed = released = False
+
+        async def update(packet, **kwargs):
+            nonlocal armed, released
+            await send(packet, **kwargs)
+            if not isinstance(packet, self.b.PlayerAuthInputPacket):
+                return
+            if not armed and 1.1 <= packet.pos.x <= 1.8:
+                armed = True
+                await self.deliver(self.block(plate, active))
+            if armed and not released and packet.pos.x > 3.4:
+                released = True
+                await self.deliver(self.block(plate, inactive))
+
+        with patch.object(self.packets, "send", update):
+            result = await self.bot.navigate(GOAL, rules=rules, on_event=events.append, timeout=8)
+        self.assertEqual(result.status, "reached", result)
+        self.assertTrue(armed and released)
+        self.assertEqual([event.passage_phase for event in events if event.kind == "passage"], ["passed"])
+        self.assertEqual(self.bot.observed_block_state(LOWER).runtime_id, WOOD_OPEN)
+        self.assertFalse(self.clicks())
+
     async def test_one_authorized_door_is_opened_crossed_and_restored(self):
         await self.corridor()
         self.assertEqual(self.bot.plan_navigation(GOAL).status, "unreachable")

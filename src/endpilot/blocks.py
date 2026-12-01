@@ -125,6 +125,8 @@ _WOOD_DOOR_OUTLINE_NAMES = frozenset({
     "minecraft:pale_oak_door", "minecraft:poplar_door", "minecraft:spruce_door", "minecraft:warped_door",
     "minecraft:wooden_door",
 })
+_WOOD_PRESSURE_PLATE_NAMES = frozenset(name.removesuffix('_door') + '_pressure_plate'
+                                       for name in _WOOD_DOOR_OUTLINE_NAMES)
 _WOOD_DOOR_PANEL_THICKNESS = 0.1825
 # Inclusive lower and exclusive upper section indices for vanilla dimensions.
 _VANILLA_SECTION_RANGES = {0: (-4, 20), 1: (0, 8), 2: (0, 16)}
@@ -2165,21 +2167,16 @@ class Blocks:
 
     def _door_walk_support(self, cell: tuple[int, int, int]) -> bool | None:
         x, y, z = cell
-        floor = (x, y - 1, z)
-        block = self.observed_block(floor)
-        if block is not None and block.is_air is True:
-            return False
-        state = None if block is None else self._vanilla_state(block.runtime_id)
-        if state is None:
+        return self._dry_full_support((x, y - 1, z), ordinary_friction=True)
+
+    def _wood_pressure_plate(self, cell):
+        if self._protocol != 2225 or self._custom_blocks:
             return None
-        # These full-height dry supports use the measured ground friction.
-        if state.name not in (
-            "minecraft:grass_block", "minecraft:stone", "minecraft:cobblestone", "minecraft:deepslate",
-            "minecraft:acacia_wood", "minecraft:acacia_planks", "minecraft:oak_log",
-            "minecraft:oak_planks", "minecraft:spruce_planks",
-        ):
-            return False
-        return self._stance_air(self.observed_block(floor, layer=1))
+        state = self.observed_block_state(cell)
+        if (state is not None and state.name in _WOOD_PRESSURE_PLATE_NAMES
+                and self._stance_air(self.observed_block(cell, layer=1)) is True):
+            return state
+        return None
 
     def _flight_collision_boxes(
         self, state: VanillaBlockState, runtime_id: int,
@@ -2619,10 +2616,7 @@ class Blocks:
         state = None if block is None else self._vanilla_state(block.runtime_id)
         if allow_path and state is not None and state.name == "minecraft:grass_path":
             return self._dry_grass_path_stance(cell)
-        support = (False if block is not None and block.is_air is True else
-                   None if state is None else state.unit_cube and not state.unsafe_support
-                   and state.name in ("minecraft:grass_block", "minecraft:stone"))
-        required = (support, self._stance_air(self.observed_block(floor, layer=1)),
+        required = (self._dry_full_support(floor, ordinary_friction=True),
                     self._stance_air(self.observed_block(cell, layer=1)),
                     self._stance_clearance((x, y + 1, z)))
         if not self._walking_carpet(cell):
@@ -2767,18 +2761,24 @@ class Blocks:
 
     def _dry_full_support(
         self, position: tuple[int, int, int], surfaces: tuple[str, ...] | None = None, *,
-        excluded: tuple[str, ...] = (),
+        excluded: tuple[str, ...] = (), ordinary_friction: bool = False,
     ) -> bool | None:
         floor = self.observed_block(position)
         state = None if floor is None else self._vanilla_state(floor.runtime_id)
         if floor is not None and floor.is_air is True:
             return False
         extra = self._stance_air(self.observed_block(position, layer=1))
-        if extra is False or (state is not None and
-                              (not state.unit_cube or state.unsafe_support or state.name in excluded
-                               or (surfaces is not None and state.name not in surfaces))):
+        if extra is False:
             return False
-        return True if state is not None and extra is True else None
+        if state is None:
+            return None
+        if (not state.unit_cube or state.unsafe_support or state.name in excluded
+                or surfaces is not None and state.name not in surfaces):
+            return False
+        if ordinary_friction and (state.friction != 0.6 or state.unresolved_overhang
+                                  or state.name == "minecraft:soul_soil"):
+            return False
+        return extra
 
     def _dry_lower_masonry_slab(self, position: tuple[int, int, int]) -> bool | None:
         floor = self.observed_block(position)

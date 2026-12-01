@@ -313,6 +313,7 @@ class NavigationRules:
     support_block: str = "minecraft:stone"
     allow_sprinting: bool = False
     open_passages: tuple[Cell, ...] = ()
+    pressure_passages: tuple[tuple[Cell, Cell], ...] = ()
 
     def __post_init__(self):
         for name in ("search_radius", "vertical_radius", "max_expansions"):
@@ -333,6 +334,10 @@ class NavigationRules:
         object.__setattr__(self, "dig_blocks", tuple(map(_block_name, self.dig_blocks)))
         object.__setattr__(self, "support_block", _block_name(self.support_block))
         object.__setattr__(self, "open_passages", tuple(dict.fromkeys(map(_cell, self.open_passages))))
+        pairs = tuple(dict.fromkeys((_cell(plate), _cell(door)) for plate, door in self.pressure_passages))
+        if len({door for _, door in pairs}) != len(pairs):
+            raise ValueError("pressure_passages requires one pressure plate per door")
+        object.__setattr__(self, "pressure_passages", pairs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1107,6 +1112,51 @@ class _StandingGraph:
     def is_door(self, cell: Cell) -> bool:
         return self.allow_door and self.blocks._door(cell)
 
+    def pressure_passage(self, plate, door):
+        if (not self.allow_door or (plate, door) not in self.rules.pressure_passages or plate[1] != door[1]
+                or abs(plate[0] - door[0]) + abs(plate[2] - door[2]) != 1):
+            return None
+        state = _read_passage(self.blocks, door)
+        if state is None or len(state.parts) != 2 or plate[state.travel_axis] == door[state.travel_axis]:
+            return None
+        return state
+
+    def pressure_space(self, plate, door):
+        if self.pressure_passage(plate, door) is None:
+            return False
+        before = tuple(2 * a - b for a, b in zip(plate, door, strict=True))
+        beyond = tuple(2 * b - a for a, b in zip(plate, door, strict=True))
+        # Both sides must be known. The opposite side clears the door, and
+        # the pad side lets a returning player get fully off the plate.
+        checks = [self.pressure_stance(plate), self.blocks._door_walk_support(door)]
+        checks.extend(self.pressure_runout(cell) for cell in (before, beyond))
+        return False if False in checks else True if all(checks) else None
+
+    def pressure_runout(self, cell):
+        # A stopping cell may be carpeted, but it must stand on its own as
+        # ordinary dry terrain, even if an adjacent mechanism is authorized.
+        stance = (self.blocks._carpet_walk_stance(cell)
+                  if self.carpet_walking and self.blocks._walking_carpet(cell)
+                  else self.blocks._flat_stance(cell, allow_vegetation=True))
+        support = self.blocks._door_walk_support(cell)
+        return False if stance is False or support is False else True if stance and support else None
+
+    def pressure_approach(self, cell):
+        return any(cell == tuple(2 * b - a for a, b in zip(plate, door, strict=True))
+                   and self.pressure_passage(plate, door) is not None
+                   for plate, door in self.rules.pressure_passages)
+
+    def pressure_stance(self, cell):
+        doors = tuple(door for plate, door in self.rules.pressure_passages if plate == cell)
+        if not doors:
+            return False
+        plate = self.blocks._wood_pressure_plate(cell)
+        if plate is None or not any(self.pressure_passage(cell, door) for door in doors):
+            return False
+        x, y, z = cell
+        checks = self.blocks._door_walk_support(cell), self.blocks._stance_clearance((x, y + 1, z))
+        return False if False in checks else True if all(checks) else None
+
     @property
     def _fractional_feet(self) -> bool:
         return self.allow_gap and self.allow_vertical and self.grass_path_walking is not None
@@ -1132,6 +1182,8 @@ class _StandingGraph:
             return None if panel is None else support
         if self.carpet_walking and self.blocks._walking_carpet(cell):
             return self.blocks._carpet_walk_stance(cell)
+        if any(plate == cell for plate, _ in self.rules.pressure_passages):
+            return self.pressure_stance(cell)
         if self.tread_kind(cell) is not None:
             level = tread_stance(self.blocks, cell)
             return None if level is None else level is not False
@@ -1295,6 +1347,11 @@ class _StandingGraph:
              tread_origin: Point | None = None, allow_ordinary: bool = True, ordinary_start=None) -> bool | None:
         if not self._min_y <= destination[1] <= self._max_y or (bounded and not self._in_horizontal_bounds(destination)):
             return False
+        for plate, door in self.rules.pressure_passages:
+            if destination == plate and source != plate:
+                space = self.pressure_space(plate, door)
+                if space is not True:
+                    return space
         platform = self.ladder_platform_edge(source, destination)
         if platform is not False:
             return platform
@@ -1318,6 +1375,11 @@ class _StandingGraph:
                 if self.is_door(cell):
                     panel = self.blocks._open_door_panel(cell)
                     checks.append(panel if not isinstance(panel, tuple) else source[panel[0]] == destination[panel[0]])
+            return False if False in checks else True if all(checks) else None
+        if any(plate in (source, destination) for plate, _ in self.rules.pressure_passages):
+            if source[1] != destination[1] or abs(source[0] - destination[0]) + abs(source[2] - destination[2]) != 1:
+                return False
+            checks = self.walk_stance(source), self.walk_stance(destination)
             return False if False in checks else True if all(checks) else None
         if self.carpet_walking and (self.blocks._walking_carpet(source) or self.blocks._walking_carpet(destination)):
             if source[1] != destination[1] or abs(source[0] - destination[0]) + abs(source[2] - destination[2]) != 1:
@@ -1813,14 +1875,28 @@ class _StandingGraph:
         if eye is None:
             x, y, z = source
             eye = (x + .5, y + 1.62, z + .5)
-        hit = _passage_hit(graph.blocks, destination, passage, eye, include_unknown=True)
-        if hit is None:
-            return None
+        pressure = graph.pressure_passage(source, destination) is not None
+        hit = None
+        if not pressure:
+            if destination not in self.rules.open_passages:
+                return None
+            hit = _passage_hit(graph.blocks, destination, passage, eye, include_unknown=True)
+            if hit is None:
+                return None
         updated = replace(edits, opened=edits.opened | {(destination, passage.toggled_id)})
-        edge = self._with_edits(updated, support).edge(source, destination, ascent_start=ascent_start)
+        opened_graph = self._with_edits(updated, support)
+        edge = opened_graph.edge(source, destination, ascent_start=ascent_start)
         if edge is False:
             return None
-        return updated, NavigationPassage(source, destination, passage.parts), hit.status == "hit" and edge is True
+        if pressure:
+            runout = tuple(2 * b - a for a, b in zip(source, destination, strict=True))
+            exit_edge = opened_graph.edge(destination, runout, bounded=False)
+            if exit_edge is False:
+                return None
+            confirmed = edge is True and exit_edge is True
+        else:
+            confirmed = edge is True and hit.status == "hit"
+        return updated, NavigationPassage(source, destination, passage.parts), confirmed
 
     def passage_edge_current(self, action, eye, ascent_start):
         step = self._passage_step(self, action.stance, action.position, _NO_EDITS, None, eye, ascent_start)
@@ -2025,7 +2101,8 @@ class _StandingGraph:
         support = self._support_to_place(place_count) if goal_in_window else None
         dig_enabled = can_dig is not None and self.rules.max_digs > 0 and bool(self.rules.dig_blocks)
         can_edit = goal_in_window and (support is not None or dig_enabled)
-        passage_positions = frozenset(self.rules.open_passages) if self.allow_door else frozenset()
+        passage_positions = (frozenset(self.rules.open_passages) | {door for _, door in self.rules.pressure_passages}
+                             if self.allow_door else frozenset())
         edit_costs = {"dig": Fraction(self.rules.costs.dig), "place": Fraction(self.rules.costs.place)} if can_edit else {}
         searches = [(False, self.allow_water, False)]
         if can_edit:
@@ -2174,8 +2251,10 @@ class _StandingGraph:
                             continue
                         edge = walk_edge(graph, cell, neighbor, first=is_start)
                         uncertain |= edge is None
-                        if (edge is None and accept_terrain is not None and not goal_in_window
-                                and not optimistic and not allow_edits):
+                        if (edge is None and accept_terrain is not None and not optimistic and not allow_edits
+                                and (not goal_in_window or any(
+                                    plate == neighbor for plate, _ in self.rules.pressure_passages
+                                ))):
                             unknown_steps[state, neighbor] = cell
                         actions = ()
                         if edge is False and can_open:

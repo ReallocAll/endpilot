@@ -243,6 +243,26 @@ result = await bot.navigate(FootGoal((10, 220, 5)), rules=rules)
 print(result.status, result.stand_position, result.reason)
 ```
 
+For a self-resetting wooden pressure plate beside a wooden door, set
+`NavigationRules.pressure_passages` to pairs of plate and door-lower-half
+coordinates in the starting dimension. The default is empty. Each door
+can be paired with one plate. The two sides need verified dry stopping
+space clear of other plates. From the plate side, navigation waits for
+the observed opening before entering
+the doorway. For a closed door approached from the other side, also list
+the door in `open_passages` to allow an empty-hand click.
+
+```python
+rules = NavigationRules(pressure_passages=(((7, 220, 5), (8, 220, 5)),))
+```
+
+After clearing the plate and door, navigation checks that the plate is
+unpowered and the door has returned to its initial state. If a reverse
+crossing is cancelled after an empty-hand click, navigation can try
+to restore its own opening from a safe stance within the remaining
+budget. A held plate, an external change, or an unconfirmed reset can
+leave an `unknown` result with the reached feet block recorded.
+
 A preview lists conditional openings in `plan.passages`. Each entry gives
 the opening stance, passage position and observed runtime IDs. Before a
 click, navigation rechecks its stance, reach, empty hand and clearance.
