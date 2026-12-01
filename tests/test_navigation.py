@@ -980,7 +980,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     count = len(self.stream.sent)
                     if count in (1, 4):
                         speed = .13 if count == 1 else .1
-                        self.report_sprint_speed(self.stream.sent[-1].client_tick, speed, vanilla=count == 1)
+                        self.queue_sprint_speed(self.stream.sent[-1].client_tick, speed, vanilla=count == 1)
                         reports.append(speed)
 
                 self.stream.on_send = receive
@@ -2390,6 +2390,100 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_released()
         self.stream.on_send = None
 
+    async def test_unreported_pressure_carpet_start_uses_the_shared_ground_pose(self):
+        self.prepare_vegetation_corridor(hashed=True)
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        plate, door, carpet = (0, 100, 0), (1, 100, 0), (2, 100, 0)
+        inactive = vanilla_block_state_from_properties(
+            "minecraft:spruce_pressure_plate", {"redstone_signal": 0}, hashed=True,
+        ).runtime_id
+        self.set_block(plate, inactive)
+        self.set_block(door, 1832207010)
+        self.set_block((1, 101, 0), 2887513581)
+        self.set_block(carpet, 1037929218)
+        b = self.binding
+        self.movement._on_packet(self.stream.protocol.encode(b.RespawnPacket(
+            pos=b.Vec3(x=2.5, y=101.6825, z=.5), state=b.PlayerRespawnState.READY_TO_SPAWN, runtime_id=1,
+        )))
+        rules = NavigationRules(2, 0, pressure_passages=((plate, door),))
+        result = await self.bot.navigate(FootGoal(carpet), rules=rules)
+        self.assertEqual((result.status, result.stand_position), ("reached", carpet))
+        self.assertIsNone(self.movement.state.on_ground)
+        self.assertFalse(self.stream.sent)
+
+    async def test_unreported_pressure_carpet_keeps_support_through_stationary_planning_release(self):
+        await self.check_unreported_pressure_carpet_planning_release(lose_support=False)
+
+    async def test_unreported_pressure_carpet_rechecks_support_after_stationary_planning_release(self):
+        await self.check_unreported_pressure_carpet_planning_release(lose_support=True)
+
+    async def check_unreported_pressure_carpet_planning_release(self, *, lose_support):
+        self.prepare_window_corridor({(x, 0) for x in range(6)})
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        plate, door, carpet = (1, 100, 0), (2, 100, 0), (3, 100, 0)
+        plates = tuple(vanilla_block_state_from_properties(
+            "minecraft:spruce_pressure_plate", {"redstone_signal": signal}, hashed=True,
+        ).runtime_id for signal in (0, 1))
+        b = self.binding
+        self.set_block(door, 1832207010)
+        self.set_block((2, 101, 0), 2887513581)
+        self.set_block(carpet, 1037929218)
+        self.set_block(plate, plates[0])
+        self.movement._on_packet(self.stream.protocol.encode(b.RespawnPacket(
+            pos=b.Vec3(x=.5, y=101.62, z=.5), state=b.PlayerRespawnState.READY_TO_SPAWN, runtime_id=1,
+        )))
+        opened = restored = yielded = False
+        released = []
+
+        def receive():
+            nonlocal opened, restored
+            frame = self.stream.sent[-1]
+            if not opened and 1.1 <= frame.pos.x <= 1.8:
+                opened = True
+                self.set_block(plate, plates[1])
+                self.set_block(door, 2660215111)
+            if opened and not restored and frame.pos.x > 3.4:
+                restored = True
+                self.set_block(plate, plates[0])
+                self.set_block(door, 1832207010)
+            if yielded and not (frame.move.x or frame.move.y) and 3.49 < frame.pos.x < 3.50:
+                released.append(frame)
+                if lose_support and len(released) == 1:
+                    self.set_block((3, 99, 0), 0xFFFFFFFE, layer=1)
+
+        plan_steps = _StandingGraph._plan_steps
+
+        def steps(graph, *args, should_pause=None, **kwargs):
+            if restored and should_pause is not None:
+                def pause():
+                    nonlocal yielded
+                    if not yielded:
+                        yielded = True
+                        return True
+                    return should_pause()
+
+                return plan_steps(graph, *args, should_pause=pause, **kwargs)
+            return plan_steps(graph, *args, should_pause=should_pause, **kwargs)
+
+        self.stream.on_send = receive
+        rules = NavigationRules(2, 0, pressure_passages=((plate, door),))
+        goal = FootGoal((4, 100, 0))
+        with self.time_navigation(), patch.object(_StandingGraph, "_plan_steps", steps):
+            result = await self.bot.navigate(goal, rules=rules)
+        self.assertTrue(released)
+        if lose_support:
+            self.assertEqual(result.status, "unknown")
+            self.assertTrue(all(max(abs(frame.move.x), abs(frame.move.y)) <= 1e-12
+                                for frame in self.stream.sent if frame.client_tick > released[0].client_tick))
+        else:
+            self.assertEqual(len(released), 2)
+            self.assertTrue(all(frame.pos_delta.x == frame.pos_delta.y == frame.pos_delta.z == 0 for frame in released))
+            self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertIsNone(self.movement.state.on_ground)
+        self.assert_released()
+
     async def test_dry_grass_path_reuses_unreported_contact_from_approach_and_respawn(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
@@ -2484,9 +2578,11 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(mode=mode):
                 self.prepare_vegetation_corridor(hashed=True)
                 self.set_block((1, 99, 0), 0x73C709FB)
-                self.report_sprint_speed(0, .1)
                 self.set_position(.5, .5, teleport=True)
-                await self.movement._send_input(False)
+                await self.report_idle_walk_speed()
+                if mode == "stale":
+                    for _ in range(4):
+                        await self.movement._send_input(False)
                 self.stream.sent.clear()
                 start = None
                 releases = []
@@ -2497,10 +2593,10 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     if start is None and self.up in frame.input_data:
                         start = len(self.stream.sent)
                         tick = frame.client_tick - (4 if mode == "stale" else 0)
-                        self.report_sprint_speed(max(0, tick), .13, vanilla=mode != "unmarked")
+                        self.queue_sprint_speed(max(0, tick), .13, vanilla=mode != "unmarked")
                     elif start is not None and not releases and not (frame.move.x or frame.move.y):
                         releases.append(len(self.stream.sent))
-                        self.report_sprint_speed(frame.client_tick, .1)
+                        self.queue_sprint_speed(frame.client_tick, .1)
 
                 self.stream.on_send = receive
                 goal = FootGoal((2, 100, 0))
@@ -2526,9 +2622,8 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(case=case):
                 self.prepare_vegetation_corridor(hashed=True)
                 self.set_block((1, 99, 0), 0x73C709FB)
-                self.report_sprint_speed(self.movement._tick - 1, .10)
                 self.set_position(.5, .5, teleport=True)
-                await self.movement._send_input(False)
+                await self.report_idle_walk_speed()
                 self.stream.sent.clear()
                 directions = []
                 release = predecessor = None
@@ -2546,26 +2641,27 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     if max(abs(frame.move.x), abs(frame.move.y)) > .01:
                         directions.append(tick)
                         if case != "previous checked neutral" and len(directions) == (2 if case == "late boost" else 1):
-                            self.report_sprint_speed(directions[0], .13, vanilla=True)
+                            self.queue_sprint_speed(directions[0], .13, vanilla=True)
                             if case == "older before release":
-                                self.report_sprint_speed(directions[0] - 1, .10)
+                                self.queue_sprint_speed(directions[0] - 1, .10)
                             elif case == "future before release":
-                                self.report_sprint_speed(tick + 1, .10)
+                                self.queue_sprint_speed(tick + 1, .10)
                     elif directions and release is None:
                         if case == "previous checked neutral" and predecessor is None:
                             predecessor = tick
-                            self.report_sprint_speed(directions[0], .13, vanilla=True)
+                            self.queue_sprint_speed(directions[0], .13, vanilla=True)
                             return
                         release = tick
                         if case == "future before release":
-                            self.report_sprint_speed(directions[0] - 1, .10)
+                            self.queue_sprint_speed(directions[0] - 1, .10)
                         elif case != "older before release":
                             if case == "new position":
                                 packet = self.binding.ServerPlayerPostMovePositionPacket(pos=frame.pos)
-                                self.movement._on_packet(self.stream.protocol.encode(packet))
-                            self.report_sprint_speed(predecessor if predecessor is not None else tick, .10)
+                                asyncio.get_running_loop().call_soon(self.movement._on_packet,
+                                                                    self.stream.protocol.encode(packet))
+                            self.queue_sprint_speed(predecessor if predecessor is not None else tick, .10)
                             if case == "older after reset":
-                                self.report_sprint_speed(directions[0], .13, vanilla=True)
+                                self.queue_sprint_speed(directions[0], .13, vanilla=True)
 
                 self.stream.on_send = receive
                 goal = FootGoal((2, 100, 0))
@@ -2609,10 +2705,10 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             if max(abs(frame.move.x), abs(frame.move.y)) > .01:
                 directions.append(frame.client_tick)
                 if len(directions) == 1:
-                    self.report_sprint_speed(old_release, .13, vanilla=True)
+                    self.queue_sprint_speed(old_release, .13, vanilla=True)
             elif directions and neutral is None:
                 neutral = frame.client_tick
-                self.report_sprint_speed(neutral, .10)
+                self.queue_sprint_speed(neutral, .10)
 
         self.stream.on_send = receive
         try:
@@ -3466,19 +3562,6 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     solid = y == 99 or (x, z) not in path | outer
                     self.set_block((x, y, z), floor if y == 99 and (x, z) in path | outer else self.STONE if solid else self.AIR)
                     self.set_block((x, y, z), self.AIR, layer=1)
-        b = self.binding
-        sprint = b.AttributeModifier(
-            id="d208fc00-42aa-4aad-9276-d5446530de43", name="Sprinting speed boost", amount=.30,
-            operation=b.AttributeModifierOperation.OPERATION_MULTIPLY_TOTAL,
-            operand=b.AttributeOperands.OPERAND_CURRENT,
-        )
-
-        def update(speed, tick, modifiers):
-            attr = b.AttributeData(name="minecraft:movement", current_value=speed,
-                                   default_value=.1, modifiers=modifiers)
-            msg = b.UpdateAttributesPacket(runtime_id=1, tick=tick, attribute_data=[attr])
-            self.movement._on_packet(self.stream.protocol.encode(msg))
-
         goal = FootGoal((4, 100, 3))
         rules = NavigationRules(7, 0)
         modes = ("reset", "delayed", "persistent", "unmarked", "stale", "blocked", "missing")
@@ -3489,10 +3572,10 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.set_block((4, 99, 0), floor)
                 self.set_block((4, 99, 0), self.AIR, layer=1)
                 self.set_position(.5, .5, y=101.62 - (1 / 16 if lowered else 0), on_ground=True, teleport=True)
+                await self.report_idle_walk_speed()
                 self.stream.sent.clear()
                 started = None
                 releases = []
-                update(.1, 0, [])
 
                 def report():
                     nonlocal started
@@ -3501,8 +3584,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     if started is None and frame.pos.z > .55 and frame.pos_delta.x > .02:
                         started = len(self.stream.sent)
                         delay = {"stale": 4, "delayed": 2, "preceding_walk_reset": 2}.get(mode, 0)
-                        update(.13, max(0, tick - delay),
-                               [] if mode == "unmarked" else [sprint])
+                        self.queue_sprint_speed(max(0, tick - delay), .13, vanilla=mode != "unmarked")
                         if mode == "blocked":
                             self.set_block((4, 99, 0), self.AIR)
                         elif mode == "missing":
@@ -3512,7 +3594,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                         releases.append(len(self.stream.sent))
                         if mode in ("reset", "delayed", "preceding_walk_reset"):
                             reset_tick = tick - 1 if mode == "preceding_walk_reset" else tick
-                            update(.10, reset_tick, [])
+                            self.queue_sprint_speed(reset_tick, .10)
 
                 self.stream.on_send = report
                 result = await self.bot.navigate(goal, ticks=160, rules=rules)
@@ -3535,25 +3617,12 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             for y in (99, 100, 101):
                 self.set_block((x, y, 0), self.STONE if y == 99 else self.AIR)
                 self.set_block((x, y, 0), self.AIR, layer=1)
-        b = self.binding
-        sprint = b.AttributeModifier(
-            id="d208fc00-42aa-4aad-9276-d5446530de43", name="Sprinting speed boost", amount=.30,
-            operation=b.AttributeModifierOperation.OPERATION_MULTIPLY_TOTAL,
-            operand=b.AttributeOperands.OPERAND_CURRENT,
-        )
-
-        def update(speed, tick, modifiers):
-            attr = b.AttributeData(name="minecraft:movement", current_value=speed,
-                                   default_value=.1, modifiers=modifiers)
-            msg = b.UpdateAttributesPacket(runtime_id=1, tick=tick, attribute_data=[attr])
-            self.movement._on_packet(self.stream.protocol.encode(msg))
-
         for mode in ("reset", "delayed", "persistent", "unmarked", "stale"):
             with self.subTest(mode=mode):
                 self.set_position(.5, .5, on_ground=True)
+                await self.report_idle_walk_speed()
                 self.stream.sent.clear()
                 started = released = None
-                update(.10, 0, [])
 
                 def report():
                     nonlocal started, released
@@ -3562,12 +3631,11 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     if started is None and frame.pos.x >= .90 and frame.move.y:
                         started = len(self.stream.sent)
                         delay = {"stale": 4, "delayed": 2}.get(mode, 0)
-                        update(.13, max(0, tick - delay),
-                               [] if mode == "unmarked" else [sprint])
+                        self.queue_sprint_speed(max(0, tick - delay), .13, vanilla=mode != "unmarked")
                     elif started is not None and released is None and not (frame.move.x or frame.move.y):
                         released = len(self.stream.sent)
                         if mode != "persistent":
-                            update(.10, tick, [])
+                            self.queue_sprint_speed(tick, .10)
 
                 self.stream.on_send = report
                 result = await self.bot.navigate(FootGoal((7, 100, 0)))
@@ -3642,6 +3710,181 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(flags.STOP_SPRINTING, tail[0].input_data)
         self.assertFalse(self.movement.state.sprint_key_down)
 
+    def queue_sprint_speed(self, tick, value, *, vanilla=False):
+        asyncio.get_running_loop().call_soon(lambda: self.report_sprint_speed(tick, value, vanilla=vanilla))
+
+    async def report_idle_walk_speed(self):
+        self.stream.on_send = None
+        tick = await self.movement._send_input(False, move_vector=(0., 0.))
+        self.report_sprint_speed(tick, .10)
+
+    async def test_ground_speed_rejects_a_stale_walk_report_before_direction_or_jump(self):
+        for gap in (False, True):
+            with self.subTest(gap=gap):
+                if gap:
+                    goal = self.prepare_gap()
+                    self.set_block((-1, 99, 0), self.STONE)
+                    self.set_position(-.5, .5, on_ground=True)
+                else:
+                    goal = self.prepare_sprint_route()
+                    self.set_position(.5, .5, on_ground=True)
+                await self.report_idle_walk_speed()
+                self.stream.sent.clear()
+                boost = None
+
+                def report():
+                    nonlocal boost
+                    frame = self.stream.sent[-1]
+                    if boost is None and max(abs(frame.move.x), abs(frame.move.y)) > .01:
+                        boost = int(frame.client_tick)
+                        self.queue_sprint_speed(boost, .13, vanilla=True)
+                        self.queue_sprint_speed(boost - 1, .10)
+
+                self.stream.on_send = report
+                with self.time_navigation():
+                    result = await self.bot.navigate(goal, rules=NavigationRules(8, 0))
+                self.assertIsNotNone(boost)
+                self.assertEqual(result.status, "unreachable" if gap else "unknown")
+                self.assertFalse(self.jump_input())
+                after = [p for p in self.stream.sent if p.client_tick > boost]
+                if gap:
+                    self.assertTrue(all(p.pos.x <= .6 for p in after))
+                else:
+                    self.assertTrue(all(max(abs(p.move.x), abs(p.move.y)) <= 1e-12 for p in after))
+                self.assertAlmostEqual(self.movement._movement_speed, .13)
+                self.assert_released()
+        self.stream.on_send = None
+
+    async def test_ground_speed_reset_requires_successful_submission(self):
+        goal = self.prepare_sprint_route()
+        send = self.stream.send
+        for mode in ("before send", "after return", "corrected then completed", "corrected before early reset",
+                     "different grounded correction"):
+            with self.subTest(mode=mode):
+                self.set_position(.5, .5, on_ground=True, teleport=True)
+                await self.report_idle_walk_speed()
+                self.stream.sent.clear()
+                boosted = neutral = None
+                suspended, resume = asyncio.Event(), asyncio.Event()
+                corrected = mode not in ("before send", "after return")
+                early = mode in ("before send", "corrected before early reset")
+                accepted = mode in ("after return", "corrected then completed")
+
+                async def gate(frame):
+                    nonlocal boosted, neutral
+                    tick = int(frame.client_tick)
+                    if boosted is not None and neutral is None:
+                        self.assertLessEqual(max(abs(frame.move.x), abs(frame.move.y)), 1e-12)
+                        neutral = tick
+                        if corrected:
+                            await send(frame)
+                            x = frame.pos.x + (.02 if mode == "different grounded correction" else 0.)
+                            self.correct_position(x, frame.pos.y, frame.pos.z, on_ground=True, tick=tick)
+                        suspended.set()
+                        await resume.wait()
+                        if not corrected:
+                            await send(frame)
+                        if not early:
+                            self.queue_sprint_speed(tick, .10)
+                        return
+                    await send(frame)
+                    if boosted is None and frame.pos.x >= .9:
+                        boosted = tick
+                        self.queue_sprint_speed(boosted, .13, vanilla=True)
+
+                with self.time_navigation(), patch.object(self.stream, "send", gate):
+                    action = asyncio.create_task(self.bot.navigate(goal, rules=NavigationRules(8, 0)))
+                    try:
+                        await asyncio.wait_for(suspended.wait(), 2)
+                        self.assertEqual(any(f.client_tick == neutral for f in self.stream.sent), corrected)
+                        if early:
+                            self.report_sprint_speed(neutral, .10)
+                            self.assertAlmostEqual(self.movement._movement_speed, .13)
+                        resume.set()
+                        result = await asyncio.wait_for(action, 2)
+                        self.assertEqual(result.status, "reached" if accepted else "unknown")
+                    finally:
+                        if not action.done():
+                            action.cancel()
+                            await asyncio.gather(action, return_exceptions=True)
+                continued = any(max(abs(f.move.x), abs(f.move.y)) > .01
+                                for f in self.stream.sent if f.client_tick > neutral)
+                self.assertEqual(continued, accepted)
+                self.assert_released()
+
+    async def test_ground_speed_ignores_a_future_walk_reset_between_actions(self):
+        goal = self.prepare_gap()
+        self.movement._tick = 2
+        await self.movement._send_input(False, move_vector=(0., 0.))
+        self.report_sprint_speed(2, .13, vanilla=True)
+        self.report_sprint_speed(3, .10)
+        with self.time_navigation():
+            stopped = await self.bot.navigate(goal, rules=NavigationRules(2, 0))
+        self.assertNotEqual(stopped.status, "reached")
+        self.assertFalse(self.jump_input())
+        self.assertAlmostEqual(self.movement._movement_speed, .13)
+
+        neutral = await self.movement._send_input(False, move_vector=(0., 0.))
+        self.report_sprint_speed(neutral, .10)
+        with self.time_navigation():
+            reached = await self.bot.navigate(goal, rules=NavigationRules(2, 0))
+        self.assertEqual((reached.status, reached.stand_position), ("reached", goal.position))
+        self.assertEqual(len(self.jump_input()), 1)
+
+    async def test_ground_speed_ignores_a_reset_while_custom_transport_waits_to_enqueue(self):
+        goal = self.prepare_sprint_route()
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                self.set_position(.5, .5, on_ground=True)
+                neutral = await self.movement._send_input(False, move_vector=(0., 0.))
+                self.report_sprint_speed(neutral, .10)
+                self.stream.sent.clear()
+                boost = pending = None
+                waiting, enqueue = asyncio.Event(), asyncio.Event()
+
+                async def send(data):
+                    nonlocal boost, pending
+                    frame = self.stream.protocol.decode(next(read_batch(data)))
+                    tick = int(frame.client_tick)
+                    if boost is not None and pending is None:
+                        self.assertFalse(frame.move.x or frame.move.y)
+                        pending = tick
+                        waiting.set()
+                        await enqueue.wait()
+                    self.stream.sent.append(frame)
+                    if boost is None and frame.pos.x >= .9:
+                        boost = tick
+                        self.queue_sprint_speed(tick, .13, vanilla=True)
+
+                settings = SimpleNamespace(compression_algorithm=65535, compression_threshold=0)
+                packets = PacketConnection(SimpleNamespace(send=send), self.stream.protocol, settings)
+                with self.time_navigation(), patch.object(self.stream, "send", packets.send):
+                    action = asyncio.create_task(self.bot.navigate(goal, rules=NavigationRules(8, 0)))
+                    try:
+                        await asyncio.wait_for(waiting.wait(), 2)
+                        self.assertFalse(any(frame.client_tick == pending for frame in self.stream.sent))
+                        self.report_sprint_speed(pending, .10)
+                        if cancel:
+                            action.cancel()
+                            with self.assertRaises(asyncio.CancelledError):
+                                await action
+                            self.assertFalse(any(frame.client_tick == pending for frame in self.stream.sent))
+                            next_route = await self.bot.navigate(goal, rules=NavigationRules(8, 0))
+                            self.assertEqual(next_route.frames, 0)
+                            self.assertNotEqual(next_route.status, "reached")
+                        else:
+                            enqueue.set()
+                            result = await asyncio.wait_for(action, 2)
+                            self.assertEqual(result.status, "unknown")
+                        self.assertAlmostEqual(self.movement._movement_speed, .13)
+                    finally:
+                        if not action.done():
+                            action.cancel()
+                            await asyncio.gather(action, return_exceptions=True)
+                self.assertFalse(any(max(abs(f.move.x), abs(f.move.y)) > .01
+                                     for f in self.stream.sent if f.client_tick > pending))
+                self.assert_released()
+
     async def test_navigation_recovers_each_sprint_only_after_a_canonical_walk_reset(self):
         goal = self.prepare_sprint_route()
         sleep = asyncio.sleep
@@ -3652,7 +3895,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         for mode in ("reset", "duplicate", "stale_reset", "modified_reset"):
             with self.subTest(mode=mode):
                 self.set_position(.5, .5, on_ground=True, teleport=True)
-                self.report_sprint_speed(self.movement._tick - 1, .10)
+                await self.report_idle_walk_speed()
                 self.stream.sent.clear()
                 boosts, neutrals = [], []
 
@@ -3663,14 +3906,14 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     if moving and ((not boosts and frame.pos.x >= .9)
                                    or (len(boosts) == len(neutrals) == 1 and frame.pos.x >= 3.9)):
                         boosts.append(tick)
-                        self.report_sprint_speed(tick, .13, vanilla=True)
+                        self.queue_sprint_speed(tick, .13, vanilla=True)
                     elif not moving and boosts and (len(neutrals) < len(boosts) or mode == "duplicate"):
                         neutrals.append(tick)
                         if mode == "duplicate":
-                            self.report_sprint_speed(tick, .13, vanilla=True)
+                            self.queue_sprint_speed(tick, .13, vanilla=True)
                         elif len(neutrals) == 1 or mode == "reset":
                             reset = boosts[0] - 1 if mode == "stale_reset" else tick
-                            self.report_sprint_speed(reset, .10, vanilla=mode == "modified_reset")
+                            self.queue_sprint_speed(reset, .10, vanilla=mode == "modified_reset")
 
                 self.stream.on_send = report
                 with patch("endpilot.movement.asyncio.sleep", yield_frame):
@@ -3695,7 +3938,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(mode=mode):
                 self.set_position(.5, .5, on_ground=True, teleport=True)
                 self.set_block((1, 101, 0), self.AIR)
-                self.report_sprint_speed(self.movement._tick - 1, .10)
+                await self.report_idle_walk_speed()
                 self.stream.sent.clear()
                 sent_release = asyncio.Event()
                 boosted = released = None
@@ -3707,7 +3950,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     frame = self.stream.sent[-1]
                     if boosted is None and frame.pos.x >= .9:
                         boosted = frame.client_tick
-                        self.report_sprint_speed(boosted, .13, vanilla=True)
+                        self.queue_sprint_speed(boosted, .13, vanilla=True)
                     elif boosted is not None and released is None:
                         self.assertEqual((frame.move.x, frame.move.y), (0, 0))
                         released = frame.client_tick
@@ -3755,6 +3998,62 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                         await asyncio.gather(action, return_exceptions=True)
         self.stream.on_send = None
 
+    async def test_sprint_reset_accepts_only_the_previous_checked_neutral_in_the_same_walk(self):
+        goal = self.prepare_sprint_route()
+        directions = self.movement._ground_target_directions
+
+        for mode in ("previous neutral", "release", "grounded release correction", "stamped at boost", "later input",
+                     "directional predecessor", "modified attribute", "new pose"):
+            with self.subTest(mode=mode):
+                self.set_position(.5, .5, on_ground=True, teleport=True)
+                await self.report_idle_walk_speed()
+                self.stream.sent.clear()
+                centering = False
+                previous = released = None
+
+                def center(dx, dz, yaw, **kwargs):
+                    nonlocal centering
+                    if not centering and self.stream.sent and self.stream.sent[-1].pos.x >= .9:
+                        centering = True
+                        if mode != "directional predecessor":
+                            # Captured neutral centering vector before the extra release.
+                            return 5.268569441967415e-31, -8.604226746779069e-15
+                    return directions(dx, dz, yaw, **kwargs)
+
+                def report():
+                    nonlocal previous, released
+                    frame = self.stream.sent[-1]
+                    tick = int(frame.client_tick)
+                    if centering and previous is None:
+                        previous = tick
+                        self.assertEqual(max(abs(frame.move.x), abs(frame.move.y)) < 1e-12,
+                                         mode != "directional predecessor")
+                        self.report_sprint_speed(previous - 1, .13, vanilla=True)
+                    elif previous is not None and released is None:
+                        released = tick
+                        self.assertEqual(released, previous + 1)
+                        self.assertFalse(frame.move.x or frame.move.y)
+                        if mode == "new pose":
+                            self.correct_position(frame.pos.x, frame.pos.y, frame.pos.z, on_ground=True, tick=tick)
+                        stamp = {"release": tick, "grounded release correction": tick, "stamped at boost": previous - 1,
+                                 "later input": tick + 1}.get(mode, previous)
+                        loop = asyncio.get_running_loop()
+                        if mode == "grounded release correction":
+                            loop.call_soon(lambda: self.correct_position(frame.pos.x, frame.pos.y, frame.pos.z,
+                                                                        on_ground=True, tick=tick))
+                        self.queue_sprint_speed(stamp, .10, vanilla=mode == "modified attribute")
+
+                self.stream.on_send = report
+                with patch.object(self.movement, "_ground_target_directions", center), self.time_navigation():
+                    result = await self.bot.navigate(goal, rules=NavigationRules(8, 0))
+                self.assertIsNotNone(released)
+                continued = any(max(abs(frame.move.x), abs(frame.move.y)) > .01
+                                for frame in self.stream.sent if frame.client_tick > released)
+                accepted = mode in ("previous neutral", "release", "grounded release correction", "directional predecessor")
+                self.assertEqual((result.status, continued), ("reached", True) if accepted else ("unknown", False))
+                self.assert_released()
+        self.stream.on_send = None
+
     async def test_mixed_corner_waits_for_a_sprint_reset_with_checked_coasting(self):
         goal = self.prepare_sprint_route(turn=True)
         rules = NavigationRules(8, 0)
@@ -3769,7 +4068,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(mode=mode):
                 self.set_position(.5, .5, on_ground=True, teleport=True)
                 self.set_block((7, 101, 1), self.AIR)
-                self.report_sprint_speed(self.movement._tick - 1, .10)
+                await self.report_idle_walk_speed()
                 self.stream.sent.clear()
                 boosted = released = restore = None
                 resumed = False
@@ -3793,7 +4092,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                             def reset():
                                 nonlocal resumed
                                 resumed = True
-                                self.report_sprint_speed(frame.client_tick, .10)
+                                self.queue_sprint_speed(frame.client_tick, .10)
 
                             restore = loop.call_later(.11, reset)
                     elif boosted is not None and not resumed:
@@ -3852,9 +4151,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                             self.assertIsNone(stop)
                             stop = frame.client_tick
                         if start is not None and frame.client_tick == start + 1:
-                            self.report_sprint_speed(start, .13, vanilla=True)
+                            self.queue_sprint_speed(start, .13, vanilla=True)
                         if stop is not None and frame.client_tick == stop + 1:
-                            self.report_sprint_speed(stop, .10)
+                            self.queue_sprint_speed(stop, .10)
 
                     self.stream.on_send = report
                     rules = NavigationRules(8, 0, allow_sprinting=enabled)
@@ -3926,7 +4225,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         for mode in ("food", "unmarked", "stale", "terrain"):
             with self.subTest(mode=mode):
                 self.set_position(.5, .5, on_ground=True, teleport=True)
-                self.report_sprint_speed(0, .10)
+                await self.report_idle_walk_speed()
                 self.movement._navigation_hunger = lambda: 20
                 self.set_block((2, 101, 0), self.AIR, layer=1)
                 self.stream.sent.clear()
@@ -3939,7 +4238,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                         elif mode == "terrain":
                             self.set_block((2, 101, 0), 0xFFFFFFFE, layer=1)
                         else:
-                            self.report_sprint_speed(frame.client_tick - 1, .13, vanilla=mode == "stale")
+                            self.queue_sprint_speed(frame.client_tick - 1, .13, vanilla=mode == "stale")
 
                 self.stream.on_send = report
                 with patch("endpilot.movement.asyncio.sleep", yield_frame):
@@ -5146,7 +5445,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             elif boost is not None and neutral is None and not (frame.move.x or frame.move.y):
                 neutral = tick
                 reset = tick - int(mode == "wrong_reset")
-                self.report_sprint_speed(reset, .10)
+                self.queue_sprint_speed(reset, .10)
 
         result, _, _, landed = await self.replay_water(runout_report=report)
         self.assertGreater(forward, landed + 7)
@@ -6238,7 +6537,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     elif last_walk is not None and neutral is None:
                         self.assertFalse(frame.move.x or frame.move.y)
                         neutral = tick
-                        self.report_sprint_speed(last_walk - reset_age, .10)
+                        self.queue_sprint_speed(last_walk - reset_age, .10)
                     elif neutral is not None and frame.move.y < -.01 and stop_action is None:
                         stop_action = asyncio.create_task(self.bot.stop_moving())
 
@@ -7716,9 +8015,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             nonlocal corrected
             frame = self.stream.sent[-1]
             if len(self.stream.sent) == 2:
-                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                self.queue_sprint_speed(frame.client_tick, .13, vanilla=True)
             elif upgrades.STOP_SPRINTING in frame.input_data:
-                self.report_sprint_speed(frame.client_tick, .10)
+                self.queue_sprint_speed(frame.client_tick, .10)
             if not corrected and frame.pos.y > 17.62 and frame.pos_delta.y > 0:
                 delta = frame.pos_delta
                 self.correct_position(frame.pos.x, frame.pos.y, frame.pos.z, on_ground=False,
@@ -7752,9 +8051,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             nonlocal drive_count
             await send(frame, _before_send=_before_send)
             if len(self.stream.sent) == 2:
-                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                self.queue_sprint_speed(frame.client_tick, .13, vanilla=True)
             elif flags.STOP_SPRINTING in frame.input_data:
-                self.report_sprint_speed(frame.client_tick, .10)
+                self.queue_sprint_speed(frame.client_tick, .10)
             if not finished_chain:
                 return
             if entered.is_set():
@@ -7828,9 +8127,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             if not finished_chain:
                 await send(frame, _before_send=_before_send)
                 if len(self.stream.sent) == 2:
-                    self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                    self.queue_sprint_speed(frame.client_tick, .13, vanilla=True)
                 elif flags.STOP_SPRINTING in frame.input_data:
-                    self.report_sprint_speed(frame.client_tick, .10)
+                    self.queue_sprint_speed(frame.client_tick, .10)
             elif drive is None:
                 drive = frame
                 self.assertGreater(max(abs(frame.move.x), abs(frame.move.y)), .01)
@@ -7908,9 +8207,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         def feedback():
             frame = self.stream.sent[-1]
             if len(self.stream.sent) == 2:
-                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                self.queue_sprint_speed(frame.client_tick, .13, vanilla=True)
             elif flags.STOP_SPRINTING in frame.input_data:
-                self.report_sprint_speed(frame.client_tick, .10)
+                self.queue_sprint_speed(frame.client_tick, .10)
 
         self.stream.on_send = feedback
         result = await self.bot.navigate(goal, rules=rules, ticks=120, timeout=8)
@@ -7945,9 +8244,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             if flags.START_SPRINTING in frame.input_data:
                 sprint_tick = frame.client_tick
             if sprint_tick is not None and frame.client_tick == sprint_tick + 1:
-                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                self.queue_sprint_speed(frame.client_tick, .13, vanilla=True)
             if flags.STOP_SPRINTING in frame.input_data:
-                self.report_sprint_speed(frame.client_tick, .10)
+                self.queue_sprint_speed(frame.client_tick, .10)
             if not corrected and frame.pos.y > 26.62 and frame.pos_delta.y > 0:
                 delta = frame.pos_delta
                 self.correct_position(frame.pos.x, frame.pos.y, frame.pos.z, on_ground=False,
@@ -7985,9 +8284,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             nonlocal corrected
             frame = self.stream.sent[-1]
             if len(self.stream.sent) == 2:
-                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                self.queue_sprint_speed(frame.client_tick, .13, vanilla=True)
             elif flags.STOP_SPRINTING in frame.input_data:
-                self.report_sprint_speed(frame.client_tick, .10)
+                self.queue_sprint_speed(frame.client_tick, .10)
             if (not corrected and flags.JUMP_RELEASED_RAW in frame.input_data
                     and len(self.jump_input()) == 2):
                 delta = frame.pos_delta
@@ -8183,7 +8482,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     raise asyncio.CancelledError
             await send(frame, _before_send=_before_send)
             if len(self.stream.sent) == 2:
-                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                self.queue_sprint_speed(frame.client_tick, .13, vanilla=True)
 
         with patch.object(self.stream, "send", cancel_second_launch):
             with self.assertRaises(asyncio.CancelledError):
@@ -8227,7 +8526,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         def feedback():
             frame = self.stream.sent[-1]
             if len(self.stream.sent) == 2:
-                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                self.queue_sprint_speed(frame.client_tick, .13, vanilla=True)
             if flags.START_JUMPING in frame.input_data:
                 launches.append(frame.client_tick)
                 self.set_block((-13, 23, -1), self.AIR)
@@ -8246,7 +8545,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         def feedback():
             frame = self.stream.sent[-1]
             if len(self.stream.sent) == 2:
-                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                self.queue_sprint_speed(frame.client_tick, .13, vanilla=True)
             if flags.START_JUMPING in frame.input_data:
                 self.correct_position(frame.pos.x, frame.pos.y + 4, frame.pos.z,
                                       on_ground=False, tick=frame.client_tick)
@@ -8276,7 +8575,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     nonlocal launches, injected
                     frame = self.stream.sent[-1]
                     if len(self.stream.sent) == 2:
-                        self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                        self.queue_sprint_speed(frame.client_tick, .13, vanilla=True)
                     if flags.START_JUMPING in frame.input_data:
                         launches += 1
                     if (not injected and launches == 2 and self.movement._foot_cell(
@@ -8306,9 +8605,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             nonlocal launches, corrected
             frame = self.stream.sent[-1]
             if len(self.stream.sent) == 2:
-                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                self.queue_sprint_speed(frame.client_tick, .13, vanilla=True)
             elif flags.STOP_SPRINTING in frame.input_data:
-                self.report_sprint_speed(frame.client_tick, .10)
+                self.queue_sprint_speed(frame.client_tick, .10)
             if flags.START_JUMPING in frame.input_data:
                 launches += 1
             if launches == 1 and not corrected and frame.pos.y > 26.62 and frame.pos_delta.y > 0:
@@ -8336,9 +8635,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 def feedback():
                     frame = self.stream.sent[-1]
                     if len(self.stream.sent) == 2:
-                        self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                        self.queue_sprint_speed(frame.client_tick, .13, vanilla=True)
                     elif flags.STOP_SPRINTING in frame.input_data:
-                        self.report_sprint_speed(frame.client_tick, .10)
+                        self.queue_sprint_speed(frame.client_tick, .10)
 
                 self.stream.on_send = feedback
                 result = await self.bot.navigate(goal, rules=rules, ticks=ticks, timeout=8)
@@ -8510,7 +8809,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             if entered.is_set():
                 released.append(frame)
             elif len(attempts) == 2:
-                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                self.queue_sprint_speed(frame.client_tick, .13, vanilla=True)
 
         with patch.object(transport, "send", gate):
             # Default navigation may not drive or jump on the isolated route.
@@ -8639,7 +8938,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                             await hold(phase)
             await send(frame, _before_send=_before_send)
             if len(self.stream.sent) == 2:
-                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                self.queue_sprint_speed(frame.client_tick, .13, vanilla=True)
             if flags.START_JUMPING in frame.input_data:
                 launches += 1
             if frame.move.y < 0:
@@ -8794,9 +9093,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 def report():
                     frame = self.stream.sent[-1]
                     if len(self.stream.sent) == 2:
-                        self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                        self.queue_sprint_speed(frame.client_tick, .13, vanilla=True)
                     elif "STOP_SPRINTING" in {flag.name for flag in frame.input_data}:
-                        self.report_sprint_speed(frame.client_tick, .10)
+                        self.queue_sprint_speed(frame.client_tick, .10)
 
                 self.stream.on_send = report
                 with patch("endpilot.movement.asyncio.sleep", yield_frame):
@@ -8825,7 +9124,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         def report():
             frame = self.stream.sent[-1]
             if len(self.stream.sent) == 2:
-                self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                self.queue_sprint_speed(frame.client_tick, .13, vanilla=True)
             if "START_JUMPING" in {flag.name for flag in frame.input_data}:
                 asyncio.current_task().cancel()
 
@@ -8865,12 +9164,12 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 def report_motion():
                     frame = self.stream.sent[-1]
                     if len(self.stream.sent) == 2:
-                        self.report_sprint_speed(frame.client_tick, .13, vanilla=True)
+                        self.queue_sprint_speed(frame.client_tick, .13, vanilla=True)
                     elif len(self.stream.sent) == inject_at:
                         injected.append(frame)
                         self.stream.observe(report)
                     elif "STOP_SPRINTING" in {flag.name for flag in frame.input_data}:
-                        self.report_sprint_speed(frame.client_tick, .10)
+                        self.queue_sprint_speed(frame.client_tick, .10)
 
                 self.stream.on_send = report_motion
                 with patch("endpilot.movement.asyncio.sleep", yield_frame):

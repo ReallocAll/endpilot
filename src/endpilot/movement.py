@@ -1044,8 +1044,11 @@ class Movement:
         self._move_target: tuple[float, float, float] | None = None
         self._movement_speed = 0.1 if movement_speed is None else movement_speed
         self._movement_speed_reported = movement_speed is not None
+        self._movement_speed_tick = 0
         self._observed_sprint_speed_at = None
         self._observed_walk_speed_at = None
+        self._ground_speed_inputs = deque(maxlen=3)
+        self._sprint_reset_walk_tick = None
         self._rotation = (0.0, 0.0)  # pitch, yaw in degrees
         self._last_submitted_rotation: tuple[float, float] | None = None
         self._sending_rotation: tuple[float, float] | None = None
@@ -1376,6 +1379,69 @@ class Movement:
         return (ride_epoch, self._prediction_pose_revision, self._actor_flag(flags.SNEAKING),
                 self._actor_flag(flags.CRAWLING), self._swimming)
 
+    def _ground_speed_pose(self):
+        if self._observed_ground is False or self._server_disconnected or self._swimming:
+            return None
+        pose = self._ordinary_prediction_pose()
+        if pose is not None:
+            unreported_position = self._position_sequence if self._observed_ground is None else None
+            return self._active_done, self._pose_generation, self._correction_count, (*pose, unreported_position)
+        return None
+
+    def _ground_speed_input_current(self, frame, pose) -> bool:
+        tick, submitted_pose, moving, can_reset, proposed = frame
+        if submitted_pose == pose:
+            return True
+        # An accepted release may be corrected on the same footing before or after send returns.
+        grounding = self._server_grounding
+        return (not moving and can_reset and pose is not None and grounding is not None
+                and grounding[:2] == (tick, True) and grounding[2] is self.position
+                and pose[:2] == submitted_pose[:2] and pose[2] == submitted_pose[2] + 1
+                and pose[3] == submitted_pose[3] and math.dist(grounding[2], proposed) <= .001)
+
+    def _observe_movement_speed(self, packet) -> None:
+        speed = movement_speed_attribute(packet)
+        if speed is None:
+            return
+        tick = int(packet.tick)
+        if tick and tick < self._movement_speed_tick:
+            return
+
+        attr = next(a for a in packet.attribute_data if str(a.name) == "minecraft:movement")
+        mods = attr.modifiers
+        vanilla = math.isclose(attr.default_value, .10, abs_tol=1e-6)
+        walk_speed = math.isclose(speed, .10, abs_tol=1e-6)
+        walking = vanilla and not mods and walk_speed
+        pose = self._ground_speed_pose()
+        directional, checked_walk = next((frame[2:4] for frame in self._ground_speed_inputs
+                                          if frame[0] == tick and self._ground_speed_input_current(frame, pose)),
+                                         (False, False))
+        if walk_speed and self._observed_sprint_speed_at is not None:
+            released = checked_walk or (directional and tick == self._sprint_reset_walk_tick)
+            if not walking or not released or tick <= self._movement_speed_tick:
+                return
+
+        self._movement_speed = speed
+        self._movement_speed_reported = True
+        self._movement_speed_tick = max(tick, self._movement_speed_tick)
+        self._observed_sprint_speed_at = None
+        stamp = tick, self._pose_generation
+        if walking:
+            previous = self._observed_walk_speed_at
+            if previous is None or previous[1] != stamp[1] or tick > previous[0]:
+                self._observed_walk_speed_at = stamp
+            if self._navigation_wake is not None:
+                self._navigation_wake.set()
+        elif vanilla and math.isclose(speed, .13, abs_tol=1e-6) and len(mods) == 1:
+            b = self.packets.protocol.binding
+            mod = mods[0]
+            if (str(mod.id) == "d208fc00-42aa-4aad-9276-d5446530de43"
+                    and str(mod.name) == "Sprinting speed boost"
+                    and mod.operation == b.AttributeModifierOperation.OPERATION_MULTIPLY_TOTAL
+                    and mod.operand == b.AttributeOperands.OPERAND_CURRENT
+                    and math.isclose(mod.amount, .30, abs_tol=1e-6)):
+                self._observed_sprint_speed_at = (*stamp, self._tick, pose if directional else None)
+
     def _observe_pose_intent(self, flag: int) -> None:
         value = self._actor_flag(flag)
         intent = self._pose_intents.get(flag)
@@ -1523,33 +1589,7 @@ class Movement:
         elif raw.packet_id == b.UpdateAttributesPacket.ID:
             packet = self.packets.protocol.decode(raw)
             if int(packet.runtime_id) == self.player_id:
-                speed = movement_speed_attribute(packet)
-                if speed is not None:
-                    self._movement_speed = speed
-                    self._movement_speed_reported = True
-                    self._observed_sprint_speed_at = None
-                    walk_speed = math.isclose(speed, .10, abs_tol=1e-6)
-                    sprint_speed = math.isclose(speed, .13, abs_tol=1e-6)
-                    if walk_speed or sprint_speed:
-                        attr = next(a for a in packet.attribute_data if str(a.name) == "minecraft:movement")
-                        mods = attr.modifiers
-                        stamp = int(packet.tick), self._pose_generation
-                        if not math.isclose(attr.default_value, .10, abs_tol=1e-6):
-                            return
-                        if walk_speed and not mods:
-                            previous = self._observed_walk_speed_at
-                            if previous is None or previous[1] != stamp[1] or stamp[0] > previous[0]:
-                                self._observed_walk_speed_at = stamp
-                            if self._navigation_wake is not None:
-                                self._navigation_wake.set()
-                        elif sprint_speed and len(mods) == 1:
-                            mod = mods[0]
-                            if (str(mod.id) == "d208fc00-42aa-4aad-9276-d5446530de43"
-                                    and str(mod.name) == "Sprinting speed boost"
-                                    and mod.operation == b.AttributeModifierOperation.OPERATION_MULTIPLY_TOTAL
-                                    and mod.operand == b.AttributeOperands.OPERAND_CURRENT
-                                    and math.isclose(mod.amount, .30, abs_tol=1e-6)):
-                                self._observed_sprint_speed_at = (*stamp, self._tick)
+                self._observe_movement_speed(packet)
             return
         elif raw.packet_id == b.SetActorDataPacket.ID:
             packet = self.packets.protocol.decode(raw)
@@ -2336,6 +2376,22 @@ class Movement:
                     descent_blocks, descent_blocks.dimension_id, pose,
                 )
         self._sending_rotation = rotation
+        speed_pose = self._ground_speed_pose()
+        speed_input = None
+        if speed_pose is not None and b.PlayerAuthInputPacket.InputData.STOP_SPRINTING in flags:
+            speed_input = (tick, speed_pose, False, True, next_pos)
+        elif (speed_pose is not None and boat is None and flight is None and not sneaking and not jump_down
+              and jump_floor is None and self._horse_input is None and supplied is None
+              and not glide_press and swim_change is not True):
+            moving = max(abs(strafe), abs(direction)) > 1e-12
+            idle_release = not moving and speed_pose[0] is None
+            if moving or idle_release or validate_step is not None:
+                # A checked approach can already be sending walk inputs with the boost released.
+                boost = self._observed_sprint_speed_at
+                checked_walk = not sprinting and (idle_release or (validate_step is not None
+                                and (not moving or (boost is not None and boost[3] == speed_pose))))
+                speed_input = (tick, speed_pose, moving, checked_walk, next_pos)
+
         may_have_sent = False
         try:
             if track_controls or on_transport_send is not None:
@@ -2348,6 +2404,9 @@ class Movement:
                 await self.packets.send(packet, _before_send=mark_input_submission)
             else:
                 await self.packets.send(packet)
+            # An asynchronous transport may suspend before enqueueing the frame.
+            if speed_input is not None and self._ground_speed_input_current(speed_input, self._ground_speed_pose()):
+                self._ground_speed_inputs.append(speed_input)
             if generation == self._pose_generation and self._teleport_pending == teleport_pending:
                 self._last_submitted_rotation = rotation
                 if look is not None:
@@ -3866,7 +3925,7 @@ class Movement:
         blocks = graph.blocks
         if (not graph.carpet_walking or not graph.pressure_approach(cell) or not blocks._walking_carpet(cell)
                 or self._input_position != self.position or max(map(abs, self._velocity)) >= _REST_SPEED
-                or self._unreported_tread_pose(blocks) is None
+                or self._unreported_ground_pose(blocks) is None
                 or not self._at_standing_height(cell[1] + 1 / 16, tolerance=.001)):
             return False
         x, eye, z = self._input_position
@@ -4621,6 +4680,7 @@ class Movement:
                              graph, local_windows=False, edit_resources=None, apply_edit=None, click_passage=None,
                              passage_permission=None):
         calibrated = graph.allow_gap
+        inherited_sprint = self._observed_sprint_speed_at is not None
         grass_path_walking = graph.grass_path_walking
         ordinary_land = grass_path_walking is not None
         if legacy and not any(map(graph.in_bounds, _block_face_cells(goal.position))):
@@ -4653,6 +4713,7 @@ class Movement:
         unsettled_walkoff = None
         skipped_corner = None
         recovered_sprint = None
+        last_ground_release = None
         sprint_start = sprint_corridor = None
         used_ascents = set()
         ascent_grounding = None
@@ -4896,7 +4957,9 @@ class Movement:
             if sprint_start is None or self._pose_generation != sprint_start[1]:
                 return False
             boost = self._observed_sprint_speed_at
-            owned_boost = boost is not None and boost[1] == sprint_start[1] and boost[0] >= sprint_start[0]
+            owned_boost = (boost is not None and boost[3] is not None
+                           and boost[1] == sprint_start[1] and boost[0] >= sprint_start[0]
+                           and boost[3] == self._ground_speed_pose())
             return (self._standard_motion(blocks, owns_sprint=owned_boost)
                     and not (self._swimming or self._incompatible_pose()))
 
@@ -5195,10 +5258,10 @@ class Movement:
 
         def recoverable_sprint(corridor=None):
             marker = self._observed_sprint_speed_at
-            if (marker is None or marker[1] != self._pose_generation
+            if (marker is None or marker[3] is None or marker[3] != self._ground_speed_pose()
                     or not math.isclose(self._movement_speed, .13, abs_tol=1e-6)):
                 return False
-            tick, generation, received_tick = marker
+            tick, generation, received_tick, _ = marker
             age = self._tick - tick
             # The stock boost can arrive after two further inputs during a
             # checked turn or the dry runout of a confirmed water crossing.
@@ -5224,8 +5287,10 @@ class Movement:
             plan = active_plan
             path_pose = self._unreported_ground_pose(blocks) if path_walk is not None else None
             prior = path_frames[-1] if path_walk is not None and path_frames else None
+            prior_release = last_ground_release if path_walk is None else None
             previous_wake = self._navigation_wake
             wake = self._navigation_wake = previous_wake or asyncio.Event()
+            self._sprint_reset_walk_tick = last_walk_tick
 
             def can_wait():
                 return (not (self._stop_requested or self._server_disconnected)
@@ -5234,11 +5299,15 @@ class Movement:
             def matches_release(reset_tick):
                 if reset_tick in (tick, last_walk_tick):
                     return True
-                if prior is None:
-                    return False
-                prior_tick, prior_plan, prior_pose, neutral = prior
-                return (neutral and prior_tick == reset_tick == tick - 1
-                        and prior_plan is plan and prior_pose == path_pose)
+                if path_walk is not None:
+                    if prior is None:
+                        return False
+                    prior_tick, prior_plan, prior_pose, neutral = prior
+                    return (neutral and prior_tick == reset_tick == tick - 1
+                            and prior_plan is plan and prior_pose == path_pose)
+                # The server may acknowledge the checked neutral frame just before this release.
+                return (prior_release is not None and reset_tick == tick - 1 == prior_release[0]
+                        and prior_release[1] == gap_prediction_stamp() and prior_release[2] is active_plan)
 
             try:
                 if mixed_surface or path_walk is not None:
@@ -5278,6 +5347,7 @@ class Movement:
                     if can_wait():
                         raise _StraightWalkUnsafe from None
             finally:
+                self._sprint_reset_walk_tick = None
                 self._navigation_wake = previous_wake
 
         def route_allows_parkour():
@@ -5718,7 +5788,12 @@ class Movement:
             unsettled_walkoff = (tick, self._pose_generation, self._teleport_pending)
 
         async def send_ground_frame(directions, walk_args, validate, slot_ns):
-            nonlocal pressure_contact, path_frames
+            nonlocal last_ground_release, pressure_contact, path_frames
+            # Centering can leave roundoff in an otherwise neutral direction vector.
+            release_pose = None
+            if (validate is not None and self._teleport_pending is None and not (self._sprint_key or self._sneaking)
+                    and max(map(abs, directions)) <= 1e-12):
+                release_pose = gap_prediction_stamp()
             proposal_ground = None
             checked_path = path_walk_height is not None and walk_args.get("walk_height") is path_walk_height
             path_pose = self._unreported_ground_pose(blocks) if checked_path else None
@@ -5739,7 +5814,7 @@ class Movement:
                     check_pressure_step(origin, proposal)
 
             if walk_args and not checked_path:
-                await send_input(False, move_vector=directions, **walk_args, validate_step=check_step)
+                tick = await send_input(False, move_vector=directions, **walk_args, validate_step=check_step)
             else:
                 tick = await send_contact_input(send_input, directions, **walk_args, validate_step=check_step,
                                                 supported_height=checked_path)
@@ -5751,6 +5826,8 @@ class Movement:
                         path_frames = (*path_frames[-1:], (tick, plan, path_pose, neutral))
             if proposal_ground is not None and proposal_ground[0] is self._input_position:
                 pressure_contact = proposal_ground
+            if release_pose is not None and release_pose == gap_prediction_stamp() and plan is active_plan:
+                last_ground_release = tick, release_pose, plan
             return slot_ns
 
         def can_release_input() -> bool:
@@ -5760,7 +5837,7 @@ class Movement:
 
         async def release(*, budgeted=False, sneak_changed=False, guard=None, planning=False) -> bool:
             nonlocal remaining, release_input, release_walk_height, release_ground_step, release_direct_coast
-            nonlocal sprint_start, sprint_corridor
+            nonlocal sprint_start, sprint_corridor, pressure_contact
             active_sprint, checked_strip = sprint_start, sprint_corridor
             if active_sprint is not None:
                 self._sprint_key = False
@@ -5828,6 +5905,9 @@ class Movement:
                         else:
                             await self._send_input(False, sneak_changed=sneak_changed and frame == 0)
                     elif neutral is not None and not sneak_changed:
+                        origin = self._input_position
+                        pressure_pose = (self._unreported_ground_pose(blocks) if pressure_contact is not None
+                                         and pressure_contact[0] is origin and pressure_contact[1] == generation else None)
                         validate = release_ground_step
                         if validate is None and release_walk_height is not None:
                             validate = partial(check_surface_coast, release_walk_height)
@@ -5851,6 +5931,12 @@ class Movement:
                                                          validate_step=coast_check, supported_height=release_walk_height
                                                          is not None and release_walk_height in
                                                          (tread_walk_height, path_walk_height))
+                            if (pressure_pose is not None and self._input_position == origin
+                                    and self._unreported_ground_pose(blocks) == pressure_pose):
+                                # A stationary submission can replace the position without changing support.
+                                feet = origin[0], origin[1] - 1.62, origin[2]
+                                if blocks._level_walk_clearance(feet, feet) is True:
+                                    pressure_contact = self._input_position, generation
                         except _StraightWalkUnsafe:
                             neutral = None
                             release_walk_height = None
@@ -10872,6 +10958,11 @@ class Movement:
                                     if (result := interrupted()) is not None:
                                         return result
                                 return outcome(plan.status)
+                            # An earlier action's unresolved boost cannot select this route's walking model.
+                            if (inherited_sprint and self._observed_sprint_speed_at is not None
+                                    and (len(plan.nodes) > 1 or start_eye is None or plan.status == "partial")):
+                                return abandon("unknown", "edge_unavailable")
+                            inherited_sprint = False
                             if not legacy and remaining < 0:
                                 return outcome("budget")
                             if (rolling and self._ground_correction_tick == self._tick - 1
@@ -11287,8 +11378,7 @@ class Movement:
                             walk_args["descent_footing"] = self._predicted_descent
                         paced_walk = ordinary_land and use_ground_velocity and not (deck_walk or door_entry or door_exit)
                         if gap_walk_origin is not None and (
-                            not paced_walk or walk_height is not None or not self._standard_ground_motion(blocks)
-                            or gap_prediction_stamp() != gap_walk_origin
+                            not paced_walk or walk_height is not None or gap_prediction_stamp() != gap_walk_origin
                         ):
                             gap_walk_origin = None
                         if not paced_walk and await finish_walk_segment():
@@ -11344,8 +11434,6 @@ class Movement:
                                     corridor += recenter_corridor
                             elif walk_height is not None:
                                 validate = partial(check_surface_coast, walk_height)
-                            elif gap_walk_origin is not None:
-                                validate = partial(check_cruise_step, corridor=(anchor, route[0]))
                             if corridor is not None and not deck_walk:
                                 if (not all(map(cruise_stance(anchor[1], y), corridor))
                                         and mixed_cruise(corridor)):
@@ -11386,10 +11474,17 @@ class Movement:
                                 if await finish_walk_segment():
                                     continue
                                 try:
-                                    await release_sprint(corridor, walk_args, last_walk_tick=self._tick - 1)
+                                    previous_walk = self._tick - 1 if water_runout is None else None
+                                    await release_sprint(corridor, walk_args, last_walk_tick=previous_walk)
                                 except _StraightWalkUnsafe:
                                     return abandon("unknown", "edge_unavailable")
                                 continue
+                            # The checked neutral sprint release above preserves dry contact.
+                            if gap_walk_origin is not None:
+                                if not self._standard_ground_motion(blocks):
+                                    gap_walk_origin = None
+                                elif validate is None:
+                                    validate = partial(check_cruise_step, corridor=(anchor, route[0]))
                             send_slot_ns = None
                             if paced_walk:
                                 send_slot_ns = perf_counter_ns() if walk_slot_ns is None else walk_slot_ns
