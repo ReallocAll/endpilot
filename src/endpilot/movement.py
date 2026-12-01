@@ -2205,7 +2205,7 @@ class Movement:
         fall_pose = None
         tread_release = None
         idle_contact = self._idle_contact_at(self._predicted_jump_blocks) if idle_fall else self._idle_fall_contact
-        if idle_fall:
+        if idle_fall and idle_contact is None:
             fall = self._idle_fall_step()
             if fall is not None:
                 tread_release = self._tread_fall_release
@@ -2226,6 +2226,14 @@ class Movement:
         jump_floor = self._jump_floor_y
         active_surface = self._jump_surface
         jump_velocity = self._jump_velocity
+        grounding = self._server_grounding
+        if (jump_floor is not None and active_surface is None and original_jump_tick is not None
+                and original_jump_tick <= correction_tick and grounding is not None
+                and grounding[:2] == (correction_tick, False) and grounding[2] is origin
+                and math.isfinite(grounding[3][1])):
+            # The correction replaces the origin and velocity of the next jump frame.
+            jump_velocity = grounding[3][1]
+        initial_jump_velocity = jump_velocity
         reached_jump_floor = False
         sprint_jump_extra = self._sprint_jump_extra
         glide_press = pose_action == "START_GLIDING"
@@ -2540,6 +2548,30 @@ class Movement:
             raise _NavigationGroundSpeedLost
         blocks = self._predicted_jump_blocks
         stationary = move_vector in (None, (0.0, 0.0)) and not (forward or backward or strafe)
+        jump_contact = None
+        if (idle_fall and stationary and reached_jump_floor and blocks is not None
+                and original_jump_tick is not None and original_jump_tick <= correction_tick < tick
+                and self._observed_ground is False and grounding is not None
+                and grounding[:2] == (correction_tick, False) and grounding[2] is self.position
+                and grounding[2][1] > next_pos[1] + _POSE_TOLERANCE and math.isfinite(grounding[3][1])
+                and initial_jump_velocity < dy - _POSE_TOLERANCE and self._standard_ground_motion(blocks)):
+            pose = self._ordinary_prediction_pose()
+            if pose is not None:
+                terrain = blocks._new_navigation_terrain_reads()
+                with blocks._track_navigation_terrain(terrain):
+                    if self._jump_landing_proven(blocks, origin, next_pos, (dx, initial_jump_velocity, dz)):
+                        jump_contact = pose, blocks.dimension_id, grounding, terrain
+
+        idle_coast = idle_fall and idle_contact is not None and next_pos != origin
+        coast_terrain = None
+        if idle_coast and next_pos[1] == origin[1]:
+            coast_origin = origin[0], origin[1] - 1.62, origin[2]
+            coast_end = next_pos[0], next_pos[1] - 1.62, next_pos[2]
+            terrain = blocks._new_navigation_terrain_reads()
+            with blocks._track_navigation_terrain(terrain):
+                if blocks._level_walk_clearance(coast_origin, coast_end) is True:
+                    coast_terrain = terrain
+
         track_launch = (track_stationary_jump and bool(self._predicted_landing_observers) and blocks is not None
                         and jump_tick == tick and not self._jump_was_pressed and self._input_source is None
                         and stationary and self._velocity == (0.0, 0.0, 0.0)
@@ -2686,6 +2718,8 @@ class Movement:
             self._discard_predicted_jump()
             if self._predicted_descent is descent_candidate:
                 self._predicted_descent = None
+            if idle_coast and self._idle_fall_contact is idle_contact:
+                self._idle_fall_contact = None
             raise
         finally:
             self._sending_rotation = None
@@ -2729,9 +2763,12 @@ class Movement:
                 self._idle_fall_contact = _IdleFallContact(fall_blocks, dimension, pose, sequence, grounding, next_pos)
         elif (idle_contact is not None and (idle_fall or self._active_done is None and idle_contact.terrain is not None)
               and idle_contact.position is origin
-              and self._idle_fall_contact is idle_contact and self._input_position is next_pos
-              and next_pos == origin and next_velocity == (0., 0., 0.)):
-            self._transfer_idle_contact(idle_contact, next_pos)
+              and self._idle_fall_contact is idle_contact and self._input_position is next_pos):
+            if ((next_pos == origin and next_velocity == (0., 0., 0.))
+                    or coast_terrain is not None and blocks._navigation_terrain_current(coast_terrain)):
+                self._transfer_idle_contact(idle_contact, next_pos)
+            elif idle_coast:
+                self._idle_fall_contact = None
         self._sprinting = sprinting
         self._sneak_release_pending = False
         self._sprint_release_pending = False
@@ -2772,6 +2809,12 @@ class Movement:
             self._jump_surface = active_surface
             self._jump_velocity = jump_velocity
             self._sprint_jump_extra = sprint_jump_extra
+        if jump_contact is not None:
+            pose, dimension, grounding, terrain = jump_contact
+            if (self._position_sequence == position_sequence and self._server_grounding is grounding
+                    and self._input_position is next_pos and blocks.dimension_id == dimension
+                    and self._ordinary_prediction_pose() == pose and blocks._navigation_terrain_current(terrain)):
+                self._remember_idle_contact(blocks, next_pos, pose)
         if launch_candidate is not None and self._predicted_jump is launch_candidate:
             if (self._input_position is not next_pos or self._jump_start_tick != tick
                     or not self._standing_jump_pose() or not blocks._stationary_jump_terrain(origin, next_pos)):
@@ -2797,6 +2840,19 @@ class Movement:
             await asyncio.sleep(0.05)
             if self._can_send_input:
                 await self._send_input(False, move_vector=move_vector)
+
+    @staticmethod
+    def _jump_landing_proven(blocks, origin: Point, position: Point, motion: Point) -> bool:
+        # The legacy jump floor clamps Y even over missing terrain or empty space.
+        # Re-run the submitted frame with unclamped descent and observed collision.
+        feet = origin[0], origin[1] - 1.62, origin[2]
+        start = _capture_pose(blocks, feet, (.6, 1.8), 0., ordinary=True, on_ground=False, velocity=motion)
+        if not isinstance(start, PlayerSimulationState):
+            return False
+        step = _simulate_dry_step(start, PlayerSimulationControls())
+        end = position[0], position[1] - 1.62, position[2]
+        return (isinstance(step, PlayerSimulationState) and step.on_ground
+                and math.dist(step.feet_position, end) <= _POSE_TOLERANCE)
 
     def _idle_fall_allowed(self, blocks, *, walking=False) -> bool:
         grounding = self._server_grounding

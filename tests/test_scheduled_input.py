@@ -5,8 +5,12 @@ from time import perf_counter_ns
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from uuid import UUID
 
-from endpilot import Bot, FootGoal, ForwardInput, PlayerSimulationControls, PredictedLanding, movement, simulate_player_step
+from endpilot import (
+    Bot, EntityNearGoal, FootGoal, ForwardInput, NavigationRules, PlayerSimulationControls, PredictedLanding,
+    movement, simulate_player_step,
+)
 from endpilot.blocks import BlockUpdate, HASHED_AIR_RUNTIME_ID, vanilla_block_state_from_properties
 from endpilot.compression import PacketConnection
 from endpilot.login import JoinSession
@@ -1994,6 +1998,155 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
             await clock.wake_at(200)
             self.assertAlmostEqual(wire.sent[-1].pos.y, 221.62, places=4)
             self.assertFalse(bot.movement_state.on_ground)
+
+    async def prepare_corrected_jump(self, bot, clock):
+        wire = await self.join(bot, position=(6.5, 221.62, 8.2578125))
+        self.addAsyncCleanup(bot.close)
+        await self.observe_simulation_player(bot, wire)
+        await self.observe_simulation_section(bot, wire)
+        for x in range(4, 9):
+            await self.observe_simulation_block(bot, wire, (x, 219, 8))
+        await clock.wake_at(50)
+        await bot.set_move_vector(0, 0)
+        await bot.jump()
+        for ms in range(100, 401, 50):
+            await clock.wake_at(ms)
+        return wire
+
+    async def report_jump_correction(self, bot, wire, *, eye_y=222.37146, z=8.2578125, dy=-.2, dz=.026):
+        b = bot.protocol.binding
+        await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+            pos=b.Vec3(x=6.5, y=eye_y, z=z), pos_delta=b.Vec3(y=dy, z=dz),
+            on_ground=False, tick=wire.sent[-1].client_tick,
+        ))
+
+    async def test_committed_jump_landing_admits_navigation_without_new_ground_report(self):
+        clock, bot = ManualClock(), Bot("CorrectedJumpLanding")
+        b = bot.protocol.binding
+        rules = NavigationRules(max_digs=0, max_placements=0, allow_swimming=False)
+        here, adjacent = FootGoal((6, 220, 8)), FootGoal((5, 220, 8))
+        actor_id, uuid = -21, UUID(int=12)
+        near = EntityNearGoal(actor_id, 1.05, expected_actor_type="minecraft:player", expected_player_uuid=uuid)
+        with clock.patch_scheduler():
+            wire = await self.prepare_corrected_jump(bot, clock)
+            await self.observe(bot, wire, b.PlayerListPacket(entries=[b.PlayerListPacket.AddEntry(
+                action=b.PlayerListPacketType.ADD, uuid=uuid, id=actor_id, name="Peer",
+            )]))
+            await self.observe(bot, wire, b.AddPlayerPacket(
+                uuid=uuid, runtime_id=21, name="Peer", pos=b.Vec3(x=7.5, y=220., z=8.5),
+                abilities_data=b.SerializedAbilitiesData(target_player=actor_id),
+            ))
+            await self.report_jump_correction(bot, wire)
+            correction = bot.position_observation
+            before_fall = len(wire.sent)
+            for ms in range(450, 2001, 50):
+                await clock.wake_at(ms)
+            falls = wire.sent[before_fall:]
+            self.assertTrue(any(frame.pos_delta.y < 0 for frame in falls))
+            self.assertAlmostEqual(falls[-1].pos.y, 221.62, places=4)
+            self.assertGreater(falls[-1].pos.z - correction.position[2], .2)
+            self.assertEqual((falls[-1].pos_delta.y, bot.movement_state.velocity), (0., (0., 0., 0.)))
+            self.assertIs(bot.position_observation, correction)
+            self.assertIs(bot.movement_state.on_ground, False)
+
+            before = len(wire.sent)
+            with patch("endpilot.movement.perf_counter_ns", perf_counter_ns):
+                for goal, follow in ((here, False), (near, True)):
+                    with self.subTest(goal=goal):
+                        self.assertEqual(bot.plan_navigation(goal, rules=rules).status, "found")
+                        result = await bot.navigate(goal, rules=rules, follow=follow, ticks=20, timeout=.1)
+                        self.assertEqual((result.status, result.frames, result.stand_position),
+                                         ("reached", 0, here.position))
+                        self.assertEqual(len(wire.sent), before)
+                self.assertEqual(bot.plan_navigation(adjacent, rules=rules).status, "found")
+                result = await bot.navigate(adjacent, rules=rules, ticks=32, timeout=3)
+            self.assertEqual((result.status, result.stand_position), ("reached", adjacent.position))
+            self.assertGreater(result.frames, 0)
+            self.assertTrue(any(frame.move.x or frame.move.y for frame in wire.sent[before:]))
+            self.assertEqual((wire.sent[-1].move.x, wire.sent[-1].move.y), (0., 0.))
+            self.assertIs(bot.position_observation, correction)
+            self.assertIs(bot.movement_state.on_ground, False)
+
+    async def test_jump_floor_does_not_count_as_landing_during_corrected_airborne_motion(self):
+        goal = FootGoal((6, 220, 8))
+        for dy in (.12, -.02):
+            with self.subTest(dy=dy):
+                clock, bot = ManualClock(), Bot("CorrectedAirborne")
+                with clock.patch_scheduler():
+                    wire = await self.prepare_corrected_jump(bot, clock)
+                    await self.report_jump_correction(bot, wire, eye_y=221.77, z=8.5, dy=dy, dz=0)
+                    self.assertAlmostEqual(bot.movement_state.velocity[1], dy)
+                    await clock.wake_at(450)
+                    first_delta_y = wire.sent[-1].pos_delta.y
+                    await clock.wake_at(500)
+                    before = len(wire.sent)
+                    self.assertNotEqual(bot.plan_navigation(goal).status, "found")
+                    result = await bot.navigate(goal, ticks=20, timeout=.1)
+                    self.assertIn(result.status, ("unknown", "unreachable"))
+                    self.assertEqual((result.frames, len(wire.sent)), (0, before))
+                    self.assertIs(bot.movement_state.on_ground, False)
+                    self.assertAlmostEqual(first_delta_y, dy, places=4)
+                    await bot.close()
+
+    async def test_corrected_jump_landing_requires_current_support_and_a_committed_frame(self):
+        floor, goal = (6, 219, 8), FootGoal((6, 220, 8))
+        for change in ("unknown", "support_replaced_during_send", "send_failed", "newer_correction"):
+            with self.subTest(change=change):
+                clock, bot = ManualClock(), Bot("CorrectedJumpProof")
+                b = bot.protocol.binding
+                with clock.patch_scheduler():
+                    wire = await self.prepare_corrected_jump(bot, clock)
+                    await self.report_jump_correction(bot, wire)
+                    for ms in (450, 500):
+                        await clock.wake_at(ms)
+                    self.assertGreater(wire.sent[-1].pos.y, 221.62)
+                    before = len(wire.sent)
+                    support_replaced = asyncio.Event()
+
+                    async def replace_support_during_send():
+                        wire.before_send = None
+                        await self.observe_simulation_block(bot, wire, floor, 18894)
+                        await self.observe_simulation_block(bot, wire, floor, 3317)
+                        support_replaced.set()
+
+                    if change == "unknown":
+                        await self.observe_simulation_block(bot, wire, floor, 0xFFFFFFFE)
+                        self.assertIsNone(bot.observed_block_collision_boxes(floor))
+                    elif change == "support_replaced_during_send":
+                        wire.before_send = replace_support_during_send
+                    elif change == "send_failed":
+                        wire.before_send = AsyncMock(side_effect=OSError("landing frame failed"))
+                    await clock.wake_at(550)
+                    if change == "send_failed":
+                        with self.assertRaisesRegex(OSError, "landing frame failed"):
+                            await bot.wait_for_input_end()
+                        self.assertEqual(len(wire.sent), before)
+                        self.assertGreater(bot.movement_state.feet_position[1], 220.)
+                    else:
+                        if change == "support_replaced_during_send":
+                            await asyncio.wait_for(support_replaced.wait(), 1)
+                            await asyncio.sleep(0)
+                            self.assertEqual(bot.observed_block(floor).runtime_id, 3317)
+                        if change != "unknown":
+                            self.assertAlmostEqual(wire.sent[-1].pos.y, 221.62, places=4)
+                        for ms in range(600, 2001, 50):
+                            await clock.wake_at(ms)
+                        if change == "newer_correction":
+                            self.assertEqual(bot.movement_state.velocity, (0., 0., 0.))
+                            await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                                pos=wire.sent[-1].pos, on_ground=False, tick=wire.sent[-1].client_tick,
+                            ))
+                    self.assertIs(bot.movement_state.on_ground, False)
+                    before = len(wire.sent)
+                    self.assertNotEqual(bot.plan_navigation(goal).status, "found")
+                    result = await bot.navigate(goal, ticks=20, timeout=.1)
+                    self.assertIn(result.status, ("unknown", "unreachable"))
+                    self.assertEqual((result.frames, len(wire.sent)), (0, before))
+                    if change == "send_failed":
+                        with self.assertRaisesRegex(OSError, "landing frame failed"):
+                            await bot.close()
+                    else:
+                        await bot.close()
 
     async def test_interrupted_tread_descent_resumes_only_proven_neutral_coast(self):
         class RejectedLanding(RuntimeError):
