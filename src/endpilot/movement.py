@@ -5858,6 +5858,31 @@ class Movement:
             neutral = ((0.0, 0.0) if (use_ground_velocity and not passage_hold
                                     and self._unconfirmed_ground_release_tick is None) else None)
             release_tick, generation = self._tick, self._pose_generation
+            correction = self._server_grounding
+            observation = self.position_observation
+            corrected_pose = None
+            # A correction to an earlier input can leave unacknowledged movement after it.
+            if (planning and neutral is not None and ordinary_land
+                    and release_walk_height is None and not parkour_ground_cells
+                    and isinstance(release_ground_step, partial) and release_ground_step.func is check_cruise_coast
+                    and correction is not None and observation is not None
+                    and observation.source == "CorrectPlayerMovePrediction"
+                    and correction[0] == self._last_correction_tick == self._ground_correction_tick == release_tick - 1
+                    and correction[1] and correction[2] is self._input_position is observation.position
+                    and correction[3] == self._velocity == (0.0, 0.0, 0.0)
+                    and observation.sequence != self._external_motion_position_sequence):
+                corrected_pose = self._ordinary_prediction_pose()
+
+            def check_corrected_coast(origin, proposal):
+                # A new stationary ground report supersedes the old walking corridor.
+                if (self._pose_generation != generation or self.position_observation is not observation
+                        or self._server_grounding is not correction
+                        or self._ordinary_prediction_pose() != corrected_pose
+                        or self._observed_ground is not True or self._velocity != (0.0, 0.0, 0.0)
+                        or origin != correction[2] or proposal != origin):
+                    raise _StraightWalkUnsafe
+                check_direct_step(origin, proposal, self._foot_cell(origin)[1])
+
             checked_ground = not sneak_changed and (passage_hold or neutral is not None and (
                 checked_strip is not None or release_walk_height is not None
                 or release_ground_step is not None or parkour_ground_cells
@@ -5909,6 +5934,8 @@ class Movement:
                         pressure_pose = (self._unreported_ground_pose(blocks) if pressure_contact is not None
                                          and pressure_contact[0] is origin and pressure_contact[1] == generation else None)
                         validate = release_ground_step
+                        if corrected_pose is not None:
+                            validate = check_corrected_coast
                         if validate is None and release_walk_height is not None:
                             validate = partial(check_surface_coast, release_walk_height)
                         if parkour_ground_cells:

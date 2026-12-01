@@ -4304,6 +4304,15 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(any(flags.SPRINTING in p.input_data for p in self.stream.sent[-3:]))
 
     async def test_dry_straight_walk_recentres_after_a_fresh_stationary_ground_correction(self):
+        for case in ("fast", "yield", "late_first", "late_fourth", "support", "overlay", "obstruction", "support_changed",
+                     "airborne", "velocity", "impulse", "replaced"):
+            with self.subTest(case=case):
+                if case != "fast":
+                    await self.bot.close()
+                    await self.asyncSetUp()
+                await self.check_dry_straight_walk_correction(case)
+
+    async def check_dry_straight_walk_correction(self, case):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
         for x in range(8):
@@ -4313,6 +4322,27 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.set_block((x, y, z), self.AIR, layer=1)
         self.set_position(0.5, 0.5, on_ground=True)
         corrected_at = None
+        paused = False
+        clock = ManualClock()
+        sleep = asyncio.sleep
+        plan_steps = _StandingGraph._plan_steps
+
+        async def tick_sleep(delay):
+            clock.now_ns += round(delay * 1_000_000_000)
+            await sleep(0)
+
+        def replan_with_cost(graph, *args, should_pause=None, **kwargs):
+            if case == "fast" or corrected_at is None or paused or should_pause is None:
+                return plan_steps(graph, *args, should_pause=should_pause, **kwargs)
+            clock.now_ns += 13_000_000
+
+            def record_pause():
+                nonlocal paused
+                pause = should_pause()
+                paused |= pause
+                return pause
+
+            return plan_steps(graph, *args, should_pause=record_pause, **kwargs)
 
         def correct_off_axis():
             nonlocal corrected_at
@@ -4320,19 +4350,61 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
             if corrected_at is None and frame.pos.x >= 1.30:
                 self.assertGreater(frame.pos_delta.x, 0.12)
                 corrected_at = len(self.stream.sent)
-                self.correct_position(frame.pos.x, frame.pos.y, 0.75, on_ground=True, tick=frame.client_tick)
+                on_ground = case != "airborne"
+                delta = (0., 0., .015625 if case == "velocity" else 0.)
+                reference = self.stream.sent[{"late_first": 0, "late_fourth": 3}.get(case, corrected_at - 1)]
+                self.correct_position(reference.pos.x, reference.pos.y, 0.75, on_ground=on_ground,
+                                      tick=reference.client_tick, delta=delta)
                 self.assertEqual(self.movement._server_grounding,
-                                 (frame.client_tick, True, (frame.pos.x, frame.pos.y, 0.75), (0.0, 0.0, 0.0)))
+                                 (reference.client_tick, on_ground, (reference.pos.x, reference.pos.y, 0.75), delta))
+                x = math.floor(frame.pos.x)
+                if case == "support":
+                    self.set_block((x, 99, 1), self.AIR)
+                if case == "overlay":
+                    self.set_block((x, 99, 1), 0xFFFFFFFE, layer=1)
+                if case == "obstruction":
+                    self.set_block((x, 101, 1), self.STONE)
+                if case == "impulse":
+                    b = self.binding
+                    self.movement._on_packet(self.stream.protocol.encode(b.SetActorMotionPacket(
+                        runtime_id=1, motion=b.Vec3(z=.2),
+                    )))
+                if case == "replaced":
+                    self.set_position(frame.pos.x, .75, y=frame.pos.y, on_ground=True)
+            elif case == "support_changed" and corrected_at is not None and len(self.stream.sent) == corrected_at + 1:
+                self.assertFalse(frame.move.x or frame.move.y)
+                self.set_block((math.floor(frame.pos.x), 99, 1), self.AIR)
 
         self.stream.on_send = correct_off_axis
         goal = FootGoal((7, 100, 0))
         events = []
-        result = await self.bot.navigate(goal, rules=NavigationRules(search_radius=7, vertical_radius=0),
-                                         on_event=events.append)
-        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
-        self.assertIn("position_changed", [event.reason for event in events if event.kind == "invalidated"])
+        with (clock.patch_scheduler(), patch("endpilot.movement.asyncio.sleep", tick_sleep),
+              patch.object(_StandingGraph, "_plan_steps", replan_with_cost)):
+            result = await self.bot.navigate(goal, rules=NavigationRules(search_radius=7, vertical_radius=0),
+                                             on_event=events.append)
         self.assertIsNotNone(corrected_at)
-        self.assertLess(self.stream.sent[corrected_at].pos.z, 0.75)
+        if case != "airborne":
+            self.assertEqual(paused, case != "fast")
+        protocol = self.stream.protocol
+        resumed = [protocol.decode(protocol.encode(frame)) for frame in self.stream.sent[corrected_at:]]
+        first_direction = next((i for i, frame in enumerate(resumed) if frame.move.x or frame.move.y), None)
+        if case in ("fast", "yield"):
+            self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+            self.assertIn("position_changed", [event.reason for event in events if event.kind == "invalidated"])
+            self.assertIsNotNone(first_direction)
+            if case == "fast":
+                self.assertEqual(first_direction, 0)
+            else:
+                self.assertGreater(first_direction, 0)
+            corrected = self.stream.sent[corrected_at - 1].pos
+            for frame in resumed[:first_direction]:
+                self.assertEqual((frame.pos.x, frame.pos.y, frame.pos.z), (corrected.x, corrected.y, .75))
+                self.assertEqual((frame.pos_delta.x, frame.pos_delta.y, frame.pos_delta.z), (0.0, 0.0, 0.0))
+            self.assertLess(resumed[first_direction].pos.z, .75)
+        else:
+            self.assertEqual((result.status, result.stand_position),
+                             ("unreachable" if case == "airborne" else "unknown", None))
+            self.assertIsNone(first_direction)
         self.assert_released()
 
     async def test_grass_path_walking_does_not_widen_pose_geometry_or_goal_contracts(self):
