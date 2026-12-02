@@ -1329,11 +1329,20 @@ class Inventory:
 
         return keep_observation, retire_if_disproved
 
+    def _require_open_armor_window(self):
+        if self._request_stream_ended:
+            raise ConnectionError("item-stack request stream is closed")
+        if self._cursor_window is None:
+            raise RuntimeError("open the personal inventory before changing armor")
+
     async def equip_armor(self, source_slot: int, armor_slot: int, *, timeout: float = 15):
         """Swap a player inventory item with armor slot 0=head, 1=chest, 2=legs, 3=feet.
 
-        Return the matching ItemStackResponse; only server-provided response slots
-        (or later inventory packets) update the observed inventory and armor state.
+        Open the personal inventory first: BDS validates the source slot against
+        that window and rejects the request with FAILED_TO_VALIDATE_SRC_SLOT when
+        no window is open. Return the matching ItemStackResponse; only
+        server-provided response slots (or later inventory packets) update the
+        observed inventory and armor state.
         """
         if not 0 <= source_slot <= 255:
             raise ValueError("source slot must fit in a byte")
@@ -1343,6 +1352,7 @@ class Inventory:
         if source is None or int(source.id) == 0:
             raise ValueError("source slot has no observed item")
         self._require_no_automatic_unequip(armor_slot, source_slot)
+        self._require_open_armor_window()
 
         b = self.packets.protocol.binding
         armor_observed = self._armor_slots.get(armor_slot)
@@ -1464,8 +1474,11 @@ class Inventory:
     ):
         """Take equipped armor into an observed empty inventory slot by default.
 
-        An explicit occupied destination swaps the stacks. Return the matching
-        BDS ItemStackResponse and apply its armor and inventory corrections.
+        Open the personal inventory first: BDS validates the armor slot against
+        that window and rejects the request with FAILED_TO_VALIDATE_SRC_SLOT when
+        no window is open. An explicit occupied destination swaps the stacks.
+        Return the matching BDS ItemStackResponse and apply its armor and
+        inventory corrections.
         """
         return await self._unequip_armor(armor_slot, destination_slot, timeout=timeout)
 
@@ -1480,6 +1493,7 @@ class Inventory:
             raise RuntimeError("the armor slot is unobserved")
         if source is None or int(source.id) == 0:
             raise ValueError("armor slot has no observed item")
+        self._require_open_armor_window()
         armor_endpoint = ("ARMOR_CONTAINER", armor_slot)
         if automatic:
             if not source.net_id_variant or int(source.stack_size) != 1:

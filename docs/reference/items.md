@@ -704,6 +704,25 @@ verdict reports a change when the SDK can apply a definite stack description.
 Local uncertainty leaves the last accepted description available for comparing
 future changes. This subscription ends with the session.
 
+## Equip armor
+
+Open the personal inventory before moving armor: BDS validates the source
+slot against the open window and rejects the request with
+`FAILED_TO_VALIDATE_SRC_SLOT` when no window is open. The SDK raises before
+sending instead.
+
+```python
+await bot.open_inventory_screen()
+await bot.refresh_personal_inventory()
+verdict = await bot.equip_armor(9, 0)
+print(verdict.result.name)
+await bot.close_container()
+```
+
+Armor slot `0` is the head, then chest, legs and feet. The source is a main
+inventory slot (`0`–`35`). `click_window_slot(0, area="armor")` offers the
+cursor-based alternative described above.
+
 ## Unequip armor
 
 Use the numeric armor slot (`0`–`3`) or its name (`head`, `chest`, `legs`,
