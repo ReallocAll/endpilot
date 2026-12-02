@@ -13264,8 +13264,11 @@ class Movement:
                                         return result
                                     continue
                                 return outcome(plan.status)
-                            # An earlier action's unresolved boost cannot select this route's walking model.
-                            if (inherited_sprint and self._observed_sprint_speed_at is not None
+                            # An earlier action's unresolved sprint boost can select a sprint-calibrated
+                            # walking model. A route that forbids sprinting always uses the walk model,
+                            # and no frame in it can resolve the boost, so waiting would deadlock.
+                            if (inherited_sprint and rules.allow_sprinting
+                                    and self._observed_sprint_speed_at is not None
                                     and (len(plan.nodes) > 1 or start_eye is None or plan.status == "partial")):
                                 return abandon("unknown", "edge_unavailable")
                             inherited_sprint &= self._observed_sprint_speed_at is not None

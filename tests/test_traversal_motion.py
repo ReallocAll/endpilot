@@ -289,6 +289,17 @@ class TraversalMotionTests(IsolatedAsyncioTestCase):
         movement._observe_ground_release(movement._server_grounding)
         self.assertEqual(movement._unconfirmed_ground_release_tick, 5)
 
+    async def test_unresolved_sprint_boost_does_not_block_a_walk_only_route(self):
+        self.prepare_terrain()
+        movement = self.movement
+        movement._observed_sprint_speed_at = (
+            movement._tick, movement._pose_generation, movement._tick, None)
+        # Walk-only rules can never resolve the boost with a sprint frame;
+        # refusing the multi-node plan would deadlock the approach.
+        result = await self.bot.navigate(FootGoal((3, 100, 0)), rules=self.RULES)
+        self.assertEqual(result.status, "reached")
+        self.assertIsNotNone(movement._observed_sprint_speed_at)
+
     async def test_support_removed_after_adoption_stops_the_walk(self):
         self.bridge()
         changed = False
