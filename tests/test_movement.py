@@ -227,6 +227,46 @@ class MovementTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(flags.SPRINT_DOWN, sink.sent[-1].input_data)
         movement.close()
 
+    async def test_sprint_jump_forward_runs_up_then_jumps_and_releases(self):
+        protocol = Protocol(2193)
+        flags = protocol.binding.PlayerAuthInputPacket.InputData
+        sink = PacketSink(protocol)
+        movement = Movement(sink, 1)
+        movement.position = movement._input_position = (0.5, 101.62, 0.5)
+
+        self.assertEqual(await movement.sprint_jump_forward(6, 10), 10)
+        self.assertIn(flags.SPRINT_DOWN, sink.sent[0].input_data)
+        self.assertNotIn(flags.SPRINTING, sink.sent[0].input_data)
+        frames = sink.sent[1:11]
+        self.assertTrue(all(flags.UP in p.input_data for p in frames))
+        self.assertTrue(all(flags.SPRINT_DOWN in p.input_data for p in frames))
+        for packet in frames[:6]:
+            self.assertNotIn(flags.JUMPING, packet.input_data)
+            self.assertNotIn(flags.START_JUMPING, packet.input_data)
+        launch = frames[6]
+        self.assertIn(flags.START_JUMPING, launch.input_data)
+        self.assertIn(flags.JUMPING, launch.input_data)
+        self.assertIn(flags.SPRINTING, launch.input_data)
+        self.assertAlmostEqual(launch.pos_delta.y, 0.42, places=5)
+        self.assertIn(flags.JUMP_RELEASED_RAW, frames[7].input_data)
+        self.assertTrue(all(flags.UP not in p.input_data for p in sink.sent[11:13]))
+        self.assertNotIn(flags.SPRINT_DOWN, sink.sent[-1].input_data)
+        movement.close()
+
+    async def test_sprint_jump_forward_rejects_invalid_frames(self):
+        protocol = Protocol(2193)
+        sink = PacketSink(protocol)
+        movement = Movement(sink, 1)
+        movement.position = movement._input_position = (0.5, 101.62, 0.5)
+
+        with self.assertRaises(ValueError):
+            await movement.sprint_jump_forward(-1, 10)
+        with self.assertRaises(ValueError):
+            await movement.sprint_jump_forward(10, 10)
+        with self.assertRaises(ValueError):
+            await movement.sprint_jump_forward(6, 4)
+        movement.close()
+
     async def test_forward_hops_repeat_after_predicted_landing_and_release(self):
         protocol = Protocol(2193)
         b = protocol.binding
