@@ -18,7 +18,8 @@ class RecipeAutoTagTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.enterContext(ManualClock().patch_scheduler())
 
-    async def join(self, *, stack_toggles=(), game_toggles=(), builtin=False, item_names=(OAK, BIRCH, TABLE)):
+    async def join(self, *, stack_toggles=(), game_toggles=(), builtin=False, item_names=(OAK, BIRCH, TABLE),
+                   server_version="1.26.66"):
         self.bot = Bot("RecipeAuto", protocol=2225)
         self.addAsyncCleanup(self.bot.close)
         self.b = b = self.bot.protocol.binding
@@ -36,7 +37,7 @@ class RecipeAutoTagTests(unittest.IsolatedAsyncioTestCase):
             b.ResourcePacksInfoPacket(), b.ResourcePackStackPacket(
                 experiments=experiments(stack_toggles), texture_pack_ids_and_versions=stack_packs,
             ),
-            b.StartGamePacket(runtime_id=7, entity_id=17, server_version="1.26.66",
+            b.StartGamePacket(runtime_id=7, entity_id=17, server_version=server_version,
                               block_network_ids_are_hashes=True, settings=b.LevelSettings(
                 game_rules=b.GameRulesChangedPacketData(rules=[b.GameRule(name="doLimitedCrafting", value=False)]),
                 experiments=experiments(game_toggles),
@@ -160,6 +161,19 @@ class RecipeAutoTagTests(unittest.IsolatedAsyncioTestCase):
                         await self.bot.craft_recipe_auto(40, 1)
                     self.assertEqual(self.wire.sent, outgoing)
             await self.bot.close()
+
+    async def test_server_12665_enables_the_same_vanilla_recipe_tags(self):
+        await self.join(server_version="1.26.65")
+        await self.arrange(self.item(1, 1, 0, 50), self.item(),
+                           recipe=self.recipe(({"item_tag": WOOD}, 32767)))
+        self.assertEqual([recipe.net_id for recipe in self.bot.recipes_for(TABLE)], [40])
+        pending, request = await self.submit(1)
+        self.assertEqual(self.actions(request)[2], [(OAK, 0, 1)])
+        await self.deliver(self.b.ItemStackResponsePacket(responses=[self.verdict(
+            request.client_request_id.raw_id, (0, 0, None), (1, 1, 70),
+        )]))
+        self.assertEqual((await pending).result.name, "SUCCESS")
+        self.assertEqual([self.bot.inventory_slots[i].stack_size for i in range(2)], [0, 1])
 
     async def test_bed_dye_selects_the_advertised_color_and_leaves_another_bed_alone(self):
         bed, dye = "minecraft:bed", "minecraft:gray_dye"
