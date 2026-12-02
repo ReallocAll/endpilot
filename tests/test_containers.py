@@ -43,6 +43,7 @@ class ContainerTests(unittest.IsolatedAsyncioTestCase):
         movement = SimpleNamespace(
             wait_for_position_sync=AsyncMock(return_value=(0.5, 101.62, 0.5)),
             input_position=(0.5, 101.62, 0.5),
+            look_at_and_wait=AsyncMock(),
         )
         inventory = Inventory(stream, 7)
         containers = Containers(stream, movement, inventory)
@@ -58,6 +59,7 @@ class ContainerTests(unittest.IsolatedAsyncioTestCase):
             opened = await containers.open((1, 100, 0), blocks, face=4)
             self.assertEqual(opened, ContainerWindow(5, "CONTAINER", (1, 100, 0), -1))
             movement.wait_for_position_sync.assert_awaited_once_with(15)
+            movement.look_at_and_wait.assert_awaited_once_with((1.0, 100.5, 0.5))
             self.assertEqual(stream.send.await_count, 1)
             sent = codec.decode(codec.encode(stream.send.await_args.args[0]))
             self.assertIsInstance(sent, b.InventoryTransactionPacket)
@@ -317,6 +319,7 @@ class ContainerTests(unittest.IsolatedAsyncioTestCase):
         containers = Containers(stream, SimpleNamespace(
             wait_for_position_sync=AsyncMock(return_value=(0.5, 101.62, 0.5)),
             input_position=(0.5, 101.62, 0.5),
+            look_at_and_wait=AsyncMock(),
         ), inventory)
         try:
             await containers.open((1, 100, 0), SimpleNamespace(observed_block=lambda _: None))
