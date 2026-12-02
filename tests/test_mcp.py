@@ -995,7 +995,7 @@ async def main(bot):
 
             await call("connect", url="http://127.0.0.1")
             await call("fixture_install")
-            run_id = (await call("run_script", source=script))["run_id"]
+            run_id = (await call("run_script", code=script, mode="worker"))["run_id"]
             observing = await observe(run_id, "observing")
             self.assertEqual(observing["state"], "running", observing)
             await call("fixture_inventory", phase=1)
@@ -1012,10 +1012,10 @@ async def main(bot):
             self.assertEqual((result["result"]["name"], result["result"]["item_name"]), ("test:old", "test:new"))
             self.assertEqual(result["cursor_swap"], {"result": {"name": "SUCCESS"}, "client_request_id": {"raw_id": -3}})
 
-            binary_return = (await call("run_script", source="""
+            binary_return = (await call("run_script", code="""
 async def main(bot):
     return bot.held_item.observed_item.user_data_bytes
-"""))["run_id"]
+""", mode="worker"))["run_id"]
             rejected = await observe(binary_return)
             self.assertEqual(rejected["state"], "failed", rejected)
             self.assertEqual(rejected["error"]["error_type"], "TypeError")
@@ -1143,7 +1143,7 @@ async def main(bot):
                             return result.structured_content or json.loads(result.content[0].text)
 
                         await call("connect", url="http://127.0.0.1", locale="zh_CN")
-                        run_id = (await call("run_script", source=worker))["run_id"]
+                        run_id = (await call("run_script", code=worker, mode="worker"))["run_id"]
                         async with asyncio.timeout(10):
                             while (report := await call("observe_script", run_id=run_id))["state"] == "running":
                                 await asyncio.sleep(0.01)
@@ -1314,7 +1314,7 @@ async def main(bot, command):
                     return json.loads(result.content[0].text)
 
             async def start(script, *args):
-                return (await call("run_script", source=script, args=list(args)))["run_id"]
+                return (await call("run_script", code=script, mode="worker", args=list(args)))["run_id"]
 
             async def observe(run_id, predicate=lambda _: False):
                 async with asyncio.timeout(10):
@@ -1514,6 +1514,10 @@ with patch("endpilot.mcp_server.MCPPlayer", Player), patch("endpilot.transport.n
                                               "account_authorization_cancel", "run_script", "observe_script",
                                               "stop_script", "shutdown"})
                 self.assertEqual({tool.name for tool in await create_server().list_tools()}, set(tools) - {"shutdown"})
+                script_schema = tools["run_script"].input_schema
+                self.assertTrue({"code", "path"} <= set(script_schema["properties"]))
+                self.assertNotIn("source", script_schema["properties"])
+                self.assertEqual(script_schema["properties"]["mode"]["default"], "asyncio")
                 self.assertIs(tools["shutdown"].output_schema["properties"]["shutdown"]["const"], True)
                 connect = tools["connect"].input_schema
                 self.assertEqual(set(connect["required"]), {"url"})
@@ -1574,3 +1578,126 @@ with patch("endpilot.mcp_server.MCPPlayer", Player), patch("endpilot.transport.n
                 for name in ("plan_block_interaction", "start_block_interaction", "request_sub_chunk"):
                     self.assertEqual(set(tools[name].input_schema["required"]), {"x", "y", "z"})
                     self.assertIsNotNone(tools[name].output_schema)
+
+    async def test_default_native_script_preserves_stdio_boundary(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        source = Path(endpilot.__file__).resolve().parents[1]
+        peer = """
+import asyncio
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+from unittest.mock import patch
+
+from endpilot.protocol import Protocol, write_batch
+
+protocol = Protocol(2225)
+b = protocol.binding
+
+class Transport:
+    def __init__(self):
+        self.incoming = asyncio.Queue()
+        self.deliver(b.NetworkSettingsPacket(compression_algorithm=b.PacketCompressionAlgorithm.NONE))
+        self.deliver(
+            b.StartGamePacket(runtime_id=41, entity_id=41),
+            b.PlayStatusPacket(status=b.PlayStatus.PLAYER_SPAWN),
+        )
+
+    def deliver(self, *packets):
+        self.incoming.put_nowait(write_batch(map(protocol.encode, packets)))
+
+    async def recv(self):
+        return await self.incoming.get()
+
+    async def send(self, data):
+        pass
+
+    async def close(self):
+        pass
+
+sentinel = Path(sys.argv.pop(1))
+stdout_before, stderr_before = sys.stdout, sys.stderr
+stdout_fd = os.dup(1)
+stdout_identity = os.fstat(stdout_fd)
+os.close(stdout_fd)
+wire = Transport()
+with patch('endpilot.transport.nethernet.connect', return_value=wire):
+    runpy.run_module('endpilot.mcp_server', run_name='__main__')
+sentinel.write_text(json.dumps({
+    'returned': True,
+    'stdout_restored': sys.stdout is stdout_before,
+    'stderr_restored': sys.stderr is stderr_before,
+    'fd1_restored': os.fstat(1) == stdout_identity,
+    'streams_open': not stdout_before.closed and not stderr_before.closed,
+}), encoding='utf-8')
+"""
+        native_script = """
+import logging
+import sys
+
+async def main(bot):
+    print('EP-NATIVE-STDIO-OUT-7D3E', flush=True)
+    print('EP-NATIVE-STDIO-ERR-7D3E', file=sys.stderr, flush=True)
+    logging.getLogger('endpilot.boundary').warning('EP-NATIVE-STDIO-LOG-7D3E')
+    return {'marker': 'EP-NATIVE-STDIO-RESULT-7D3E', 'json_ready': True}
+"""
+        stdout_marker = "EP-NATIVE-STDIO-OUT-7D3E"
+        stderr_marker = "EP-NATIVE-STDIO-ERR-7D3E"
+        log_marker = "EP-NATIVE-STDIO-LOG-7D3E"
+        result_marker = "EP-NATIVE-STDIO-RESULT-7D3E"
+        with TemporaryDirectory() as folder:
+            sentinel = Path(folder) / "server.json"
+            params = StdioServerParameters(
+                command=sys.executable,
+                args=["-B", "-c", peer, str(sentinel)],
+                env={"PYTHONPATH": str(source)},
+            )
+            async with stdio_client(params) as (incoming, outgoing), ClientSession(
+                incoming, outgoing, read_timeout_seconds=10,
+            ) as session:
+                await session.initialize()
+
+                async def call(tool, **arguments):
+                    result = await session.call_tool(tool, arguments)
+                    self.assertFalse(result.is_error, result)
+                    return result.structured_content or json.loads(result.content[0].text)
+
+                await call("connect", url="http://127.0.0.1")
+                run_id = (await call("run_script", code=native_script))["run_id"]
+                output = []
+                cursor = 0
+                async with asyncio.timeout(10):
+                    while True:
+                        report = await call("observe_script", run_id=run_id, cursor=cursor, wait_seconds=1)
+                        output.extend(report["output"])
+                        cursor = report["cursor"]
+                        if report["state"] != "running":
+                            break
+
+                self.assertEqual(report["run_id"], run_id)
+                self.assertEqual(report["state"], "succeeded", report)
+                self.assertEqual(report["result"], {"marker": result_marker, "json_ready": True})
+                streams = {}
+                for entry in output:
+                    streams[entry["stream"]] = streams.get(entry["stream"], "") + entry["text"]
+                self.assertIn(stdout_marker, streams.get("stdout", ""))
+                self.assertIn(stderr_marker, streams.get("stderr", ""))
+                self.assertIn(log_marker, streams.get("log", ""))
+                for stream, marker in (("stdout", stdout_marker), ("stderr", stderr_marker), ("log", log_marker)):
+                    self.assertNotIn(marker, "".join(value for name, value in streams.items() if name != stream))
+
+                self.assertEqual((await call("session_status"))["state"], "connected")
+                self.assertEqual(await call("shutdown"), {"shutdown": True})
+
+            native_lifecycle = json.loads(sentinel.read_text(encoding="utf-8"))
+        self.assertEqual(native_lifecycle, {
+            "returned": True,
+            "stdout_restored": True,
+            "stderr_restored": True,
+            "fd1_restored": True,
+            "streams_open": True,
+        })

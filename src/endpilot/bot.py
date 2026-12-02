@@ -5,8 +5,10 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
-from functools import partial
-from inspect import getattr_static, isasyncgenfunction, isawaitable, iscoroutine, iscoroutinefunction
+from functools import partial, wraps
+from inspect import (
+    getattr_static, isasyncgenfunction, isawaitable, iscoroutine, iscoroutinefunction, isfunction, signature,
+)
 from math import inf, isclose
 from re import Pattern, fullmatch
 from typing import Any, Literal, cast
@@ -18,6 +20,7 @@ from bedrock_protocol.v712 import CommandOutputPacket
 
 from ._join_address import _parse_join_address
 from ._join_failure import _note_join_cleanup_failure
+from ._run_scope import current_run_scope
 from .anvil import AnvilPreview
 from .authentication import (
     BedrockCredentialProvider, DEFAULT_LOCALE, OfflineIdentity, SubmittedClientSettings, _OnlineIdentity,
@@ -6199,3 +6202,35 @@ class Bot:
                 raise failure
 
         return drain()
+
+
+def _scope_subscription(method: Callable[..., Callable[[], None]]) -> Callable[..., Callable[[], None]]:
+    """Run one ``subscribe_*`` method inside the caller's active run scope."""
+    parameters = signature(method)
+
+    @wraps(method)
+    def scoped(self, *args, **kwargs):
+        scope = current_run_scope()
+        if scope is None:
+            return method(self, *args, **kwargs)
+        bound = parameters.bind(self, *args, **kwargs)
+        callback = bound.arguments.get("callback")
+        if callable(callback):
+            bound.arguments["callback"] = scope.wrap(callback)
+        if "on_dimension_leave" in parameters.parameters:
+            on_dimension_leave = bound.arguments.get("on_dimension_leave")
+            if callable(on_dimension_leave):
+                bound.arguments["on_dimension_leave"] = scope.wrap(on_dimension_leave)
+        return scope.own(method(*bound.args, **bound.kwargs))
+
+    scoped._endpilot_run_scoped = True
+    return scoped
+
+
+def _apply_run_scope_hook() -> None:
+    for name, member in vars(Bot).items():
+        if name.startswith("subscribe_") and isfunction(member) and not getattr(member, "_endpilot_run_scoped", False):
+            setattr(Bot, name, _scope_subscription(member))
+
+
+_apply_run_scope_hook()

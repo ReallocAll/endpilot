@@ -194,7 +194,7 @@ class NavigationPermissionPlanTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(reply.is_error, reply)
                 return reply.structured_content if reply.structured_content is not None else json.loads(reply.content[0].text)
 
-            run = (await call("run_script", {"source": source}))["run_id"]
+            run = (await call("run_script", {"code": source, "mode": "worker"}))["run_id"]
             async with asyncio.timeout(10):
                 while True:
                     status = await call("observe_script", {"run_id": run, "wait_seconds": 1})

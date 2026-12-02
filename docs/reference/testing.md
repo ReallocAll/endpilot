@@ -482,22 +482,24 @@ position. Use `place_entity` to require the oak `VARIANT` on that spawn.
 ### Place entities from MCP scripts
 
 Connect a resident player over stdio and start an async `main(bot, ...)` with
-`run_script`. The worker's `bot` supports `await bot.place_entity(position)`,
+`run_script`. The script's `bot` supports `await bot.place_entity(position)`,
 `await bot.place_oak_boat(position)`, and
 `bot.subscribe_entity_placement_completions(callback, include_creative=True)`.
 Omit `include_creative` to receive only Survival completions. Use
 `observe_script` to read the script result. The action reply and subscription
 callback receive separate snapshots with the placement reason, spawn and
 inventory observations, including `unchanged_stack_report` when available.
-Snapshot fields are accessible by attribute. Nested item snapshots expose
-the session item name, hex string and local bytes view.
+Snapshot fields are accessible by attribute. Native mode returns the SDK
+item records with `user_data_buffer` bytes; worker mode also exposes the
+session item name, hex string and local bytes view.
 [Item snapshots in MCP scripts](items.md#read-item-snapshots-in-mcp-scripts)
 
-Worker notifications are queued. Keep the script running for callbacks it
-needs to receive. A synchronous callback observes only completed local action
-calls. Use `subscribe_entity_lifecycle` to observe other spawns. Call the
-returned function to unsubscribe. Script stop and player reconnect also
-release the script's subscriptions.
+Worker notifications are queued, so keep the script running for callbacks it
+needs to receive. Native callbacks run on the Bot's event loop in receive
+order. A synchronous callback observes only completed local action calls.
+Use `subscribe_entity_lifecycle` to observe other spawns. Call the returned
+function to unsubscribe. Native subscriptions are released when the run
+settles; script stop and player reconnect also release subscriptions.
 
 ## Observe and answer forms
 

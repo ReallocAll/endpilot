@@ -11,10 +11,12 @@ from functools import partial
 from heapq import heappush, heapreplace
 import inspect
 import json
+import logging
 from math import isfinite
 import multiprocessing
 from pathlib import Path
 import re
+import sys
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NotRequired, TypedDict
 from uuid import UUID, uuid4
@@ -33,6 +35,7 @@ from .range_transfer import (
     RangeTransferResult, _DOUBLE_CHEST_SIZE, transfer_container_range, transfer_inventory_range, transfer_item,
     transfer_range,
 )
+from ._run_scope import RUN_SCOPE, RunSubscriptionScope, current_run_scope
 from .trading import TradeManyResult
 from .world_environment import WorldTime
 from .world_feedback import BlockEvent, ParticleEvent, SoundEvent
@@ -59,6 +62,7 @@ _CHUNK_SIZE = 2048
 _State = Literal["running", "succeeded", "failed", "stopped"]
 _StopReason = Literal["requested", "connection_released", "server_disconnect", "reader_end", "local_close"]
 _Stream = Literal["stdout", "stderr", "log"]
+_ScriptMode = Literal["asyncio", "worker"]
 
 _RANGE_TRANSFERS = {
     "transfer_range": transfer_range,
@@ -87,7 +91,7 @@ def _member_kind(owner, name):
         owner_type = owner if isinstance(owner, type) else type(owner)
         descriptor = inspect.getattr_static(owner_type, name)
     except AttributeError:
-        return None
+        descriptor = None
     if isinstance(descriptor, property):
         return "property"
     try:
@@ -599,10 +603,122 @@ class _BlockFilterScan:
         return replace(result, matches=tuple(match for _, _, match in self.matches))
 
 
+class _RoutedStream:
+    def __init__(self, stream: _Stream, fallback):
+        self._stream = stream
+        self._fallback = fallback
+
+    def write(self, text):
+        if not isinstance(text, str):
+            raise TypeError("write() argument must be str")
+        if not text:
+            return 0
+        scope = current_run_scope()
+        if scope is None:
+            self._fallback.write(text)
+        elif scope.run.state == "running":
+            # Callbacks can retain the scope after settlement. The run state is
+            # published only after cleanup, so settlement output is captured
+            # while a terminal record never changes again.
+            scope.run.append(self._stream, text)
+        return len(text)
+
+    def writelines(self, lines):
+        for line in lines:
+            self.write(line)
+
+    def flush(self):
+        self._fallback.flush()
+
+    def isatty(self):
+        return self._fallback.isatty()
+
+    def __getattr__(self, name):
+        return getattr(self._fallback, name)
+
+
+class _RunLogHandler(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        scope = current_run_scope()
+        if scope is None or scope.run.state != "running":
+            return
+        try:
+            scope.run.append("log", self.format(record) + "\n")
+        except Exception:
+            self.handleError(record)
+
+
+class _NativeOutputRouter:
+    def __init__(self):
+        self._stdout = sys.stdout
+        self._stderr = sys.stderr
+        self.stdout = _RoutedStream("stdout", self._stdout)
+        self.stderr = _RoutedStream("stderr", self._stderr)
+        self._handler = _RunLogHandler()
+
+    def install(self) -> None:
+        sys.stdout = self.stdout
+        sys.stderr = self.stderr
+        logging.getLogger().addHandler(self._handler)
+
+    def restore(self) -> None:
+        logging.getLogger().removeHandler(self._handler)
+        if sys.stdout is self.stdout:
+            sys.stdout = self._stdout
+        if sys.stderr is self.stderr:
+            sys.stderr = self._stderr
+
+
+_NATIVE_OUTPUT_ROUTER: _NativeOutputRouter | None = None
+_NATIVE_OUTPUT_USERS = 0
+
+
+def _acquire_native_output() -> None:
+    global _NATIVE_OUTPUT_ROUTER, _NATIVE_OUTPUT_USERS
+    if _NATIVE_OUTPUT_ROUTER is None:
+        _NATIVE_OUTPUT_ROUTER = _NativeOutputRouter()
+        _NATIVE_OUTPUT_ROUTER.install()
+    _NATIVE_OUTPUT_USERS += 1
+
+
+def _release_native_output() -> None:
+    global _NATIVE_OUTPUT_ROUTER, _NATIVE_OUTPUT_USERS
+    if _NATIVE_OUTPUT_USERS == 0:
+        return
+    _NATIVE_OUTPUT_USERS -= 1
+    if _NATIVE_OUTPUT_USERS == 0 and _NATIVE_OUTPUT_ROUTER is not None:
+        _NATIVE_OUTPUT_ROUTER.restore()
+        _NATIVE_OUTPUT_ROUTER = None
+
+
+def _structured_error(error: BaseException, registry) -> _Error:
+    try:
+        return _reported_error(_error(error, registry))
+    except BaseException:
+        try:
+            message = str(error)
+        except BaseException:
+            message = type(error).__name__
+        return {"error_type": type(error).__name__, "message": message}
+
+
+_LOGGER = logging.getLogger(__name__)
+
+
 class _Run:
-    def __init__(self, bot: "Bot", source: str | bytes, filename: str, arguments, workspace: Path):
+    def __init__(self, bot: "Bot", *, mode: _ScriptMode, source: str | bytes, filename: str,
+                 arguments, workspace: Path):
         self.id = uuid4().hex
+        self.mode = mode
         self.bot: Bot | None = bot
+        self.source = source
+        self.filename = filename
+        self.arguments = arguments
+        self.workspace = workspace
         self.state: _State = "running"
         self.stop_reason: _StopReason | None = None
         self._settling = False
@@ -611,20 +727,78 @@ class _Run:
         self.output: deque[tuple[_Stream, str]] = deque(maxlen=_OUTPUT_CHUNKS)
         self.cursor = 0
         self._observation_change: asyncio.Event | None = None
-        self._actions: dict[int, asyncio.Task] = {}
-        self._subscriptions = {}
-        self._filters: dict[str, _BlockFilterScan | Generator[EntityState, bool | None, EntityState | None]] = {}
-        self._outgoing = asyncio.Queue(maxsize=_MAX_OUTGOING_FRAMES)
-        self._outgoing_bytes = 0
-        self._process = None
-        self._pipe = None
-        self._writer = None
-        self._io = None
-        self.task = asyncio.create_task(self._run(source, filename, arguments, workspace), name=f"mcp-script-{self.id}")
+        self.entered = False
+        self.started: asyncio.Future[None] | None = None
+        self._start_gate: asyncio.Event | None = None
+        self.scope: RunSubscriptionScope | None = None
+        self._cleanups = []
+        if mode == "asyncio":
+            self.started = asyncio.get_running_loop().create_future()
+            self._start_gate = asyncio.Event()
+            coroutine = self._run_native()
+        else:
+            self.entered = True
+            self._actions: dict[int, asyncio.Task] = {}
+            self._subscriptions = {}
+            self._filters: dict[str, _BlockFilterScan | Generator[
+                EntityState, bool | None, EntityState | None]] = {}
+            self._outgoing = asyncio.Queue(maxsize=_MAX_OUTGOING_FRAMES)
+            self._outgoing_bytes = 0
+            self._process = None
+            self._pipe = None
+            self._writer = None
+            self._io = None
+            coroutine = self._run_worker()
+        self.task = asyncio.create_task(coroutine, name=f"mcp-script-{self.id}")
+        self.task.add_done_callback(self._task_done)
 
     @property
     def stopping(self) -> bool:
         return self.stop_reason is not None
+
+    def _begin_settle(self) -> None:
+        if self.state == "running":
+            self._settling = True
+
+    def _finalize(self, outcome: Literal["succeeded", "failed"], *, result=None,
+                  error: BaseException | None = None) -> None:
+        if self.state != "running":
+            return
+        self._settling = True
+        if self.stop_reason is not None:
+            self.result = None
+            self.error = None
+            self.state = "stopped"
+        elif outcome == "succeeded" and error is None and self.error is None:
+            self.result = result
+            self.error = None
+            self.state = "succeeded"
+        else:
+            self.result = None
+            if self.error is None:
+                if error is None:
+                    error = RuntimeError("MCP script ended without a terminal outcome")
+                self.error = _structured_error(error, getattr(self.bot, "item_registry", None))
+            self.state = "failed"
+        self._publish_observation()
+
+    def _task_done(self, task: asyncio.Task) -> None:
+        exception = None
+        if not task.cancelled():
+            try:
+                exception = task.exception()
+            except BaseException as caught:
+                exception = caught
+        if self.state != "running":
+            return
+        error: BaseException
+        if task.cancelled():
+            error = asyncio.CancelledError("MCP script task was cancelled unexpectedly")
+        else:
+            error = exception or RuntimeError("MCP script task ended without a terminal outcome")
+        self._begin_settle()
+        self._finalize("failed", error=error)
+        self.bot = None
 
     def append(self, stream: _Stream, text: str) -> None:
         chunks = (len(text) + _CHUNK_SIZE - 1) // _CHUNK_SIZE
@@ -660,10 +834,21 @@ class _Run:
                            if index >= cursor]}
 
     def request_stop(self, reason: _StopReason) -> None:
-        if self.state == "running" and not self.stopping and not self._settling and self.error is None:
-            if reason == "connection_released" and self.bot is not None and (end := self.bot.session_end) is not None:
+        if self.state != "running" or self.stopping or self._settling:
+            return
+        if reason == "connection_released" and self.bot is not None:
+            end = getattr(self.bot, "session_end", None)
+            if end is not None:
                 reason = end.kind
-            self.stop_reason = reason
+        self.stop_reason = reason
+        if self.mode == "asyncio":
+            task = self.task
+            if not task.done():
+                if task is asyncio.current_task():
+                    asyncio.get_running_loop().call_soon(task.cancel)
+                else:
+                    task.cancel()
+        else:
             self._kill_worker()
             self._cancel_actions()
 
@@ -673,14 +858,135 @@ class _Run:
                 action.cancel()
 
     def _kill_worker(self):
-        if self._process is not None and self._process.is_alive():
+        if self.mode == "worker" and self._process is not None and self._process.is_alive():
             # A worker can catch or ignore POSIX SIGTERM. Kill before waiting
             # for the peer to close the pipe or for the writer to drain.
             self._process.kill()
 
+    def _signal_started(self) -> None:
+        if self.started is not None and not self.started.done():
+            self.started.set_result(None)
+
+    async def _run_native(self) -> None:
+        scope = None
+        failure = None
+        result = None
+        succeeded = False
+        try:
+            self.entered = True
+            scope = RunSubscriptionScope(self)
+            self.scope = scope
+            with scope.active():
+                self._signal_started()
+                try:
+                    if self._start_gate is None:
+                        raise RuntimeError("MCP script start gate is unavailable")
+                    await self._start_gate.wait()
+                    if self.stopping:
+                        raise asyncio.CancelledError()
+                    result = await self._execute_native()
+                    await asyncio.sleep(0)
+                    task = asyncio.current_task()
+                    if not self.stopping and task is not None and task.cancelling():
+                        raise asyncio.CancelledError("MCP script was cancelled unexpectedly")
+                    succeeded = True
+                except BaseException as error:
+                    failure = error
+                    if not self.stopping:
+                        _LOGGER.error("MCP script %s failed", self.id, exc_info=True)
+                self._begin_settle()
+                cleanup_error = await self._settle_native(scope)
+                if failure is None:
+                    failure = cleanup_error
+                if failure is not None:
+                    succeeded = False
+                self._finalize("succeeded" if succeeded else "failed",
+                               result=result if succeeded else None, error=failure)
+        except BaseException as error:
+            if self.state == "running":
+                self._begin_settle()
+                cleanup_error = None
+                if scope is not None:
+                    try:
+                        cleanup_error = await self._settle_native(scope)
+                    except BaseException as cleanup_failure:
+                        cleanup_error = cleanup_failure
+                failure = failure if failure is not None else error
+                if failure is None:
+                    failure = cleanup_error
+                self._finalize("failed", error=failure)
+        finally:
+            if self.state == "running":
+                self._begin_settle()
+                self._finalize("failed", error=RuntimeError("MCP script ended without a terminal outcome"))
+            self.bot = None
+
+    async def _execute_native(self):
+        def defer_cleanup(callback):
+            if not callable(callback):
+                raise TypeError("expected a cleanup callable")
+            self._cleanups.append(callback)
+
+        def subscribe(register, callback, /, *args, **kwargs):
+            return register(callback, *args, **kwargs)
+
+        namespace = {
+            "__name__": "__endpilot_script__",
+            "__file__": self.filename,
+            "defer_cleanup": defer_cleanup,
+            "subscribe": subscribe,
+        }
+        exec(compile(self.source, self.filename, "exec", dont_inherit=True), namespace)
+        main = namespace.get("main")
+        if not inspect.iscoroutinefunction(main):
+            raise TypeError("script must define async main(bot, ...)")
+        if self.bot is None:
+            raise RuntimeError("the script Bot is no longer available")
+        if self.arguments is None:
+            result = await main(self.bot)
+        elif isinstance(self.arguments, list):
+            result = await main(self.bot, *self.arguments)
+        else:
+            result = await main(self.bot, **self.arguments)
+        return self._project_native_result(result)
+
+    def _project_native_result(self, value):
+        projected = _project(value, getattr(self.bot, "item_registry", None))
+        json.dumps(projected, allow_nan=False)
+        return projected
+
+    async def _settle_native(self, scope: RunSubscriptionScope):
+        first_error = None
+        try:
+            scope.close()
+        except BaseException as error:
+            first_error = error
+        await self._drain_tagged_tasks(scope)
+        while self._cleanups:
+            try:
+                cleanup = self._cleanups.pop()()
+                if inspect.isawaitable(cleanup):
+                    await cleanup
+            except BaseException as error:
+                if first_error is None:
+                    first_error = error
+        await self._drain_tagged_tasks(scope)
+        return first_error
+
+    @staticmethod
+    async def _drain_tagged_tasks(scope: RunSubscriptionScope) -> None:
+        current = asyncio.current_task()
+        tagged = [task for task in asyncio.all_tasks()
+                  if task is not current and task.get_context().get(RUN_SCOPE) is scope]
+        for task in tagged:
+            if not task.cancelling():
+                task.cancel()
+        if tagged:
+            await asyncio.gather(*tagged, return_exceptions=True)
+
     def _fail(self, error):
         if self.error is None and not self.stopping:
-            self.error = _reported_error(_error(error, getattr(self.bot, "item_registry", None)))
+            self.error = _structured_error(error, getattr(self.bot, "item_registry", None))
         self._kill_worker()
 
     def _send(self, frame):
@@ -873,7 +1179,7 @@ class _Run:
             child.close()
         return process, pipe
 
-    async def _run(self, source, filename, args, workspace):
+    async def _run_worker(self):
         finished = False
         try:
             # An eager factory must also return the run ID before spawning.
@@ -881,7 +1187,8 @@ class _Run:
             if self.stopping:
                 return
             loop = asyncio.get_running_loop()
-            startup = loop.run_in_executor(None, self._spawn, source, filename, args, workspace)
+            startup = loop.run_in_executor(
+                None, self._spawn, self.source, self.filename, self.arguments, self.workspace)
             try:
                 self._process, self._pipe = await asyncio.shield(startup)
             except asyncio.CancelledError:
@@ -920,17 +1227,16 @@ class _Run:
         except Exception as error:
             self._fail(error)
         finally:
-            self._settling = True
-            await self._release()
-            if self.stopping:
-                self.state = "stopped"
-            elif finished and self.error is None:
-                self.state = "succeeded"
-            else:
-                self.state = "failed"
-            self._publish_observation()
+            self._begin_settle()
+            try:
+                await self._release_worker()
+            except BaseException as error:
+                self._fail(error)
+            outcome = "succeeded" if finished and self.error is None else "failed"
+            self._finalize(outcome, result=self.result if outcome == "succeeded" else None)
+            self.bot = None
 
-    async def _release(self):
+    async def _release_worker(self):
         self._kill_worker()
         self._filters.clear()
         for unsubscribe in self._subscriptions.values():
@@ -957,7 +1263,6 @@ class _Run:
             self._io.shutdown(wait=True)
         if actions:
             await asyncio.gather(*actions, return_exceptions=True)
-        self.bot = None
 
 
 class MCPScripts:
@@ -965,7 +1270,9 @@ class MCPScripts:
         self._player = player
         self._workspace = Path.cwd().resolve()
         self._runs: dict[str, _Run] = {}
+        self._starting: set[_Run] = set()
         self._closing = False
+        self._native_output = False
 
     def register(self, server: "MCPServer") -> None:
         from pydantic import Field
@@ -981,44 +1288,130 @@ class MCPScripts:
         server.tool(description=self.observe_script.__doc__)(observe_script)
         server.tool()(self.stop_script)
 
-    async def run_script(self, source: str | None = None, path: str | None = None,
-                         args: list[Any] | dict[str, Any] | None = None) -> _Started:
-        """Start async main(bot, ...) in an isolated local Python process.
+    async def run_script(
+        self,
+        code: str | None = None,
+        path: str | None = None,
+        mode: Literal["asyncio", "worker"] = "asyncio",
+        args: list[Any] | dict[str, Any] | None = None,
+    ) -> _Started:
+        """Start async main(bot, ...) on the resident loop or in a worker.
 
-        Provide source or a Python path under the server's working directory.
+        Provide code or a Python path under the server's working directory.
         A list passes positional arguments and a mapping passes keyword arguments.
-        The Bot proxy exposes every public Bot member. Subscriptions deliver queued
-        notifications to worker callbacks. Block searches and nearest-entity queries
-        can also run synchronous filters in the worker. Private members, credentials,
-        native handles and values that cannot be serialized are unavailable.
+        Native mode passes the actual Bot and arguments directly. Worker mode uses
+        an isolated process, a Bot proxy and a JSON boundary for arguments/results.
+        Private members, credentials, native handles and values that cannot be
+        serialized are unavailable in worker mode.
         """
-        if (source is None) == (path is None):
-            raise ValueError("provide exactly one of source or path")
+        if (code is None) == (path is None):
+            raise ValueError("provide exactly one of code or path")
+        if mode not in ("asyncio", "worker"):
+            raise ValueError("mode must be 'asyncio' or 'worker'")
         if self._closing:
             raise RuntimeError("the player connection is closing")
-        bot = self._player.connected_bot()
-        if path is not None:
+        if code is not None:
+            if not isinstance(code, str):
+                raise ValueError("code must be text")
+            source = code
+            filename = "<endpilot script>"
+            source_size = len(code.encode("utf-8"))
+        else:
             script = (self._workspace / path).resolve(strict=True)
             if not script.is_relative_to(self._workspace) or not script.is_file():
                 raise ValueError("script path must be a file under the workspace")
             with script.open("rb") as stream:
                 source = stream.read(_MAX_SOURCE + 1)
             filename = str(script)
-        else:
-            filename = "<endpilot script>"
-        if len(source) > _MAX_SOURCE:
+            source_size = len(source)
+        if source_size > _MAX_SOURCE:
             raise ValueError("script exceeds the source size limit")
         if args is not None and not isinstance(args, (list, dict)):
             raise ValueError("args must be a list or mapping")
-        arguments = json.loads(json.dumps(args, allow_nan=False))
-        if len(self._runs) == _MAX_RUNS:
+        bot = self._player.connected_bot()
+        if mode == "asyncio":
+            bot_loop = getattr(self._player, "_bot_loop", None)
+            if bot_loop is None or bot_loop is not asyncio.get_running_loop():
+                raise RuntimeError("native scripts must run on the Bot's event loop")
+        arguments = args if mode == "asyncio" else json.loads(json.dumps(args, allow_nan=False))
+        while len(self._runs) + len(self._starting) >= _MAX_RUNS:
             oldest = next((run.id for run in self._runs.values() if run.state != "running"), None)
             if oldest is None:
                 raise RuntimeError("too many active script runs")
             del self._runs[oldest]
-        run = _Run(bot, source, filename, arguments, self._workspace)
-        self._runs[run.id] = run
+
+        installed_output = False
+        if mode == "asyncio" and not self._native_output:
+            _acquire_native_output()
+            self._native_output = True
+            installed_output = True
+        try:
+            run = _Run(
+                bot,
+                mode=mode,
+                source=source,
+                filename=filename,
+                arguments=arguments,
+                workspace=self._workspace,
+            )
+        except BaseException:
+            if installed_output:
+                _release_native_output()
+                self._native_output = False
+            raise
+        if mode == "asyncio":
+            self._starting.add(run)
+            try:
+                await self._start_native(run)
+            except BaseException:
+                self._starting.discard(run)
+                if run.state == "running":
+                    await self._abort_unpublished(run)
+                raise
+        else:
+            self._runs[run.id] = run
         return {"run_id": run.id}
+
+    async def _start_native(self, run: _Run) -> None:
+        if run.started is None or run._start_gate is None:
+            raise RuntimeError("native script startup state is unavailable")
+        try:
+            done, _ = await asyncio.wait((run.task, run.started), return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            await self._abort_unpublished(run)
+            raise
+        if run.started in done and not run.task.done() and run.state == "running":
+            self._runs[run.id] = run
+            self._starting.discard(run)
+            run._start_gate.set()
+            return
+        await asyncio.gather(run.task, return_exceptions=True)
+        if run.state == "running":
+            run._begin_settle()
+            if run.task.cancelled():
+                error: BaseException = asyncio.CancelledError("MCP script was cancelled during startup")
+            else:
+                try:
+                    error = run.task.exception() or RuntimeError("MCP script ended during startup")
+                except BaseException as caught:
+                    error = caught
+            run._finalize("failed", error=error)
+        detail = run.error.get("message") if run.error is not None else None
+        message = "MCP script failed during startup"
+        if run.state == "stopped":
+            message = "MCP script was stopped during startup"
+        elif detail:
+            message = f"MCP script failed during startup: {detail}"
+        raise RuntimeError(message)
+
+    async def _abort_unpublished(self, run: _Run) -> None:
+        if run.state == "running" and not run.task.done():
+            run.task.cancel()
+        await asyncio.gather(run.task, return_exceptions=True)
+        if run.state == "running":
+            run._begin_settle()
+            run._finalize("failed", error=asyncio.CancelledError("MCP script startup was cancelled"))
+        run.bot = None
 
     def _get(self, run_id: str) -> _Run:
         try:
@@ -1029,7 +1422,7 @@ class MCPScripts:
     async def observe_script(self, run_id: str, cursor: int = 0, wait_seconds: float = 0) -> _Observation:
         """Read output after a cursor, counting expired chunks in lost.
 
-        A host-stopped worker reports stop_reason after cleanup completes. This is
+        A host-stopped script reports stop_reason after cleanup completes. This is
         requested for stop_script, the session end's kind after disconnection, or
         connection_released when MCP releases a live connection.
         Set wait_seconds between 0 and 30 to wait at the current cursor for output
@@ -1040,23 +1433,39 @@ class MCPScripts:
         return await self._get(run_id).observe(cursor, wait_seconds)
 
     async def stop_script(self, run_id: str) -> _Status:
-        """Terminate a worker and drain its host Bot actions and subscriptions.
+        """Stop a native script cooperatively or kill and join a worker script.
 
-        Forced worker termination can interrupt script finally blocks and callbacks.
+        Native cleanup runs tagged child tasks and deferred cleanups before the
+        stopped state is published. Worker termination can interrupt finally
+        blocks and callbacks.
         """
         run = self._get(run_id)
         run.request_stop("requested")
         await asyncio.shield(run.task)
+        if run.state == "running":
+            run._begin_settle()
+            run._finalize("failed", error=RuntimeError("MCP script task ended without a terminal outcome"))
         return {"run_id": run.id, "state": run.state}
 
     async def close(self) -> None:
-        """Release all workers before the current Bot is transferred or closed."""
+        """Release all scripts before the current Bot is transferred or closed."""
         self._closing = True
         try:
-            active = tuple(run for run in self._runs.values() if run.state == "running")
+            active = tuple(dict.fromkeys((*self._starting, *(run for run in self._runs.values()
+                                                         if run.state == "running"))))
             for run in active:
                 run.request_stop("connection_released")
             if active:
                 await asyncio.wait(tuple(run.task for run in active))
+            for run in active:
+                if run.state == "running" and run.task.done():
+                    run._task_done(run.task)
+            self._starting.difference_update(active)
         finally:
-            self._closing = False
+            idle = not self._starting and not any(
+                run.state == "running" for run in self._runs.values())
+            if idle:
+                self._closing = False
+                if self._native_output:
+                    _release_native_output()
+                    self._native_output = False

@@ -60,7 +60,7 @@ class MCPFollowLifecycleTests(unittest.IsolatedAsyncioTestCase):
         return json.loads(reply.content[0].text)
 
     async def start(self, session, source):
-        return (await self.call(session, "run_script", source=source))["run_id"]
+        return (await self.call(session, "run_script", code=source, mode="worker"))["run_id"]
 
     async def observe(self, session, run, marker=None):
         cursor = 0
@@ -186,7 +186,7 @@ async def main(bot):
             await self.send(wire, protocol, b.MovePlayerPacket(
                 player_id=42, pos=b.Vec3(x=0.5, y=101.62, z=0.5), on_ground=True,
             ))
-            run = (await self.call(session, "run_script", path="examples/follow_navigation.py",
+            run = (await self.call(session, "run_script", path="examples/follow_navigation.py", mode="worker",
                                    args={"player": "Absent"}))["run_id"]
             idle = await self.observe(session, run, "Waiting for a confirmed observation of the target")
             self.assertEqual((idle["state"], idle["stop_reason"]), ("running", None), idle)
@@ -280,7 +280,7 @@ async def main(bot, player, other):
             return b.PlayerListPacket.AddEntry(action=b.PlayerListPacketType.ADD, uuid=uuid, id=entity_id, name=name)
 
         async with asyncio.timeout(15):
-            run = (await self.call(server, "run_script", source=source, args=[str(player), str(other)]))["run_id"]
+            run = (await self.call(server, "run_script", code=source, mode="worker", args=[str(player), str(other)]))["run_id"]
             self.assertEqual((await self.observe(server, run, "roster armed"))["state"], "running")
             await fixture.observe(bot, wire, b.PlayerListPacket(entries=[add(other, 201, "Other"),
                                                                          add(player, 202, "Observed")]))

@@ -164,7 +164,7 @@ async def main(bot):
             plan.rules.excluded_passages[0].dimension,
             plan.rules.excluded_passages[0].pos, result.status]
 """
-        run = (await self.call("run_script", {"source": script}))["run_id"]
+        run = (await self.call("run_script", {"code": script, "mode": "worker"}))["run_id"]
         async with asyncio.timeout(10):
             while True:
                 status = await self.call("observe_script", {"run_id": run, "wait_seconds": 1})

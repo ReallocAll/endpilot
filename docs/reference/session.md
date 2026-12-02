@@ -439,8 +439,9 @@ the set flags in `input_flags` as a tuple of protocol flag names, such as
 `START_JUMPING`. The `rotation` field is the encoded `(pitch, yaw)` pair in
 degrees. If either axis is non-finite, the event still includes the other fields
 and `rotation` is `None`. It also defaults to `None` when constructing a record
-without a rotation. MCP script worker events expose the vectors, flag names and
-angle pair as lists and serialize an unavailable rotation as JSON `null`.
+without a rotation. Worker-mode MCP script events expose the vectors, flag
+names and angle pair as lists and serialize an unavailable rotation as JSON
+`null`; native mode passes the SDK event with tuples and `None`.
 
 ```python
 submitted = []
@@ -468,8 +469,9 @@ at the next takeoff.
 Call `bot.subscribe_predicted_landings(callback)` before `await bot.jump()`.
 The synchronous callback receives an immutable `PredictedLanding` with the
 `jump_tick` returned by `jump()`, the successfully submitted `landing_tick`,
-and the predicted `feet_position` as an `(x, y, z)` tuple. The MCP script
-worker exposes the same record with the position as a list.
+and the predicted `feet_position` as an `(x, y, z)` tuple. Worker-mode MCP
+scripts expose the same record with the position as a list; native mode passes
+the SDK record with a tuple.
 
 The event requires a synchronized grounded standing pose, observed full-block
 support, and body clearance throughout a stationary jump. Active movement
@@ -519,10 +521,11 @@ Set `yaw` on an input to turn in Bedrock degrees while keeping the previous
 tick's world-space momentum. Omit it to keep the last yaw. Each returned state
 can start another branch, including after disconnect.
 
-In a script started with `run_script`, capture the state through the proxy and
+In a script started with `run_script`, capture the state from `bot` and
 import `PlayerSimulationControls` and `simulate_player_step` inside the script.
-The worker gets a `PlayerSimulationState` with its own terrain copy. Step it
-inside the worker and return the fields you want to read with `observe_script`.
+Native mode passes the actual `PlayerSimulationState`. Worker mode gets a
+projected state with its own terrain copy; step it inside the worker and
+return the fields you want to read with `observe_script`.
 
 The model clips movement against observed full blocks and the slab and stair
 geometry listed above. It can step up half a block from the ground when there

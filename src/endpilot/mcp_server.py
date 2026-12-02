@@ -300,6 +300,7 @@ def _stack_snapshot(stack: HeldItemStack) -> _StackSnapshot:
 class MCPPlayer:
     def __init__(self, *, chat_languages: Mapping[str, bytes] | None = None):
         self.bot: Bot | None = None
+        self._bot_loop: asyncio.AbstractEventLoop | None = None
         self._chat_languages = dict(chat_languages or {})
         self._pending: dict[tuple[tuple[int, int, int], int], asyncio.Task[BlockUpdate]] = {}
         self._observed: dict[tuple[tuple[int, int, int], int], BlockUpdate] = {}
@@ -530,6 +531,7 @@ class MCPPlayer:
                 suffix = "" if diagnostic == notice else f". {diagnostic}"
                 raise _JoinError(f"Join failed ({detail}){suffix}", attempts=self._join_failure.get("attempts")) from None
             self.bot = bot
+            self._bot_loop = asyncio.get_running_loop()
             self._actions = set()
             self._session_watch = asyncio.create_task(self._watch_session_end(bot))
             transport = bot._session._transport_name if scheme is None else _EXPLICIT_TRANSPORTS[scheme]
@@ -753,6 +755,7 @@ class MCPPlayer:
 
     async def _close_bot(self, bot: Bot) -> None:
         self.bot = None
+        self._bot_loop = None
         try:
             await bot.close()
         finally:
@@ -822,13 +825,14 @@ class MCPPlayer:
                 raise RuntimeError("player connection changed before handoff")
             self._transferring = True
             try:
-                await self._drain_connection(bot, disconnect=False)
+                await self._finish_cleanup(self._drain_connection(bot, disconnect=False))
                 if self._actions:
                     await asyncio.wait(tuple(self._actions))
                 if bot.session_end is not None:
                     raise RuntimeError("player connection ended before handoff")
                 self._stop_session_watch()
                 self.bot = None
+                self._bot_loop = None
                 self._target = None
                 return bot
             finally:

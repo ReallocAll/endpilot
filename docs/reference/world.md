@@ -438,13 +438,14 @@ Matches are ordered by squared distance, then X, Y, and Z. `limit` caps
 matches after filtering, and `find_block()` uses `limit=1` with the same
 coverage rules. Both methods return a `BlockSearchResult` and send no packets.
 
-In an MCP `run_script` worker, `bot.find_blocks()` and `bot.find_block()`
-accept the same synchronous `predicate=` argument. The resident Bot captures
-eligible blocks from its cache in one synchronous scan. The worker then
-evaluates detached snapshots of those candidates and can call other synchronous
-Bot reads while filtering. It evaluates every candidate, even with `limit=0`.
-The proxy bounds retained candidates per run and applies its usual reply size
-limit to the final result.
+In native `run_script` mode, `bot.find_blocks()` and `bot.find_block()`
+accept the same synchronous `predicate=` argument as the SDK. In worker mode,
+the resident Bot captures eligible blocks from its cache in one synchronous
+scan, and the worker evaluates detached snapshots of those candidates. The
+callback can call other synchronous Bot reads while filtering. Both modes
+evaluate every candidate, even with `limit=0`. The worker proxy bounds
+retained candidates per run and applies its usual reply size limit to the
+final result.
 
 ## Wait for terrain coverage
 
@@ -473,8 +474,8 @@ section coverage pending. Both waits send zero packets and return immediately
 when coverage is already ready, including with `timeout=0`.
 
 MCP scripts accept the same mapping with tuple keys and `range` values. One
-`bot.wait_for_terrain_coverage` call waits for the columns together and exposes
-the ordered snapshots as a list.
+`bot.wait_for_terrain_coverage` call waits for the columns together and returns
+the ordered snapshots as a tuple in native mode or a list in worker mode.
 
 A selected column outside the known publication area or evicted during the
 wait raises `ColumnCoverageInvalidated` with reason `"unloaded"`, even if
@@ -803,12 +804,12 @@ name with `target_position=None`. Speed and time to live retain the finite
 values from the packet. These fields describe a received path, with no
 arrival event.
 
-For this generic packet `event.data` is `None`. Python callers get an
-immutable `VibrationPath` and can inspect the full NBT through
-`event.packet.data`. MCP scripts receive local copies of the vibration
-fields and scalar event fields. Edits to one script's copy stay local to
-that observation. The ordinary LevelEvent with ID `2027` keeps its signed
-integer `data` and has `vibration=None`.
+For this generic packet `event.data` is `None`. Python and native scripts get
+an immutable `VibrationPath` and can inspect the full NBT through
+`event.packet.data`. Worker-mode MCP scripts receive local copies of the
+vibration fields and scalar event fields. Edits to one worker script's copy
+stay local to that observation. The ordinary LevelEvent with ID `2027` keeps
+its signed integer `data` and has `vibration=None`.
 
 In protocol 2225, `wait_for_particle("particle_block_explosion")` and the
 matching subscription also receive a valid generic LevelEvent with ID
@@ -818,10 +819,10 @@ immutable `BlockExplosionParticles` snapshot. The snapshot holds the reported
 an empty tuple when the packet lists none. These positions describe the
 particle effect and can omit blocks changed by the explosion.
 
-For this generic packet, `event.data` is `None`. Python callers can read the
-original NBT through `event.packet.data`. MCP scripts receive local copies of
-the snapshot fields. An ordinary LevelEvent with ID `2026` keeps its signed
-integer `data` and has `block_explosion=None`.
+For this generic packet, `event.data` is `None`. Python and native scripts can
+read the original NBT through `event.packet.data`. Worker-mode MCP scripts
+receive local copies of the snapshot fields. An ordinary LevelEvent with ID
+`2026` keeps its signed integer `data` and has `block_explosion=None`.
 
 `await bot.wait_for_block_event(position, kind="chest_open")` can filter by
 position and kind. Supported feedback includes raw block events, note sounds,

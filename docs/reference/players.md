@@ -441,8 +441,9 @@ A `hit` provides the first block surface, face, local point and distance.
 A `miss` means the cached geometry clears the full segment. An unsupported
 or unobserved entity pose, or insufficient terrain data, yields `unknown`.
 Scripts started with `run_script` can call the same query and read the
-result fields on an attribute snapshot.
-The worker can also call `bot.observed_entity_geometry(runtime_id)` to read
+result fields by attribute. Native mode returns the SDK result; worker mode
+returns an attribute snapshot.
+Scripts can also call `bot.observed_entity_geometry(runtime_id)` to read
 the entity, its position reference, reported pose and supported world box.
 The box is represented by two coordinate lists. Unobserved fields retain
 `None`.
@@ -741,12 +742,13 @@ other actors. Players without known feet are skipped. An optional predicate
 filters the candidates, and ties use the smaller `entity_id`. The query returns
 `None` if the local feet are unknown or no candidate matches.
 
-In an MCP `run_script` worker, both `bot.nearest_entity()` and
-`bot.nearest_player()` accept a synchronous `match` callback. The callback
-receives a detached snapshot and can call other synchronous Bot reads.
-The live query rechecks each match after its callback and picks the nearest
-remaining match when the scan finishes. A dimension change ends the scan.
-The proxy bounds the number of observed entities retained by each scan.
+In native `run_script` mode, both `bot.nearest_entity()` and
+`bot.nearest_player()` accept the SDK's synchronous `match` callback on the
+actual Bot. In worker mode, the callback receives a detached snapshot and
+can call other synchronous Bot reads. The live query rechecks each match
+after its callback and picks the nearest remaining match when the scan
+finishes. A dimension change ends the scan. The worker proxy bounds the
+number of observed entities retained by each scan.
 
 `bot.entity_at_cursor(max_distance=3.5)` reads the bot's current view ray from
 the cache. A `"hit"` gives the actor and hit distance, `"miss"` reports that no

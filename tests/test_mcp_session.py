@@ -1106,7 +1106,7 @@ with (patch.object(RTCIceGatherer, "getDefaultIceServers", return_value=[]),
                     second = tasks.create_task(_accept_raknet(peer, 72))
                     self.assertEqual((await call("reconnect"))["player_id"], 72)
 
-                active = await call("run_script", source="""
+                active = await call("run_script", code="""
 import socket
 
 async def main(bot):
@@ -1117,7 +1117,7 @@ async def main(bot):
         print(fixture.getsockname()[1])
         while True:
             pass
-""")
+""", mode="worker")
                 async with asyncio.timeout(8):
                     while True:
                         progress = await call("observe_script", run_id=active["run_id"])
@@ -1230,7 +1230,7 @@ async def main(bot):
 """
 
         async def registered(call, source):
-            run = (await call("run_script", source=source))["run_id"]
+            run = (await call("run_script", code=source, mode="worker"))["run_id"]
             status = await until_status(call, run, lambda value: any("subscribed" in row["text"] for row in value["output"]))
             self.assertEqual(status["state"], "running", status)
             return run
@@ -1261,7 +1261,7 @@ async def main(bot):
                     ("place_entity", cart, "minecraft:minecart", 2560510590, .5, False),
                 )):
                     await send(wire, block(target, surface), held(item_id, 2, 21))
-                    run = (await call("run_script", source=place, args=[process.pid, method, target, complete]))["run_id"]
+                    run = (await call("run_script", code=place, mode="worker", args=[process.pid, method, target, complete]))["run_id"]
                     click = await next_click(wire)
                     self.assertEqual((click.action_type.name, click.face, click.slot, click.target_block_id),
                                      ("PLACE", 1, 0, surface))

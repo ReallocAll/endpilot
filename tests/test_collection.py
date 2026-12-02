@@ -2364,7 +2364,7 @@ async def main(bot, target, chest, item_id):
     collecting.cancel('pause after collection reply')
     await collecting
 """
-        run = (await scripts.run_script(source=source, args=[TARGET, REFILL_CHEST, DIRT]))["run_id"]
+        run = (await scripts.run_script(code=source, mode="worker", args=[TARGET, REFILL_CHEST, DIRT]))["run_id"]
         final = await self.script_result(scripts, run, "failed")
         self.assertEqual(final["error"], {
             "error_type": "CancelledError", "message": "pause after collection reply",
@@ -2397,7 +2397,7 @@ async def main(bot, targets, near, far):
         assert pending.transfer.steps[0].confirmed is None
         raise
 """
-        run = (await scripts.run_script(source=source, args=[[TARGET, SECOND_TARGET], near, far]))["run_id"]
+        run = (await scripts.run_script(code=source, mode="worker", args=[[TARGET, SECOND_TARGET], near, far]))["run_id"]
         await self.expect_batch_start(TARGET, timeout=7)
         await self.finish_batch_break(TARGET, runtime_id=101)
         await self.refill_click(position=near)
@@ -2426,10 +2426,10 @@ async def main(bot, targets, near, far):
             "source_slot": 2, "destination_slot": 4, "requested": 64, "confirmed": None,
             "request_id": request.client_request_id.raw_id, "verdict": None,
         }])
-        readback = (await scripts.run_script(source="""
+        readback = (await scripts.run_script(code="""
 async def main(bot, item_id):
     return [bot.player_id, bot.open_window, bot.inventory_count(item_id)]
-""", args=[DIRT]))["run_id"]
+""", mode="worker", args=[DIRT]))["run_id"]
         self.assertEqual((await self.script_result(scripts, readback, "succeeded"))["result"], [PLAYER, None, 65])
         self.assertEqual(bot.observed_block(SECOND_TARGET).runtime_id, ORE)
         self.assert_no_storage_followup()

@@ -353,7 +353,7 @@ class FollowExampleMCPTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.scripts.close)
 
     async def launch(self, **args):
-        started = await self.scripts.run_script(path="examples/follow_navigation.py", args=args)
+        started = await self.scripts.run_script(path="examples/follow_navigation.py", mode="worker", args=args)
         return started["run_id"]
 
     async def wait_for_output(self, run_id, expected):

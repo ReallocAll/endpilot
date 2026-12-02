@@ -57,7 +57,8 @@ footer. Native command output carries `successful` even when a translation is
 unavailable. Unsuccessful rendered output uses the red `§c` formatting prefix.
 Events without a native result flag have `successful=None`.
 
-MCP scripts can subscribe through the worker's Bot proxy. [Observe chat in a script](../getting-started/mcp.md#observe-chat-in-a-script)
+MCP scripts can subscribe through the actual Bot in native mode or through
+the worker's Bot proxy in worker mode. [Observe chat in a script](../getting-started/mcp.md#observe-chat-in-a-script)
 
 ## Match display text
 

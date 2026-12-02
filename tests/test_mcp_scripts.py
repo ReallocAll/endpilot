@@ -43,7 +43,8 @@ class MCPScriptTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.scripts.close)
 
     async def start(self, source=None, **kwargs):
-        return (await self.scripts.run_script(source=source, **kwargs))["run_id"]
+        kwargs.setdefault("mode", "worker")
+        return (await self.scripts.run_script(code=source, **kwargs))["run_id"]
 
     async def wait_for(self, run, predicate, *, timeout=7):
         async with asyncio.timeout(timeout):
@@ -3527,10 +3528,10 @@ class MCPScriptPlacementTests(test_placement._PlacementHarness):
 
         unsubscribe = self.packets.subscribe_sent(mark)
         self.addCleanup(unsubscribe)
-        run = (await scripts.run_script(source="""
+        run = (await scripts.run_script(code="""
 async def main(bot, support, runtime):
     return await bot.place_block(support, face=1, expected_runtime_id=runtime, timeout=4)
-""", args=[test_placement.SUPPORT, test_placement.PLACED_ID]))["run_id"]
+""", mode="worker", args=[test_placement.SUPPORT, test_placement.PLACED_ID]))["run_id"]
         async with asyncio.timeout(7):
             await submitted.wait()
             await self.deliver(self.block(test_placement.TARGET, test_placement.PLACED_ID), self.slot(3, net_id=22))
@@ -3554,7 +3555,7 @@ async def main(bot, support, runtime):
                 submitted.set()
 
         self.addCleanup(self.packets.subscribe_sent(mark))
-        run = (await scripts.run_script(source="""
+        run = (await scripts.run_script(code="""
 import asyncio
 
 async def main(bot, support, target, runtime):
@@ -3569,7 +3570,7 @@ async def main(bot, support, target, runtime):
         receipt = error.placement_progress
         return [str(error), receipt.reason, receipt.submitted, receipt.world_change.after.runtime_id,
                 receipt.inventory_change]
-""", args=[test_placement.SUPPORT, test_placement.TARGET, test_placement.PLACED_ID]))["run_id"]
+""", mode="worker", args=[test_placement.SUPPORT, test_placement.TARGET, test_placement.PLACED_ID]))["run_id"]
         async with asyncio.timeout(7):
             await submitted.wait()
             await self.deliver(self.block(test_placement.TARGET, test_placement.PLACED_ID))
@@ -3587,14 +3588,14 @@ class MCPScriptEntityPlacementTests(test_placement._EntityPlacementHarness):
         originals = registered.copy()
 
         async def start_subscription():
-            run = (await scripts.run_script(source="""
+            run = (await scripts.run_script(code="""
 import asyncio
 
 async def main(bot):
     bot.subscribe_entity_placement_completions(lambda event: None)
     print('subscribed', flush=True)
     await asyncio.Future()
-"""))["run_id"]
+""", mode="worker"))["run_id"]
             while True:
                 status = await scripts.observe_script(run)
                 self.assertEqual(status["state"], "running", status)

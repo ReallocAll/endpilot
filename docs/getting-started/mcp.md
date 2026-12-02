@@ -22,13 +22,28 @@ You can initialize the MCP connection and list tools before starting BDS.
 
 ## Script Bot API
 
-`run_script` exposes every public member of the connected `Bot`. Properties are
-read directly through the script proxy, synchronous methods behave like their
-SDK counterparts, asynchronous methods are awaitable, and `subscribe_*` methods
-return an unsubscribe callback. Native NBT tags and dataclass results are
-projected into serializable records at the process boundary. Private members,
-native connection handles, and arguments or results that cannot be serialized
-remain unavailable.
+`run_script(code=None, path=None, mode="asyncio", args=None)` starts an
+`async def main(bot, ...)` task. Provide exactly one of `code` or `path`; `path`
+must resolve to a file under the server's working directory. A list passes
+positional arguments and a mapping passes keyword arguments. The default
+`mode="asyncio"` is native: the script runs as a task on the Bot/MCP event loop
+with the actual `Bot`, so public members, private attributes, native handles and
+synchronous callbacks are directly available. Treat native code as trusted
+local code that can modify the server process.
+
+Explicit `mode="worker"` uses the spawn/Pipe worker, a `_BotProxy` and a JSON
+boundary for arguments and results. Private members, native connection handles,
+and non-serializable values are unavailable there. Native stop is cooperative;
+worker stop force-kills the process.
+
+Native scripts keep the MCP server's working directory and do not add the
+workspace or script directory to `sys.path`. Relative filesystem paths use the
+server CWD; use `Path(__file__).parent` for script-adjacent files. Worker scripts
+run with the server workspace as their working directory and add the workspace
+and script directory to `sys.path`, so sibling imports work there. Both modes
+capture stdout, stderr and logging output for `observe_script`, and the terminal
+result must be JSON-serializable. Native subscriptions use the actual Bot and
+are automatically unsubscribed when the run settles.
 
 ## Connect and disconnect a player
 
@@ -71,8 +86,9 @@ path. Use `account_skin_set` for a remembered Xbox account.
 
 ## Observe chat in a script
 
-With the player connected, pass this Python snippet as the `source` argument
-to `run_script`.
+With the player connected, pass this Python snippet as the `code` argument to
+`run_script`. The default native mode runs it on the Bot's event loop, so
+`subscribe_chat` uses the actual Bot.
 
 ```python
 import asyncio
@@ -97,7 +113,9 @@ returned `cursor` to the next observation to read just the new output. The defau
 30 seconds lets you wait at the current cursor until more output arrives,
 the script finishes or the wait expires. `lost` counts expired output
 chunks. Cancelling an observation leaves the script and other observers
-running. Use `stop_script` with the run ID to end a running script.
+running. Use `stop_script` with the run ID to end a running script. Both modes
+share this observation and stop lifecycle; stopping native code requests
+cooperative cancellation, while stopping a worker kills its process.
 
 To render translated chat, add a local Bedrock `.lang` file to the launch
 arguments, then pass `locale="zh_CN"` to `connect`. Repeat `--chat-language`

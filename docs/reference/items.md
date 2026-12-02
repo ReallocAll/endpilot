@@ -29,27 +29,32 @@ different limits, so check its transfer verdict when moving items.
 
 ## Read item snapshots in MCP scripts
 
-For `run_script`, the worker's Bot proxy exposes snapshots such as
-`bot.held_item.observed_item` and `bot.inventory_slots[slot]`. Each item
-keeps its numeric `item_id`, including negative IDs. Its `item_name`
-comes from the connection's item registry at projection time and is `None`
-when the registry or that entry is unavailable. Earlier snapshots retain
-their names when the registry changes.
+For `run_script`, `bot.held_item.observed_item` and
+`bot.inventory_slots[slot]` expose item snapshots. Native mode passes the SDK
+records, whose `user_data_buffer` is a Python `bytes` value. Worker mode
+projects them to records where each item keeps its numeric `item_id`,
+including negative IDs, and gains an `item_name` from the connection's item
+registry at projection time. `item_name` is `None` when the registry or that
+entry is unavailable, and earlier snapshots retain their names when the
+registry changes.
 
-For an item with a buffer, `user_data_buffer` and `user_data_hex` both expose
-the same lowercase hex string. The read-only `user_data_bytes` decodes it
-locally as Python `bytes`, so `b"\xff" in item.user_data_bytes` works. An observed
-empty buffer yields `""` or `b""`. An unobserved item has no snapshot.
-Script results are JSON. To return the bytes from a script, use
-`item.user_data_hex` or `item.user_data_bytes.hex()`.
+In worker mode, `user_data_buffer` and `user_data_hex` both expose the same
+lowercase hex string. The read-only `user_data_bytes` decodes it locally as
+Python `bytes`, so `b"\xff" in item.user_data_bytes` works. An observed empty
+buffer yields `""` or `b""`. An unobserved item has no snapshot.
+`observe_script` results are JSON in both modes. To return bytes from a
+script, encode them as hex: native code can use `item.user_data_buffer.hex()`,
+and worker code can use `item.user_data_hex` or
+`item.user_data_bytes.hex()`.
 
 The built-in JSON `place_block` tool continues to report its inventory
 change with `user_data_hex` on each observed stack.
 
-The worker supports `quick_move_window_slot`, `swap_window_slot_with_hotbar`,
+The script Bot supports `quick_move_window_slot`, `swap_window_slot_with_hotbar`,
 `distribute_cursor`, and `collect_to_cursor` as described in
 [Organize window slots](#organize-window-slots). Quick move, distribution,
-and collection expose `confirmed_count`, ordered `steps` and `stop_reason`.
+and collection expose `confirmed_count`, ordered `steps` and `stop_reason`;
+worker mode projects the returned verdicts.
 On interruption, read confirmed steps from the exception's
 `transfer_progress` when present. Hotbar swap returns the matching verdict
 with its request ID, or `None` for a no-op.
@@ -94,7 +99,8 @@ move items across multiple stacks. Check `confirmed_count` and
 
 ### Move ranges from MCP scripts
 
-In a script started with `run_script`, use the worker's Bot proxy.
+In a script started with `run_script`, call these methods on `bot`. Native
+mode passes the actual Bot; worker mode projects the result.
 
 ```python
 async def main(bot):
@@ -129,8 +135,8 @@ untouched. If the animal loses its chest, open a new window and wait for its
 full cargo contents before transferring again.
 
 These methods accept `timeout` and use the SDK's default matching with
-`match=None`. The proxy rejects Python predicate callbacks before sending
-a transfer.
+`match=None`. Native mode accepts Python predicate callbacks directly.
+Worker mode rejects them before sending a transfer.
 
 The returned snapshot includes `requested`, `steps`, `confirmed_count`, and
 `stop_reason`. Each ordered step reports its slots, requested quantity,
@@ -141,7 +147,8 @@ supplies progress on a timeout or local cancellation, the script can read
 the script cancels the call, the cancellation carries that result. An uncaught
 error reports the snapshot under
 `error.attributes.transfer_progress` in `observe_script`. Use `stop_script`
-to terminate the worker and drain its actions on the resident connection.
+to settle the run. Native stop is cooperative; worker stop force-kills the
+process.
 
 ## Transfer through dispensers, droppers, and powered hoppers
 
@@ -918,7 +925,8 @@ confirm the result. The verdict can omit item metadata.
 
 In a script started with `run_script`, use the same staging, choice, and
 selection calls, followed by `await bot.take_enchanting_item(14, destination_slot)`.
-The worker projects choices and enchantment groups as lists of snapshots.
+Worker mode projects choices and enchantment groups as lists of snapshots;
+native mode returns the SDK records.
 Use `bot.enchanting_slots[14]` for an observed input and
 `bot.enchanting_slots[15]` for observed lapis. Action replies expose
 `result.name` and `client_request_id.raw_id`. Read the slots again for
@@ -947,7 +955,8 @@ still applies its matching verdict. Armor trim recipes are available in the
 recipe catalog.
 
 Scripts started with `run_script` can look up the recipe, stage the inputs
-and call `apply_smithing` through the worker proxy. Read `reply.result.name`
+and call `apply_smithing` on `bot`. Native mode passes the actual Bot; worker
+mode projects the returned verdict. Read `reply.result.name`
 and `reply.client_request_id.raw_id` for the verdict, then
 `bot.inventory_slots[destination]` for the item observation.
 
@@ -990,8 +999,9 @@ remain. Use its verdict and subsequent inventory observations to confirm the
 result.
 
 Scripts started with `run_script` can use `preview_anvil` and `apply_anvil`
-as shown above. In the worker, the preview is an attribute snapshot or
-`None`. The apply reply exposes `result.name` and
+as shown above. Native mode returns the SDK `AnvilPreview`; worker mode
+returns an attribute snapshot or `None`. The apply reply exposes
+`result.name` and
 `client_request_id.raw_id`. Read `inventory_slots[destination_slot]` for
 the resulting item observation.
 

@@ -330,7 +330,8 @@ await asyncio.gather(follow, return_exceptions=True)
 
 [Start the MCP server and connect a player](testing.md#run-the-mcp-server).
 Use the checkout as the MCP server's working directory and call
-`run_script` with these arguments.
+`run_script` with these arguments. Omitting `mode` selects native execution on
+the Bot's event loop.
 
 ```json
 {
@@ -339,6 +340,10 @@ Use the checkout as the MCP server's working directory and call
 }
 ```
 
-To choose a named player, use `"args": {"player": "Runner"}`. Pass the
-returned `run_id` to `observe_script` to read output or `stop_script` to
-cancel. Use the same connection for subsequent actions.
+To choose a named player, use `"args": {"player": "Runner"}`. Native scripts
+resolve relative paths from the server's working directory but do not change
+the working directory or add the script directory to `sys.path`; use
+`Path(__file__).parent` for adjacent files. Pass `"mode": "worker"` when the
+script needs sibling imports. Pass the returned `run_id` to `observe_script`
+to read output or `stop_script` to cancel. Use the same connection for
+subsequent actions.
