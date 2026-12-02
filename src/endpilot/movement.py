@@ -3927,6 +3927,23 @@ class Movement:
         """Jump once while walking forward, then release forward input."""
         return await self._walk(ticks, forward=True, jump_first=True)
 
+    async def sprint_jump_forward(self, runup_ticks: int = 8, ticks: int = 24) -> int:
+        """Sprint forward for a run-up, jump, and keep carrying forward.
+
+        One input window keeps the sprint key and forward momentum across the
+        launch. Position the start so the takeoff frame lands where needed.
+        Return submitted moving frames, not a server-observed landing.
+        """
+        if not isinstance(runup_ticks, int) or isinstance(runup_ticks, bool) or runup_ticks < 0:
+            raise ValueError("runup_ticks must be a nonnegative integer")
+        if not isinstance(ticks, int) or isinstance(ticks, bool) or ticks <= runup_ticks:
+            raise ValueError("ticks must be an integer greater than runup_ticks")
+        await self.set_sprinting(True)
+        try:
+            return await self._walk(ticks, forward=True, jump_at=runup_ticks)
+        finally:
+            await self.set_sprinting(False)
+
     async def hop_forward(self, ticks: int = 32) -> int:
         """Keep walking forward and jump again whenever the predicted player lands.
 
@@ -4003,7 +4020,11 @@ class Movement:
 
     async def _walk(self, ticks: int, *, forward: bool = False,
                     backward: bool = False, strafe: int = 0,
-                    jump_first: bool = False, repeat_jump: bool = False) -> int:
+                    jump_first: bool = False, repeat_jump: bool = False,
+                    jump_at: int | None = None) -> int:
+        if jump_at is not None and (
+                not isinstance(jump_at, int) or isinstance(jump_at, bool) or not 0 <= jump_at < ticks):
+            raise ValueError("jump_at must be an integer frame inside ticks")
         async with self._action_lock:
             if self._closing:
                 raise ConnectionError("movement is closed")
@@ -4023,7 +4044,8 @@ class Movement:
                         break
                     await self._send_input(
                         forward, backward=backward, strafe=strafe,
-                        jump_pressed=(jump_first and frame == 0) or (
+                        jump_pressed=(jump_first and frame == 0)
+                        or (jump_at is not None and frame == jump_at) or (
                             repeat_jump and self._jump_floor_y is None
                             and not self._jump_was_pressed
                         ),

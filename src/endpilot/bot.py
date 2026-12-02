@@ -1849,6 +1849,12 @@ class Bot:
             raise RuntimeError("player has not joined")
         return await self._movement.jump_forward(ticks)
 
+    async def sprint_jump_forward(self, runup_ticks: int = 8, ticks: int = 24) -> int:
+        """Sprint for a run-up, jump, and keep carrying forward in one input window."""
+        if self._movement is None:
+            raise RuntimeError("player has not joined")
+        return await self._movement.sprint_jump_forward(runup_ticks, ticks)
+
     async def hop_forward(self, ticks: int = 32) -> int:
         """Repeat forward hops on level ground; return submitted moving frames."""
         if self._movement is None:
