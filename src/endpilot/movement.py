@@ -106,6 +106,10 @@ _SPRINT_RESET_TIMEOUT = 4 * TICK_PERIOD_NS / 1e9
 _ICE_RETENTION = 0.8918
 _ICE_ACCELERATION = 0.02249064
 _ICE_REST_SPEED = 0.001 * (1 - _ICE_RETENTION)
+# The final correction after a stop carries the last friction step (observed
+# 5-22 mm); a wider cap than _REST_SPEED settles that snap without accepting a
+# walking delta.
+_RELEASE_SETTLE_SPEED = 0.025
 # A due timer and its waiter can need several turns before the next client tick.
 _NAVIGATION_SEARCH_SLICE_NS = TICK_PERIOD_NS // 4
 _PARKOUR_FLIGHT_LIMIT = 14
@@ -1106,6 +1110,7 @@ class Movement:
         self._correction_count = 0
         self._last_correction_tick = -1
         self._unconfirmed_ground_release_tick: int | None = None
+        self._unpredicted_release_tick: int | None = None
         self._predicted_ground_release: tuple[int, int] | None = None
         self._flight_start_tick: int | None = None
         self._velocity = (0.0, 0.0, 0.0)
@@ -1677,12 +1682,57 @@ class Movement:
             self._predicted_ground_release = None
             if _ground_release_confirmed(grounding, release_tick):
                 self._unconfirmed_ground_release_tick = None
+                self._unpredicted_release_tick = None
+            elif (self._unpredicted_release_tick == release_tick and grounding[1]
+                    and grounding[0] >= release_tick):
+                # A release sent without a movement prediction is settled by any
+                # grounded receipt for a frame at or after it. The receipt's
+                # input origin is rebased to the corrected pose (the horizontal
+                # delta is that snap, not ongoing movement), and the frames that
+                # follow are neutral holds. A later correction, if any, is
+                # handled by the regular position invalidation.
+                self._unconfirmed_ground_release_tick = None
+                self._unpredicted_release_tick = None
             return
         predicted = self._predicted_ground_release
         if predicted is not None and predicted[1] == self._pose_generation and grounding[0] >= predicted[0]:
             self._predicted_ground_release = None
-            if not _ground_release_confirmed(grounding, predicted[0]):
+            if not _ground_release_confirmed(grounding, predicted[0]) and not (
+                    grounding[1]
+                    and abs(grounding[3][0]) < _RELEASE_SETTLE_SPEED
+                    and abs(grounding[3][2]) < _RELEASE_SETTLE_SPEED):
                 self._unconfirmed_ground_release_tick = predicted[0]
+
+    def _confirm_ground_release_from_grounding(self) -> bool:
+        """Clear a stalled release once the server grounds us at the held pose.
+
+        A release is normally confirmed by a correction that reports rest at or
+        after the release tick. The server stops correcting once the client's
+        prediction agrees, so a release sent without prediction can stay
+        pending forever: its neutral hold frames keep the server pose unchanged
+        and no confirming correction is produced. Holding the grounded pose the
+        server last acknowledged, after the release frame has been sent, proves
+        the stop took effect; a receipt at or after the release remains owned by
+        the normal observer, and a stale delta (for example gravity while
+        standing) must not veto the held-pose receipt.
+        """
+        release_tick = self._unconfirmed_ground_release_tick
+        if release_tick is None:
+            return True
+        grounding = self._server_grounding
+        if (grounding is None or not grounding[1] or grounding[2] != self.position
+                or self._pending_landing is not None or self._jump_floor_y is not None):
+            return False
+        if grounding[0] >= release_tick:
+            # The correction observer confirms these; surviving here means the
+            # receipt did not show rest and a later one may still arrive.
+            return False
+        if self._tick <= release_tick:
+            # The release frame itself may still be in flight.
+            return False
+        self._unconfirmed_ground_release_tick = None
+        self._unpredicted_release_tick = None
+        return True
 
     def _on_packet(self, raw, *, startup: bool = False):
         b = self.packets.protocol.binding
@@ -2761,6 +2811,7 @@ class Movement:
                     if (grounding is None or grounding[2] is not self.position
                             or not _ground_release_confirmed(grounding, tick)):
                         self._unconfirmed_ground_release_tick = tick
+                        self._unpredicted_release_tick = tick
             if (may_have_sent and generation == self._pose_generation and not self._changing_dimension
                     and self._teleport_pending == teleport_pending):
                 # A supplied transport can accept a packet and still be awaiting when interrupted.
@@ -5385,7 +5436,7 @@ class Movement:
                             and (not follow or instances[goal.entity_id] is not None))
 
                 while True:
-                    if self._unconfirmed_ground_release_tick is not None:
+                    if not self._confirm_ground_release_from_grounding():
                         return NavigationResult("unknown", 0, reason="input_release_unconfirmed")
                     start = self._foot_cell(self._input_position)
                     inherited_speed = not legacy and near_anchor is None and self._observed_sprint_speed_at is not None
@@ -7109,6 +7160,7 @@ class Movement:
                 # A neutral packet releases input, but unverified terrain can still carry momentum.
                 if self._unconfirmed_ground_release_tick is None:
                     self._unconfirmed_ground_release_tick = self._tick
+                    self._unpredicted_release_tick = self._tick
                 await self._send_input(False, hold_position=True)
 
             neutral = ((0.0, 0.0) if (use_ground_velocity and not passage_hold
@@ -7301,6 +7353,7 @@ class Movement:
                     elif checked_ground and horizontal_speed() >= (_ICE_REST_SPEED if release_ice_cruise else _REST_SPEED):
                         # An interrupted release leaves idle input in charge before coasting was settled.
                         self._unconfirmed_ground_release_tick = release_tick
+                        self._unpredicted_release_tick = release_tick
                 release_ice_cruise = False
 
         async def brake_sprint():
@@ -12488,6 +12541,7 @@ class Movement:
                     await asyncio.sleep(.05)
                 if pose_current():
                     self._unconfirmed_ground_release_tick = self._tick
+                    self._unpredicted_release_tick = self._tick
                     # The reserved frame could have delivered a raw jump press.
                     self._jump_was_pressed |= uncertain_jump
                     await self._send_input(False, hold_position=True)
