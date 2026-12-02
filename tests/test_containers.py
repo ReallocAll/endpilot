@@ -87,6 +87,44 @@ class ContainerTests(unittest.IsolatedAsyncioTestCase):
             inventory.close()
         self.assertEqual(callbacks, [])
 
+    async def test_open_matches_server_window_for_sequence_position(self):
+        codec = Protocol(2193)
+        b = codec.binding
+        response = SimpleNamespace(
+            container_id=6, type=SimpleNamespace(name="WORKBENCH"),
+            pos=b.BlockPos(x=1, y=100, z=0), entity_unique_id=-1,
+        )
+        raw = RawPacket(b.ContainerOpenPacket.ID, b"window")
+        protocol = SimpleNamespace(
+            number=codec.number, binding=b, encode=codec.encode,
+            decode=lambda packet: response if packet.body == b"window" else codec.decode(packet),
+        )
+
+        async def wait(packet_id, *, timeout, match):
+            # A list position must still match the server tuple.
+            self.assertTrue(match(raw))
+            return raw
+
+        stream = SimpleNamespace(
+            protocol=protocol,
+            subscribe_raw=lambda callback: lambda: None,
+            send=AsyncMock(), wait_for_packet=wait,
+        )
+        movement = SimpleNamespace(
+            wait_for_position_sync=AsyncMock(return_value=(0.5, 101.62, 0.5)),
+            input_position=(0.5, 101.62, 0.5),
+            look_at_and_wait=AsyncMock(),
+        )
+        inventory = Inventory(stream, 7)
+        containers = Containers(stream, movement, inventory)
+        blocks = SimpleNamespace(observed_block=lambda pos: BlockObservation(pos, 1234, 0, False))
+        try:
+            opened = await containers.open([1, 100, 0], blocks, face=4)
+            self.assertEqual(opened, ContainerWindow(6, "WORKBENCH", (1, 100, 0), -1))
+        finally:
+            containers.close()
+            inventory.close()
+
     async def test_server_initiated_close_acknowledges_only_active_window(self):
         codec = Protocol(2193)
         b = codec.binding
