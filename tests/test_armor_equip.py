@@ -34,6 +34,31 @@ def response_container(name, *slots):
 
 
 class ArmorEquipTests(unittest.IsolatedAsyncioTestCase):
+    def personal(self, inventory):
+        inventory._cursor_window = SimpleNamespace(container_type="INVENTORY")
+        return inventory
+
+    async def test_armor_actions_require_an_open_window(self):
+        codec = Protocol(2193)
+        b = codec.binding
+        stream = SimpleNamespace(
+            protocol=SimpleNamespace(binding=b, decode=lambda packet: codec.decode(packet)),
+            subscribe_raw=lambda cb: lambda: None,
+            send=AsyncMock(),
+        )
+        inventory = self.personal(Inventory(stream, 7))
+        inventory._cursor_window = None
+        try:
+            inventory._set_slot(2, item(b, 42, 1, 101))
+            inventory._armor_slots[0] = item(b, 43, 1, 102)
+            with self.assertRaisesRegex(RuntimeError, "open the personal inventory"):
+                await inventory.equip_armor(2, 0)
+            with self.assertRaisesRegex(RuntimeError, "open the personal inventory"):
+                await inventory.unequip_armor(0, 2)
+            stream.send.assert_not_awaited()
+        finally:
+            inventory.close()
+
     async def test_swap_tracks_matching_server_response_and_slots(self):
         codec = Protocol(2193)
         b = codec.binding
@@ -68,7 +93,7 @@ class ArmorEquipTests(unittest.IsolatedAsyncioTestCase):
             return raw
 
         stream.wait_for_packet = wait
-        inventory = Inventory(stream, 7)
+        inventory = self.personal(Inventory(stream, 7))
         feed_item_replies(inventory, timeout=4)
         try:
             inventory._set_slot(2, item(b, 42, 1, 101))
@@ -121,7 +146,7 @@ class ArmorEquipTests(unittest.IsolatedAsyncioTestCase):
             send=AsyncMock(),
             wait_for_packet=AsyncMock(return_value=raw),
         )
-        inventory = Inventory(stream, 7)
+        inventory = self.personal(Inventory(stream, 7))
         feed_item_replies(inventory)
         try:
             inventory._set_slot(2, item(b, 42, 1, 44))
@@ -161,7 +186,7 @@ class ArmorEquipTests(unittest.IsolatedAsyncioTestCase):
             send=AsyncMock(),
             wait_for_packet=AsyncMock(return_value=raw),
         )
-        inventory = Inventory(stream, 7)
+        inventory = self.personal(Inventory(stream, 7))
         feed_item_replies(inventory)
         try:
             inventory._set_slot(2, item(b, 42, 1, 44))
@@ -201,7 +226,7 @@ class ArmorEquipTests(unittest.IsolatedAsyncioTestCase):
             send=AsyncMock(),
             wait_for_packet=AsyncMock(return_value=raw),
         )
-        inventory = Inventory(stream, 7)
+        inventory = self.personal(Inventory(stream, 7))
         feed_item_replies(inventory)
         try:
             inventory._armor_slots[0] = item(b, 42, 1, 102)
@@ -264,7 +289,7 @@ class ArmorEquipTests(unittest.IsolatedAsyncioTestCase):
                     send=AsyncMock(),
                     wait_for_packet=AsyncMock(return_value=raw),
                 )
-                inventory = Inventory(stream, 7)
+                inventory = self.personal(Inventory(stream, 7))
                 bot = Bot("ArmorSwapReplay", protocol=2193)
                 bot._inventory = inventory
                 feed_item_replies(inventory)
@@ -317,7 +342,7 @@ class ArmorEquipTests(unittest.IsolatedAsyncioTestCase):
             or (lambda: callbacks.remove(cb)),
             send=AsyncMock(),
         )
-        inventory = Inventory(stream, 7)
+        inventory = self.personal(Inventory(stream, 7))
         try:
             callback = callbacks[0]
             callback(RawPacket(b.InventoryContentPacket.ID, b"content"))
@@ -353,6 +378,7 @@ class AutomaticArmorUnequipTests(unittest.IsolatedAsyncioTestCase):
         settings = self.b.NetworkSettingsPacket(compression_algorithm=self.b.PacketCompressionAlgorithm.NONE)
         self.packets = PacketConnection(self.wire, self.codec, settings)
         self.inventory = Inventory(self.packets, 7)
+        self.inventory._cursor_window = SimpleNamespace(container_type="INVENTORY")
         self.bot = Bot("ArmorUnequipReplay", protocol=2225)
         self.bot._inventory = self.inventory
         self.addAsyncCleanup(self.packets.close)
