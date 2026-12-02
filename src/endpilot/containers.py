@@ -1340,6 +1340,7 @@ class Containers:
         _observe_target: bool = False,
     ) -> ContainerWindow:
         """Return only after BDS sends ContainerOpenPacket for the clicked block."""
+        position = (int(position[0]), int(position[1]), int(position[2]))
         owns_window = _on_observed is not None
         # The server's open packet has no request ID, so an owned open needs an exclusive click.
         if self._owned_block_opening or (owns_window and self._block_open_requests):
