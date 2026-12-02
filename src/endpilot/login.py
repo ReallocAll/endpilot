@@ -161,8 +161,13 @@ def _validate_join(protocol: Protocol | None, chunk_radius: int, locale: str, ti
     asyncio.timeout(timeout)
 
 
+# Beta APIs (gametest) alone preserves vanilla recipe tags on BDS 1.26.65
+# and 1.26.66; both announce protocol 2225 and item_tag ingredients that the
+# bundled v2225 tag table resolves.
+_VANILLA_RECIPE_TAG_VERSIONS = frozenset(("1.26.65", "1.26.66"))
+
+
 def _experiments_allow_vanilla_recipe_tags(experiments) -> bool:
-    # Beta APIs (gametest) alone preserves vanilla recipe tags on BDS 1.26.66.
     return all(not toggle.enabled or toggle.name == "gametest" for toggle in experiments.toggles)
 
 
@@ -790,7 +795,7 @@ class JoinSession:
                 self.dimension_id = int(game.settings.spawn_settings.dimension)
                 self.block_network_ids_are_hashes = bool(game.block_network_ids_are_hashes)
                 self.vanilla_recipe_tags = (
-                    protocol.number == 2225 and self.reported_server_version == "1.26.66"
+                    protocol.number == 2225 and self.reported_server_version in _VANILLA_RECIPE_TAG_VERSIONS
                     and packs.plain_pack_info and stack_allows_vanilla_recipe_tags
                     and not packs.index.builtin_packs
                     and _experiments_allow_vanilla_recipe_tags(game.settings.experiments)
