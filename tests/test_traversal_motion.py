@@ -12,11 +12,13 @@ import test_traversal_plans as scenes
 class TraversalMotionTests(IsolatedAsyncioTestCase):
     AIR = test_navigation.BlockApproachTests.AIR
     STONE = test_navigation.BlockApproachTests.STONE
+    TARGET = test_navigation.BlockApproachTests.TARGET
     asyncSetUp = test_navigation.BlockApproachTests.asyncSetUp
     asyncTearDown = test_navigation.BlockApproachTests.asyncTearDown
     set_block = test_navigation.BlockApproachTests.set_block
     set_position = test_navigation.BlockApproachTests.set_position
     correct_position = test_navigation.BlockApproachTests.correct_position
+    prepare_terrain = test_navigation.BlockApproachTests.prepare_terrain
     corridor = scenes.TraversalPlanTests.corridor
     bridge = scenes.TraversalPlanTests.bridge
     RULES = scenes.TraversalPlanTests.RULES
@@ -194,6 +196,98 @@ class TraversalMotionTests(IsolatedAsyncioTestCase):
         self.assertGreater(self.stream.sent[-1].client_tick, accepted.client_tick)
         self.assertFalse(self.movement._action_lock.locked())
         self.assertIsNotNone(self.movement._unconfirmed_ground_release_tick)
+
+    async def test_stale_grounding_at_the_held_pose_confirms_a_stalled_release(self):
+        self.prepare_terrain()
+        movement = self.movement
+        position = movement.position
+        self.assertIsNotNone(position)
+        movement._unconfirmed_ground_release_tick = 5
+        # A stale correction delta (gravity while standing) must not veto the
+        # held-pose receipt; the release frame has been sent (tick advanced).
+        movement._velocity = (0.0013, -0.0784, 0.0058)
+        movement._server_grounding = (3, True, position, movement._velocity)
+        movement._tick = 6
+        result = await self.bot.navigate(FootGoal((3, 100, 0)), rules=self.RULES)
+        self.assertEqual(result.status, "reached")
+        self.assertIsNone(movement._unconfirmed_ground_release_tick)
+
+    async def test_airborne_grounding_does_not_confirm_a_stalled_release(self):
+        self.prepare_terrain()
+        movement = self.movement
+        movement._unconfirmed_ground_release_tick = 5
+        movement._velocity = (0.0, 0.0, 0.0)
+        movement._server_grounding = (10, False, movement.position, (0.0, 0.0, 0.0))
+        movement._tick = 6
+        result = await self.bot.navigate(FootGoal((3, 100, 0)), rules=self.RULES)
+        self.assertEqual(result.status, "unknown")
+        self.assertEqual(result.reason, "input_release_unconfirmed")
+        self.assertEqual(movement._unconfirmed_ground_release_tick, 5)
+
+    async def test_release_frame_in_flight_does_not_confirm_a_stale_grounding(self):
+        self.prepare_terrain()
+        movement = self.movement
+        movement._unconfirmed_ground_release_tick = 5
+        movement._velocity = (0.0, 0.0, 0.0)
+        movement._server_grounding = (3, True, movement.position, (0.0, 0.0, 0.0))
+        movement._tick = 5
+        result = await self.bot.navigate(FootGoal((3, 100, 0)), rules=self.RULES)
+        self.assertEqual(result.status, "unknown")
+        self.assertEqual(result.reason, "input_release_unconfirmed")
+        self.assertEqual(movement._unconfirmed_ground_release_tick, 5)
+
+    async def test_moving_receipt_at_the_release_tick_keeps_a_stalled_release(self):
+        self.prepare_terrain()
+        movement = self.movement
+        movement._unconfirmed_ground_release_tick = 5
+        movement._server_grounding = (5, True, movement.position, (0.2, -0.0784, 0.0))
+        movement._tick = 6
+        result = await self.bot.navigate(FootGoal((3, 100, 0)), rules=self.RULES)
+        self.assertEqual(result.status, "unknown")
+        self.assertEqual(result.reason, "input_release_unconfirmed")
+        self.assertEqual(movement._unconfirmed_ground_release_tick, 5)
+
+    async def test_grounding_elsewhere_does_not_confirm_a_stalled_release(self):
+        self.prepare_terrain()
+        movement = self.movement
+        position = movement.position
+        movement._unconfirmed_ground_release_tick = 5
+        movement._velocity = (0.0, 0.0, 0.0)
+        movement._server_grounding = (3, True, (position[0] + 1.0, position[1], position[2]),
+                                      (0.0, 0.0, 0.0))
+        movement._tick = 6
+        result = await self.bot.navigate(FootGoal((3, 100, 0)), rules=self.RULES)
+        self.assertEqual(result.status, "unknown")
+        self.assertEqual(result.reason, "input_release_unconfirmed")
+        self.assertEqual(movement._unconfirmed_ground_release_tick, 5)
+
+    async def test_grounded_receipt_after_an_unpredicted_release_settles_it(self):
+        self.prepare_terrain()
+        movement = self.movement
+        movement._unconfirmed_ground_release_tick = 5
+        movement._unpredicted_release_tick = 5
+        # The residual delta is the snap onto the corrected pose, not motion.
+        movement._server_grounding = (6, True, movement.position, (0.02, -0.0784, 0.0))
+        movement._observe_ground_release(movement._server_grounding)
+        self.assertIsNone(movement._unconfirmed_ground_release_tick)
+        self.assertIsNone(movement._unpredicted_release_tick)
+
+    async def test_settle_snap_confirms_a_predicted_release(self):
+        self.prepare_terrain()
+        movement = self.movement
+        movement._predicted_ground_release = (5, movement._pose_generation)
+        # The final friction step (here 5 mm) is a snap, not ongoing motion.
+        movement._server_grounding = (6, True, movement.position, (0.005, -0.0784, 0.0))
+        movement._observe_ground_release(movement._server_grounding)
+        self.assertIsNone(movement._unconfirmed_ground_release_tick)
+
+    async def test_moving_receipt_keeps_a_predicted_release_pending(self):
+        self.prepare_terrain()
+        movement = self.movement
+        movement._predicted_ground_release = (5, movement._pose_generation)
+        movement._server_grounding = (6, True, movement.position, (0.1, -0.0784, 0.0))
+        movement._observe_ground_release(movement._server_grounding)
+        self.assertEqual(movement._unconfirmed_ground_release_tick, 5)
 
     async def test_support_removed_after_adoption_stops_the_walk(self):
         self.bridge()
