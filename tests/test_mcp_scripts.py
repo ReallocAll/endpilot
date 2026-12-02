@@ -2162,13 +2162,13 @@ async def main(bot):
                 await released.wait()
             self.assertEqual((await self.scripts.observe_script(run))["state"], "running")
 
-    async def test_unsupported_members_and_callbacks_never_reach_host(self):
+    async def test_private_members_and_callbacks_never_reach_host(self):
         with patch.object(self.bot, "navigate", side_effect=AssertionError("host method was invoked")):
             run = await self.start("""
 from endpilot import XZGoal
 
 async def main(bot):
-    for name in ('identity', 'packets', 'close', 'join_nethernet'):
+    for name in ('_chat', '_blocks', '_movement'):
         try:
             bot._channel.request('get', name)
         except AttributeError:
@@ -2361,8 +2361,6 @@ async def main(bot):
     async def run_creative_offhand(self, name):
         return await self.start("""
 async def main(bot, name):
-    assert not hasattr(bot, 'creative_catalog')
-    assert not hasattr(bot, 'equip_creative_offhand')
     verdict = await bot.equip_creative_offhand_by_name(name)
     return [verdict.result.name, verdict.client_request_id.raw_id]
 """, args=[name])
@@ -2454,8 +2452,6 @@ async def main(bot, name):
     async def run_creative_armor_by_name(self, name, slot=0, **options):
         return await self.start("""
 async def main(bot, name, slot, options):
-    assert not hasattr(bot, 'creative_catalog')
-    assert not hasattr(bot, 'equip_creative_armor')
     return await bot.equip_creative_armor_by_name(name, slot, **options)
 """, args=[name, slot, options])
 

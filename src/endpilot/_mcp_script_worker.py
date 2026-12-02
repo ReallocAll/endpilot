@@ -18,7 +18,8 @@ from uuid import UUID
 
 from ._mcp_scripts import (
     _COLLECTION_STORAGE_CALLS, _CURSOR_TRANSFERS, _ERROR_FIELDS, _ERROR_PROGRESS, _FILTER_PARAMETERS,
-    _INPUT_RECORDS, _MAX_FRAME, _MAX_OUTGOING_FRAMES, _RANGE_TRANSFERS, _SLOT_MAPS, _WINDOW_TRANSFERS, _read, _tuples,
+    _INPUT_RECORDS, _MAX_FRAME, _MAX_OUTGOING_FRAMES, _RANGE_TRANSFERS, _SLOT_MAPS, _WINDOW_TRANSFERS, _member_kind,
+    _read, _tuples,
 )
 from .blocks import Blocks, MiningAborted
 from .bot import Bot
@@ -338,14 +339,13 @@ class _Channel:
 
 
 class _BotProxy:
-    __slots__ = ("_channel", "_members")
+    __slots__ = ("_channel",)
 
-    def __init__(self, channel, members):
+    def __init__(self, channel):
         self._channel = channel
-        self._members = members
 
     def __getattr__(self, name):
-        kind = self._members.get(name)
+        kind = _member_kind(Bot, name)
         if kind == "property":
             return self._channel.request("get", name)
         if kind == "sync":
@@ -359,7 +359,7 @@ class _BotProxy:
             return call
         if kind == "subscribe":
             return lambda *args, **kwargs: self._channel.subscribe(name, args, kwargs)
-        raise AttributeError(f"Bot.{name} is unavailable in MCP scripts")
+        raise AttributeError(f"Bot has no public member {name!r}")
 
 
 class _OutputStream(TextIOBase):
@@ -411,7 +411,7 @@ async def _drain_tasks():
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def _run(channel, source, filename, args, members):
+async def _run(channel, source, filename, args):
     cleanups = []
 
     def defer_cleanup(callback):
@@ -424,7 +424,7 @@ async def _run(channel, source, filename, args, members):
 
     namespace = {"__name__": "__endpilot_script__", "__file__": filename,
                  "defer_cleanup": defer_cleanup, "subscribe": subscribe}
-    bot = _BotProxy(channel, members)
+    bot = _BotProxy(channel)
     failure = None
     result = None
     try:
@@ -455,7 +455,7 @@ async def _run(channel, source, filename, args, members):
     return result
 
 
-async def _worker(conn, source, filename, args, workspace, members):
+async def _worker(conn, source, filename, args, workspace):
     channel = _Channel(conn)
     _capture_output(channel)
     try:
@@ -463,15 +463,15 @@ async def _worker(conn, source, filename, args, workspace, members):
         sys.path.insert(0, os.getcwd())
         if not filename.startswith("<"):
             sys.path.insert(0, str(Path(filename).parent))
-        result = await _run(channel, source, filename, args, members)
+        result = await _run(channel, source, filename, args)
         channel.send({"op": "result", "value": result}, default=_result)
     except BaseException as error:
         channel.send({"op": "error", "error": _reported_error(error)}, default=_result)
 
 
-def worker_main(conn, source, filename, args, workspace, members):
+def worker_main(conn, source, filename, args, workspace):
     with conn:
         try:
-            asyncio.run(_worker(conn, source, filename, args, workspace, members))
+            asyncio.run(_worker(conn, source, filename, args, workspace))
         except (BrokenPipeError, EOFError):
             pass

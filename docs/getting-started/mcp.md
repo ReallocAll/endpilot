@@ -20,6 +20,16 @@ python -m endpilot.mcp_server
 
 You can initialize the MCP connection and list tools before starting BDS.
 
+## Script Bot API
+
+`run_script` exposes every public member of the connected `Bot`. Properties are
+read directly through the script proxy, synchronous methods behave like their
+SDK counterparts, asynchronous methods are awaitable, and `subscribe_*` methods
+return an unsubscribe callback. Native NBT tags and dataclass results are
+projected into serializable records at the process boundary. Private members,
+native connection handles, and arguments or results that cannot be serialized
+remain unavailable.
+
 ## Connect and disconnect a player
 
 1. For a local BDS with `online-mode=false` and a RakNet listener, call

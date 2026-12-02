@@ -4,7 +4,7 @@ import asyncio
 from collections import deque
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import astuple, fields, replace
+from dataclasses import astuple, fields, is_dataclass, replace
 from enum import Enum
 from fractions import Fraction
 from functools import partial
@@ -18,6 +18,8 @@ import re
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NotRequired, TypedDict
 from uuid import UUID, uuid4
+
+from bedrock_protocol import nbt
 
 from . import navigation
 from .beds import SleepRejected
@@ -70,82 +72,36 @@ _CURSOR_TRANSFERS = (
 )
 _WINDOW_TRANSFERS = ("quick_move_window_slot", "distribute_cursor", "collect_to_cursor")
 _COLLECTION_STORAGE_CALLS = frozenset({"collect_targets", "collect_by_count", "collect_vein_by_count"})
+_SPECIAL_MEMBERS = dict.fromkeys(("equip_creative_armor_by_name", "equip_creative_offhand_by_name"), "async")
 
-# The bridge owns this allowlist independently of the worker. Requests and
-# results carry data only, including the decisions for script-side filters.
-_MEMBERS = {
-    name: kind
-    for kind, names in {
-        "property": """
-            active_dimension_change is_changing_dimension session_end boss_bars world_time weather world_rules
-            world_difficulty world_hardcore world_spawn player_id spawn_chunk_radius
-            requested_chunk_radius accepted_chunk_radius published_chunk_bounds position position_observation
-            movement_state manual_move_vector movement_prediction_enabled
-            rotation is_swimming dimension_bounds is_sleeping sleeping_bed player_respawn_point
-            held_item inventory_slots armor_slots offhand_item last_cursor_observation open_window container_slots
-            crafting_slots enchant_options enchanting_slots
-            furnace_progress brewing_progress mining_target health hunger experience_level vitals abilities
-            status_effects is_dead observed_entities observed_drops vehicle vehicle_links commands_enabled trade_offers
-        """,
-        "sync": """
-            get_tick get_control_state get_pending_form plan_navigation observed_block observed_block_state block_light sky_light observed_biome
-            find_blocks find_block find_block_vein raycast_block raycast_player_view raycast_entity_view raycast_block_towards
-            can_see_block column_coverage observed_bed inventory_count mining_face best_harvest_tool estimate_mining_ticks
-            observed_player_equipment observed_entity_geometry observed_navigation_target
-            entity_at_cursor nearest_player nearest_entity switch_follow_target
-            complete_command_name complete_command recipes_all recipes_for get_recipe plan_recipe_delta preview_anvil
-            capture_simulation_state
-        """,
-        "async": """
-            wait_ticks wait_for_prediction_steps wait_for_dimension_change wait_for_world_time_update wait_for_weather_update
-            wait_for_world_rules_update wait_for_sound wait_for_particle wait_for_block_event
-            request_chunk_radius wait_for_chunk_radius_update
-            set_movement_prediction_enabled set_gliding set_crawling set_control_state clear_control_states
-            set_move_vector move_to wait_for_position_sync set_rotation
-            set_rotation_and_wait look_at look_at_and_wait
-            walk_forward walk_backward strafe_left strafe_right walk_forward_left walk_forward_right
-            walk_backward_left walk_backward_right set_sneaking set_sprinting set_flying fly_to set_swimming
-            jump jump_forward jump_backward jump_left jump_right jump_forward_left jump_forward_right
-            jump_backward_left jump_backward_right hop_forward hop_backward hop_left hop_right
-            hop_forward_left hop_forward_right hop_backward_left hop_backward_right stop_moving
-            follow_entity navigate approach_block wait_for_block_update wait_for_column_coverage
-            wait_for_terrain_coverage request_sub_chunk sleep stop_sleeping wake
-            wait_for_inventory_item_count select_hotbar wait_for_held_item_change move_inventory_item
-            swap_inventory_items swap_cursor_with_inventory swap_cursor_with_container click_window_slot drop_cursor_item
-            swap_window_slot_with_hotbar
-            equip_armor unequip_armor equip_offhand unequip_offhand
-            equip_creative_offhand_by_name equip_creative_armor_by_name
-            drop_inventory_item drop_selected_item use_item consume release_using_item
-            wait_for_container_slots wait_for_furnace_progress wait_for_brewing_progress take_from_container
-            put_into_container swap_container_items open_inventory_screen refresh_personal_inventory close_container open_container
-            open_entity_container craft_recipe_auto open_trade trade_many
-            stage_crafting_ingredient return_crafting_ingredient craft_recipe_grid craft_recipe_grid_to_cursor
-            apply_anvil wait_for_enchant_options wait_for_enchant_choices stage_enchanting_item enchant take_enchanting_item
-            apply_smithing
-            use_item_on place_block place_against place_entity place_oak_boat
-            start_mining continue_mining stop_mining finish_mining
-            mine_block collect_block collect_targets collect_by_count collect_vein_by_count equip_harvest_tool
-            answer_form close_form send_chat send_whisper wait_for_chat wait_for_message send_command
-            execute_command_output
-            wait_for_health_update wait_for_vitals_update wait_for_abilities wait_for_status_effects_update
-            wait_for_hunger_update respawn wait_for_death wait_for_respawn submit_respawn attack_entity
-            swing animate missed_swing emote interact_entity interact_entity_at mount dismount set_boat_input
-            set_horse_input collect_drop
-            wait_for_item_drop wait_for_item_pickup wait_for_entity_spawn wait_for_entity_removal
-            wait_for_entity_movement
-        """,
-        "subscribe": """
-            subscribe_ticks subscribe_prediction_steps subscribe_movement_inputs subscribe_predicted_landings subscribe_chat subscribe_sound
-            subscribe_particle subscribe_block_events
-            subscribe_column_coverage subscribe_block_changes subscribe_inventory_changes
-            subscribe_container_slot_changes subscribe_furnace_progress subscribe_spawns
-            subscribe_entity_lifecycle subscribe_entity_movement subscribe_entity_health_events subscribe_vehicle_links
-            subscribe_entity_placement_completions
-            subscribe_player_list_updates subscribe_session_end
-        """,
-    }.items()
-    for name in names.split()
-} | dict.fromkeys((*_RANGE_TRANSFERS, *_CURSOR_TRANSFERS, *_WINDOW_TRANSFERS), "async")
+# All public Bot members are exposed to scripts. The worker and host inspect
+# the Bot class for the member kind, so no hard-coded capability list is needed.
+def _member_kind(owner, name):
+    if not isinstance(name, str) or name.startswith("_"):
+        return None
+    if name in _SPECIAL_MEMBERS:
+        return _SPECIAL_MEMBERS[name]
+    if name in _RANGE_TRANSFERS:
+        return "async"
+    try:
+        owner_type = owner if isinstance(owner, type) else type(owner)
+        descriptor = inspect.getattr_static(owner_type, name)
+    except AttributeError:
+        return None
+    if isinstance(descriptor, property):
+        return "property"
+    try:
+        member = getattr(owner, name)
+    except AttributeError:
+        return None
+    if not callable(member):
+        return "property"
+    if inspect.iscoroutinefunction(member) or inspect.isasyncgenfunction(member):
+        return "async"
+    if name.startswith("subscribe_"):
+        return "subscribe"
+    return "sync"
+
 
 _RECORDS = {
     "anvil": "AnvilPreview",
@@ -316,6 +272,18 @@ def _feedback_fields(event, registry):
     return {name: _project(value, registry) for name, value in values.items()}
 
 
+def _project_nbt(value):
+    if isinstance(value, nbt.CompoundTag):
+        return {str(key): _project_nbt(item) for key, item in value.items()}
+    if isinstance(value, nbt.ListTag):
+        return [_project_nbt(item) for item in value]
+    if isinstance(value, (nbt.ByteArrayTag, nbt.IntArrayTag)):
+        return list(value)
+    if isinstance(value, nbt.Tag):
+        return getattr(value, "value", str(value))
+    return repr(value)
+
+
 def _project(value, registry=None):
     """Project owned gameplay data without exposing SDK or native objects."""
     if isinstance(value, Enum):
@@ -326,6 +294,8 @@ def _project(value, registry=None):
         return value.hex()
     if type(value) is Fraction:
         return _record({"numerator": value.numerator, "denominator": value.denominator})
+    if isinstance(value, nbt.Tag):
+        return _project_nbt(value)
     if type(value) in (tuple, list, frozenset):
         return [_project(item, registry) for item in value]
     if type(value) in (dict, MappingProxyType) and all(type(key) in (str, int) for key in value):
@@ -355,7 +325,14 @@ def _project(value, registry=None):
         elif isinstance(value, (SoundEvent, ParticleEvent, BlockEvent)):
             output.update(_feedback_fields(value, registry))
         return _record(output, item_buffer=item_buffer)
-    raise TypeError(f"{kind.__name__} is unavailable through the MCP script Bot")
+    if is_dataclass(value) and not isinstance(value, type):
+        output = {
+            field.name: _project(getattr(value, field.name), registry)
+            for field in fields(value)
+            if not field.name.startswith("_") and field.name != "packet"
+        }
+        return _record(output)
+    raise TypeError(f"{kind.__name__} cannot cross the MCP script Bot connection")
 
 
 def _snapshot(name, value, registry):
@@ -814,7 +791,7 @@ class _Run:
                 raise TypeError("expected a list of filter decisions")
             return self._filter_page(token, scan, decisions, request_id)
 
-        kind = _MEMBERS.get(name)
+        kind = _member_kind(self.bot, name)
         if not ((op == "get" and kind == "property") or (op == "call" and kind in {"sync", "async"})
                 or (op == "subscribe" and kind == "subscribe") or (op == "filter_start" and name in _FILTER_PARAMETERS)):
             raise AttributeError(f"{name!r} is unavailable through the MCP script Bot")
@@ -885,7 +862,7 @@ class _Run:
 
         spawn = multiprocessing.get_context("spawn")
         pipe, child = spawn.Pipe()
-        process = spawn.Process(target=worker_main, args=(child, source, filename, args, str(workspace), _MEMBERS),
+        process = spawn.Process(target=worker_main, args=(child, source, filename, args, str(workspace)),
                                 name=f"endpilot-mcp-script-{self.id}")
         try:
             process.start()
@@ -1010,10 +987,10 @@ class MCPScripts:
 
         Provide source or a Python path under the server's working directory.
         A list passes positional arguments and a mapping passes keyword arguments.
-        The Bot proxy copies gameplay data. Subscriptions deliver queued notifications
-        to worker callbacks. Block searches and nearest-entity queries can also
-        run synchronous filters in the worker. Connection control, credentials and raw
-        handles are unavailable through the proxy.
+        The Bot proxy exposes every public Bot member. Subscriptions deliver queued
+        notifications to worker callbacks. Block searches and nearest-entity queries
+        can also run synchronous filters in the worker. Private members, credentials,
+        native handles and values that cannot be serialized are unavailable.
         """
         if (source is None) == (path is None):
             raise ValueError("provide exactly one of source or path")
