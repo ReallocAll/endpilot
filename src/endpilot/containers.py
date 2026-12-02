@@ -1473,6 +1473,11 @@ class Containers:
             # Use the origin of the latest input, including any correction
             # received while registering the window waiter.
             guard_click = observe_target or _on_observed is not None or _before_click is not None
+            if click_pos is None:
+                dx, dy, dz = FACE_OFFSETS.get(face, (0, 0, 0))
+                click_pos = (0.5 + dx * 0.5, 0.5 + dy * 0.5, 0.5 + dz * 0.5)
+            await self.movement.look_at_and_wait((position[0] + click_pos[0], position[1] + click_pos[1],
+                                                   position[2] + click_pos[2]))
             await self.click_block(position, blocks, face=face, click_pos=click_pos,
                                    _before_send=before_click if guard_click else None)
             if _on_observed is None:
