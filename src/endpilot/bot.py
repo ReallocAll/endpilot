@@ -176,7 +176,9 @@ class Bot:
                  builtin_handlers: Mapping[
                      str, bool | None | ScoreboardFactory | BossBarsFactory | TitlesFactory | WorldFeedbackFactory
                      | IncomingChatFactory | FishingFactory | RecipeCatalogFactory,
-                 ] | None = None):
+                 ] | None = None,
+                 offline_uuid: str | UUID | None = None,
+                 offline_self_signed_id: str | UUID | None = None):
         """Create a bot with an optional classic skin for each login.
 
         Pass protocol=None to use the target's protocol advertisement at each join.
@@ -196,6 +198,8 @@ class Bot:
         handler for that session. Each name can be configured through one argument,
         including the existing display_handlers and scoreboard_factory arguments.
         Set inventory_enabled=False to join without personal inventory or item transactions.
+        Supply offline_uuid and offline_self_signed_id together to keep an offline
+        player UUID and self-signed device ID stable; the private key stays fresh.
         """
         if skin is not None and not isinstance(skin, Skin):
             raise TypeError("skin must be a Skin")
@@ -244,7 +248,9 @@ class Bot:
         recipe_catalog = options.get("recipe_catalog", load_builtin_handlers)
         self._skin = skin
         self._chat_languages = dict(chat_languages or {})
-        self._offline_identity = OfflineIdentity(name)
+        self._offline_identity = OfflineIdentity(
+            name, player_uuid=offline_uuid, self_signed_id=offline_self_signed_id,
+        )
         self._auto_protocol = protocol is None
         self.protocol = Protocol(DEFAULT_PROTOCOL if protocol is None else protocol)
         self._auto_respawn = auto_respawn

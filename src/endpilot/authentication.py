@@ -83,11 +83,14 @@ def _sign(claims: dict, key: ec.EllipticCurvePrivateKey) -> str:
 
 
 class _ClientIdentity:
-    def __init__(self, name: str, player_uuid: uuid.UUID, key: ec.EllipticCurvePrivateKey):
+    def __init__(
+        self, name: str, player_uuid: uuid.UUID, key: ec.EllipticCurvePrivateKey,
+        *, self_signed_id: uuid.UUID | None = None,
+    ):
         self.name = name
         self.uuid = player_uuid
         self.key = key
-        self.self_signed_id = uuid.uuid4()
+        self.self_signed_id = uuid.uuid4() if self_signed_id is None else self_signed_id
         self.random_id = secrets.randbits(63)
         self._skin: Skin | None = None
 
@@ -144,11 +147,43 @@ def _validate_locale(locale: str) -> None:
         raise ValueError("locale must be a Bedrock language code such as en_US")
 
 
-class OfflineIdentity(_ClientIdentity):
-    """One self-signed name and key shared by the transport and Bedrock login."""
+def _offline_uuid(value: object, label: str) -> uuid.UUID:
+    if isinstance(value, uuid.UUID):
+        player_uuid = value
+    elif isinstance(value, str):
+        try:
+            player_uuid = uuid.UUID(value)
+        except ValueError:
+            raise ValueError(f"{label} must be a nonzero UUID") from None
+    else:
+        raise TypeError(f"{label} must be a UUID or UUID string")
+    if player_uuid.int == 0:
+        raise ValueError(f"{label} must be a nonzero UUID")
+    return player_uuid
 
-    def __init__(self, name: str):
-        super().__init__(name, uuid.uuid4(), ec.generate_private_key(ec.SECP384R1()))
+
+class OfflineIdentity(_ClientIdentity):
+    """One self-signed name and key shared by the transport and Bedrock login.
+
+    Supply both UUIDs to keep client identity declarations stable. The session
+    private key and ClientRandomId are always generated fresh.
+    """
+
+    def __init__(
+        self, name: str, *, player_uuid: uuid.UUID | str | None = None,
+        self_signed_id: uuid.UUID | str | None = None,
+    ):
+        if (player_uuid is None) != (self_signed_id is None):
+            raise ValueError("player_uuid and self_signed_id must be supplied together")
+        if player_uuid is None:
+            player_uuid = uuid.uuid4()
+            self_signed_id = uuid.uuid4()
+        else:
+            player_uuid = _offline_uuid(player_uuid, "player_uuid")
+            self_signed_id = _offline_uuid(self_signed_id, "self_signed_id")
+        super().__init__(
+            name, player_uuid, ec.generate_private_key(ec.SECP384R1()), self_signed_id=self_signed_id,
+        )
 
     def login_request(
         self, address: str, *, protocol: int = 2193, chunk_radius: int = 8, locale: str = DEFAULT_LOCALE,

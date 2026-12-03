@@ -34,6 +34,21 @@ Use `join_nethernet` for online NetherNet signaling that needs login
 credentials. The `credential_provider` runs before the game handshake
 deadline at this entry point as well.
 
+## Keep an offline identity stable
+
+`Bot("Knight", offline_uuid=..., offline_self_signed_id=...)` keeps the
+self-signed player UUID and device ID stable for offline logins. Supply both
+values as canonical nonzero UUIDs (or UUID objects), or omit both for fresh
+random values. Supplying exactly one raises `ValueError`; zero UUIDs are
+rejected. The same pair is available through
+`endpilot.authentication.OfflineIdentity(name, *, player_uuid=None, self_signed_id=None)`.
+Each identity still receives a fresh P-384 private key,
+and each Bot receives a random `ClientRandomId`; neither value is persisted or
+derived from the player name. A configured online credential provider overrides
+the offline identity at join. These UUIDs are client identity declarations, not
+credentials or secrets, and must not be used as authentication for an offline
+server.
+
 ## Select a protocol for one server
 
 `Bot()` uses protocol 2225. Pass an integer to select a fixed protocol, or pass

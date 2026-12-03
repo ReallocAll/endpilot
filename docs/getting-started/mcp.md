@@ -67,6 +67,15 @@ to select another protocol supported by the installed codec. Gameplay support
 depends on the protocol. Xbox login requires 2225.
 [Protocol selection](../reference/session.md#select-a-protocol-for-one-server)
 
+For a stable offline identity, pass both `offline_uuid` and
+`offline_self_signed_id` as canonical nonzero UUID strings. Pass both or
+neither; both are rejected with `xuid`. `reconnect` reuses the exact pair.
+`switch_account(name=...)` preserves it only for the same offline name; a
+changed name or an Xbox switch clears it. EndPilot still generates a fresh
+private key and random client ID for each connection. These IDs are client
+declarations, not credentials or secrets, so do not use them for
+authentication.
+
 If a join fails, inspect the tool error and
 `session_status.last_join_failure.diagnostic` for the known transport, stage
 and machine codes when available. Refusal messages are omitted for URLs that

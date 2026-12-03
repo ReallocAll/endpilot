@@ -5,6 +5,7 @@ import struct
 import unittest
 from dataclasses import FrozenInstanceError
 from unittest.mock import patch
+from uuid import UUID
 
 from endpilot import Bot, SubmittedClientSettings
 from endpilot.authentication import OfflineIdentity, _sign
@@ -79,6 +80,32 @@ class ClientSettingsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(bot.spawn_chunk_radius, 5)
                 self.assertEqual(bot.accepted_chunk_radius, 5)
                 await bot.close()
+
+    async def test_explicit_offline_identity_sets_device_claims_but_not_client_random_id(self):
+        player_uuid = UUID("55555555-5555-4555-8555-555555555555")
+        self_signed_id = UUID("66666666-6666-4666-8666-666666666666")
+        identities = []
+        for random_id in (101, 202):
+            with patch("endpilot.authentication.secrets.randbits", return_value=random_id):
+                bot = Bot(
+                    "StableClient", protocol=2225, offline_uuid=str(player_uuid),
+                    offline_self_signed_id=str(self_signed_id),
+                )
+            identities.append(bot.identity)
+            bot, wire, _ = await self.joined(bot=bot)
+            login, = self.sent(bot, wire, bot.protocol.binding.LoginPacket)
+            request = login.connection_request
+            auth_size, = struct.unpack_from("<i", request)
+            payload = request[8 + auth_size:].decode().split(".")[1]
+            claims = json.loads(base64.urlsafe_b64decode(payload + "=="))
+            self.assertEqual(
+                (claims["ClientRandomId"], claims["DeviceId"], claims["SelfSignedId"], claims["PlayFabId"]),
+                (random_id, self_signed_id.hex, str(self_signed_id), player_uuid.hex[:16]),
+            )
+            self.assertEqual((bot.identity.uuid, bot.identity.self_signed_id), (player_uuid, self_signed_id))
+            await bot.close()
+        self.assertNotEqual(identities[0].key.public_key().public_numbers(),
+                            identities[1].key.public_key().public_numbers())
 
     async def test_snapshot_uses_custom_identity_claims_and_validates_each_field(self):
         for transport, claims, expected in (

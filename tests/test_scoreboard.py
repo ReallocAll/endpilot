@@ -4,6 +4,7 @@ import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
+from uuid import UUID
 from weakref import ref
 
 from endpilot import BossBar, BossBarEvent, Bot, TitleEvent
@@ -187,6 +188,28 @@ class ScoreboardTests(unittest.IsolatedAsyncioTestCase):
                     finally:
                         await self.bot.close()
         self.assertEqual(len(player_ids), 4)
+
+    async def test_named_display_options_keep_explicit_offline_identity(self):
+        player_uuid = UUID("77777777-7777-4777-8777-777777777777")
+        self_signed_id = UUID("88888888-8888-4888-8888-888888888888")
+        self.bot = Bot(
+            "ExplicitIdentity", protocol=2225, display_handlers={"scoreboard": True},
+            offline_uuid=str(player_uuid), offline_self_signed_id=str(self_signed_id),
+        )
+        try:
+            await self.join(backend="raknet")
+            packet, = (self.bot.protocol.decode(raw) for call in self.transport.send.await_args_list
+                       for raw in read_batch(call.args[0]) if raw.packet_id == self.binding.LoginPacket.ID)
+            request = packet.connection_request
+            size = int.from_bytes(request[:4], "little")
+            auth = json.loads(request[4:4 + size])
+            claims = _jwt_claims(auth["Token"].encode())
+            client = _jwt_claims(request[8 + size:])
+            self.assertEqual(UUID(claims["leguuid"]), player_uuid)
+            self.assertEqual((client["ThirdPartyName"], client["DeviceId"], client["SelfSignedId"]),
+                             ("ExplicitIdentity", self_signed_id.hex, str(self_signed_id)))
+        finally:
+            await self.bot.close()
 
     async def test_named_factories_receive_ordered_startup_and_only_future_live_packets(self):
         scoreboards, bosses = [], []

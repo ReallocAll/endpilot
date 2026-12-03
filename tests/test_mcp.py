@@ -32,9 +32,11 @@ _SILENT_RESPONSE = (
 
 
 class FakeBot:
-    def __init__(self, name, *, chat_languages=None):
+    def __init__(self, name, *, chat_languages=None, offline_uuid=None, offline_self_signed_id=None):
         self.player_id = 17
         self.chat_languages = chat_languages
+        self.offline_uuid = offline_uuid
+        self.offline_self_signed_id = offline_self_signed_id
         self._session_end = _SessionEndState()
         self.updated = asyncio.Event()
         self.closed = False
@@ -45,13 +47,15 @@ class FakeBot:
         self.walk_done = asyncio.Event()
         self.blocks = {}
 
-    async def join_nethernet(self, url, *, locale="en_US"):
+    async def join_nethernet(self, url, *, locale="en_US", **options):
         self.url = url
         self.locale = locale
+        self.join_options = options
 
-    async def join_raknet(self, host, port, *, locale="en_US"):
+    async def join_raknet(self, host, port, *, locale="en_US", **options):
         self.url = (host, port)
         self.locale = locale
+        self.join_options = options
 
     async def join_address(self, address, *, locale="en_US"):
         self.url = address
@@ -1522,10 +1526,12 @@ with patch("endpilot.mcp_server.MCPPlayer", Player), patch("endpilot.transport.n
                 connect = tools["connect"].input_schema
                 self.assertEqual(set(connect["required"]), {"url"})
                 self.assertEqual(set(connect["properties"]),
-                                 {"url", "name", "xuid", "accept_resource_packs", "locale", "protocol", "skin_path"})
-                skin_path = connect["properties"]["skin_path"]
-                self.assertIsNone(skin_path["default"])
-                self.assertEqual({choice["type"] for choice in skin_path["anyOf"]}, {"string", "null"})
+                                 {"url", "name", "xuid", "accept_resource_packs", "locale", "protocol", "skin_path",
+                                  "offline_uuid", "offline_self_signed_id"})
+                for field in ("skin_path", "offline_uuid", "offline_self_signed_id"):
+                    nullable_string = connect["properties"][field]
+                    self.assertIsNone(nullable_string["default"])
+                    self.assertEqual({choice["type"] for choice in nullable_string["anyOf"]}, {"string", "null"})
                 self.assertEqual(connect["properties"]["locale"]["default"], "en_US")
                 self.assertEqual(connect["properties"]["accept_resource_packs"]["type"], "boolean")
                 self.assertIs(connect["properties"]["accept_resource_packs"]["default"], False)
@@ -1542,6 +1548,21 @@ with patch("endpilot.mcp_server.MCPPlayer", Player), patch("endpilot.transport.n
                 rejected = await session.call_tool("connect", {"url": "localhost:19132", "locale": "null"})
                 self.assertTrue(rejected.is_error)
                 self.assertIn("locale must be a Bedrock language code such as en_US", rejected.content[0].text)
+                offline_uuid = "12121212-1212-4212-8212-121212121212"
+                offline_self_signed_id = "34343434-3434-4434-8434-343434343434"
+                for arguments, message in (
+                    ({"url": "localhost:19132", "offline_uuid": offline_uuid},
+                     "offline_uuid and offline_self_signed_id must be supplied together"),
+                    ({"url": "localhost:19132", "xuid": "123", "offline_uuid": offline_uuid,
+                      "offline_self_signed_id": offline_self_signed_id},
+                     "offline_uuid and offline_self_signed_id cannot be used with xuid"),
+                ):
+                    with self.subTest(message=message):
+                        rejected = await session.call_tool("connect", arguments)
+                        self.assertTrue(rejected.is_error, rejected)
+                        self.assertIn(message, rejected.content[0].text)
+                        status = await session.call_tool("session_status")
+                        self.assertEqual(status.structured_content["state"], "idle")
                 rejected = await session.call_tool("connect", {
                     "url": "localhost:19132", "protocol": 2193, "xuid": "123",
                 })

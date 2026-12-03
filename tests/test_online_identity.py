@@ -152,7 +152,14 @@ class OnlineIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(identity.uuid, LEGACY_UUID)
 
     async def test_action_packets_use_the_current_session_xuid(self):
-        bot = Bot("Offline Player")
+        offline_uuid = UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+        offline_self_signed_id = UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+        bot = Bot(
+            "Offline Player", offline_uuid=str(offline_uuid),
+            offline_self_signed_id=str(offline_self_signed_id),
+        )
+        offline = bot.identity
+        self.assertEqual((offline.uuid, offline.self_signed_id), (offline_uuid, offline_self_signed_id))
         self.addAsyncCleanup(bot.close)
         protocol = bot.protocol
         binding = protocol.binding
@@ -192,11 +199,20 @@ class OnlineIdentityTests(unittest.IsolatedAsyncioTestCase):
             transport = join.__name__.removeprefix("join_")
             with patch(f"endpilot.transport.{transport}.connect", return_value=wire):
                 await join(endpoint, credential_provider=provider, timeout=1)
+            if xuid:
+                self.assertIsNot(bot.identity, offline)
+                self.assertNotEqual(bot.identity.uuid, offline_uuid)
+            else:
+                self.assertIs(bot.identity, offline)
+                self.assertEqual(bot.identity.uuid, offline_uuid)
             try:
                 await check_actions(wire, name, xuid, player_id)
             finally:
                 await bot.close()
             self.assertTrue(wire.closed)
+            self.assertIs(bot.identity, offline)
+            self.assertEqual((bot.identity.uuid, bot.identity.self_signed_id),
+                             (offline_uuid, offline_self_signed_id))
             for action, args in ((bot.send_chat, ("closed",)), (bot.emote, ("closed",)),
                                  (bot.sign_book, (slot, "closed"))):
                 with self.assertRaisesRegex(RuntimeError, "has not joined"):

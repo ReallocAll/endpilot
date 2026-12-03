@@ -16,7 +16,7 @@ from ._join_address import _parse_join_address
 from ._join_failure import JoinFailureDetails, _join_failure_code, _symbol_code
 from ._mcp_accounts import AccountError, MCPAccounts
 from ._skin_source import _SkinSourceError, _load_skin_source
-from .authentication import DEFAULT_LOCALE, _validate_locale
+from .authentication import DEFAULT_LOCALE, _identity_uuid, _validate_locale
 from .blocks import BlockChange, BlockUpdate
 from .bot import Bot
 from .inventory import HeldItemStack
@@ -45,6 +45,18 @@ _XBOX_JOIN_HELP = (
 _XBOX_PROTOCOL_HELP = f"Xbox login requires Bedrock protocol {DEFAULT_PROTOCOL}."
 
 
+def _validate_offline_identity_fields(
+    xuid: str | None, offline_uuid: str | None, offline_self_signed_id: str | None,
+) -> None:
+    if xuid is not None and (offline_uuid is not None or offline_self_signed_id is not None):
+        raise ValueError("offline_uuid and offline_self_signed_id cannot be used with xuid")
+    if (offline_uuid is None) != (offline_self_signed_id is None):
+        raise ValueError("offline_uuid and offline_self_signed_id must be supplied together")
+    if offline_uuid is not None:
+        _identity_uuid(offline_uuid, "offline_uuid")
+        _identity_uuid(offline_self_signed_id, "offline_self_signed_id")
+
+
 @dataclass(frozen=True, slots=True)
 class _ConnectionTarget:
     url: str
@@ -54,8 +66,11 @@ class _ConnectionTarget:
     locale: str = DEFAULT_LOCALE
     protocol: int = DEFAULT_PROTOCOL
     skin_path: str | None = None
+    offline_uuid: str | None = None
+    offline_self_signed_id: str | None = None
 
     def __post_init__(self) -> None:
+        _validate_offline_identity_fields(self.xuid, self.offline_uuid, self.offline_self_signed_id)
         if self.xuid is not None:
             if self.skin_path is not None:
                 raise _SkinSourceError("skin_path is only available for offline login")
@@ -388,18 +403,23 @@ class MCPPlayer:
 
     async def connect(self, url: str, name: str = "EndPilot", xuid: str | None = None, *,
                       accept_resource_packs: bool = False, locale: str = DEFAULT_LOCALE,
-                      protocol: int = DEFAULT_PROTOCOL, skin_path: str | None = None) -> dict:
+                      protocol: int = DEFAULT_PROTOCOL, skin_path: str | None = None,
+                      offline_uuid: str | None = None, offline_self_signed_id: str | None = None) -> dict:
         """Join a server by address with a fixed Bedrock protocol."""
         if type(accept_resource_packs) is not bool:
             raise TypeError("accept_resource_packs must be a boolean")
         if type(protocol) is not int:
             raise TypeError("protocol must be an integer")
         _validate_locale(locale)
+        _validate_offline_identity_fields(xuid, offline_uuid, offline_self_signed_id)
         async with self._lifecycle:
             if self.bot is not None and self.bot.session_end is None:
                 raise RuntimeError("a player is already connected")
-            target = _ConnectionTarget(url, name, xuid, accept_resource_packs=accept_resource_packs,
-                                       locale=locale, protocol=protocol, skin_path=skin_path)
+            target = _ConnectionTarget(
+                url, name, xuid, accept_resource_packs=accept_resource_packs, locale=locale,
+                protocol=protocol, skin_path=skin_path, offline_uuid=offline_uuid,
+                offline_self_signed_id=offline_self_signed_id,
+            )
             return await self._replace_connection(target)
 
     async def reconnect(self) -> dict:
@@ -413,8 +433,14 @@ class MCPPlayer:
             raise ValueError("select a remembered Xbox XUID or provide an offline name")
         async with self._admit_target() as target:
             name = target.name if name is None else name
-            skin_path = target.skin_path if xuid is None and name == target.name else None
-            return await self._replace_connection(replace(target, xuid=xuid, name=name, skin_path=skin_path))
+            preserve_offline_identity = xuid is None and name == target.name
+            skin_path = target.skin_path if preserve_offline_identity else None
+            offline_uuid = target.offline_uuid if preserve_offline_identity else None
+            offline_self_signed_id = target.offline_self_signed_id if preserve_offline_identity else None
+            return await self._replace_connection(replace(
+                target, xuid=xuid, name=name, skin_path=skin_path, offline_uuid=offline_uuid,
+                offline_self_signed_id=offline_self_signed_id,
+            ))
 
     @asynccontextmanager
     async def _admit_target(self) -> AsyncIterator[_ConnectionTarget]:
@@ -469,6 +495,9 @@ class MCPPlayer:
                     bot_options["protocol"] = target.protocol
                 if skin is not None:
                     bot_options["skin"] = skin
+                if target.offline_uuid is not None:
+                    bot_options["offline_uuid"] = target.offline_uuid
+                    bot_options["offline_self_signed_id"] = target.offline_self_signed_id
                 bot = Bot(target.name, **bot_options)
                 options = {}
                 if target.locale != DEFAULT_LOCALE:
@@ -855,7 +884,7 @@ def create_server(*extensions: Callable[["MCPServer", MCPPlayer], None],
     from mcp.server.mcpserver.exceptions import ToolError
     from mcp.server.mcpserver.tools import Tool
     from mcp_types import CallToolResult, TextContent
-    from pydantic import ConfigDict, StrictBool, StrictInt, create_model
+    from pydantic import ConfigDict, StrictBool, StrictInt, StrictStr, create_model
 
     from ._mcp_scripts import MCPScripts
 
@@ -875,7 +904,9 @@ def create_server(*extensions: Callable[["MCPServer", MCPPlayer], None],
 
     async def connect(url: str, name: str = "EndPilot", xuid: str | None = None, *,
                       accept_resource_packs: StrictBool = False, locale: str = DEFAULT_LOCALE,
-                      protocol: StrictInt = DEFAULT_PROTOCOL, skin_path: str | None = None) -> dict:
+                      protocol: StrictInt = DEFAULT_PROTOCOL, skin_path: str | None = None,
+                      offline_uuid: StrictStr | None = None,
+                      offline_self_signed_id: StrictStr | None = None) -> dict:
         """Join a Bedrock server. Use xuid for a remembered Xbox account.
 
         Use host:port (or [IPv6]:port) to try NetherNet HTTPS, NetherNet HTTP,
@@ -890,13 +921,19 @@ def create_server(*extensions: Callable[["MCPServer", MCPPlayer], None],
         default is 2225, which is required for Xbox login.
         Set skin_path to a host-local PNG, single-entry .mcpack, or single-entry skin-pack
         directory for offline login. Use account_skin_set for a remembered Xbox account.
+        Pass offline_uuid and offline_self_signed_id together to keep an offline player's
+        UUID and self-signed device ID stable. They are identity declarations, not credentials.
         """
         try:
             _validate_locale(locale)
+            _validate_offline_identity_fields(xuid, offline_uuid, offline_self_signed_id)
         except ValueError as error:
             raise ToolError(str(error)) from None
-        return await player.connect(url, name, xuid, accept_resource_packs=accept_resource_packs,
-                                    locale=locale, protocol=protocol, skin_path=skin_path)
+        return await player.connect(
+            url, name, xuid, accept_resource_packs=accept_resource_packs, locale=locale,
+            protocol=protocol, skin_path=skin_path, offline_uuid=offline_uuid,
+            offline_self_signed_id=offline_self_signed_id,
+        )
 
     def register_join(tool):
         @wraps(tool)

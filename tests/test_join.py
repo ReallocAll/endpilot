@@ -399,6 +399,53 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(session.identity)
                 self.assertTrue(wire.closed)
 
+    async def test_offline_identity_defaults_explicit_pair_and_validation(self):
+        first = OfflineIdentity("SameName")
+        second = OfflineIdentity("SameName")
+        self.assertTrue(first.uuid.int)
+        self.assertTrue(first.self_signed_id.int)
+        self.assertNotEqual(first.uuid, second.uuid)
+        self.assertNotEqual(first.self_signed_id, second.self_signed_id)
+        self.assertNotEqual(first.key.public_key().public_numbers(), second.key.public_key().public_numbers())
+        self.assertTrue(0 <= first.random_id < 2**63)
+
+        player_uuid = UUID("11111111-1111-4111-8111-111111111111")
+        self_signed_id = UUID("22222222-2222-4222-8222-222222222222")
+        explicit = OfflineIdentity(
+            "SameName", player_uuid=str(player_uuid), self_signed_id=str(self_signed_id),
+        )
+        self.assertEqual((explicit.uuid, explicit.self_signed_id), (player_uuid, self_signed_id))
+        self.assertNotEqual(explicit.key.public_key().public_numbers(), first.key.public_key().public_numbers())
+
+        for options in ({"player_uuid": player_uuid}, {"self_signed_id": self_signed_id}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "supplied together"):
+                OfflineIdentity("Partial", **options)
+        for options in (
+            {"player_uuid": UUID(int=0), "self_signed_id": self_signed_id},
+            {"player_uuid": player_uuid, "self_signed_id": UUID(int=0)},
+            {"player_uuid": "not-a-uuid", "self_signed_id": self_signed_id},
+        ):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "nonzero UUID"):
+                OfflineIdentity("Invalid", **options)
+        with self.assertRaisesRegex(TypeError, "UUID or UUID string"):
+            OfflineIdentity("Invalid", player_uuid=1, self_signed_id=self_signed_id)
+
+        bot = Bot("Stable", offline_uuid=str(player_uuid), offline_self_signed_id=str(self_signed_id))
+        try:
+            self.assertEqual((bot.identity.uuid, bot.identity.self_signed_id), (player_uuid, self_signed_id))
+            self.assertEqual(bot.identity.name, "Stable")
+        finally:
+            await bot.close()
+
+        for options in (
+            {"offline_uuid": str(player_uuid)},
+            {"offline_self_signed_id": str(self_signed_id)},
+            {"offline_uuid": str(UUID(int=0)), "offline_self_signed_id": str(self_signed_id)},
+            {"offline_uuid": "not-a-uuid", "offline_self_signed_id": str(self_signed_id)},
+        ):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                Bot("Invalid", **options)
+
     async def test_close_during_network_settings_reclaims_online_transport_before_returning(self):
         for transport, endpoint, late_settings, fail_close in (
             ("nethernet", "http://127.0.0.1:19132", False, False),

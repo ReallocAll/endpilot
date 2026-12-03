@@ -286,6 +286,56 @@ class MCPSessionTests(unittest.IsolatedAsyncioTestCase):
         status = await player.session_status()
         self.assertEqual((status["state"], status["last_end"]), ("disconnected", SessionEnd("local_close")))
 
+    async def test_offline_identity_target_validation_does_not_replace_live_bot(self):
+        player = self.player
+        await player.connect("http://localhost:19132", "Original")
+        original = player.connected_bot()
+        player_uuid = "12121212-1212-4212-8212-121212121212"
+        self_signed_id = "34343434-3434-4434-8434-343434343434"
+        for options, message in (
+            ({"offline_uuid": player_uuid}, "supplied together"),
+            ({"offline_self_signed_id": self_signed_id}, "supplied together"),
+            ({"offline_uuid": "00000000-0000-0000-0000-000000000000",
+              "offline_self_signed_id": self_signed_id}, "invalid UUID"),
+            ({"offline_uuid": "not-a-uuid", "offline_self_signed_id": self_signed_id}, "invalid UUID"),
+            ({"xuid": "123", "offline_uuid": player_uuid, "offline_self_signed_id": self_signed_id},
+             "cannot be used with xuid"),
+        ):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, message):
+                await player.connect("http://localhost:19132", "Other", **options)
+        self.assertIs(player.connected_bot(), original)
+        self.assertFalse(original.closed)
+        self.factory.assert_called_once_with("Original")
+
+    async def test_reconnect_and_switch_preserve_or_clear_offline_identity(self):
+        player = self.player
+        player_uuid = "56565656-5656-4656-8656-565656565656"
+        self_signed_id = "78787878-7878-4878-8878-787878787878"
+        bots = [FakeBot("Stable") for _ in range(7)]
+        for bot in bots:
+            bot.join_raknet = AsyncMock()
+        self.factory.side_effect = bots
+
+        await player.connect("raknet://localhost:19132", "Stable",
+                             offline_uuid=player_uuid, offline_self_signed_id=self_signed_id)
+        await player.reconnect()
+        await player.switch_account(name="Stable")
+        expected_pair = call("Stable", offline_uuid=player_uuid, offline_self_signed_id=self_signed_id)
+        self.assertEqual(self.factory.call_args_list, [expected_pair, expected_pair, expected_pair])
+
+        await player.switch_account(name="Other")
+        await player.reconnect()
+        self.assertEqual(self.factory.call_args_list[3:], [call("Other"), call("Other")])
+        await player.disconnect()
+
+        await player.connect("raknet://localhost:19132", "Stable",
+                             offline_uuid=player_uuid, offline_self_signed_id=self_signed_id)
+        bots[6].identity = SimpleNamespace(name="Gamertag")
+        with patch.object(player._accounts, "credential_provider", Mock(return_value=AsyncMock())):
+            await player.switch_account(xuid="123")
+        self.assertEqual(self.factory.call_args_list[-2:], [expected_pair, call("Stable")])
+        self.assertEqual((await player.session_status())["xuid"], "123")
+
     async def test_reconnect_keeps_raknet_pack_choice_and_new_target_defaults_to_refusal(self):
         player = self.player
         bots = [FakeBot("EndPilot") for _ in range(4)]
@@ -500,6 +550,47 @@ class MCPSessionTests(unittest.IsolatedAsyncioTestCase):
             await watch
         self.assertFalse(bot.closed)
         self.assertEqual((await player.session_status())["state"], "idle")
+
+    @unittest.skipUnless(find_spec("mcp"), "optional MCP dependency unavailable")
+    async def test_connect_schema_exposes_strict_optional_offline_identity_strings(self):
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        from endpilot.mcp_server import create_server
+
+        server = create_server()
+        tools = {tool.name: tool for tool in await server.list_tools()}
+        schema = tools["connect"].input_schema
+        self.assertEqual(set(schema["required"]), {"url"})
+        for field in ("offline_uuid", "offline_self_signed_id"):
+            self.assertIn(field, schema["properties"])
+            self.assertIsNone(schema["properties"][field]["default"])
+            self.assertEqual({choice["type"] for choice in schema["properties"][field]["anyOf"]}, {"string", "null"})
+        with self.assertRaisesRegex(ToolError, "valid string"):
+            await server.call_tool("connect", {
+                "url": "http://localhost:19132", "offline_uuid": 7,
+                "offline_self_signed_id": "12121212-1212-4212-8212-121212121212",
+            })
+        self.factory.assert_not_called()
+
+    @unittest.skipUnless(find_spec("mcp"), "optional MCP dependency unavailable")
+    async def test_connect_tool_reports_offline_identity_validation_before_bot_creation(self):
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        from endpilot.mcp_server import create_server
+
+        server = create_server()
+        offline_uuid = "12121212-1212-4212-8212-121212121212"
+        offline_self_signed_id = "34343434-3434-4434-8434-343434343434"
+        for arguments, message in (
+            ({"url": "localhost:19132", "offline_uuid": offline_uuid},
+             "offline_uuid and offline_self_signed_id must be supplied together"),
+            ({"url": "localhost:19132", "xuid": "123", "offline_uuid": offline_uuid,
+              "offline_self_signed_id": offline_self_signed_id},
+             "offline_uuid and offline_self_signed_id cannot be used with xuid"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ToolError, message):
+                await server.call_tool("connect", arguments)
+            self.factory.assert_not_called()
 
     @unittest.skipUnless(find_spec("anyio"), "optional MCP dependency unavailable")
     async def test_eof_cancels_authorization_while_bot_cleanup_is_in_progress(self):
