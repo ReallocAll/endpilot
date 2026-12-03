@@ -81,6 +81,22 @@ class SkinTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((update.skin.skin_image.width, update.skin.skin_image.height), (64, 32))
         self.assertEqual(update.skin.skin_image.image_bytes, b"\x07\x0d\x17\x7f" * (64 * 32))
 
+    async def test_explicit_offline_identity_drives_skin_and_login_uuids(self):
+        player_uuid = UUID("33333333-3333-4333-8333-333333333333")
+        self_signed_id = UUID("44444444-4444-4444-8444-444444444444")
+        bot = Bot(
+            "StableSkin", offline_uuid=str(player_uuid), offline_self_signed_id=str(self_signed_id),
+        )
+        self.addAsyncCleanup(bot.close)
+        wire = await _join(bot, "nethernet")
+        login_uuid, login = _login_claims(wire)
+        self.assertEqual(login_uuid, player_uuid)
+        self.assertEqual(login["SkinId"], f"endpilot.{player_uuid}")
+        self.assertEqual(login["DeviceId"], self_signed_id.hex)
+        self.assertEqual(login["SelfSignedId"], str(self_signed_id))
+        await bot.change_skin(skin_id="solid", rgba=[7, 13, 23, 127])
+        self.assertEqual(wire.sent[-1].uuid, player_uuid)
+
     def test_skin_requires_immutable_complete_rgba_and_a_classic_model(self):
         with self.assertRaisesRegex(TypeError, "immutable bytes"):
             Skin(bytearray(64 * 64 * 4))

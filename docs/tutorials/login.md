@@ -59,6 +59,23 @@ the transport directly in Python, pass the full signaling URL to
 `Bot.join_nethernet(url)` or the host and integer port to
 `Bot.join_raknet(host, port)`.
 
+To keep an offline player UUID and self-signed device ID stable across new
+`Bot` objects, pass both `offline_uuid` and `offline_self_signed_id`. Each is a
+canonical nonzero UUID; supply both or neither. The private key and
+`ClientRandomId` stay fresh and are not derived from the name or persisted.
+
+```python
+bot = Bot(
+    "Knight",
+    offline_uuid="11111111-1111-4111-8111-111111111111",
+    offline_self_signed_id="22222222-2222-4222-8222-222222222222",
+)
+```
+
+These UUIDs are identity declarations, not credentials or secrets. Do not use
+them as authentication. The online credential provider still overrides the
+offline identity for an Xbox join.
+
 ## Choose a server address
 
 Use the address provided by the server operator. The address selects the
