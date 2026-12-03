@@ -891,6 +891,10 @@ def create_server(*extensions: Callable[["MCPServer", MCPPlayer], None],
         Set skin_path to a host-local PNG, single-entry .mcpack, or single-entry skin-pack
         directory for offline login. Use account_skin_set for a remembered Xbox account.
         """
+        try:
+            _validate_locale(locale)
+        except ValueError as error:
+            raise ToolError(str(error)) from None
         return await player.connect(url, name, xuid, accept_resource_packs=accept_resource_packs,
                                     locale=locale, protocol=protocol, skin_path=skin_path)
 
