@@ -1539,6 +1539,9 @@ with patch("endpilot.mcp_server.MCPPlayer", Player), patch("endpilot.transport.n
                         rejected = await session.call_tool("connect", {"url": "localhost:19132", "protocol": invalid})
                         self.assertTrue(rejected.is_error)
                         self.assertIn("protocol", rejected.content[0].text)
+                rejected = await session.call_tool("connect", {"url": "localhost:19132", "locale": "null"})
+                self.assertTrue(rejected.is_error)
+                self.assertIn("locale must be a Bedrock language code such as en_US", rejected.content[0].text)
                 rejected = await session.call_tool("connect", {
                     "url": "localhost:19132", "protocol": 2193, "xuid": "123",
                 })
