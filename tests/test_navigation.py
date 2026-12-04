@@ -16,7 +16,8 @@ from bedrock_protocol import nbt
 from endpilot import (
     AllGoal, AnyGoal, BlockApproach, BlockFaceGoal, BlockFaceMatch, BlockInteractionGoal, BlockInteractionMatch,
     BlockPlacementGoal, BlockPlacementMatch, Bot, DimensionTransition, EntityNearGoal, EntityVisibilityGoal,
-    FootGoal, NavigationCosts, NavigationEvent, NavigationResult, NavigationRules, NearGoal, NearXZGoal, XZGoal, YGoal,
+    FootGoal, NavigationCosts, NavigationEvent, NavigationResult, NavigationRules, NearGoal, NearXZGoal,
+    SessionEnd, XZGoal, YGoal,
     vanilla_block_state_from_properties,
 )
 from endpilot.block_data import lookup_vanilla_block_state
@@ -26,6 +27,7 @@ from endpilot.containers import Containers
 from endpilot.dimension_transition import _DimensionTransitions
 from endpilot.entities import Entities
 from endpilot.inventory import Inventory
+from endpilot.login import JoinSession
 from endpilot.movement import Movement, _NavigationEditResources, _walking_segment_cells
 from endpilot.navigation import _StandingGraph
 from endpilot.player_state import PlayerState
@@ -166,6 +168,40 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ConnectionError, "movement is closed"):
             await queued_jump
         self.assertIsNone(self.movement._active_done)
+
+    async def test_reader_end_rejects_active_navigation_with_transport_cause(self):
+        self.prepare_terrain()
+        moving = asyncio.Event()
+
+        def observe_frame():
+            if self.up in self.stream.sent[-1].input_data:
+                moving.set()
+
+        self.stream.on_send = observe_frame
+        navigation = asyncio.create_task(self.bot.navigate(FootGoal((3, 100, 0))))
+        await asyncio.wait_for(moving.wait(), 2)
+        self.assertFalse(navigation.done())
+        self.assertIsNotNone(self.movement.state.feet_position)
+
+        reader_failure = ConnectionError("reader lost during navigation")
+
+        async def fail_reader():
+            raise reader_failure
+
+        self.stream._reader_task = asyncio.create_task(fail_reader())
+        with self.assertRaisesRegex(ConnectionError, "reader lost during navigation"):
+            await self.stream._reader_task
+        self.bot._session = JoinSession(self.stream, None, "navigation reader end fixture")
+        try:
+            self.bot._publish_session_end(SessionEnd("reader_end", error_type="ConnectionError"))
+        finally:
+            self.bot._session = None
+
+        self.assertIsNone(self.movement.state.feet_position)
+        with self.assertRaisesRegex(ConnectionError, "reader lost during navigation") as caught:
+            await asyncio.wait_for(navigation, 2)
+        self.assertIs(self.movement._server_disconnect_error, reader_failure)
+        self.assertIs(caught.exception.__cause__, reader_failure)
 
     def set_position(self, x, z, *, y=101.62, teleport=False, on_ground=False, reported_tick=0):
         packet = self.binding.MovePlayerPacket()
