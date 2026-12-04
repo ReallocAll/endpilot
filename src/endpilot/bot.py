@@ -5848,7 +5848,7 @@ class Bot:
             if callable(end_input_observation):
                 end_input_observation()
         if self._movement is not None:
-            self._movement._end_predicted_landing_observation()
+            self._movement._end_session()
         if self._terrain_writer is not None:
             self._terrain_writer.stop(finished=result.kind == "local_close")
         self._placement_completion_observers.clear()
