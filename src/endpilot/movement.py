@@ -12322,7 +12322,8 @@ class Movement:
                     gap_observed_start = walk_origin if gap_offcenter_origin is None else gap_offcenter_origin[0][2]
                     walked_here = (not observed_here and stamp is not None and stamp == gap_walk_origin
                                    and observed is gap_observed_start and y == observed[1]
-                                   and (gap_entry_tail is None or blocks._navigation_terrain_current(gap_entry_tail[-1]))
+                                   and (gap_entry_tail is None or (gap_tail_started
+                                        and blocks._navigation_terrain_current(gap_entry_tail[-1])))
                                    and self._pending_landing is None and self._fall_velocity is None
                                    and _walking_footprint(sy, x, z) == {source}
                                    and verified_flat_approach(source, observed, carried=gap_offcenter_origin))
@@ -12338,7 +12339,7 @@ class Movement:
                         launch_local = self._input_position
 
                         def commit_offcenter_gap(_tick):
-                            if (active_plan is not entry_plan or pair != (source, landing)
+                            if (not gap_tail_started or active_plan is not entry_plan or pair != (source, landing)
                                     or self._input_position is not launch_local or self.position is not observed
                                     or self._stop_requested or not dimension_is_current() or self._teleport_pending is not None
                                     or self._unconfirmed_ground_release_tick is not None
@@ -13432,7 +13433,16 @@ class Movement:
                                     footprint = _walking_footprint(current[1], x, z)
                                     straight = all(tuple(b-a for a,b in zip(left,right,strict=True)) == heading
                                                    for left,right in pairwise(checked))
-                                    if straight and footprint == {tail, current} and graph.in_bounds(tail):
+                                    centered_x = x - current[0] - .5
+                                    centered_z = z - current[2] - .5
+                                    longitudinal = centered_x * heading[0] + centered_z * heading[2]
+                                    lateral = centered_x * heading[2] - centered_z * heading[0]
+                                    # A slight lateral bias can miss the ordinary center check
+                                    # while the entire dry starting footprint stays in one lane.
+                                    centered_lane = (footprint == {current} and -.125 <= longitudinal <= 0
+                                                     and abs(lateral) <= .1 + 1e-6)
+                                    if (straight and (footprint == {tail, current} or centered_lane)
+                                            and graph.in_bounds(tail)):
                                         landing = prefix[prefix.index(gap_source)+1]
                                         gap_middle = tuple((a+b)//2 for a,b in zip(gap_source,landing,strict=True))
                                         reads = blocks._new_navigation_terrain_reads()
@@ -14062,7 +14072,8 @@ class Movement:
                             if gap_walk_origin is not None:
                                 if not self._standard_ground_motion(blocks):
                                     gap_walk_origin = None
-                                elif gap_entry_tail is not None and gap_entry_tail[0] in _walking_footprint(current_y,x,z):
+                                elif gap_entry_tail is not None and (not gap_tail_started
+                                        or gap_entry_tail[0] in _walking_footprint(current_y,x,z)):
                                     tail, entry, axis, entry_plan, _, captured_local, entry_reads = gap_entry_tail
                                     next_straight = tuple(a+b for a,b in zip(entry,axis,strict=True))
                                     if not (paced_walk and anchor == entry and route[0] in (entry, next_straight) and not turning):
