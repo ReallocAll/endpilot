@@ -5847,7 +5847,7 @@ class Bot:
             end_input_observation = getattr(self._session.packets, "_end_input_observation", None)
             if callable(end_input_observation):
                 end_input_observation()
-        if self._movement is not None:
+        if self._movement is not None and result.kind != "local_close":
             self._movement._end_session()
         if self._terrain_writer is not None:
             self._terrain_writer.stop(finished=result.kind == "local_close")
