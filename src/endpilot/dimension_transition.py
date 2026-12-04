@@ -110,7 +110,14 @@ class _DimensionTransitions:
         self.active = None
         self._observers.clear()
         for waiter in self._waiters:
-            if not waiter.done():
-                error = ConnectionError("dimension transition stream is closed")
-                error.__cause__ = cause
-                waiter.set_exception(error)
+            if waiter.done():
+                if cause is not None and not waiter.cancelled():
+                    error = waiter.exception()
+                    if error is not None:
+                        # A movement/session close can run before the reader
+                        # callback supplies the terminal cause.
+                        error.__cause__ = cause
+                continue
+            error = ConnectionError("dimension transition stream is closed")
+            error.__cause__ = cause
+            waiter.set_exception(error)
