@@ -10936,6 +10936,70 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
         self.assertTrue(any(f.client_tick > tick and f.pos_delta.z > .01 for f in self.stream.sent))
 
+    async def replay_unknown_one_block_exits(self, *, correction_at=None, refresh_terrain=False):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        for x in range(-8, 4):
+            for z in range(-6, 4):
+                for y in range(97, 103):
+                    upper = y == 99 and z == 0 and -4 <= x <= 0
+                    lower = y == 98 and -7 <= x <= -4 and -4 <= z <= 2
+                    self.set_block((x, y, z), self.STONE if upper or lower else self.AIR)
+                    self.set_block((x, y, z), self.AIR, layer=1)
+        b = self.binding
+        self.movement._on_packet(self.stream.protocol.encode(b.RespawnPacket(
+            pos=b.Vec3(x=.5, y=101.62, z=.5),
+            state=b.PlayerRespawnState.READY_TO_SPAWN, runtime_id=1,
+        )))
+        goal = FootGoal((-6, 99, -3))
+        rules = NavigationRules(search_radius=14, vertical_radius=5, max_expansions=2200,
+                                allow_sprinting=False, allow_swimming=False, allow_parkour=False,
+                                max_digs=0, max_placements=0)
+        invalidations = 0
+        stock = _StandingGraph.edge
+        exits = {((-4, 100, 0), (-5, 99, 0)), ((-3, 100, 0), (-4, 99, 1))}
+
+        def edge(graph, source, destination, *args, **kwargs):
+            # Only these departures lack live launch evidence; keep ordinary movement real.
+            if (source, destination) in exits:
+                if kwargs.get("allow_ordinary") is False:
+                    return False
+                return None if kwargs.get("ordinary_start") and self.movement._observed_ground is None else True
+            if source[1] == 100 and destination[1] == 99:
+                return False
+            return stock(graph, source, destination, *args, **kwargs)
+
+        def observe(event):
+            nonlocal invalidations
+            if (event.kind, event.reason) != ("invalidated", "edge_unavailable"):
+                return
+            invalidations += 1
+            if refresh_terrain and invalidations == 3:
+                self.set_block((-6, 102, -1), self.STONE)
+            if invalidations == correction_at:
+                tick = self.stream.sent[-1].client_tick
+                self.correct_position(*self.movement._input_position, on_ground=True, tick=tick)
+
+        with self.time_navigation(), patch.object(_StandingGraph, "edge", edge):
+            result = await self.bot.navigate(goal, rules=rules, ticks=180, timeout=15, on_event=observe)
+        return result, invalidations, sum(frame.pos_delta.y < -.01 for frame in self.stream.sent)
+
+    async def test_repeated_unknown_one_block_exits_stop_without_moving_down(self):
+        result, invalidations, down = await self.replay_unknown_one_block_exits()
+        self.assertEqual((result.status, invalidations, down), ("unknown", 3, 0))
+
+    async def test_repeated_unknown_one_block_exits_recheck_a_grounded_callback(self):
+        result, _, down = await self.replay_unknown_one_block_exits(correction_at=3)
+        self.assertEqual(result.status, "reached")
+        self.assertGreater(down, 0)
+
+    async def test_repeated_unknown_one_block_exits_recheck_a_terrain_update(self):
+        result, invalidations, down = await self.replay_unknown_one_block_exits(
+            correction_at=4, refresh_terrain=True,
+        )
+        self.assertEqual((result.status, invalidations), ("reached", 4))
+        self.assertGreater(down, 0)
+
     async def test_ordinary_jump_without_ground_receipt_stays_unknown(self):
         goal, rules = self.prepare_ordinary_corner_jump()
         b = self.binding
