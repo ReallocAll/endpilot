@@ -10,7 +10,7 @@ from functools import lru_cache, partial
 from itertools import islice, pairwise
 from struct import pack, unpack
 from time import perf_counter_ns
-from typing import Literal, TYPE_CHECKING
+from typing import Literal, NoReturn, TYPE_CHECKING
 
 from .block_raycast import _UNIT_BOX, _float32
 from .blocks import _ORDINARY_MINING_REACH, _RoofedWaterShore, _UNSTABLE_WATER_FOOTING, _WadingShore
@@ -1175,6 +1175,7 @@ class Movement:
         self._ticker: asyncio.Task | None = None
         self._closing = False
         self._server_disconnected = False
+        self._server_disconnect_error = None
         self._entities = entities
         self._boat_input: _BoatInput | None = None
         self._unsubscribe_boat = None
@@ -4092,7 +4093,7 @@ class Movement:
                     await self.wait_for_position_sync()
                 for frame in range(ticks):
                     if self._server_disconnected:
-                        raise ConnectionError("server disconnected during movement")
+                        self._raise_server_disconnected()
                     if self._stop_requested or self._changing_dimension:
                         break
                     await self._send_input(
@@ -4163,7 +4164,7 @@ class Movement:
                     return 0
                 for _ in range(ticks):
                     if self._server_disconnected:
-                        raise ConnectionError("server disconnected during movement")
+                        self._raise_server_disconnected()
                     if self._stop_requested:
                         break
                     actor = resolve(self._follow_target_id)
@@ -5010,7 +5011,7 @@ class Movement:
                         await wake.wait()
             except _NavigationGroundSpeedLost:
                 if self._server_disconnected:
-                    raise ConnectionError("server disconnected during movement")
+                    self._raise_server_disconnected()
                 return "stopped" if self._stop_requested else "unknown"
             except TimeoutError:
                 if not timeout.expired():
@@ -5485,7 +5486,7 @@ class Movement:
                             raise
                         return NavigationResult("budget", 0)
                     if self._server_disconnected:
-                        raise ConnectionError("server disconnected during movement")
+                        self._raise_server_disconnected()
                     if (self._changing_dimension or blocks.dimension_id != dimension or self._dimension_epoch != epoch
                             or not self._ray_pose_current or not observed or (follow and instances[goal.entity_id] is None)):
                         return NavigationResult("unknown", 0)
@@ -6789,7 +6790,7 @@ class Movement:
 
         def interrupted(*, check_deadline=True):
             if self._server_disconnected:
-                raise ConnectionError("server disconnected during movement")
+                self._raise_server_disconnected()
             if follow_wake is not None:
                 self._require_follow_reader()
                 if self._closing:
@@ -14236,9 +14237,29 @@ class Movement:
         return await self._send_input(False, block_actions=actions, before_send=before_send,
                                       item_use_transaction=item_use, manual_input=True)
 
-    def _end_session(self):
+    def _raise_server_disconnected(self) -> NoReturn:
+        detail = self._server_disconnect_error
+        if detail is None:
+            # Reader-end callbacks run before the reader task records its
+            # exception. Resolve that cause once the task has completed.
+            read_result = getattr(self.packets, "_reader_end_result", None)
+            if read_result is not None:
+                ended, detail = read_result()
+                if ended:
+                    self._server_disconnect_error = detail
+        message = str(detail) if detail is not None else ""
+        message = message or "server disconnected during movement"
+        if isinstance(detail, BaseException):
+            raise ConnectionError(message) from detail
+        raise ConnectionError(message)
+
+    def _end_session(self, cause=None):
         """Mark the transport terminal and abort any in-flight movement."""
         self._server_disconnected = True
+        self._server_disconnect_error = cause
+        # A terminal session has no current input pose. Do not let callers
+        # mistake the last predicted position for a settled movement result.
+        self._input_position = None
         self.close()
 
     async def aclose(self):
