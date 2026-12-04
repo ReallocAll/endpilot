@@ -3351,13 +3351,20 @@ class Movement:
         self._qa_jump_presses.clear()
 
     def _queue_qa_jump_presses(self, presses: list[bool]) -> None:
+        # Preserve the reader's terminal exception even after session cleanup
+        # has already closed movement.
+        reader = self.packets._reader_task
+        if (self._server_disconnected and reader is not None and reader.done()
+                and not reader.cancelled()):
+            failure = reader.exception()
+            if failure is not None:
+                raise failure
         self._require_input()
         self._require_prediction()
         ticker = self._ticker
         if ticker is None:
             raise RuntimeError("movement has not started")
         # The reader can finish before its shutdown callback stops the clock.
-        reader = self.packets._reader_task
         if reader is None:
             raise RuntimeError("packet receiver has not started")
         if reader.done():
