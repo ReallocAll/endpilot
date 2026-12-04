@@ -5653,6 +5653,8 @@ class Movement:
         gap_walk_origin = None
         gap_offcenter_origin = gap_entry_tail = None
         gap_tail_started = False
+        gap_side_corridor = None
+        gap_side_frames = 0
         direct_walk_failed = False
         local_window_attempt = None
         staging_window = False
@@ -12421,6 +12423,7 @@ class Movement:
                     gap_observed_start = walk_origin if gap_offcenter_origin is None else gap_offcenter_origin[0][2]
                     walked_here = (not observed_here and stamp is not None and stamp == gap_walk_origin
                                    and observed is gap_observed_start and y == observed[1]
+                                   and gap_side_corridor is None
                                    and (gap_entry_tail is None or (gap_tail_started
                                         and blocks._navigation_terrain_current(gap_entry_tail[-1])))
                                    and self._pending_landing is None and self._fall_velocity is None
@@ -13506,6 +13509,8 @@ class Movement:
                             route = deque(prefix)
                             gap_walk_origin = gap_offcenter_origin = gap_entry_tail = None
                             gap_tail_started = False
+                            gap_side_corridor = None
+                            gap_side_frames = 0
                             if adopted and flat_walk_origin is not None and walk_origin is not None and not any(self._velocity):
                                 gap_source = next((a for a, b in pairwise(prefix) if _is_gap_jump(a, b)), None)
                                 if gap_source is not None and walked_flat_to(gap_source, walk_origin):
@@ -13540,13 +13545,29 @@ class Movement:
                                     # while the entire dry starting footprint stays in one lane.
                                     centered_lane = (footprint == {current} and -.125 <= longitudinal <= 0
                                                      and abs(lateral) <= .1 + 1e-6)
-                                    if (straight and (footprint == {tail, current} or centered_lane)
+                                    side_pose = self._input_position
+                                    sx = side_pose[0] - current[0] - .5
+                                    sz = side_pose[2] - current[2] - .5
+                                    side_longitudinal = sx * heading[0] + sz * heading[2]
+                                    side_lateral = sx * heading[2] - sz * heading[0]
+                                    offset = -1 if side_lateral < 0 else 1
+                                    perpendicular = (offset * heading[2], 0, -offset * heading[0])
+                                    side = tuple(tuple(a + b for a, b in zip(cell, perpendicular, strict=True))
+                                                 for cell in (tail, current))
+                                    side_footprint = _walking_footprint(current[1], side_pose[0], side_pose[2])
+                                    rooted_side = (self._foot_cell(side_pose) == current
+                                                   and -.5 <= side_longitudinal <= -.3
+                                                   and .28 <= abs(side_lateral) <= .35
+                                                   and side_footprint == {tail, current, *side}
+                                                   and all(graph.in_bounds(cell) and dry_cruise_stance(cell)
+                                                           for cell in (tail, current, *side)))
+                                    if (straight and (footprint == {tail, current} or centered_lane or rooted_side)
                                             and graph.in_bounds(tail)):
                                         landing = prefix[prefix.index(gap_source)+1]
                                         gap_middle = tuple((a+b)//2 for a,b in zip(gap_source,landing,strict=True))
                                         reads = blocks._new_navigation_terrain_reads()
                                         with blocks._track_navigation_terrain(reads):
-                                            for px,py,pz in (tail,*checked,gap_middle,landing):
+                                            for px,py,pz in (tail,*checked,gap_middle,landing,*(side if rooted_side else ())):
                                                 for cy in range(py-1,py+4):
                                                     for layer in (0,1):
                                                         blocks.observed_block((px,cy,pz),layer=layer)
@@ -13554,7 +13575,9 @@ class Movement:
                                         if gap_walk_origin is not None:
                                             gap_offcenter_origin = offcenter
                                             gap_entry_tail = (tail, current, heading, plan, (gap_source,landing),
-                                                              self._input_position, reads)
+                                                              side_pose if rooted_side else self._input_position, reads)
+                                            if rooted_side:
+                                                gap_side_corridor = (tail, current, *side)
                             if ordinary_land:
                                 update_flat_watch(prefix)
                             notify_plan = on_plan is not None and adopted
@@ -13688,6 +13711,87 @@ class Movement:
                                         if len(route) > 1:
                                             route.popleft()
                                     continue
+
+                        if gap_side_corridor is not None:
+                            tail, entry, axis, entry_plan, pair, captured, reads = gap_entry_tail
+                            corridor = gap_side_corridor
+                            pose = self._input_position
+                            if (remaining <= 0 or gap_side_frames >= 12):
+                                return outcome("budget")
+                            if (active_plan is not entry_plan or anchor != entry or route[0] != entry
+                                    or pose is None or self._foot_cell(pose) != entry
+                                    or (gap_side_frames == 0 and pose is not captured)
+                                    or not (ordinary_land and use_ground_velocity)
+                                    or not self._standard_ground_motion(blocks)
+                                    or gap_prediction_stamp() != gap_walk_origin):
+                                return abandon("unknown", "edge_unavailable")
+                            px, _, pz = pose
+                            side_x, side_z = axis[2], -axis[0]
+                            delta = (entry[0] + .5 - px) * side_x + (entry[2] + .5 - pz) * side_z
+                            side_v = self._velocity[0] * side_x + self._velocity[2] * side_z
+                            neutral = (abs(delta) <= .05 and side_v == 0.
+                                       and _walking_footprint(entry[1], px, pz).issubset({tail, entry}))
+                            yaw = math.atan2(-axis[0], axis[2])
+                            self._set_facing(self._rotation[0], math.degrees(yaw))
+                            directions = (0., 0.) if neutral else self._ground_target_directions(
+                                delta * side_x, delta * side_z, yaw)
+                            if directions is None:
+                                return abandon("unknown", "edge_unavailable")
+                            if max(map(abs, directions)) <= .01:
+                                directions = (0., 0.)
+                            proposal = None
+
+                            def checked_side(origin, target):
+                                nonlocal proposal
+                                if (origin is not pose or self._input_position is not pose
+                                        or active_plan is not entry_plan or not dimension_is_current()
+                                        or self._stop_requested or self._teleport_pending is not None
+                                        or gap_prediction_stamp() != gap_walk_origin
+                                        or not self._standard_ground_motion(blocks)
+                                        or not blocks._navigation_terrain_current(reads)):
+                                    raise _StraightWalkUnsafe
+                                dx, dz = target[0] - origin[0], target[2] - origin[2]
+                                if abs(dx * axis[0] + dz * axis[2]) > 1e-12:
+                                    raise _StraightWalkUnsafe
+                                check_cruise_step(origin, target, corridor=corridor)
+                                check_level_coast(origin, target, stay_in=entry)
+                                proposal = origin, target
+
+                            def commit_side(_tick):
+                                nonlocal release_input
+                                if (stop := interrupted()) is not None:
+                                    raise _WalkInterrupted(stop)
+                                if proposal is None:
+                                    raise _StraightWalkUnsafe
+                                checked_side(*proposal)
+                                release_input |= max(map(abs, directions)) > 1e-12
+
+                            release_ground_step = partial(check_cruise_coast, corridor=corridor)
+                            frame_tick = self._tick
+                            try:
+                                completed_slot = await send_ground_frame(
+                                    directions, {"on_transport_send": commit_side}, checked_side,
+                                    perf_counter_ns() if walk_slot_ns is None else walk_slot_ns,
+                                    track_walk=True,
+                                )
+                            except _StraightWalkUnsafe:
+                                return abandon("unknown", "edge_unavailable")
+                            gap_side_frames += 1
+                            remaining -= 1
+                            submitted += int(max(map(abs, directions)) > .01)
+                            if neutral:
+                                if (last_ground_release != (frame_tick, gap_walk_origin, entry_plan)
+                                        or proposal is None or self._input_position is not proposal[1]
+                                        or active_plan is not entry_plan
+                                        or gap_prediction_stamp() != gap_walk_origin
+                                        or not blocks._navigation_terrain_current(reads)
+                                        or any(self._velocity)):
+                                    return abandon("unknown", "edge_unavailable")
+                                gap_entry_tail = (tail, entry, axis, entry_plan, pair, self._input_position, reads)
+                                gap_side_corridor = None
+                            walk_completed_ns = perf_counter_ns()
+                            walk_slot_ns = await wait_walk_slot(_next_input_slot(completed_slot, walk_completed_ns))
+                            continue
 
                         extra = None if parkour_ground_cells else cruise_target(anchor, route)
                         corner = None
