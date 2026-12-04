@@ -5848,7 +5848,10 @@ class Bot:
             if callable(end_input_observation):
                 end_input_observation()
         if self._movement is not None and result.kind != "local_close":
-            self._movement._end_session()
+            cause = None
+            if self._session is not None:
+                _, cause = self._session.packets._reader_end_result()
+            self._movement._end_session(cause)
         if self._terrain_writer is not None:
             self._terrain_writer.stop(finished=result.kind == "local_close")
         self._placement_completion_observers.clear()
