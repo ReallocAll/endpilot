@@ -60,7 +60,11 @@ execution. Exhaustion yields `budget`. The `expanded` count measures standing no
 `bot.position_observation` is the latest accepted server position report,
 with its packet kind and session-local sequence. It can be `None`.
 `bot.movement_state.feet_position` gives the movement controller's predicted
-feet position. To submit facing before a follow-up action, use
+feet position. Its `predicted_support_contact` field is `True` only while the
+current client-local contact and live terrain still prove support at the
+current predicted position. `None` means that proof is not current or not
+applicable. This is not server ground evidence, and it never changes
+`movement_state.on_ground`. To submit facing before a follow-up action, use
 `await bot.look_at_and_wait(point)`. Its returned tick confirms input
 submission. Check the interaction's own server result. If another action
 replaces the aim before submission, the call returns `None`. The default

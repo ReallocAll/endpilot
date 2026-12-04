@@ -8,8 +8,8 @@ from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
 from endpilot import (
-    Bot, EntityNearGoal, FootGoal, ForwardInput, NavigationRules, PlayerSimulationControls, PredictedLanding,
-    movement, simulate_player_step,
+    Bot, EntityNearGoal, FootGoal, ForwardInput, MovementState, NavigationRules, PlayerSimulationControls,
+    PredictedLanding, movement, simulate_player_step,
 )
 from endpilot.blocks import BlockUpdate, HASHED_AIR_RUNTIME_ID, vanilla_block_state_from_properties
 from endpilot.compression import PacketConnection
@@ -2198,7 +2198,7 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_corrected_jump_landing_requires_current_support_and_a_committed_frame(self):
         floor, goal = (6, 219, 8), FootGoal((6, 220, 8))
-        for change in ("unknown", "support_replaced_during_send", "send_failed", "newer_correction"):
+        for change in ("unknown", "support_replaced_during_send", "send_failed", "newer_moving_correction"):
             with self.subTest(change=change):
                 clock, bot = ManualClock(), Bot("CorrectedJumpProof")
                 b = bot.protocol.binding
@@ -2239,10 +2239,11 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
                             self.assertAlmostEqual(wire.sent[-1].pos.y, 221.62, places=4)
                         for ms in range(600, 2001, 50):
                             await clock.wake_at(ms)
-                        if change == "newer_correction":
+                        if change == "newer_moving_correction":
                             self.assertEqual(bot.movement_state.velocity, (0., 0., 0.))
                             await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
-                                pos=wire.sent[-1].pos, on_ground=False, tick=wire.sent[-1].client_tick,
+                                pos=wire.sent[-1].pos, pos_delta=b.Vec3(y=-.05), on_ground=False,
+                                tick=wire.sent[-1].client_tick,
                             ))
                     self.assertIs(bot.movement_state.on_ground, False)
                     before = len(wire.sent)
@@ -2477,6 +2478,194 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIn(result.status, ("unreachable", "unknown"))
                         self.assertEqual(len(wire.sent), emitted)
                     await bot.close()
+
+    async def prepare_idle_landing_contact(self, bot, clock):
+        b = bot.protocol.binding
+        wire = await self.join(bot, position=(6., 221.82, 8.5))
+        self.addAsyncCleanup(bot.close)
+        await self.observe_simulation_player(bot, wire)
+        await self.observe_simulation_section(bot, wire)
+        await self.observe_simulation_block(bot, wire, (5, 219, 8))
+        await self.observe_simulation_block(bot, wire, (4, 219, 8))
+        await clock.wake_at(50)
+        ack = wire.sent[-1]
+        await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+            pos=ack.pos, pos_delta=b.Vec3(y=-.5), on_ground=False, tick=ack.client_tick,
+        ))
+        await clock.wake_at(100)
+        await clock.wake_at(150)
+        return wire, wire.sent[-1]
+
+    async def test_airborne_zero_delta_correction_reanchors_predicted_support_contact(self):
+        clock, bot = ManualClock(), Bot("ReanchoredContact")
+        b = bot.protocol.binding
+        direct = MovementState((0., 0., 0.), (0., 0., 0.), False, 0, False, False, False, False)
+        self.assertIsNone(direct.gliding)
+        self.assertIsNone(direct.crawling)
+        self.assertIsNone(direct.predicted_support_contact)
+        with clock.patch_scheduler():
+            wire, landed = await self.prepare_idle_landing_contact(bot, clock)
+            movement_object = bot._movement
+            old_contact = movement_object._idle_fall_contact
+            self.assertIsNotNone(old_contact)
+            self.assertIs(bot.movement_state.predicted_support_contact, True)
+            await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                pos=landed.pos, pos_delta=b.Vec3(), on_ground=False, tick=landed.client_tick,
+            ))
+            state = bot.movement_state
+            contact = movement_object._idle_fall_contact
+            self.assertIs(state.on_ground, False)
+            self.assertIs(state.predicted_support_contact, True)
+            self.assertIsNot(contact, old_contact)
+            self.assertEqual(contact.position, (landed.pos.x, landed.pos.y, landed.pos.z))
+            self.assertIs(contact.position, movement_object._input_position)
+            self.assertEqual(contact.sequence, old_contact.sequence + 1)
+            self.assertIs(contact.grounding, movement_object._server_grounding)
+            self.assertIsNot(contact.grounding, old_contact.grounding)
+            # Repeated public reads neither consume nor retag the contact.
+            self.assertEqual(bot.movement_state, state)
+            self.assertIs(movement_object._idle_fall_contact, contact)
+            goal = FootGoal((4, 220, 8))
+            self.assertEqual(bot.plan_navigation(goal).status, "found")
+            before = len(wire.sent)
+            with patch("endpilot.movement.perf_counter_ns", perf_counter_ns):
+                result = await bot.navigate(goal, ticks=32, timeout=3)
+            self.assertEqual(result.status, "reached")
+            self.assertGreater(result.frames, 0)
+            self.assertTrue(any(frame.move.x or frame.move.y for frame in wire.sent[before:]))
+
+    async def test_movement_state_reads_do_not_mutate_contact_or_terrain_state(self):
+        clock, bot = ManualClock(), Bot("ReadOnlyContact")
+        with clock.patch_scheduler():
+            wire, landed = await self.prepare_idle_landing_contact(bot, clock)
+            movement_object = bot._movement
+            contact = movement_object._idle_fall_contact
+            self.assertIsNotNone(contact)
+            terrain = contact.blocks._new_navigation_terrain_reads()
+            with contact.blocks._track_navigation_terrain(terrain):
+                first = bot.movement_state
+                second = bot.movement_state
+                self.assertEqual(terrain.cells, {})
+                self.assertEqual(terrain.sections, set())
+                self.assertEqual(terrain.coverage, {})
+                self.assertFalse(terrain.changed)
+            self.assertEqual(first, second)
+            self.assertIs(first.predicted_support_contact, True)
+            self.assertIs(movement_object._idle_fall_contact, contact)
+            self.assertEqual(movement_object._position_sequence, contact.sequence)
+            self.assertIs(movement_object._server_grounding, contact.grounding)
+            target = (6.0, 220.0, 9.5)
+            movement_object._move_target = target
+            unproven = bot.movement_state
+            self.assertIsNone(unproven.predicted_support_contact)
+            self.assertIs(movement_object._move_target, target)
+            self.assertIs(movement_object._idle_fall_contact, contact)
+            movement_object._move_target = None
+
+    async def test_airborne_zero_delta_correction_at_a_different_position_fails_closed(self):
+        clock, bot = ManualClock(), Bot("MovedContact")
+        b = bot.protocol.binding
+        with clock.patch_scheduler():
+            wire, landed = await self.prepare_idle_landing_contact(bot, clock)
+            movement_object = bot._movement
+            self.assertIsNotNone(movement_object._idle_fall_contact)
+            # These sentinels only need to be non-None: the correction path
+            # must clear every prediction it can otherwise retain.
+            movement_object._predicted_descent = object()
+            movement_object._jump_descent_correction = object()
+            movement_object._tread_fall_release = object()
+            await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                pos=b.Vec3(x=landed.pos.x + .25, y=landed.pos.y, z=landed.pos.z),
+                pos_delta=b.Vec3(), on_ground=False, tick=landed.client_tick,
+            ))
+            state = bot.movement_state
+            self.assertIs(state.on_ground, False)
+            self.assertIsNone(movement_object._idle_fall_contact)
+            self.assertIsNone(movement_object._predicted_descent)
+            self.assertIsNone(movement_object._jump_descent_correction)
+            self.assertIsNone(movement_object._tread_fall_release)
+            self.assertIsNot(state.predicted_support_contact, True)
+            before = len(wire.sent)
+            goal = FootGoal((4, 220, 8))
+            self.assertNotEqual(bot.plan_navigation(goal).status, "found")
+            result = await bot.navigate(goal, ticks=20, timeout=.1)
+            self.assertIn(result.status, ("unknown", "unreachable"))
+            self.assertEqual((result.frames, len(wire.sent)), (0, before))
+
+    async def test_airborne_correction_cannot_retain_stale_predicted_support(self):
+        for case in ("nonzero_delta", "on_ground", "support_removed", "pose_changed", "stale_duplicate"):
+            with self.subTest(case=case):
+                clock, bot = ManualClock(), Bot("StaleSupportContact")
+                b = bot.protocol.binding
+                with clock.patch_scheduler():
+                    wire, landed = await self.prepare_idle_landing_contact(bot, clock)
+                    movement_object = bot._movement
+                    self.assertIsNotNone(movement_object._idle_fall_contact)
+                    if case == "support_removed":
+                        await self.observe_simulation_block(bot, wire, (5, 219, 8), HASHED_AIR_RUNTIME_ID)
+                    elif case == "pose_changed":
+                        word = b.DataItemInt64Payload(value=1 << int(b.ActorFlags.SNEAKING))
+                        await self.observe(bot, wire, b.SetActorDataPacket(
+                            id=1, packed_items=b.SynchedActorData.CopyableDataList(
+                                data=[b.DataItemEntry(id=0, payload=word)],
+                            ),
+                        ))
+                    if case == "nonzero_delta":
+                        await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                            pos=landed.pos, pos_delta=b.Vec3(y=-.1), on_ground=False,
+                            tick=landed.client_tick,
+                        ))
+                    elif case == "on_ground":
+                        await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                            pos=landed.pos, pos_delta=b.Vec3(), on_ground=True, tick=landed.client_tick,
+                        ))
+                    elif case == "stale_duplicate":
+                        await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                            pos=b.Vec3(x=landed.pos.x + .25, y=landed.pos.y, z=landed.pos.z),
+                            pos_delta=b.Vec3(), on_ground=False, tick=landed.client_tick,
+                        ))
+                        await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                            pos=landed.pos, pos_delta=b.Vec3(), on_ground=False, tick=landed.client_tick,
+                        ))
+                    else:
+                        await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                            pos=landed.pos, pos_delta=b.Vec3(), on_ground=False, tick=landed.client_tick,
+                        ))
+                    state = bot.movement_state
+                    self.assertIsNone(movement_object._idle_fall_contact)
+                    self.assertIsNot(state.predicted_support_contact, True)
+                    self.assertIs(state.on_ground, case == "on_ground")
+                    if case == "on_ground":
+                        self.assertEqual(bot.plan_navigation(FootGoal((4, 220, 8))).status, "found")
+                        continue
+                    before = len(wire.sent)
+                    goal = FootGoal((4, 220, 8))
+                    self.assertNotEqual(bot.plan_navigation(goal).status, "found")
+                    result = await bot.navigate(goal, ticks=20, timeout=.1)
+                    self.assertIn(result.status, ("unknown", "unreachable"))
+                    self.assertEqual((result.frames, len(wire.sent)), (0, before))
+
+    async def test_airborne_without_predicted_support_does_not_report_ground(self):
+        clock, bot = ManualClock(), Bot("AirborneUnknown")
+        b = bot.protocol.binding
+        with clock.patch_scheduler():
+            wire = await self.join(bot, position=(6.5, 221.62, 8.5))
+            self.addAsyncCleanup(bot.close)
+            await clock.wake_at(50)
+            frame = wire.sent[-1]
+            await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
+                pos=frame.pos, pos_delta=b.Vec3(), on_ground=False, tick=frame.client_tick,
+            ))
+            state = bot.movement_state
+            self.assertIsNone(bot._movement._idle_fall_contact)
+            self.assertIs(state.on_ground, False)
+            self.assertIs(state.predicted_support_contact, None)
+            before = len(wire.sent)
+            goal = FootGoal((5, 220, 8))
+            self.assertNotEqual(bot.plan_navigation(goal).status, "found")
+            result = await bot.navigate(goal, ticks=20, timeout=.1)
+            self.assertIn(result.status, ("unknown", "unreachable"))
+            self.assertEqual((result.frames, len(wire.sent)), (0, before))
 
     async def test_idle_landing_direction_cancelled_after_transport_keeps_release_pending(self):
         await self.check_idle_landing_cancelled_direction(report_direction_stop=False)

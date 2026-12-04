@@ -879,7 +879,8 @@ class MovementState:
     every received local-player correction. Moving also covers a ground release
     whose remaining motion cannot be predicted until the server reports a stop.
     Sprint and sneak describe submitted inputs. Glide and crawl reflect
-    local-player metadata, with None until observed.
+    local-player metadata, with None until observed. Predicted support contact
+    is local evidence only and never changes ground.
     """
 
     feet_position: tuple[float, float, float] | None
@@ -892,6 +893,7 @@ class MovementState:
     sneaking: bool
     gliding: bool | None = None
     crawling: bool | None = None
+    predicted_support_contact: bool | None = None
 
 
 @dataclass(slots=True)
@@ -1663,19 +1665,26 @@ class Movement:
     def position_observation(self) -> PositionObservation | None:
         return self._position_observation
 
-    def _accept_position(self, position, source) -> None:
+    def _accept_position(self, position, source, *, preserved_contact: _IdleFallContact | None = None,
+                         preserved_grounding: _PlayerCorrection | None = None,
+                         drop_predicted_position_state: bool = False) -> None:
         self._grounded_move_landing = None
-        if source != "CorrectPlayerMovePrediction":
+        if source != "CorrectPlayerMovePrediction" or drop_predicted_position_state:
             self._jump_descent_correction = None
         self._discard_predicted_jump()
         self._idle_fall_contact = None
         self._tread_fall_release = None
-        if (self._predicted_descent is not None
+        if drop_predicted_position_state or (self._predicted_descent is not None
                 and (source != "CorrectPlayerMovePrediction" or self._predicted_descent.landed)):
             self._predicted_descent = None
         self.position = position
         self._position_sequence += 1
         self._position_observation = PositionObservation(position, source, self._position_sequence)
+        if preserved_contact is not None and preserved_grounding is not None:
+            self._idle_fall_contact = replace(
+                preserved_contact, position=position, sequence=self._position_sequence,
+                grounding=preserved_grounding,
+            )
 
     def _observe_ground_release(self, grounding: _PlayerCorrection) -> None:
         release_tick = self._unconfirmed_ground_release_tick
@@ -1743,6 +1752,8 @@ class Movement:
         ground_tick = None
         own_exit_pose = False
         landed_by_move = False
+        preserved_contact = None
+        drop_predicted_position_state = False
         if raw.packet_id == b.DisconnectPacket.ID:
             # A kick may arrive before the transport itself closes.
             self._end_session()
@@ -1820,10 +1831,19 @@ class Movement:
                 return
             self._last_correction_tick = tick
             on_ground = bool(packet.on_ground)
+            corrected = (float(packet.pos.x), float(packet.pos.y), float(packet.pos.z))
+            zero_delta = not any((packet.pos_delta.x, packet.pos_delta.y, packet.pos_delta.z))
+            if not on_ground and zero_delta and self._idle_fall_contact is not None:
+                drop_predicted_position_state = True
+                contact = self._idle_fall_contact
+                position = self._input_position
+                if (position is not None and position is contact.position
+                        and all(_float32(a) == b for a, b in zip(position, corrected))
+                        and self._idle_contact_proven(contact)):
+                    preserved_contact = contact
             self._observed_ground = on_ground
             self._velocity = (float(packet.pos_delta.x), float(packet.pos_delta.y), float(packet.pos_delta.z))
             self._fall_velocity = self._velocity[1] if not on_ground and self._velocity[1] < 0 else None
-            corrected = (float(packet.pos.x), float(packet.pos.y), float(packet.pos.z))
             self._server_grounding = (tick, on_ground, corrected, self._velocity)
             self._observe_ground_release(self._server_grounding)
             if self._observe_travel_position is not None:
@@ -1953,7 +1973,11 @@ class Movement:
             return
         # Keep the correction's pose identity so flight replay can detect a later position update.
         if raw.packet_id == b.CorrectPlayerMovePredictionPacket.ID:
-            self._accept_position(corrected, "CorrectPlayerMovePrediction")
+            self._accept_position(
+                corrected, "CorrectPlayerMovePrediction", preserved_contact=preserved_contact,
+                preserved_grounding=self._server_grounding if preserved_contact is not None else None,
+                drop_predicted_position_state=drop_predicted_position_state,
+            )
         else:
             if raw.packet_id == b.RespawnPacket.ID:
                 source = "Respawn"
@@ -2058,9 +2082,13 @@ class Movement:
                   or any(self._manual_vector or ())
                   or any(abs(value) >= _REST_SPEED for value in self._velocity))
         flags = self.packets.protocol.binding.ActorFlags
+        contact = self._idle_fall_contact
+        predicted_support_contact = (True if contact is not None and self._idle_contact_proven(contact)
+                                     else None)
         return MovementState(feet, self._velocity, self._observed_ground, self._correction_count,
                              moving, self._sprint_key, self._sprinting, self._sneaking,
-                             self._actor_flag(flags.GLIDING), self._actor_flag(flags.CRAWLING))
+                             self._actor_flag(flags.GLIDING), self._actor_flag(flags.CRAWLING),
+                             predicted_support_contact)
 
     @property
     def manual_feet_position(self) -> tuple[float, float, float] | None:
@@ -2981,7 +3009,7 @@ class Movement:
         return (isinstance(step, PlayerSimulationState) and step.on_ground
                 and math.dist(step.feet_position, end) <= _POSE_TOLERANCE)
 
-    def _idle_fall_allowed(self, blocks, *, walking=False) -> bool:
+    def _idle_fall_allowed(self, blocks, *, walking=False, read_only=False) -> bool:
         grounding = self._server_grounding
         return not (blocks is None or self._predicted_jump_blocks is not blocks
                 or (not walking and self._active_done is not None) or self._observed_ground is not False
@@ -2993,13 +3021,28 @@ class Movement:
                 or self._position_sequence == self._external_motion_position_sequence
                 or grounding is None or grounding[1] or grounding[2] is not self.position
                 or (not walking and self._fall_velocity is None) or self._ordinary_prediction_pose() is None
-                or not self._standard_ground_motion(blocks) or any(self._manual_directions() or ()))
+                or not self._standard_ground_motion(blocks)
+                or ((any(self._manual_vector or ()) or self._move_target is not None)
+                    if read_only else any(self._manual_directions() or ())))
 
-    def _idle_contact_current(self, contact: _IdleFallContact) -> bool:
-        return (self._idle_fall_contact is contact and self._idle_fall_allowed(contact.blocks, walking=True)
+    def _idle_contact_current(self, contact: _IdleFallContact, *, read_only=False) -> bool:
+        return (self._idle_fall_contact is contact
+                and self._idle_fall_allowed(contact.blocks, walking=True, read_only=read_only)
                 and contact.blocks.dimension_id == contact.dimension and self._ordinary_prediction_pose() == contact.pose
                 and (contact.terrain is None or contact.blocks._navigation_terrain_current(contact.terrain))
                 and self._position_sequence == contact.sequence and self._server_grounding is contact.grounding)
+
+    def _idle_contact_proven(self, contact: _IdleFallContact) -> bool:
+        if not self._idle_contact_current(contact, read_only=True):
+            return False
+        position = self._input_position
+        if position is not contact.position:
+            return False
+        x, eye_y, z = contact.position
+        feet = x, eye_y - 1.62, z
+        # A state read must not seed a caller-owned navigation terrain token.
+        with contact.blocks._track_navigation_terrain(None):
+            return contact.blocks._level_walk_clearance(feet, feet) is True
 
     def _remember_idle_contact(self, blocks, position, pose, *, full_footprint=False) -> None:
         if not self._idle_fall_allowed(blocks, walking=True) or self._input_position is not position:
