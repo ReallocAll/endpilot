@@ -1,7 +1,7 @@
 import asyncio
 import math
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from endpilot import Bot
 from endpilot.block_data import _catalog
@@ -47,6 +47,8 @@ class CollectAndStoreTests(unittest.IsolatedAsyncioTestCase):
         session._item_registry_subscriptions = (packets.subscribe_raw(session._on_item_registry),)
         self.join = self.enterContext(patch.object(JoinSession, "connect_raknet", return_value=session))
         await self.bot.join_raknet("127.0.0.1")
+        # These tests check container state and clicks, not camera aiming.
+        self.bot._movement.look_at_and_wait = AsyncMock()
         packets.start_receiving()
         self.addAsyncCleanup(self.bot.close)
         palette, hashes = _catalog()

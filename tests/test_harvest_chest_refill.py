@@ -46,6 +46,7 @@ class HarvestChestRefillTests(unittest.IsolatedAsyncioTestCase):
         movement = self.bot._movement
         movement._ticker.cancel()
         await asyncio.gather(movement._ticker, return_exceptions=True)
+        movement.look_at_and_wait = AsyncMock()
         movement.position = movement._input_position = (0.5, 101.62, 0.5)
         movement._updated.set()
         palette, hashes = _catalog()
