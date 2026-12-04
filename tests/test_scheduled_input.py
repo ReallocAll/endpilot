@@ -2517,7 +2517,7 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
                 if report_direction_stop:
                     frame = wire.sent[-1]
                     await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
-                        pos=frame.pos, on_ground=True, tick=frame.client_tick,
+                        pos=frame.pos, pos_delta=b.Vec3(x=.03), on_ground=True, tick=frame.client_tick,
                     ))
                     self.assertIs(bot.movement_state.on_ground, True)
             finally:
@@ -2673,7 +2673,7 @@ class ScheduledInputTests(unittest.IsolatedAsyncioTestCase):
                                 self.assertEqual((frame.move.x, frame.move.y, frame.pos_delta.x, frame.pos_delta.z),
                                                  (0., 0., 0., 0.))
                             await self.observe(bot, wire, b.CorrectPlayerMovePredictionPacket(
-                                pos=neutral.pos, pos_delta=b.Vec3(y=-.0784, z=.00583974),
+                                pos=neutral.pos, pos_delta=b.Vec3(y=-.0784, z=.03),
                                 on_ground=True, tick=neutral.client_tick,
                             ))
                             plan = bot.plan_navigation(resume, rules=rules)

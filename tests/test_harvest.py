@@ -609,6 +609,7 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.estimate_mining_ticks(POSITION), 2)
         self.assertEqual(self.stream.sent, [])
 
+        self.open_window(b.ContainerType.INVENTORY, 2)
         swap = asyncio.create_task(bot.equip_armor(2, 0))
         try:
             async with asyncio.timeout(2):
@@ -676,7 +677,10 @@ class HarvestTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(bot.open_window.container_type, window)
                         self.assertIs(bot._inventory._cursor_window, bot.open_window)
                     else:
-                        self.assertIsNone(bot.open_window)
+                        # Armor changes require an open personal inventory window.
+                        self.open_window(b.ContainerType.INVENTORY, 2)
+                        self.assertEqual(bot.open_window.container_type, "INVENTORY")
+                        self.assertIs(bot._inventory._cursor_window, bot.open_window)
                     self.inventory_slot(0, 0, container_id=armor)
                     self.inventory_slot(2, IRON_HELMET, user_data=AQUA_HELMET_DATA)
                     estimate = bot.estimate_mining_ticks
