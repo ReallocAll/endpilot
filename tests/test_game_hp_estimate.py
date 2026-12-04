@@ -135,6 +135,12 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
             b.InventoryContentPacket(inventory_id=b.ContainerID.INVENTORY, slots=[empty] * 36),
         )
 
+    async def open_personal_inventory(self):
+        b = self.b
+        await self.apply(b.ContainerOpenPacket(
+            container_id=2, type=b.ContainerType.INVENTORY, entity_unique_id=-1,
+        ))
+
     async def submit_chestplate(self):
         return await self.submit_item_stack(self.bot.equip_armor(9, 1, timeout=2))
 
@@ -988,6 +994,7 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
     async def test_armor_verdict_cannot_supply_destination_item_data(self):
         b = self.b
         await self.join(*self.equipment(), self.attributes(health=20, absorption=0))
+        await self.open_personal_inventory()
         await self.apply(self.terrain(), b.InventorySlotPacket(
             inventory_id=b.ContainerID.INVENTORY, slot=9, item=self.stack(50),
         ))
@@ -1012,6 +1019,7 @@ class GameHealthEstimateTests(unittest.IsolatedAsyncioTestCase):
     async def test_success_missing_armor_slot_requires_observation_after_submission(self):
         b = self.b
         await self.join(*self.equipment(), self.attributes(health=20, absorption=0))
+        await self.open_personal_inventory()
         await self.apply(self.terrain())
         raw_damage = self.estimate(raw=True)
         self.assertAlmostEqual(raw_damage, 7.92434024810791, delta=0.00002)

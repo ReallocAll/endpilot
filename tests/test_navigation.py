@@ -8,7 +8,7 @@ import math
 import struct
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
 from bedrock_protocol import nbt
@@ -2881,13 +2881,19 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIs(self.bot.movement_state.moving, accepted)
                         self.assertIsNone(self.bot.movement_state.on_ground)
                         if accepted:
-                            for ground, tick in ((True, attempted.client_tick - 1), (False, attempted.client_tick)):
-                                self.correct_position(*self.movement._input_position, on_ground=ground, tick=tick)
+                            # Neither an airborne receipt nor a grounded receipt that still
+                            # reports horizontal motion can settle the held release.
+                            correction_tick = max(0, self.movement._tick - 3)
+                            for ground, delta in ((False, (0., 0., 0.)), (True, (.03, 0., 0.))):
+                                correction_tick += 1
+                                self.correct_position(*self.movement._input_position, on_ground=ground,
+                                                      tick=correction_tick, delta=delta)
                                 result = await self.bot.navigate(goal, rules=rules)
                                 self.assertEqual((result.status, result.frames, len(received)), ("unknown", 0, 3))
                                 self.assertTrue(self.bot.movement_state.moving)
+                            await self.movement._send_input(False, hold_position=True)
                             self.correct_position(attempted.pos.x, attempted.pos.y, attempted.pos.z, on_ground=True,
-                                                  tick=received[-1].client_tick)
+                                                  tick=self.movement._tick - 1)
                             self.assertFalse(self.bot.movement_state.moving)
                     finally:
                         if not action.done():
@@ -3929,8 +3935,10 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(all(frame.pos_delta.x == 0 for frame in self.stream.sent[1:]))
                 self.assertTrue(self.bot.movement_state.moving)
 
-                # A correction from before the neutral input cannot confirm a stop.
-                self.correct_position(.5, 101.62, .5, on_ground=True, tick=self.stream.sent[0].client_tick)
+                # A grounded receipt that still reports horizontal motion cannot
+                # confirm the neutral release.
+                self.correct_position(.5, 101.62, .5, on_ground=True, tick=self.stream.sent[-1].client_tick,
+                                      delta=(.03, 0., 0.))
                 start = FootGoal((0, 100, 0))
                 self.assertEqual(self.bot.plan_navigation(start).status, "unknown")
                 sent = len(self.stream.sent)
@@ -4004,11 +4012,12 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                               resume.frames, resume.expanded, directions),
                              ("unknown", 0, "unknown", "input_release_unconfirmed", 0, 0, 0))
 
-        if cancel:
-            report(direction, (0., 0., 0.))
-            with self.subTest(report="before release"):
-                await assert_blocked()
+        report(stop, (.03, 0., .00583974))
+        with self.subTest(report="moving after release"):
+            await assert_blocked()
 
+        # A later quiet receipt is still short of the rest threshold once the
+        # release has an unresolved moving receipt.
         report(stop, (.00022272, 0., .00583974))
         with self.subTest(report="quiet but sliding"):
             await assert_blocked()
@@ -4041,7 +4050,7 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.set_position(.5, .5, on_ground=True)
         goal = FootGoal((3, 100, 0))
         stopped_at = None
-        delta = (.00022272, -.0784, .00583974)
+        delta = (.03, -.0784, .00583974)
 
         def correct_before_the_next_neutral(_):
             nonlocal stopped_at
@@ -4090,9 +4099,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
         neutral = release[-1]
         self.correct_position(neutral.pos.x, neutral.pos.y, neutral.pos.z, on_ground=True, tick=neutral.client_tick,
-                              delta=(.00022272, -.0784, .00583974))
+                              delta=(.03, -.0784, .00583974))
         self.assertTrue(self.bot.movement_state.on_ground)
-        for observed, expected in zip(self.bot.movement_state.velocity, (.00022272, -.0784, .00583974)):
+        for observed, expected in zip(self.bot.movement_state.velocity, (.03, -.0784, .00583974)):
             self.assertAlmostEqual(observed, expected, places=7)
         begin = len(self.stream.sent)
         plan = self.bot.plan_navigation(goal)
@@ -4116,6 +4125,10 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_speed_effect_cruise_timeout_preserves_unconfirmed_ground_release(self):
         for ticks, blocked_direction in ((160, True), (1, False)):
+            if ticks == 1:
+                # Start the retry scenario without the first subtest's held grounding.
+                await self.asyncTearDown()
+                await self.asyncSetUp()
             with self.subTest(ticks=ticks, blocked_direction=blocked_direction):
                 self.prepare_speed_effect_floor()
                 self.stream.sent.clear()
@@ -5010,8 +5023,11 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                                 await action
                             self.assertFalse(any(frame.client_tick == pending for frame in self.stream.sent))
                             next_route = await self.bot.navigate(goal, rules=NavigationRules(8, 0, allow_sprinting=False))
-                            self.assertEqual(next_route.frames, 0)
-                            self.assertNotEqual(next_route.status, "reached")
+                            # A walk-only route deliberately does not wait for the
+                            # unresolved sprint boost, which this route cannot resolve.
+                            self.assertEqual((next_route.status, next_route.stand_position),
+                                             ("reached", (8, 100, 0)))
+                            self.assertGreater(next_route.frames, 0)
                         else:
                             enqueue.set()
                             result = await asyncio.wait_for(action, 2)
@@ -5021,8 +5037,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                         if not action.done():
                             action.cancel()
                             await asyncio.gather(action, return_exceptions=True)
-                self.assertFalse(any(max(abs(f.move.x), abs(f.move.y)) > .01
-                                     for f in self.stream.sent if f.client_tick > pending))
+                if not cancel:
+                    self.assertFalse(any(max(abs(f.move.x), abs(f.move.y)) > .01
+                                         for f in self.stream.sent if f.client_tick > pending))
                 self.assert_released()
 
     async def test_navigation_recovers_each_sprint_only_after_a_canonical_walk_reset(self):
@@ -9373,8 +9390,8 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         if pending:
             pose = self.movement._input_position
             count = len(self.stream.sent)
-            for ground, tick in ((True, drive.client_tick - 1), (False, drive.client_tick)):
-                self.correct_position(*pose, on_ground=ground, tick=tick)
+            for ground, delta in ((True, (.03, 0., 0.)), (False, (0., 0., 0.))):
+                self.correct_position(*pose, on_ground=ground, tick=drive.client_tick - 1, delta=delta)
                 result = await self.bot.navigate(goal, rules=rules, ticks=30, timeout=2)
                 self.assertEqual((result.status, result.frames, len(self.stream.sent)), ("unknown", 0, count))
             self.correct_position(*pose, on_ground=True, tick=releases[0].client_tick)
@@ -12957,6 +12974,8 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
 
         self.stream.wait_for_packet = wait_for_packet
         self.stream.on_send = notify_open
+        # This navigation test checks the final click origin, not camera aiming.
+        self.movement.look_at_and_wait = AsyncMock()
         self.bot._inventory = Inventory(self.stream, 1)
         self.bot._containers = Containers(self.stream, self.movement, self.bot._inventory)
         result = await self.bot.approach_block(self.TARGET)
