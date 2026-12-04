@@ -2364,6 +2364,7 @@ class _StandingGraph:
         require_edit: bool = True, accept_terrain: Callable[[_TerrainFrontier], bool] | None = None,
         follow_partial: list[NavigationPlan] | None = None,
         should_pause: Callable[[], bool] | None = None,
+        defer_walk_edge: Callable[["_StandingGraph", Cell, Cell], bool] | None = None,
     ) -> Generator[int, None, NavigationPlan]:
         expanded = 0
         args = goal.goal, self.rules, self.blocks.dimension_id, start
@@ -2430,8 +2431,11 @@ class _StandingGraph:
                         tread_origin = actual_feet[0], height, actual_feet[2]
                 if tread_origin is None and entry_edge is not None:
                     return entry_edge(destination)
-            return graph.edge(source, destination, bounded=bounded, ascent_start=ascent_start if first else None,
-                              tread_origin=tread_origin, ordinary_start=ordinary_start if first else None)
+            result = graph.edge(source, destination, bounded=bounded, ascent_start=ascent_start if first else None,
+                                tread_origin=tread_origin, ordinary_start=ordinary_start if first else None)
+            if result is True and defer_walk_edge is not None and defer_walk_edge(graph, source, destination):
+                return None
+            return result
 
         def route_to(state, previous, *, using_states=False, edits_by_arrival=None, ranks=None):
             path = []
