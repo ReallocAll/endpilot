@@ -470,9 +470,13 @@ finally:
 The values report what the client submitted, including idle and teleport
 frames. They do not confirm server acceptance, foot position, or landing.
 Use `bot.movement_state.on_ground` for ground state from accepted server
-reports. It can be unknown or reflect an earlier report. Call the returned
-function to end the registration early. Registrations end with the joined
-session.
+reports. It can be unknown or reflect an earlier report. The separate
+`predicted_support_contact` field is `True` only while the current client-local
+contact and live terrain still prove support at the current predicted
+position. `None` means that proof is not current or not applicable. A local
+`True` is not server ground evidence and never changes `on_ground`. Call the
+returned function to end the registration early. Registrations end with the
+joined session.
 
 For ordinary grounded jumps, `jump()` and the jump control use the latest
 server-reported Jump Boost level I–III when predicting takeoff. The same boost
