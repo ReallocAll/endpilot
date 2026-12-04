@@ -6442,15 +6442,15 @@ class Movement:
 
         def defer_unresolved_descent(search_graph, source, destination):
             if not unresolved_descent_edges:
-                return False
+                return None
             pose = self._unreported_ground_pose(blocks)
             if pose is None or ordinary_departure() is not None:
-                return False
+                return None
             evidence = (search_graph.origin, search_graph.allow_gap, search_graph.allow_short_descent,
                         search_graph.allow_parkour, search_capabilities(), pose)
-            return any(pair == (source, destination) and saved == evidence
-                       and blocks._navigation_terrain_current(reads)
-                       for pair, saved, reads in unresolved_descent_edges)
+            return next((record for record in unresolved_descent_edges
+                         if record[0] == (source, destination) and record[1] == evidence
+                         and blocks._navigation_terrain_current(record[2])), None)
 
         def invalidate_walk_leg(source, destination, status, *, live_departure):
             cycle_current = unresolved_descent_cycle(source, destination, status, live_departure=live_departure)
@@ -6637,7 +6637,7 @@ class Movement:
                          accept_terrain=None, should_pause=None):
             nonlocal certified_handoff
             before = expanded
-            plan_used_deferral = False
+            used_deferrals = []
             can_dig, place_count, materials = resources.plan_inputs(ignore_permissions=ignore_permissions)
             can_place = place_count > 0 or bool(materials)
             can_edit = can_dig is not None or can_place
@@ -6657,14 +6657,16 @@ class Movement:
                     return fits
 
                 def probe_deferral(search_graph, source, destination):
-                    nonlocal plan_used_deferral
-                    deferred = defer_unresolved_descent(search_graph, source, destination)
-                    plan_used_deferral |= deferred
-                    return deferred
+                    record = defer_unresolved_descent(search_graph, source, destination)
+                    if record is None:
+                        return False
+                    if not any(record is saved for saved in used_deferrals):
+                        used_deferrals.append(record)
+                    return True
 
                 def run_plan(out_handoffs, *, defer=True):
-                    nonlocal expanded, plan_used_deferral
-                    plan_used_deferral = False
+                    nonlocal expanded
+                    used_deferrals.clear()
                     already_expanded = expanded
                     steps = planning_graph._plan_steps(
                         current, current_goal, limit=None if legacy else rules.max_expansions - expanded,
@@ -6697,7 +6699,7 @@ class Movement:
                 planning_graph._water_entry_filter = filter_water if planning_graph.allow_water else None
                 try:
                     plan = yield from run_plan(handoffs)
-                    if (plan_used_deferral and plan.status in ("unknown", "unreachable", "range_limited")
+                    if (used_deferrals and plan.status in ("unknown", "unreachable", "range_limited")
                             and not expired() and expanded < rules.max_expansions):
                         # An advisory deferral cannot establish impossibility or hide the existing
                         # bounded retry when no checked alternate was found.
@@ -6752,12 +6754,12 @@ class Movement:
             # Publish the call's permissions, including other dimensions. Searches
             # account for spent edits separately, for the lifetime of this action.
             plan = replace(plan, rules=plan_rules, expanded=expanded - before)
-            if plan_used_deferral and plan.status == "found" and not (plan.edits or plan.passages):
+            if used_deferrals and plan.status == "found" and not (plan.edits or plan.passages):
                 for source, destination in pairwise(plan.nodes):
                     if (source[1] - destination[1] == 1
                             and abs(source[0] - destination[0]) + abs(source[2] - destination[2]) == 1
                             and planning_graph.edge(source, destination, allow_ordinary=False) is True):
-                        certified_handoff = plan, source, destination
+                        certified_handoff = plan, (source, destination), tuple(used_deferrals)
                         break
             approach = (replace(follow_partial[0], rules=plan_rules, expanded=plan.expanded)
                         if follow_partial and plan.status in ("unknown", "unreachable", "range_limited") else None)
@@ -9007,11 +9009,11 @@ class Movement:
                                and active_plan is not None and active_plan.status == "found"
                                and not (active_plan.edits or active_plan.passages or proof_handoffs or terrain_prefix)
                                and certified_handoff is not None and certified_handoff[0] is active_plan
-                               and certified_handoff[1:] == (source, landing)
+                               and certified_handoff[1] == (source, landing)
                                and recovery_pose is not None and ordinary_departure() is None
-                               and any(evidence[-1] == recovery_pose
+                               and all(evidence[-2:] == (search_capabilities(), recovery_pose)
                                        and blocks._navigation_terrain_current(reads)
-                                       for _, evidence, reads in unresolved_descent_edges))
+                                       for _, evidence, reads in certified_handoff[2]))
             direct_stop = not short and (ordinary_land and (terminal or bounded_handoff) and at_center(source, x, z)
                       and (self._observed_ground is not False or descent_footing)
                       and self._standard_ground_motion(blocks)

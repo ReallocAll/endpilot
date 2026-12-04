@@ -30,7 +30,10 @@ class DescentRecoveryTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(grounding=grounding):
                 await self._check_descent(grounding)
 
-    async def _check_descent(self, grounding):
+    async def test_unrelated_rejection_does_not_replace_stale_deferral(self):
+        await self._check_descent(True, stale_deferral=True)
+
+    async def _check_descent(self, grounding, *, stale_deferral=False):
         h = test_navigation.BlockApproachTests()
         await h.asyncSetUp()
         try:
@@ -66,8 +69,27 @@ class DescentRecoveryTests(unittest.IsolatedAsyncioTestCase):
                                     allow_sprinting=False, allow_swimming=False, allow_parkour=False,
                                     max_digs=0, max_placements=0)
             events = []
+            changed = False
+
+            def capture(event):
+                nonlocal changed
+                events.append(event)
+                if (stale_deferral and not changed and event.kind == "plan" and event.adopted
+                        and ((-3, 71, 1), (-4, 70, 1)) in zip(event.plan.nodes, event.plan.nodes[1:])):
+                    # This upper corner belongs to the consulted diagonal rejection's
+                    # watch volume, but not the other rejection or the lower landing.
+                    position = (-2, 73, 2)
+                    self.assertEqual(h.blocks.observed_block(position).runtime_id, h.AIR)
+                    h.set_block(position, h.STONE)
+                    changed = True
+
             with h.time_navigation():
-                result = await h.bot.navigate(goal, rules=rules, ticks=220, timeout=18, on_event=events.append)
+                result = await h.bot.navigate(goal, rules=rules, ticks=220, timeout=18, on_event=capture)
+            if stale_deferral:
+                self.assertTrue(changed)
+                self.assertFalse(any(event.kind == "transition_completed" for event in events))
+                self.assertNotEqual(result.status, "reached")
+                return
             self.assertGreaterEqual(neutral_near_landing, 3)
             self.assertIs(reported, grounding)
             transitions = [event for event in events if event.kind == "transition_completed"]
