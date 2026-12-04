@@ -1744,8 +1744,7 @@ class Movement:
         landed_by_move = False
         if raw.packet_id == b.DisconnectPacket.ID:
             # A kick may arrive before the transport itself closes.
-            self._server_disconnected = True
-            self.close()
+            self._end_session()
             return
         if self._respawn_pending and raw.packet_id in (
             b.MovePlayerPacket.ID, b.CorrectPlayerMovePredictionPacket.ID, b.ServerPlayerPostMovePositionPacket.ID,
@@ -14247,6 +14246,11 @@ class Movement:
         item_use = None if build_item_use is None else build_item_use()
         return await self._send_input(False, block_actions=actions, before_send=before_send,
                                       item_use_transaction=item_use, manual_input=True)
+
+    def _end_session(self):
+        """Mark the transport terminal and abort any in-flight movement."""
+        self._server_disconnected = True
+        self.close()
 
     async def aclose(self):
         """Stop active movement and drain the input ticker before the transport closes."""
