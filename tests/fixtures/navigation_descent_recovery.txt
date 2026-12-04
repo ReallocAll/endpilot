@@ -1,0 +1,91 @@
+# Cropped observed terrain for the original #1 seed; hashed block IDs for protocol 2225.
+# x=-9..2; y=68..74; z=-4..3. Each row increases x; rows increase z, then y.
+# Layer 1 was observed air in all cells in this crop.
+0 824eef86 minecraft:dirt
+1 de3128b4 minecraft:grass_block
+2 a88e6325 minecraft:short_grass
+3 eb4347dc minecraft:leaf_litter
+4 54dd8d12 minecraft:birch_log
+5 dbf44120 minecraft:air
+6 fba6861a minecraft:leaf_litter
+7 67bdede8 minecraft:birch_leaves
+8 5bdd1223 minecraft:leaf_litter
+9 a1495c55 minecraft:leaf_litter
+A 00a55ba9 minecraft:leaf_litter
+B 576af652 minecraft:leaf_litter
+C abb9eec3 minecraft:leaf_litter
+D 7dcef1fd minecraft:oak_leaves
+E d98bf63c minecraft:leaf_litter
+F 6d49e4fe minecraft:leaf_litter
+G c19c81d7 minecraft:leaf_litter
+H 200a28f1 minecraft:leaf_litter
+I 834b5ffc minecraft:leaf_litter
+J aa10c7fb minecraft:leaf_litter
+K 313a7e23 minecraft:oak_log
+L dc273719 minecraft:leaf_litter
+M 8fbf4fc6 minecraft:rose_bush
+N cea60311 minecraft:rose_bush
+
+# y=68
+000000000000
+000000000000
+000000000000
+000000000000
+000000000000
+000000000000
+000000000000
+000000000000
+# y=69
+111110000001
+111100000001
+011110000001
+111110000001
+111110000001
+111111000001
+111111110011
+111111111111
+# y=70
+289HG111111M
+3925K1111115
+4ABIH1111115
+5995E1111115
+5BE531111115
+58F65511111A
+65GB56F51155
+5C3J5BB2253B
+# y=71
+5555565IC25N
+5555KLI25E55
+455555552555
+555558555555
+55555C5252F5
+555555555555
+555555555555
+555555555555
+# y=72
+77DDDDD55555
+77DDKDD55555
+47DDDDD55555
+777DDD555555
+775555555555
+55555555555D
+5555555555DD
+5555555555DD
+# y=73
+77DDDDD55555
+77DDKDD55555
+47DDDDD55555
+77DDDDD55555
+777555555555
+55555555555D
+5DDDDD5555DD
+5DDDDD5555DD
+# y=74
+5555DD777755
+775DKD555555
+4755D5555555
+755555555555
+555555555555
+555555555555
+5DDDD555555D
+5DDDDD55555D
