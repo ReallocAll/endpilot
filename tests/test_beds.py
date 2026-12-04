@@ -193,6 +193,14 @@ class BedTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ConnectionError, "test transport lost"):
             await self.bot.close()
 
+    async def test_reader_end_aborts_inflight_movement(self):
+        self.transport.incoming.put_nowait(ConnectionError("test transport lost"))
+        self.assertEqual((await self.bot.wait_for_session_end()).kind, "reader_end")
+        self.assertTrue(self.bot._movement._server_disconnected)
+        self.assertTrue(self.bot._movement._closing)
+        with self.assertRaises(ConnectionError):
+            await self.bot.close()
+
     async def test_sleep_requires_own_state_and_target_bed_and_wake_accepts_delta(self):
         b = self.b
         sleeping = asyncio.create_task(self.bot.sleep(FOOT, timeout=1))
