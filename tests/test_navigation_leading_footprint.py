@@ -69,8 +69,8 @@ class LeadingFootprintGapTests(unittest.IsolatedAsyncioTestCase):
         outcome=await self.bot.navigate(goal,rules=rules,ticks=1)
         self.assertEqual((outcome.status,self.jump_input()),("budget",[]))
 
-    async def test_leading_sideways_is_still_out_of_scope(self):
-        goal,rules=self.prepare(lateral=40.193)
+    async def test_leading_sideways_outside_checked_band_remains_out_of_scope(self):
+        goal,rules=self.prepare(lateral=40.1)
         outcome=await self.bot.navigate(goal,rules=rules,ticks=120)
         self.assertEqual((outcome.status,self.jump_input()),("unknown",[]))
 

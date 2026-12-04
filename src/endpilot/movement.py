@@ -5656,6 +5656,7 @@ class Movement:
         gap_side_corridor = None
         gap_side_frames = 0
         gap_recenter_leading = False
+        gap_recenter_ahead = None
         direct_walk_failed = False
         local_window_attempt = None
         staging_window = False
@@ -13513,6 +13514,7 @@ class Movement:
                             gap_side_corridor = None
                             gap_side_frames = 0
                             gap_recenter_leading = False
+                            gap_recenter_ahead = None
                             if adopted and flat_walk_origin is not None and walk_origin is not None and not any(self._velocity):
                                 gap_source = next((a for a, b in pairwise(prefix) if _is_gap_jump(a, b)), None)
                                 if gap_source is not None and walked_flat_to(gap_source, walk_origin):
@@ -13564,20 +13566,27 @@ class Movement:
                                                    and all(graph.in_bounds(cell) and dry_cruise_stance(cell)
                                                            for cell in (tail, current, *side)))
                                     ahead = tuple(a + b for a, b in zip(current, heading, strict=True))
-                                    rooted_front = (self._foot_cell(side_pose) == current
-                                                    and checked[:2] == (current, ahead)
-                                                    and .3 <= side_longitudinal < .5
-                                                    and abs(side_lateral) <= .1 + 1e-6
+                                    front_root = (self._foot_cell(side_pose) == current
+                                                  and checked[:2] == (current, ahead)
+                                                  and .3 <= side_longitudinal < .5)
+                                    rooted_front = (front_root and abs(side_lateral) <= .1 + 1e-6
                                                     and side_footprint == {current, ahead}
                                                     and all(map(dry_cruise_stance, (current, ahead))))
+                                    front_side = tuple(tuple(a + b for a, b in zip(cell, perpendicular, strict=True))
+                                                       for cell in (current, ahead))
+                                    rooted_front_side = (front_root and .28 <= abs(side_lateral) <= .35
+                                                         and side_footprint == {current, ahead, *front_side}
+                                                         and all(graph.in_bounds(cell) and dry_cruise_stance(cell)
+                                                                 for cell in (current, ahead, *front_side)))
                                     if (straight and (footprint == {tail, current} or centered_lane
-                                                      or rooted_side or rooted_front)
+                                                      or rooted_side or rooted_front or rooted_front_side)
                                             and graph.in_bounds(tail)):
                                         landing = prefix[prefix.index(gap_source)+1]
                                         gap_middle = tuple((a+b)//2 for a,b in zip(gap_source,landing,strict=True))
                                         reads = blocks._new_navigation_terrain_reads()
                                         with blocks._track_navigation_terrain(reads):
-                                            for px,py,pz in (tail,*checked,gap_middle,landing,*(side if rooted_side else ())):
+                                            extra_support = side if rooted_side else front_side if rooted_front_side else ()
+                                            for px,py,pz in (tail, *checked, gap_middle, landing, *extra_support):
                                                 for cy in range(py-1,py+4):
                                                     for layer in (0,1):
                                                         blocks.observed_block((px,cy,pz),layer=layer)
@@ -13585,9 +13594,12 @@ class Movement:
                                         if gap_walk_origin is not None:
                                             gap_offcenter_origin = offcenter
                                             gap_entry_tail = (tail, current, heading, plan, (gap_source,landing),
-                                                              side_pose if rooted_side or rooted_front else self._input_position,
-                                                              reads)
-                                            if rooted_front:
+                                                              side_pose if rooted_side or rooted_front or rooted_front_side
+                                                              else self._input_position, reads)
+                                            if rooted_front_side:
+                                                gap_side_corridor = (current, ahead, *front_side)
+                                                gap_recenter_ahead = ahead
+                                            elif rooted_front:
                                                 gap_side_corridor = (current, ahead)
                                                 gap_recenter_leading = True
                                             elif rooted_side:
@@ -13741,7 +13753,9 @@ class Movement:
                                 return abandon("unknown", "edge_unavailable")
                             px, _, pz = pose
                             side_x, side_z = (axis[0], axis[2]) if gap_recenter_leading else (axis[2], -axis[0])
-                            settled_cells = {entry} if gap_recenter_leading else {tail, entry}
+                            settled_cells = ({entry} if gap_recenter_leading else
+                                             {entry, gap_recenter_ahead} if gap_recenter_ahead is not None else
+                                             {tail, entry})
                             delta = (entry[0] + .5 - px) * side_x + (entry[2] + .5 - pz) * side_z
                             side_v = self._velocity[0] * side_x + self._velocity[2] * side_z
                             neutral = (abs(delta) <= .05 and side_v == 0.
@@ -13803,7 +13817,13 @@ class Movement:
                                         or any(self._velocity)):
                                     return abandon("unknown", "edge_unavailable")
                                 gap_entry_tail = (tail, entry, axis, entry_plan, pair, self._input_position, reads)
-                                gap_side_corridor = None
+                                if gap_recenter_ahead is not None:
+                                    gap_side_corridor = (entry, gap_recenter_ahead)
+                                    gap_recenter_ahead = None
+                                    gap_recenter_leading = True
+                                    gap_side_frames = 0
+                                else:
+                                    gap_side_corridor = None
                             walk_completed_ns = perf_counter_ns()
                             walk_slot_ns = await wait_walk_slot(_next_input_slot(completed_slot, walk_completed_ns))
                             continue
