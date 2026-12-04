@@ -11260,6 +11260,83 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                     self.assertGreater(approach_frames, 0)
                     self.assertAlmostEqual(launch.pos.z - launch.pos_delta.z, 7.5, delta=0.05)
 
+    def prepare_offcenter_gap(self, *, tail=True):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        support = {6, 7, 9, 10, 11}
+        if tail:
+            support.add(5)
+        for x in range(6, 11):
+            for z in range(4, 14):
+                for y in range(219, 224):
+                    cell = x, y, z
+                    supported = x == 8 and y == 219 and z in support
+                    self.set_block(cell, self.STONE if supported else self.AIR)
+                    self.set_block(cell, self.AIR, layer=1)
+        return FootGoal((8, 220, 11)), NavigationRules(5, 0, allow_sprinting=False)
+
+    async def test_gap_uses_checked_offcenter_approach_only_with_known_tail(self):
+        for tail in (False, True):
+            with self.subTest(tail=tail):
+                goal, rules = self.prepare_offcenter_gap(tail=tail)
+                self.stream.sent.clear()
+                self.set_position(8.5, 6.1, y=221.62001037597656, on_ground=True)
+                observed = self.movement.position
+                self.movement._input_position = tuple(list(observed))
+                self.assertEqual(observed, self.movement._input_position)
+                self.assertIsNot(observed, self.movement._input_position)
+                result = await self.bot.navigate(goal, rules=rules, ticks=90)
+                self.assertEqual(result.status, "reached" if tail else "unknown")
+                self.assertEqual(result.stand_position, goal.position if tail else None)
+                self.assertEqual(len(self.jump_input()), int(tail))
+
+    async def test_offcenter_gap_rechecks_receipt_at_transport(self):
+        b = self.binding
+        flags = b.PlayerAuthInputPacket.InputData
+        for change in ("tail", "local_tuple", "server_pose", "landing", "roof", "speed"):
+            with self.subTest(change=change):
+                goal, rules = self.prepare_offcenter_gap()
+                self.stream.sent.clear()
+                self.set_position(8.5, 6.1, y=221.62001037597656, on_ground=True)
+                old_send = self.stream.send
+                speed = self.movement._movement_speed
+                initial_step = change in ("tail", "local_tuple", "server_pose")
+                watched = flags.UP if initial_step else flags.START_JUMPING
+                injected = []
+
+                async def change_before_commit(packet, *, _before_send=None):
+                    if (isinstance(packet, b.PlayerAuthInputPacket)
+                            and watched in packet.input_data and not injected):
+                        injected.append(packet.client_tick)
+                        if change == "tail":
+                            self.set_block((8, 219, 5), self.AIR)
+                        elif change == "local_tuple":
+                            self.movement._input_position = tuple(list(self.movement._input_position))
+                        elif change == "server_pose":
+                            x, y, z = self.movement.position
+                            self.set_position(x, z, y=y, on_ground=True)
+                        elif change == "landing":
+                            self.set_block((8, 219, 9), self.AIR)
+                        elif change == "roof":
+                            self.set_block((8, 223, 8), self.STONE)
+                        else:
+                            self.movement._movement_speed = 0.30
+                    return await old_send(packet, _before_send=_before_send)
+
+                self.stream.send = change_before_commit
+                try:
+                    result = await self.bot.navigate(goal, rules=rules, ticks=90)
+                finally:
+                    self.stream.send = old_send
+                    self.movement._movement_speed = speed
+                self.assertTrue(injected)
+                self.assertEqual(result.status, "unknown")
+                if initial_step:
+                    self.assertEqual(result.frames, 0)
+                else:
+                    self.assertGreater(result.frames, 0)
+                self.assertEqual(self.jump_input(), [])
+
     async def test_gap_replanning_cannot_reuse_a_position_report_after_external_motion(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True
