@@ -6340,6 +6340,64 @@ class Movement:
             return graph.allow_parkour and (active_plan is None or not active_plan.edits)
 
         ordinary_departure = partial(self._navigation_ordinary_start, blocks)
+        unresolved_descent_edges = deque(maxlen=2)
+
+        def unresolved_descent_cycle(source, destination, status, *, live_departure):
+            if (status is not None or not live_departure or not ordinary_land
+                    or not isinstance(goal, FootGoal) or rules.max_digs != 0 or rules.max_placements != 0
+                    or rules.allow_open_doors or rules.open_passages or rules.pressure_passages
+                    or active_plan is None or active_plan.status != "found" or active_plan.edits or active_plan.passages
+                    or proof_handoffs or terrain_prefix or source[1] - destination[1] != 1
+                    or max(abs(source[0] - destination[0]), abs(source[2] - destination[2])) != 1
+                    or graph.uses_tread(source, destination) or graph.uses_traversal(source, destination)
+                    or ordinary_departure() is not None
+                    or graph.edge(source, destination, allow_ordinary=False) is not False):
+                return None
+            pose = self._unreported_ground_pose(blocks)
+            if pose is None:
+                unresolved_descent_edges.clear()
+                return None
+            evidence = (graph.origin, graph.allow_gap, graph.allow_short_descent,
+                        graph.allow_parkour, search_capabilities(), pose)
+            if any(previous != evidence or not blocks._navigation_terrain_current(reads)
+                   for _, previous, reads in unresolved_descent_edges):
+                unresolved_descent_edges.clear()
+            attempt = source, destination
+            prior = unresolved_descent_edges[-2] if len(unresolved_descent_edges) >= 2 else None
+            if prior is not None and prior[0] == attempt and unresolved_descent_edges[-1][0] != attempt:
+                other, _, other_reads = unresolved_descent_edges[-1]
+                other_source = other[0]
+                if source[1] == other_source[1] and max(abs(source[0] - other_source[0]),
+                                                        abs(source[2] - other_source[2])) <= 1:
+                    def current():
+                        return (pose == self._unreported_ground_pose(blocks)
+                                and evidence[-2] == search_capabilities()
+                                and blocks._navigation_terrain_current(prior[2])
+                                and blocks._navigation_terrain_current(other_reads))
+                    return current
+            reads = blocks._new_navigation_terrain_reads()
+            # Watch the launch and landing footprint's local collision volume.
+            with blocks._track_navigation_terrain(reads):
+                for x in range(min(source[0], destination[0]) - 1, max(source[0], destination[0]) + 2):
+                    for z in range(min(source[2], destination[2]) - 1, max(source[2], destination[2]) + 2):
+                        for y in range(destination[1] - 1, source[1] + 3):
+                            blocks.observed_block((x, y, z))
+                            blocks.observed_block((x, y, z), layer=1)
+            unresolved_descent_edges.append((attempt, evidence, reads))
+            return None
+
+        def invalidate_walk_leg(source, destination, status, *, live_departure):
+            cycle_current = unresolved_descent_cycle(source, destination, status, live_departure=live_departure)
+            revision = blocks._navigation_revision
+            invalidate("edge_unavailable")
+            if cycle_current is not None:
+                ended = interrupted()
+                if ended is not None:
+                    return ended
+                if (remaining > 0 and expanded < rules.max_expansions
+                        and revision == blocks._navigation_revision and cycle_current()):
+                    return outcome("unknown")
+            return None
 
         def traversal_leg(source, destination):
             if (not graph.uses_traversal(source, destination) or graph.is_door(source) or graph.is_door(destination)
@@ -13070,8 +13128,10 @@ class Movement:
                             if (self._teleport_pending is not None or current not in (anchor, next_cell)
                                     or (corner_corridor is None and anchor != next_cell and off_axis > 0.12)):
                                 invalidate("position_changed")
-                            elif walk_leg(anchor, next_cell, live_departure=current == anchor) is not True:
-                                invalidate("edge_unavailable")
+                            elif (edge := walk_leg(anchor, next_cell, live_departure=current == anchor)) is not True:
+                                stopped = invalidate_walk_leg(anchor, next_cell, edge, live_departure=current == anchor)
+                                if stopped is not None:
+                                    return stopped
                             elif blocked_flat_suffix():
                                 invalidate("edge_unavailable", preserve_cruise=True)
                             elif active_plan is not None and active_plan.status == "partial":
@@ -13529,8 +13589,11 @@ class Movement:
                                     return abandon("unknown", "landing_unconfirmed")
                             else:
                                 parkour_ground_cells = ()
-                            if walk_leg(anchor, route[0], live_departure=current == anchor) is not True:
-                                invalidate("edge_unavailable")
+                            edge = walk_leg(anchor, route[0], live_departure=current == anchor)
+                            if edge is not True:
+                                stopped = invalidate_walk_leg(anchor, route[0], edge, live_departure=current == anchor)
+                                if stopped is not None:
+                                    return stopped
                                 continue
                             extra = cruise_target(anchor, route)
 
