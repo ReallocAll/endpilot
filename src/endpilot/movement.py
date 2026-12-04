@@ -1684,13 +1684,13 @@ class Movement:
                 self._unconfirmed_ground_release_tick = None
                 self._unpredicted_release_tick = None
             elif (self._unpredicted_release_tick == release_tick and grounding[1]
-                    and grounding[0] >= release_tick):
-                # A release sent without a movement prediction is settled by any
-                # grounded receipt for a frame at or after it. The receipt's
-                # input origin is rebased to the corrected pose (the horizontal
-                # delta is that snap, not ongoing movement), and the frames that
-                # follow are neutral holds. A later correction, if any, is
-                # handled by the regular position invalidation.
+                    and grounding[0] >= release_tick
+                    and abs(grounding[3][0]) < _RELEASE_SETTLE_SPEED
+                    and abs(grounding[3][2]) < _RELEASE_SETTLE_SPEED):
+                # A release sent without a movement prediction is settled by a
+                # grounded receipt for a frame at or after it when the remaining
+                # horizontal delta is only the final snap. A moving receipt still
+                # leaves the release pending.
                 self._unconfirmed_ground_release_tick = None
                 self._unpredicted_release_tick = None
             return
@@ -1713,14 +1713,17 @@ class Movement:
         and no confirming correction is produced. Holding the grounded pose the
         server last acknowledged, after the release frame has been sent, proves
         the stop took effect; a receipt at or after the release remains owned by
-        the normal observer, and a stale delta (for example gravity while
-        standing) must not veto the held-pose receipt.
+        the normal observer. A stale vertical delta (for example gravity while
+        standing) or a settle-sized horizontal snap must not veto the receipt,
+        while a moving horizontal delta still leaves the release pending.
         """
         release_tick = self._unconfirmed_ground_release_tick
         if release_tick is None:
             return True
         grounding = self._server_grounding
         if (grounding is None or not grounding[1] or grounding[2] != self.position
+                or abs(grounding[3][0]) >= _RELEASE_SETTLE_SPEED
+                or abs(grounding[3][2]) >= _RELEASE_SETTLE_SPEED
                 or self._pending_landing is not None or self._jump_floor_y is not None):
             return False
         if grounding[0] >= release_tick:
