@@ -6393,6 +6393,8 @@ class Movement:
 
         ordinary_departure = partial(self._navigation_ordinary_start, blocks)
         unresolved_descent_edges = deque(maxlen=2)
+        recovery_handoff_used = False
+        certified_handoff = None
 
         def unresolved_descent_cycle(source, destination, status, *, live_departure):
             if (status is not None or not live_departure or not ordinary_land
@@ -6437,6 +6439,18 @@ class Movement:
                             blocks.observed_block((x, y, z), layer=1)
             unresolved_descent_edges.append((attempt, evidence, reads))
             return None
+
+        def defer_unresolved_descent(search_graph, source, destination):
+            if not unresolved_descent_edges:
+                return False
+            pose = self._unreported_ground_pose(blocks)
+            if pose is None or ordinary_departure() is not None:
+                return False
+            evidence = (search_graph.origin, search_graph.allow_gap, search_graph.allow_short_descent,
+                        search_graph.allow_parkour, search_capabilities(), pose)
+            return any(pair == (source, destination) and saved == evidence
+                       and blocks._navigation_terrain_current(reads)
+                       for pair, saved, reads in unresolved_descent_edges)
 
         def invalidate_walk_leg(source, destination, status, *, live_departure):
             cycle_current = unresolved_descent_cycle(source, destination, status, live_departure=live_departure)
@@ -6621,7 +6635,9 @@ class Movement:
         def search_steps(current, current_goal, start_eye, planning_graph, resources, placement_occupied, *,
                          entry_edge=None, offset_tread=False, origins=None, ignore_permissions=False, resume=(),
                          accept_terrain=None, should_pause=None):
+            nonlocal certified_handoff
             before = expanded
+            plan_used_deferral = False
             can_dig, place_count, materials = resources.plan_inputs(ignore_permissions=ignore_permissions)
             can_place = place_count > 0 or bool(materials)
             can_edit = can_dig is not None or can_place
@@ -6640,8 +6656,15 @@ class Movement:
                     skipped_water |= not fits
                     return fits
 
-                def run_plan(out_handoffs):
-                    nonlocal expanded
+                def probe_deferral(search_graph, source, destination):
+                    nonlocal plan_used_deferral
+                    deferred = defer_unresolved_descent(search_graph, source, destination)
+                    plan_used_deferral |= deferred
+                    return deferred
+
+                def run_plan(out_handoffs, *, defer=True):
+                    nonlocal expanded, plan_used_deferral
+                    plan_used_deferral = False
                     already_expanded = expanded
                     steps = planning_graph._plan_steps(
                         current, current_goal, limit=None if legacy else rules.max_expansions - expanded,
@@ -6657,6 +6680,7 @@ class Movement:
                         accept_terrain=accept_terrain if out_handoffs is None else None,
                         should_pause=should_pause,
                         follow_partial=follow_partial if out_handoffs is None else None,
+                        defer_walk_edge=probe_deferral if defer and unresolved_descent_edges else None,
                     )
                     with closing(steps):
                         while True:
@@ -6673,6 +6697,13 @@ class Movement:
                 planning_graph._water_entry_filter = filter_water if planning_graph.allow_water else None
                 try:
                     plan = yield from run_plan(handoffs)
+                    if (plan_used_deferral and plan.status in ("unknown", "unreachable", "range_limited")
+                            and not expired() and expanded < rules.max_expansions):
+                        # An advisory deferral cannot establish impossibility or hide the existing
+                        # bounded retry when no checked alternate was found.
+                        if handoffs is not None:
+                            handoffs.clear()
+                        plan = yield from run_plan(handoffs, defer=False)
                 finally:
                     planning_graph._water_entry_filter = previous_filter
                 if skipped_water and plan.status not in ("found", "partial", "budget"):
@@ -6721,6 +6752,13 @@ class Movement:
             # Publish the call's permissions, including other dimensions. Searches
             # account for spent edits separately, for the lifetime of this action.
             plan = replace(plan, rules=plan_rules, expanded=expanded - before)
+            if plan_used_deferral and plan.status == "found" and not (plan.edits or plan.passages):
+                for source, destination in pairwise(plan.nodes):
+                    if (source[1] - destination[1] == 1
+                            and abs(source[0] - destination[0]) + abs(source[2] - destination[2]) == 1
+                            and planning_graph.edge(source, destination, allow_ordinary=False) is True):
+                        certified_handoff = plan, source, destination
+                        break
             approach = (replace(follow_partial[0], rules=plan_rules, expanded=plan.expanded)
                         if follow_partial and plan.status in ("unknown", "unreachable", "range_limited") else None)
             return plan, expected_eye, tuple(handoffs), approach
@@ -8955,17 +8993,31 @@ class Movement:
                             raise
 
         async def descend(source, landing, *, terminal=False, descent_footing=False):
-            nonlocal remaining, submitted, release_input, accepted_level, use_ground_velocity
+            nonlocal remaining, submitted, release_input, accepted_level, use_ground_velocity, recovery_handoff_used
             previous_descent = self._predicted_descent if descent_footing else None
             buffer = _runout(source, landing)
             path_landing = (grass_path_walking is not None and grass_path_walking()
                             and blocks._dry_grass_path_stance(landing) is True)
             short = blocks._descent_landing(buffer, runout=True) is not True
             x, _, z = self._input_position
-            direct_stop = not short and (ordinary_land and terminal and at_center(source, x, z)
+            recovery_pose = self._unreported_ground_pose(blocks)
+            bounded_handoff = (not terminal and not recovery_handoff_used and isinstance(goal, FootGoal)
+                               and rules.max_digs == 0 and rules.max_placements == 0
+                               and not (rules.allow_open_doors or rules.open_passages or rules.pressure_passages)
+                               and active_plan is not None and active_plan.status == "found"
+                               and not (active_plan.edits or active_plan.passages or proof_handoffs or terrain_prefix)
+                               and certified_handoff is not None and certified_handoff[0] is active_plan
+                               and certified_handoff[1:] == (source, landing)
+                               and recovery_pose is not None and ordinary_departure() is None
+                               and any(evidence[-1] == recovery_pose
+                                       and blocks._navigation_terrain_current(reads)
+                                       for _, evidence, reads in unresolved_descent_edges))
+            direct_stop = not short and (ordinary_land and (terminal or bounded_handoff) and at_center(source, x, z)
                       and (self._observed_ground is not False or descent_footing)
                       and self._standard_ground_motion(blocks)
                       and blocks._short_descent(source, landing, buffer) is True)
+            handoff_stop = bool(bounded_handoff and direct_stop)
+            recovery_handoff_used |= handoff_stop
             short |= direct_stop or path_landing
             dx, dz = landing[0] - source[0], landing[2] - source[2]
             if ordinary_land and not short and source[1] - landing[1] == 1 and abs(dx) + abs(dz) == 1:
@@ -9147,11 +9199,13 @@ class Movement:
                 recovering = (descent is not None and descent.blocks is descent_blocks
                               and descent.landing[0] == step_tick and descent.position is not None)
                 crossed |= recovering
-                if (grounded or predicted) and crossed and resting_frames >= 2:
+                # Prediction may keep braking safe, but cannot authorize the recovered suffix.
+                ground_confirmed = grounded or (predicted and not handoff_stop)
+                if ground_confirmed and crossed and resting_frames >= 2:
                     if on_lower and abs(y - lower_y) <= 0.05 and (
                             not short or horizontal_speed() < _REST_SPEED):
                         accepted_level = landing[1]
-                        use_ground_velocity |= predicted
+                        use_ground_velocity |= predicted and not handoff_stop
                         return None
                     if not on_lower:
                         self._pending_landing = None
