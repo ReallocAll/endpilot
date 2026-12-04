@@ -5601,6 +5601,8 @@ class Movement:
         walk_slot_ns = None
         walk_completed_ns = 0
         gap_walk_origin = None
+        gap_offcenter_origin = gap_entry_tail = None
+        gap_tail_started = False
         direct_walk_failed = False
         local_window_attempt = None
         staging_window = False
@@ -12310,20 +12312,48 @@ class Movement:
                     stamp = gap_prediction_stamp() if wire_height_matches and at_rest else None
                     observed_here = (abs(observed[1] - eye_y) <= 0.05
                                      and math.hypot(observed[0] - sx - 0.5, observed[2] - sz - 0.5) <= 0.05)
+                    gap_observed_start = walk_origin if gap_offcenter_origin is None else gap_offcenter_origin[0][2]
                     walked_here = (not observed_here and stamp is not None and stamp == gap_walk_origin
-                                   and observed is walk_origin and y == observed[1]
+                                   and observed is gap_observed_start and y == observed[1]
+                                   and (gap_entry_tail is None or blocks._navigation_terrain_current(gap_entry_tail[-1]))
                                    and self._pending_landing is None and self._fall_velocity is None
                                    and _walking_footprint(sy, x, z) == {source}
-                                   and walked_flat_to(source, observed))
+                                   and verified_flat_approach(source, observed, carried=gap_offcenter_origin))
                     if not (observed_here or walked_here):
                         return abandon("unknown", "position_changed")
                     if y != observed[1] or (self._ground_correction_tick is None and not wire_height_matches):
                         return abandon("unknown", "edge_unavailable")
                     if walked_here or self._input_position == observed:
                         launch_stamp = stamp
-                    jump_tick = await send_input(
-                        False, jump_pressed=True, landing_target=(sy, landing_columns), move_vector=(0.0, 1.0),
-                    )
+                    launch_args = {}
+                    if walked_here and gap_entry_tail is not None:
+                        _, _, _, entry_plan, pair, _, entry_reads = gap_entry_tail
+                        launch_local = self._input_position
+
+                        def commit_offcenter_gap(_tick):
+                            if (active_plan is not entry_plan or pair != (source, landing)
+                                    or self._input_position is not launch_local or self.position is not observed
+                                    or self._stop_requested or not dimension_is_current() or self._teleport_pending is not None
+                                    or self._unconfirmed_ground_release_tick is not None
+                                    or self._pending_landing is not None or self._fall_velocity is not None
+                                    or self._jump_floor_y is not None or self._jump_was_pressed
+                                    or self._sprint_key or self._sprinting or self._sneaking
+                                    or any(self._velocity) or not self._standard_ground_motion(blocks)
+                                    or gap_prediction_stamp() != stamp or not blocks._navigation_terrain_current(entry_reads)
+                                    or not verified_flat_approach(source, observed, carried=gap_offcenter_origin)
+                                    or graph.edge(source, landing, allow_ordinary=False) is not True):
+                                raise _StraightWalkUnsafe
+
+                        launch_args["on_transport_send"] = commit_offcenter_gap
+                    try:
+                        jump_tick = await send_input(
+                            False, jump_pressed=True, landing_target=(sy, landing_columns), move_vector=(0.0, 1.0),
+                            **launch_args,
+                        )
+                    except _StraightWalkUnsafe:
+                        if not launch_args:
+                            raise
+                        return abandon("unknown", "edge_unavailable")
                     use_ground_velocity = True
                     release_input = True
                     forward_frames = 1
@@ -13367,11 +13397,48 @@ class Movement:
                                     planned_edit = planned_passage = None
                                     break
                             route = deque(prefix)
-                            gap_walk_origin = None
+                            gap_walk_origin = gap_offcenter_origin = gap_entry_tail = None
+                            gap_tail_started = False
                             if adopted and flat_walk_origin is not None and walk_origin is not None and not any(self._velocity):
                                 gap_source = next((a for a, b in pairwise(prefix) if _is_gap_jump(a, b)), None)
                                 if gap_source is not None and walked_flat_to(gap_source, walk_origin):
                                     gap_walk_origin = gap_prediction_stamp()
+                            elif (adopted and start_eye is None and isinstance(goal, FootGoal)
+                                  and plan.status == "found" and not plan.edits and not plan.passages
+                                  and not proof_handoffs and not terrain_prefix and not rolling
+                                  and ordinary_land and not parkour_ground_cells and ladder_deck is None and water_footing is None
+                                  and self.position_observation is not None
+                                  and self.position_observation.position is self.position
+                                  and self.position == self._input_position and self._observed_ground is True
+                                  and self._jump_floor_y is None and not self._jump_was_pressed
+                                  and not (self._sprint_key or self._sprinting or self._sneaking)
+                                  and not any(self._velocity) and self._pending_landing is None
+                                  and self._fall_velocity is None and self._unconfirmed_ground_release_tick is None
+                                  and self._teleport_pending is None and flat_walk_start(current)
+                                  and all(map(dry_cruise_stance, _walking_footprint(current[1], x, z)))):
+                                gap_source = next((a for a, b in pairwise(prefix) if _is_gap_jump(a, b)), None)
+                                offcenter = (self._tick, self._pose_generation, self.position), ()
+                                checked = verified_flat_approach(gap_source, self.position, carried=offcenter) if gap_source is not None else ()
+                                if len(checked) >= 2:
+                                    heading = tuple(b-a for a,b in zip(checked[0], checked[1], strict=True))
+                                    tail = tuple(a-b for a,b in zip(current, heading, strict=True))
+                                    footprint = _walking_footprint(current[1], x, z)
+                                    straight = all(tuple(b-a for a,b in zip(left,right,strict=True)) == heading
+                                                   for left,right in pairwise(checked))
+                                    if straight and footprint == {tail, current} and graph.in_bounds(tail):
+                                        landing = prefix[prefix.index(gap_source)+1]
+                                        gap_middle = tuple((a+b)//2 for a,b in zip(gap_source,landing,strict=True))
+                                        reads = blocks._new_navigation_terrain_reads()
+                                        with blocks._track_navigation_terrain(reads):
+                                            for px,py,pz in (tail,*checked,gap_middle,landing):
+                                                for cy in range(py-1,py+4):
+                                                    for layer in (0,1):
+                                                        blocks.observed_block((px,cy,pz),layer=layer)
+                                        gap_walk_origin = gap_prediction_stamp()
+                                        if gap_walk_origin is not None:
+                                            gap_offcenter_origin = offcenter
+                                            gap_entry_tail = (tail, current, heading, plan, (gap_source,landing),
+                                                              self._input_position, reads)
                             if ordinary_land:
                                 update_flat_watch(prefix)
                             notify_plan = on_plan is not None and adopted
@@ -13984,9 +14051,39 @@ class Movement:
                                     return abandon("unknown", "edge_unavailable")
                                 continue
                             # The checked neutral sprint release above preserves dry contact.
+                            checked_offcenter_tail = False
                             if gap_walk_origin is not None:
                                 if not self._standard_ground_motion(blocks):
                                     gap_walk_origin = None
+                                elif gap_entry_tail is not None and gap_entry_tail[0] in _walking_footprint(current_y,x,z):
+                                    tail, entry, axis, entry_plan, _, captured_local, entry_reads = gap_entry_tail
+                                    next_straight = tuple(a+b for a,b in zip(entry,axis,strict=True))
+                                    if not (paced_walk and anchor == entry and route[0] in (entry, next_straight) and not turning):
+                                        return abandon("unknown", "edge_unavailable")
+                                    exact_corridor = tail, entry, next_straight
+                                    entry_proposal = None
+
+                                    def check_entry_tail(origin, proposal):
+                                        nonlocal entry_proposal
+                                        if (self._input_position is not origin or active_plan is not entry_plan
+                                                or not self._standard_ground_motion(blocks)
+                                                or gap_prediction_stamp() != gap_walk_origin
+                                                or (not gap_tail_started and origin is not captured_local)
+                                                or not blocks._navigation_terrain_current(entry_reads)):
+                                            raise _StraightWalkUnsafe
+                                        if sum((proposal[i]-origin[i])*axis[i] for i in (0,2)) < -1e-12:
+                                            raise _StraightWalkUnsafe
+                                        check_cruise_step(origin, proposal, corridor=exact_corridor)
+                                        entry_proposal = origin, proposal
+
+                                    def commit_entry_tail(_tick):
+                                        if entry_proposal is None or self._stop_requested or not dimension_is_current():
+                                            raise _StraightWalkUnsafe
+                                        check_entry_tail(*entry_proposal)
+
+                                    validate = check_entry_tail
+                                    walk_args["on_transport_send"] = commit_entry_tail
+                                    checked_offcenter_tail = True
                                 elif validate is None:
                                     validate = partial(check_cruise_step, corridor=(anchor, route[0]))
                             send_slot_ns = None
@@ -14001,6 +14098,8 @@ class Movement:
                                         directions, walk_args, validate, send_slot_ns,
                                         passage_validate=passage_validate, track_walk=track_walk, contact_cruise=contact_cruise,
                                     )
+                                    if checked_offcenter_tail:
+                                        gap_tail_started = True
                                 else:
                                     if max(map(abs, directions)) > .01:
                                         walk_args["on_transport_send"] = mark_walkoff_submission
