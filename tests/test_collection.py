@@ -346,6 +346,9 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
                               445: "minecraft:iron_pickaxe", IRON_AXE: "minecraft:iron_axe",
                               OAK_LOG_ITEM: "minecraft:oak_log", **(item_names or {})}
         bot._start_session(session)
+        # Collection storage tests use the real movement loop for mining, but do
+        # not exercise camera aiming; keep container opens from waiting on it.
+        bot._movement.look_at_and_wait = AsyncMock()
         self.addAsyncCleanup(bot.close)
         await self.emit(
             self.pose(),
