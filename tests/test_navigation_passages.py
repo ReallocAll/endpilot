@@ -38,6 +38,8 @@ class NavigationPassageTests(_PlacementHarness):
         movement = Movement(self.packets, 7)
         movement._unsubscribe = self.packets.subscribe_raw(movement._on_packet)
         movement._gap_jump_allowed = lambda: True
+        # These tests check navigation click ownership, not camera aiming.
+        movement.look_at_and_wait = AsyncMock()
         self.blocks._player_game_type = "SURVIVAL"
         self.bot._movement = self.blocks.movement = self.containers.movement = self.movement = movement
         self.bot._inventory = self.inventory
