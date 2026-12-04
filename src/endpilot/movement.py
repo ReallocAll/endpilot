@@ -13545,12 +13545,20 @@ class Movement:
                                     # while the entire dry starting footprint stays in one lane.
                                     centered_lane = (footprint == {current} and -.125 <= longitudinal <= 0
                                                      and abs(lateral) <= .1 + 1e-6)
-                                    offset = (-1 if lateral < 0 else 1)
+                                    side_pose = self._input_position
+                                    sx = side_pose[0] - current[0] - .5
+                                    sz = side_pose[2] - current[2] - .5
+                                    side_longitudinal = sx * heading[0] + sz * heading[2]
+                                    side_lateral = sx * heading[2] - sz * heading[0]
+                                    offset = -1 if side_lateral < 0 else 1
                                     perpendicular = (offset * heading[2], 0, -offset * heading[0])
                                     side = tuple(tuple(a + b for a, b in zip(cell, perpendicular, strict=True))
                                                  for cell in (tail, current))
-                                    rooted_side = (-.5 <= longitudinal <= -.3 and .28 <= abs(lateral) <= .35
-                                                   and footprint == {tail, current, *side}
+                                    side_footprint = _walking_footprint(current[1], side_pose[0], side_pose[2])
+                                    rooted_side = (self._foot_cell(side_pose) == current
+                                                   and -.5 <= side_longitudinal <= -.3
+                                                   and .28 <= abs(side_lateral) <= .35
+                                                   and side_footprint == {tail, current, *side}
                                                    and all(graph.in_bounds(cell) and dry_cruise_stance(cell)
                                                            for cell in (tail, current, *side)))
                                     if (straight and (footprint == {tail, current} or centered_lane or rooted_side)
@@ -13567,7 +13575,7 @@ class Movement:
                                         if gap_walk_origin is not None:
                                             gap_offcenter_origin = offcenter
                                             gap_entry_tail = (tail, current, heading, plan, (gap_source,landing),
-                                                              self._input_position, reads)
+                                                              side_pose if rooted_side else self._input_position, reads)
                                             if rooted_side:
                                                 gap_side_corridor = (tail, current, *side)
                             if ordinary_land:
