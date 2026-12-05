@@ -4386,7 +4386,7 @@ class Bot:
         tool_chests: Sequence[HarvestToolChest] | None = None, storage: CollectionStorage | None = None,
         additions: CollectionTargetQueue | None = None, target_start_timeout: float | None = None,
         pickup_wait_timeout: float | None = None, break_start_timeout: float | None = None,
-        drop_follow_start_timeout: float | None = None,
+        drop_follow_start_timeout: float | None = None, work_timeout: float | None = None,
     ) -> BlockCollectionBatch:
         """Collect unique targets in input order, up to count.
 
@@ -4422,6 +4422,15 @@ class Bot:
         cancel an already-started follow, shorten passive pickup waiting, or
         limit storage navigation or transfers.
 
+        A finite, nonnegative work_timeout is an alternative to the four
+        phase cutoffs above, measured from call entry including queueing.
+        It stops new targets or mining STARTs, caps passive pickup waiting,
+        and stops submitting directed inputs for an ordinary drop follow.
+        It does not cut short releases, an already submitted break, approach,
+        equipment or storage work. The per-target timeout still applies;
+        this is not a batch return or server delivery deadline. Do not
+        combine it with individual phase cutoffs.
+
         Pass a fresh additions queue to admit more coordinates during this
         call. Initial and added targets share the count limit. Admitting a
         coordinate snapshots its current block and includes it in positions.
@@ -4449,6 +4458,7 @@ class Bot:
             tool_chest=tool_chest, tool_chests=tool_chests, storage=storage, additions=additions,
             target_start_timeout=target_start_timeout, pickup_wait_timeout=pickup_wait_timeout,
             break_start_timeout=break_start_timeout, drop_follow_start_timeout=drop_follow_start_timeout,
+            work_timeout=work_timeout,
         )
 
     async def collect_by_count(

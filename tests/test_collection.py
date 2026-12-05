@@ -1219,6 +1219,91 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result.status, result.pickup_confirmed, result.inventory_delta), ("collected", True, 1))
         self.assertFalse(bot._blocks._mining_release_unconfirmed)
 
+    async def test_work_timeout_stops_direction_but_keeps_neutral_release_and_receipt(self):
+        bot = await self.batch_bot()
+        b = self.b
+        from time import monotonic
+
+        shift = 0.
+        codec_crossed = asyncio.Event()
+        native_encode = self.packets.protocol.encode
+        directional_encoded = 0
+
+        def encode(packet):
+            nonlocal directional_encoded, shift
+            if isinstance(packet, b.PlayerAuthInputPacket) and (packet.move.x or packet.move.y):
+                directional_encoded += 1
+                if directional_encoded == 2:
+                    shift = 1.
+                    codec_crossed.set()
+            return native_encode(packet)
+
+        with (patch("endpilot.collection.monotonic", lambda: monotonic() + shift),
+              patch.object(self.packets.protocol, "encode", side_effect=encode)):
+            task = asyncio.create_task(bot.collect_targets((TARGET, SECOND_TARGET), ticks=0, search_radius=0, timeout=2., work_timeout=.7))
+            await self.expect_batch_start(TARGET)
+            await self.finish_batch_break(TARGET,runtime_id=101)
+            first = await asyncio.wait_for(self.wire.outgoing.get(),1.)
+            self.assertTrue(first.move.x or first.move.y)
+            await asyncio.wait_for(codec_crossed.wait(),1.)
+            release_first = await asyncio.wait_for(self.wire.outgoing.get(),1.)
+            self.assertFalse(release_first.move.x or release_first.move.y)
+            # Emulate matching protocol observations while the release is in flight.
+            await self.emit(self.take(101),self.slot(2,DIRT,1))
+            release_second = await asyncio.wait_for(self.wire.outgoing.get(),1.)
+            self.assertFalse(release_second.move.x or release_second.move.y)
+            result = await asyncio.wait_for(task, 1.)
+            row, = result.results
+            self.assertIn(SECOND_TARGET, result.positions)
+        self.assertEqual(row.status,"collected")
+        self.assertTrue(row.pickup_confirmed)
+        self.assertEqual(row.inventory_delta,1)
+        self.assertFalse(bot._blocks._mining_release_unconfirmed)
+        self.assertTrue(self.wire.outgoing.empty())
+
+    async def test_work_timeout_caps_passive_pickup_wait(self):
+        bot = await self.batch_bot()
+        loop = asyncio.get_running_loop()
+        base = loop.time()
+        clock = 0.
+        with (patch.object(loop, "time", lambda: base + clock),
+              patch("endpilot.collection.monotonic", lambda: base + clock)):
+            task = asyncio.create_task(bot.collect_targets(
+                (TARGET, SECOND_TARGET), ticks=0, search_radius=0, timeout=3., work_timeout=.25,
+            ))
+            try:
+                await self.expect_batch_start(TARGET)
+                await self.emit(self.block(HASHED_AIR_RUNTIME_ID),
+                                self.drop(101, position=tuple(n + .5 for n in TARGET)), self.take(101))
+                self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+                self.assertFalse(task.done())
+                clock = .25
+                for _ in range(32):
+                    if task.done():
+                        break
+                    await asyncio.sleep(0)
+                self.assertTrue(task.done(), "missing inventory outlived the cooperative cutoff")
+                row, = task.result().results
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual((row.status, row.collector_id, row.inventory_delta, row.timed_out),
+                         ("inventory_unconfirmed", PLAYER, 0, True))
+        self.assertTrue(self.wire.outgoing.empty())
+
+    async def test_work_timeout_validates_before_any_input(self):
+        bot = await self.batch_bot()
+        for value in (-1., math.inf, math.nan, True):
+            with self.assertRaisesRegex(ValueError, "work_timeout"):
+                await bot.collect_targets((TARGET,), work_timeout=value)
+        for phase in ("target_start_timeout", "pickup_wait_timeout", "break_start_timeout",
+                      "drop_follow_start_timeout"):
+            with self.assertRaisesRegex(ValueError, "work_timeout"):
+                await bot.collect_targets((TARGET,), work_timeout=1., **{phase: 0.})
+        result = await bot.collect_targets((TARGET,), work_timeout=0.)
+        self.assertEqual((result.positions, result.results), ((TARGET,), ()))
+        self.assertTrue(self.wire.outgoing.empty())
+
     async def test_pickup_wait_cutoff_requires_a_finite_nonnegative_duration(self):
         bot = await self.batch_bot()
         for value in (-1., math.inf, math.nan, True):

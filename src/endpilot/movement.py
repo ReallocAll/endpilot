@@ -4174,7 +4174,8 @@ class Movement:
                             stop_distance: float = 1.5, _resolve=None,
                             _clearance: Callable[[Point, Point], bool | None] | None = None,
                             _start: Callable[[], bool] | None = None,
-                            _direction_start: Callable[[], bool] | None = None) -> int:
+                            _direction_start: Callable[[], bool] | None = None,
+                            _direction_continue: Callable[[], bool] | None = None) -> int:
         """Track an observed actor for up to ticks frames, releasing input on exit.
 
         Return submitted moving frames, not a server-confirmed arrival.
@@ -4192,12 +4193,14 @@ class Movement:
 
         def submit_direction() -> None:
             nonlocal direction_started
+            if _direction_continue is not None and not _direction_continue():
+                raise _FollowTargetLost
             if not direction_started:
-                if not _direction_start():
+                if _direction_start is not None and not _direction_start():
                     raise _FollowTargetLost
                 direction_started = True
 
-        guard = submit_direction if _direction_start is not None else None
+        guard = submit_direction if _direction_start is not None or _direction_continue is not None else None
 
         def validate_step(start: Point, end: Point) -> None:
             feet = (start[0], start[1] - 1.62, start[2])
@@ -4206,7 +4209,8 @@ class Movement:
                 raise _FollowTargetLost
 
         async with self._action_lock:
-            if _direction_start is not None and not _direction_start():
+            if ((_direction_start is not None and not _direction_start())
+                    or (_direction_continue is not None and not _direction_continue())):
                 return 0
             if self._closing:
                 raise ConnectionError("movement is closed")
@@ -4224,13 +4228,16 @@ class Movement:
                 if self._input_position is None:
                     await self.wait_for_position_sync()
                 if ((_start is not None and (self._stop_requested or not _start()))
-                        or (_direction_start is not None and not _direction_start())):
+                        or (_direction_start is not None and not _direction_start())
+                        or (_direction_continue is not None and not _direction_continue())):
                     release = False
                     return 0
                 for _ in range(ticks):
                     if self._server_disconnected:
                         self._raise_server_disconnected()
-                    if self._stop_requested or (guard is not None and not direction_started and not _direction_start()):
+                    if (self._stop_requested
+                            or (_direction_start is not None and not direction_started and not _direction_start())
+                            or (_direction_continue is not None and not _direction_continue())):
                         break
                     actor = resolve(self._follow_target_id)
                     if actor is None:
