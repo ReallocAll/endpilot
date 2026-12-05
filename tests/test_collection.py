@@ -980,6 +980,122 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
         self.wire.emit(*packets)
         self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
 
+    async def test_pickup_wait_cutoff_requires_a_finite_nonnegative_duration(self):
+        bot = await self.batch_bot()
+        for value in (-1., math.inf, math.nan, True):
+            with self.assertRaises(ValueError):
+                await bot.collect_targets((TARGET,), pickup_wait_timeout=value)
+        self.assertTrue(self.wire.outgoing.empty())
+
+    async def test_pickup_wait_cutoff_retains_completed_prefix_and_unconfirmed_take(self):
+        bot = await self.batch_bot()
+        subscribers = set(self.packets._subscribers)
+        loop = asyncio.get_running_loop()
+        base = loop.time()
+        clock = 0.
+        with patch.object(loop, "time", lambda: base + clock), patch(
+            "endpilot.collection.monotonic", lambda: base + clock,
+        ):
+            task = asyncio.create_task(bot.collect_targets(
+                (TARGET, SECOND_TARGET, THIRD_TARGET), ticks=0, search_radius=0,
+                timeout=2.5, target_start_timeout=.25, pickup_wait_timeout=.25,
+            ))
+            try:
+                await self.expect_batch_start(TARGET)
+                await self.finish_batch_break(TARGET, runtime_id=101, total=1)
+                await self.expect_batch_start(SECOND_TARGET)
+                await self.emit(self.block(HASHED_AIR_RUNTIME_ID, position=SECOND_TARGET),
+                                self.drop(102, position=tuple(n+.5 for n in SECOND_TARGET)), self.take(102))
+                self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+                clock = .25
+                for _ in range(32):
+                    if task.done():
+                        break
+                    await asyncio.sleep(0)
+                self.assertTrue(task.done(), "still waiting on missing inventory beyond the cutoff")
+                result = task.result()
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(result.positions, (TARGET, SECOND_TARGET, THIRD_TARGET))
+        self.assertIsNone(result.active)
+        self.assertEqual([(r.position,r.status,r.collector_id,r.inventory_delta,r.pickup_confirmed,r.timed_out)
+                          for r in result.results],
+                         [(TARGET,"collected",PLAYER,1,True,False),
+                          (SECOND_TARGET,"inventory_unconfirmed",PLAYER,0,False,True)])
+        self.assertEqual(result.results[1].drops[0].runtime_id, 102)
+        self.assertEqual(bot.observed_block(THIRD_TARGET).runtime_id, ORE)
+        self.assertIsNone(bot.mining_target)
+        self.assertFalse(bot._block_collector._lock.locked())
+        self.assertEqual(set(self.packets._subscribers),subscribers)
+        self.assertTrue(self.wire.outgoing.empty())
+
+    async def check_pickup_wait_cutoff_does_not_cancel_release(self, *, inventory_receipt):
+        bot = await self.batch_bot()
+        loop = asyncio.get_running_loop()
+        base = loop.time()
+        clock = 0.
+        attempted=asyncio.Event()
+        allowed=asyncio.Event()
+        cancelled=asyncio.Event()
+        send=self.wire.send
+        async def latched(data):
+            packet=self.wire.protocol.decode(next(read_batch(data)))
+            actions=getattr(packet,"player_block_actions",None) or ()
+            if actions and actions[0].player_action_type.name=="ABORT_DESTROY_BLOCK":
+                attempted.set()
+                try:
+                    await allowed.wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+            await send(data)
+        with patch.object(loop,"time",lambda:base+clock), patch.object(self.wire,"send",latched):
+            task=asyncio.create_task(bot.collect_targets(
+                (TARGET,),ticks=0,search_radius=0,timeout=2.5,pickup_wait_timeout=.25))
+            try:
+                await self.expect_batch_start(TARGET)
+                await self.emit(self.block(HASHED_AIR_RUNTIME_ID), self.drop(), self.take())
+                for _ in range(32):
+                    if attempted.is_set(): break
+                    await asyncio.sleep(0)
+                self.assertTrue(attempted.is_set())
+                if inventory_receipt:
+                    await self.emit(self.slot(2,DIRT,1))
+                clock=.25
+                for _ in range(8):
+                    await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                self.assertFalse(cancelled.is_set())
+                self.assertTrue(self.wire.outgoing.empty())
+                allowed.set()
+                self.assertEqual(await self.next_actions(),["ABORT_DESTROY_BLOCK","STOP_DESTROY_BLOCK"])
+                for _ in range(32):
+                    if task.done(): break
+                    await asyncio.sleep(0)
+                self.assertTrue(task.done())
+                result=task.result()
+            finally:
+                allowed.set()
+                task.cancel()
+                await asyncio.gather(task,return_exceptions=True)
+        self.assertFalse(cancelled.is_set())
+        self.assertEqual(len(result.results),1)
+        rec=result.results[0]
+        self.assertEqual(rec.collector_id,PLAYER)
+        self.assertTrue(rec.block_after.is_air)
+        self.assertEqual(rec.status,"collected" if inventory_receipt else "inventory_unconfirmed")
+        self.assertEqual(rec.pickup_confirmed,inventory_receipt)
+        self.assertEqual(rec.timed_out,not inventory_receipt)
+        self.assertIsNone(bot.mining_target)
+        self.assertTrue(self.wire.outgoing.empty())
+
+    async def test_pickup_wait_cutoff_does_not_cancel_release_send(self):
+        await self.check_pickup_wait_cutoff_does_not_cancel_release(inventory_receipt=False)
+
+    async def test_pickup_wait_cutoff_keeps_receipt_observed_during_release(self):
+        await self.check_pickup_wait_cutoff_does_not_cancel_release(inventory_receipt=True)
+
     async def test_batch_counts_distinct_positions_in_input_order(self):
         bot = await self.batch_bot()
         batch = asyncio.create_task(bot.collect_targets(
