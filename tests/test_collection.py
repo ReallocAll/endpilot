@@ -4447,6 +4447,135 @@ async def main(bot, item_id):
         self.assertEqual(bot.observed_block(SECOND_TARGET).runtime_id, ORE)
         self.assertTrue(any(actor.runtime_id == 193 for actor in bot.observed_entities))
 
+    async def test_mixed_own_take_preserves_an_already_started_input_release(self):
+        bot = await self.batch_bot()
+        drop = await self.mixed_drop(bot)
+        original = self.wire.send
+        first_neutral = asyncio.Event()
+        allow_return = asyncio.Event()
+        frames = []
+
+        async def send(data):
+            packet = self.wire.protocol.decode(next(read_batch(data)))
+            await original(data)
+            if not isinstance(packet, self.b.PlayerAuthInputPacket):
+                return
+            directed = bool(packet.move.x or packet.move.y)
+            frames.append(directed)
+            if frames == [True, False]:
+                first_neutral.set()
+                await allow_return.wait()
+
+        with patch.object(self.wire, "send", send):
+            task = asyncio.create_task(bot.collect_mixed_targets((drop,), ticks=1, timeout=3))
+            try:
+                await asyncio.wait_for(first_neutral.wait(), 1)
+                await self.emit(self.take(drop.runtime_id))
+                async with asyncio.timeout(1):
+                    while any(actor.runtime_id == drop.runtime_id for actor in bot.observed_drops):
+                        await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                allow_return.set()
+                result = await asyncio.wait_for(task, 1)
+            finally:
+                allow_return.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        picked, = result.results
+        self.assertEqual((picked.status, picked.pickup.item_entity_id), ("picked_up", drop.entity_id))
+        self.assertEqual(frames, [True, False, False])
+
+    async def check_mixed_own_take_with_failed_release(self, *, failure):
+        bot = await self.batch_bot()
+        drop = await self.mixed_drop(bot)
+        original = self.wire.send
+        active = asyncio.Event()
+        fail = asyncio.Event()
+        frames = []
+
+        async def send(data):
+            packet = self.wire.protocol.decode(next(read_batch(data)))
+            await original(data)
+            if not isinstance(packet, self.b.PlayerAuthInputPacket):
+                return
+            frames.append(bool(packet.move.x or packet.move.y))
+            if frames == [True, False]:
+                active.set()
+                await fail.wait()
+                if failure == "send":
+                    raise OSError("release return failed")
+
+        with patch.object(self.wire, "send", send):
+            cap = .4 if failure == "timeout" else 2
+            task = asyncio.create_task(bot.collect_mixed_targets((drop, TARGET), ticks=1, timeout=cap))
+            try:
+                await asyncio.wait_for(active.wait(), 1)
+                await self.emit(self.take(drop.runtime_id))
+                async with asyncio.timeout(1):
+                    while any(actor.runtime_id == drop.runtime_id for actor in bot.observed_drops):
+                        await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                if failure == "send":
+                    fail.set()
+                    with self.assertRaisesRegex(OSError, "release return failed") as caught:
+                        await asyncio.wait_for(task, 1)
+                    picked = caught.exception.collection_progress.active
+                elif failure == "world":
+                    await self.emit(self.b.ChangeDimensionPacket(dimension_id=0), self.pose())
+                    fail.set()
+                    with self.assertRaisesRegex(RuntimeError, "world changed") as caught:
+                        await asyncio.wait_for(task, 1)
+                    picked = caught.exception.collection_progress.active
+                else:
+                    picked, = (await asyncio.wait_for(task, 1)).results
+                    self.assertEqual(picked.status, "pickup_release_unconfirmed")
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        self.assertEqual(picked.pickup.item_entity_id, drop.entity_id)
+        self.assertEqual(frames, [True, False])
+        if failure != "world":
+            self.assertEqual(bot.observed_block(TARGET).runtime_id, ORE)
+        while not self.wire.outgoing.empty():
+            packet = self.wire.outgoing.get_nowait()
+            self.assertFalse(getattr(packet, "player_block_actions", None))
+
+    async def test_mixed_own_take_retains_evidence_if_cleanup_errors(self):
+        await self.check_mixed_own_take_with_failed_release(failure="send")
+
+    async def test_mixed_own_take_does_not_admit_next_target_if_cleanup_times_out(self):
+        await self.check_mixed_own_take_with_failed_release(failure="timeout")
+
+    async def test_mixed_own_take_does_not_release_in_a_replaced_world(self):
+        await self.check_mixed_own_take_with_failed_release(failure="world")
+
+    async def test_mixed_passive_take_does_not_wait_for_unrelated_movement(self):
+        bot = await self.batch_bot()
+        drop = await self.mixed_drop(bot)
+        native = bot._movement._approach_drop
+        waiting = asyncio.Event()
+
+        async def approach(*args, **kwargs):
+            waiting.set()
+            return await native(*args, **kwargs)
+
+        lock = bot._movement._action_lock
+        with patch.object(bot._movement, "_approach_drop", approach):
+            async with lock:
+                task = asyncio.create_task(bot.collect_mixed_targets((drop,), timeout=2))
+                try:
+                    await asyncio.wait_for(waiting.wait(), 1)
+                    await self.emit(self.take(drop.runtime_id))
+                    picked, = (await asyncio.wait_for(task, .5)).results
+                    self.assertEqual(picked.status, "picked_up")
+                    self.assertTrue(lock.locked())
+                    self.assertTrue(self.wire.outgoing.empty())
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
     async def test_mixed_running_follow_rejects_an_opposite_replacement_with_the_same_ids(self):
         bot = await self.batch_bot()
         drop = await self.mixed_drop(bot)
