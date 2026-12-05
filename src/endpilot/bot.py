@@ -4352,6 +4352,12 @@ class Bot:
         Raise MiningAborted if a stop or replacement wins before the matching update.
         Pass allow_source_water=True to also accept same-cell primary-layer source
         water for the verified initial states in a vanilla protocol 2225 hashed world.
+
+        If the final mining release enters the transport but does not return
+        successfully, the exception has `mining_release_unconfirmed=True`.
+        Reconnect before mining again. If this attempt already accepted a
+        matching update, the same exception also carries a `break_receipt`
+        (BlockUpdate). This is not confirmation that the release was applied.
         """
         if self._blocks is None:
             raise RuntimeError("player has not joined")
