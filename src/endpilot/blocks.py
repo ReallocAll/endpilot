@@ -370,7 +370,7 @@ class MiningFaceUnavailable(RuntimeError):
 
 
 class MiningAborted(RuntimeError):
-    """A stop or replacement interrupted this break."""
+    """Mining was interrupted, or an unconfirmed release prevents a new break."""
 
 
 @dataclass(slots=True)
@@ -520,6 +520,7 @@ class Blocks:
         self._publish_error = _publish_error
         self._mining_lock = asyncio.Lock()
         self._mining_target: MiningTarget | None = None
+        self._mining_release_unconfirmed = False
         self._mining_completed = False
         self._mining_generation = 0
         self._mining_epoch = 0
@@ -3541,14 +3542,23 @@ class Blocks:
         actions.append(("STOP_DESTROY_BLOCK", (0, 0, 0), 0))
         return actions
 
+    def _check_mining_release(self) -> None:
+        if self._mining_release_unconfirmed:
+            raise MiningAborted("previous mining release is unconfirmed; reconnect before mining")
+
     async def _submit_mining(
         self, actions, target: MiningTarget | None, epoch: int, *,
         validate: Callable[[], None] | None = None, build_item_use: Callable[[], object] | None = None,
         continuing_generation: int | None = None, on_commit: Callable[[], None] | None = None,
         send_actions: Callable | None = None,
     ) -> int:
+        self._check_mining_release()
+        committed_release = False
+
         def commit():
+            nonlocal committed_release
             self._check_mining_epoch(epoch)
+            self._check_mining_release()
             if continuing_generation is not None and (
                 target is None or self._held_mining_generation(target.position) != continuing_generation
             ):
@@ -3563,12 +3573,18 @@ class Blocks:
                 self._begin_mining_attempt(target)
             if on_commit is not None:
                 on_commit()
+            committed_release = any(action == "STOP_DESTROY_BLOCK" for action, _, _ in actions)
 
         if send_actions is None:
             send_actions = self.movement.send_block_actions
-        return await send_actions(
-            actions, before_send=commit, build_item_use=build_item_use,
-        )
+        try:
+            return await send_actions(actions, before_send=commit, build_item_use=build_item_use)
+        except (Exception, asyncio.CancelledError):
+            if committed_release:
+                # Submission may already have written STOP. Do not retry it or
+                # assume a dimension/respawn update acknowledged player input.
+                self._mining_release_unconfirmed = True
+            raise
 
     async def start_mining(self, position: tuple[int, int, int], *, face: int = 1) -> int:
         return await self._hold_mining(MiningTarget(position, face), continuing=False)
@@ -3805,9 +3821,12 @@ class Blocks:
         Opt in to source-water receipts for verified 2225 hashed states.
         One deadline covers acquiring ownership, starting, and observing the break.
         A timed-out or cancelled break that already started is aborted.
-        An explicit stop or replacement raises MiningAborted.
+        An explicit stop or replacement raises MiningAborted. If a release
+        entered submission but did not return, reconnect before mining again.
         """
         epoch = self._mining_epoch
+        self._check_mining_epoch(epoch)
+        self._check_mining_release()
         if allow_source_water and (self._protocol != 2225 or self._custom_blocks or not self.hashed_runtime_ids):
             raise ValueError("source-water mining requires the verified protocol 2225 hashed block palette")
         prepare_start = _prepare_start

@@ -430,8 +430,8 @@ class BlocksTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(blocks.subscribe_mining_events(events.append))
         send = stream.send
 
-        async def report_non_air(frame):
-            await send(frame)
+        async def report_non_air(frame, **kwargs):
+            await send(frame, **kwargs)
             if len(stream.sent) == 1:
                 observe(target, 17896)
 
@@ -489,8 +489,8 @@ class BlocksTests(unittest.IsolatedAsyncioTestCase):
         started = asyncio.Event()
         original = stream.send
 
-        async def send(packet):
-            await original(packet)
+        async def send(packet, **kwargs):
+            await original(packet, **kwargs)
             started.set()
 
         stream.send = send
@@ -520,8 +520,8 @@ class BlocksTests(unittest.IsolatedAsyncioTestCase):
                 finish_release = asyncio.Event()
                 original_send = stream.send
 
-                async def send(packet):
-                    await original_send(packet)
+                async def send(packet, **kwargs):
+                    await original_send(packet, **kwargs)
                     match len(stream.sent):
                         case 1:
                             on_wire.set()
@@ -569,8 +569,8 @@ class BlocksTests(unittest.IsolatedAsyncioTestCase):
                     finish_start = asyncio.Event()
                     original_send = stream.send
 
-                    async def send(packet):
-                        await original_send(packet)
+                    async def send(packet, **kwargs):
+                        await original_send(packet, **kwargs)
                         if len(stream.sent) == 1:
                             on_wire.set()
                             await finish_start.wait()
@@ -645,8 +645,8 @@ class BlocksTests(unittest.IsolatedAsyncioTestCase):
                     on_wire = asyncio.Event()
                     original_send = stream.send
 
-                    async def send(packet):
-                        await original_send(packet)
+                    async def send(packet, **kwargs):
+                        await original_send(packet, **kwargs)
                         if len(stream.sent) == 1:
                             on_wire.set()
                             await asyncio.Future()
@@ -679,8 +679,8 @@ class BlocksTests(unittest.IsolatedAsyncioTestCase):
             on_wire = asyncio.Event()
             original_send = stream.send
 
-            async def send(packet):
-                await original_send(packet)
+            async def send(packet, **kwargs):
+                await original_send(packet, **kwargs)
                 if len(stream.sent) == 1:
                     on_wire.set()
                 else:
@@ -696,6 +696,24 @@ class BlocksTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("release send failed", caught.exception.__notes__[0])
             self.assertIsNone(await blocks.stop_mining())
             self.assertEqual(len(stream.sent), 2)
+            for action in (blocks.start_mining, blocks.continue_mining, blocks.finish_mining, blocks.mine_block):
+                with self.assertRaisesRegex(MiningAborted, "reconnect"):
+                    await action(target, face=4)
+            # Server world and respawn events do not acknowledge that release.
+            binding = stream.protocol.binding
+            for packet in (binding.ChangeDimensionPacket(dimension_id=1),
+                           binding.RespawnPacket(runtime_id=7, state=binding.PlayerRespawnState.READY_TO_SPAWN)):
+                stream.emit(stream.protocol.encode(packet))
+                with self.assertRaisesRegex(MiningAborted, "reconnect"):
+                    await blocks.start_mining(target, face=4)
+            self.assertEqual(len(stream.sent), 2)
+            blocks.close()
+            _, fresh_stream, fresh, observe = self.mining_fixture()
+            observe(target)
+            await fresh.start_mining(target, face=4)
+            await fresh.stop_mining()
+            self.assertEqual([packet.player_block_actions[-1].player_action_type.name for packet in fresh_stream.sent],
+                             ["START_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
 
     async def check_replacement_of_unstarted_break_preserves_existing_mining(self, *, creative):
         protocol, stream, blocks, observe = self.mining_fixture()
@@ -788,8 +806,8 @@ class BlocksTests(unittest.IsolatedAsyncioTestCase):
                 stopping = asyncio.eager_task_factory(asyncio.get_running_loop(), blocks.stop_mining())
                 tasks.append(stopping)
 
-        async def observe_release(packet):
-            await original_send(packet)
+        async def observe_release(packet, **kwargs):
+            await original_send(packet, **kwargs)
             released.set()
             if fail:
                 raise send_error
@@ -882,8 +900,8 @@ class BlocksTests(unittest.IsolatedAsyncioTestCase):
                     write_error = OSError("old release write failed")
                     tasks = []
 
-                    async def send(packet):
-                        await original_send(packet)
+                    async def send(packet, **kwargs):
+                        await original_send(packet, **kwargs)
                         if len(stream.sent) == 1:
                             started.set()
                         elif len(stream.sent) == 2:
@@ -1006,8 +1024,8 @@ class BlocksTests(unittest.IsolatedAsyncioTestCase):
             started, finish_start, successor_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
             original_send = stream.send
 
-            async def send(packet):
-                await original_send(packet)
+            async def send(packet, **kwargs):
+                await original_send(packet, **kwargs)
                 if len(stream.sent) == 1:
                     started.set()
                     await finish_start.wait()
@@ -1058,8 +1076,8 @@ class BlocksTests(unittest.IsolatedAsyncioTestCase):
                     sent = asyncio.Queue()
                     original_send = stream.send
 
-                    async def send(packet):
-                        await original_send(packet)
+                    async def send(packet, **kwargs):
+                        await original_send(packet, **kwargs)
                         sent.put_nowait(packet)
 
                     async def next_input(*expected):
@@ -1122,8 +1140,8 @@ class BlocksTests(unittest.IsolatedAsyncioTestCase):
         finish_release = asyncio.Event()
         original_send = stream.send
 
-        async def send(packet):
-            await original_send(packet)
+        async def send(packet, **kwargs):
+            await original_send(packet, **kwargs)
             if len(stream.sent) == 1:
                 observe(target, HASHED_AIR_RUNTIME_ID)
             else:
@@ -1301,8 +1319,8 @@ class BlocksTests(unittest.IsolatedAsyncioTestCase):
         blocks = Blocks(stream, movement, None, hashed_runtime_ids=True)
         original_send = stream.send
 
-        async def send(packet):
-            await original_send(packet)
+        async def send(packet, **kwargs):
+            await original_send(packet, **kwargs)
             if not isinstance(packet, b.PlayerAuthInputPacket) or not packet.player_block_actions:
                 return
             if packet.player_block_actions[0].player_action_type != b.PlayerActionType.START_DESTROY_BLOCK:
@@ -1351,9 +1369,9 @@ class BlocksTests(unittest.IsolatedAsyncioTestCase):
             observation_timeout = timeout_at(deadline)
             return observation_timeout
 
-        async def send_on_wire(packet):
+        async def send_on_wire(packet, **kwargs):
             frame = protocol.decode(protocol.encode(packet))
-            await send(frame)
+            await send(frame, **kwargs)
             if len(stream.sent) == 1:
                 self.assertIsInstance(frame, b.PlayerAuthInputPacket)
                 self.assertIn(b.PlayerAuthInputPacket.InputData.PERFORM_BLOCK_ACTIONS, frame.input_data)
@@ -1409,10 +1427,12 @@ class BlocksTests(unittest.IsolatedAsyncioTestCase):
         blocks = Blocks(stream, movement, None, hashed_runtime_ids=True)
         original_send = stream.send
 
-        async def send(packet):
+        async def send(packet, **kwargs):
             if stream.sent:
+                if mark := kwargs.get("_before_send"):
+                    mark()
                 raise OSError("connection already closed")
-            await original_send(packet)
+            await original_send(packet, **kwargs)
 
         async def disconnected(*args, **kwargs):
             raise ConnectionError("packet stream lost")

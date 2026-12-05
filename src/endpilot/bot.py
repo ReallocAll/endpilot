@@ -4370,7 +4370,8 @@ class Bot:
         requires a matching drop, pickup by this player and a confirmed main
         inventory increase. The approach uses the given moving-frame budget
         and search radius. Timeout applies to equipment waits and to the
-        combined break and pickup observation.
+        combined break and pickup observation. Reconnect before mining again
+        if mining_release_unconfirmed is set; pickup evidence remains valid.
         """
         self._require_inventory_enabled()
         if self._block_collector is None:
@@ -4389,8 +4390,9 @@ class Bot:
         """Collect unique targets in input order, up to count.
 
         Apply the movement and wait budgets to each target. Stop at the first
-        result whose status is not collected. An exception can carry known
-        progress in its collection_progress attribute.
+        result whose status is not collected or whose mining release is
+        unconfirmed. An exception can carry known progress in its
+        collection_progress attribute.
 
         A finite, nonnegative target_start_timeout caps when another target
         may start. Waiting for another collection counts toward the cutoff,
@@ -4498,7 +4500,8 @@ class Bot:
 
         At admission, a drop snapshot's two IDs select the current observed item.
         Each subsequent pickup is bound to that instance. The batch stops at
-        the first unsuccessful target. Exceptions carry known collection_progress.
+        the first unsuccessful target or unconfirmed mining release. Exceptions
+        carry known collection_progress.
         """
         self._require_inventory_enabled()
         if self._block_collector is None:

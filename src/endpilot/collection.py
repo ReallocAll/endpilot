@@ -41,6 +41,8 @@ class BlockCollection:
     acquisition evidence in tool_refill_attempts. An opted-in storage trip
     records its last transfer and stopping reason in storage_attempt. A
     multi-chest trip also records each attempted chest in storage_attempts.
+    mining_release_unconfirmed means a mining release may or may not have
+    been sent in this session; confirmed block and pickup evidence still stands.
     """
 
     position: tuple[int, int, int]
@@ -62,6 +64,7 @@ class BlockCollection:
         default=(), kw_only=True,
     )
     pickup_drop: EntityState | None = field(default=None, kw_only=True)
+    mining_release_unconfirmed: bool = field(default=False, kw_only=True)
     _pickup_confirmed: bool = field(default=False, kw_only=True, repr=False)
     _confirmed_pickups: tuple[tuple[EntityState, int], ...] = field(default=(), kw_only=True, repr=False, compare=False)
 
@@ -599,7 +602,7 @@ class _BlockCollector:
                     settled_storage = result.storage_attempt is not None and result.storage_attempt.stop_reason == "complete"
                     settle_before_approach = result.status == "collected" and (pickup_may_have_moved or settled_storage)
                 if counted is None:
-                    if result.status != "collected":
+                    if result.status != "collected" or result.mining_release_unconfirmed:
                         break
                     continue
                 received = _confirmed_item_count(result, counted.item_id)
@@ -613,7 +616,7 @@ class _BlockCollector:
                         break
                     self.blocks._check_mining_epoch(epoch)
                     continue
-                if (result.status != "collected" or result.timed_out or received == 0
+                if (result.status != "collected" or result.timed_out or result.mining_release_unconfirmed or received == 0
                         or counted.collected_count >= counted.requested_count):
                     break
 
@@ -647,7 +650,7 @@ class _BlockCollector:
                             timeout=timeout, epoch=epoch, progress=progress, settle_before_approach=routed_pickup,
                         )
                         routed_pickup = False
-                        success = result.status == "collected"
+                        success = result.status == "collected" and not result.mining_release_unconfirmed
                     progress.results.append(result)
                     progress.active = None
                     if not success:
@@ -967,6 +970,8 @@ class _BlockCollector:
         on_pickup_movement: Callable[[bool], None] | None = None,
         pickup_wait_deadline: float | None = None,
     ) -> BlockCollection:
+        if self.blocks._mining_release_unconfirmed:
+            return BlockCollection(position, "mining_release_unconfirmed", before, mining_release_unconfirmed=True)
         if before is None or before.is_air is None:
             return BlockCollection(position, "target_unobserved", before)
         if before.is_air:
@@ -1101,6 +1106,7 @@ class _BlockCollector:
             if preflight_attempts and not attempts and result.storage_attempt is not None:
                 attempts = ((preflight.position, result.storage_attempt),)
             return replace(result, approach=approach, tool=tool, tool_acquisition=evidence.tool_acquisition,
+                           mining_release_unconfirmed=self.blocks._mining_release_unconfirmed,
                            tool_refill_attempts=evidence.tool_refill_attempts,
                            storage_attempt=result.storage_attempt or preflight_last,
                            storage_attempts=(*preflight_attempts, *attempts))

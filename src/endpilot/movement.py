@@ -14490,6 +14490,11 @@ class Movement:
 
     async def _send_block_actions_owned(self, actions, *, before_send=None, build_item_use=None) -> int:
         item_use = None if build_item_use is None else build_item_use()
+        if before_send is not None and any(action == "STOP_DESTROY_BLOCK" for action, _, _ in actions):
+            # Encoding or a closed stream can still reject a prepared release.
+            # Transfer ownership only when the packet reaches the transport.
+            return await self._send_input(False, block_actions=actions, on_transport_send=lambda _: before_send(),
+                                          item_use_transaction=item_use, manual_input=True)
         return await self._send_input(False, block_actions=actions, before_send=before_send,
                                       item_use_transaction=item_use, manual_input=True)
 
