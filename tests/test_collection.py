@@ -4447,6 +4447,87 @@ async def main(bot, item_id):
         self.assertEqual(bot.observed_block(SECOND_TARGET).runtime_id, ORE)
         self.assertTrue(any(actor.runtime_id == 193 for actor in bot.observed_entities))
 
+    async def check_plain_pickup_release(self, mode):
+        bot = await self.batch_bot()
+        drop = await self.mixed_drop(bot)
+        original = self.wire.send
+        first_neutral = asyncio.Event()
+        finish = asyncio.Event()
+        frames = []
+
+        async def send(data):
+            packet = self.wire.protocol.decode(next(read_batch(data)))
+            await original(data)
+            if not isinstance(packet, self.b.PlayerAuthInputPacket):
+                return
+            frames.append(bool(packet.move.x or packet.move.y))
+            if frames == [True, False]:
+                first_neutral.set()
+                await finish.wait()
+                if mode == "send_error":
+                    raise OSError("fixture neutral return failure")
+
+        with patch.object(self.wire, "send", send):
+            budget = .4 if mode == "timeout" else 2
+            task = asyncio.create_task(bot.collect_drop(drop.runtime_id, ticks=1, timeout=budget))
+            try:
+                await asyncio.wait_for(first_neutral.wait(), 1)
+                await self.emit(self.take(drop.runtime_id))
+                async with asyncio.timeout(1):
+                    while any(x.runtime_id == drop.runtime_id for x in bot.observed_drops):
+                        await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                if mode == "normal":
+                    finish.set()
+                    self.assertEqual(await asyncio.wait_for(task, 1), drop)
+                else:
+                    kind = TimeoutError if mode == "timeout" else OSError
+                    if mode == "send_error":
+                        finish.set()
+                    with self.assertRaises(kind) as caught:
+                        await asyncio.wait_for(task, 1)
+                    take = caught.exception.pickup_receipt
+                    self.assertEqual((take.item_runtime_id, take.item_entity_id, take.collector_runtime_id),
+                                     (drop.runtime_id, drop.entity_id, PLAYER))
+            finally:
+                finish.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(frames, [True, False, False] if mode == "normal" else [True, False])
+
+    async def test_plain_pickup_waits_for_its_already_started_release(self):
+        await self.check_plain_pickup_release("normal")
+
+    async def test_plain_pickup_timeout_retains_the_take(self):
+        await self.check_plain_pickup_release("timeout")
+
+    async def test_plain_pickup_release_failure_retains_the_take(self):
+        await self.check_plain_pickup_release("send_error")
+
+    async def test_plain_passive_pickup_does_not_wait_on_unrelated_motion(self):
+        bot = await self.batch_bot()
+        drop = await self.mixed_drop(bot)
+        lock = bot._movement._action_lock
+        native = bot._movement._approach_drop
+        waiting = asyncio.Event()
+
+        async def approach(*args, **kwargs):
+            waiting.set()
+            return await native(*args, **kwargs)
+
+        with patch.object(bot._movement, "_approach_drop", approach):
+            async with lock:
+                task = asyncio.create_task(bot.collect_drop(drop.runtime_id, timeout=2))
+                try:
+                    await asyncio.wait_for(waiting.wait(), 1)
+                    await self.emit(self.take(drop.runtime_id))
+                    self.assertEqual(await asyncio.wait_for(task, .5), drop)
+                    self.assertTrue(lock.locked())
+                    self.assertTrue(self.wire.outgoing.empty())
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
     async def test_mixed_own_take_preserves_an_already_started_input_release(self):
         bot = await self.batch_bot()
         drop = await self.mixed_drop(bot)

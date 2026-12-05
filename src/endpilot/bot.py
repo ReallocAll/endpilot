@@ -5575,7 +5575,12 @@ class Bot:
     async def collect_drop(
         self, runtime_id: int, *, ticks: int = 120, timeout: float = 15
     ) -> EntityState:
-        """Approach the observed drop, routing around known obstacles when possible, and confirm pickup."""
+        """Approach the observed drop and confirm the matching own pickup.
+
+        When the follow's input release has already started, allow it to finish
+        within timeout. If the operation fails after a matching Take, the
+        exception retains that observed ItemPickup as pickup_receipt.
+        """
         if self._entities is None or self._movement is None:
             raise RuntimeError("player has not joined")
         return await self._entities.collect_drop(

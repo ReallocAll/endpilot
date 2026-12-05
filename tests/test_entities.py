@@ -414,12 +414,82 @@ class EntityTests(unittest.IsolatedAsyncioTestCase):
             ))
             self.assertEqual(await asyncio.wait_for(task, 1), item)
             movement.follow_entity.assert_awaited_once_with(
-                entities, 23, ticks=120, stop_distance=0.0, _resolve=ANY,
+                entities, 23, ticks=120, stop_distance=0.0, _resolve=ANY, _release_idle=ANY,
             )
         finally:
             if not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+
+    async def test_collect_drop_error_keeps_take_before_the_waiter_returns(self):
+        protocol = Protocol(2225)
+        b = protocol.binding
+        observed = asyncio.Event()
+        waiting = asyncio.Event()
+        incoming = asyncio.get_running_loop().create_future()
+
+        async def wait_for_packet(_packet_id, *, match, timeout):
+            waiting.set()
+            raw = await incoming
+            entities._on_packet(raw)
+            self.assertTrue(match(raw))
+            observed.set()
+            await asyncio.Future()
+
+        async def follow(*args, **kwargs):
+            await observed.wait()
+            raise OSError("input return failed")
+
+        entities = Entities(SimpleNamespace(protocol=protocol, wait_for_packet=wait_for_packet))
+        entities._record(EntityState(13, 23, "minecraft:item", (3.5, 100.5, 0.5), "minecraft:dirt", 1, 3))
+        movement = SimpleNamespace(follow_entity=follow)
+        task = asyncio.create_task(entities.collect_drop(movement, 23, 7, timeout=2))
+        try:
+            await asyncio.wait_for(waiting.wait(), 1)
+            incoming.set_result(protocol.encode(b.TakeItemActorPacket(item_id=23, actor_id=7)))
+            with self.assertRaisesRegex(OSError, "input return failed") as caught:
+                await asyncio.wait_for(task, 1)
+            self.assertEqual(caught.exception.pickup_receipt.item_entity_id, 13)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_collect_drop_cancellation_during_cleanup_keeps_take(self):
+        protocol = Protocol(2225)
+        b = protocol.binding
+        winding_down = asyncio.Event()
+        moving = asyncio.Event()
+        incoming = asyncio.get_running_loop().create_future()
+
+        async def wait_for_packet(_packet_id, *, match, timeout):
+            raw = await incoming
+            entities._on_packet(raw)
+            self.assertTrue(match(raw))
+            return raw
+
+        async def follow(*args, **kwargs):
+            moving.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                winding_down.set()
+                await asyncio.Future()
+
+        entities = Entities(SimpleNamespace(protocol=protocol, wait_for_packet=wait_for_packet))
+        entities._record(EntityState(13, 23, "minecraft:item", (3.5, 100.5, 0.5), "minecraft:dirt", 1, 3))
+        task = asyncio.create_task(entities.collect_drop(SimpleNamespace(follow_entity=follow), 23, 7, timeout=2))
+        try:
+            await asyncio.wait_for(moving.wait(), 1)
+            incoming.set_result(protocol.encode(b.TakeItemActorPacket(item_id=23, actor_id=7)))
+            await asyncio.wait_for(winding_down.wait(), 1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError) as caught:
+                await asyncio.wait_for(task, 1)
+            self.assertEqual(caught.exception.pickup_receipt.item_entity_id, 13)
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def test_collect_drop_rejects_unknown_actor_without_walking(self):
         movement = SimpleNamespace(follow_entity=AsyncMock())
