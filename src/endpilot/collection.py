@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, 
 from dataclasses import dataclass, field, replace
 from functools import partial
 import math
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from .data.v2225.stack_limits import STACK_LIMITS
@@ -281,7 +282,14 @@ class _BlockCollector:
         ticks: int = 160, search_radius: int = 8, timeout: float = 15, tool_chest: HarvestToolChest | None = None,
         tool_chests: Sequence[HarvestToolChest] | None = None, storage: CollectionStorage | None = None,
         requested_drop_id: int | None = None, additions: CollectionTargetQueue | None = None,
+        target_start_timeout: float | None = None,
     ) -> BlockCollectionBatch:
+        target_start_deadline = None
+        if target_start_timeout is not None:
+            if (isinstance(target_start_timeout, bool) or not math.isfinite(target_start_timeout)
+                    or target_start_timeout < 0):
+                raise ValueError("target_start_timeout must be finite and nonnegative")
+            target_start_deadline = monotonic() + target_start_timeout
         if additions is not None:
             if not isinstance(additions, CollectionTargetQueue):
                 raise TypeError("additions must be a CollectionTargetQueue")
@@ -331,6 +339,9 @@ class _BlockCollector:
                     except (ConnectionError, RuntimeError) as error:
                         additions._seal()
                         raise RuntimeError("collection target queue is no longer active") from error
+                    if target_start_deadline is not None and monotonic() >= target_start_deadline:
+                        additions._seal()
+                        raise RuntimeError("collection target start deadline has expired")
 
                 def admit(extra):
                     require_active()
@@ -352,7 +363,7 @@ class _BlockCollector:
                     await self._collect_batch(
                         bot, progress, targets, epoch, ticks=ticks, search_radius=search_radius, timeout=timeout,
                         tool_chest=tool_chest, tool_chests=tool_chests, storage=storage, storage_items=storage_items,
-                        requested_drop_id=requested_drop_id,
+                        requested_drop_id=requested_drop_id, target_start_deadline=target_start_deadline,
                     )
                 finally:
                     if seal is not None:
@@ -538,6 +549,7 @@ class _BlockCollector:
         ticks: int, search_radius: int, timeout: float, tool_chest: HarvestToolChest | None,
         tool_chests: tuple[HarvestToolChest, ...] | None, storage: CollectionStorage | None,
         storage_items: dict[int, str] | None, requested_drop_id: int | None, refresh_candidates: bool = False,
+        target_start_deadline: float | None = None,
     ) -> None:
         counted = progress if isinstance(progress, _CountedProgress) else None
         ordered_refill = tool_chests is not None
@@ -563,6 +575,8 @@ class _BlockCollector:
             for position, before in targets:
                 self._check_connection()
                 self.blocks._check_mining_epoch(epoch)
+                if target_start_deadline is not None and monotonic() >= target_start_deadline:
+                    break
                 pickup_may_have_moved = False
                 result = await self._collect_one(
                     position, before, progress.dimension_id, ticks=ticks, search_radius=search_radius,
