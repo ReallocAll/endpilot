@@ -286,6 +286,7 @@ class _BlockCollector:
         tool_chests: Sequence[HarvestToolChest] | None = None, storage: CollectionStorage | None = None,
         requested_drop_id: int | None = None, additions: CollectionTargetQueue | None = None,
         target_start_timeout: float | None = None, pickup_wait_timeout: float | None = None,
+        break_start_timeout: float | None = None,
     ) -> BlockCollectionBatch:
         target_start_deadline = None
         if target_start_timeout is not None:
@@ -299,6 +300,12 @@ class _BlockCollector:
                     or pickup_wait_timeout < 0):
                 raise ValueError("pickup_wait_timeout must be finite and nonnegative")
             pickup_wait_deadline = asyncio.get_running_loop().time() + pickup_wait_timeout
+        break_start_deadline = None
+        if break_start_timeout is not None:
+            if (isinstance(break_start_timeout, bool) or not math.isfinite(break_start_timeout)
+                    or break_start_timeout < 0):
+                raise ValueError("break_start_timeout must be finite and nonnegative")
+            break_start_deadline = monotonic() + break_start_timeout
         if additions is not None:
             if not isinstance(additions, CollectionTargetQueue):
                 raise TypeError("additions must be a CollectionTargetQueue")
@@ -373,7 +380,7 @@ class _BlockCollector:
                         bot, progress, targets, epoch, ticks=ticks, search_radius=search_radius, timeout=timeout,
                         tool_chest=tool_chest, tool_chests=tool_chests, storage=storage, storage_items=storage_items,
                         requested_drop_id=requested_drop_id, target_start_deadline=target_start_deadline,
-                        pickup_wait_deadline=pickup_wait_deadline,
+                        pickup_wait_deadline=pickup_wait_deadline, break_start_deadline=break_start_deadline,
                     )
                 finally:
                     if seal is not None:
@@ -560,6 +567,7 @@ class _BlockCollector:
         tool_chests: tuple[HarvestToolChest, ...] | None, storage: CollectionStorage | None,
         storage_items: dict[int, str] | None, requested_drop_id: int | None, refresh_candidates: bool = False,
         target_start_deadline: float | None = None, pickup_wait_deadline: float | None = None,
+        break_start_deadline: float | None = None,
     ) -> None:
         counted = progress if isinstance(progress, _CountedProgress) else None
         ordered_refill = tool_chests is not None
@@ -595,6 +603,7 @@ class _BlockCollector:
                     requested_drop_id=requested_drop_id, refresh_candidates=refresh_candidates,
                     preflight=preflight, bot=bot, storage_items=storage_items,
                     on_pickup_movement=set_pickup_movement, pickup_wait_deadline=pickup_wait_deadline,
+                    break_start_deadline=break_start_deadline,
                 )
                 progress.results.append(result)
                 progress.active = None
@@ -968,7 +977,7 @@ class _BlockCollector:
         refresh_candidates: bool = False, preflight: CollectionStorage | None = None, bot: "Bot | None" = None,
         storage_items: dict[int, str] | None = None,
         on_pickup_movement: Callable[[bool], None] | None = None,
-        pickup_wait_deadline: float | None = None,
+        pickup_wait_deadline: float | None = None, break_start_deadline: float | None = None,
     ) -> BlockCollection:
         if self.blocks._mining_release_unconfirmed:
             return BlockCollection(position, "mining_release_unconfirmed", before, mining_release_unconfirmed=True)
@@ -978,6 +987,8 @@ class _BlockCollector:
             return BlockCollection(position, "target_air", before)
         if progress is not None and self.blocks.observed_block(position) != before:
             return BlockCollection(position, "target_changed", before)
+        if break_start_deadline is not None and monotonic() >= break_start_deadline:
+            return BlockCollection(position, "break_start_timeout", before, timed_out=True)
         counted = progress if isinstance(progress, _CountedProgress) else None
         epoch = self.blocks._mining_epoch if epoch is None else epoch
         evidence = BlockCollection(position, "interrupted", before)
@@ -1083,6 +1094,8 @@ class _BlockCollector:
             refill = None
 
         assert match is not None and match.position == position
+        if break_start_deadline is not None and monotonic() >= break_start_deadline:
+            return replace(evidence, status="break_start_timeout", timed_out=True)
 
         def prepare_start() -> None:
             self.blocks._check_mining_epoch(epoch)
@@ -1121,6 +1134,7 @@ class _BlockCollector:
             remaining_count=None if counted is None else counted.requested_count - counted.collected_count,
             allow_kelp=progress is None or type(progress) is _BatchProgress,
             on_pickup_movement=on_pickup_movement, pickup_wait_deadline=pickup_wait_deadline,
+            break_start_deadline=break_start_deadline,
         )
         result = with_equipment(result)
         remember(result)
@@ -1495,7 +1509,7 @@ async def _observe_mined_block(
     search_radius: int = 8, requested_drop_id: int | None = None, remaining_count: int | None = None,
     allow_kelp: bool = False,
     on_pickup_movement: Callable[[bool], None] | None = None,
-    pickup_wait_deadline: float | None = None,
+    pickup_wait_deadline: float | None = None, break_start_deadline: float | None = None,
 ) -> BlockCollection:
     before = blocks.observed_block(position)
     if before is None or before.is_air is None:
@@ -1590,15 +1604,22 @@ async def _observe_mined_block(
                 return result
         return observation.result(timed_out=True, settle=not observation.batch_pending)
 
+    def confirm_start():
+        if break_start_deadline is not None and monotonic() >= break_start_deadline:
+            raise _BeforeStartRejected("break_start_timeout")
+        observation.start()
+
     async def mine_and_wait():
         blocks._check_mining_epoch(epoch)
         try:
             await blocks.mine_block(
-                position, face=face, timeout=timeout, before_start=observation.start, _prepare_start=prepare_start,
+                position, face=face, timeout=timeout, before_start=confirm_start, _prepare_start=prepare_start,
                 _accept_update=observation.accept_kelp_update if kelp else None,
+                _commit_start_at_transport=break_start_deadline is not None,
             )
         except _BeforeStartRejected as error:
-            return BlockCollection(position, error.status, before)
+            return BlockCollection(position, error.status, before,
+                                   timed_out=error.status == "break_start_timeout")
         followed = set()
         pickup_moved = False
         remaining_follow_ticks = follow_ticks

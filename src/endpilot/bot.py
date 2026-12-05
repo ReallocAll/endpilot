@@ -4385,7 +4385,7 @@ class Bot:
         ticks: int = 160, search_radius: int = 8, timeout: float = 15, tool_chest: HarvestToolChest | None = None,
         tool_chests: Sequence[HarvestToolChest] | None = None, storage: CollectionStorage | None = None,
         additions: CollectionTargetQueue | None = None, target_start_timeout: float | None = None,
-        pickup_wait_timeout: float | None = None,
+        pickup_wait_timeout: float | None = None, break_start_timeout: float | None = None,
     ) -> BlockCollectionBatch:
         """Collect unique targets in input order, up to count.
 
@@ -4406,6 +4406,14 @@ class Bot:
         At that cutoff, return the evidence already observed. It does not
         shorten the break, a release, an active follow or a storage operation.
         Pair it with target_start_timeout to stop starting targets at expiry.
+
+        A finite, nonnegative break_start_timeout limits when a mining START
+        may enter the transport, measured from this call's entry. It does not
+        bound delivery to the server. A refused attempt reports
+        break_start_timeout; a START already submitted can finish normally.
+        This cutoff is independent of target admission and passive pickup
+        waiting. It does not interrupt an in-progress approach, tool change,
+        pickup, or release, or guarantee the batch's return time.
 
         Pass a fresh additions queue to admit more coordinates during this
         call. Initial and added targets share the count limit. Admitting a
@@ -4433,6 +4441,7 @@ class Bot:
             self, positions, count=count, ticks=ticks, search_radius=search_radius, timeout=timeout,
             tool_chest=tool_chest, tool_chests=tool_chests, storage=storage, additions=additions,
             target_start_timeout=target_start_timeout, pickup_wait_timeout=pickup_wait_timeout,
+            break_start_timeout=break_start_timeout,
         )
 
     async def collect_by_count(

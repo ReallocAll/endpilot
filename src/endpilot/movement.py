@@ -14480,18 +14480,25 @@ class Movement:
 
     async def send_block_actions(
         self, actions, *, before_send: Callable[[], None] | None = None,
-        build_item_use: Callable[[], object] | None = None,
+        build_item_use: Callable[[], object] | None = None, _commit_at_transport: bool = False,
     ) -> int:
         """Submit one or more block actions in a single player input tick."""
         async with self._action_lock:
             if self._input_position is None:
                 await self.wait_for_position_sync()
-            return await self._send_block_actions_owned(actions, before_send=before_send, build_item_use=build_item_use)
+            return await self._send_block_actions_owned(
+                actions, before_send=before_send, build_item_use=build_item_use,
+                commit_at_transport=_commit_at_transport,
+            )
 
-    async def _send_block_actions_owned(self, actions, *, before_send=None, build_item_use=None) -> int:
+    async def _send_block_actions_owned(
+        self, actions, *, before_send=None, build_item_use=None, commit_at_transport=False,
+    ) -> int:
         item_use = None if build_item_use is None else build_item_use()
-        if before_send is not None and any(action == "STOP_DESTROY_BLOCK" for action, _, _ in actions):
-            # Encoding or a closed stream can still reject a prepared release.
+        if before_send is not None and (
+            commit_at_transport or any(action == "STOP_DESTROY_BLOCK" for action, _, _ in actions)
+        ):
+            # Encoding or a closed stream can still reject prepared actions.
             # Transfer ownership only when the packet reaches the transport.
             return await self._send_input(False, block_actions=actions, on_transport_send=lambda _: before_send(),
                                           item_use_transaction=item_use, manual_input=True)

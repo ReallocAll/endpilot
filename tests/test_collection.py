@@ -980,6 +980,119 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
         self.wire.emit(*packets)
         self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
 
+    async def test_break_start_cutoff_rejects_invalid_or_expired_initial_budget(self):
+        bot = await self.batch_bot()
+        for value in (-1., math.inf, math.nan, True):
+            with self.assertRaisesRegex(ValueError, "break_start_timeout"):
+                await bot.collect_targets((TARGET,), break_start_timeout=value)
+        batch = await bot.collect_targets((TARGET,), break_start_timeout=0.)
+        result, = batch.results
+        self.assertEqual((result.status, result.timed_out), ("break_start_timeout", True))
+        self.assertIsNone(result.approach)
+        self.assertIsNone(result.tool)
+        self.assertTrue(self.wire.outgoing.empty())
+
+    async def test_break_start_cutoff_rechecks_after_equipment_and_mining_lock(self):
+        bot = await self.public_bot()
+        await self.emit(self.block(ORE, position=RAISED_TARGET))
+        clock = 100.
+        with patch("endpilot.collection.monotonic", lambda: clock):
+            async with bot._blocks._mining_lock:
+                task = asyncio.create_task(bot.collect_targets(
+                    (RAISED_TARGET, TARGET), ticks=0, search_radius=0, timeout=3., break_start_timeout=1.,
+                ))
+                equipment = await asyncio.wait_for(self.wire.outgoing.get(), 1)
+                self.assertIsInstance(equipment, self.b.MobEquipmentPacket)
+                await self.wait_for_collection_subscribers()
+                clock = 101.
+            batch = await asyncio.wait_for(task, 1)
+        result, = batch.results
+        self.assertEqual((result.position, result.status, result.timed_out),
+                         (RAISED_TARGET, "break_start_timeout", True))
+        self.assertEqual(result.tool.item_name, "minecraft:iron_pickaxe")
+        self.assertEqual(result.approach.status, "reached")
+        self.assertIsNone(result.block_after)
+        self.assertIsNone(bot.mining_target)
+        self.assertFalse(bot._blocks._mining_release_unconfirmed)
+        self.assertTrue(self.wire.outgoing.empty())
+
+    async def test_break_start_cutoff_still_queues_behind_the_mining_owner(self):
+        bot = await self.public_bot()
+        await self.emit(self.block(ORE, position=RAISED_TARGET), self.block(ORE, position=TARGET))
+        lock = bot._blocks._mining_lock
+        native_acquire = lock.acquire
+        waiting = asyncio.Event()
+
+        async def acquire():
+            waiting.set()
+            return await native_acquire()
+
+        async with lock:
+            with patch.object(lock, "acquire", side_effect=acquire):
+                task = asyncio.create_task(bot.collect_targets(
+                    (RAISED_TARGET,), ticks=0, search_radius=0, timeout=3., break_start_timeout=2.,
+                ))
+                equipment = await asyncio.wait_for(self.wire.outgoing.get(), 1)
+                self.assertIsInstance(equipment, self.b.MobEquipmentPacket)
+                await asyncio.wait_for(waiting.wait(), 1)
+                self.assertFalse(task.done())
+                self.assertTrue(self.wire.outgoing.empty())
+        await self.expect_batch_start(RAISED_TARGET)
+        await self.finish_batch_break(RAISED_TARGET, runtime_id=101, total=1)
+        result, = (await asyncio.wait_for(task, 1)).results
+        self.assertEqual(result.status, "collected")
+        self.assertEqual(result.inventory_delta, 1)
+        self.assertIsNone(bot.mining_target)
+
+    async def test_break_start_cutoff_rechecks_after_encoding_before_transport(self):
+        bot = await self.batch_bot()
+        clock = 100.
+        during_encoding = []
+        native_encode = self.packets.protocol.encode
+
+        def encode(packet):
+            nonlocal clock
+            if any(
+                action.player_action_type.name == "START_DESTROY_BLOCK"
+                for action in getattr(packet, "player_block_actions", None) or ()
+            ):
+                during_encoding.append(clock)
+                clock = 101.25
+            return native_encode(packet)
+
+        with (patch("endpilot.collection.monotonic", lambda: clock),
+              patch.object(self.packets.protocol, "encode", side_effect=encode)):
+            batch = await asyncio.wait_for(bot.collect_targets(
+                (TARGET, SECOND_TARGET), ticks=0, search_radius=0, timeout=3., break_start_timeout=1.,
+            ), 1.)
+        result, = batch.results
+        self.assertEqual(during_encoding, [100.])
+        self.assertEqual((result.status, result.timed_out), ("break_start_timeout", True))
+        self.assertIsNone(result.block_after)
+        self.assertIsNone(bot.mining_target)
+        self.assertFalse(bot._blocks._mining_release_unconfirmed)
+        self.assertEqual(self.blocks.observed_block(TARGET).is_air, False)
+        while not self.wire.outgoing.empty():
+            packet = self.wire.outgoing.get_nowait()
+            self.assertFalse(getattr(packet, "player_block_actions", None))
+
+    async def test_break_start_cutoff_preserves_collection_that_started_in_time(self):
+        bot = await self.batch_bot()
+        clock = 100.
+        with patch("endpilot.collection.monotonic", lambda: clock):
+            task = asyncio.create_task(bot.collect_targets(
+                (TARGET, SECOND_TARGET), ticks=0, search_radius=0, timeout=3., break_start_timeout=1.,
+            ))
+            await self.expect_batch_start(TARGET)
+            clock = 101.
+            await self.finish_batch_break(TARGET, runtime_id=101, total=1)
+            batch = await asyncio.wait_for(task, 1)
+        first, second = batch.results
+        self.assertEqual((first.status, first.pickup_confirmed, first.inventory_delta), ("collected", True, 1))
+        self.assertEqual((second.position, second.status), (SECOND_TARGET, "break_start_timeout"))
+        self.assertFalse(bot._blocks._mining_release_unconfirmed)
+        self.assertTrue(self.wire.outgoing.empty())
+
     async def test_pickup_wait_cutoff_requires_a_finite_nonnegative_duration(self):
         bot = await self.batch_bot()
         for value in (-1., math.inf, math.nan, True):
