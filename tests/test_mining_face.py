@@ -91,8 +91,8 @@ class MiningFaceTests(unittest.IsolatedAsyncioTestCase):
     def confirm_break_on_start(self):
         send = self.stream.send
 
-        async def accept(packet):
-            await send(packet)
+        async def accept(packet, **kwargs):
+            await send(packet, **kwargs)
             for action in packet.player_block_actions or ():
                 if action.player_action_type.name == "START_DESTROY_BLOCK":
                     self.block((action.pos.x, action.pos.y, action.pos.z), HASHED_AIR_RUNTIME_ID)
@@ -103,8 +103,8 @@ class MiningFaceTests(unittest.IsolatedAsyncioTestCase):
         starts = asyncio.Queue()
         send = self.stream.send
 
-        async def capture(packet):
-            await send(packet)
+        async def capture(packet, **kwargs):
+            await send(packet, **kwargs)
             for action in packet.player_block_actions or ():
                 if action.player_action_type.name == "START_DESTROY_BLOCK":
                     starts.put_nowait((action.pos.x, action.pos.y, action.pos.z))
@@ -261,8 +261,8 @@ class MiningFaceTests(unittest.IsolatedAsyncioTestCase):
         started, released, finish_release = asyncio.Event(), asyncio.Event(), asyncio.Event()
         original_send = self.stream.send
 
-        async def send(packet):
-            await original_send(packet)
+        async def send(packet, **kwargs):
+            await original_send(packet, **kwargs)
             if len(self.stream.sent) == 1:
                 started.set()
             elif len(self.stream.sent) == 2:
@@ -867,11 +867,13 @@ class MiningFaceTests(unittest.IsolatedAsyncioTestCase):
         starts = self.capture_mining_starts()
         send = self.stream.send
 
-        async def fail_on_release(packet):
+        async def fail_on_release(packet, **kwargs):
             if any(action.player_action_type.name == "STOP_DESTROY_BLOCK"
                    for action in packet.player_block_actions or ()):
+                if mark := kwargs.get("_before_send"):
+                    mark()
                 raise OSError("release failed")
-            await send(packet)
+            await send(packet, **kwargs)
 
         self.stream.send = fail_on_release
         events = []

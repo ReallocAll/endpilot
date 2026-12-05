@@ -1096,6 +1096,72 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_pickup_wait_cutoff_keeps_receipt_observed_during_release(self):
         await self.check_pickup_wait_cutoff_does_not_cancel_release(inventory_receipt=True)
 
+    async def check_batch_with_unconfirmed_release(self, *, mixed, write_before_cancel):
+        bot = await self.batch_bot()
+        collect = bot.collect_mixed_targets if mixed else bot.collect_targets
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        send = self.wire.send
+        entered = asyncio.Event()
+
+        async def hold_release(data):
+            packet = self.wire.protocol.decode(next(read_batch(data)))
+            actions = getattr(packet, "player_block_actions", None) or ()
+            if any(action.player_action_type.name == "STOP_DESTROY_BLOCK" for action in actions):
+                if write_before_cancel:
+                    await send(data)
+                entered.set()
+                await asyncio.Future()
+            await send(data)
+
+        with patch.object(loop, "time", lambda: now), patch.object(self.wire, "send", hold_release):
+            task = asyncio.create_task(collect((TARGET, SECOND_TARGET), ticks=0, search_radius=0, timeout=2.5))
+            try:
+                await self.expect_batch_start(TARGET)
+                await self.emit(self.block(HASHED_AIR_RUNTIME_ID), self.drop(), self.take(), self.slot(2, DIRT, 1))
+                await entered.wait()
+                now += 2.5
+                for _ in range(128):
+                    if task.done():
+                        break
+                    await asyncio.sleep(0)
+                self.assertTrue(task.done(), "batch started new work after an ambiguous release")
+                first, = task.result().results
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual((first.status, first.pickup_confirmed, first.inventory_delta, first.timed_out,
+                          first.mining_release_unconfirmed), ("collected", True, 1, True, True))
+        if write_before_cancel:
+            self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+        self.assertIsNone(await bot.stop_mining())
+        result = await bot.collect_block(SECOND_TARGET, ticks=0, search_radius=0)
+        self.assertEqual((result.status, result.mining_release_unconfirmed), ("mining_release_unconfirmed", True))
+        self.assertIsNone(result.approach)
+        self.assertTrue(self.wire.outgoing.empty())
+
+    async def test_explicit_batch_stops_when_release_has_not_returned(self):
+        await self.check_batch_with_unconfirmed_release(mixed=False, write_before_cancel=False)
+
+    async def test_mixed_batch_stops_even_if_release_was_written_before_cancellation(self):
+        await self.check_batch_with_unconfirmed_release(mixed=True, write_before_cancel=True)
+
+    async def test_release_rejected_by_encoder_retains_hold_for_explicit_stop(self):
+        bot = await self.batch_bot()
+        await bot.start_mining(TARGET, face=4)
+        self.assertEqual(await self.next_actions(), ["START_DESTROY_BLOCK"])
+        with patch.object(self.wire.protocol, "encode", side_effect=ValueError("cannot encode release")):
+            with self.assertRaisesRegex(ValueError, "cannot encode release"):
+                await bot.stop_mining()
+        self.assertEqual(bot.mining_target.position, TARGET)
+        self.assertTrue(self.wire.outgoing.empty())
+        await bot.stop_mining()
+        self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+        await bot.start_mining(TARGET, face=4)
+        self.assertEqual(await self.next_actions(), ["START_DESTROY_BLOCK"])
+        await bot.stop_mining()
+        self.assertEqual(await self.next_actions(), ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+
     async def test_batch_counts_distinct_positions_in_input_order(self):
         bot = await self.batch_bot()
         batch = asyncio.create_task(bot.collect_targets(
