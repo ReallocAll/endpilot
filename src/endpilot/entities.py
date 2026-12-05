@@ -3248,6 +3248,7 @@ class Entities:
         self, *, item_runtime_id: int | None = None, collector_runtime_id: int | None = None,
         item_entity_id: int | None = None, collector_entity_id: int | None = None, timeout: float = 15,
         _item_instance: object | None = None,
+        _on_match: Callable[[ItemPickup], None] | None = None,
     ) -> ItemPickup:
         """Observe the next matching server pickup in the current dimension."""
         self._require_live()
@@ -3278,6 +3279,8 @@ class Entities:
             if any(expected is not None and expected != actual for expected, actual in identities):
                 return False
             result = pickup
+            if _on_match is not None:
+                _on_match(pickup)
             return True
 
         await self.packets.wait_for_packet(
@@ -3297,38 +3300,60 @@ class Entities:
         if drop is None or drop.actor_type != "minecraft:item" or instance is None:
             raise ValueError("item actor is not currently observed")
         deadline = asyncio.timeout(timeout)
+        receipt = None
+
+        def remember(matched: ItemPickup) -> None:
+            nonlocal receipt
+            receipt = matched
+
         pickup = asyncio.create_task(self.wait_for_item_pickup(
             item_runtime_id=runtime_id, collector_runtime_id=player_id,
             item_entity_id=drop.entity_id or None, timeout=timeout,
-            _item_instance=instance,
+            _item_instance=instance, _on_match=remember,
         ))
         follow = None
+        release_idle = asyncio.Event()
+        release_idle.set()
+        epoch = self._dimension_epoch
 
         def resolve(selected):
             return self._bound_item(drop, instance) if selected == runtime_id else None
 
         try:
-            async with deadline:
-                # Register the packet waiter before sending any movement input.
-                await asyncio.sleep(0)
-                if blocks is None:
-                    approach = movement.follow_entity(self, runtime_id, ticks=ticks, stop_distance=0.0, _resolve=resolve)
-                else:
-                    approach = movement._approach_drop(
-                        blocks, self, drop, resolve, ticks=ticks, deadline=deadline.when(),
-                    )
-                follow = asyncio.create_task(approach)
-                done, _ = await asyncio.wait((pickup, follow), return_when=asyncio.FIRST_COMPLETED)
-                if follow in done:
-                    await follow
-                await pickup
-                return drop
-        finally:
-            tasks = (pickup, follow) if follow is not None else (pickup,)
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                async with deadline:
+                    # Register the packet waiter before sending any movement input.
+                    await asyncio.sleep(0)
+                    if blocks is None:
+                        approach = movement.follow_entity(
+                            self, runtime_id, ticks=ticks, stop_distance=0.0, _resolve=resolve, _release_idle=release_idle,
+                        )
+                    else:
+                        approach = movement._approach_drop(
+                            blocks, self, drop, resolve, ticks=ticks, deadline=deadline.when(), _release_idle=release_idle,
+                        )
+                    follow = asyncio.create_task(approach)
+                    done, _ = await asyncio.wait((pickup, follow), return_when=asyncio.FIRST_COMPLETED)
+                    if follow in done:
+                        await follow
+                    receipt = await pickup
+                    if not release_idle.is_set():
+                        # Do not cancel this attempt's already-started release solely on a Take.
+                        await asyncio.shield(follow)
+                    self._require_live()
+                    if self._dimension_epoch != epoch:
+                        raise RuntimeError("world changed while collecting a drop")
+                    return drop
+            finally:
+                tasks = (pickup, follow) if follow is not None else (pickup,)
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        except (Exception, asyncio.CancelledError) as error:
+            if receipt is not None:
+                error.pickup_receipt = receipt
+            raise
 
     async def wait_for_item_drop(self, timeout: float = 15) -> EntityState:
         """Observe the next server-sent item spawn, not an inventory transfer."""
