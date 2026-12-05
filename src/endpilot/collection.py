@@ -135,7 +135,11 @@ class CountedBlockCollection(BlockCollectionBatch):
 
 @dataclass(frozen=True, slots=True)
 class DropCollection:
-    """Outcome for one selected item actor, with its matching server pickup if observed."""
+    """Outcome for one selected item actor, with its matching server pickup if observed.
+
+    pickup_release_unconfirmed retains a matched Take when an owned cleanup
+    outlives the per-target timeout. The batch does not start another target.
+    """
 
     target: EntityState
     status: str
@@ -704,12 +708,15 @@ class _BlockCollector:
                 return self.entities._bound_item(target, instance)
             return None
 
+        release_idle = asyncio.Event()
+        release_idle.set()
         deadline = asyncio.timeout(timeout)
         follow = asyncio.create_task(self.movement._approach_drop(
             self.blocks, self.entities, target, resolve, ticks=ticks, search_radius=search_radius,
-            deadline=deadline.when(), on_route=on_route,
+            deadline=deadline.when(), on_route=on_route, _release_idle=release_idle,
         ))
         follow.add_done_callback(lambda _: drops.changed.set())
+        finishing_release = False
         try:
             async with deadline:
                 while True:
@@ -719,13 +726,23 @@ class _BlockCollector:
                         await follow
                     result = drops.result(target)
                     if result is not None:
+                        if result.status == "picked_up" and not release_idle.is_set():
+                            # The receipt does not cancel this follow's already-started release.
+                            finishing_release = True
+                            await asyncio.shield(follow)
+                            self._check_connection()
+                            self.blocks._check_mining_epoch(drops.epoch)
                         return result
                     drops.changed.clear()
                     await drops.changed.wait()
         except TimeoutError:
             if not deadline.expired():
                 raise
-            return drops.result(target) or DropCollection(target, "pickup_unconfirmed")
+            result = drops.result(target) or DropCollection(target, "pickup_unconfirmed")
+            if finishing_release:
+                # Preserve the Take, but do not proceed to a new target.
+                return replace(result, status="pickup_release_unconfirmed")
+            return result
         finally:
             progress.active = drops.result(target) or DropCollection(target, "pickup_unconfirmed")
             if not follow.done():

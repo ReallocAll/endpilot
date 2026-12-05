@@ -2989,11 +2989,14 @@ class Movement:
             PacketConnection._notify(self._prediction_observers.values(), PredictionStep(tick, next_pos))
         return tick
 
-    async def _release_input(self, move_vector=None):
-        if self._can_send_input:
+    async def _release_input(self, move_vector=None, *, _expected_epoch: int | None = None):
+        def can_release() -> bool:
+            return self._can_send_input and (_expected_epoch is None or self._dimension_epoch == _expected_epoch)
+
+        if can_release():
             await self._send_input(False, move_vector=move_vector)
             await asyncio.sleep(0.05)
-            if self._can_send_input:
+            if can_release():
                 await self._send_input(False, move_vector=move_vector)
 
     @staticmethod
@@ -4175,7 +4178,8 @@ class Movement:
                             _clearance: Callable[[Point, Point], bool | None] | None = None,
                             _start: Callable[[], bool] | None = None,
                             _direction_start: Callable[[], bool] | None = None,
-                            _direction_continue: Callable[[], bool] | None = None) -> int:
+                            _direction_continue: Callable[[], bool] | None = None,
+                            _release_idle: asyncio.Event | None = None) -> int:
         """Track an observed actor for up to ticks frames, releasing input on exit.
 
         Return submitted moving frames, not a server-confirmed arrival.
@@ -4209,6 +4213,7 @@ class Movement:
                 raise _FollowTargetLost
 
         async with self._action_lock:
+            release_epoch = self._dimension_epoch if _release_idle is not None else None
             if ((_direction_start is not None and not _direction_start())
                     or (_direction_continue is not None and not _direction_continue())):
                 return 0
@@ -4265,7 +4270,16 @@ class Movement:
                 self._follow_target_id = None
                 try:
                     if release:
-                        await self._release_input()
+                        if _release_idle is not None:
+                            _release_idle.clear()
+                        try:
+                            if _release_idle is None:
+                                await self._release_input()
+                            else:
+                                await self._release_input(_expected_epoch=release_epoch)
+                        finally:
+                            if _release_idle is not None:
+                                _release_idle.set()
                 finally:
                     self._active_done = None
                     done.set()
@@ -4301,7 +4315,8 @@ class Movement:
     async def _approach_drop(self, blocks, entities: Entities, target: EntityState,
                              resolve: Callable[[int], EntityState | None], *, ticks: int,
                              deadline: float | None, search_radius: int | None = None,
-                             on_route: Callable[[], None] | None = None) -> None:
+                             on_route: Callable[[], None] | None = None,
+                             _release_idle: asyncio.Event | None = None) -> None:
         self._require_prediction()
         runtime_id = target.runtime_id
         loop = asyncio.get_running_loop()
@@ -4357,7 +4372,8 @@ class Movement:
             return not blocked and (deadline is None or loop.time() < deadline)
 
         await self.follow_entity(entities, runtime_id, ticks=ticks, stop_distance=0.0,
-                                 _resolve=resolve_in_time, _clearance=direct_clearance, _start=start_direct)
+                                 _resolve=resolve_in_time, _clearance=direct_clearance, _start=start_direct,
+                                 _release_idle=_release_idle)
         if not blocked or resolve_in_time(runtime_id) is None:
             return
         assert direct_start_tick is not None
@@ -4400,7 +4416,7 @@ class Movement:
             return actor if feet is not None and self._drop_pickup_clearance(blocks, feet, anchor) is True else None
 
         await self.follow_entity(entities, runtime_id, ticks=remaining, stop_distance=_PLAYER_HALF_WIDTH,
-                                 _resolve=resolve_near, _clearance=blocks._flight_clearance)
+                                 _resolve=resolve_near, _clearance=blocks._flight_clearance, _release_idle=_release_idle)
 
 
     @staticmethod
