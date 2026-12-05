@@ -5,7 +5,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import cache
+from functools import cache, partial
 from heapq import nsmallest
 from itertools import product
 from math import atan2, ceil, degrees, dist, floor, hypot, isclose, isqrt, prod
@@ -3550,7 +3550,7 @@ class Blocks:
         self, actions, target: MiningTarget | None, epoch: int, *,
         validate: Callable[[], None] | None = None, build_item_use: Callable[[], object] | None = None,
         continuing_generation: int | None = None, on_commit: Callable[[], None] | None = None,
-        send_actions: Callable | None = None,
+        send_actions: Callable | None = None, commit_at_transport: bool = False,
     ) -> int:
         self._check_mining_release()
         committed_release = False
@@ -3577,6 +3577,8 @@ class Blocks:
 
         if send_actions is None:
             send_actions = self.movement.send_block_actions
+            if commit_at_transport:
+                send_actions = partial(send_actions, _commit_at_transport=True)
         try:
             return await send_actions(actions, before_send=commit, build_item_use=build_item_use)
         except (Exception, asyncio.CancelledError):
@@ -3813,6 +3815,7 @@ class Blocks:
         _advance: Callable | None = None,
         _outline_at=None,
         _paired_break: tuple[BlockObservation, ...] = (),
+        _commit_start_at_transport: bool = False,
     ) -> BlockUpdate:
         """Hold a server-authoritative break until a block update is observed.
 
@@ -3917,7 +3920,7 @@ class Blocks:
             self._mining_operation = operation
             return await self._mine_observed(
                 position, face, budget.when(), before_start, operation, prepare_start, _accept_update, water, _advance,
-                _paired_break,
+                _paired_break, _commit_start_at_transport,
             )
         finally:
             if unsubscribe is not None:
@@ -3925,7 +3928,8 @@ class Blocks:
             self._finish_mining_turn()
 
     async def _mine_observed(self, position, face, deadline, before_start, operation, prepare_start,
-                             accept_update, water: _SourceWaterMining | None, advance, paired_break) -> BlockUpdate:
+                             accept_update, water: _SourceWaterMining | None, advance, paired_break,
+                             commit_start_at_transport) -> BlockUpdate:
         b = self.packets.protocol.binding
         target = MiningTarget(position, face)
         loop = asyncio.get_running_loop()
@@ -4050,7 +4054,7 @@ class Blocks:
                 actions.append(("START_DESTROY_BLOCK", position, face))
                 submission = asyncio.create_task(self._submit_mining(
                     actions, target, epoch, validate=start, build_item_use=prepare, on_commit=remember_attempt,
-                    send_actions=operation.send_actions,
+                    send_actions=operation.send_actions, commit_at_transport=commit_start_at_transport,
                 ))
                 await asyncio.wait((submission, operation.interrupted), return_when=asyncio.FIRST_COMPLETED)
                 if submission.done():
