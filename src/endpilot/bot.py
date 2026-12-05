@@ -4357,7 +4357,7 @@ class Bot:
             raise RuntimeError("player has not joined")
         return await self._blocks.mine_block(
             position, face=face, timeout=timeout, replace_current=replace_current,
-            allow_source_water=allow_source_water,
+            allow_source_water=allow_source_water, _commit_start_at_transport=True,
         )
 
     async def collect_block(

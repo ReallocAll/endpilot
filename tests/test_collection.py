@@ -496,6 +496,32 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.wire.outgoing.empty())
         self.assertIsNone(bot.mining_target)
 
+    async def test_mine_block_rechecks_timeout_after_encoding_before_transport(self):
+        bot = await self.public_bot()
+        loop = asyncio.get_running_loop()
+        native_time = loop.time
+        offset = 0.0
+        encoded_start = False
+        native_encode = self.packets.protocol.encode
+
+        def encode(packet):
+            nonlocal offset, encoded_start
+            if any(
+                action.player_action_type.name == "START_DESTROY_BLOCK"
+                for action in getattr(packet, "player_block_actions", None) or ()
+            ):
+                encoded_start = True
+                offset = 2.0
+            return native_encode(packet)
+
+        with (patch.object(loop, "time", side_effect=lambda: native_time() + offset),
+              patch.object(self.packets.protocol, "encode", side_effect=encode)):
+            with self.assertRaises(TimeoutError):
+                await bot.mine_block(TARGET, face=4, timeout=1.0)
+        self.assertTrue(encoded_start)
+        self.assertTrue(self.wire.outgoing.empty())
+        self.assertIsNone(bot.mining_target)
+
     async def test_mine_block_timeout_during_submitted_start_releases_input(self):
         bot = await self.public_bot()
         events = []
