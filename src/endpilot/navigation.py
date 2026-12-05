@@ -2557,6 +2557,16 @@ class _StandingGraph:
             goal_xz = destination.position
         else:
             goal_xz = None
+        heuristic_xz = goal_xz
+        if (heuristic_xz is None and isinstance(destination, AllGoal)
+                and self.rules.max_digs == 0 and self.rules.max_placements == 0
+                and not self.allow_parkour):
+            feet = tuple(child.position for child in destination.goals if isinstance(child, FootGoal))
+            if len(feet) == 1 and all(isinstance(child, (FootGoal, BlockFaceGoal, BlockInteractionGoal))
+                                      for child in destination.goals):
+                # The interaction conditions do not remove the exact feet requirement.
+                # Keep window/admission decisions based on goal_xz as before.
+                heuristic_xz = (feet[0][0], feet[0][2])
         required_foot = goal.required_foot() if window_origins is not None else None
         prove_across_windows = handoffs is not None
         follow_point = (goal.point if follow_partial is not None and isinstance(goal.goal, EntityNearGoal)
@@ -2658,7 +2668,7 @@ class _StandingGraph:
                 moves = [*moves, (0, _PARKOUR_STRIDE, _PARKOUR_STRIDE * walk)]
             search_goal = terrain_goal if optimistic and terrain_goal is not None else goal
             # Bound horizontal travel with the cheapest cost per block in this search.
-            cost_per_block = min(cost / stride for _, stride, cost in moves) if goal_xz is not None else 0
+            cost_per_block = min(cost / stride for _, stride, cost in moves) if heuristic_xz is not None else 0
             if search_graph.allow_parkour:
                 if self.allow_short_descent or entry_edge is not None:
                     cost_per_block = min(cost_per_block, (down + walk) / 2)
@@ -2679,9 +2689,9 @@ class _StandingGraph:
                     yield (x + stride * dx, y + dy, z + stride * dz), stride, cost
 
             def lower_bound(cell):
-                if goal_xz is None:
+                if heuristic_xz is None:
                     return 0
-                return cost_per_block * (abs(cell[0] - goal_xz[0]) + abs(cell[2] - goal_xz[1]))
+                return cost_per_block * (abs(cell[0] - heuristic_xz[0]) + abs(cell[2] - heuristic_xz[1]))
 
             start_rank = _RouteRank(Fraction(0), None, -1)
             initial = (start, _NO_EDITS, self.origin) if using_states else start

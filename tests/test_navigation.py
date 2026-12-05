@@ -245,6 +245,27 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
                         solid = y == 99 or pos == self.TARGET or pos in blocked
                         self.set_block(pos, self.STONE if solid else self.AIR)
 
+    async def test_exact_static_face_goal_uses_the_required_foot_for_search_order(self):
+        self.set_position(0.5, 0.5, on_ground=True)
+        target = (9, 100, 0)
+        foot = FootGoal((8, 100, 0))
+        goal = AllGoal((foot, BlockFaceGoal(target), BlockInteractionGoal(target, max_distance=4.5)))
+        floor = ((x, 99, z) for x in range(-10, 11) for z in range(-10, 11))
+        self.prepare_multilevel(target, floor, 10)
+        rules = NavigationRules(search_radius=9, vertical_radius=0, max_expansions=32,
+                                allow_swimming=False, allow_parkour=False, max_digs=0, max_placements=0)
+        result = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual(result.status, "found")
+        self.assertEqual(result.endpoint, foot.position)
+        self.assertEqual(result.cost, 8)
+        self.assertEqual(result.matches,
+                         (BlockFaceMatch(target, 4), BlockInteractionMatch(target, 4, (0.0, .5, .5))))
+        self.assertLessEqual(result.expanded, 32)
+        self.set_block(target, self.AIR)
+        invalid = self.bot.plan_navigation(goal, rules=rules)
+        self.assertNotEqual(invalid.status, "found")
+        self.assertFalse(invalid.matches)
+
     def prepare_edge_terrain(self, *, unknown_support=False, diagonal=False):
         for x in range(-2, 4):
             for z in range(-2, 4):
