@@ -220,9 +220,13 @@ for the interrupted single acquisition when available.
 `collect_targets` removes duplicate coordinates, then attempts the remaining
 positions in the supplied order up to `count`. Omit `count` to attempt all unique
 positions. Each target gets its own `ticks`, `search_radius`, and `timeout`
-settings, as in `collect_block`. The first result with a status other than
-`collected` ends the batch. The returned `BlockCollectionBatch` records the
-results of the attempted targets. When an exception interrupts collection,
+settings, as in `collect_block`. A result other than `collected` ends the batch.
+The batch also stops if `mining_release_unconfirmed` is true: the final mining
+release entered the transport but submission did not return normally. A confirmed
+pickup evidence still counts. Reconnect before mining again; a new block
+collection in the same session returns status `mining_release_unconfirmed`.
+The returned `BlockCollectionBatch` records the results of the attempted targets. When an exception
+interrupts collection,
 read `collection_progress` on the original exception for any known progress.
 
 On protocol 2225 with hashed block states, `collect_block` and `collect_targets`
