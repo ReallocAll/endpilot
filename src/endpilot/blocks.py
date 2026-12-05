@@ -3960,6 +3960,7 @@ class Blocks:
             operation.attempt = self._mining_attempt
 
         primary_receipt = None
+        observed_update = None
         removed = set()
         original = {part.position: part.runtime_id for part in paired_break}
         update_ids = (b.UpdateBlockPacket.ID, b.UpdateSubChunkBlocksPacket.ID)
@@ -3984,6 +3985,7 @@ class Blocks:
             return len(removed) == len(original)
 
         def matches(raw):
+            nonlocal observed_update
             if raw.packet_id == b.RespawnPacket.ID:
                 return self._own_ready_respawn(raw)
             if paired_break and raw.packet_id in update_ids:
@@ -3991,6 +3993,7 @@ class Blocks:
                     return False
                 if not match_parts(self.packets.protocol.decode(raw), raw.packet_id):
                     return False
+                observed_update = primary_receipt
                 operation.accepts_stop = False
                 return True
             if raw.packet_id != b.UpdateBlockPacket.ID:
@@ -4012,6 +4015,7 @@ class Blocks:
                 self._end_mining_attempt()
                 accepted = True
             if accepted:
+                observed_update = BlockUpdate(cell, runtime_id, 0)
                 # Settle the race in the packet observer, before a waiting task wakes.
                 operation.accepts_stop = False
             return accepted
@@ -4091,11 +4095,22 @@ class Blocks:
             pending = (waiter,) if submission is None else (waiter, submission)
             for task in pending:
                 task.cancel()
+            def keep_release_evidence(failure):
+                submitted, tick, _ = operation.released.result()
+                if submitted and tick is None:
+                    failure.mining_release_unconfirmed = True
+                    if observed_update is not None:
+                        failure.break_receipt = observed_update
+
             try:
                 await self._settle_mining(operation, pending, update is not None, error)
             except (Exception, asyncio.CancelledError) as cleanup_error:
+                keep_release_evidence(cleanup_error)
                 end_attempt(cleanup_error)
                 raise
+            else:
+                if error is not None:
+                    keep_release_evidence(error)
             finally:
                 end_attempt()
         return update

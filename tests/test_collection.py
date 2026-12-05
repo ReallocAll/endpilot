@@ -12,7 +12,7 @@ from endpilot import (
 from endpilot._mcp_scripts import MCPScripts
 from endpilot.block_data import _catalog
 from endpilot.block_raycast import trace_blocks
-from endpilot.blocks import HASHED_AIR_RUNTIME_ID, Blocks
+from endpilot.blocks import HASHED_AIR_RUNTIME_ID, Blocks, BlockUpdate
 from endpilot.collection import _observe_mined_block
 from endpilot.compression import PacketConnection
 from endpilot.entities import Entities
@@ -521,6 +521,123 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(encoded_start)
         self.assertTrue(self.wire.outgoing.empty())
         self.assertIsNone(bot.mining_target)
+
+    async def check_standalone_mining_release(self, mode):
+        bot = await self.public_bot()
+        native_send = self.wire.send
+        fault = OSError("STOP write failed")
+        stop_entered = asyncio.Event()
+        through_native = []
+
+        async def send(data):
+            packet = self.packets.protocol.decode(next(read_batch(data)))
+            is_stop = any(action.player_action_type.name == "STOP_DESTROY_BLOCK"
+                          for action in getattr(packet, "player_block_actions", None) or ())
+            await native_send(data)
+            if is_stop:
+                through_native.append(True)
+                stop_entered.set()
+                if mode in ("write", "timeout_no_receipt", "cancel_after_match"):
+                    raise fault
+                if mode == "cancel":
+                    await asyncio.Future()
+
+        native_encode = self.packets.protocol.encode
+
+        def encode(packet):
+            if mode == "before_entry" and any(
+                action.player_action_type.name == "STOP_DESTROY_BLOCK"
+                for action in getattr(packet, "player_block_actions", None) or ()
+            ):
+                raise fault
+            return native_encode(packet)
+
+        original_wait = self.packets.wait_for_packet
+        matched = []
+
+        async def wait(ids, **kwargs):
+            accept = kwargs.get("match")
+
+            def match(raw):
+                ok = accept(raw)
+                if ok:
+                    matched.append(raw.packet_id)
+                    pending.cancel()
+                return ok
+
+            if mode == "cancel_after_match" and accept is not None:
+                kwargs["match"] = match
+            return await original_wait(ids, **kwargs)
+
+        with (patch.object(self.wire, "send", side_effect=send),
+              patch.object(self.packets.protocol, "encode", side_effect=encode),
+              patch.object(self.packets, "wait_for_packet", side_effect=wait)):
+            pending = asyncio.create_task(bot.mine_block(
+                TARGET, face=4, timeout=.15 if mode == "timeout_no_receipt" else 3))
+            try:
+                self.assertEqual(await self.next_actions(), ["START_DESTROY_BLOCK"])
+                # Neither a foreign cell nor a matching cell on the secondary layer is evidence.
+                await self.emit(self.block(HASHED_AIR_RUNTIME_ID, position=SECOND_TARGET),
+                                self.block(HASHED_AIR_RUNTIME_ID, layer=1))
+                self.assertFalse(stop_entered.is_set())
+                if mode != "timeout_no_receipt":
+                    await self.emit(self.block(HASHED_AIR_RUNTIME_ID))
+                if mode == "before_entry":
+                    with self.assertRaises(OSError) as caught:
+                        await asyncio.wait_for(pending, 1)
+                    self.assertIs(caught.exception, fault)
+                    self.assertFalse(hasattr(caught.exception, "mining_release_unconfirmed"))
+                    self.assertEqual(through_native, [])
+                    return
+                await asyncio.wait_for(stop_entered.wait(), 1)
+                release = ["ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"]
+                if mode == "cancel_after_match":
+                    release = ["STOP_DESTROY_BLOCK"]
+                self.assertEqual(await self.next_actions(), release)
+                if mode == "normal":
+                    update = await asyncio.wait_for(pending, 1)
+                    self.assertEqual(update, BlockUpdate(TARGET, HASHED_AIR_RUNTIME_ID, 0))
+                elif mode == "timeout_no_receipt":
+                    with self.assertRaises(TimeoutError) as caught:
+                        await asyncio.wait_for(pending, 1)
+                    self.assertIs(caught.exception.mining_release_unconfirmed, True)
+                    self.assertFalse(hasattr(caught.exception, "break_receipt"))
+                else:
+                    if mode == "cancel":
+                        pending.cancel()
+                    with self.assertRaises(OSError if mode == "write" else asyncio.CancelledError) as caught:
+                        await asyncio.wait_for(pending, 1)
+                    if mode == "write":
+                        self.assertIs(caught.exception, fault)
+                    if mode == "cancel_after_match":
+                        self.assertEqual(matched, [self.b.UpdateBlockPacket.ID])
+                    self.assertIs(caught.exception.mining_release_unconfirmed, True)
+                    self.assertEqual(caught.exception.break_receipt, BlockUpdate(TARGET, HASHED_AIR_RUNTIME_ID, 0))
+                    self.assertTrue(self.wire.outgoing.empty())
+                self.assertEqual(through_native, [True])
+            finally:
+                if not pending.done():
+                    pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
+
+
+    async def test_standalone_mining_release_failure_retains_observed_break(self):
+        await self.check_standalone_mining_release("write")
+
+    async def test_standalone_mining_cancelled_release_retains_observed_break(self):
+        await self.check_standalone_mining_release("cancel")
+
+    async def test_standalone_mining_normal_release_returns_observed_break(self):
+        await self.check_standalone_mining_release("normal")
+
+    async def test_standalone_mining_before_release_entry_is_not_uncertain(self):
+        await self.check_standalone_mining_release("before_entry")
+
+    async def test_standalone_mining_release_nonmatch_retains_only_uncertainty(self):
+        await self.check_standalone_mining_release("timeout_no_receipt")
+
+    async def test_standalone_mining_release_retains_break_before_waiter_resumes(self):
+        await self.check_standalone_mining_release("cancel_after_match")
 
     async def test_mine_block_timeout_during_submitted_start_releases_input(self):
         bot = await self.public_bot()
