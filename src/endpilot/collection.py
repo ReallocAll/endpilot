@@ -287,7 +287,14 @@ class _BlockCollector:
         requested_drop_id: int | None = None, additions: CollectionTargetQueue | None = None,
         target_start_timeout: float | None = None, pickup_wait_timeout: float | None = None,
         break_start_timeout: float | None = None, drop_follow_start_timeout: float | None = None,
+        work_timeout: float | None = None,
     ) -> BlockCollectionBatch:
+        if work_timeout is not None:
+            if isinstance(work_timeout, bool) or not math.isfinite(work_timeout) or work_timeout < 0:
+                raise ValueError("work_timeout must be finite and nonnegative")
+            if any(value is not None for value in (target_start_timeout, pickup_wait_timeout,
+                                                   break_start_timeout, drop_follow_start_timeout)):
+                raise ValueError("work_timeout cannot be combined with individual phase cutoffs")
         target_start_deadline = None
         if target_start_timeout is not None:
             if (isinstance(target_start_timeout, bool) or not math.isfinite(target_start_timeout)
@@ -306,6 +313,9 @@ class _BlockCollector:
                     or break_start_timeout < 0):
                 raise ValueError("break_start_timeout must be finite and nonnegative")
             break_start_deadline = monotonic() + break_start_timeout
+        if work_timeout is not None:
+            target_start_deadline = break_start_deadline = monotonic() + work_timeout
+            pickup_wait_deadline = asyncio.get_running_loop().time() + max(0., target_start_deadline - monotonic())
         drop_follow_start_deadline = None
         if drop_follow_start_timeout is not None:
             if (isinstance(drop_follow_start_timeout, bool) or not math.isfinite(drop_follow_start_timeout)
@@ -388,6 +398,7 @@ class _BlockCollector:
                         requested_drop_id=requested_drop_id, target_start_deadline=target_start_deadline,
                         pickup_wait_deadline=pickup_wait_deadline, break_start_deadline=break_start_deadline,
                         drop_follow_start_deadline=drop_follow_start_deadline,
+                        drop_follow_deadline=target_start_deadline if work_timeout is not None else None,
                     )
                 finally:
                     if seal is not None:
@@ -575,6 +586,7 @@ class _BlockCollector:
         storage_items: dict[int, str] | None, requested_drop_id: int | None, refresh_candidates: bool = False,
         target_start_deadline: float | None = None, pickup_wait_deadline: float | None = None,
         break_start_deadline: float | None = None, drop_follow_start_deadline: float | None = None,
+        drop_follow_deadline: float | None = None,
     ) -> None:
         counted = progress if isinstance(progress, _CountedProgress) else None
         ordered_refill = tool_chests is not None
@@ -611,6 +623,7 @@ class _BlockCollector:
                     preflight=preflight, bot=bot, storage_items=storage_items,
                     on_pickup_movement=set_pickup_movement, pickup_wait_deadline=pickup_wait_deadline,
                     break_start_deadline=break_start_deadline, drop_follow_start_deadline=drop_follow_start_deadline,
+                    drop_follow_deadline=drop_follow_deadline,
                 )
                 progress.results.append(result)
                 progress.active = None
@@ -985,7 +998,7 @@ class _BlockCollector:
         storage_items: dict[int, str] | None = None,
         on_pickup_movement: Callable[[bool], None] | None = None,
         pickup_wait_deadline: float | None = None, break_start_deadline: float | None = None,
-        drop_follow_start_deadline: float | None = None,
+        drop_follow_start_deadline: float | None = None, drop_follow_deadline: float | None = None,
     ) -> BlockCollection:
         if self.blocks._mining_release_unconfirmed:
             return BlockCollection(position, "mining_release_unconfirmed", before, mining_release_unconfirmed=True)
@@ -1143,6 +1156,7 @@ class _BlockCollector:
             allow_kelp=progress is None or type(progress) is _BatchProgress,
             on_pickup_movement=on_pickup_movement, pickup_wait_deadline=pickup_wait_deadline,
             break_start_deadline=break_start_deadline, drop_follow_start_deadline=drop_follow_start_deadline,
+            drop_follow_deadline=drop_follow_deadline,
         )
         result = with_equipment(result)
         remember(result)
@@ -1518,7 +1532,7 @@ async def _observe_mined_block(
     allow_kelp: bool = False,
     on_pickup_movement: Callable[[bool], None] | None = None,
     pickup_wait_deadline: float | None = None, break_start_deadline: float | None = None,
-    drop_follow_start_deadline: float | None = None,
+    drop_follow_start_deadline: float | None = None, drop_follow_deadline: float | None = None,
 ) -> BlockCollection:
     before = blocks.observed_block(position)
     if before is None or before.is_air is None:
@@ -1682,10 +1696,14 @@ async def _observe_mined_block(
                                  None)
                 if next_drop is None and not followed and observation.storage_attempt is not None:
                     return result
-                follow_start = None
-                if observation.storage_attempt is None and drop_follow_start_deadline is not None:
-                    follow_start = lambda: monotonic() < drop_follow_start_deadline
-                if next_drop is not None and remaining_follow_ticks and (follow_start is None or follow_start()):
+                follow_start = follow_continue = None
+                if observation.storage_attempt is None:
+                    if drop_follow_start_deadline is not None:
+                        follow_start = lambda: monotonic() < drop_follow_start_deadline
+                    if drop_follow_deadline is not None:
+                        follow_continue = lambda: monotonic() < drop_follow_deadline
+                can_follow = follow_continue or follow_start
+                if next_drop is not None and remaining_follow_ticks and (can_follow is None or can_follow()):
                     drop, current = next_drop
                     followed.add(_drop_identity(drop))
                     start_tick = blocks.movement._tick
@@ -1698,6 +1716,7 @@ async def _observe_mined_block(
                         _resolve=lambda _: resolve(drop),
                         _clearance=None if observation.storage_attempt is None else blocks._flight_clearance,
                         **({"_direction_start": follow_start} if follow_start is not None else {}),
+                        **({"_direction_continue": follow_continue} if follow_continue is not None else {}),
                     )
                     remaining_follow_ticks = max(0, remaining_follow_ticks - (blocks.movement._tick - start_tick))
                     pickup_moved |= bool(moving_frames)
