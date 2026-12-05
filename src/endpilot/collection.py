@@ -286,7 +286,7 @@ class _BlockCollector:
         tool_chests: Sequence[HarvestToolChest] | None = None, storage: CollectionStorage | None = None,
         requested_drop_id: int | None = None, additions: CollectionTargetQueue | None = None,
         target_start_timeout: float | None = None, pickup_wait_timeout: float | None = None,
-        break_start_timeout: float | None = None,
+        break_start_timeout: float | None = None, drop_follow_start_timeout: float | None = None,
     ) -> BlockCollectionBatch:
         target_start_deadline = None
         if target_start_timeout is not None:
@@ -306,6 +306,12 @@ class _BlockCollector:
                     or break_start_timeout < 0):
                 raise ValueError("break_start_timeout must be finite and nonnegative")
             break_start_deadline = monotonic() + break_start_timeout
+        drop_follow_start_deadline = None
+        if drop_follow_start_timeout is not None:
+            if (isinstance(drop_follow_start_timeout, bool) or not math.isfinite(drop_follow_start_timeout)
+                    or drop_follow_start_timeout < 0):
+                raise ValueError("drop_follow_start_timeout must be finite and nonnegative")
+            drop_follow_start_deadline = monotonic() + drop_follow_start_timeout
         if additions is not None:
             if not isinstance(additions, CollectionTargetQueue):
                 raise TypeError("additions must be a CollectionTargetQueue")
@@ -381,6 +387,7 @@ class _BlockCollector:
                         tool_chest=tool_chest, tool_chests=tool_chests, storage=storage, storage_items=storage_items,
                         requested_drop_id=requested_drop_id, target_start_deadline=target_start_deadline,
                         pickup_wait_deadline=pickup_wait_deadline, break_start_deadline=break_start_deadline,
+                        drop_follow_start_deadline=drop_follow_start_deadline,
                     )
                 finally:
                     if seal is not None:
@@ -567,7 +574,7 @@ class _BlockCollector:
         tool_chests: tuple[HarvestToolChest, ...] | None, storage: CollectionStorage | None,
         storage_items: dict[int, str] | None, requested_drop_id: int | None, refresh_candidates: bool = False,
         target_start_deadline: float | None = None, pickup_wait_deadline: float | None = None,
-        break_start_deadline: float | None = None,
+        break_start_deadline: float | None = None, drop_follow_start_deadline: float | None = None,
     ) -> None:
         counted = progress if isinstance(progress, _CountedProgress) else None
         ordered_refill = tool_chests is not None
@@ -603,7 +610,7 @@ class _BlockCollector:
                     requested_drop_id=requested_drop_id, refresh_candidates=refresh_candidates,
                     preflight=preflight, bot=bot, storage_items=storage_items,
                     on_pickup_movement=set_pickup_movement, pickup_wait_deadline=pickup_wait_deadline,
-                    break_start_deadline=break_start_deadline,
+                    break_start_deadline=break_start_deadline, drop_follow_start_deadline=drop_follow_start_deadline,
                 )
                 progress.results.append(result)
                 progress.active = None
@@ -978,6 +985,7 @@ class _BlockCollector:
         storage_items: dict[int, str] | None = None,
         on_pickup_movement: Callable[[bool], None] | None = None,
         pickup_wait_deadline: float | None = None, break_start_deadline: float | None = None,
+        drop_follow_start_deadline: float | None = None,
     ) -> BlockCollection:
         if self.blocks._mining_release_unconfirmed:
             return BlockCollection(position, "mining_release_unconfirmed", before, mining_release_unconfirmed=True)
@@ -1134,7 +1142,7 @@ class _BlockCollector:
             remaining_count=None if counted is None else counted.requested_count - counted.collected_count,
             allow_kelp=progress is None or type(progress) is _BatchProgress,
             on_pickup_movement=on_pickup_movement, pickup_wait_deadline=pickup_wait_deadline,
-            break_start_deadline=break_start_deadline,
+            break_start_deadline=break_start_deadline, drop_follow_start_deadline=drop_follow_start_deadline,
         )
         result = with_equipment(result)
         remember(result)
@@ -1510,6 +1518,7 @@ async def _observe_mined_block(
     allow_kelp: bool = False,
     on_pickup_movement: Callable[[bool], None] | None = None,
     pickup_wait_deadline: float | None = None, break_start_deadline: float | None = None,
+    drop_follow_start_deadline: float | None = None,
 ) -> BlockCollection:
     before = blocks.observed_block(position)
     if before is None or before.is_air is None:
@@ -1673,7 +1682,10 @@ async def _observe_mined_block(
                                  None)
                 if next_drop is None and not followed and observation.storage_attempt is not None:
                     return result
-                if next_drop is not None and remaining_follow_ticks:
+                follow_start = None
+                if observation.storage_attempt is None and drop_follow_start_deadline is not None:
+                    follow_start = lambda: monotonic() < drop_follow_start_deadline
+                if next_drop is not None and remaining_follow_ticks and (follow_start is None or follow_start()):
                     drop, current = next_drop
                     followed.add(_drop_identity(drop))
                     start_tick = blocks.movement._tick
@@ -1685,6 +1697,7 @@ async def _observe_mined_block(
                         stop_distance=0 if observation.storage_attempt is None else _PLAYER_HALF_WIDTH,
                         _resolve=lambda _: resolve(drop),
                         _clearance=None if observation.storage_attempt is None else blocks._flight_clearance,
+                        **({"_direction_start": follow_start} if follow_start is not None else {}),
                     )
                     remaining_follow_ticks = max(0, remaining_follow_ticks - (blocks.movement._tick - start_tick))
                     pickup_moved |= bool(moving_frames)

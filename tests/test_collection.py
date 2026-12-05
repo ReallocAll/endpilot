@@ -1093,6 +1093,132 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(bot._blocks._mining_release_unconfirmed)
         self.assertTrue(self.wire.outgoing.empty())
 
+    async def test_drop_follow_cutoff_rejects_invalid_budget(self):
+        bot = await self.batch_bot()
+        for value in (-1., math.inf, math.nan, True):
+            with self.assertRaisesRegex(ValueError, "drop_follow_start_timeout"):
+                await bot.collect_targets((TARGET,), drop_follow_start_timeout=value)
+        self.assertTrue(self.wire.outgoing.empty())
+
+    async def test_drop_follow_cutoff_leaves_late_owned_receipt_collectable(self):
+        bot = await self.batch_bot()
+        clock = 100.
+        follow = AsyncMock(wraps=bot._movement.follow_entity)
+        with (patch("endpilot.collection.monotonic", lambda: clock),
+              patch.object(bot._movement, "follow_entity", follow)):
+            task = asyncio.create_task(bot.collect_targets(
+                (TARGET,), ticks=0, search_radius=0, timeout=2., drop_follow_start_timeout=1.,
+            ))
+            await self.expect_batch_start(TARGET)
+            clock = 101.
+            await self.finish_batch_break(TARGET, runtime_id=101)
+            await self.emit(self.take(101), self.slot(2, DIRT, 1))
+            result, = (await asyncio.wait_for(task, 1.)).results
+        follow.assert_not_awaited()
+        self.assertEqual((result.status, result.pickup_confirmed, result.inventory_delta), ("collected", True, 1))
+        self.assertIsNone(bot.mining_target)
+
+    async def test_drop_follow_cutoff_preserves_already_sent_input_and_release(self):
+        bot = await self.batch_bot()
+        clock = 100.
+        forward = self.b.PlayerAuthInputPacket.InputData.UP
+        with patch("endpilot.collection.monotonic", lambda: clock):
+            task = asyncio.create_task(bot.collect_targets(
+                (TARGET,), ticks=0, search_radius=0, timeout=2., drop_follow_start_timeout=1.,
+            ))
+            await self.expect_batch_start(TARGET)
+            await self.finish_batch_break(TARGET, runtime_id=101)
+            first = await asyncio.wait_for(self.wire.outgoing.get(), 1.)
+            self.assertIn(forward, first.input_data)
+            clock = 101.
+            second = await asyncio.wait_for(self.wire.outgoing.get(), 1.)
+            self.assertIn(forward, second.input_data)
+            await self.emit(self.take(101), self.slot(2, DIRT, 1))
+            result, = (await asyncio.wait_for(task, 1.)).results
+        self.assertEqual((result.status, result.pickup_confirmed, result.inventory_delta), ("collected", True, 1))
+        self.assertIsNone(bot.mining_target)
+        self.assertFalse(bot._blocks._mining_release_unconfirmed)
+
+    async def test_drop_follow_cutoff_queued_expiry_keeps_manual_control(self):
+        bot = await self.batch_bot()
+        movement = bot._movement
+        allowed = True
+        clear = unittest.mock.Mock()
+        queued = asyncio.Event()
+        native = movement._action_lock.acquire
+
+        async def acquire():
+            queued.set()
+            return await native()
+
+        async with movement._action_lock:
+            with (patch.object(movement._action_lock, "acquire", side_effect=acquire),
+                  patch.object(movement, "_clear_manual_input", clear)):
+                task = asyncio.create_task(movement.follow_entity(
+                    self.entities, 101, _direction_start=lambda: allowed,
+                ))
+                await asyncio.wait_for(queued.wait(), 1.)
+                allowed = False
+        self.assertEqual(await asyncio.wait_for(task, 1.), 0)
+        clear.assert_not_called()
+        self.assertTrue(self.wire.outgoing.empty())
+
+    async def test_drop_follow_cutoff_does_not_keep_neutral_input_alive(self):
+        bot = await self.batch_bot()
+        movement = bot._movement
+        position = movement._input_position
+        actor = SimpleNamespace(position=(position[0], position[1] + 1., position[2]))
+        allowed = True
+        first = asyncio.Event()
+        flags = []
+
+        async def send(forward, **kwargs):
+            flags.append(forward)
+            first.set()
+
+        with (patch.object(movement, "_send_input", side_effect=send),
+              patch.object(movement, "_release_input", new_callable=AsyncMock) as release):
+            task = asyncio.create_task(movement.follow_entity(
+                self.entities, 101, ticks=120, _resolve=lambda _: actor,
+                _direction_start=lambda: allowed,
+            ))
+            await asyncio.wait_for(first.wait(), 1.)
+            allowed = False
+            self.assertEqual(await asyncio.wait_for(task, 1.), 0)
+        self.assertEqual(flags, [False])
+        release.assert_awaited_once()
+
+    async def test_drop_follow_cutoff_rechecks_transport_after_encoding(self):
+        bot = await self.batch_bot()
+        clock = 100.
+        encoded = asyncio.Event()
+        encode_native = self.packets.protocol.encode
+        b = self.b
+
+        def encode(packet):
+            nonlocal clock
+            if isinstance(packet, b.PlayerAuthInputPacket) and (packet.move.x or packet.move.y):
+                clock = 101.
+                encoded.set()
+            return encode_native(packet)
+
+        with (patch("endpilot.collection.monotonic", lambda: clock),
+              patch.object(self.packets.protocol, "encode", side_effect=encode)):
+            task = asyncio.create_task(bot.collect_targets(
+                (TARGET,), ticks=0, search_radius=0, timeout=2., drop_follow_start_timeout=1.,
+            ))
+            await self.expect_batch_start(TARGET)
+            await self.finish_batch_break(TARGET, runtime_id=101)
+            await asyncio.wait_for(encoded.wait(), 1.)
+            await self.emit(self.take(101), self.slot(2, DIRT, 1))
+            result, = (await asyncio.wait_for(task, 1.)).results
+        while not self.wire.outgoing.empty():
+            packet = self.wire.outgoing.get_nowait()
+            if isinstance(packet, b.PlayerAuthInputPacket):
+                self.assertFalse(packet.move.x or packet.move.y)
+        self.assertEqual((result.status, result.pickup_confirmed, result.inventory_delta), ("collected", True, 1))
+        self.assertFalse(bot._blocks._mining_release_unconfirmed)
+
     async def test_pickup_wait_cutoff_requires_a_finite_nonnegative_duration(self):
         bot = await self.batch_bot()
         for value in (-1., math.inf, math.nan, True):
