@@ -35,24 +35,35 @@ server text. A server disconnect received before that text raises
 `ConnectionError`. The text carries no request ID.
 
 On protocol 2225, `await bot.execute_command_output(command, timeout=...)`
-returns the native `CommandOutputPacket`. It matches a reply with the
-`PLAYER` origin and the unique request UUID echoed by BDS. The timeout
-covers waiting to submit the request, sending it, and waiting for the reply.
-The SDK makes at most one send attempt per call. Replies reporting syntax
-errors or rejections are returned as packets, including when the success
-count is zero.
+returns a native `CommandOutputPacket` if the server sends one with the
+`PLAYER` origin and the matching request UUID. Replies with a success count
+of zero are still returned. The timeout covers submission and receipt.
 
-On servers that support `/packstack client`, read the success count and
-messages from the reply.
+Protocol 2225 does not guarantee native output. In offline RakNet tests on
+BDS 1.26.65.1 with `sendcommandfeedback=true`, `/packstack client` and
+`/testfor <player>` returned native output on stock BDS and
+`TextPacket` feedback of type `TEXT_OBJECT` under Endstone 0.11.16.
+Choose one method before sending the command.
+
+For a server and command known to return native output:
 
 ```python
 reply = await bot.execute_command_output('/packstack client')
 print(reply.output.success_count)
-print(reply.output.messages)
 ```
 
-Verify the intended effect of either command call from a separate world,
-inventory, or server observation.
+For a server and command known to return command-style text:
+
+```python
+# Use an online name on your test server.
+feedback = await bot.execute_command('/testfor Knight')
+print(feedback.body.message)
+```
+
+Text feedback is not matched to a specific request. Verify the intended
+effect from a separate world, inventory, or server observation. A timeout
+does not prove the server failed to execute the command; the SDK does not
+resend it or fall back to the other method.
 
 The synchronous `bot.complete_command(text)` reads the current command
 advertisement, live soft enums and player list. It sends no packets. Pass

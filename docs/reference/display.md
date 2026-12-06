@@ -45,12 +45,15 @@ keeps its original JSON in `raw_message`, which also carries original literal
 command output where available.
 Use `subscribe_text()` for the original wire fields, including text objects.
 
-On protocol 2225, a player command response addressed to this session can
-contribute one chat entry per message in its received order. An empty message
-list contributes zero entries. The typed `execute_command_output()` method
-also returns the original response. A submitted command can still produce chat
-entries after its caller cancels or times out. This uses the current connection's
-command UUIDs for correlation. The `/list` count and player names are two
+On protocol 2225, a native player command response addressed to this session
+can contribute one chat entry per message in its received order. An empty
+message list contributes zero entries. The typed `execute_command_output()`
+method returns the original response when its request UUID matches. A
+submitted command can still produce chat entries after its caller cancels
+or times out. Servers can instead send text-only feedback without a request
+ID. [Choose a command feedback method](testing.md#record-a-packet-timeline).
+
+The `/list` count and player names are two
 separate entries. Localized output keeps the original key and parameters.
 For example, `/help` preserves the green formatting of the page header and
 footer. Native command output carries `successful` even when a translation is

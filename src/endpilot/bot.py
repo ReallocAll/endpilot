@@ -4845,11 +4845,13 @@ class Bot:
         return await self._commands.execute(command, timeout=timeout)
 
     async def execute_command_output(self, command: str, *, timeout: float = 15) -> CommandOutputPacket:
-        """Submit a player command and return its matching native output on protocol 2225.
+        """Submit a player command and wait for matching native output on protocol 2225.
 
-        A leading slash is optional. The timeout covers waiting to send, the send,
-        and receiving the output. A server-reported success count of zero is returned
-        in the packet. A timeout can occur after the server receives the command.
+        A leading slash is optional. The server must send a CommandOutputPacket
+        with the request UUID and PLAYER origin. Text-only feedback does not
+        satisfy this wait. Replies with a success count of zero are returned.
+        The timeout covers submission and receipt. The server may have executed
+        the command before a timeout; this method does not resend it.
         """
         if self.protocol.number != 2225:
             raise NotImplementedError("typed command output is supported on protocol 2225")
