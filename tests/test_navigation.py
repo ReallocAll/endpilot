@@ -10790,6 +10790,85 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(frame.pos_delta.y < -.05 for frame in self.stream.sent))
         self.assertEqual(self.bot.movement_state.velocity, (0., 0., 0.))
 
+    def prepare_silent_descent(self):
+        self.blocks._player_game_type = "SURVIVAL"
+        self.movement._gap_jump_allowed = lambda: True
+        for x in range(-2, 6):
+            for z in range(-2, 3):
+                for y in range(98, 104):
+                    floor = z == 0 and ((x in (0, 1) and y == 99) or (x in (2, 3) and y == 98))
+                    self.set_block((x, y, z),self.STONE if floor else self.AIR)
+                    self.set_block((x, y, z),self.AIR,layer=1)
+        b = self.binding
+        self.movement._on_packet(self.stream.protocol.encode(b.RespawnPacket(
+            pos=b.Vec3(x=.5,y=101.62, z=.5), state=b.PlayerRespawnState.READY_TO_SPAWN, runtime_id=1)))
+        rules=NavigationRules(search_radius=3, vertical_radius=1, max_expansions=32,
+                              max_placements=0, max_digs=0, allow_sprinting=False,
+                              allow_swimming=False, allow_parkour=False, allow_open_doors=False)
+        goal = FootGoal((2, 99, 0))
+        plan = self.bot.plan_navigation(goal, rules=rules)
+        self.assertEqual(plan.nodes, ((0, 100, 0), (1, 100, 0), (2, 99, 0)))
+        return goal, rules
+
+    async def test_silent_terminal_drop_after_verified_flat_approach(self):
+        goal, rules = self.prepare_silent_descent()
+        before = self.bot.position_observation
+        with self.time_navigation():
+            result = await self.bot.navigate(goal, rules=rules)
+        self.assertEqual((result.status, result.stand_position), ("reached", goal.position))
+        self.assertEqual(self.bot.position_observation, before)
+        self.assertIsNone(self.bot.movement_state.on_ground)
+        self.assertTrue(any(f.pos_delta.y < -.05 for f in self.stream.sent))
+        self.assert_released()
+
+    async def test_late_landing_removal_vetoes_first_drop(self):
+        goal, rules = self.prepare_silent_descent()
+        send = self.stream.send
+        changed = False
+
+        async def change(packet, *, _before_send=None):
+            nonlocal changed
+            if (not changed and getattr(packet, "move", None) is not None
+                    and packet.move.y and packet.pos.x > 1.55):
+                changed = True
+                self.set_block((2, 98, 0), self.AIR)
+            await send(packet, _before_send=_before_send)
+        with patch.object(self.stream, "send", change), self.time_navigation():
+            result = await self.bot.navigate(goal, rules=rules)
+        self.assertTrue(changed)
+        self.assertNotEqual(result.status, "reached")
+        self.assertTrue(all(f.pos.x < 1.55 and abs(f.pos_delta.y) < .001 for f in self.stream.sent))
+
+    async def test_silent_drop_needs_same_plan_flat_approach(self):
+        goal, rules = self.prepare_silent_descent()
+        b = self.binding
+        self.movement._on_packet(self.stream.protocol.encode(b.RespawnPacket(
+            pos=b.Vec3(x=1.5,y=101.62, z=.5), state=b.PlayerRespawnState.READY_TO_SPAWN, runtime_id=1)))
+        with self.time_navigation():
+            result = await self.bot.navigate(goal, rules=rules)
+        self.assertNotEqual(result.status, "reached")
+        self.assertTrue(all(f.pos.x <= 1.5 and abs(f.pos_delta.y) < .001 for f in self.stream.sent))
+
+    async def test_airborne_correction_at_transport_vetoes_first_drop(self):
+        goal, rules = self.prepare_silent_descent()
+        send = self.stream.send
+        corrected = False
+
+        async def correct(packet, *, _before_send=None):
+            nonlocal corrected
+            if (not corrected and getattr(packet, "move", None) is not None
+                    and packet.move.y and packet.pos.x > 1.55):
+                corrected = True
+                last = self.stream.sent[-1]
+                self.correct_position(last.pos.x, last.pos.y, last.pos.z,
+                                      on_ground=False, tick=last.client_tick)
+            await send(packet, _before_send=_before_send)
+        with patch.object(self.stream, "send", correct), self.time_navigation():
+            result = await self.bot.navigate(goal, rules=rules)
+        self.assertTrue(corrected)
+        self.assertNotEqual(result.status, "reached")
+        self.assertFalse(any(f.move.y and f.pos.x > 1.55 for f in self.stream.sent))
+
     def prepare_axial_drop(self):
         self.blocks._player_game_type = "SURVIVAL"
         self.movement._gap_jump_allowed = lambda: True

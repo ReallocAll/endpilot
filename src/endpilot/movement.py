@@ -9071,7 +9071,26 @@ class Movement:
                         or self._unconfirmed_ground_release_tick is not None
                         or not graph.in_bounds(buffer) or graph.edge(source, landing, allow_ordinary=False) is not True):
                     return abandon("unknown", "edge_unavailable")
-                launch = _ordinary_launch_pose(blocks, source, ordinary_departure)
+                def descent_departure():
+                    initial = ordinary_departure()
+                    if (initial is not None or not terminal or not isinstance(goal, FootGoal)
+                            or active_plan is None or active_plan is not plan or active_plan.status != "found"
+                            or active_plan.endpoint != landing or active_plan.edits or active_plan.passages
+                            or proof_handoffs or terrain_prefix
+                            or self._unreported_ground_pose(blocks) is None
+                            or not reached_cell(source, *self._input_position[::2])
+                            or max(map(abs, self._velocity)) >= _REST_SPEED
+                            or not walked_flat_to(source, self.position)):
+                        return initial
+                    x, y, z = self._input_position
+                    feet = x, y - 1.62, z
+                    if (not _walking_footprint(source[1], x, z).issubset({source})
+                            or not self._at_standing_height(source[1], tolerance=.001)
+                            or blocks._level_walk_clearance(feet, feet) is not True):
+                        return None
+                    return feet, (self._velocity[0], self._velocity[2])
+
+                launch = _ordinary_launch_pose(blocks, source, descent_departure)
                 if not isinstance(launch, PlayerSimulationState):
                     return abandon("unknown", "edge_unavailable")
                 edge = _ordinary_step_edge(blocks, landing, "drop", launch, axial_source=source)
@@ -9100,15 +9119,15 @@ class Movement:
                         return abandon("unknown", "edge_unavailable")
                     frames = ((control, step),) + (coast or ((PlayerSimulationControls(), end),))
                     alignment = _OrdinaryEdge("walk", frames, stop_frames=len(frames))
-                    if (result := await cross_ordinary(alignment, landing, axial_source=source)) is not None:
+                    if (result := await cross_ordinary(alignment, landing, axial_source=source, departure=descent_departure)) is not None:
                         return result
-                    launch = _ordinary_launch_pose(blocks, source, ordinary_departure)
+                    launch = _ordinary_launch_pose(blocks, source, descent_departure)
                     if not isinstance(launch, PlayerSimulationState):
                         return abandon("unknown", "edge_unavailable")
                     edge = _ordinary_step_edge(blocks, landing, "drop", launch, axial_source=source)
                     if not isinstance(edge, _OrdinaryEdge):
                         return abandon("unknown", "edge_unavailable")
-                return await cross_ordinary(edge, landing, axial_source=source)
+                return await cross_ordinary(edge, landing, axial_source=source, departure=descent_departure)
             yaw = math.atan2(-dx, dz)
             lip = 0.5 + _PLAYER_HALF_WIDTH
             clearance = 0.5 - _PLAYER_HALF_WIDTH
@@ -12595,7 +12614,7 @@ class Movement:
                     silent_settled_frames += 1
                 await asyncio.sleep(0.05)
 
-        async def cross_ordinary(edge, landing, *, axial_source=None):
+        async def cross_ordinary(edge, landing, *, axial_source=None, departure=None):
             nonlocal accepted_level, remaining, submitted, release_input, use_ground_velocity
             nonlocal release_ground_step, release_walk_height
             contact = self._idle_contact_at(blocks)
@@ -12647,8 +12666,9 @@ class Movement:
                 if not pose_current() or not prediction_pose_current() or indeterminate:
                     return None
                 if predicted is None:
-                    departure = self._navigation_ordinary_start(blocks, idle_contact=contact is not None)
-                    if not isinstance(departure, tuple):
+                    start = (departure() if departure is not None else
+                             self._navigation_ordinary_start(blocks, idle_contact=contact is not None))
+                    if not isinstance(start, tuple):
                         return None
                     grounded = True
                 else:
