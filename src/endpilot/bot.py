@@ -3927,12 +3927,18 @@ class Bot:
             raise RuntimeError("bot is not joined")
         await self._containers.refresh_personal_inventory(timeout=timeout, crafting=self._recipes)
 
-    async def close_container(self, *, timeout: float = 15) -> ContainerWindow | None:
-        """Close the active window; wait for the matching server close packet."""
+    async def close_container(
+        self, *, timeout: float = 15, expected_window: ContainerWindow | None = None,
+    ) -> ContainerWindow | None:
+        """Close the active window; wait for the matching server close packet.
+
+        With expected_window, only close that exact SDK window instance. Return
+        None without closing a replacement, even if it has the same server ID.
+        """
         self._require_inventory_enabled()
         if self._containers is None:
             raise RuntimeError("player has not joined")
-        return await self._containers.close_window(timeout=timeout)
+        return await self._containers.close_window(timeout=timeout, _expected_window=expected_window)
 
     async def wait_for_container_close(self, *, timeout: float = 15):
         """Observe the active window closing; return BDS's typed close packet.
@@ -4167,17 +4173,25 @@ class Bot:
         )
 
     async def open_container(
-        self, position: tuple[int, int, int], *, face: int = 1, timeout: float = 15
+        self, position: tuple[int, int, int], *, face: int = 1, timeout: float = 15,
+        expected_type: Literal["WORKBENCH"] | None = None,
     ) -> ContainerWindow:
         """Use a block and wait for the server's container-open response.
 
         On protocol 2225, request an announced but unobserved target section
         within the opening timeout before clicking. No click is retried.
+        Set expected_type="WORKBENCH" to require an idle container session and
+        an observed crafting table. Return the installed window instance or
+        fail if a different window opens. Pass that instance to close_container(expected_window=...).
         """
         self._require_inventory_enabled()
         if self._containers is None or self._blocks is None:
             raise RuntimeError("player has not joined")
-        return await self._containers.open(position, self._blocks, face=face, timeout=timeout, _observe_target=True)
+        if expected_type not in (None, "WORKBENCH"):
+            raise ValueError("expected_type must be WORKBENCH or None")
+        return await self._containers.open(
+            position, self._blocks, face=face, timeout=timeout, _observe_target=True, _expected_type=expected_type,
+        )
 
     async def open_entity_container(self, runtime_id: int, *, timeout: float = 15) -> ContainerWindow:
         """Open an observed chest minecart, hopper minecart, chest watercraft,

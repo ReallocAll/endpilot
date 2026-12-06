@@ -1338,10 +1338,24 @@ class Containers:
         _before_click: Callable[[], None] | None = None,
         _on_observed: Callable[[ContainerWindow], None] | None = None,
         _observe_target: bool = False,
+        _expected_type: str | None = None,
     ) -> ContainerWindow:
         """Return only after BDS sends ContainerOpenPacket for the clicked block."""
         position = (int(position[0]), int(position[1]), int(position[2]))
-        owns_window = _on_observed is not None
+        typed = _expected_type is not None
+        owns_window = _on_observed is not None or typed
+        layout = self._layout_token
+        if typed and (self.packets.protocol.number != 2225 or timeout is None or not isfinite(timeout)
+                      or timeout <= 0):
+            raise ValueError("typed container open requires protocol 2225 and a positive finite timeout")
+
+        def require_unoccupied():
+            if (self._unsubscribe is None or self.window is not None or self._layout_token is not layout
+                    or self._entity_opening or self._inventory_open is not None):
+                raise _InventoryMoveNotSubmitted("window_changed")
+
+        if typed:
+            require_unoccupied()
         # The server's open packet has no request ID, so an owned open needs an exclusive click.
         if self._owned_block_opening or (owns_window and self._block_open_requests):
             raise _InventoryMoveNotSubmitted("window_busy")
@@ -1349,13 +1363,17 @@ class Containers:
         self._owned_block_opening = owns_window
         try:
             return await self._open_block(position, blocks, face, timeout, _click_pos, _before_click, _on_observed,
-                                          observe_target=_observe_target)
+                                          observe_target=_observe_target, expected_type=_expected_type,
+                                          require_unoccupied=require_unoccupied if typed else None)
         finally:
             self._block_open_requests -= 1
             self._owned_block_opening = False
 
     async def _open_block(self, position, blocks, face, timeout, click_pos, _before_click, _on_observed, *,
-                          observe_target):
+                          observe_target, expected_type=None, require_unoccupied=None):
+        owns_window = _on_observed is not None or expected_type is not None
+        owned_type = expected_type or "CONTAINER"
+        label = "workbench" if expected_type is not None else "chest"
         protocol = self.packets.protocol
         b = protocol.binding
         loop = asyncio.get_running_loop()
@@ -1427,6 +1445,7 @@ class Containers:
                 raise TimeoutError(f"target terrain at {position} was not observed before opening") from None
         submitted = False
         opened = None
+        click_pose = None
 
         def before_click():
             nonlocal submitted
@@ -1441,29 +1460,39 @@ class Containers:
                         raise TimeoutError("container open timed out before clicking")
                 elif placeholder(target):
                     raise RuntimeError(f"no observed container target at {position}; no click was sent")
+            if require_unoccupied is not None:
+                require_unoccupied()
+                if self.movement.input_position != click_pose:
+                    raise RuntimeError("container click pose changed before submission")
+                if getattr(blocks.observed_block_state(position), "name", None) != "minecraft:crafting_table":
+                    raise RuntimeError("workbench target is not an observed crafting table")
+                if deadline is not None and loop.time() >= deadline:
+                    raise TimeoutError("container open timed out before clicking")
             if _before_click is not None:
                 _before_click()
             submitted = True
 
         def matches(raw):
             nonlocal opened
-            if _on_observed is not None:
+            if owns_window:
                 if raw.packet_id != b.ContainerOpenPacket.ID:
                     return True
                 if not submitted:
                     return False
                 # The subscriber has installed this instance before the waiter runs.
                 window = self.window
-                if (window is not None and window.position == position and window.container_type == "CONTAINER"
-                        and window.entity_unique_id == -1):
+                if (window is not None and window.position == position and window.container_type == owned_type
+                        and window.entity_unique_id == -1
+                        and (expected_type is None or self._decode_open(raw) == window)):
                     opened = window
-                    _on_observed(window)
+                    if _on_observed is not None:
+                        _on_observed(window)
                 return True
             packet = self.packets.protocol.decode(raw)
             return (int(packet.pos.x), int(packet.pos.y), int(packet.pos.z)) == position
 
         # Subscribe before submission: a local BDS can open the window in the same batch.
-        packet_ids = b.ContainerOpenPacket.ID if _on_observed is None else (
+        packet_ids = b.ContainerOpenPacket.ID if not owns_window else (
             b.ContainerOpenPacket.ID, b.DisconnectPacket.ID, b.ChangeDimensionPacket.ID,
         )
         pending = asyncio.create_task(self.packets.wait_for_packet(
@@ -1473,37 +1502,42 @@ class Containers:
             await asyncio.sleep(0)
             # Use the origin of the latest input, including any correction
             # received while registering the window waiter.
-            guard_click = observe_target or _on_observed is not None or _before_click is not None
+            guard_click = observe_target or owns_window or _before_click is not None
             if click_pos is None:
                 dx, dy, dz = FACE_OFFSETS.get(face, (0, 0, 0))
                 click_pos = (0.5 + dx * 0.5, 0.5 + dy * 0.5, 0.5 + dz * 0.5)
-            await self.movement.look_at_and_wait((position[0] + click_pos[0], position[1] + click_pos[1],
-                                                   position[2] + click_pos[2]))
+            point = tuple(axis + offset for axis, offset in zip(position, click_pos))
+            if expected_type is None:
+                await self.movement.look_at_and_wait(point)
+            else:
+                if await self.movement.look_at_and_wait(point, timeout=max(0, deadline - loop.time())) is None:
+                    raise RuntimeError("container aim was superseded")
+                click_pose = self.movement.input_position
             await self.click_block(position, blocks, face=face, click_pos=click_pos,
                                    _before_send=before_click if guard_click else None)
-            if _on_observed is None:
+            if not owns_window:
                 raw = await pending
                 require_dimension()
                 return self._decode_open(raw)
             raw = await asyncio.shield(pending)
             if raw.packet_id == b.DisconnectPacket.ID:
-                raise ConnectionError("server disconnected while opening the chest")
-            if opened is None:
+                raise ConnectionError(f"server disconnected while opening the {label}")
+            if opened is None or (expected_type is not None and self.window is not opened):
                 raise _InventoryMoveNotSubmitted("window_changed")
             return opened
         except asyncio.CancelledError as cancellation:
-            if _on_observed is not None and submitted:
+            if owns_window and submitted:
                 try:
                     # Settle an in-flight owned click before the operation cleans up.
                     await asyncio.shield(pending)
                 except (Exception, asyncio.CancelledError) as error:
-                    cancellation.add_note(f"chest open unconfirmed after cancellation: {error!r}")
+                    cancellation.add_note(f"{label} open unconfirmed after cancellation: {error!r}")
             raise
         finally:
             if not pending.done():
                 pending.cancel()
                 await asyncio.gather(pending, return_exceptions=True)
-            elif (observe_target or _on_observed is not None) and not pending.cancelled():
+            elif (observe_target or owns_window) and not pending.cancelled():
                 pending.exception()
 
     async def open_entity(self, runtime_id: int, entities: Entities, *, timeout: float = 15) -> ContainerWindow:
