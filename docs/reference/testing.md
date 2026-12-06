@@ -226,7 +226,6 @@ bot.complete_command('/scoreboard objectives remove ep_')
 The first call can return `("client",)` when the server advertises that choice.
 The second can include `"ep_alpha"` while that objective is advertised.
 
-[Timeline tests](../../tests/test_qa.py) · [Command tests](../../tests/test_commands.py) · [Session tests](../../tests/test_session_termination.py)
 
 ## Run the MCP server
 
@@ -266,7 +265,6 @@ The Python and MCP results include the local submission state and reason.
 `world_change` and `inventory_change` report independent observations without
 attributing the changes to a player. The MCP inventory snapshots include
 `user_data_hex`. A client that abandons an in-flight call may miss its progress.
-[Placement tests](../../tests/test_placement.py)
 
 For lower-level MCP input, use `watch_block` before the server updates the
 support, then `read_block` to record that update. Call `place_against` with
@@ -470,7 +468,6 @@ disconnect. An effective game mode change ends a submitted Creative call
 with `game_mode_changed` and preserves observations already received.
 If the caller cancels after the action starts, the original
 `CancelledError` carries the partial result in `placement_progress`.
-[Placement tests](../../tests/test_placement.py)
 
 Call `bot.subscribe_entity_placement_completions(callback)` in a joined
 session to observe complete local Survival calls to `place_entity` and
@@ -518,4 +515,4 @@ Use a server that sends the player a form through a plugin. Wait for
 `ModalFormRequestPacket` through `bot.packets`, pass that packet to
 `bot.get_pending_form()`, then answer or close the pending form. Check the
 server's form callback to confirm it handled the response.
-[Form reference](display.md#answer-player-forms) · [Action-form MCP extension](../../examples/form_extension/README.md) · [Form tests](../../tests/test_forms.py)
+[Form reference](display.md#answer-player-forms) · [Action-form MCP extension](../../examples/form_extension/README.md)

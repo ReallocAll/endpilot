@@ -8,12 +8,10 @@ Install EndPilot with the `mcp` extra and the extra for your server's
 transport. The commands below use a RakNet listener and the `raknet` extra.
 Use the same Python environment for both packages. [MCP setup](../../docs/getting-started/mcp.md)
 
-From the checkout root, install the extension and run its tests.
+From the checkout root, install the extension.
 
 ```sh
 python -m pip install --no-deps ./examples/form_extension
-python -m unittest discover -s examples/form_extension/tests -v
-python -m unittest discover -s tests -p 'test_external_form.py' -v
 ```
 
 Run either example against a server that sends action forms to the connected

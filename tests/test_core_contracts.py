@@ -1,0 +1,305 @@
+"""SDK contracts exercised through public Bot calls and a local message peer."""
+
+import asyncio
+import unittest
+from unittest.mock import patch
+
+from endpilot import Bot, MiningAborted
+from endpilot.blocks import BlockUpdate, HASHED_AIR_RUNTIME_ID
+from endpilot.protocol import read_batch, write_batch
+
+PLAYER = 7
+TARGET = (-2, 100, 3)
+NEXT = (-3, 100, 4)
+ORE = 0x54A1D0FD
+DIRT = 13
+
+
+def block_changes(packet):
+    return tuple((a.player_action_type.name, (a.pos.x, a.pos.y, a.pos.z))
+                 for a in getattr(packet, "player_block_actions", ()) or ())
+
+
+class Wire:
+    """Encode peer messages and decode Bot writes; no mocked SDK internals."""
+
+    def __init__(self, protocol):
+        self.protocol = protocol
+        self.incoming = asyncio.Queue()
+        self.outgoing = asyncio.Queue()
+        self.sent = []
+        self.closes = 0
+        self.on_send = None
+
+    def emit(self, *packets):
+        self.incoming.put_nowait(write_batch(map(self.protocol.encode, packets)))
+
+    async def recv(self):
+        return await self.incoming.get()
+
+    async def send(self, batch):
+        for raw in read_batch(batch):
+            packet = self.protocol.decode(raw)
+            self.sent.append(packet)
+            self.outgoing.put_nowait(packet)
+            if self.on_send:
+                await self.on_send(packet)
+
+    async def close(self):
+        self.closes += 1
+
+    async def writing(self, predicate):
+        async with asyncio.timeout(1):
+            while not predicate(packet := await self.outgoing.get()):
+                pass
+        return packet
+
+
+class CoreContracts(unittest.IsolatedAsyncioTestCase):
+    def bot(self, name="ContractBot"):
+        bot = Bot(name, protocol=2225)
+        self.addAsyncCleanup(bot.close)
+        return bot
+
+    def peer(self, bot, *, player=PLAYER):
+        wire = Wire(bot.protocol)
+        b = wire.protocol.binding
+        wire.emit(b.NetworkSettingsPacket(compression_algorithm=b.PacketCompressionAlgorithm.NONE))
+        wire.emit(b.StartGamePacket(runtime_id=player, entity_id=player, block_network_ids_are_hashes=True),
+                  b.PlayStatusPacket(status=b.PlayStatus.PLAYER_SPAWN))
+        return wire
+
+    async def connect(self, bot, wire, **options):
+        await bot.join_transport(wire, server_address="127.0.0.1:19132", timeout=1, **options)
+
+    def task(self, action):
+        task = asyncio.create_task(action)
+
+        async def drain():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        self.addAsyncCleanup(drain)
+        return task
+
+    async def remains_pending(self, task):
+        done, _ = await asyncio.wait((task,), timeout=.035)
+        self.assertFalse(done, "action resolved while required evidence was deliberately withheld")
+
+    async def applied(self, bot, wire, *packets):
+        """Observe a final marker on the same packet stream, not a sleep."""
+        marker = wire.protocol.binding.SetTimePacket(time=15)
+        seen = asyncio.Event()
+        unsubscribe = bot.packets.subscribe_raw(lambda raw: seen.set() if raw.packet_id == marker.ID else None)
+        try:
+            wire.emit(*packets, marker)
+            await asyncio.wait_for(seen.wait(), 1)
+        finally:
+            unsubscribe()
+
+    async def test_late_cancelled_join_does_not_replace_the_new_connection(self):
+        bot = self.bot()
+        stale, refused, current = (self.peer(bot, player=n) for n in (6, 8, PLAYER))
+        entered, drained, finish_old = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        identity = bot.identity
+
+        async def delayed_credentials(_):
+            entered.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                drained.set()
+                await finish_old.wait()
+                return identity
+
+        with patch("endpilot.bot.acquire_online_identity", delayed_credentials):
+            old_join = self.task(self.connect(bot, stale, credential_provider=object()))
+            await asyncio.wait_for(entered.wait(), 1)
+            with self.assertRaisesRegex(RuntimeError, "already connecting or connected"):
+                await self.connect(bot, refused)
+            self.assertEqual((refused.closes, refused.sent), (0, []))
+
+            closing = self.task(bot.close())
+            try:
+                await asyncio.wait_for(drained.wait(), 1)
+                await self.connect(bot, current)
+                self.assertFalse(closing.done())
+            finally:
+                finish_old.set()
+            with self.assertRaisesRegex(ConnectionError, "closed while joining"):
+                await asyncio.wait_for(old_join, 1)
+            await asyncio.wait_for(closing, 1)
+        self.assertEqual((stale.closes, stale.sent), (1, []))
+        self.assertEqual(current.closes, 0)
+        self.assertIs(bot.packets.transport, current)
+        self.assertIsNone(bot.session_end)
+        self.assertIsInstance(bot.get_tick(), int)
+        await bot.close()
+        self.assertEqual(current.closes, 1)
+
+    def block(self, position, runtime, *, layer=0):
+        b = self.b
+        return b.UpdateBlockPacket(pos=b.BlockPos(x=position[0], y=position[1], z=position[2]),
+                                   runtime_id=runtime, layer=layer)
+
+    def slot(self, item=0, count=0, *, index=2):
+        b = self.b
+        return b.InventorySlotPacket(inventory_id=b.ContainerID.INVENTORY, slot=index,
+                                     item=b.SerializedNetworkItemStackDescriptor(id=item, stack_size=count))
+
+    def drop(self, runtime=191, *, position=(1.5, 100.125, 3.5)):
+        b = self.b
+        item = b.SerializedNetworkItemStackDescriptor(id=DIRT, stack_size=1)
+        return b.AddItemActorPacket(id=runtime + 5000, runtime_id=runtime, item=item,
+                                    pos=b.Vec3(x=position[0], y=position[1], z=position[2]))
+
+    async def play(self):
+        bot = self.bot()
+        wire = self.peer(bot)
+        b = self.b = wire.protocol.binding
+        # Park routine scheduled input so any gameplay input examined below
+        # comes from the publicly initiated action.
+        self.enterContext(patch("endpilot.client_clock.sleep", lambda _: asyncio.Future()))
+        await self.connect(bot, wire)
+        pose = b.MovePlayerPacket(player_id=PLAYER, pos=b.Vec3(x=-2.5, y=101.62, z=3.5),
+                                  rot=b.Vec2(x=0, y=0), on_ground=True, reset_position=0)
+        cells = [self.block((x, y, z), HASHED_AIR_RUNTIME_ID)
+                 for x in range(-5, 2) for y in range(99, 104) for z in range(1, 6)]
+        await self.applied(bot, wire, pose, *cells, self.block(TARGET, ORE), self.block(NEXT, ORE),
+                           self.block((-3, 99, 3), 0x80310E21),
+                           self.block((-3, 100, 3), HASHED_AIR_RUNTIME_ID, layer=1),
+                           self.block((-3, 101, 3), HASHED_AIR_RUNTIME_ID, layer=1),
+                           b.ItemRegistryPacket(items=[b.ItemData(id=445, name="minecraft:iron_pickaxe"),
+                                                       b.ItemData(id=DIRT, name="minecraft:dirt")]),
+                           self.slot(445, 1, index=0), self.slot())
+        return bot, wire
+
+    async def start_break(self, wire, position):
+        frame = await wire.writing(block_changes)
+        self.assertEqual(block_changes(frame), (("START_DESTROY_BLOCK", position),))
+
+    async def test_local_walk_does_not_replace_server_observation(self):
+        bot, wire = await self.play()
+        observed = bot.position_observation
+        self.assertIsNotNone(observed)
+        self.assertEqual(await bot.walk_forward(ticks=2), 2)
+        b = self.b
+        inputs = [p for p in wire.sent if isinstance(p, b.PlayerAuthInputPacket)]
+        self.assertTrue(any(p.move.y > 0 for p in inputs))
+        self.assertEqual((inputs[-1].move.x, inputs[-1].move.y), (0, 0))
+        self.assertIs(bot.position_observation, observed)
+        await self.applied(bot, wire, b.CorrectPlayerMovePredictionPacket(
+            pos=b.Vec3(x=-2.5, y=101.62, z=3.6), pos_delta=b.Vec3(x=0, y=0, z=0),
+            tick=inputs[-1].client_tick, on_ground=True,
+        ))
+        correction = bot.position_observation
+        self.assertEqual(correction.source, "CorrectPlayerMovePrediction")
+        self.assertGreater(correction.sequence, observed.sequence)
+        self.assertAlmostEqual(correction.position[2], 3.6, places=5)
+
+    async def test_mining_needs_exact_primary_air_and_keeps_it_when_stop_fails(self):
+        bot, wire = await self.play()
+        stop = asyncio.Event()
+        fault = OSError("fixture: STOP send failed")
+
+        async def fail_stop(packet):
+            if any(name == "STOP_DESTROY_BLOCK" for name, _ in block_changes(packet)):
+                stop.set()
+                raise fault
+
+        wire.on_send = fail_stop
+        mining = self.task(bot.mine_block(TARGET, face=4, timeout=2))
+        await self.start_break(wire, TARGET)
+        await self.applied(bot, wire, self.block(NEXT, HASHED_AIR_RUNTIME_ID),
+                           self.block(TARGET, HASHED_AIR_RUNTIME_ID, layer=1))
+        await self.remains_pending(mining)
+        self.assertFalse(stop.is_set())
+        await self.applied(bot, wire, self.block(TARGET, HASHED_AIR_RUNTIME_ID))
+        with self.assertRaises(OSError) as failed:
+            await asyncio.wait_for(mining, 1)
+        self.assertIs(failed.exception, fault)
+        self.assertEqual(failed.exception.break_receipt, BlockUpdate(TARGET, HASHED_AIR_RUNTIME_ID, 0))
+        self.assertIs(failed.exception.mining_release_unconfirmed, True)
+        self.assertTrue(stop.is_set())
+        writes = len(wire.sent)
+        with self.assertRaisesRegex(MiningAborted, "release is unconfirmed"):
+            await bot.mine_block(NEXT, face=4, timeout=.2)
+        self.assertEqual(len(wire.sent), writes)
+
+    async def test_foreign_take_plus_own_inventory_gain_is_not_owned_pickup(self):
+        bot, wire = await self.play()
+        async def refuse_unowned_continuation(packet):
+            if ("START_DESTROY_BLOCK", NEXT) in block_changes(packet):
+                self.fail("started the next target after a foreign pickup")
+
+        wire.on_send = refuse_unowned_continuation
+        collecting = self.task(bot.collect_targets((TARGET, NEXT), ticks=0, search_radius=0, timeout=2))
+        await self.start_break(wire, TARGET)
+        await self.applied(bot, wire, self.block(TARGET, HASHED_AIR_RUNTIME_ID),
+                           self.drop(position=(-1.5, 100.5, 3.5)),
+                           self.b.TakeItemActorPacket(item_id=191, actor_id=12), self.slot(DIRT, 1))
+        result = await asyncio.wait_for(collecting, 1)
+        (row,) = result.results
+        self.assertEqual((row.position, row.status, row.collector_id), (TARGET, "taken_by_other", 12))
+        self.assertFalse(row.pickup_confirmed)
+        self.assertEqual(bot.inventory_count(DIRT), 1)
+        self.assertEqual(bot.observed_block(NEXT).runtime_id, ORE)
+        self.assertEqual([p for frame in wire.sent for name, p in block_changes(frame)
+                          if name == "START_DESTROY_BLOCK"], [TARGET])
+
+    async def test_own_take_waits_for_input_release_then_next_action_can_start(self):
+        for mixed in (False, True):
+            with self.subTest(api="mixed" if mixed else "standalone"):
+                await self.check_owned_release(mixed=mixed)
+
+    async def check_owned_release(self, *, mixed):
+        bot, wire = await self.play()
+        await self.applied(bot, wire, self.drop())
+        (drop,) = bot.observed_drops
+        neutral, finish = asyncio.Event(), asyncio.Event()
+        completed = asyncio.Event()
+        frames = []
+
+        async def hold_release(packet):
+            if not isinstance(packet, self.b.PlayerAuthInputPacket) or block_changes(packet):
+                return
+            directed = bool(packet.move.x or packet.move.y)
+            frames.append(directed)
+            if frames == [True, False]:
+                neutral.set()
+                await finish.wait()
+                completed.set()
+
+        wire.on_send = hold_release
+        if mixed:
+            collecting = self.task(bot.collect_mixed_targets((drop,), ticks=1, timeout=2))
+        else:
+            collecting = self.task(bot.collect_drop(drop.runtime_id, ticks=1, timeout=2))
+        try:
+            await asyncio.wait_for(neutral.wait(), 1)
+            await self.applied(bot, wire, self.b.TakeItemActorPacket(item_id=191, actor_id=PLAYER),
+                               self.slot(DIRT, 1))
+            self.assertNotIn(drop, bot.observed_drops)
+            await self.remains_pending(collecting)
+        finally:
+            finish.set()
+        outcome = await asyncio.wait_for(collecting, 1)
+        if mixed:
+            (picked,) = outcome.results
+            self.assertEqual((picked.target, picked.status), (drop, "picked_up"))
+            self.assertEqual(
+                (picked.pickup.item_runtime_id, picked.pickup.item_entity_id, picked.pickup.collector_runtime_id),
+                (drop.runtime_id, drop.entity_id, PLAYER),
+            )
+        else:
+            self.assertEqual(outcome, drop)
+        self.assertTrue(completed.is_set())
+        self.assertEqual(bot.inventory_count(DIRT), 1)
+        self.assertTrue(frames and frames[0] and not frames[-1])
+        self.assertNotIn(True, frames[1:])
+
+        mining = self.task(bot.mine_block(TARGET, face=4, timeout=2))
+        await self.start_break(wire, TARGET)
+        await self.applied(bot, wire, self.block(TARGET, HASHED_AIR_RUNTIME_ID))
+        self.assertEqual(await asyncio.wait_for(mining, 1), BlockUpdate(TARGET, HASHED_AIR_RUNTIME_ID, 0))
+        await bot.close()

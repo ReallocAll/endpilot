@@ -3,8 +3,7 @@
 The SDK bundles its runtime tables by protocol in
 [`data/v2225/`](../../src/endpilot/data/v2225) and
 [`data/v2193/`](../../src/endpilot/data/v2193). The source distribution also
-includes the [generator inputs](../../scripts/data/v2225) and the
-[packet test fixtures](../../tests/fixtures/v2225).
+includes the [generator inputs](../../scripts/data/v2225).
 
 ## Look up vanilla block properties
 

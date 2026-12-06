@@ -11,10 +11,9 @@ Use Python 3.12 or later. Follow the [installation guide](docs/getting-started/i
 ```sh
 python -m pip install -e ".[nethernet,raknet]"
 python -m unittest discover -s tests -v
-python examples/network_settings.py
 ```
 
-The NetherNet test uses a loopback peer. Verify gameplay changes on a compatible Bedrock Dedicated Server (BDS) and report the version, transport and observed result. Confirm a server crash from the server process or its logs.
+Keep the default suite small and offline: only user-visible contracts and regressions that would admit an important wrong result. RakNet and NetherNet smoke tests use localhost peers only. Verify gameplay changes separately on a compatible Bedrock Dedicated Server (BDS) and report the version, transport and observed result. Confirm a server crash from the server process or its logs.
 
 ## Source guide
 
