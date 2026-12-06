@@ -16,6 +16,7 @@ from bedrock_protocol import (
     DecodeError, GameType, HandSlot, PlayerListPacketType, nbt,
 )
 
+from ._drop_attempt import _DropAttempt
 from .block_raycast import _direction, _float32
 from .entity_cursor import Box, expanded_box, trace_entities
 from .entity_registry import vanilla_entity_dimensions
@@ -3311,9 +3312,7 @@ class Entities:
             item_entity_id=drop.entity_id or None, timeout=timeout,
             _item_instance=instance, _on_match=remember,
         ))
-        follow = None
-        release_idle = asyncio.Event()
-        release_idle.set()
+        attempt = _DropAttempt()
         epoch = self._dimension_epoch
 
         def resolve(selected):
@@ -3326,30 +3325,23 @@ class Entities:
                     await asyncio.sleep(0)
                     if blocks is None:
                         approach = movement.follow_entity(
-                            self, runtime_id, ticks=ticks, stop_distance=0.0, _resolve=resolve, _release_idle=release_idle,
+                            self, runtime_id, ticks=ticks, stop_distance=0.0, _resolve=resolve,
+                            _release_idle=attempt.release_idle,
                         )
                     else:
                         approach = movement._approach_drop(
-                            blocks, self, drop, resolve, ticks=ticks, deadline=deadline.when(), _release_idle=release_idle,
+                            blocks, self, drop, resolve, ticks=ticks, deadline=deadline.when(),
+                            _release_idle=attempt.release_idle,
                         )
-                    follow = asyncio.create_task(approach)
-                    done, _ = await asyncio.wait((pickup, follow), return_when=asyncio.FIRST_COMPLETED)
-                    if follow in done:
-                        await follow
-                    receipt = await pickup
-                    if not release_idle.is_set():
-                        # Do not cancel this attempt's already-started release solely on a Take.
-                        await asyncio.shield(follow)
+                    attempt.start(approach)
+                    receipt = await attempt.wait_for_receipt(pickup)
+                    await attempt.after_own_receipt()
                     self._require_live()
                     if self._dimension_epoch != epoch:
                         raise RuntimeError("world changed while collecting a drop")
                     return drop
             finally:
-                tasks = (pickup, follow) if follow is not None else (pickup,)
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                await attempt.close(pickup)
         except (Exception, asyncio.CancelledError) as error:
             if receipt is not None:
                 error.pickup_receipt = receipt

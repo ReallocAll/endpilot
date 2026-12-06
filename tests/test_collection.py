@@ -4624,11 +4624,16 @@ async def main(bot, item_id):
                     finish.set()
                     self.assertEqual(await asyncio.wait_for(task, 1), drop)
                 else:
-                    kind = TimeoutError if mode == "timeout" else OSError
-                    if mode == "send_error":
-                        finish.set()
-                    with self.assertRaises(kind) as caught:
-                        await asyncio.wait_for(task, 1)
+                    if mode == "cancel":
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError) as caught:
+                            await task
+                    else:
+                        kind = TimeoutError if mode == "timeout" else OSError
+                        if mode == "send_error":
+                            finish.set()
+                        with self.assertRaises(kind) as caught:
+                            await asyncio.wait_for(task, 1)
                     take = caught.exception.pickup_receipt
                     self.assertEqual((take.item_runtime_id, take.item_entity_id, take.collector_runtime_id),
                                      (drop.runtime_id, drop.entity_id, PLAYER))
@@ -4646,6 +4651,9 @@ async def main(bot, item_id):
 
     async def test_plain_pickup_release_failure_retains_the_take(self):
         await self.check_plain_pickup_release("send_error")
+
+    async def test_plain_pickup_cancellation_during_release_retains_the_take(self):
+        await self.check_plain_pickup_release("cancel")
 
     async def test_plain_passive_pickup_does_not_wait_on_unrelated_motion(self):
         bot = await self.batch_bot()
@@ -4751,6 +4759,11 @@ async def main(bot, item_id):
                     with self.assertRaisesRegex(RuntimeError, "world changed") as caught:
                         await asyncio.wait_for(task, 1)
                     picked = caught.exception.collection_progress.active
+                elif failure == "cancel":
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError) as caught:
+                        await task
+                    picked = caught.exception.collection_progress.active
                 else:
                     picked, = (await asyncio.wait_for(task, 1)).results
                     self.assertEqual(picked.status, "pickup_release_unconfirmed")
@@ -4774,6 +4787,9 @@ async def main(bot, item_id):
 
     async def test_mixed_own_take_does_not_release_in_a_replaced_world(self):
         await self.check_mixed_own_take_with_failed_release(failure="world")
+
+    async def test_mixed_own_take_retains_evidence_if_caller_cancels_cleanup(self):
+        await self.check_mixed_own_take_with_failed_release(failure="cancel")
 
     async def test_mixed_passive_take_does_not_wait_for_unrelated_movement(self):
         bot = await self.batch_bot()

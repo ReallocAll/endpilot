@@ -8,6 +8,7 @@ import math
 from time import monotonic
 from typing import TYPE_CHECKING
 
+from ._drop_attempt import _DropAttempt
 from .data.v2225.stack_limits import STACK_LIMITS
 from .blocks import BlockObservation, BlockSearchResult, Blocks, BlockUpdate, MiningFaceUnavailable, _ORDINARY_MINING_REACH
 from .collection_storage import (
@@ -708,28 +709,21 @@ class _BlockCollector:
                 return self.entities._bound_item(target, instance)
             return None
 
-        release_idle = asyncio.Event()
-        release_idle.set()
+        attempt = _DropAttempt()
         deadline = asyncio.timeout(timeout)
-        follow = asyncio.create_task(self.movement._approach_drop(
+        attempt.start(self.movement._approach_drop(
             self.blocks, self.entities, target, resolve, ticks=ticks, search_radius=search_radius,
-            deadline=deadline.when(), on_route=on_route, _release_idle=release_idle,
-        ))
-        follow.add_done_callback(lambda _: drops.changed.set())
-        finishing_release = False
+            deadline=deadline.when(), on_route=on_route, _release_idle=attempt.release_idle,
+        ), changed=drops.changed)
         try:
             async with deadline:
                 while True:
                     self._check_connection()
                     self.blocks._check_mining_epoch(drops.epoch)
-                    if follow.done():
-                        await follow
+                    await attempt.check_motion()
                     result = drops.result(target)
                     if result is not None:
-                        if result.status == "picked_up" and not release_idle.is_set():
-                            # The receipt does not cancel this follow's already-started release.
-                            finishing_release = True
-                            await asyncio.shield(follow)
+                        if result.status == "picked_up" and await attempt.after_own_receipt():
                             self._check_connection()
                             self.blocks._check_mining_epoch(drops.epoch)
                         return result
@@ -739,15 +733,13 @@ class _BlockCollector:
             if not deadline.expired():
                 raise
             result = drops.result(target) or DropCollection(target, "pickup_unconfirmed")
-            if finishing_release:
+            if attempt.release_wait_started:
                 # Preserve the Take, but do not proceed to a new target.
                 return replace(result, status="pickup_release_unconfirmed")
             return result
         finally:
             progress.active = drops.result(target) or DropCollection(target, "pickup_unconfirmed")
-            if not follow.done():
-                follow.cancel()
-            await asyncio.gather(follow, return_exceptions=True)
+            await attempt.close()
 
     async def _approach(self, position, *, ticks, search_radius, timeout, settle_epoch: int | None = None):
         if not (0 <= ticks < math.inf and 0 <= search_radius < math.inf):
