@@ -1164,7 +1164,6 @@ class Movement:
         self._sprint_jump_extra = (0.0, 0.0)
         self._jump_was_pressed = False
         self._jump_release_clock_tick: int | None = None
-        self._qa_jump_presses: deque[tuple[bool, bool]] = deque()
         self._updated = asyncio.Event()
         self._unsubscribe = None
         self._action_lock = asyncio.Lock()
@@ -1197,7 +1196,6 @@ class Movement:
 
     def _reader_ended(self, reader) -> None:
         self._prediction_observers.clear()
-        self._qa_jump_presses.clear()
         self._clear_horse_input()
         self._clear_pose_observations()
         if reader.cancelled() and self._ticker is not None:
@@ -1353,7 +1351,7 @@ class Movement:
         self._require_ground_input()
         self._clock.get_tick()
         if (self._active_done is not None or self._move_target is not None or self._held_controls
-                or self._pending_glide_starts or self._jump_was_pressed or self._qa_jump_presses
+                or self._pending_glide_starts or self._jump_was_pressed
                 or self._sprint_key or self._sprinting or self._sneaking):
             raise RuntimeError("movement prediction cannot change while movement controls are active")
         flags = self.packets.protocol.binding.ActorFlags
@@ -2097,11 +2095,6 @@ class Movement:
                              self._actor_flag(flags.GLIDING), self._actor_flag(flags.CRAWLING),
                              predicted_support_contact)
 
-    @property
-    def manual_feet_position(self) -> tuple[float, float, float] | None:
-        """Predicted feet while ordinary input owns movement, including its settled position."""
-        return self.state.feet_position if self._manual_vector is not None else None
-
     def _capture_simulation_state(self, blocks, body_size: tuple[float, float]) -> PlayerSimulationState | None:
         observation = self._position_observation
         if (observation is None or observation.source not in ("MovePlayer", "CorrectPlayerMovePrediction")
@@ -2110,7 +2103,7 @@ class Movement:
                 or self._action_lock.locked() or self._active_done is not None or self._sending_rotation is not None
                 or self._look_submission is not None or self._teleport_pending is not None
                 or self._jump_floor_y is not None or self._pending_landing is not None
-                or self._jump_was_pressed or self._qa_jump_presses or self._move_target is not None
+                or self._jump_was_pressed or self._move_target is not None
                 or any(self._manual_vector or ()) or self._held_controls or any(self._sprint_jump_extra)
                 or self._sneaking or self._sprint_key or self._sprinting or self._sprint_release_pending
                 or self._pose_candidate is not None or self._pose_intents or self._pending_glide_starts
@@ -3162,11 +3155,7 @@ class Movement:
         last_tick = self._clock.tick
         eligible_ns = 0
         while True:
-            try:
-                last_tick = await self._clock.wait_until_tick(last_tick + 1)
-            except (Exception, asyncio.CancelledError):
-                self._qa_jump_presses.clear()
-                raise
+            last_tick = await self._clock.wait_until_tick(last_tick + 1)
             deadline_ns = self._clock.deadline_ns
             if (self._changing_dimension or self._respawn_pending or deadline_ns < eligible_ns
                     or (not self._updated.is_set() and self._boat_input is None)):
@@ -3184,15 +3173,13 @@ class Movement:
                     continue
                 try:
                     if self._input_source is None:
-                        pressed = self._next_qa_jump_press()
-                        hold = (self._unconfirmed_ground_release_tick is not None and not pressed
+                        hold = (self._unconfirmed_ground_release_tick is not None
                                 and "jump" not in self._held_controls and not any(self._manual_directions() or ()))
                         if hold:
                             tick = await self._send_input(False, hold_position=True)
                         else:
                             tick = await self._send_input(
-                                False, manual_input=True, jump_pressed=pressed, jump_edge=not self._jump_was_pressed,
-                                idle_fall=not pressed,
+                                False, manual_input=True, jump_edge=not self._jump_was_pressed, idle_fall=True,
                             )
                     else:
                         frame = self._input_source()
@@ -3201,7 +3188,6 @@ class Movement:
                     if self._on_input_sent is not None:
                         self._on_input_sent(tick, perf_counter_ns())
                 except Exception as error:
-                    self._qa_jump_presses.clear()
                     self._clock.stop(error)
                     raise
             eligible_ns = _next_input_slot(deadline_ns, perf_counter_ns(), contended=waited_for_action)
@@ -3401,54 +3387,6 @@ class Movement:
         self._move_target = None
         self._held_controls.difference_update(_DIRECTION_CONTROLS)
         self._held_controls.discard("jump")
-        self._qa_jump_presses.clear()
-
-    def _queue_qa_jump_presses(self, presses: list[bool]) -> None:
-        # Preserve the reader's terminal exception even after session cleanup
-        # has already closed movement.
-        reader = self.packets._reader_task
-        if (self._server_disconnected and reader is not None and reader.done()
-                and not reader.cancelled()):
-            failure = reader.exception()
-            if failure is not None:
-                raise failure
-        self._require_input()
-        self._require_prediction()
-        ticker = self._ticker
-        if ticker is None:
-            raise RuntimeError("movement has not started")
-        # The reader can finish before its shutdown callback stops the clock.
-        if reader is None:
-            raise RuntimeError("packet receiver has not started")
-        if reader.done():
-            if reader.cancelled():
-                raise ConnectionError("packet stream closed")
-            reader.result()
-            raise ConnectionError("packet reader stopped")
-        self._clock.get_tick()
-        if ticker.done():
-            if not ticker.cancelled():
-                ticker.result()
-            raise ConnectionError("scheduled input stopped")
-        if self._input_source is not None:
-            raise RuntimeError("the scheduled input source owns movement")
-        self._require_ground_input()
-        starts_sequence = not self._qa_jump_presses
-        self._qa_jump_presses.extend((pressed, starts_sequence and index == 0)
-                                     for index, pressed in enumerate(presses))
-
-    def _next_qa_jump_press(self) -> bool:
-        if not self._qa_jump_presses:
-            return False
-        if self._awaiting_dismount_pose or (self._entities is not None and self._entities.vehicle() is not None):
-            self._qa_jump_presses.clear()
-            return False
-        pressed, starts_sequence = self._qa_jump_presses[0]
-        # A new sequence can arrive while the preceding action still holds jump.
-        if starts_sequence and pressed and self._jump_was_pressed:
-            return False
-        self._qa_jump_presses.popleft()
-        return pressed
 
     @property
     def manual_move_vector(self) -> tuple[float, float] | None:
