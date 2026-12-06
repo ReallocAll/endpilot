@@ -480,7 +480,8 @@ def _vein_bit(x: int, y: int, z: int) -> int:
 
 
 class _NavigationTerrainReads:
-    def __init__(self):
+    def __init__(self, *, sticky_implicit_air=False):
+        self.implicit_air = {} if sticky_implicit_air else None
         self.cells = {}
         self.sections = set()
         self.coverage = {}
@@ -663,9 +664,10 @@ class Blocks:
             for bounds in definitions:
                 dimension = bounds.dimension_id
                 if dimension == self.dimension_id and self._section_range(dimension) != bounds._sections:
-                    for state in self._coverage.values():
+                    for column, state in self._coverage.items():
                         state.biomes = ()
                         if state.announced_air_sections:
+                            self._lose_navigation_implicit_air(column, ())
                             state.announced_air_sections = range(0)
                             self._navigation_revision += 1
                 self._dimension_definitions[dimension] = bounds
@@ -856,6 +858,8 @@ class Blocks:
                 # A limited stock request column advertises empty sections above its request range.
                 announced_air = range(stop, upper)
         if announced_air != state.announced_air_sections:
+            if state.announced_air_sections:
+                self._lose_navigation_implicit_air(column, announced_air)
             state.announced_air_sections = announced_air
             self._navigation_revision += 1
         if bounds is None or packet.cache_enabled:
@@ -1081,6 +1085,8 @@ class Blocks:
                         future.set_exception(failure())
         removed = [(column, self._coverage.pop(column)) for column in tuple(self._coverage) if invalidated(column)]
         for column, state in removed:
+            if state.announced_air_sections:
+                self._lose_navigation_implicit_air(column, ())
             if state.received and self._column_observers:
                 snapshot = self._snapshot(column, dimension_id, state)
                 self._notify_observers(self._column_observers, ColumnCoverageEvent("unloaded", snapshot))
@@ -1229,6 +1235,8 @@ class Blocks:
                     if self._missing_sections is not None:
                         self._missing_sections.add(key)
                     return None
+                if key not in self._sub_chunks:
+                    self._read_navigation_implicit_air(key)
             if chunk is not None:
                 runtime_id = chunk.get_block(x & 15, y & 15, z & 15, layer)
             if runtime_id is None:
@@ -3252,8 +3260,8 @@ class Blocks:
         state = self._coverage.get((x, z))
         return state is not None and y in state.announced_air_sections
 
-    def _new_navigation_terrain_reads(self) -> _NavigationTerrainReads:
-        reads = _NavigationTerrainReads()
+    def _new_navigation_terrain_reads(self, *, sticky_implicit_air=False) -> _NavigationTerrainReads:
+        reads = _NavigationTerrainReads(sticky_implicit_air=sticky_implicit_air)
         self._navigation_terrain_reads.add(reads)
         return reads
 
@@ -3281,12 +3289,29 @@ class Blocks:
         return not reads.changed and all(self._navigation_coverage(column) == state
                                          for column, state in reads.coverage.items())
 
+    def _read_navigation_implicit_air(self, key):
+        reads = self._collect_navigation_reads
+        if reads is not None and reads.implicit_air is not None:
+            x, y, z = key
+            reads.implicit_air.setdefault((x, z), set()).add(y)
+
+    def _lose_navigation_implicit_air(self, column, announced_air):
+        for reads in self._navigation_terrain_reads:
+            if not reads.changed and reads.implicit_air is not None:
+                sections = reads.implicit_air.get(column, ())
+                # Regaining an announcement cannot repair a proof that relied
+                # on air before it was lost.
+                reads.changed = any(y not in announced_air for y in sections)
+
     def _navigation_section_observed(self, section):
+        observed = self._section_observed(section)
         if self._collect_navigation_reads is not None:
             self._collect_navigation_reads.sections.add(section)
             if section not in self._sub_chunks:
                 self._read_navigation_coverage((section[0], section[2]))
-        return self._section_observed(section)
+                if observed:
+                    self._read_navigation_implicit_air(section)
+        return observed
 
     @contextmanager
     def _track_missing_sections(self) -> Iterator[set[tuple[int, int, int]]]:

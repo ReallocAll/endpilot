@@ -1123,6 +1123,7 @@ class Movement:
         self._movement_speed = 0.1 if movement_speed is None else movement_speed
         self._movement_speed_reported = movement_speed is not None
         self._movement_speed_tick = 0
+        self._dry_motion_mode_revision = 0
         self._observed_sprint_speed_at = None
         self._observed_walk_speed_at = None
         self._ground_speed_inputs = deque(maxlen=3)
@@ -1597,6 +1598,9 @@ class Movement:
             if not (released or late_stop or corrected_stop):
                 return
 
+        if speed != self._movement_speed and not (
+                walk_speed and math.isclose(self._movement_speed, .10, abs_tol=1e-6)):
+            self._dry_motion_mode_revision += 1
         self._movement_speed = speed
         self._movement_speed_reported = True
         self._movement_speed_tick = max(tick, self._movement_speed_tick)
@@ -1881,6 +1885,7 @@ class Movement:
             packet = self.packets.protocol.decode(raw)
             if int(packet.id) == self.player_id and (startup or not self._respawn_pending):
                 was_crawling = self._actor_flag(b.ActorFlags.CRAWLING)
+                was_sprinting = self._actor_flag(b.ActorFlags.SPRINTING)
                 observed = swimming_metadata(packet, b)
                 stale_swimming = False
                 if observed is not None:
@@ -1905,6 +1910,8 @@ class Movement:
                             self._invalidate_prediction_pose()
                         flag = b.ActorFlags.GLIDING if index == _ACTOR_FLAGS else b.ActorFlags.CRAWLING
                         self._observe_pose_intent(flag)
+                if was_sprinting is not self._actor_flag(b.ActorFlags.SPRINTING):
+                    self._dry_motion_mode_revision += 1
                 if was_crawling is not True and self._actor_flag(b.ActorFlags.CRAWLING) is True:
                     self._invalidate_prediction_pose()
                 if self._predicted_jump is not None and not self._standing_jump_pose():
@@ -2102,12 +2109,10 @@ class Movement:
         """Predicted feet while ordinary input owns movement, including its settled position."""
         return self.state.feet_position if self._manual_vector is not None else None
 
-    def _capture_simulation_state(self, blocks, body_size: tuple[float, float]) -> PlayerSimulationState | None:
-        observation = self._position_observation
-        if (observation is None or observation.source not in ("MovePlayer", "CorrectPlayerMovePrediction")
-                or observation.position != self._input_position or self._input_source is not None
+    def _simulation_controls_quiet(self):
+        if (self._input_source is not None
                 or self._unconfirmed_ground_release_tick is not None
-                or self._action_lock.locked() or self._active_done is not None or self._sending_rotation is not None
+                or self._sending_rotation is not None
                 or self._look_submission is not None or self._teleport_pending is not None
                 or self._jump_floor_y is not None or self._pending_landing is not None
                 or self._jump_was_pressed or self._qa_jump_presses or self._move_target is not None
@@ -2116,9 +2121,20 @@ class Movement:
                 or self._pose_candidate is not None or self._pose_intents or self._pending_glide_starts
                 or (self._swim_submitted is not None and self._swim_submitted[1])
                 or not math.isclose(self._movement_speed, 0.1, abs_tol=1e-6, rel_tol=0)):
-            return None
+            return False
         flags = self.packets.protocol.binding.ActorFlags
-        if self._actor_flag(flags.SPRINTING) is not False or self._entity_cursor_pose() is None:
+        return self._actor_flag(flags.SPRINTING) is False and self._entity_cursor_pose() is not None
+
+    def _capture_simulation_state(self, blocks, body_size: tuple[float, float], *,
+                                  _navigation_owner: asyncio.Event | None = None) -> PlayerSimulationState | None:
+        if _navigation_owner is None:
+            if self._action_lock.locked() or self._active_done is not None:
+                return None
+        elif not self._action_lock.locked() or self._active_done is not _navigation_owner:
+            return None
+        observation = self._position_observation
+        if (observation is None or observation.source not in ("MovePlayer", "CorrectPlayerMovePrediction")
+                or observation.position != self._input_position or not self._simulation_controls_quiet()):
             return None
         rest_velocity = ground_velocity = (0.0, 0.0, 0.0)
         if observation.source == "CorrectPlayerMovePrediction":
@@ -5489,6 +5505,7 @@ class Movement:
             self._stop_requested = False
             done = self._active_done = asyncio.Event()
             self._navigation_wake = wake
+            selection_tick = self._tick
             try:
                 if self._input_position is None:
                     if legacy and self._pending_landing is not None:
@@ -5596,7 +5613,7 @@ class Movement:
                     graph=graph, local_windows=local_windows, speed_start_current=speed_start_current,
                     edit_resources=edit_resources, apply_edit=apply_edit,
                     click_passage=click_passage, passage_permission=passage_permission,
-                    plan_rules=rules if plan_rules is None else plan_rules,
+                    plan_rules=rules if plan_rules is None else plan_rules, selection_tick=selection_tick,
                 )
             finally:
                 self._navigation_ground_speed = None
@@ -5616,7 +5633,7 @@ class Movement:
                              near_anchor=None, near_clearance=None, follow_wake: asyncio.Event | None = None,
                              graph, speed_start_current, local_windows=False, edit_resources=None, apply_edit=None,
                              click_passage=None,
-                             passage_permission=None, plan_rules):
+                             passage_permission=None, plan_rules, selection_tick):
         calibrated = graph.allow_gap
         inherited_sprint = self._observed_sprint_speed_at is not None
         grass_path_walking = graph.grass_path_walking
@@ -13700,6 +13717,69 @@ class Movement:
                                 result = interrupted()
                                 if result is not None:
                                     return result
+                            # Only the explicitly injected lab executor can own this
+                            # initial, complete dry FootGoal. Existing plan observers
+                            # and all other navigation behavior stay on this path.
+                            dry = getattr(self, "_experimental_dry_foot_executor", None)
+                            if (dry is not None and isinstance(goal, FootGoal) and adopted
+                                    and not legacy and follow_wake is None and near_anchor is None
+                                    and not (rules.allow_sprinting or rules.allow_parkour or rules.allow_swimming
+                                             or rules.max_digs or rules.max_placements or has_passage_permissions)
+                                    and not (contact_entry or edge_pose or terrain_prefix or proof_handoffs)
+                                    and plan.status == "found" and not (plan.edits or plan.passages)
+                                    and 2 <= len(plan.nodes) <= 6 and not submitted and not release_input
+                                    and self._tick == selection_tick and remaining > 0):
+                                claimed = False
+
+                                def possible(tick):
+                                    nonlocal claimed, release_input, release_ground_step, route
+                                    claimed = release_input = True
+                                    # Legacy's pending route no longer owns any frame. Its
+                                    # normal planning cleanup can still issue a bounded
+                                    # neutral hold after an expired deadline.
+                                    route = None
+                                    release_ground_step = (lambda a, b: check_direct_step(a, b, plan.endpoint[1]))
+
+                                def accepted(controls):
+                                    nonlocal remaining, submitted
+                                    remaining -= 1
+                                    submitted += int(max(abs(controls.strafe), abs(controls.forward)) > .01)
+
+                                dry_epoch = self._dimension_epoch, self._pose_generation, self._teleport_pending
+                                def same_dry_pose():
+                                    return (dry_epoch == (self._dimension_epoch, self._pose_generation, self._teleport_pending)
+                                            and can_release_input() and not self._server_disconnected and not self._closing)
+
+                                def uncertain(tick):
+                                    if same_dry_pose():
+                                        require_ground_release_since(tick + 1)
+
+                                try:
+                                    dry_outcome = await dry(
+                                        self, blocks, plan.nodes, ticks=remaining, timeout=None,
+                                        action=self._active_done, on_possible=possible, on_accepted=accepted,
+                                        on_uncertain=uncertain,
+                                    )
+                                finally:
+                                    if claimed and not same_dry_pose():
+                                        # Never brake a new pose on behalf of an old submission.
+                                        release_input = False
+                                if claimed or dry_outcome.status != "not_admitted":
+                                    if (result := interrupted(check_deadline=False)) is not None:
+                                        return result
+                                    if dry_outcome.status == "predicted_settled":
+                                        await release_at_arrival(plan.endpoint)
+                                        latest = parked_status()
+                                        if isinstance(latest, NavigationResult):
+                                            return latest
+                                        if latest is None:
+                                            if dry_outcome.parked is not None:
+                                                dry_outcome.parked.after_release(self, blocks)
+                                            return outcome("reached", plan.endpoint)
+                                        return abandon("unknown", latest)
+                                    if dry_outcome.status in ("stopped", "budget"):
+                                        return outcome(dry_outcome.status)
+                                    return abandon("unknown", "edge_unavailable")
                             # An ascent starts from rest, including after a flat approach to the ledge.
                             use_ground_velocity |= any(cell[1] > current_y for cell in prefix)
                             if contact_entry and (offset_tread or len(route) == 1
