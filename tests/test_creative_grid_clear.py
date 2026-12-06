@@ -791,6 +791,60 @@ class CreativeGridClearTests(unittest.IsolatedAsyncioTestCase):
                                 await transfer
                             self.assertTrue(self.transport.sent.empty())
 
+    async def test_workbench_input_anchor_is_rechecked_at_each_item_write(self):
+        for operation in ("stage", "return", "single craft", "multi craft"):
+            for anchored in (True, False):
+                with self.subTest(operation=operation, anchored=anchored):
+                    await self.bot.close()
+                    await self.ready()
+                    b = self.b
+                    await self.deliver(
+                        b.ContainerOpenPacket(container_id=7, type=b.ContainerType.WORKBENCH,
+                                              entity_unique_id=-1),
+                        self.grid_slot(32, 0 if operation == "stage" else 7),
+                    )
+                    owned = self.bot.open_window
+                    movement = self.bot._movement
+                    origin = (0.5, 101.62, 0.5)
+                    movement._set_input_origin(origin)
+                    revision = movement._input_origin_revision
+
+                    def require_anchor():
+                        if movement._input_origin_revision != revision:
+                            raise RuntimeError("workbench input anchor changed")
+
+                    if anchored:
+                        self.bot._containers._workbench_input_anchor = require_anchor
+                    send = self.bot.packets.send
+
+                    async def move_before_write(packet, **kwargs):
+                        if isinstance(packet, b.ItemStackRequestPacket):
+                            movement._set_input_origin((1.5, 101.62, 0.5))
+                            movement._set_input_origin(origin)
+                        await send(packet, **kwargs)
+
+                    if operation == "stage":
+                        transfer = self.bot.stage_crafting_ingredient(1, 32, expected_window=owned, timeout=1)
+                    elif operation == "return":
+                        transfer = self.bot.return_crafting_ingredient(32, 0, expected_window=owned, timeout=1)
+                    else:
+                        multi = operation == "multi craft"
+                        transfer = self.bot.craft_recipe_grid(
+                            "test:outputs_2" if multi else "test:outputs_1", 2,
+                            additional_destination_slots=(3,) if multi else (), expected_window=owned, timeout=1,
+                        )
+
+                    with patch.object(self.bot.packets, "send", move_before_write):
+                        if anchored:
+                            with self.assertRaisesRegex(RuntimeError, "input anchor changed"):
+                                await transfer
+                        else:
+                            task = asyncio.create_task(transfer)
+                            await self.deliver(self.response(await self.request_for(task), result="ERROR"))
+                            self.assertEqual((await task).result.name, "ERROR")
+                    self.assertIs(self.bot.open_window, owned)
+                    self.assertTrue(self.transport.sent.empty())
+
     async def test_single_workbench_craft_rechecks_window_grid_and_destination_at_write(self):
         for change, reason in (("window", "window changed"), ("grid", "inputs changed"),
                                ("destination", "destination changed")):

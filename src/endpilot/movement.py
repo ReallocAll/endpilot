@@ -1094,6 +1094,7 @@ class Movement:
         self._position_sequence = 0
         self._external_motion_position_sequence: int | None = None
         self._input_position: tuple[float, float, float] | None = None
+        self._input_origin_revision = 0
         self._ground_correction_tick: int | None = None
         self._server_grounding: _PlayerCorrection | None = None
         self._grounded_move_landing: PositionObservation | None = None
@@ -1665,6 +1666,11 @@ class Movement:
     def position_observation(self) -> PositionObservation | None:
         return self._position_observation
 
+    def _set_input_origin(self, position: Point | None) -> None:
+        if position != self._input_position:
+            self._input_origin_revision += 1
+        self._input_position = position
+
     def _accept_position(self, position, source, *, preserved_contact: _IdleFallContact | None = None,
                          preserved_grounding: _PlayerCorrection | None = None,
                          drop_predicted_position_state: bool = False) -> None:
@@ -1781,6 +1787,7 @@ class Movement:
                     self._set_facing(pitch, yaw)
                     self._last_submitted_rotation = None
                     self._sending_rotation = None
+                self._input_origin_revision += 1
                 self._teleport_pending = self._tick
                 self._teleport_speed_anchor = int(packet.tick) + 1, self._position_sequence + 1
                 self._swim_epoch += 1
@@ -1966,7 +1973,7 @@ class Movement:
             else:
                 pos = packet.pos
                 self._accept_position((float(pos.x), float(pos.y), float(pos.z)), "ChangeDimension")
-                self._input_position = self.position
+                self._set_input_origin(self.position)
                 self._updated.set()
             return
         else:
@@ -1993,7 +2000,7 @@ class Movement:
             self._observed_feet_ride_epoch = None
         else:
             self._observed_feet_ride_epoch = self._entities._own_unmounted_epoch if self._entities else 0
-        self._input_position = self.position
+        self._set_input_origin(self.position)
         if not self._ray_pose_current:
             # The first position in the new dimension supersedes the old step.
             self._pending_landing = None
@@ -2896,7 +2903,7 @@ class Movement:
             self._grounded_move_landing = None
         if boat is None:
             if self._input_position is origin:
-                self._input_position = next_pos
+                self._set_input_origin(next_pos)
                 if next_pos != origin:
                     self._grounded_move_landing = None
             if self._last_correction_tick == correction_tick:
@@ -12195,7 +12202,7 @@ class Movement:
                     final_touched = False
                 rest_frames = 0
                 x, y, z = pose.feet
-                self._input_position = (x, y + 1.62, z)
+                self._set_input_origin((x, y + 1.62, z))
                 self._velocity = pose.velocity
                 self._jump_start_tick = pose.launch_tick
                 self._jump_floor_y = level + 1.62 if pose.launch_tick is not None else None

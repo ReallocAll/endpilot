@@ -4187,7 +4187,7 @@ class Bot:
 
     async def open_container(
         self, position: tuple[int, int, int], *, face: int = 1, timeout: float = 15,
-        expected_type: Literal["WORKBENCH"] | None = None,
+        expected_type: Literal["WORKBENCH"] | None = None, anchor_input: bool = False,
     ) -> ContainerWindow:
         """Use a block and wait for the server's container-open response.
 
@@ -4196,6 +4196,8 @@ class Bot:
         Set expected_type="WORKBENCH" to require an idle container session and
         an observed crafting table. Return the installed window instance or
         fail if a different window opens. Pass that instance to close_container(expected_window=...).
+        With anchor_input=True, the scoped ingredient and grid craft methods
+        also require the opening input origin, dry support and target sightline.
         """
         self._require_inventory_enabled()
         if self._containers is None or self._blocks is None:
@@ -4203,7 +4205,8 @@ class Bot:
         if expected_type not in (None, "WORKBENCH"):
             raise ValueError("expected_type must be WORKBENCH or None")
         return await self._containers.open(
-            position, self._blocks, face=face, timeout=timeout, _observe_target=True, _expected_type=expected_type,
+            position, self._blocks, face=face, timeout=timeout, _observe_target=True,
+            _expected_type=expected_type, _anchor_input=anchor_input,
         )
 
     async def open_entity_container(self, runtime_id: int, *, timeout: float = 15) -> ContainerWindow:

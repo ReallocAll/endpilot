@@ -328,6 +328,7 @@ class Containers:
         self._dimension = None if blocks is None else blocks.dimension_id
         self._ender_session = object()
         self._layout_token = object()
+        self._workbench_input_anchor: Callable[[], None] | None = None
         self._window_block_name: str | None = None
         self._window_open_block_name: str | None = None
         self._storage_block_observation: _StorageBlockObservation | None = None
@@ -390,6 +391,7 @@ class Containers:
         for stop in tuple(self._transfer_block_watches):
             stop()
         self.window = window
+        self._workbench_input_anchor = None
         self._window_close_requested = False
         if self.inventory is not None:
             cursor_window = self._is_workbench_window(window) or self._is_personal_inventory_window(window)
@@ -1332,6 +1334,38 @@ class Containers:
             if ordinary_watch is not None:
                 ordinary_watch.release()
 
+    def _capture_workbench_input(self, blocks, position, face) -> Callable[[], None]:
+        movement = self.movement
+        eye = movement.input_position
+        stamp = (movement._dimension_epoch, movement._pose_generation,
+                 movement._prediction_pose_revision, movement._input_origin_revision)
+        dimension = blocks.dimension_id
+        point = tuple(value + 0.5 + 0.499 * offset for value, offset in zip(position, FACE_OFFSETS[face]))
+
+        def require_anchor():
+            state = movement.state
+            feet = state.feet_position
+            if (not movement._can_send_input or movement._teleport_pending is not None
+                    or movement._action_lock.locked() or state.moving or state.on_ground is False
+                    or not movement._standard_ground_motion(blocks)
+                    or stamp != (movement._dimension_epoch, movement._pose_generation,
+                                 movement._prediction_pose_revision, movement._input_origin_revision)
+                    or eye is None or not all(map(isfinite, eye)) or movement.input_position != eye
+                    or movement.raycast_pose[0] != eye or blocks.dimension_id != dimension
+                    or feet is None or blocks._level_walk_clearance(feet, feet) is not True):
+                raise RuntimeError("workbench input anchor is no longer a supported stationary pose")
+            ray = blocks._raycast_public_towards(eye, point, 4.0)
+            if ((ray.status, ray.dimension_id, ray.position, ray.face) != ("hit", dimension, position, face)
+                    or getattr(blocks.observed_block_state(position), "name", None) != "minecraft:crafting_table"):
+                raise RuntimeError("workbench input anchor lost its target sightline")
+
+        require_anchor()
+        return require_anchor
+
+    def _require_workbench_input_anchor(self) -> None:
+        if self._workbench_input_anchor is not None:
+            self._workbench_input_anchor()
+
     async def open(
         self, position: tuple[int, int, int], blocks, *, face: int = 1, timeout: float = 15,
         _click_pos: tuple[float, float, float] | None = None,
@@ -1339,10 +1373,13 @@ class Containers:
         _on_observed: Callable[[ContainerWindow], None] | None = None,
         _observe_target: bool = False,
         _expected_type: str | None = None,
+        _anchor_input: bool = False,
     ) -> ContainerWindow:
         """Return only after BDS sends ContainerOpenPacket for the clicked block."""
         position = (int(position[0]), int(position[1]), int(position[2]))
         typed = _expected_type is not None
+        if _anchor_input and (_expected_type != "WORKBENCH" or face not in FACE_OFFSETS):
+            raise ValueError("anchor_input requires an explicit workbench and a valid block face")
         owns_window = _on_observed is not None or typed
         layout = self._layout_token
         if typed and (self.packets.protocol.number != 2225 or timeout is None or not isfinite(timeout)
@@ -1364,13 +1401,14 @@ class Containers:
         try:
             return await self._open_block(position, blocks, face, timeout, _click_pos, _before_click, _on_observed,
                                           observe_target=_observe_target, expected_type=_expected_type,
-                                          require_unoccupied=require_unoccupied if typed else None)
+                                          require_unoccupied=require_unoccupied if typed else None,
+                                          anchor_input=_anchor_input)
         finally:
             self._block_open_requests -= 1
             self._owned_block_opening = False
 
     async def _open_block(self, position, blocks, face, timeout, click_pos, _before_click, _on_observed, *,
-                          observe_target, expected_type=None, require_unoccupied=None):
+                          observe_target, expected_type=None, require_unoccupied=None, anchor_input=False):
         owns_window = _on_observed is not None or expected_type is not None
         owned_type = expected_type or "CONTAINER"
         label = "workbench" if expected_type is not None else "chest"
@@ -1446,9 +1484,10 @@ class Containers:
         submitted = False
         opened = None
         click_pose = None
+        require_anchor = None
 
         def before_click():
-            nonlocal submitted
+            nonlocal submitted, require_anchor
             require_dimension()
             if observe_target:
                 target = blocks.observed_block(position)
@@ -1470,6 +1509,8 @@ class Containers:
                     raise TimeoutError("container open timed out before clicking")
             if _before_click is not None:
                 _before_click()
+            if anchor_input:
+                require_anchor = self._capture_workbench_input(blocks, position, face)
             submitted = True
 
         def matches(raw):
@@ -1485,6 +1526,10 @@ class Containers:
                         and window.entity_unique_id == -1
                         and (expected_type is None or self._decode_open(raw) == window)):
                     opened = window
+                    if require_anchor is not None:
+                        # Bind in the reader before a caller can use the window,
+                        # even if the opening coroutine is later cancelled.
+                        self._workbench_input_anchor = require_anchor
                     if _on_observed is not None:
                         _on_observed(window)
                 return True

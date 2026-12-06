@@ -1110,7 +1110,7 @@ class Recipes:
             raise RuntimeError("the crafting window changed before submission")
         if not self.containers._is_workbench_window(window):
             raise ValueError("expected_window requires a protocol 2225 workbench")
-        # The protocol 2225 write hooks already revalidate this window.
+        self.containers._require_workbench_input_anchor()
 
     async def _transfer_grid(self, player_slot, grid_slot, amount, *, into_grid, timeout, queued,
                              expected_window=None):
@@ -1307,6 +1307,8 @@ class Recipes:
 
         def at_write():
             nonlocal original_player, player_before
+            if expected_window is not None:
+                self._require_expected_workbench(self._sync_grid_window(), expected_window)
             if personal or checked_workbench:
                 if checked and self.containers._window_close_requested:
                     raise RuntimeError("the crafting window is closing")
@@ -1473,6 +1475,8 @@ class Recipes:
             self._require_no_grid_destroy(grid_endpoints)
 
         def check_workbench_grid_write():
+            if expected_window is not None:
+                self._require_expected_workbench(self._sync_grid_window(), expected_window)
             check_personal_grid_write()
             if self.containers._window_close_requested:
                 raise RuntimeError("the crafting window is closing")
@@ -1501,6 +1505,8 @@ class Recipes:
                 changed_destinations.add(change.slot)
 
         def at_write():
+            if expected_window is not None:
+                self._require_expected_workbench(self._sync_grid_window(), expected_window)
             if self._sync_grid_window() is not window:
                 raise RuntimeError("the crafting window changed before submission")
             if self.get(recipe_id) != recipe:
