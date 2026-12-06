@@ -12496,6 +12496,25 @@ class Movement:
                                 raise _StraightWalkUnsafe
 
                         launch_args["on_transport_send"] = commit_offcenter_gap
+                    else:
+                        launch_local = self._input_position
+                        launch_plan = active_plan
+                        launch_epoch = self._dimension_epoch
+                        launch_generation = self._pose_generation
+                        launch_sequence = self._position_sequence
+
+                        def commit_centered_gap(_tick):
+                            if (active_plan is not launch_plan or self._input_position is not launch_local
+                                    or self.position is not observed or self._dimension_epoch != launch_epoch
+                                    or self._pose_generation != launch_generation
+                                    or self._position_sequence != launch_sequence or not dimension_is_current()
+                                    or self._stop_requested or expired() or self._teleport_pending is not None
+                                    or self._unconfirmed_ground_release_tick is not None
+                                    or self._observed_ground is False or not self._standard_ground_motion(blocks)
+                                    or graph.edge(source, landing, allow_ordinary=False) is not True):
+                                raise _StraightWalkUnsafe
+
+                        launch_args["on_transport_send"] = commit_centered_gap
                     try:
                         jump_tick = await send_input(
                             False, jump_pressed=True, landing_target=(sy, landing_columns), move_vector=(0.0, 1.0),

@@ -11081,6 +11081,27 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         result = await self.bot.navigate(goal, rules=rules)
         self.assertEqual((result.status, result.frames, self.stream.sent), ("unknown", 0, []))
 
+    async def test_centered_gap_rechecks_landing_at_first_jump_submission(self):
+        goal = self.prepare_gap()
+        rules = NavigationRules(search_radius=2, vertical_radius=0)
+        send = self.stream.send
+        attempted = 0
+
+        async def remove_landing(packet, *, _before_send=None):
+            nonlocal attempted
+            if self.binding.PlayerAuthInputPacket.InputData.START_JUMPING in packet.input_data and not attempted:
+                attempted += 1
+                self.set_block((2, 99, 0), self.AIR)
+            await send(packet, _before_send=_before_send)
+
+        with patch.object(self.stream, "send", remove_landing), self.time_navigation():
+            result = await self.bot.navigate(goal, rules=rules, ticks=100)
+
+        self.assertEqual(attempted, 1)
+        self.assertNotEqual(result.status, "reached")
+        self.assertEqual(self.jump_input(), [])
+        self.assertEqual(self.moving_input(), [])
+
     async def test_gap_known_blockers_and_unknown_clearance_emit_no_input(self):
         rules = NavigationRules(search_radius=2, vertical_radius=0)
         for obstacle, layer, runtime_id, status in (
@@ -11573,9 +11594,9 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         launch = None
         original_send = self.stream.send
 
-        async def rotate_after_launch(packet):
+        async def rotate_after_launch(packet, *, _before_send=None):
             nonlocal launch
-            await original_send(packet)
+            await original_send(packet, _before_send=_before_send)
             tick = int(packet.client_tick)
             if flags.START_JUMPING in packet.input_data:
                 launch = tick
@@ -11679,11 +11700,11 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         entered = asyncio.Event()
         original_send = self.stream.send
 
-        async def hold_launch(packet):
+        async def hold_launch(packet, *, _before_send=None):
             if flags.START_JUMPING in packet.input_data:
                 entered.set()
                 await asyncio.Future()
-            await original_send(packet)
+            await original_send(packet, _before_send=_before_send)
 
         self.stream.send = hold_launch
         start = self.movement.input_position
