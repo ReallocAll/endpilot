@@ -1,4 +1,4 @@
-"""A private bounded executor for a certified straight dry segment."""
+"""A private bounded executor for a short, checked dry route."""
 import asyncio
 from contextlib import nullcontext
 from dataclasses import replace
@@ -7,7 +7,7 @@ from typing import NamedTuple
 
 from ._ordinary_motion_state import _OrdinaryMotion, _PoseEvidence
 from .client_clock import TICK_PERIOD_NS, _next_input_slot, _skip_expired_input_slots
-from .simulation import PlayerSimulationControls, _POSE_TOLERANCE, _REST_SPEED, _capture_terrain, _ordinary_coast, simulate_player_step
+from .simulation import PlayerSimulationControls, _POSE_TOLERANCE, _REST_SPEED, _capture_terrain, _horizontal_delta, _manual_acceleration, _ordinary_coast, simulate_player_step
 
 
 def _stamp(motion, blocks):
@@ -57,10 +57,11 @@ async def _execute_dry_chain(motion, blocks, nodes, *, ticks, timeout, action=No
                              on_possible=None, on_accepted=None, on_uncertain=None):
     if not 2 <= len(nodes) <= 6:
         return _Execution("not_admitted")
-    dx = nodes[1][0] - nodes[0][0]
-    dz = nodes[1][2] - nodes[0][2]
-    if abs(dx) + abs(dz) != 1 or any((b[0] - a[0], b[1] - a[1], b[2] - a[2]) != (dx, 0, dz)
-                                      for a, b in zip(nodes, nodes[1:])):
+    steps = [(b[0] - a[0], b[2] - a[2]) for a, b in zip(nodes, nodes[1:])]
+    if any(b[1] != nodes[0][1] for b in nodes) or any(abs(x) + abs(z) != 1 for x, z in steps):
+        return _Execution("not_admitted")
+    turns = [i for i in range(1, len(steps)) if steps[i] != steps[i - 1]]
+    if len(turns) > 1 or (turns and steps[0] == (-steps[-1][0], -steps[-1][1])):
         return _Execution("not_admitted")
     start = motion.position_observation
     initial = motion._tick
@@ -84,10 +85,13 @@ async def _execute_dry_chain(motion, blocks, nodes, *, ticks, timeout, action=No
     seed_eye = x, y + 1.62, z
     initial_eye = motion._input_position
     axes = (nodes[-1][0] + .5, y, nodes[-1][2] + .5)
+    pivot = (nodes[turns[0]][0] + .5, y, nodes[turns[0]][2] + .5) if turns else None
+    waypoint = pivot or axes
     if motion._foot_cell(seed_eye) != nodes[0] or seed.velocity != (0., 0., 0.):
         return _Execution("not_admitted")
     with blocks._track_navigation_terrain(reads):
-        if blocks._level_walk_clearance(seed.feet_position, axes) is not True:
+        if (blocks._level_walk_clearance(seed.feet_position, waypoint) is not True
+                or (pivot and blocks._level_walk_clearance(pivot, axes) is not True)):
             return _Execution("not_admitted")
     epoch = _stamp(motion, blocks)
     tolerance = .08
@@ -133,7 +137,11 @@ async def _execute_dry_chain(motion, blocks, nodes, *, ticks, timeout, action=No
                 # Preserve the accepted interval before reconciliation trims it.
                 controls = (() if previous is None else
                             owner.committed_controls(previous.input_tick, receipt.input_tick))
-                if (owner.correct(receipt) == "predicted" and previous is not None
+                corrected = owner.correct(receipt)
+                if pivot:
+                    # A real correction establishes a pose, not which leg is still certified.
+                    owner.invalidate_prediction()
+                elif (corrected == "predicted" and previous is not None
                         and previous.grounded is True and receipt.input_tick > previous.input_tick
                         and goal_distance(receipt.feet) >= goal_distance(previous.feet) - _POSE_TOLERANCE
                         and any(c.strafe * toward_strafe + c.forward * toward_forward > 0 for c in controls)):
@@ -178,9 +186,12 @@ async def _execute_dry_chain(motion, blocks, nodes, *, ticks, timeout, action=No
                     if state is None or not current():
                         return _Execution("unknown", frames)
                     x, _, z = state.feet_position
-                    dx, dz = axes[0] - x, axes[2] - z
+                    if pivot and waypoint == pivot and math.hypot(pivot[0] - x, pivot[2] - z) <= .2:
+                        waypoint = axes
+                        edge_x, edge_z = steps[-1]
+                    dx, dz = waypoint[0] - x, waypoint[2] - z
                     vx, _, vz = state.velocity
-                    if math.hypot(dx, dz) <= tolerance and max(abs(vx), abs(vz)) < _REST_SPEED:
+                    if waypoint == axes and math.hypot(dx, dz) <= tolerance and max(abs(vx), abs(vz)) < _REST_SPEED:
                         # No recent receipt proved external arrival. Never return reached.
                         parked = _ParkedPrediction(owner, observed, blocks, epoch, reads, motion._tick)
                         return _Execution("predicted_settled", frames, parked if action is not None else None)
@@ -197,18 +208,34 @@ async def _execute_dry_chain(motion, blocks, nodes, *, ticks, timeout, action=No
                         controls = PlayerSimulationControls(
                             strafe=scale * (ax * math.cos(yaw) + az * math.sin(yaw)),
                             forward=scale * (az * math.cos(yaw) - ax * math.sin(yaw)))
-                        preview = simulate_player_step(basis, controls)
-                        if preview is None or not preview.on_ground:
+                        def admissible(origin):
+                            preview = simulate_player_step(origin, controls)
+                            if preview is None or not preview.on_ground:
+                                return False
+                            coast = _ordinary_coast(preview, y)
+                            if not isinstance(coast, tuple):
+                                return False
+                            path = (preview, *(frame for _, frame in coast))
+                            if authority == 1. and any(
+                                (p.feet_position[0] - waypoint[0]) * edge_x +
+                                (p.feet_position[2] - waypoint[2]) * edge_z > tolerance for p in path
+                            ):
+                                return False
+                            if not pivot:
+                                return True
+                            with blocks._track_navigation_terrain(reads):
+                                return all(blocks._level_walk_clearance(a.feet_position, b.feet_position) is True
+                                           for a, b in zip((origin, *path), path))
+
+                        if not admissible(basis):
                             continue
-                        coast = _ordinary_coast(preview, axes[1])
-                        if not isinstance(coast, tuple):
-                            continue
-                        if authority == 1. and any(
-                            (p.feet_position[0] - axes[0]) * edge_x +
-                            (p.feet_position[2] - axes[2]) * edge_z > tolerance
-                            for p in (preview, *(frame for _, frame in coast))
-                        ):
-                            continue
+                        if pivot:
+                            # Check corner clearance under the small additional ordinary
+                            # acceleration as well. Never commit this alternate pose.
+                            qx, qz = _horizontal_delta(controls.strafe, controls.forward, yaw,
+                                                       _manual_acceleration(.03, True, False), 1.)
+                            if not admissible(replace(basis, velocity=(vx + qx, basis.velocity[1], vz + qz))):
+                                continue
                         proposal = owner.prepare(motion._tick, controls, terrain=terrain)
                         break
                     if proposal is None:
