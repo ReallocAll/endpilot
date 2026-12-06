@@ -38,7 +38,7 @@ _SOLID_BLOCKS = frozenset("""
     mycelium nether_brick netherite_block netherrack obsidian
     packed_ice pale_moss_block podzol polished_andesite polished_basalt polished_blackstone
     polished_blackstone_bricks polished_deepslate polished_diorite polished_granite polished_tuff prismarine purpur_block
-    quartz_block quartz_bricks raw_copper_block raw_gold_block raw_iron_block red_nether_brick red_poplar_leaves
+    quartz_block quartz_bricks quartz_pillar raw_copper_block raw_gold_block raw_iron_block red_nether_brick red_poplar_leaves
     red_sand red_sandstone redstone_block reinforced_deepslate sand sandstone sea_lantern smooth_stone snow stone stone_bricks
     stripped_crimson_stem stripped_warped_stem tuff tuff_bricks warped_stem
     barrel blast_furnace crafting_table furnace lit_blast_furnace lit_furnace lit_smoker smithing_table smoker
