@@ -739,6 +739,40 @@ class CreativeGridClearTests(unittest.IsolatedAsyncioTestCase):
         item = self.bot._recipes._grid_slots[29]
         self.assertEqual((item.id, item.stack_size, item.net_id_variant), (7, 1, 63))
 
+    async def test_single_workbench_craft_rechecks_window_grid_and_destination_at_write(self):
+        for change, reason in (("window", "window changed"), ("grid", "inputs changed"),
+                               ("destination", "destination changed")):
+            with self.subTest(change=change):
+                await self.bot.close()
+                await self.ready()
+                b = self.b
+                window = b.ContainerOpenPacket(
+                    container_id=7, type=b.ContainerType.WORKBENCH, entity_unique_id=-1,
+                )
+                await self.deliver(window, self.grid_slot(32, 7))
+                original = self.bot.open_window
+                send = self.bot.packets.send
+
+                async def change_before_write(packet, **kwargs):
+                    if isinstance(packet, b.ItemStackRequestPacket):
+                        if change == "window":
+                            await self.deliver(
+                                b.ContainerClosePacket(container_id=7, container_type=b.ContainerType.WORKBENCH,
+                                                       server_initiated_close=True),
+                                window, self.grid_slot(32, 7),
+                            )
+                            self.assertIsNot(self.bot.open_window, original)
+                        elif change == "grid":
+                            await self.deliver(self.grid_slot(33, 7, net_id=42))
+                        else:
+                            await self.deliver(self.observed_slot(2, 9))
+                    await send(packet, **kwargs)
+
+                with patch.object(self.bot.packets, "send", change_before_write):
+                    with self.assertRaisesRegex(RuntimeError, reason):
+                        await self.bot.craft_recipe_grid("test:outputs_1", 2, timeout=0.25)
+                self.assertTrue(self.transport.sent.empty())
+
     async def test_failure_before_write_releases_player_and_grid_endpoints(self):
         for workbench in (False, True):
             with self.subTest(workbench=workbench):

@@ -1444,9 +1444,10 @@ class Recipes:
                         inventory._set_slot(index, updated)
 
         personal = window.container_type == "INVENTORY"
+        workbench = window.container_type == "WORKBENCH" and getattr(self.packets.protocol, "number", None) == 2225
         grid_endpoints = {_CraftingGridEndpoint(id(window), slot, personal=personal) for slot in grid}
         reserved_grid = grid_endpoints
-        if personal or (window.container_type == "WORKBENCH" and getattr(self.packets.protocol, "number", None) == 2225):
+        if personal or workbench:
             reserved_grid = grid_endpoints | {_CraftingGridEndpoint(id(window), slot) for slot in grid_slots if slot not in grid}
         player_endpoints = {(None, slot) for slot in destination_slots}
         expected_grid = {slot: self._grid_state(slot) for slot in grid}
@@ -1459,11 +1460,22 @@ class Recipes:
                 raise RuntimeError("crafting inputs changed before submission")
             self._require_no_grid_destroy(grid_endpoints)
 
+        def check_workbench_grid_write():
+            check_personal_grid_write()
+            if self.containers._window_close_requested:
+                raise RuntimeError("the crafting window is closing")
+            if self.get(recipe_id) != recipe:
+                raise RuntimeError("the crafting recipe changed before submission")
+            current = inventory.slots.get(destination_slot)
+            if _stack_snapshot(current) != _stack_snapshot(observed_destinations[destination_slot]):
+                raise RuntimeError("the crafting destination changed before submission")
+
         if not multiple:
             return await inventory._request_item_stack(
                 request, apply, timeout=timeout, queued=_queued,
                 _endpoints=frozenset(player_endpoints | reserved_grid),
-                _at_write=check_personal_grid_write if personal else None,
+                _at_write=(check_workbench_grid_write if workbench
+                           else check_personal_grid_write if personal else None),
             )
 
         expected_destinations = {slot: _stack_snapshot(item) for slot, item in observed_destinations.items()}
