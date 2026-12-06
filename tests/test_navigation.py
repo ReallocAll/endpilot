@@ -11102,6 +11102,39 @@ class BlockApproachTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.jump_input(), [])
         self.assertEqual(self.moving_input(), [])
 
+    async def test_centered_gap_rechecks_external_movement_at_first_jump_submission(self):
+        b = self.binding
+        flags = b.PlayerAuthInputPacket.InputData
+        rules = NavigationRules(search_radius=2, vertical_radius=0)
+        for change in ("impulse", "mount"):
+            with self.subTest(change=change):
+                goal = self.prepare_gap()
+                self.stream.sent.clear()
+                send = self.stream.send
+                impulse = self.stream.protocol.encode(b.SetActorMotionPacket(
+                    runtime_id=1, motion=b.Vec3(z=-0.2),
+                ))
+                link = self.prepare_boat_link() if change == "mount" else None
+                attempted = 0
+
+                async def delay_jump(packet, *, _before_send=None):
+                    nonlocal attempted
+                    if flags.START_JUMPING in packet.input_data and not attempted:
+                        attempted += 1
+                        if link is not None:
+                            self.bot._entities._on_packet(link)
+                        else:
+                            self.movement._on_packet(impulse)
+                    await send(packet, _before_send=_before_send)
+
+                with patch.object(self.stream, "send", delay_jump), self.time_navigation():
+                    result = await self.bot.navigate(goal, rules=rules, ticks=100)
+
+                self.assertEqual(attempted, 1)
+                self.assertNotEqual(result.status, "reached")
+                self.assertEqual(self.jump_input(), [])
+                self.assertEqual(self.moving_input(), [])
+
     async def test_gap_known_blockers_and_unknown_clearance_emit_no_input(self):
         rules = NavigationRules(search_radius=2, vertical_radius=0)
         for obstacle, layer, runtime_id, status in (

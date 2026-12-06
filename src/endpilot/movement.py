@@ -12502,12 +12502,14 @@ class Movement:
                         launch_epoch = self._dimension_epoch
                         launch_generation = self._pose_generation
                         launch_sequence = self._position_sequence
+                        launch_revision = self._prediction_pose_revision
 
                         def commit_centered_gap(_tick):
                             if (active_plan is not launch_plan or self._input_position is not launch_local
                                     or self.position is not observed or self._dimension_epoch != launch_epoch
                                     or self._pose_generation != launch_generation
-                                    or self._position_sequence != launch_sequence or not dimension_is_current()
+                                    or self._position_sequence != launch_sequence
+                                    or self._prediction_pose_revision != launch_revision or not can_release_input()
                                     or self._stop_requested or expired() or self._teleport_pending is not None
                                     or self._unconfirmed_ground_release_tick is not None
                                     or self._observed_ground is False or not self._standard_ground_motion(blocks)
