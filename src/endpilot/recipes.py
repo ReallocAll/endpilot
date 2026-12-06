@@ -1088,23 +1088,34 @@ class Recipes:
         self._apply_multi_craft_slot(slot, item)
 
     async def stage_grid(self, source_slot: int, grid_slot: int, amount: int = 1, *,
-                         timeout: float = 15, _queued: bool = False):
+                         timeout: float = 15, _queued: bool = False, expected_window=None):
         """Place an observed inventory item into the active 2x2 or workbench 3x3 grid.
 
         Return the matching BDS ItemStackResponse. Grid state comes from the
         player UI packets or the server's corrected request slots.
         """
         return await self._transfer_grid(source_slot, grid_slot, amount, into_grid=True,
-                                         timeout=timeout, queued=_queued)
+                                         timeout=timeout, queued=_queued, expected_window=expected_window)
 
     async def return_grid(self, grid_slot: int, destination_slot: int, amount: int = 1, *,
-                          timeout: float = 15, _queued: bool = False):
+                          timeout: float = 15, _queued: bool = False, expected_window=None):
         """Return observed material from the active crafting grid to the player inventory."""
         return await self._transfer_grid(destination_slot, grid_slot, amount, into_grid=False,
-                                         timeout=timeout, queued=_queued)
+                                         timeout=timeout, queued=_queued, expected_window=expected_window)
 
-    async def _transfer_grid(self, player_slot, grid_slot, amount, *, into_grid, timeout, queued):
+    def _require_expected_workbench(self, window, expected_window):
+        if expected_window is None:
+            return
+        if window is not expected_window:
+            raise RuntimeError("the crafting window changed before submission")
+        if not self.containers._is_workbench_window(window):
+            raise ValueError("expected_window requires a protocol 2225 workbench")
+        # The protocol 2225 write hooks already revalidate this window.
+
+    async def _transfer_grid(self, player_slot, grid_slot, amount, *, into_grid, timeout, queued,
+                             expected_window=None):
         window = self._sync_grid_window()
+        self._require_expected_workbench(window, expected_window)
         if not into_grid and (window is None or window.container_type not in ("INVENTORY", "WORKBENCH")):
             raise RuntimeError("open the inventory screen or a workbench before returning crafting inputs")
         if window is None:
@@ -1345,7 +1356,7 @@ class Recipes:
 
     async def craft_grid(self, recipe_id: str | int, destination_slot: int, *,
                          additional_destination_slots: tuple[int, ...] = (),
-                         times: int = 1, timeout: float = 15, _queued: bool = False):
+                         times: int = 1, timeout: float = 15, _queued: bool = False, expected_window=None):
         """Craft from the observed 2x2 or workbench 3x3 grid; return BDS's response.
 
         The server decides whether the staged layout matches the chosen recipe.
@@ -1354,6 +1365,7 @@ class Recipes:
         if recipe is None:
             raise KeyError(f"the server sent no recipe {recipe_id!r}")
         window = self._sync_grid_window()
+        self._require_expected_workbench(window, expected_window)
         inventory = self.inventory
         if inventory is None or window is None:
             raise RuntimeError("open the inventory screen before grid crafting")

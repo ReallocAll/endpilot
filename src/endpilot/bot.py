@@ -1447,35 +1447,48 @@ class Bot:
             )
 
     async def stage_crafting_ingredient(self, source_slot: int, grid_slot: int = 28,
-                                        amount: int = 1, *, timeout: float = 15):
-        """Place inventory material in the active 2x2 or workbench 3x3 grid."""
+                                        amount: int = 1, *, timeout: float = 15,
+                                        expected_window: ContainerWindow | None = None):
+        """Place inventory material in the active 2x2 or workbench 3x3 grid.
+
+        Supply the exact workbench window to reject a replacement before sending.
+        """
         self._require_inventory_enabled()
         if self._recipes is None:
             raise RuntimeError("player has not joined")
-        return await self._recipes.stage_grid(source_slot, grid_slot, amount, timeout=timeout)
+        return await self._recipes.stage_grid(
+            source_slot, grid_slot, amount, timeout=timeout, expected_window=expected_window,
+        )
 
     async def return_crafting_ingredient(self, grid_slot: int, destination_slot: int, amount: int = 1, *,
-                                         timeout: float = 15):
-        """Return an observed grid ingredient to main inventory; return the matching BDS verdict."""
+                                         timeout: float = 15, expected_window: ContainerWindow | None = None):
+        """Return an observed grid ingredient to main inventory and return the BDS verdict.
+
+        Supply the exact workbench window to reject a replacement before sending.
+        """
         self._require_inventory_enabled()
         if self._recipes is None:
             raise RuntimeError("player has not joined")
         if not 0 <= destination_slot < 36:
             raise ValueError("destination slot must be in the main inventory (0..35)")
-        return await self._recipes.return_grid(grid_slot, destination_slot, amount, timeout=timeout)
+        return await self._recipes.return_grid(
+            grid_slot, destination_slot, amount, timeout=timeout, expected_window=expected_window,
+        )
 
     async def craft_recipe_grid(self, recipe_id: str | int, destination_slot: int, *,
                                 additional_destination_slots: tuple[int, ...] = (),
-                                times: int = 1, timeout: float = 15):
+                                times: int = 1, timeout: float = 15,
+                                expected_window: ContainerWindow | None = None):
         """Craft from observed grid inputs and return the matching BDS verdict.
 
         For one craft with multiple results in the personal inventory or a
         workbench, supply a distinct confirmed empty main inventory slot for
-        each result, in the server's recipe order.
+        each result, in the server's recipe order. Supply the exact workbench
+        window to reject a replacement before sending.
         """
         return await self._require_recipe_catalog(inventory_action=True).craft_grid(
             recipe_id, destination_slot, additional_destination_slots=additional_destination_slots,
-            times=times, timeout=timeout,
+            times=times, timeout=timeout, expected_window=expected_window,
         )
 
     async def craft_recipe_grid_to_cursor(self, recipe_id: str | int, *, timeout: float = 15):

@@ -739,6 +739,58 @@ class CreativeGridClearTests(unittest.IsolatedAsyncioTestCase):
         item = self.bot._recipes._grid_slots[29]
         self.assertEqual((item.id, item.stack_size, item.net_id_variant), (7, 1, 63))
 
+    async def test_scoped_workbench_operations_do_not_use_replacement(self):
+        for operation in ("stage", "return", "single craft", "multi craft"):
+            for replacement_timing in ("before call", "at write", "none"):
+                with self.subTest(operation=operation, replacement_timing=replacement_timing):
+                    await self.bot.close()
+                    await self.ready()
+                    b = self.b
+                    announcement = b.ContainerOpenPacket(
+                        container_id=7, type=b.ContainerType.WORKBENCH, entity_unique_id=-1,
+                    )
+
+                    await self.deliver(announcement, self.grid_slot(32, 0 if operation == "stage" else 7))
+                    owned = self.bot.open_window
+
+                    async def replace_workbench():
+                        await self.deliver(
+                            b.ContainerClosePacket(container_id=7, container_type=b.ContainerType.WORKBENCH,
+                                                   server_initiated_close=True),
+                            announcement, self.grid_slot(32, 0 if operation == "stage" else 7),
+                        )
+                        self.assertEqual(self.bot.open_window, owned)
+                        self.assertIsNot(self.bot.open_window, owned)
+
+                    if replacement_timing == "before call":
+                        await replace_workbench()
+                    send = self.bot.packets.send
+
+                    async def write(packet, **kwargs):
+                        if isinstance(packet, b.ItemStackRequestPacket) and replacement_timing == "at write":
+                            await replace_workbench()
+                        await send(packet, **kwargs)
+
+                    with patch.object(self.bot.packets, "send", write):
+                        if operation == "stage":
+                            transfer = self.bot.stage_crafting_ingredient(1, 32, expected_window=owned, timeout=1)
+                        elif operation == "return":
+                            transfer = self.bot.return_crafting_ingredient(32, 0, expected_window=owned, timeout=1)
+                        else:
+                            multi = operation == "multi craft"
+                            transfer = self.bot.craft_recipe_grid(
+                                "test:outputs_2" if multi else "test:outputs_1", 2,
+                                additional_destination_slots=(3,) if multi else (), expected_window=owned, timeout=1,
+                            )
+                        if replacement_timing == "none":
+                            task = asyncio.create_task(transfer)
+                            await self.deliver(self.response(await self.request_for(task), result="ERROR"))
+                            self.assertEqual((await task).result.name, "ERROR")
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, "crafting window changed"):
+                                await transfer
+                            self.assertTrue(self.transport.sent.empty())
+
     async def test_single_workbench_craft_rechecks_window_grid_and_destination_at_write(self):
         for change, reason in (("window", "window changed"), ("grid", "inputs changed"),
                                ("destination", "destination changed")):
