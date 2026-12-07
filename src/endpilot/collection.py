@@ -10,7 +10,11 @@ from typing import TYPE_CHECKING
 
 from ._drop_attempt import _DropAttempt
 from .data.v2225.stack_limits import STACK_LIMITS
-from .blocks import BlockObservation, BlockSearchResult, Blocks, BlockUpdate, MiningFaceUnavailable, _ORDINARY_MINING_REACH
+from .block_raycast import _target_face_probe
+from .blocks import (
+    BlockObservation, BlockSearchResult, Blocks, BlockUpdate, MiningFaceUnavailable, MiningTarget,
+    _ORDINARY_MINING_REACH,
+)
 from .collection_storage import (
     CollectionStorage, CollectionStorageResult, _registered_storage_items, _store_for_collection,
 )
@@ -284,6 +288,138 @@ class _BlockCollector:
     ) -> BlockCollection:
         self._check_connection()
         return await self._run(self._collect(position, ticks=ticks, search_radius=search_radius, timeout=timeout))
+
+    async def collect_target_at_stance(
+        self, target: MiningTarget, *, stand_position: tuple[int, int, int], expected_item_id: int, timeout: float,
+    ) -> BlockCollection:
+        self._check_connection()
+        position, stand = _position(target.position), _position(stand_position)
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be finite and positive")
+        before = self.blocks.observed_block(position)
+        epoch = self.blocks._mining_epoch
+        caller = asyncio.current_task()
+        initial_cancellations = caller.cancelling()
+        return await self._run(self._collect_at_stance(
+            MiningTarget(position, target.face), stand, before, epoch, expected_item_id, timeout,
+            caller, initial_cancellations,
+        ))
+
+    async def _collect_at_stance(
+        self, target: MiningTarget, stand: tuple[int, int, int], before: BlockObservation | None,
+        epoch: int, expected_item_id: int, timeout: float, caller: asyncio.Task, initial_cancellations: int,
+    ) -> BlockCollection:
+        blocks, movement = self.blocks, self.movement
+        position, face = target.position, target.face
+        x, y, z = stand
+        floor = (x, y - 1, z)
+
+        def check_stance():
+            # The private observer/miner may reach the transport before
+            # cancellation propagates down from the public collection task.
+            if caller.cancelling() > initial_cancellations:
+                raise asyncio.CancelledError
+            self._check_connection()
+            blocks._check_mining_epoch(epoch)
+            if blocks._mining_release_unconfirmed:
+                raise _BeforeStartRejected("mining_release_unconfirmed")
+            if blocks._mining_target is not None:
+                raise _BeforeStartRejected("mining_input_busy")
+            if blocks.observed_block(position) != before:
+                raise _BeforeStartRejected("target_changed")
+            state = movement.state
+            feet = state.feet_position
+            if (feet is None or not all(map(math.isfinite, feet)) or state.moving
+                    or movement._ordinary_prediction_pose() is None or blocks._player_game_type != "SURVIVAL"
+                    or movement._input_source is not None or movement._incompatible_pose()
+                    or movement._gliding_or_crawling() or movement._swimming or state.sneaking
+                    or state.sprint_key_down or state.sprinting
+                    or movement._boat_input is not None or movement._horse_input is not None
+                    or movement._awaiting_dismount_pose
+                    or movement._held_controls or movement._sprint_release_pending or movement._sneak_release_pending
+                    or movement._teleport_pending is not None or movement._pending_landing is not None
+                    or movement._jump_floor_y is not None or movement._jump_was_pressed
+                    or movement._fall_velocity is not None or any(movement._sprint_jump_extra)
+                    or movement._position_sequence == movement._external_motion_position_sequence
+                    or not (state.on_ground is True or state.predicted_support_contact is True)
+                    or max(abs(feet[0] - x - .5), abs(feet[2] - z - .5)) > .12
+                    or abs(feet[1] - y) > .025
+                    or blocks._dry_full_support(floor, ordinary_friction=True) is not True
+                    or blocks._level_walk_clearance((feet[0], y, feet[2]), (feet[0], y, feet[2])) is not True):
+                raise _BeforeStartRejected("stance_unconfirmed")
+            return movement._pose_generation, movement._prediction_pose_revision, feet
+
+        async with self._lock:
+            if before is None or before.is_air is None:
+                return BlockCollection(position, "target_unobserved", before)
+            if before.is_air:
+                return BlockCollection(position, "target_air", before)
+            if position in (floor, stand, (x, y + 1, z)):
+                return BlockCollection(position, "target_supports_stance", before)
+            try:
+                initial = check_stance()
+                eye, _ = movement.raycast_pose
+                status, match = _target_face_probe(
+                    position, dimension_id=blocks.dimension_id, max_distance=_ORDINARY_MINING_REACH,
+                    outline_at=blocks._outline_at, prove_known_screen=True, required_face=face,
+                )(eye)
+                if match is None:
+                    raise _BeforeStartRejected("unobserved" if status == "unknown" else "unreachable")
+                tool = await self.harvest.equip(position, timeout=timeout, requested_drop_id=expected_item_id)
+                if tool is None:
+                    return BlockCollection(position, "tool_unavailable", before)
+            except _BeforeStartRejected as error:
+                return BlockCollection(position, error.status, before,
+                                       mining_release_unconfirmed=blocks._mining_release_unconfirmed)
+            except TimeoutError:
+                self._check_connection()
+                return BlockCollection(position, "tool_timeout", before, timed_out=True)
+
+            def require_start():
+                if check_stance() != initial:
+                    raise _BeforeStartRejected("stance_changed")
+                if not self.harvest._has_equipped_drop_tool(before, tool, expected_item_id):
+                    raise _BeforeStartRejected("tool_unavailable")
+
+            prepared_pose = None
+
+            def prepare_start():
+                nonlocal prepared_pose
+                require_start()
+                try:
+                    blocks._aim_mining_face(position, face, match.click_pos, encoded=True)
+                    prepared_pose = movement.raycast_pose
+                except MiningFaceUnavailable as error:
+                    raise _BeforeStartRejected("unobserved" if error.status == "unknown" else "unreachable") from None
+
+            def validate_start():
+                require_start()
+                eye, rotation = movement.raycast_pose
+                if (eye, rotation) != prepared_pose:
+                    raise _BeforeStartRejected("stance_changed")
+                aim = blocks.packets.protocol.binding.Vec2(x=rotation[0], y=rotation[1])
+                hit = blocks._encoded_mining_ray(eye, aim)
+                if hit.position != position or hit.face != face:
+                    raise _BeforeStartRejected("unobserved" if hit.status == "unknown" else "unreachable")
+
+            result = await _observe_mined_block(
+                blocks, self.entities, position, face=face, timeout=timeout, epoch=epoch,
+                prepare_start=prepare_start, validate_start=validate_start, requested_drop_id=expected_item_id,
+                allow_other_item_at_timeout=False,
+            )
+            # The observer can settle an owned pickup while mining still owes
+            # input release. Preserve those facts without approving continuation.
+            release_unconfirmed = blocks._mining_release_unconfirmed
+            status = result.status
+            if release_unconfirmed:
+                status = "mining_release_unconfirmed"
+            elif status == "collected":
+                if result.timed_out:
+                    status = "timeout"
+                elif result.pickup_drop is None:
+                    status = "ambiguous_drop"
+            return replace(result, status=status, tool=tool, _pickup_confirmed=result.pickup_confirmed,
+                           mining_release_unconfirmed=release_unconfirmed)
 
     async def collect_targets(
         self, bot: "Bot", positions: Iterable[tuple[int, int, int]], *, count: int | None = None,
@@ -1247,6 +1383,7 @@ class _CollectionObservation:
     def __init__(
         self, blocks: Blocks, entities: Entities, before: BlockObservation, epoch: int, *, bind_drops: bool = False,
         requested_drop_id: int | None = None, remaining_count: int | None = None, kelp: bool = False,
+        allow_other_item_at_timeout: bool = True,
     ):
         self.blocks = blocks
         self.entities = entities
@@ -1262,6 +1399,7 @@ class _CollectionObservation:
         self.seen_drops = {_drop_identity(drop) for drop in entities.drops()}
         self.candidates = {}
         self.requested_drop_id = requested_drop_id
+        self.allow_other_item_at_timeout = allow_other_item_at_timeout
         self.remaining_count = remaining_count
         self.instances = {} if bind_drops or requested_drop_id is not None or kelp else None
         self.pickups = {}
@@ -1454,7 +1592,7 @@ class _CollectionObservation:
             status = "drop_unobserved"
             candidates = self.pickup_candidates()
             other_item_at_timeout = (
-                timed_out and self.requested_drop_id is not None and not candidates
+                timed_out and self.allow_other_item_at_timeout and self.requested_drop_id is not None and not candidates
                 and len(drops) == 1 and bool(drops[0].item_network_id)
             )
             if other_item_at_timeout:
@@ -1534,11 +1672,11 @@ class _CollectionObservation:
 async def _observe_mined_block(
     blocks: Blocks, entities: Entities, position: tuple[int, int, int], *,
     face: int, timeout: float, follow_ticks: int = 0, epoch: int | None = None,
-    prepare_start: Callable[[], None] | None = None,
+    prepare_start: Callable[[], None] | None = None, validate_start: Callable[[], None] | None = None,
     record: Callable[[BlockCollection], None] | None = None,
     store: _StoreForDrop | None = None,
     search_radius: int = 8, requested_drop_id: int | None = None, remaining_count: int | None = None,
-    allow_kelp: bool = False,
+    allow_kelp: bool = False, allow_other_item_at_timeout: bool = True,
     on_pickup_movement: Callable[[bool], None] | None = None,
     pickup_wait_deadline: float | None = None, break_start_deadline: float | None = None,
     drop_follow_start_deadline: float | None = None, drop_follow_deadline: float | None = None,
@@ -1556,7 +1694,7 @@ async def _observe_mined_block(
     kelp = state is not None and state.name == _KELP and state.properties == {"kelp_age": 0}
     observation = _CollectionObservation(
         blocks, entities, before, epoch, bind_drops=store is not None, requested_drop_id=requested_drop_id,
-        remaining_count=remaining_count, kelp=kelp,
+        remaining_count=remaining_count, kelp=kelp, allow_other_item_at_timeout=allow_other_item_at_timeout,
     )
     deadline = asyncio.timeout(timeout)
     watched_packets = {
@@ -1639,6 +1777,8 @@ async def _observe_mined_block(
     def confirm_start():
         if break_start_deadline is not None and monotonic() >= break_start_deadline:
             raise _BeforeStartRejected("break_start_timeout")
+        if validate_start is not None:
+            validate_start()
         observation.start()
 
     async def mine_and_wait():
@@ -1647,7 +1787,7 @@ async def _observe_mined_block(
             await blocks.mine_block(
                 position, face=face, timeout=timeout, before_start=confirm_start, _prepare_start=prepare_start,
                 _accept_update=observation.accept_kelp_update if kelp else None,
-                _commit_start_at_transport=break_start_deadline is not None,
+                _commit_start_at_transport=break_start_deadline is not None or validate_start is not None,
             )
         except _BeforeStartRejected as error:
             return BlockCollection(position, error.status, before,

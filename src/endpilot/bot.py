@@ -4421,6 +4421,33 @@ class Bot:
             position, ticks=ticks, search_radius=search_radius, timeout=timeout,
         )
 
+    async def collect_target_at_stance(
+        self, target: MiningTarget, *, stand_position: tuple[int, int, int],
+        expected_item_id: int, timeout: float = 15,
+    ) -> BlockCollection:
+        """Try one fixed-face break and passive pickup from a dry standing cell.
+
+        The current client stance must still match before mining START.
+        This call does not approach the block or follow the drop. A collected
+        result requires one identified drop of the registered expected item,
+        an own pickup receipt and matching observed main-inventory gain.
+        Client stance checks are not a fresh server position acknowledgement.
+        Reconnect before mining again if mining_release_unconfirmed is set.
+        """
+        self._require_inventory_enabled()
+        if self._block_collector is None:
+            raise RuntimeError("player has not joined")
+        if not isinstance(target, MiningTarget):
+            raise TypeError("target must be a MiningTarget")
+        if type(target.face) is not int or not 0 <= target.face <= 5:
+            raise ValueError("mining face must be an integer from 0 to 5")
+        if (type(expected_item_id) is not int or not expected_item_id
+                or self.item_registry is None or self.item_registry.name_for_id(expected_item_id) is None):
+            raise ValueError("expected_item_id must be a registered nonzero network item ID")
+        return await self._block_collector.collect_target_at_stance(
+            target, stand_position=stand_position, expected_item_id=expected_item_id, timeout=timeout,
+        )
+
     async def collect_targets(
         self, positions: Iterable[tuple[int, int, int]], *, count: int | None = None,
         ticks: int = 160, search_radius: int = 8, timeout: float = 15, tool_chest: HarvestToolChest | None = None,

@@ -4,7 +4,7 @@ import asyncio
 import unittest
 from unittest.mock import patch
 
-from endpilot import Bot, MiningAborted
+from endpilot import Bot, MiningAborted, MiningTarget
 from endpilot.blocks import BlockUpdate, HASHED_AIR_RUNTIME_ID
 from endpilot.protocol import read_batch, write_batch
 
@@ -385,6 +385,147 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(MiningAborted, "release is unconfirmed"):
             await bot.mine_block(NEXT, face=4, timeout=.2)
         self.assertEqual(len(wire.sent), writes)
+
+    async def stationary_collect_world(self):
+        bot, wire = await self.play()
+        b = self.b
+        await self.applied(
+            bot, wire, *(self.block((x, y, 3), HASHED_AIR_RUNTIME_ID, layer=1)
+                         for x in (-4, -3) for y in range(99, 103)),
+            self.block((-4, 99, 3), 0x80310E21),
+            self.block(TARGET, 825916963),
+            b.ItemRegistryPacket(items=[b.ItemData(id=445, name="minecraft:iron_pickaxe"),
+                                        b.ItemData(id=DIRT, name="minecraft:dirt"),
+                                        b.ItemData(id=21, name="minecraft:oak_log")]),
+        )
+        return bot, wire
+
+    async def test_stationary_collect_returns_only_an_actor_bound_own_pickup(self):
+        for collector in (PLAYER, 12):
+            with self.subTest(collector=collector):
+                bot, wire = await self.stationary_collect_world()
+                b = self.b
+                pending = self.task(bot.collect_target_at_stance(
+                    MiningTarget(TARGET, 4), stand_position=(-3, 100, 3), expected_item_id=21, timeout=2,
+                ))
+                await self.start_break(wire, TARGET)
+                drop = self.drop(position=(-1.5, 100.5, 3.5))
+                drop.item = b.SerializedNetworkItemStackDescriptor(id=21, stack_size=1)
+                await self.applied(bot, wire, self.block(TARGET, HASHED_AIR_RUNTIME_ID), drop,
+                                   b.TakeItemActorPacket(item_id=191, actor_id=collector), self.slot(21, 1))
+                result = await asyncio.wait_for(pending, 1)
+                self.assertIsNone(result.approach)
+                self.assertFalse(result.mining_release_unconfirmed)
+                self.assertIsNone(bot.mining_target)
+                self.assertEqual(bot.inventory_count(21), 1)
+                if collector == PLAYER:
+                    self.assertEqual((result.status, result.collector_id, result.inventory_delta),
+                                     ("collected", PLAYER, 1))
+                    self.assertEqual((result.pickup_drop.runtime_id, result.pickup_drop.entity_id), (191, 5191))
+                else:
+                    self.assertEqual((result.status, result.collector_id), ("taken_by_other", 12))
+                    self.assertIsNone(result.pickup_drop)
+                    self.assertFalse(result.pickup_confirmed)
+                frames = [p for p in wire.sent if isinstance(p, b.PlayerAuthInputPacket)]
+                self.assertTrue(all(not (p.move.x or p.move.y) for p in frames))
+                self.assertEqual([name for p in frames for name, _ in block_changes(p)],
+                                 ["START_DESTROY_BLOCK", "ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+
+    async def test_stationary_collect_keeps_owned_pickup_but_refuses_uncertain_release(self):
+        bot, wire = await self.stationary_collect_world()
+        b = self.b
+        release_started = asyncio.Event()
+
+        async def hold_stop(packet):
+            if any(name == "STOP_DESTROY_BLOCK" for name, _ in block_changes(packet)):
+                release_started.set()
+                await asyncio.Future()
+
+        wire.on_send = hold_stop
+        pending = self.task(bot.collect_target_at_stance(
+            MiningTarget(TARGET, 4), stand_position=(-3, 100, 3), expected_item_id=21, timeout=.6,
+        ))
+        await self.start_break(wire, TARGET)
+        drop = self.drop(position=(-1.5, 100.5, 3.5))
+        drop.item = b.SerializedNetworkItemStackDescriptor(id=21, stack_size=1)
+        await self.applied(bot, wire, self.block(TARGET, HASHED_AIR_RUNTIME_ID), drop,
+                           b.TakeItemActorPacket(item_id=191, actor_id=PLAYER), self.slot(21, 1))
+        await asyncio.wait_for(release_started.wait(), 1)
+        result = await asyncio.wait_for(pending, 2)
+        self.assertEqual(result.status, "mining_release_unconfirmed")
+        self.assertTrue(result.timed_out)
+        self.assertTrue(result.mining_release_unconfirmed)
+        self.assertTrue(result.pickup_confirmed)
+        self.assertEqual((result.collector_id, result.inventory_delta), (PLAYER, 1))
+        self.assertEqual((result.pickup_drop.runtime_id, result.pickup_drop.entity_id), (191, 5191))
+        self.assertEqual(bot.inventory_count(21), 1)
+        self.assertEqual([name for p in wire.sent for name, _ in block_changes(p)],
+                         ["START_DESTROY_BLOCK", "ABORT_DESTROY_BLOCK", "STOP_DESTROY_BLOCK"])
+
+    async def test_stationary_collect_cancelled_while_queued_never_submits_start(self):
+        bot, wire = await self.stationary_collect_world()
+        # Use the actual lock while the real Wire receives equipment; only the
+        # test clock is parked, so a waiter here belongs to this action.
+        lock = bot._movement._action_lock
+        await lock.acquire()
+        try:
+            pending = self.task(bot.collect_target_at_stance(
+                MiningTarget(TARGET, 4), stand_position=(-3, 100, 3), expected_item_id=21, timeout=2,
+            ))
+            async with asyncio.timeout(1):
+                while not lock._waiters:
+                    await asyncio.sleep(0)
+            pending.cancel()
+        finally:
+            lock.release()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(pending, 1)
+        self.assertFalse(any(block_changes(packet) for packet in wire.sent))
+        self.assertFalse(bot._blocks._mining_release_unconfirmed)
+        self.assertIsNone(bot.mining_target)
+
+    async def test_stationary_collect_refuses_displaced_stand_even_with_same_visible_face(self):
+        bot, wire = await self.stationary_collect_world()
+        b = self.b
+        equipped, release = asyncio.Event(), asyncio.Event()
+
+        async def held_equipment(packet):
+            if isinstance(packet, b.MobEquipmentPacket):
+                equipped.set()
+                await release.wait()
+
+        wire.on_send = held_equipment
+        pending = self.task(bot.collect_target_at_stance(
+            MiningTarget(TARGET, 4), stand_position=(-3, 100, 3), expected_item_id=21, timeout=2,
+        ))
+        try:
+            await asyncio.wait_for(equipped.wait(), 1)
+            await self.applied(bot, wire, b.MovePlayerPacket(
+                player_id=PLAYER, pos=b.Vec3(x=-3.5, y=101.62, z=3.5),
+                rot=b.Vec2(x=0, y=-90), on_ground=True, reset_position=0,
+            ))
+            self.assertEqual(bot.mining_face(TARGET).face, 4)
+        finally:
+            release.set()
+        result = await asyncio.wait_for(pending, 1)
+        self.assertEqual(result.status, "stance_unconfirmed")
+        self.assertFalse(result.mining_release_unconfirmed)
+        self.assertIsNone(bot.mining_target)
+        self.assertFalse(any(block_changes(p) for p in wire.sent))
+
+        # A completed older hold can be hidden by the public mining_target.
+        await bot.start_mining(TARGET, face=4)
+        await self.applied(bot, wire, self.block(TARGET, HASHED_AIR_RUNTIME_ID))
+        self.assertIsNone(bot.mining_target)
+        writes = len(wire.sent)
+        busy = await bot.collect_target_at_stance(
+            MiningTarget(NEXT, 4), stand_position=(-4, 100, 3), expected_item_id=21, timeout=2,
+        )
+        self.assertEqual(busy.status, "mining_input_busy")
+        self.assertFalse(busy.mining_release_unconfirmed)
+        self.assertEqual(len(wire.sent), writes)
+        await bot.stop_mining()
+        self.assertEqual(block_changes(wire.sent[-1]), (("STOP_DESTROY_BLOCK", (0, 0, 0)),))
 
     async def test_foreign_take_plus_own_inventory_gain_is_not_owned_pickup(self):
         bot, wire = await self.play()

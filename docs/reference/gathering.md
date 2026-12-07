@@ -215,6 +215,22 @@ equipment operation. Settling a submitted window operation may take longer.
 Inspect `harvest_supply_progress` on an interruption and `harvest_progress`
 for the interrupted single acquisition when available.
 
+## Break one block without leaving your stance
+
+`await bot.collect_target_at_stance(target, stand_position=cell,
+expected_item_id=item_id)` uses a `MiningTarget` with an explicit position and
+face. Pass the current dry grounded foot cell in Survival and the registered
+network ID of the expected drop. The SDK checks the observed block, pose and
+face again before mining starts. It does not approach the block, follow the
+drop, change targets, or retry. The stance check uses client observations,
+not a fresh server acknowledgement.
+
+The returned `BlockCollection` can record a break even when the item does not
+reach the player. `collected` requires an identified expected drop, the player's
+own pickup receipt, matching main-inventory gain, and confirmed input release.
+If `mining_release_unconfirmed` is true, keep the pickup evidence but reconnect
+before attempting to mine again.
+
 ## Collect several blocks
 
 `collect_targets` removes duplicate coordinates, then attempts the remaining
