@@ -97,6 +97,103 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         finally:
             unsubscribe()
 
+    async def workbench_craft(self, bot, wire, *, count=0, times=1):
+        b = wire.protocol.binding
+        await self.applied(
+            bot, wire,
+            b.ItemRegistryPacket(items=[b.ItemData(id=1, name="minecraft:oak_log"),
+                                        b.ItemData(id=2, name="minecraft:oak_planks")]),
+            b.CraftingDataPacket(shapeless_recipes=[b.ShapelessRecipePayload(
+                recipe_id="minecraft:oak_planks", net_id=19, tag="crafting_table",
+                ingredients=[b.SerializedRecipeIngredient(descriptor={"name": "minecraft:oak_log"}, stack_size=1)],
+                results=[b.SerializedNetworkItemInstanceDescriptor(id=2, stack_size=4)],
+            )]),
+            b.ContainerOpenPacket(container_id=5, type=b.ContainerType.WORKBENCH, entity_unique_id=-1),
+            b.InventorySlotPacket(inventory_id=b.ContainerID.PLAYER_ONLY_UI, slot=32,
+                                  item=b.SerializedNetworkItemStackDescriptor(
+                                      id=1, stack_size=times, net_id_variant=53)),
+            b.InventorySlotPacket(inventory_id=b.ContainerID.INVENTORY, slot=8,
+                                  item=b.SerializedNetworkItemStackDescriptor(
+                                      id=2 if count else 0, stack_size=count, net_id_variant=59 if count else None)),
+        )
+        events = []
+        unsubscribe = bot.subscribe_inventory_changes(events.append, slot=8)
+        self.addCleanup(unsubscribe)
+        pending = self.task(bot.craft_recipe_grid(19, 8, times=times, expected_window=bot.open_window))
+        packet = await wire.writing(lambda packet: isinstance(packet, b.ItemStackRequestPacket))
+        request, = packet.requests
+        return pending, request, events
+
+    def craft_receipt(self, wire, request, *rows):
+        b = wire.protocol.binding
+        return b.ItemStackResponsePacket(responses=[b.ItemStackResponseInfo(
+            client_request_id=request.client_request_id,
+            result=b.ItemStackNetResult.SUCCESS,
+            containers=[b.ItemStackResponseContainerInfo(
+                full_container_name=b.FullContainerName(name=b.ContainerEnumName[name], dynamic_id=dynamic),
+                slots=[b.ItemStackResponseSlotInfo(
+                    requested_slot=requested, slot=actual, amount=count,
+                    item_stack_net_id=None if net_id is None else b.ItemStackNetId(raw_id=net_id),
+                )],
+            ) for name, requested, actual, count, net_id, dynamic in (
+                ("CRAFTING_INPUT_CONTAINER", 32, 32, 0, None, None), *rows
+            )],
+        )])
+
+    async def test_workbench_craft_applies_exact_output_receipt(self):
+        for before, times, count in ((0, 1, 4), (6, 2, 14)):
+            with self.subTest(before=before, times=times):
+                bot = self.bot()
+                wire = self.peer(bot)
+                await self.connect(bot, wire)
+                pending, request, events = await self.workbench_craft(bot, wire, count=before, times=times)
+                await self.applied(bot, wire, self.craft_receipt(wire, request, ("HOTBAR_CONTAINER", 8, 8, count, 59, None)))
+                reply = await pending
+                self.assertEqual((reply.result.name, reply.client_request_id.raw_id),
+                                 ("SUCCESS", request.client_request_id.raw_id))
+                stack = bot.inventory_slots[8]
+                self.assertEqual((stack.id, stack.stack_size, stack.net_id_variant), (2, count, 59))
+                self.assertEqual(bot.crafting_slots[32].count, 0)
+                (event,) = events
+                self.assertEqual((event.before.count, event.after.count), (before, count))
+
+    async def test_workbench_craft_does_not_project_ambiguous_output(self):
+        exact = ("HOTBAR_CONTAINER", 8, 8, 4, 59, None)
+        for before, rows in (
+            (0, ()), (0, (("HOTBAR_CONTAINER", 7, 8, 4, 59, None),)),
+            (0, (("HOTBAR_CONTAINER", 8, 7, 4, 59, None), exact)), (0, (exact, exact)),
+            (0, (("HOTBAR_CONTAINER", 8, 8, 4, 59, 2),)),
+            (0, (("HOTBAR_CONTAINER", 8, 8, 5, 59, None),)),
+            (0, (("HOTBAR_CONTAINER", 8, 8, 4, -59, None),)),
+            (6, (("HOTBAR_CONTAINER", 8, 8, 10, 70, None),)),
+        ):
+            with self.subTest(before=before, rows=rows):
+                bot = self.bot()
+                wire = self.peer(bot)
+                await self.connect(bot, wire)
+                pending, request, events = await self.workbench_craft(bot, wire, count=before)
+                await self.applied(bot, wire, self.craft_receipt(wire, request, *rows))
+                self.assertEqual((await pending).result.name, "SUCCESS")
+                self.assertEqual(bot.inventory_slots[8].stack_size, before)
+                self.assertEqual(events, [])
+                self.assertEqual(bot.crafting_slots[32].count, 0)
+
+    async def test_workbench_craft_preserves_direct_output_slot_observation(self):
+        bot = self.bot()
+        wire = self.peer(bot)
+        await self.connect(bot, wire)
+        pending, request, events = await self.workbench_craft(bot, wire)
+        b = wire.protocol.binding
+        await self.applied(bot, wire, b.InventorySlotPacket(
+            inventory_id=b.ContainerID.INVENTORY, slot=8,
+            item=b.SerializedNetworkItemStackDescriptor(id=2, stack_size=7, net_id_variant=59),
+        ))
+        await self.applied(bot, wire, self.craft_receipt(wire, request, ("HOTBAR_CONTAINER", 8, 8, 4, 59, None)))
+        self.assertEqual((await pending).result.name, "SUCCESS")
+        self.assertEqual(bot.inventory_slots[8].stack_size, 7)
+        self.assertEqual([event.after.count for event in events], [7])
+        self.assertEqual(bot.crafting_slots[32].count, 0)
+
     async def test_late_cancelled_join_does_not_replace_the_new_connection(self):
         bot = self.bot()
         stale, refused, current = (self.peer(bot, player=n) for n in (6, 8, PLAYER))

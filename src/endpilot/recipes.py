@@ -1436,26 +1436,49 @@ class Recipes:
             strings_to_filter_origin=b.TextProcessingEventOrigin.UNKNOWN,
         )
 
+        submitted_destination = observed_destinations[destination_slot]
+        destination_observed = False
+
+        def observe_destination(endpoint, _):
+            nonlocal destination_observed
+            if endpoint == (None, destination_slot):
+                destination_observed = True
+
         def apply(reply):
             current_inputs = {slot for slot, expected in expected_grid.items()
                               if self._grid_state_is_current(window, slot, expected)}
             for container in reply.containers or ():
-                name = container.full_container_name.name.name
+                if container.full_container_name.name.name != "CRAFTING_INPUT_CONTAINER":
+                    continue
                 for slot in container.slots:
                     index = int(slot.slot)
-                    if name == "CRAFTING_INPUT_CONTAINER" and index in current_inputs:
+                    if index in current_inputs:
                         source = grid[index]
                         self._set_grid_slot(index, _response_item(b, source, source, slot))
-                    elif name in _PLAYER_CONTAINERS and index in output_descriptors:
-                        current = inventory.slots.get(index)
-                        destination = destinations[index]
-                        output = output_descriptors[index]
-                        if current is not observed_destinations[index]:
-                            updated = _correct_observed_item(b, current, slot)
-                        else:
-                            fallback = output if reply.result.name == "SUCCESS" else destination
-                            updated = _response_item(b, destination, fallback, slot)
-                        inventory._set_slot(index, updated)
+
+            current = inventory.slots.get(destination_slot)
+            # The verdict cannot replace a direct observation made after submission.
+            if destination_observed or current is not submitted_destination:
+                return
+            row = _exchange_receipt(reply, _PLAYER_CONTAINERS, destination_slot)
+            if row is None:
+                return
+            if reply.result.name != "SUCCESS":
+                corrected = _correct_observed_item(b, current, row)
+                if corrected is not None:
+                    inventory._set_slot(destination_slot, corrected)
+                return
+            previous = destinations[destination_slot]
+            output = output_descriptors[destination_slot]
+            if row.amount != previous.stack_size + output.stack_size:
+                return
+            if previous.id:
+                # When stacking, the receipt must identify that same stack.
+                if (row.item_stack_net_id.raw_id != previous.net_id_variant
+                        or replace(_stack_snapshot(previous), count=output.stack_size, net_id=None)
+                        != _stack_snapshot(output)):
+                    return
+            inventory._set_slot(destination_slot, _response_item(b, previous, output, row))
 
         personal = window.container_type == "INVENTORY"
         workbench = window.container_type == "WORKBENCH" and getattr(self.packets.protocol, "number", None) == 2225
@@ -1475,6 +1498,7 @@ class Recipes:
             self._require_no_grid_destroy(grid_endpoints)
 
         def check_workbench_grid_write():
+            nonlocal submitted_destination
             if expected_window is not None:
                 self._require_expected_workbench(self._sync_grid_window(), expected_window)
             check_personal_grid_write()
@@ -1483,13 +1507,14 @@ class Recipes:
             if self.get(recipe_id) != recipe:
                 raise RuntimeError("the crafting recipe changed before submission")
             current = inventory.slots.get(destination_slot)
-            if _stack_snapshot(current) != _stack_snapshot(observed_destinations[destination_slot]):
+            if _stack_snapshot(current) != _stack_snapshot(submitted_destination):
                 raise RuntimeError("the crafting destination changed before submission")
+            submitted_destination = current
 
         if not multiple:
             return await inventory._request_item_stack(
                 request, apply, timeout=timeout, queued=_queued,
-                _endpoints=frozenset(player_endpoints | reserved_grid),
+                _endpoints=frozenset(player_endpoints | reserved_grid), _on_slot_observed=observe_destination,
                 _at_write=(check_workbench_grid_write if workbench
                            else check_personal_grid_write if personal else None),
             )
