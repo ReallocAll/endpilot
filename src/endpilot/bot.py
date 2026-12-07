@@ -4,7 +4,7 @@ import asyncio
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial, wraps
 from inspect import (
     getattr_static, isasyncgenfunction, isawaitable, iscoroutine, iscoroutinefunction, isfunction, signature,
@@ -155,9 +155,14 @@ def _validate_plugin(plugin: object) -> None:
         raise TypeError("plugin must be synchronous")
 
 
-class _PendingBotJoin(_PendingOnlineJoin):
-    """Track teardown if close claims a join before its caller can publish it."""
+@dataclass(slots=True, eq=False)
+class _ConnectionAttempt:
+    """Identity of the connection claim, including before a session exists."""
 
+    clock: ClientClock
+    supplied: _SuppliedTransport | None
+    pending: _PendingOnlineJoin | None = None
+    session: JoinSession | None = None
     close_complete: asyncio.Event | None = None
 
 
@@ -261,10 +266,8 @@ class Bot:
         self._spawn_observers: dict[object, Callable[[Literal["initial", "respawn"]], None]] = {}
         self._input_source = input_source
         self._on_input_sent = on_input_sent
-        self._clock: ClientClock | None = None
-        self._online_join: _PendingBotJoin | None = None
-        self._supplied_close: _SuppliedTransport | None = None
-        self._session: JoinSession | None = None
+        self._attempt: _ConnectionAttempt | None = None
+        self._closing_supplied: _SuppliedTransport | None = None
         self._error_observers: dict[object, Callable[[RecoverableError], None]] = {}
         self._session_end_state: _SessionEndState | None = None
         self._session_end_observers: dict[object, Callable[[SessionEnd], None]] = {}
@@ -549,6 +552,11 @@ class Bot:
         session = self._session
         return None if session is None or self.session_end is not None else session.biome_definitions
 
+    @property
+    def _session(self) -> JoinSession | None:
+        attempt = self._attempt
+        return None if attempt is None else attempt.session
+
     async def _join_session(
         self, connect, *endpoint, timeout: float, credential_provider: BedrockCredentialProvider | None,
         chunk_radius: int, locale: str, load_announced_terrain: bool = False,
@@ -558,7 +566,7 @@ class Bot:
         raknet_connection_timeout_ms: int | None = None,
         _supplied_transport: MessageTransport | None = None, **kwargs,
     ) -> None:
-        if self._clock is not None:
+        if self._attempt is not None:
             raise RuntimeError("player is already connecting or connected")
         if terrain_storage is not None and not isinstance(terrain_storage, TerrainStorage):
             raise TypeError("terrain_storage must be a TerrainStorage")
@@ -572,10 +580,9 @@ class Bot:
             on_resource_packs = self.default_resource_pack_handler
         self._session_end_state = None
         clock = ClientClock()
-        self._clock = clock
-        supplied = self._supplied_close = (
-            None if _supplied_transport is None else _SuppliedTransport(self, _supplied_transport)
-        )
+        supplied = None if _supplied_transport is None else _SuppliedTransport(self, _supplied_transport)
+        attempt = self._attempt = _ConnectionAttempt(clock, supplied)
+        self._closing_supplied = None
         if supplied is not None:
             kwargs["_supplied"] = supplied
         start_complete = asyncio.Event()
@@ -606,7 +613,7 @@ class Bot:
                 await asyncio.sleep(0)
                 if caller is not None and caller.cancelling() > cancellations:
                     raise asyncio.CancelledError
-                if self._clock is not clock:
+                if self._attempt is not attempt:
                     raise ConnectionError("player closed while joining")
 
             kwargs["on_world_start"] = admit_world
@@ -619,20 +626,20 @@ class Bot:
                 else:
                     with supplied.callback("credentials"):
                         identity = await acquire_online_identity(credential_provider)
-                if self._clock is not clock:
+                if self._attempt is not attempt:
                     raise ConnectionError("player closed while joining")
             if self._skin is not None:
                 identity = identity._with_skin(self._skin)
             if protocol is not None and protocol.number == DEFAULT_PROTOCOL:
                 # Prepare local block state lookups before the session starts.
                 await _prepare_block_palette()
-                if self._clock is not clock:
+                if self._attempt is not attempt:
                     raise ConnectionError("player closed while joining")
             session = await connect(
                 *endpoint, identity, protocol, timeout, clock=clock, chunk_radius=chunk_radius, locale=locale,
                 on_resource_packs=on_resource_packs, **kwargs,
             )
-            if self._clock is not clock:
+            if self._attempt is not attempt:
                 error = ConnectionError("player closed while joining")
                 await _close_after_failed_join(session, error, "session cleanup after invalidated join")
                 raise error
@@ -642,24 +649,24 @@ class Bot:
                                     terrain_storage=terrain_storage)
                 if ((custom_scoreboard or custom_boss_bars or custom_titles or custom_feedback or custom_chat
                      or custom_recipe_catalog)
-                        and self._session is session):
+                        and self._attempt is attempt):
                     # Let a cancellation or close queued by the factory run before publishing spawn.
                     await asyncio.sleep(0)
             except BaseException as error:
-                if self._session is session:
+                if self._attempt is attempt and attempt.session is session:
                     if supplied is None:
                         await _close_after_failed_join(self, error, "session cleanup after failed join")
                     else:
-                        self._begin_supplied_close(supplied, None)
-                elif self._clock is clock:
+                        self._begin_supplied_close(attempt, None)
+                elif self._attempt is attempt:
                     await _close_after_failed_join(session, error, "session cleanup after failed join")
                 raise
-            if self._session is not session:
+            if self._attempt is not attempt:
                 raise ConnectionError("player closed while joining")
             return session
 
         def finish_join(session: JoinSession) -> None:
-            if self._session is not session or self._clock is not session.clock:
+            if self._attempt is not attempt:
                 raise ConnectionError("player closed while joining")
             if self._auto_protocol:
                 self.protocol = session.packets.protocol
@@ -668,7 +675,7 @@ class Bot:
                 self._player_state._start_spawn_observation(self._publish_spawn)
             if self._session_end_state is session._end_state:
                 session._set_session_end_observer(self._publish_session_end)
-            if self._session is session:
+            if self._attempt is attempt:
                 start_complete.set()
 
         retired = False
@@ -676,29 +683,29 @@ class Bot:
             if credential_provider is None and not (_track_join or self._auto_protocol):
                 finish_join(await connect_and_start())
                 return
-            pending = self._online_join = _PendingBotJoin()
+            pending = attempt.pending = _PendingOnlineJoin()
             kwargs["_online_join"] = pending
 
             async def retire_join(error: BaseException, activity: str) -> None:
                 if supplied is not None:
-                    if self._supplied_close is supplied and supplied.completion is None:
-                        self._begin_supplied_close(supplied, None)
+                    if self._attempt is attempt and supplied.completion is None:
+                        self._begin_supplied_close(attempt, None)
                     if supplied.completion is not None:
                         try:
                             await _await_join_cleanup(supplied.completion)
                         except BaseException as cleanup_error:
                             _note_join_cleanup_failure(error, cleanup_error, activity)
-                elif self._clock is clock:
+                elif self._attempt is attempt:
                     await _close_after_failed_join(self, error, activity)
-                elif pending.close_complete is not None:
-                    await pending.close_complete.wait()
+                elif attempt.close_complete is not None:
+                    await attempt.close_complete.wait()
 
             async def cancel_join(error: asyncio.CancelledError) -> None:
                 if supplied is not None:
                     # The active transport may need to close before its I/O can return.
                     await retire_join(error, "session cleanup after cancelled join")
                 elif not task.done():
-                    close_complete = pending.close_complete
+                    close_complete = attempt.close_complete
                     if not task.cancelling() and (close_complete is None or close_complete.is_set()):
                         clock.stop()
                         task.cancel()
@@ -727,19 +734,17 @@ class Bot:
                     raise
                 session = task.result()
             finally:
-                if supplied is None and self._online_join is pending:
-                    self._online_join = None
-            if self._clock is not clock:
+                if supplied is None:
+                    attempt.pending = None
+            if self._attempt is not attempt:
                 raise ConnectionError("player closed while joining")
-            if self._online_join is pending:
-                self._online_join = None
+            attempt.pending = None
             finish_join(session)
         except BaseException as error:
             if supplied is not None and not retired:
                 await _await_join_cleanup(retire_join(error, "connected transport cleanup after failed join"))
-            if self._clock is clock:
-                self._clock = None
-                self._supplied_close = None
+            if self._attempt is attempt:
+                self._attempt = None
             clock.stop()
             raise
 
@@ -756,7 +761,7 @@ class Bot:
         self, session: JoinSession, create: Callable[[], Handler], name: str, *,
         borrowed_default: WorldFeedback | Fishing | None = None,
     ) -> Handler:
-        pending_join = self._online_join
+        attempt = self._attempt
         # A factory can close the Bot reentrantly and then return a detached handler.
         owned = (self._scoreboard, self._boss_bars, self._titles)
         other_owned = (self._feedback, self._default_feedback, self._chat, self._fishing, self._default_fishing,
@@ -828,8 +833,7 @@ class Bot:
                         or not all(synchronous(method) for method in methods)
                     )):
                 raise TypeError(message)
-            if (self._session is not session or self._clock is not session.clock
-                    or self._online_join is not pending_join):
+            if attempt is None or self._attempt is not attempt or attempt.session is not session:
                 raise ConnectionError("player closed while joining")
         except BaseException as error:
             # The default is still local until the replacement has been validated.
@@ -845,8 +849,9 @@ class Bot:
 
     def _start_session(self, session: JoinSession, *, locale: str = DEFAULT_LOCALE, load_announced_terrain: bool = False,
                        terrain_storage: TerrainStorage | None = None) -> None:
-        self._clock = session.clock
-        self._session = session
+        attempt = self._attempt
+        assert attempt is not None
+        attempt.session = session
         if terrain_storage is not None:
             self._terrain_writer = terrain_storage._bind(session.packets.protocol.number)
         identity = session.identity
@@ -5980,10 +5985,10 @@ class Bot:
         await self._movement.wait_for_input_end()
 
     def _require_clock(self) -> ClientClock:
-        clock = self._clock
-        if clock is None:
+        attempt = self._attempt
+        if attempt is None:
             raise RuntimeError("player has no active connection")
-        return clock
+        return attempt.clock
 
     def get_tick(self) -> int:
         """Return the active connection's executed logical tick count, including during loading."""
@@ -6101,34 +6106,40 @@ class Bot:
 
     async def close(self, *, reason: str | None = None) -> None:
         """Close the connection, using reason as the message if local close ends the session."""
-        supplied = self._supplied_close
+        attempt = self._attempt
+        supplied = self._closing_supplied if attempt is None else attempt.supplied
         callback = _current_supplied_callback(self)
         if callback is not None:
             if supplied is None or callback.transport() is not supplied:
                 return
             if not callback.finished.is_set():
                 if supplied.completion is None:
-                    self._begin_supplied_close(supplied, reason, callback)
+                    assert attempt is not None
+                    self._begin_supplied_close(attempt, reason, callback)
                     if callback.kind == "credentials":
                         await _await_join_cleanup(supplied.start_close(), propagate_cancellation=True)
                 return
         if supplied is not None:
-            self._begin_supplied_close(supplied, reason)
+            if attempt is not None:
+                self._begin_supplied_close(attempt, reason)
             assert supplied.completion is not None
             await _await_join_cleanup(supplied.completion, propagate_cancellation=True)
             return
-        pending = self._online_join
+        if attempt is None:
+            return
         complete = None
-        if pending is not None:
-            complete = pending.close_complete = asyncio.Event()
+        if attempt.pending is not None:
+            complete = attempt.close_complete = asyncio.Event()
         try:
-            await self._detach_session(reason)
+            await self._detach_session(attempt, reason)
         finally:
             if complete is not None:
                 complete.set()
 
-    def _begin_supplied_close(self, supplied: _SuppliedTransport, reason: str | None,
+    def _begin_supplied_close(self, attempt: _ConnectionAttempt, reason: str | None,
                               initiator: _SuppliedCallback | None = None) -> None:
+        supplied = attempt.supplied
+        assert supplied is not None
         if supplied.completion is not None:
             return
         shared = supplied.completion = asyncio.get_running_loop().create_future()
@@ -6142,14 +6153,15 @@ class Bot:
             else:
                 shared.set_result(None)
             finally:
-                if self._supplied_close is supplied:
-                    self._supplied_close = None
+                if self._closing_supplied is supplied:
+                    self._closing_supplied = None
 
-        drain = self._detach_session(reason, supplied=supplied, initiator=initiator)
+        drain = self._detach_session(attempt, reason, initiator=initiator)
         supplied.drain_task = asyncio.create_task(finish_close())
 
-    def _detach_session(self, reason: str | None, *, supplied: _SuppliedTransport | None = None,
+    def _detach_session(self, attempt: _ConnectionAttempt, reason: str | None, *,
                         initiator: _SuppliedCallback | None = None):
+        supplied = attempt.supplied
         component_errors: list[BaseException] = []
 
         @contextmanager
@@ -6164,11 +6176,17 @@ class Bot:
                 with cleanup_step(component_errors):
                     component.close()
 
-        session = self._session
+        session = attempt.session
         state = self._session_end_state
         if state is not None and state.result is None and session is not None:
             with cleanup_step(component_errors) if supplied is not None else nullcontext():
                 session._on_local_close(reason)
+        # A synchronous end observer can eagerly detach this attempt.
+        if self._attempt is not attempt:
+            async def already_detached() -> None:
+                pass
+
+            return already_detached()
         terrain_writer, self._terrain_writer = self._terrain_writer, None
         if terrain_writer is not None:
             with cleanup_step(component_errors) if supplied is not None else nullcontext():
@@ -6177,19 +6195,17 @@ class Bot:
         if terrain is not None:
             with cleanup_step(component_errors):
                 terrain.stop()
-        clock = self._clock
-        if supplied is None:
-            self._clock = None
-        if clock is not None:
-            with cleanup_step(component_errors):
-                clock.stop()
-        pending, self._online_join = self._online_join, None
+        with cleanup_step(component_errors):
+            attempt.clock.stop()
+        pending, attempt.pending = attempt.pending, None
         joining = None if pending is None else pending.task
         if joining is asyncio.current_task():
             joining = None
         if supplied is None and joining is not None and not joining.cancelling():
             joining.cancel()
-        session, self._session = self._session, None
+        session, attempt.session = attempt.session, None
+        if supplied is None:
+            self._attempt = None
         defer_reader_cancel = initiator is not None and initiator.kind == "recv"
         movement, self._movement = self._movement, None
         inventory, self._inventory = self._inventory, None
@@ -6241,7 +6257,8 @@ class Bot:
         physical = None
         if supplied is not None:
             # Old components are detached. Start closing the link before draining any of them.
-            self._clock = None
+            self._closing_supplied = supplied  # Duplicate idle closes can still await this drain.
+            self._attempt = None
             physical = supplied.start_close()
             if initiator is None and joining is not None and not joining.cancelling():
                 joining.cancel()

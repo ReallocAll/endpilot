@@ -137,6 +137,69 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         await bot.close()
         self.assertEqual(current.closes, 1)
 
+    async def test_duplicate_close_and_old_callback_keep_replacement(self):
+        bot = self.bot()
+        old, replacement = (self.peer(bot, player=n) for n in (6, PLAYER))
+        entered, release = asyncio.Event(), asyncio.Event()
+        ends = []
+        bot.subscribe_session_end(ends.append)
+        old_close = old.close
+
+        async def physical_close():
+            await old_close()
+            entered.set()
+            await release.wait()
+            # The inherited old callback must not close the replacement.
+            await asyncio.create_task(bot.close(reason="from old callback"))
+
+        old.close = physical_close
+        await self.connect(bot, old)
+        first = self.task(bot.close(reason="old"))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            second = self.task(bot.close(reason="duplicate"))
+            await self.remains_pending(second)
+            with self.assertRaises(ValueError):
+                await self.connect(bot, replacement, chunk_radius=0)
+            self.assertIs(bot.session_end, ends[0])
+            await self.connect(bot, replacement)
+            self.assertFalse(first.done())
+            self.assertFalse(second.done())
+            self.assertIsNone(bot.session_end)
+        finally:
+            release.set()
+        await asyncio.wait_for(asyncio.gather(first, second), 1)
+        self.assertIs(bot.packets.transport, replacement)
+        self.assertEqual((old.closes, replacement.closes), (1, 0))
+        self.assertEqual([end.message for end in ends], ["old"])
+        await bot.close(reason="replacement")
+        self.assertEqual((old.closes, replacement.closes), (1, 1))
+        self.assertEqual([end.message for end in ends], ["old", "replacement"])
+
+    async def test_eager_session_end_observer_does_not_close_native_transport_twice(self):
+        bot = self.bot()
+        wire = self.peer(bot)
+        # Replace only the dial: the unsupplied path does not deduplicate closes.
+        with patch("endpilot.transport.raknet.connect", return_value=wire):
+            await bot.join_raknet("127.0.0.1", timeout=1)
+        ends, children = [], []
+
+        def observer(end):
+            ends.append(end)
+            children.append(asyncio.create_task(bot.close(reason="observer followup")))
+
+        bot.subscribe_session_end(observer)
+        loop = asyncio.get_running_loop()
+        prior = loop.get_task_factory()
+        loop.set_task_factory(asyncio.eager_task_factory)
+        try:
+            await bot.close(reason="outer close")
+        finally:
+            loop.set_task_factory(prior)
+            await asyncio.wait_for(asyncio.gather(*children), 1)
+        self.assertEqual(wire.closes, 1)
+        self.assertEqual([end.message for end in ends], ["outer close"])
+
     def block(self, position, runtime, *, layer=0):
         b = self.b
         return b.UpdateBlockPacket(pos=b.BlockPos(x=position[0], y=position[1], z=position[2]),
