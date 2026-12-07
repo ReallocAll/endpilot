@@ -9511,9 +9511,23 @@ class Movement:
                         if status is not None:
                             return abandon(status, "edge_unavailable")
                 # Under a qualified low roof, brake once the whole body clears the lip.
-                brake_progress = (0.5 + _PLAYER_HALF_WIDTH
-                                  if blocks._ascent_low_roof((lx, ly + 2, lz)) is True else 0.7)
-                braking_at_edge = (braking_at_edge or progress >= brake_progress
+                roof = (lx, ly + 2, lz)
+                brake_progress = 0.5 + _PLAYER_HALF_WIDTH if blocks._ascent_low_roof(roof) is True else 0.7
+                next_pulse = False
+                if (not braking_at_edge and not legacy and not descent_footing
+                        and isinstance(original_goal, FootGoal) and original_goal.position == landing
+                        and advancing and jump_tick is not None and column == (lx, lz)
+                        and self._jump_floor_y is None and abs(y - upper_eye) <= .005
+                        and self._observed_ground is True
+                        and self._navigation_ascent_boost(blocks) == 0 and self._standard_ground_motion(blocks)
+                        and all(blocks._stance_air(blocks.observed_block(roof, layer=layer)) is True
+                                for layer in (0, 1))
+                        and all(blocks._dry_full_support(cell, ordinary_friction=True) is True
+                                for cell in ((sx, sy - 1, sz), (lx, ly - 1, lz)))):
+                    # The legacy ascent proposes a fixed .09 step, not a stop-distance estimate.
+                    yaw = math.radians(self._rotation[1])
+                    next_pulse = progress + .09 * (-dx * math.sin(yaw) + dz * math.cos(yaw)) >= brake_progress
+                braking_at_edge = (braking_at_edge or progress >= brake_progress or next_pulse
                                    or (advancing and y < upper_eye - 0.0001))
                 # From rest, gain the ledge's height before applying forward input.
                 forward = (jump_tick is not None and not jump and not braking_at_edge
