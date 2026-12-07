@@ -119,7 +119,8 @@ class _Terrain:
             if cell is None or cell is False:
                 return cell
             shapes, ordinary = cell
-            boxes.extend((shape, ordinary) for shape in shapes)
+            for shape in shapes:
+                boxes.append((shape, ordinary))
         return tuple(boxes)
 
 
@@ -128,17 +129,26 @@ def _overlap(body: _Box, box: _Box, axis: int) -> bool:
 
 
 def _offset(body: _Box, axis: int, movement: float) -> _Box:
-    return tuple(value + movement if index % 3 == axis else value for index, value in enumerate(body))
+    x0, y0, z0, x1, y1, z1 = body
+    if axis == 0:
+        return x0 + movement, y0, z0, x1 + movement, y1, z1
+    if axis == 1:
+        return x0, y0 + movement, z0, x1, y1 + movement, z1
+    return x0, y0, z0 + movement, x1, y1, z1 + movement
 
 
 def _clip(body: _Box, boxes: tuple[tuple[_Box, bool], ...], axis: int, movement: float) -> float:
-    other = tuple(index for index in range(3) if index != axis)
+    if movement == 0:
+        return movement
+    a, b = ((1, 2), (0, 2), (0, 1))[axis]
+    eps = _EPSILON
     for box, _ in boxes:
-        if not all(_overlap(body, box, index) for index in other):
+        if not (body[a] < box[a + 3] - eps and body[a + 3] > box[a] + eps
+                and body[b] < box[b + 3] - eps and body[b + 3] > box[b] + eps):
             continue
-        if movement > 0 and body[axis + 3] <= box[axis] + _EPSILON:
+        if movement > 0 and body[axis + 3] <= box[axis] + eps:
             movement = min(movement, max(0, box[axis] - body[axis + 3]))
-        elif movement < 0 and body[axis] >= box[axis + 3] - _EPSILON:
+        elif movement < 0 and body[axis] >= box[axis + 3] - eps:
             movement = max(movement, min(0, box[axis + 3] - body[axis]))
     return movement
 
