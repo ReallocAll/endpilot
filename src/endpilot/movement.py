@@ -174,6 +174,14 @@ _Landing = tuple[int, float, frozenset[tuple[int, int]]]
 _PlayerCorrection = tuple[int, bool, tuple[float, float, float], tuple[float, float, float]]
 
 
+@dataclass(frozen=True, slots=True)
+class _OrdinaryAscentLanding:
+    cell: Cell
+    ground_tick: int
+    # Optional correction identity for the existing post-search continuation.
+    replan_grounding: _PlayerCorrection | None
+
+
 def _block_column(x: float, z: float) -> tuple[int, int]:
     return math.floor(x), math.floor(z)
 
@@ -9436,20 +9444,40 @@ class Movement:
                     discard_prediction()
                 raise
 
-        async def ascend(source, landing, *, descent_footing=False):
-            nonlocal remaining, submitted, release_input, accepted_level, use_ground_velocity
+        async def ascend(source, landing, *, descent_footing=False, transition_tick):
             boost = self._navigation_ascent_boost(blocks)
             if boost is None or boost != graph.ascent_jump_boost:
                 return "edge_unavailable"
             if boost:
                 return await ascend_boosted(source, landing, boost)
+
+            async def submit(forward, *, jump, surface, release_after):
+                nonlocal remaining, submitted, release_input
+                tick = await send_input(
+                    forward, jump_pressed=jump, jump_surface=surface if jump else None,
+                    landing_target=(landing[1], frozenset({(landing[0], landing[2])})) if jump else None,
+                )
+                # Account only after the existing sender returns, not as a server receipt.
+                remaining -= 1
+                if jump:
+                    used_ascents.add((source, landing))
+                elif forward:
+                    submitted += 1
+                if release_after is not None:
+                    release_input = release_after
+                return tick
+
+            return await ascend_ordinary(source, landing, submit, transition_tick=transition_tick,
+                                         descent_footing=descent_footing, release_pending=release_input)
+
+        async def ascend_ordinary(source, landing, submit, *, transition_tick, descent_footing, release_pending):
             sx, sy, sz = source
             lx, ly, lz = landing
             dx, dz = lx - sx, lz - sz
             lower_eye, upper_eye = sy + 1.62, ly + 1.62
             entry_tick = self._tick
             deadline = asyncio.get_running_loop().time() + 2.0
-            brake = 2 if release_input else 0
+            brake = 2 if release_pending else 0
             jump_tick = None
             advancing = False
             braking_at_edge = False
@@ -9487,9 +9515,11 @@ class Movement:
                     if abs(y - upper_eye) > 0.05 or raised_surface(x, z) is None:
                         return abandon("unreachable", "position_changed")
                     if column == (lx, lz):
-                        accepted_level = ly
-                        use_ground_velocity = True
-                        return None
+                        grounding = self._server_grounding
+                        if (grounding is None or grounding[0] < transition_tick or not grounding[1]
+                                or self._input_position is not grounding[2]):
+                            grounding = None
+                        return _OrdinaryAscentLanding(landing, ground_tick, grounding)
                 if remaining <= 0 or asyncio.get_running_loop().time() >= deadline:
                     return outcome("budget")
 
@@ -9532,26 +9562,22 @@ class Movement:
                 # From rest, gain the ledge's height before applying forward input.
                 forward = (jump_tick is not None and not jump and not braking_at_edge
                            and (advancing or y >= upper_eye))
-                tick = await send_input(
-                    forward, jump_pressed=jump, jump_surface=raised_surface if jump else None,
-                    landing_target=(ly, frozenset({(lx, lz)})) if jump else None,
-                )
-                remaining -= 1
+                release_after = None
+                if jump or forward:
+                    release_after = True
+                elif jump_tick is None:
+                    release_after = brake > 1
+                elif braking_at_edge and resting_frames >= 1:
+                    release_after = False
+                tick = await submit(forward, jump=jump, surface=raised_surface, release_after=release_after)
                 if jump:
                     jump_tick = tick
-                    used_ascents.add((source, landing))
-                    release_input = True
                 elif forward:
                     advancing = True
-                    release_input = True
-                    submitted += 1
                 elif jump_tick is None:
                     brake -= 1
-                    release_input = brake > 0
                 elif braking_at_edge:
                     resting_frames += 1
-                    if resting_frames >= 2:
-                        release_input = False
                 await asyncio.sleep(0.05)
 
         async def descend_stone_ledge(source, landing):
@@ -14132,12 +14158,19 @@ class Movement:
                                 result = await transition(anchor, route[0], terminal=len(route) == 1,
                                                           descent_footing=descent_walk)
                             elif transition is ascend:
-                                result = await transition(anchor, route[0], descent_footing=descent_walk)
+                                result = await transition(anchor, route[0], descent_footing=descent_walk,
+                                                          transition_tick=transition_tick)
                             elif transition is cross_parkour_chain:
                                 result = await transition(anchor, route[0], chain)
                             else:
                                 result = await transition(anchor, route[0])
                             water_window_approach = None
+                            if isinstance(result, _OrdinaryAscentLanding):
+                                accepted_level = result.cell[1]
+                                use_ground_velocity = True
+                                if active_plan is not None and result.replan_grounding is not None:
+                                    ascent_grounding = result.replan_grounding
+                                result = None
                             if isinstance(result, str):
                                 invalidate(result)
                             elif result is not None:
@@ -14151,11 +14184,6 @@ class Movement:
                                     parkour_ground_cells = (anchor,)
                                     parkour_landing_stamp = parkour_pose_stamp()
                                 if active_plan is not None:
-                                    grounding = self._server_grounding
-                                    if (transition is ascend and graph.ascent_jump_boost == 0 and grounding is not None
-                                            and grounding[0] >= transition_tick and grounding[1]
-                                            and self._input_position is grounding[2]):
-                                        ascent_grounding = grounding
                                     if emit_event is not None:
                                         emit_event(NavigationEvent("transition_completed", original_goal, plan=active_plan))
                                         # A synchronous observer may cancel before the next input can suspend.
