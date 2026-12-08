@@ -2147,6 +2147,26 @@ class Movement:
         eye = self._input_position if self._ray_pose_current and self._boat_input is None else None
         return eye, self._rotation
 
+    def _fixed_mining_stance(self, *, survival: bool) -> tuple[int, int, tuple[float, float, float]] | None:
+        """Client pose witness for mining without further movement."""
+        state = self.state
+        feet = state.feet_position
+        if (feet is None or not all(map(math.isfinite, feet)) or state.moving
+                or self._ordinary_prediction_pose() is None or not survival
+                or self._input_source is not None or self._incompatible_pose()
+                or self._gliding_or_crawling() or self._swimming or state.sneaking
+                or state.sprint_key_down or state.sprinting
+                or self._boat_input is not None or self._horse_input is not None
+                or self._awaiting_dismount_pose
+                or self._held_controls or self._sprint_release_pending or self._sneak_release_pending
+                or self._teleport_pending is not None or self._pending_landing is not None
+                or self._jump_floor_y is not None or self._jump_was_pressed
+                or self._fall_velocity is not None or any(self._sprint_jump_extra)
+                or self._position_sequence == self._external_motion_position_sequence
+                or not (state.on_ground is True or state.predicted_support_contact is True)):
+            return None
+        return self._pose_generation, self._prediction_pose_revision, feet
+
     def _stationary_mining_pose(self):
         eye, rotation = self.raycast_pose
         if (eye is None or not all(map(math.isfinite, eye)) or self._jump_floor_y is not None

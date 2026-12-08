@@ -327,27 +327,16 @@ class _BlockCollector:
                 raise _BeforeStartRejected("mining_input_busy")
             if blocks.observed_block(position) != before:
                 raise _BeforeStartRejected("target_changed")
-            state = movement.state
-            feet = state.feet_position
-            if (feet is None or not all(map(math.isfinite, feet)) or state.moving
-                    or movement._ordinary_prediction_pose() is None or blocks._player_game_type != "SURVIVAL"
-                    or movement._input_source is not None or movement._incompatible_pose()
-                    or movement._gliding_or_crawling() or movement._swimming or state.sneaking
-                    or state.sprint_key_down or state.sprinting
-                    or movement._boat_input is not None or movement._horse_input is not None
-                    or movement._awaiting_dismount_pose
-                    or movement._held_controls or movement._sprint_release_pending or movement._sneak_release_pending
-                    or movement._teleport_pending is not None or movement._pending_landing is not None
-                    or movement._jump_floor_y is not None or movement._jump_was_pressed
-                    or movement._fall_velocity is not None or any(movement._sprint_jump_extra)
-                    or movement._position_sequence == movement._external_motion_position_sequence
-                    or not (state.on_ground is True or state.predicted_support_contact is True)
-                    or max(abs(feet[0] - x - .5), abs(feet[2] - z - .5)) > .12
+            pose = movement._fixed_mining_stance(survival=blocks._player_game_type == "SURVIVAL")
+            if pose is None:
+                raise _BeforeStartRejected("stance_unconfirmed")
+            _, _, feet = pose
+            if (max(abs(feet[0] - x - .5), abs(feet[2] - z - .5)) > .12
                     or abs(feet[1] - y) > .025
                     or blocks._dry_full_support(floor, ordinary_friction=True) is not True
                     or blocks._level_walk_clearance((feet[0], y, feet[2]), (feet[0], y, feet[2])) is not True):
                 raise _BeforeStartRejected("stance_unconfirmed")
-            return movement._pose_generation, movement._prediction_pose_revision, feet
+            return pose
 
         async with self._lock:
             if before is None or before.is_air is None:
