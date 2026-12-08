@@ -459,6 +459,39 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         await bot.close()
         self.assertEqual(wire.closes, 1)
 
+    async def test_input_failure_wakes_shared_clock_without_ending_reader(self):
+        bot = Bot("InputClockFailure", protocol=2225)
+        wire = self.peer(bot)
+        binding = wire.protocol.binding
+        failure = OSError("scheduled player input failed")
+
+        async def fail_on_input(packet):
+            if isinstance(packet, binding.PlayerAuthInputPacket):
+                raise failure
+
+        wire.on_send = fail_on_input
+        await self.connect(bot, wire)
+        try:
+            tick_waiter = self.task(bot.wait_ticks(1_000_000))
+            ticker = self.task(bot.wait_for_input_end())
+            await asyncio.sleep(0)
+            await self.applied(bot, wire, binding.MovePlayerPacket(
+                player_id=PLAYER, pos=binding.Vec3(x=-2.5, y=101.62, z=3.5),
+                rot=binding.Vec2(x=0., y=0.), on_ground=True, reset_position=0))
+            results = await asyncio.wait_for(asyncio.gather(tick_waiter, ticker, return_exceptions=True), 1)
+            self.assertEqual(results, [failure, failure])
+            with self.assertRaises(OSError) as error:
+                bot.get_tick()
+            self.assertIs(error.exception, failure)
+            self.assertIsNone(bot.session_end)
+            await self.applied(bot, wire, binding.SetTimePacket(time=16))
+        finally:
+            try:
+                await bot.close()
+            except OSError as error:
+                self.assertIs(error, failure)
+        self.assertEqual(wire.closes, 1)
+
     async def test_local_walk_does_not_replace_server_observation(self):
         bot, wire = await self.play()
         observed = bot.position_observation

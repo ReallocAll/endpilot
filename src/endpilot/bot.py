@@ -887,6 +887,7 @@ class Bot:
             _prediction_flying=lambda: player_state is not None and (
                 player_state._observed_flying is True or player_state._submitted_flying is True
             ),
+            _on_input_clock_failure=session._stop_clock_after_input_failure,
         )
         self._movement._bind_player_input()
         # Install the dimension hook before an extension can start the reader.

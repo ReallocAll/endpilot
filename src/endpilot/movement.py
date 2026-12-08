@@ -1081,11 +1081,13 @@ class Movement:
                  _ascent_jump_boost: Callable[[], int | None] | None = None,
                  _navigation_air_supply: Callable[[], int | None] | None = None,
                  _navigation_hunger: Callable[[], float | None] | None = None,
-                 _prediction_flying: Callable[[], bool] | None = None):
+                 _prediction_flying: Callable[[], bool] | None = None,
+                 _on_input_clock_failure: Callable[[Exception], None] | None = None):
         self.packets = packets
         self.player_id = int(player_id)
         self._clock = ClientClock() if clock is None else clock
         self._dimensions = _dimensions
+        self._on_input_clock_failure = _on_input_clock_failure
         self._input_source = input_source
         self._input_owner = None
         self._prediction_enabled = prediction_enabled
@@ -1213,7 +1215,8 @@ class Movement:
         self._clear_pose_observations()
         if reader.cancelled() and self._ticker is not None:
             self._ticker.cancel()
-        self._clock.stop()
+        if self._on_input_clock_failure is None:
+            self._clock.stop()
 
     @property
     def _changing_dimension(self) -> bool:
@@ -3222,7 +3225,10 @@ class Movement:
                     if self._on_input_sent is not None:
                         self._on_input_sent(tick, perf_counter_ns())
                 except Exception as error:
-                    self._clock.stop(error)
+                    if self._on_input_clock_failure is None:
+                        self._clock.stop(error)
+                    else:
+                        self._on_input_clock_failure(error)
                     raise
             eligible_ns = _next_input_slot(deadline_ns, perf_counter_ns(), contended=waited_for_action)
 
@@ -14671,7 +14677,8 @@ class Movement:
         self._prediction_observers.clear()
         if self._dimensions is not None:
             self._dimensions.close()
-        self._clock.stop()
+        if self._on_input_clock_failure is None:
+            self._clock.stop()
         self._clear_swimming()
         self._stop_requested = True
         self._cancel_navigation_edit()

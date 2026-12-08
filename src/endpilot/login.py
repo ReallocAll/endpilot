@@ -952,8 +952,13 @@ class JoinSession:
         else:
             callback(result)
 
+    def _stop_clock_after_input_failure(self, error: Exception) -> None:
+        self.clock.stop(error)
+
     def _finish_session_end(self, result: SessionEnd) -> None:
         if self._end_state.finish(result):
+            if result.kind != "local_close":
+                self.clock.stop()
             self._stop_observing_session_end()
             observer, self._end_observer = self._end_observer, None
             if observer is not None:
