@@ -295,6 +295,9 @@ class JoinSession:
         """The signed enchantment seed from this session's StartGame, if received."""
         return self._enchantment_seed_at_join
 
+    def _start_play_reader(self):
+        return self.packets.start_receiving(_before_dispatch=self._receive_dimension_packet)
+
     async def _receive_dimension_packet(self, raw):
         if self.player_id is not None and raw.packet_id in self._dimensions.packet_ids:
             await self._dimensions.receive(

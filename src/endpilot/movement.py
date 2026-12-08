@@ -1197,11 +1197,12 @@ class Movement:
     def _bind_player_input(self) -> None:
         self._input_owner = self.packets._claim_player_input()
 
-    def start(self, *, _before_dispatch=None):
+    def start(self, *, _reader=None):
+        if _reader is not None and _reader is not self.packets._reader_task:
+            raise RuntimeError("movement requires its connection's play reader")
         self._unsubscribe = self.packets.subscribe_raw(self._on_packet)
         self._clock.start()
-        reader = (self.packets.start_receiving() if _before_dispatch is None
-                  else self.packets.start_receiving(_before_dispatch=_before_dispatch))
+        reader = self.packets.start_receiving() if _reader is None else _reader
         if reader is not None:
             reader.add_done_callback(self._reader_ended)
         self._ticker = asyncio.create_task(self._run_inputs(reader))

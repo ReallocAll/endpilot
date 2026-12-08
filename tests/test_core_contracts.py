@@ -403,6 +403,62 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         frame = await wire.writing(block_changes)
         self.assertEqual(block_changes(frame), (("START_DESTROY_BLOCK", position),))
 
+    async def test_eager_extension_reader_keeps_dimension_dispatch_and_join_gate(self):
+        from endpilot.scoreboard import Scoreboard
+
+        observed = asyncio.get_running_loop().create_future()
+        before_publish = asyncio.get_running_loop().create_future()
+        factory_readers = []
+        screens_while_joining = []
+
+        def factory(packets, initial_packets):
+            factory_readers.append(packets.start_receiving())
+
+            def receive(raw):
+                if raw.packet_id == binding.ChangeDimensionPacket.ID and not observed.done():
+                    observed.set_result(bot.active_dimension_change)
+
+            packets.subscribe_raw(receive)
+            wire.emit(binding.ChangeDimensionPacket(
+                dimension_id=1, pos=binding.Vec3(x=2., y=60., z=3.), loading_screen_id=41))
+            asyncio.get_running_loop().call_soon(
+                lambda: before_publish.set_result((observed.done(), len(screens_while_joining))))
+            return Scoreboard(packets, initial_packets)
+
+        bot = Bot("EagerPlayReader", protocol=2225, scoreboard_factory=factory)
+        self.addAsyncCleanup(bot.close)
+        wire = self.peer(bot)
+        binding = wire.protocol.binding
+
+        async def capture_screens(packet):
+            if (isinstance(packet, binding.ServerboundLoadingScreenPacket)
+                    and packet.loading_screen_id == 41):
+                screens_while_joining.append(packet.serverbound_loading_screen_packet_type)
+
+        wire.on_send = capture_screens
+        await self.connect(bot, wire)
+        self.assertEqual(await asyncio.wait_for(before_publish, 1), (False, 0))
+        self.assertEqual(factory_readers, [bot.packets.start_receiving()])
+        self.assertIs(bot._session.clock, bot._movement._clock)
+        active = await asyncio.wait_for(observed, 1)
+        self.assertIsNotNone(active)
+        self.assertEqual((active.dimension_id, active.loading_screen_id), (1, 41))
+        self.assertIs(active, bot.active_dimension_change)
+
+        await self.applied(bot, wire, binding.PlayerActionPacket(
+            runtime_id=PLAYER, action=binding.PlayerActionType.CHANGE_DIMENSION_ACK,
+            pos=binding.BlockPos(), result_pos=binding.BlockPos(), face=0))
+        self.assertEqual(screens_while_joining, [
+            binding.ServerboundLoadingScreenPacketType.START_LOADING_SCREEN,
+            binding.ServerboundLoadingScreenPacketType.END_LOADING_SCREEN,
+        ])
+        acknowledgements = [p for p in wire.sent if isinstance(p, binding.PlayerActionPacket)
+                            and p.action == binding.PlayerActionType.CHANGE_DIMENSION_ACK]
+        self.assertEqual(len(acknowledgements), 1)
+        self.assertIsNone(bot.active_dimension_change)
+        await bot.close()
+        self.assertEqual(wire.closes, 1)
+
     async def test_local_walk_does_not_replace_server_observation(self):
         bot, wire = await self.play()
         observed = bot.position_observation

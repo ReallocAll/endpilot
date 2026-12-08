@@ -889,6 +889,8 @@ class Bot:
             ),
         )
         self._movement._bind_player_input()
+        # Install the dimension hook before an extension can start the reader.
+        reader = session._start_play_reader()
         if self._inventory_enabled:
             self._inventory = Inventory(
                 session.packets, session.player_id,
@@ -1096,7 +1098,7 @@ class Bot:
         if self._session is not session:
             return  # The caller reports the invalidated join.
         session.packets.subscribe_reader_end(session._dimensions.close)
-        self._movement.start(_before_dispatch=session._receive_dimension_packet)
+        self._movement.start(_reader=reader)
         if self._harvest_tools is not None:
             self._harvest_tools.start()
 
