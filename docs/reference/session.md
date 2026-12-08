@@ -581,6 +581,15 @@ The defaults reproduce the observed jump. Custom values model offline branches
 without affecting the snapshot or the joined player. The server determines
 the outcome of an online jump.
 
+## Extension packet I/O
+
+After joining, `bot.packets` supports typed and raw packet observation and
+sending non-player-input packets. To move or interact, call the corresponding
+Bot action. The Bot's input driver owns outbound `PlayerAuthInput`; sending
+that packet directly through a Bot-managed connection raises `PermissionError`
+for both typed and raw packets. This does not change input observation or the
+packet codec.
+
 ## Observe teleport acknowledgement submissions
 
 After joining, call `bot.subscribe_teleport_acknowledgements(callback)` to

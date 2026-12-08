@@ -888,6 +888,7 @@ class Bot:
                 player_state._observed_flying is True or player_state._submitted_flying is True
             ),
         )
+        self._movement._bind_player_input()
         if self._inventory_enabled:
             self._inventory = Inventory(
                 session.packets, session.player_id,
@@ -6125,7 +6126,10 @@ class Bot:
 
     @property
     def packets(self):
-        """Expose typed and raw packet I/O for external extensions."""
+        """Expose typed and raw packet I/O for external extensions.
+
+        Observe player input here, but use Bot actions to send it.
+        """
         session = self._session
         if session is None or (self._auto_protocol and self._session_end_state is not session._end_state):
             raise RuntimeError("player has not joined")

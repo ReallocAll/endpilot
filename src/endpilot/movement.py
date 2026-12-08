@@ -1087,6 +1087,7 @@ class Movement:
         self._clock = ClientClock() if clock is None else clock
         self._dimensions = _dimensions
         self._input_source = input_source
+        self._input_owner = None
         self._prediction_enabled = prediction_enabled
         self._on_input_sent = on_input_sent
         self._gap_jump_allowed = _gap_jump_allowed
@@ -1192,6 +1193,9 @@ class Movement:
         self._horse_input: _HorseInput | None = None
         self._awaiting_dismount_pose = False
         self._respawn_pending = False
+
+    def _bind_player_input(self) -> None:
+        self._input_owner = self.packets._claim_player_input()
 
     def start(self, *, _before_dispatch=None):
         self._unsubscribe = self.packets.subscribe_raw(self._on_packet)
@@ -2814,6 +2818,7 @@ class Movement:
         may_have_sent = False
         track_tread_fall = tread_fall or (tread_release is not None and ordinary_step is not None)
         transport_started = False
+        owner_args = {} if self._input_owner is None else {"_input_owner": self._input_owner}
         try:
             if moves and not leaves_speed_stance and direction_guard is None:
                 self._ground_speed_moved_sequence = position_sequence
@@ -2834,9 +2839,9 @@ class Movement:
                     if leaves_ground_release:
                         self._predicted_ground_release = None
 
-                await self.packets.send(packet, _before_send=mark_input_submission)
+                await self.packets.send(packet, _before_send=mark_input_submission, **owner_args)
             else:
-                await self.packets.send(packet)
+                await self.packets.send(packet, **owner_args)
             if tread_fall:
                 self._tread_fall_release = None
             # An asynchronous transport may suspend before enqueueing the frame.
@@ -14660,6 +14665,8 @@ class Movement:
         if self._closing:
             return
         self._closing = True
+        if self._input_owner is not None:
+            self.packets._revoke_player_input(self._input_owner)
         self._prediction_observers.clear()
         if self._dimensions is not None:
             self._dimensions.close()

@@ -161,6 +161,8 @@ class PacketConnection:
         self._reader_end_subscribers = []
         self._waiters = deque()
         self._reader_task = None
+        self._managed_player_input = False
+        self._input_owner = None
         self._read_start: asyncio.Event | None = None
         if self.algorithm not in (0, 1, 65535):
             raise NotImplementedError(f"compression algorithm {self.algorithm} is not supported")
@@ -169,7 +171,24 @@ class PacketConnection:
     def _link(self):
         return self.transport if self._supplied is None else self._supplied
 
-    async def send(self, packet, *, _before_send=None) -> None:
+    def _claim_player_input(self) -> object:
+        """Reserve Bot input once, before the play reader. Revocation is terminal."""
+        if self._managed_player_input or self._reader_task is not None:
+            raise RuntimeError("player input owner must be installed once before the play reader")
+        self._managed_player_input = True
+        self._input_owner = object()
+        return self._input_owner
+
+    def _revoke_player_input(self, owner) -> None:
+        if owner is self._input_owner:
+            self._input_owner = None
+
+    def _owns_player_input(self, packet, raw, owner) -> bool:
+        cls = self.protocol.binding.PlayerAuthInputPacket
+        return (owner is not None and owner is self._input_owner
+                and type(packet) is cls and raw.header == cls.ID)
+
+    async def send(self, packet, *, _before_send=None, _input_owner=None) -> None:
         if self._supplied is not None:
             self._supplied.check_open()
         reader = self._reader_task
@@ -178,7 +197,13 @@ class PacketConnection:
                 raise ConnectionError("packet stream closed")
             reader.result()
             raise ConnectionError("packet reader stopped")
-        raw = packet if isinstance(packet, RawPacket) else self.protocol.encode(packet)
+        if isinstance(packet, RawPacket):
+            raw = RawPacket(int(packet.header), bytes(packet.body)) if self._managed_player_input else packet
+        else:
+            raw = self.protocol.encode(packet)
+        movement = self._managed_player_input and raw.packet_id == self.protocol.binding.PlayerAuthInputPacket.ID
+        if movement and not self._owns_player_input(packet, raw, _input_owner):
+            raise PermissionError("player input is reserved for the current driver")
         data = write_batch([raw])
         if self.algorithm != 65535:
             if self.threshold > 0 and len(data) >= self.threshold:
@@ -191,6 +216,8 @@ class PacketConnection:
                 data = b"\xff" + data
         if _before_send is not None:
             _before_send()
+        if movement and not self._owns_player_input(packet, raw, _input_owner):
+            raise PermissionError("input owner revoked before link handoff")
         await self._link.send(data)
         if self._timeline is not None and not isinstance(packet, RawPacket):
             self._timeline._record_sent(type(packet).__name__)

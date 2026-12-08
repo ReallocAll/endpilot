@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from endpilot import Bot, MiningAborted, MiningTarget
 from endpilot.blocks import BlockUpdate, HASHED_AIR_RUNTIME_ID
-from endpilot.protocol import read_batch, write_batch
+from endpilot.protocol import RawPacket, read_batch, write_batch
 
 PLAYER = 7
 TARGET = (-2, 100, 3)
@@ -139,6 +139,71 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
                 ("CRAFTING_INPUT_CONTAINER", 32, 32, 0, None, None), *rows
             )],
         )])
+
+    async def test_bot_link_rejects_unowned_typed_and_raw_inputs_but_keeps_extensions(self):
+        bot = self.bot()
+        wire = self.peer(bot)
+        await self.connect(bot, wire)
+        b = wire.protocol.binding
+        await self.applied(bot, wire, b.MovePlayerPacket(
+            player_id=PLAYER, pos=b.Vec3(x=-2.5, y=101.62, z=3.5),
+            rot=b.Vec2(x=0, y=0), on_ground=True, reset_position=0,
+        ))
+        first = await wire.writing(lambda packet: isinstance(packet, b.PlayerAuthInputPacket))
+        alien = b.PlayerAuthInputPacket(client_tick=777)
+        raw = wire.protocol.encode(alien)
+        for packet in (alien, raw, RawPacket(raw.header | 1024, raw.body)):
+            with self.assertRaisesRegex(PermissionError, "reserved for the current driver"):
+                await bot.packets.send(packet)
+        outgoing = []
+        unsubscribe = bot.packets.subscribe_sent(outgoing.append)
+        try:
+            request = b.RequestChunkRadiusPacket(chunk_radius=4)
+            await bot.packets.send(request)
+            await bot.packets.send(wire.protocol.encode(request))
+        finally:
+            unsubscribe()
+        following = await wire.writing(lambda packet: isinstance(packet, b.PlayerAuthInputPacket))
+        self.assertGreater(following.client_tick, first.client_tick)
+        self.assertEqual(outgoing.count(b.RequestChunkRadiusPacket.ID), 2)
+        self.assertFalse(any(isinstance(packet, b.PlayerAuthInputPacket) and packet.client_tick == 777
+                             for packet in wire.sent))
+
+    async def test_bot_link_rechecks_owner_after_hook_and_rejoin_cannot_reuse_it(self):
+        bot = self.bot()
+        first = self.peer(bot)
+        await self.connect(bot, first)
+        b = first.protocol.binding
+        old_connection = bot.packets
+        old_owner = bot._movement._input_owner
+        alien = b.PlayerAuthInputPacket(client_tick=778)
+        with self.assertRaisesRegex(PermissionError, "revoked before link handoff"):
+            await old_connection.send(alien, _input_owner=old_owner,
+                                      _before_send=lambda: old_connection._revoke_player_input(old_owner))
+        with self.assertRaisesRegex(PermissionError, "reserved for the current driver"):
+            await old_connection.send(alien, _input_owner=old_owner)
+        self.assertFalse(any(isinstance(packet, b.PlayerAuthInputPacket) for packet in first.sent))
+        await bot.close()
+        self.assertEqual(first.closes, 1)
+
+        second = self.peer(bot)
+        await self.connect(bot, second)
+        self.assertIsNot(bot.packets, old_connection)
+        self.assertIsNot(bot._movement._input_owner, old_owner)
+        with self.assertRaisesRegex(PermissionError, "reserved for the current driver"):
+            await bot.packets.send(alien, _input_owner=old_owner)
+        await self.applied(bot, second, b.MovePlayerPacket(
+            player_id=PLAYER, pos=b.Vec3(x=-2.5, y=101.62, z=3.5),
+            rot=b.Vec2(x=0, y=0), on_ground=True, reset_position=0,
+        ))
+        owned = await second.writing(lambda packet: isinstance(packet, b.PlayerAuthInputPacket))
+        self.assertNotEqual(owned.client_tick, 778)
+        self.assertFalse(any(isinstance(packet, b.PlayerAuthInputPacket) and packet.client_tick == 778
+                             for packet in second.sent))
+        new_connection = bot.packets
+        await bot.close()
+        self.assertIsNone(new_connection._input_owner)
+        self.assertEqual(second.closes, 1)
 
     async def test_workbench_craft_applies_exact_output_receipt(self):
         for before, times, count in ((0, 1, 4), (6, 2, 14)):
