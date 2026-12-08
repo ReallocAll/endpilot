@@ -1335,23 +1335,13 @@ class Containers:
                 ordinary_watch.release()
 
     def _capture_workbench_input(self, blocks, position, face) -> Callable[[], None]:
-        movement = self.movement
-        eye = movement.input_position
-        stamp = (movement._dimension_epoch, movement._pose_generation,
-                 movement._prediction_pose_revision, movement._input_origin_revision)
+        eye, read_current = self.movement._capture_stationary_block_input(blocks)
         dimension = blocks.dimension_id
         point = tuple(value + 0.5 + 0.499 * offset for value, offset in zip(position, FACE_OFFSETS[face]))
 
         def require_anchor():
-            state = movement.state
-            feet = state.feet_position
-            if (not movement._can_send_input or movement._teleport_pending is not None
-                    or movement._action_lock.locked() or state.moving or state.on_ground is False
-                    or not movement._standard_ground_motion(blocks)
-                    or stamp != (movement._dimension_epoch, movement._pose_generation,
-                                 movement._prediction_pose_revision, movement._input_origin_revision)
-                    or eye is None or not all(map(isfinite, eye)) or movement.input_position != eye
-                    or movement.raycast_pose[0] != eye or blocks.dimension_id != dimension
+            valid, feet = read_current()
+            if (not valid or blocks.dimension_id != dimension
                     or feet is None or blocks._level_walk_clearance(feet, feet) is not True):
                 raise RuntimeError("workbench input anchor is no longer a supported stationary pose")
             ray = blocks._raycast_public_towards(eye, point, 4.0)

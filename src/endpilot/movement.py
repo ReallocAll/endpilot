@@ -4971,6 +4971,31 @@ class Movement:
         return (self._standard_motion(blocks, owns_sneak=owns_sneak)
                 and not (self._sprint_key or self._sprinting or self._swimming or self._incompatible_pose()))
 
+    def _capture_stationary_block_input(self, blocks):
+        """Capture this owner's eye and a synchronous stationary pose reader.
+
+        The requested action still owns terrain, target, and receipt checks.
+        A valid return says nothing about the server receiving an input.
+        """
+        eye = self.input_position
+        stamp = (self._dimension_epoch, self._pose_generation,
+                 self._prediction_pose_revision, self._input_origin_revision)
+
+        def read_current():
+            state = self.state
+            feet = state.feet_position
+            if (not self._can_send_input or self._teleport_pending is not None
+                    or self._action_lock.locked() or state.moving or state.on_ground is False
+                    or not self._standard_ground_motion(blocks)
+                    or stamp != (self._dimension_epoch, self._pose_generation,
+                                 self._prediction_pose_revision, self._input_origin_revision)
+                    or eye is None or not all(map(math.isfinite, eye)) or self.input_position != eye
+                    or self.raycast_pose[0] != eye):
+                return False, feet
+            return True, feet
+
+        return eye, read_current
+
     def _navigation_speed_stance(self, blocks):
         grounding = self._server_grounding
         eye = self._input_position
