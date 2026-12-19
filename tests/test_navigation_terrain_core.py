@@ -1,0 +1,35 @@
+"""Pure terrain checks for the new navigation core; no client or fixture state."""
+from unittest import TestCase
+
+from endpilot._navigation_terrain import TerrainFit, drop_phases, fit, section_group, standing_box
+
+
+class NavigationTerrainCore(TestCase):
+    def test_scope_comes_from_body_and_halo_not_wire_center(self):
+        corner=standing_box((0,85,0),(1,85,2))
+        self.assertEqual(section_group(corner.owners),((-1,5,-1),(-1,5,0),(0,5,-1),(0,5,0)))
+        vertical=standing_box((-11,-1,-11),(-12,-1,-9))
+        self.assertEqual(section_group(vertical.owners),((-1,-1,-1),(-1,0,-1)))
+        self.assertIsNone(section_group(standing_box((0,63,0),(1,63,2)).owners))
+
+    def test_missing_wet_and_unsupported_dry_shapes_stay_unknown(self):
+        roles=standing_box((0,85,0),(0,85,0))
+        air,grass,short=3690217760,3727763636,2827903781
+        rows={p:(grass if p in roles.support else air,None) for p in roles.owners}
+        foot=(0,85,0)
+        self.assertIs(fit(roles,rows|{foot:(short,None)}),TerrainFit.CLEAR)
+        self.assertIs(fit(roles,rows|{foot:(short,0x483b8b2a)}),TerrainFit.UNKNOWN)
+        self.assertIs(fit(roles,rows|{foot:(grass,None)}),TerrainFit.BLOCKED)
+        self.assertIs(fit(roles,rows|{(0,84,0):(air,None)}),TerrainFit.BLOCKED)
+        self.assertIs(fit(roles,rows|{(0,84,0):(short,None)}),TerrainFit.UNKNOWN)
+        self.assertIs(fit(roles,{p:v for p,v in rows.items() if p!=foot}),TerrainFit.UNKNOWN)
+
+    def test_drop_checks_upper_coast_and_actual_lower_body_separately(self):
+        top,bottom,transit,coast=drop_phases((1,85,0),(1,84,1),(1,84,2))
+        air,grass,short=3690217760,3727763636,2827903781
+        owners=top.owners|bottom.owners|transit.owners|coast.owners
+        rows={p:(grass if p in top.support|bottom.support else air,None) for p in owners}
+        rows[(1,84,1)]=(short,None)
+        self.assertIs(fit(transit,rows,dry_body=transit.body&bottom.body),TerrainFit.CLEAR)
+        self.assertIs(fit(transit,rows,dry_body=frozenset()),TerrainFit.UNKNOWN)
+        self.assertIs(fit(coast,rows|{(1,86,2):(short,None)},dry_body=frozenset()),TerrainFit.UNKNOWN)

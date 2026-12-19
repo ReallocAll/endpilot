@@ -1,0 +1,151 @@
+"""Dry full-block terrain facts for navigation planning, not input authority."""
+
+from dataclasses import dataclass
+from enum import Enum, auto
+from functools import cache
+from itertools import product
+from typing import Mapping
+
+from .block_data import _lookup_state_ids, vanilla_block_state
+
+type Cell = tuple[int, int, int]
+type Layer = tuple[int, int | None]  # None is a read section with no secondary layer.
+type Rows = Mapping[Cell, Layer]
+
+_UNIT = ((0., 0., 0., 1., 1., 1.),)
+
+
+class TerrainFit(Enum):
+    CLEAR = auto()
+    BLOCKED = auto()
+    UNKNOWN = auto()
+
+
+@dataclass(frozen=True, slots=True)
+class TerrainRoles:
+    owners: frozenset[Cell]
+    support: frozenset[Cell]
+    body: frozenset[Cell]
+
+
+def signed_section(cell: Cell) -> Cell:
+    return cell[0] >> 4, cell[1] >> 4, cell[2] >> 4
+
+
+def standing_box(a: Cell, b: Cell) -> TerrainRoles:
+    """Include the stock standing body, full floor, and one-cell owner halo.
+
+    A box can conservatively enumerate dependencies before planning. It does
+    not prescribe a diagonal move or establish that any cells are clear.
+    """
+    if (len(a) != 3 or len(b) != 3 or any(type(v) is not int for v in (*a, *b))
+            or a[1] != b[1] or not -63 <= a[1] <= 317
+            or any(not -2**30 <= v < 2**30 for v in (*a, *b))):
+        raise ValueError("invalid standing-height box")
+    x0, x1 = sorted((a[0], b[0]))
+    z0, z1 = sorted((a[2], b[2]))
+    y = a[1]
+    if 4 * (x1-x0+3) * (z1-z0+3) > 4096:
+        raise ValueError("standing-height terrain box is too large")
+    return TerrainRoles(
+        frozenset(product(range(x0-1,x1+2),range(y-1,y+3),range(z0-1,z1+2))),
+        frozenset(product(range(x0,x1+1),(y-1,),range(z0,z1+1))),
+        frozenset(product(range(x0,x1+1),range(y,y+2),range(z0,z1+1))),
+    )
+
+
+def section_group(owners: frozenset[Cell]) -> tuple[Cell, ...] | None:
+    """Return a tight signed group of actually required cells, or no scope."""
+    keys = tuple(sorted({signed_section(p) for p in owners}))
+    if not 1 <= len(keys) <= 4 or any(not -4 <= key[1] < 20 for key in keys):
+        return None
+    x, y, z = zip(*keys, strict=True)
+    dx, dy, dz = max(x)-min(x), max(y)-min(y), max(z)-min(z)
+    if dy == 0 and max(dx,dz) <= 1 and (len(keys) != 2 or dx+dz == 1):
+        return keys
+    if len(keys) == 2 and dy == 1 and dx == dz == 0:
+        return keys
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _DryStates:
+    air: int
+    floor: frozenset[int]
+    empty_body: frozenset[int]
+
+
+@cache
+def _dry_states() -> _DryStates:
+    """Versioned stock state identities and explicit dry collision evidence."""
+    def exact(name, shape, *, floor=False, explicit_dry=False):
+        name = "minecraft:" + name
+        pair = _lookup_state_ids(name,{})
+        state = None if pair is None else vanilla_block_state(pair[1],hashed=True)
+        if state is None or state.name != name:
+            raise ValueError("missing stock navigation state")
+        boxes = state.dry_collision_boxes
+        if boxes is None and not explicit_dry:
+            boxes = state.collision_boxes
+        if (boxes != shape or state.is_air != (name=="minecraft:air")
+                or floor and (not state.unit_cube or state.unsafe_support
+                              or state.unresolved_overhang or state.friction!=.6)):
+            raise ValueError("stock navigation shape changed")
+        return pair[1]
+
+    air = exact("air",())
+    floors = frozenset(exact(name,_UNIT,floor=True)
+                       for name in ("stone","cobblestone","dirt","grass_block"))
+    short_grass = exact("short_grass",(),explicit_dry=True)
+    return _DryStates(air,floors,frozenset((air,short_grass)))
+
+
+def fit(roles: TerrainRoles, rows: Rows, *, dry_body: frozenset[Cell] | None = None) -> TerrainFit:
+    """Check the complete dry footprint; no missing data, cache, or fallback.
+
+    A caller may restrict the known empty decoration to part of the body
+    (for example, the lower part of a drop). Shape is not a support grant.
+    """
+    try:
+        states = _dry_states()
+    except ValueError:
+        return TerrainFit.UNKNOWN
+    blocked = unknown = False
+    for pos in roles.owners:
+        row = rows.get(pos)
+        if (row is None or type(row[0]) is not int or
+                row[1] is not None and (type(row[1]) is not int or row[1]!=states.air)):
+            unknown = True
+            continue
+        primary = row[0]
+        if pos in roles.support:
+            if primary == states.air:
+                blocked = True
+            elif primary not in states.floor:
+                unknown = True
+        elif pos in roles.body:
+            if primary in states.floor:
+                blocked = True
+            elif not (primary == states.air or primary in states.empty_body
+                      and (dry_body is None or pos in dry_body)):
+                unknown = True
+        elif primary not in states.floor and primary not in states.empty_body:
+            unknown = True
+    return TerrainFit.UNKNOWN if unknown else TerrainFit.BLOCKED if blocked else TerrainFit.CLEAR
+
+
+def drop_phases(lip: Cell, landing: Cell, lower_target: Cell) -> tuple[TerrainRoles, ...]:
+    """Sweeps for upper stance, lower span, transit, and pre-contact coast."""
+    dx, dy, dz = (b-a for a,b in zip(lip,landing,strict=True))
+    if (dy != -1 or abs(dx)+abs(dz) != 1 or
+            lower_target not in tuple((lip[0]+n*dx,landing[1],lip[2]+n*dz) for n in (2,3))):
+        raise ValueError("expected a cardinal one-block drop with a short lower runway")
+    upper_landing = landing[0],lip[1],landing[2]
+    upper_target = lower_target[0],lip[1],lower_target[2]
+    top = standing_box(lip,lip)
+    bottom = standing_box(landing,lower_target)
+    upper = standing_box(lip,upper_landing)
+    fall = standing_box(landing,landing)
+    coast = standing_box(lip,upper_target)
+    return (top,bottom,TerrainRoles(upper.owners|fall.owners,frozenset(),upper.body|fall.body),
+            TerrainRoles(coast.owners,frozenset(),coast.body))
