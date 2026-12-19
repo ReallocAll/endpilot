@@ -29,6 +29,33 @@ class NavigationSectionsCore(TestCase):
             with self.assertRaises(UnusableSectionReply):
                 query.decode(p,p.encode(response))
 
+    def test_vertical_face_uses_the_same_signed_atomic_request(self):
+        p=Protocol(2225)
+        b=p.binding
+        for cells, center, offsets in (
+            (((63,63,615),(63,64,615),(64,63,615),(64,64,615)),
+             (3,3,38),((0,0,0),(0,1,0),(1,0,0),(1,1,0))),
+            (((-33,-1,-17),(-33,-1,-16),(-33,0,-17),(-33,0,-16)),
+             (-3,-1,-2),((0,0,0),(0,0,1),(0,1,0),(0,1,1))),
+        ):
+            with self.subTest(center=center):
+                query=SectionQuery(frozenset(cells))
+                request=query.packet(p)
+                self.assertEqual(query.center,center)
+                self.assertEqual(query.offsets,offsets)
+                parts=[b.SubChunkPacket.SubChunkPacketData(
+                    sub_chunk_pos_offset=offset, result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR)
+                    for offset in request.sub_chunk_pos_offsets]
+                reply=b.SubChunkPacket(center_pos=request.center_pos, sub_chunk_data=list(reversed(parts)))
+                self.assertEqual(set(query.decode(p,p.encode(reply))),set(cells))
+                reply.sub_chunk_data=parts[:-1]
+                with self.assertRaises(UnusableSectionReply):
+                    query.decode(p,p.encode(reply))
+                with self.assertRaises(ValueError):  # Diagonal only.
+                    SectionQuery(frozenset((cells[0],cells[-1])))
+        with self.assertRaises(ValueError):  # Even only four sections cannot span three axes.
+            SectionQuery(frozenset(((0,63,0),(16,63,0),(16,64,0),(16,64,16))))
+
     def test_actor_tail_does_not_supply_a_navigation_row(self):
         from bedrock_protocol import nbt
 

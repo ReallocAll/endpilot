@@ -59,13 +59,12 @@ def section_group(owners: frozenset[Cell]) -> tuple[Cell, ...] | None:
     keys = tuple(sorted({signed_section(p) for p in owners}))
     if not 1 <= len(keys) <= 4 or any(not -4 <= key[1] < 20 for key in keys):
         return None
-    x, y, z = zip(*keys, strict=True)
-    dx, dy, dz = max(x)-min(x), max(y)-min(y), max(z)-min(z)
-    if dy == 0 and max(dx,dz) <= 1 and (len(keys) != 2 or dx+dz == 1):
-        return keys
-    if len(keys) == 2 and dy == 1 and dx == dz == 0:
-        return keys
-    return None
+    spans = tuple(max(axis) - min(axis) for axis in zip(*keys, strict=True))
+    axes = sum(spans)
+    # One adjacent face in any plane, never a volume or a disconnected pair.
+    if max(spans) > 1 or axes > 2 or (len(keys) == 2 and axes != 1):
+        return None
+    return keys
 
 
 @dataclass(frozen=True, slots=True)
