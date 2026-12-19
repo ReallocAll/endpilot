@@ -88,15 +88,16 @@ def _section_queries(owners, start, end):
         keys={signed_section(p) for p in owners}
         axes=tuple(zip(*keys,strict=True))
         spans=tuple(max(a)-min(a) for a in axes)
-        # Only one dense strip of three horizontal sections may need two reads.
-        if (max(spans)!=2 or spans[1]==2 or spans.count(2)!=1
+        # Split a dense three- or four-slice horizontal strip into two reads.
+        span=max(spans)
+        if (span not in (2,3) or spans[1]>1 or sum(d>1 for d in spans)!=1
                 or len(keys)!=prod(d+1 for d in spans)):
             raise
-        axis=spans.index(2)
+        axis=spans.index(span)
         far=(max if end[axis]>start[axis] else min)(axes[axis])
         head,tail=set(),set()
         for pos in owners:
-            (tail if signed_section(pos)[axis]==far else head).add(pos)
+            (tail if abs(signed_section(pos)[axis]-far)<span-1 else head).add(pos)
         return SectionQuery(frozenset(head)),SectionQuery(frozenset(tail))
 
 

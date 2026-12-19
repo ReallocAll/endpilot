@@ -236,8 +236,11 @@ class NavigationPlanCore(TestCase):
         _,_,_,(head,tail)=_route_window(opening,XZGoal((36,6)))
         self.assertEqual((head.keys,tail.keys),(((0,4,0),(1,4,0)),((2,4,0),)))
         self.assertTrue(head.owners.isdisjoint(tail.owners))
+        _,_,_,(head,tail)=_route_window(opening,XZGoal((52,6)))
+        self.assertEqual((head.keys,tail.keys),(((0,4,0),(1,4,0)),((2,4,0),(3,4,0))))
+        self.assertTrue(head.owners.isdisjoint(tail.owners))
         with self.assertRaisesRegex(ValueError,"invalid original terrain scope"):
-            _route_window(opening,XZGoal((52,6)))
+            _route_window(opening,XZGoal((68,6)))
         with self.assertRaisesRegex(ValueError,"outside_terrain_window"):
             _route_window(opening,XZGoal((5,6)))
 
