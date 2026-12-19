@@ -19,6 +19,7 @@ _AIR_DRAG = .91
 _BODY_HALF_WIDTH = .30
 _GOAL_RADIUS = .12
 _OPENING_NEUTRALS = 4
+_MAX_PROGRAM_FRAMES = 160
 
 
 class NoDryMotion(ValueError):
@@ -34,6 +35,8 @@ class DryFrame:
 
     def packet(self, protocol, tick: int):
         """Encode a caller-supplied session tick; not an ownership grant."""
+        if protocol.number!=2225 or type(tick) is not int or not 0<tick<2**64:
+            raise ValueError("unsupported movement encoding or tick")
         b = protocol.binding
         pitch, yaw = self.look
         p, y = radians(pitch), radians(yaw)
@@ -199,12 +202,12 @@ def _drop_frames(route: DryRoute, origin: XZ):
 def compile_dry_motion(route: DryRoute, ready: XYZ, look: tuple[float, float], *,
                        max_frames: int) -> tuple[DryFrame, ...]:
     """Model one action from original centered READY; not a continuing session pose."""
-    if len(route.cells)<2 or type(max_frames) is not int or max_frames<=_OPENING_NEUTRALS:
+    if len(route.cells)<2 or type(max_frames) is not int or not _OPENING_NEUTRALS<max_frames<=_MAX_PROGRAM_FRAMES:
         raise NoDryMotion("no movement or frame budget")
     x,y,z=route.cells[0]
     origin=x+.5,z+.5
     if (not all(map(isfinite,(*ready,*look))) or ready[::2]!=origin
-            or abs(ready[1]-1.62-y)>2**-14 or look[0]!=0.):
+            or abs(ready[1]-1.62-y)>2**-14 or look[0]!=0. or look[1] not in (0.,90.,-90.,180.,-180.)):
         raise NoDryMotion("not a dry centered original opening")
     if any(abs(a[0]-b[0])+abs(a[2]-b[2])!=1 or b[1]-a[1] not in (0,-1)
            for a,b in zip(route.cells,route.cells[1:])):

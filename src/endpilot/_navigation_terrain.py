@@ -106,6 +106,9 @@ def fit(roles: TerrainRoles, rows: Rows, *, dry_body: frozenset[Cell] | None = N
     A caller may restrict the known empty decoration to part of the body
     (for example, the lower part of a drop). Shape is not a support grant.
     """
+    if (not roles.owners or not roles.support<=roles.owners or not roles.body<=roles.owners
+            or roles.support & roles.body):
+        return TerrainFit.UNKNOWN
     try:
         states = _dry_states()
     except ValueError:
@@ -113,7 +116,7 @@ def fit(roles: TerrainRoles, rows: Rows, *, dry_body: frozenset[Cell] | None = N
     blocked = unknown = False
     for pos in roles.owners:
         row = rows.get(pos)
-        if (row is None or type(row[0]) is not int or
+        if (type(row) is not tuple or len(row)!=2 or type(row[0]) is not int or
                 row[1] is not None and (type(row[1]) is not int or row[1]!=states.air)):
             unknown = True
             continue

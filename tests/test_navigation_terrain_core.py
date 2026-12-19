@@ -1,7 +1,7 @@
 """Pure terrain checks for the new navigation core; no client or fixture state."""
 from unittest import TestCase
 
-from endpilot._navigation_terrain import TerrainFit, drop_phases, fit, section_group, standing_box
+from endpilot._navigation_terrain import TerrainFit, TerrainRoles, drop_phases, fit, section_group, standing_box
 
 
 class NavigationTerrainCore(TestCase):
@@ -23,6 +23,8 @@ class NavigationTerrainCore(TestCase):
         self.assertIs(fit(roles,rows|{(0,84,0):(air,None)}),TerrainFit.BLOCKED)
         self.assertIs(fit(roles,rows|{(0,84,0):(short,None)}),TerrainFit.UNKNOWN)
         self.assertIs(fit(roles,{p:v for p,v in rows.items() if p!=foot}),TerrainFit.UNKNOWN)
+        self.assertIs(fit(roles,rows|{foot:(short,)}),TerrainFit.UNKNOWN)
+        self.assertIs(fit(TerrainRoles(frozenset(),roles.support,roles.body),rows),TerrainFit.UNKNOWN)
 
     def test_drop_checks_upper_coast_and_actual_lower_body_separately(self):
         top,bottom,transit,coast=drop_phases((1,85,0),(1,84,1),(1,84,2))

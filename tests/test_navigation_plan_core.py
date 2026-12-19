@@ -26,6 +26,10 @@ class NavigationPlanCore(TestCase):
         self.assertEqual((frames[-1].effort,frames[-1].delta),(0.,(0.,0.,0.)))
         with self.assertRaisesRegex(NoDryMotion,"input_budget"):
             compile_dry_motion(route,(5.5,71.62001037597656,6.5),(0.,0.),max_frames=7)
+        with self.assertRaisesRegex(NoDryMotion,"opening"):
+            compile_dry_motion(route,(5.5,71.62001037597656,6.5),(0.,17.),max_frames=76)
+        with self.assertRaisesRegex(NoDryMotion,"frame budget"):
+            compile_dry_motion(route,(5.5,71.62001037597656,6.5),(0.,0.),max_frames=1000)
 
     def test_unknown_support_is_not_used_to_drop(self):
         start=(0,85,0)
