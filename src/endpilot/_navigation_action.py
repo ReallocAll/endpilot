@@ -6,7 +6,7 @@ from math import isfinite
 from ._navigation_motion import NoDryMotion, compile_dry_motion, opening_reverse
 from ._navigation_plan import NoDryRoute, plan_dry_route
 from ._navigation_sections import SectionQuery
-from ._navigation_terrain import standing_box
+from ._navigation_terrain import signed_section, standing_box
 from .client_clock import TICK_PERIOD_NS
 from .navigation import FootGoal, NavigationResult, XZGoal
 
@@ -24,11 +24,21 @@ def _route_window(opening, goal):
         raise ValueError("outside_terrain_window")
     end = gx, start[1], gz
     roles = standing_box(start, end)
-    # The same observation covers a potential one-block-lower goal. Planning
-    # still has to prove each traversed floor and swept body from those rows.
-    lower_floor = frozenset((a, b - 1, c) for a, b, c in roles.owners if b == start[1] - 1)
     bounds = min(start[0], gx), min(start[2], gz), max(start[0], gx), max(start[2], gz)
-    return start, (gx, gz), bounds, SectionQuery(roles.owners | lower_floor)
+    goal_y=goal.position[1] if type(goal) is FootGoal else None
+    raise_known=goal_y == start[1]+1
+    # Exact higher goals need no lower floor. For an XZ goal use additional
+    # head rows only from sections already required by the current/drop lane.
+    lower_floor=frozenset() if raise_known else frozenset(
+        (a,b-1,c) for a,b,c in roles.owners if b == start[1]-1)
+    query=SectionQuery(roles.owners|lower_floor)
+    if start[1]<317 and (goal_y is None or raise_known):
+        keys=query.keys
+        head=frozenset((a,b+1,c) for a,b,c in roles.owners
+                      if b==start[1]+2 and (raise_known or signed_section((a,b+1,c)) in keys))
+        if head:
+            query=SectionQuery(query.owners|head)
+    return start, (gx, gz), bounds, query
 
 
 class OwnedNavigation:
@@ -72,7 +82,8 @@ class OwnedNavigation:
             reverse = opening_reverse(opening.look)
         except ValueError as error:
             return NavigationResult("unknown", 0, reason=str(error))
-        if type(goal) is FootGoal and goal.position[1] not in (start[1], start[1] - 1):
+        goal_y=goal.position[1] if type(goal) is FootGoal else None
+        if goal_y is not None and goal_y not in (start[1]-1,start[1],start[1]+1):
             return NavigationResult("unknown", 0, reason="unsupported_goal_height")
         submitted = 0
         authority_revision = self.player_state.flight_authorization_revision
@@ -87,7 +98,7 @@ class OwnedNavigation:
                 if observed is None:
                     return NavigationResult("unknown", 0, reason="terrain_cut_unavailable")
                 rows, proof = observed
-                route = plan_dry_route(rows, start, target, bounds, excluded_heading=reverse)
+                route = plan_dry_route(rows, start, target, bounds, excluded_heading=reverse, goal_y=goal_y)
                 if type(goal) is FootGoal and route.cells[-1] != goal.position:
                     return NavigationResult("unknown", 0, reason="exact_goal_unproved")
                 frames = compile_dry_motion(route, opening.ready, opening.look, max_frames=ticks)

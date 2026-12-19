@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from heapq import heappop, heappush
 from itertools import count
 
-from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, _dry_states, drop_phases, fit, standing_box
+from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, _dry_states, drop_phases, fit, rise_envelope, standing_box
 
 type GroundBounds = tuple[int, int, int, int]
 type HorizontalGoal = tuple[int, int]
@@ -68,12 +68,13 @@ class _Search:
         self.unknown |= state is TerrainFit.UNKNOWN
         return state is TerrainFit.CLEAR
 
-    def flat(self, start: Cell, end: Cell, *, excluded_heading: Cell | None=None) -> tuple[Cell, ...]:
+    def ground(self, start: Cell, end: Cell, *, excluded_heading: Cell | None=None) -> tuple[Cell, ...]:
         if not self.admit(standing_box(start,start)):
             return ()
         # Retain the direction per search state. Among paths of equal
         # length prefer fewer turns instead of whichever equal-cost parent
         # reached the cell first.
+        rising = end[1] == start[1]+1
         serial = count()
         initial = start, None
         queue = [(_distance(start,end),0,0,next(serial),initial)]
@@ -93,18 +94,30 @@ class _Search:
                 return tuple(path)
             for dx,dz in _DIRECTIONS:
                 x,y,z = cell
-                nxt = x+dx,y,z+dz
                 step_heading = dx,0,dz
-                if (not self.inside(nxt) or state==initial and excluded_heading==step_heading):
+                if (state==initial and excluded_heading==step_heading
+                        or rising and heading==(-dx,0,-dz)):
                     continue
-                next_state = nxt,step_heading
-                next_turns = turns + int(heading is not None and heading!=step_heading)
-                next_cost = steps+1,next_turns
-                if ((next_state not in costs or next_cost<costs[next_state])
-                        and self.admit(standing_box(cell,nxt))):
-                    costs[next_state]=next_cost
-                    previous[next_state]=state
-                    heappush(queue,(steps+1+_distance(nxt,end),next_turns,steps+1,next(serial),next_state))
+                # A jump is available once, only after a same-heading lower
+                # edge. The settled upper route can then turn as usual.
+                can_rise = rising and y==start[1] and heading==step_heading
+                for height in ((y,y+1) if can_rise else (y,)):
+                    nxt = x+dx,height,z+dz
+                    if not self.inside(nxt):
+                        continue
+                    next_state = nxt,step_heading
+                    next_turns = turns + int(heading is not None and heading!=step_heading)
+                    next_cost = steps+1,next_turns
+                    if next_state in costs and costs[next_state]<=next_cost:
+                        continue
+                    if height==y:
+                        usable=self.admit(standing_box(cell,nxt))
+                    else:
+                        usable=self.admit(rise_envelope(cell,nxt),dry_body=frozenset((cell,nxt)))
+                    if usable:
+                        costs[next_state]=next_cost
+                        previous[next_state]=state
+                        heappush(queue,(steps+1+_distance(nxt,end),next_turns,steps+1,next(serial),next_state))
         return ()
 
     def lower(self, start: Cell, goal: Cell, *, excluded_heading: Cell | None=None) -> tuple[Cell, ...]:
@@ -128,15 +141,16 @@ class _Search:
                 self.admit(coast,dry_body=frozenset()),
             )):
                 continue
-            upper=self.flat(start,lip,excluded_heading=excluded_heading)
+            upper=self.ground(start,lip,excluded_heading=excluded_heading)
             if upper:
                 return upper+tuple((lip[0]+i*dx,goal[1],lip[2]+i*dz) for i in range(1,n+1))
         return ()
 
 
 def plan_dry_route(rows: Rows, start: Cell, goal: HorizontalGoal, bounds: GroundBounds, *,
-                   max_work: int=2048, excluded_heading: Cell | None=None) -> DryRoute:
-    """Choose the given column on the current plane or one proved level below."""
+                   max_work: int=2048, excluded_heading: Cell | None=None,
+                   goal_y: int | None=None) -> DryRoute:
+    """Choose the exact height or a proved stance at this X/Z within one level."""
     if type(max_work) is not int or not 1<=max_work<=2048:
         raise ValueError("invalid dry route work limit")
     try:
@@ -151,10 +165,15 @@ def plan_dry_route(rows: Rows, start: Cell, goal: HorizontalGoal, bounds: Ground
     # A lower stance is eligible only below known dry air under the same
     # horizontal target, not when upper support is simply missing.
     under=x,end[1]-1,z
-    if end[1]>-63 and rows.get(under) in ((air,None),(air,air)):
+    above=x,end[1]+1,z
+    path=()
+    if goal_y in (None,under[1]) and end[1]>-63 and rows.get(under) in ((air,None),(air,air)):
         path=search.lower(start,under,excluded_heading=excluded_heading)
-    else:
-        path=search.flat(start,end,excluded_heading=excluded_heading)
+    elif goal_y in (None,end[1]):
+        path=search.ground(start,end,excluded_heading=excluded_heading)
+    if (not path and goal_y in (None,above[1]) and end[1]<317
+            and search.admit(standing_box(above,above))):
+        path=search.ground(start,above,excluded_heading=excluded_heading)
     if not path:
         raise NoDryRoute("geometry_unproven" if search.unknown else "ordinary_plan_unavailable")
     return DryRoute(path)

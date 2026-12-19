@@ -1,9 +1,12 @@
 """Pure route behavior for a continuous private navigation action."""
+from types import SimpleNamespace
 from unittest import TestCase
 
+from endpilot._navigation_action import _route_window
 from endpilot._navigation_motion import NoDryMotion, compile_dry_motion, opening_reverse
 from endpilot._navigation_plan import NoDryRoute, plan_dry_route
 from endpilot._navigation_terrain import standing_box
+from endpilot.navigation import FootGoal, XZGoal
 
 _AIR=3690217760
 
@@ -47,3 +50,29 @@ class NavigationPlanCore(TestCase):
         route=plan_dry_route(rows,start,end[::2],(4,4,5,6),excluded_heading=opening_reverse(look))
         self.assertEqual((route.cells[1],route.cells[-1]),((4,70,6),end))
         self.assertTrue(compile_dry_motion(route,(5.5,71.62001037597656,6.5),look,max_frames=40))
+
+    def test_one_rise_requires_lower_runup_and_upper_headroom_and_can_turn(self):
+        start,lip,landing,end=(5,70,6),(5,70,7),(5,71,8),(6,71,8)
+        bounds=(5,6,6,8)
+        owners=standing_box(start,(6,70,8)).owners|standing_box((5,71,6),end).owners
+        floors={(x,y-1,z) for x,y,z in (start,lip,landing,end)}
+        rows={p:(3727763636 if p in floors else _AIR,None) for p in owners}
+        route=plan_dry_route(rows,start,end[::2],bounds)
+        self.assertEqual(route.cells,(start,lip,landing,end))
+        self.assertEqual(plan_dry_route(rows,start,end[::2],bounds,goal_y=71),route)
+        with self.assertRaises(NoDryRoute):
+            plan_dry_route(rows,lip,end[::2],(5,7,6,8),goal_y=71)
+        roof=(5,73,7)  # Clear at walking height, blocked at jump peak.
+        with self.assertRaises(NoDryRoute):
+            plan_dry_route(rows|{roof:(3727763636,None)},start,end[::2],bounds,goal_y=71)
+        with self.assertRaisesRegex(NoDryRoute,"geometry_unproven"):
+            plan_dry_route({p:r for p,r in rows.items() if p!=roof},start,end[::2],bounds,goal_y=71)
+
+    def test_xz_extra_head_rows_do_not_expand_request_but_exact_rise_can(self):
+        opening=SimpleNamespace(ready=(5.5,62.62001037597656,6.5))
+        _,_,_,level=_route_window(opening,XZGoal((5,8)))
+        _,_,_,rise=_route_window(opening,FootGoal((5,62,8)))
+        self.assertEqual(level.keys,((0,3,0),))
+        self.assertNotIn((5,64,7),level.owners)
+        self.assertEqual(rise.keys,((0,3,0),(0,4,0)))
+        self.assertIn((5,64,7),rise.owners)

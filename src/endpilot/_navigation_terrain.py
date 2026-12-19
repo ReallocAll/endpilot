@@ -151,6 +151,19 @@ def fit(roles: TerrainRoles, rows: Rows, *, dry_body: frozenset[Cell] | None = N
     return TerrainFit.UNKNOWN if unknown else TerrainFit.BLOCKED if blocked else TerrainFit.CLEAR
 
 
+def rise_envelope(lip: Cell, landing: Cell) -> TerrainRoles:
+    """Dry geometry for a cardinal +1, not a model of the jump."""
+    x,y,z=lip
+    a,b,c=landing
+    if b != y+1 or abs(a-x)+abs(c-z) != 1:
+        raise ValueError("expected a cardinal one-block rise")
+    lower=standing_box(lip,lip)
+    upper=standing_box((x,b,z),landing)
+    # Peak feet rise over 1.25 blocks; the 1.8-block body needs y+3.
+    body=lower.body|upper.body|{(x,y+3,z),(a,y+3,c)}
+    return TerrainRoles(lower.owners|upper.owners,lower.support|{(a,y,c)},body)
+
+
 def drop_phases(lip: Cell, landing: Cell, lower_target: Cell) -> tuple[TerrainRoles, ...]:
     """Sweeps for upper stance, lower span, transit, and pre-contact coast."""
     dx, dy, dz = (b-a for a,b in zip(lip,landing,strict=True))
