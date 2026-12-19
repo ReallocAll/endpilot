@@ -6,7 +6,9 @@ from dataclasses import dataclass
 from heapq import heappop, heappush
 from itertools import count
 
-from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, _dry_states, drop_phases, fit, rise_envelope, standing_box
+from ._navigation_terrain import (
+    Cell, Rows, TerrainFit, TerrainRoles, _dry_states, drop_phases, fit, fit_level, rise_envelope, standing_box,
+)
 
 type GroundBounds = tuple[int, int, int, int]
 type HorizontalGoal = tuple[int, int]
@@ -51,11 +53,12 @@ def _distance(a: Cell, b: Cell) -> int:
 
 
 class _Search:
-    def __init__(self, rows: Rows, bounds: GroundBounds, budget: int):
+    def __init__(self, rows: Rows, bounds: GroundBounds, budget: int, *, stance_fit=fit):
         self.rows = rows
         self.bounds = bounds
         self.budget = budget
         self.unknown = False
+        self.stance_fit = stance_fit
 
     def spend(self) -> None:
         if not self.budget:
@@ -68,7 +71,12 @@ class _Search:
         return xmin<=x<=xmax and zmin<=z<=zmax
 
     def admit(self, roles: TerrainRoles, *, dry_body=None) -> bool:
-        state = fit(roles,self.rows,dry_body=dry_body)
+        return self.clear(fit(roles,self.rows,dry_body=dry_body))
+
+    def stand(self, start: Cell, end: Cell) -> bool:
+        return self.clear(self.stance_fit(standing_box(start,end),self.rows))
+
+    def clear(self, state: TerrainFit) -> bool:
         self.unknown |= state is TerrainFit.UNKNOWN
         return state is TerrainFit.CLEAR
 
@@ -83,7 +91,7 @@ class _Search:
 
     def traverse(self, start: Cell, ends: frozenset[Cell], *,
                  excluded_heading: Cell | None, vertical: bool, height_goal: int | None=None) -> Iterator[DryRoute]:
-        if not ends or not self.admit(standing_box(start,start)):
+        if not ends or not self.stand(start,start):
             return
         xs,_,zs=zip(*ends,strict=True)
         x0,x1,z0,z1=min(xs),max(xs),min(zs),max(zs)
@@ -137,7 +145,7 @@ class _Search:
             level=x+dx,y,z+dz
             if not self.inside(level):
                 continue
-            if self.admit(standing_box(cell,level)):
+            if self.stand(cell,level):
                 yield direction,(level,)
                 # The foot cell is empty and the cell below is solid. A rise
                 # needs the first as support; a drop needs the second clear.
@@ -214,7 +222,7 @@ def plan_dry_route(rows: Rows, start: Cell, goal: HorizontalGoal, bounds: Ground
 def plan_dry_region(rows: Rows, start: Cell, targets: frozenset[Cell], bounds: GroundBounds, *,
                     excluded_heading: Cell | None=None) -> DryRoute:
     """One same-plane search to any admissible interior target."""
-    search=_Search(rows,bounds,2048)
+    search=_Search(rows,bounds,2048,stance_fit=fit_level)
     route=next(search.traverse(start,targets,excluded_heading=excluded_heading,vertical=False),None)
     if route is not None:
         return route

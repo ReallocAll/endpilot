@@ -280,3 +280,19 @@ class NavigationPlanCore(TestCase):
             _route_window(SimpleNamespace(ready=(.5,opening.ready[1],2.5)),goal)
         with self.assertRaisesRegex(ValueError,"invalid standing-height box"):
             _route_window(opening,NearXZGoal((10**100,0),1e99))
+
+    def test_only_fresh_near_search_uses_the_exact_dry_top_at_integer_height(self):
+        opening=SimpleNamespace(ready=(.5,84.62001037597656,.5))
+        start, targets, bounds, (query,)=_route_window(opening,NearXZGoal((0,2),.20))
+        full, top, bottom, wet=3727763636,2459293329,4063546444,1211861802
+        rows={p:(full if p[1]==82 else _AIR,None) for p in query.owners}
+        floor=(0,82,1)
+        dry=rows|{floor:(top,None)}
+        route=plan_dry_region(dry,start,targets,bounds)
+        self.assertEqual(route.cells,(start,(0,83,1),(0,83,2)))
+        for flat_only in (False,True):
+            with self.assertRaises(NoDryRoute):
+                plan_dry_route(dry,start,(0,2),bounds,goal_y=83,flat_only=flat_only)
+        for bad in ((bottom,None),(top,wet),(0,None),(854981140,None)):
+            with self.subTest(floor=bad),self.assertRaises(NoDryRoute):
+                plan_dry_region(rows|{floor:bad},start,targets,bounds)

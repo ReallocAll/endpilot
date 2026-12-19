@@ -98,6 +98,18 @@ def _full_dry_floor(state, boxes) -> bool:
     return state.unit_cube and boxes == _UNIT and not state.unsafe_support and state.friction == .6
 
 
+@cache
+def _level_top_slab() -> int | None:
+    pair = _lookup_state_ids("minecraft:dark_oak_slab", {"minecraft:vertical_half": "top"})
+    return 2459293329 if pair == (2605, 2459293329) else None
+
+
+def _level_floor(primary, state, boxes) -> bool:
+    # This exact dry top half was observed supporting level Bedrock movement.
+    return (primary == _level_top_slab() and state.name == "minecraft:dark_oak_slab"
+            and boxes == ((0., .5, 0., 1., 1., 1.),) and not state.unsafe_support and state.friction == .6)
+
+
 def _contained(boxes) -> bool:
     # A box wholly inside a halo cell cannot enter a different owner's cell.
     # Unknown shapes and shapes extending out of their cell are not evidence.
@@ -110,6 +122,15 @@ def fit(roles: TerrainRoles, rows: Rows, *, dry_body: frozenset[Cell] | None = N
     A caller may restrict the known empty decoration to part of the body
     (for example, the lower part of a drop). Shape is not a support grant.
     """
+    return _fit(roles, rows, dry_body=dry_body)
+
+
+def fit_level(roles: TerrainRoles, rows: Rows) -> TerrainFit:
+    """Check a fresh planar stance or sweep at one integer feet height."""
+    return _fit(roles, rows, dry_body=None, extra_floor=_level_floor)
+
+
+def _fit(roles, rows, *, dry_body, extra_floor=None):
     if (not roles.owners or not roles.support<=roles.owners or not roles.body<=roles.owners
             or roles.support & roles.body):
         return TerrainFit.UNKNOWN
@@ -136,7 +157,8 @@ def fit(roles: TerrainRoles, rows: Rows, *, dry_body: frozenset[Cell] | None = N
         if pos in roles.support:
             if primary == states.air:
                 blocked = True
-            elif not _full_dry_floor(state, boxes):
+            elif (not _full_dry_floor(state, boxes)
+                  and (extra_floor is None or not extra_floor(primary, state, boxes))):
                 unknown = True
         elif pos in roles.body:
             # Collision-free dry ground cover is not a floor or generic air.
