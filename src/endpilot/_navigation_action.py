@@ -19,9 +19,10 @@ def _route_window(opening, goal):
     if abs(eye - 1.62 - start[1]) > 2**-14:
         raise ValueError("original_stance_unavailable")
     gx, gz = goal.position[::2] if type(goal) is FootGoal else goal.position
-    dx, dz = abs(gx - start[0]), abs(gz - start[2])
-    if not 0 < dx + dz <= 12:
+    if (gx,gz) == start[::2]:
         raise ValueError("outside_terrain_window")
+    # Section shape and owner count bound the window; the planner and input
+    # compiler independently bound actual route work and frame count.
     end = gx, start[1], gz
     roles = standing_box(start, end)
     bounds = min(start[0], gx), min(start[2], gz), max(start[0], gx), max(start[2], gz)

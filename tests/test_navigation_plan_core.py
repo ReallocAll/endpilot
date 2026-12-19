@@ -84,3 +84,19 @@ class NavigationPlanCore(TestCase):
         self.assertNotIn((5,64,7),level.owners)
         self.assertEqual(rise.keys,((0,3,0),(0,4,0)))
         self.assertIn((5,64,7),rise.owners)
+
+    def test_range_follows_request_scope_and_frame_budget_not_manhattan_limit(self):
+        ready=(5.5,71.62001037597656,6.5)
+        opening=SimpleNamespace(ready=ready)
+        start,target,bounds,query=_route_window(opening,XZGoal((20,6)))
+        self.assertEqual(query.keys,((0,4,0),(1,4,0)))
+        rows={p:(3727763636 if p[1]==69 else _AIR,None) for p in query.owners}
+        route=plan_dry_route(rows,start,target,bounds)
+        self.assertEqual((route.cells[0],route.cells[-1],len(route.cells)),((5,70,6),(20,70,6),16))
+        self.assertTrue(compile_dry_motion(route,ready,(0.,-90.),max_frames=160))
+        with self.assertRaisesRegex(NoDryMotion,"input_budget"):
+            compile_dry_motion(route,ready,(0.,-90.),max_frames=25)
+        with self.assertRaisesRegex(ValueError,"invalid original terrain scope"):
+            _route_window(opening,XZGoal((36,6)))
+        with self.assertRaisesRegex(ValueError,"outside_terrain_window"):
+            _route_window(opening,XZGoal((5,6)))
