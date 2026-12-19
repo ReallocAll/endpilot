@@ -6,6 +6,7 @@ from bedrock_protocol import DecodeError
 
 from ._navigation_opening import OriginalOpening
 from ._navigation_sections import SectionQuery, UnusableSectionReply
+from ._navigation_terrain import dry_sand, sand_foundations, sand_shadow
 
 _MIN_Y, _MAX_Y = -4, 20
 
@@ -15,12 +16,18 @@ def _xyz(pos):
 
 
 class TerrainCut:
-    def __init__(self, source, queries, wire):
+    def __init__(self, source, queries, wire, sand_start):
         self._source = source
         self.queries = queries
         self.keys = frozenset(key for query in queries for key in query.keys)
         self.owners = frozenset(pos for query in queries for pos in query.owners)
         self._wire = wire
+        self._sand_start = sand_start
+        # Observe prospective dependencies from request entry; edits here
+        # only poison that proof, not the normal owner cut.
+        self._sand_shadow = sand_shadow(self.owners, self.keys, sand_start[1]) if sand_start is not None else frozenset()
+        self._sand_dirty = set()
+        self.sand_floors = None
         self.ready = asyncio.Event()
         self.rows_and_proof = None
         self.reason: str | None = None
@@ -52,6 +59,28 @@ class TerrainCut:
         await self._source._packets.send(request, _navigation_wire=self._wire)
         await self.ready.wait()
         return self.take(self._wire.terrain_current)
+
+    def _changed_owner(self, pos):
+        if pos in self.owners:
+            self._invalidate("terrain_cell_changed")
+        elif pos in self._sand_shadow:
+            self._sand_dirty.add(pos)
+
+    def _sand_extra(self, rows):
+        x,y,z=self._sand_start
+        return self._sand_shadow if dry_sand(rows.get((x,y-1,z))) else frozenset()
+
+    def _seal_sand(self, rows, base):
+        x,y,z=self._sand_start
+        sandy = dry_sand(rows.get((x,y-1,z)))
+        if sandy:
+            floors, deps = sand_foundations(rows, base, self._sand_dirty, y)
+            if (x,y-1,z) in floors:
+                self.sand_floors = floors
+                self.owners |= deps
+        self._sand_shadow = frozenset()
+        self._sand_dirty.clear()
+        return {pos:row for pos,row in rows.items() if pos in base} if sandy else rows
 
     def _invalidate(self, reason: str):
         if self.reason is None:
@@ -99,7 +128,7 @@ class LiveTerrain:
             self._changed.clear()
             await self._changed.wait()
 
-    def begin(self, queries: tuple[SectionQuery, ...], opening: OriginalOpening, wire) -> TerrainCut:
+    def begin(self, queries: tuple[SectionQuery, ...], opening: OriginalOpening, wire, *, sand_start=None) -> TerrainCut:
         self._bind(opening)
         keys = [key for query in queries for key in query.keys]
         p = self._packets.protocol
@@ -110,7 +139,7 @@ class LiveTerrain:
                 or wire.task is not asyncio.current_task() or wire.reader is not self._packets._reader_task
                 or tuple(p.encode(query.packet(p)) for query in queries) != wire._requests):
             raise ValueError("terrain_scope_unavailable")
-        self._pending = TerrainCut(self, queries, wire)
+        self._pending = TerrainCut(self, queries, wire, sand_start if len(queries)==1 else None)
         return self._pending
 
     def _bind(self, opening: OriginalOpening):
@@ -196,10 +225,12 @@ class LiveTerrain:
                 self._observe_reply(cut, packet, raw)
             elif kind == b.UpdateSubChunkBlocksPacket.ID:
                 layers = (packet.blocks_changed.standards, packet.blocks_changed.extras)
-                if any(_xyz(change.pos) in cut.owners for layer in layers for change in layer):
-                    cut._invalidate("terrain_cell_changed")
-            elif _xyz(packet.pos) in cut.owners:
-                cut._invalidate("terrain_cell_changed")
+                for change in (change for layer in layers for change in layer):
+                    cut._changed_owner(_xyz(change.pos))
+                    if cut.reason is not None:
+                        break
+            else:
+                cut._changed_owner(_xyz(packet.pos))
         except (DecodeError, TypeError, ValueError):
             self.close("terrain_observation_invalid")
 
@@ -253,7 +284,10 @@ class LiveTerrain:
             cut._invalidate("terrain_receipt_replaced")
             return
         try:
-            rows = query.decode(self._packets.protocol, raw)
+            take_sand = index==0 and cut._sand_start is not None
+            rows = query.decode(self._packets.protocol, raw, extend=cut._sand_extra if take_sand else None)
+            if take_sand:
+                rows = cut._seal_sand(rows, query.owners)
         except UnusableSectionReply:
             cut._invalidate("terrain_reply_mismatch")
             return

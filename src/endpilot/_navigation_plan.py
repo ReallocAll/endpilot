@@ -53,12 +53,13 @@ def _distance(a: Cell, b: Cell) -> int:
 
 
 class _Search:
-    def __init__(self, rows: Rows, bounds: GroundBounds, budget: int, *, stance_fit=fit):
+    def __init__(self, rows: Rows, bounds: GroundBounds, budget: int, *, stance_fit=fit, sand_floors=None):
         self.rows = rows
         self.bounds = bounds
         self.budget = budget
         self.unknown = False
         self.stance_fit = stance_fit
+        self.sand_floors = sand_floors
 
     def spend(self) -> None:
         if not self.budget:
@@ -70,11 +71,13 @@ class _Search:
         x,_,z = cell
         return xmin<=x<=xmax and zmin<=z<=zmax
 
-    def admit(self, roles: TerrainRoles, *, dry_body=None) -> bool:
-        return self.clear(fit(roles,self.rows,dry_body=dry_body))
+    def admit(self, roles: TerrainRoles, *, dry_body=None, allow_sand=True) -> bool:
+        return self.clear(fit(roles,self.rows,dry_body=dry_body,
+                              sand_floors=self.sand_floors if allow_sand else None))
 
     def stand(self, start: Cell, end: Cell) -> bool:
-        return self.clear(self.stance_fit(standing_box(start,end),self.rows))
+        roles = standing_box(start,end)
+        return self.admit(roles) if self.sand_floors else self.clear(self.stance_fit(roles,self.rows))
 
     def clear(self, state: TerrainFit) -> bool:
         self.unknown |= state is TerrainFit.UNKNOWN
@@ -154,7 +157,7 @@ class _Search:
                 continue
             if y<317 and (height_goal is None or y<height_goal) and runup and heading==direction:
                 upper=x+dx,y+1,z+dz
-                if self.admit(rise_envelope(cell,upper),dry_body=frozenset((cell,upper))):
+                if self.admit(rise_envelope(cell,upper),dry_body=frozenset((cell,upper)),allow_sand=False):
                     yield direction,(upper,)
             if (y<=-63 or used_height and not runup
                     or height_goal is not None and (y<=height_goal or not runup or heading!=direction)):
@@ -190,7 +193,7 @@ def _one_xz_targets(rows, start, goal, goal_y, *, flat_only):
 
 def _dry_route_candidates(rows: Rows, start: Cell, goal: HorizontalGoal, bounds: GroundBounds, *,
                    max_work: int=2048, excluded_heading: Cell | None=None,
-                   goal_y: int | None=None, flat_only: bool=False) -> Iterator[DryRoute]:
+                   goal_y: int | None=None, flat_only: bool=False, sand_floors=None) -> Iterator[DryRoute]:
     """One bounded traversal over full dry stances, with exact endpoint semantics."""
     if type(max_work) is not int or not 1<=max_work<=2048:
         raise ValueError("invalid dry route work limit")
@@ -198,7 +201,7 @@ def _dry_route_candidates(rows: Rows, start: Cell, goal: HorizontalGoal, bounds:
         ends=_one_xz_targets(rows,start,goal,goal_y,flat_only=flat_only)
     except ValueError as error:
         raise NoDryRoute("stock_navigation_geometry_unavailable") from error
-    search=_Search(rows,bounds,max_work)
+    search=_Search(rows,bounds,max_work,sand_floors=sand_floors)
     if not search.inside(start) or not search.inside((goal[0],start[1],goal[1])):
         raise NoDryRoute("outside_terrain_window")
     ends=frozenset(p for p in ends if search.admit(standing_box(p,p)))

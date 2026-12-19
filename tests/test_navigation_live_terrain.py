@@ -6,7 +6,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 from uuid import UUID
 
-from endpilot import Bot, FootGoal, NavigationResult, NavigationSubmission
+from endpilot import Bot, FootGoal, NavigationResult, NavigationSubmission, XZGoal
 from endpilot._navigation_action import OwnedNavigation
 from endpilot._navigation_live_terrain import LiveTerrain
 from endpilot._navigation_opening import OriginalOpening
@@ -261,7 +261,14 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
         # One runtime palette bit per block; the only solid layer is Y69.
         slab = bytes((9, 1, 4, 3)) + bytes.fromhex("20002000") * 128
         slab += bytes.fromhex("04bffbddc00497ddf69c04")  # hashed air, then grass_block
-        update = p.encode(b.UpdateBlockPacket(pos=b.BlockPos(x=5, y=69, z=6)))
+        if fault in ("sand", "sand_early", "sand_late"):
+            # Y69..66 sand over Y65 sandstone, with Y65 outside the base query.
+            slab = bytes((9, 1, 4, 5)) + bytes.fromhex("58050000") * 256
+            slab += bytes.fromhex("06bffbddc004c6e59b840189a0f7bc0b")  # air, sand, sandstone
+        backing = b.BlockPos(x=5, y=65, z=6)
+        update = p.encode(b.UpdateBlockSyncedPacket(pos=backing, layer=1) if fault in (
+            "sand_early", "sand_late", "unrelated_shadow") else
+            b.UpdateBlockPacket(pos=b.BlockPos(x=5, y=69, z=6)))
         applied = asyncio.Event()
         packets.subscribe_raw(lambda raw: applied.set() if raw == update else None)
         auth = []
@@ -284,11 +291,12 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
                 if fault == "no_floor":
                     entry.result = b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR
                     entry.serialized_sub_chunk = None
-                link.incoming.put_nowait(write_batch([p.encode(b.SubChunkPacket(
-                    center_pos=q.center_pos, sub_chunk_data=[entry]))]))
+                reply = p.encode(b.SubChunkPacket(center_pos=q.center_pos, sub_chunk_data=[entry]))
+                prefix = [update] if fault in ("sand_early", "unrelated_shadow") else []
+                link.incoming.put_nowait(write_batch([*prefix,reply]))
             elif raw.packet_id == 144:
                 auth.append(q)
-                if fault == "before_direction" and q.client_tick == 4:
+                if fault in ("before_direction", "sand_late", "unrelated_shadow") and q.client_tick == 4:
                     link.incoming.put_nowait(write_batch([update]))
                     await applied.wait()
                 if q.client_tick == 5 and fault == "write_failed":
@@ -353,3 +361,28 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
                         if entered == 5:
                             self.assertTrue(auth[4].input_data)
         self.assertIsNone(NavigationResult("reached",0).submission)
+
+    async def test_real_reader_watches_only_proved_backing_for_fresh_xz(self):
+        traces = {}
+        for fault, expected in (
+            (None,"effect_unobserved"), ("unrelated_shadow","effect_unobserved"),
+            ("sand","effect_unobserved"), ("sand_early","geometry_unproven"),
+            ("sand_late","terrain_cell_changed"),
+        ):
+            with self.subTest(fault=fault):
+                bot,auth,_=await self._connected_bot(fault)
+                with patch("endpilot._navigation_action.TICK_PERIOD_NS",0):
+                    result=await bot.navigate(XZGoal((6,8)),ticks=80,timeout=1.)
+                self.assertEqual((result.reason,result.stand_position),(expected,None))
+                self.assertEqual(result.submission.disposition,{
+                    "effect_unobserved":"complete","geometry_unproven":"not_started",
+                    "terrain_cell_changed":"aborted",
+                }[expected])
+                if fault=="sand_early":
+                    self.assertFalse(auth)
+                if fault=="sand_late":
+                    self.assertEqual(len(auth),4)
+                    self.assertFalse(any(a.input_data for a in auth))
+                traces[fault]=[Protocol(2225).encode(a) for a in auth]
+        self.assertEqual(traces[None],traces["unrelated_shadow"])
+        self.assertEqual(traces[None],traces["sand"])

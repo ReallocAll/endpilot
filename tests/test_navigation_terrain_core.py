@@ -2,7 +2,7 @@
 from itertools import product
 from unittest import TestCase
 
-from endpilot._navigation_terrain import TerrainFit, TerrainRoles, drop_phases, fit, section_group, standing_box
+from endpilot._navigation_terrain import TerrainFit, TerrainRoles, drop_phases, fit, section_group, standing_box, sand_foundations
 from endpilot.block_data import _dry_exterior_indices, _lookup_state_ids, vanilla_block_state
 
 
@@ -98,3 +98,23 @@ class NavigationTerrainCore(TestCase):
         self.assertIs(fit(transit,rows,dry_body=transit.body&bottom.body),TerrainFit.CLEAR)
         self.assertIs(fit(transit,rows,dry_body=frozenset()),TerrainFit.UNKNOWN)
         self.assertIs(fit(coast,rows|{(1,86,2):(short,None)},dry_body=frozenset()),TerrainFit.UNKNOWN)
+
+    def test_dry_sand_support_and_height_relative_halo_are_separate(self):
+        roles=standing_box((0,69,0),(0,69,0))
+        air,sand,stone,wet=(3690217760,None),(138639715,None),(2754680827,None),(138639715,0x483b8b2a)
+        top,foundation,below,at_feet,body=(0,68,0),(0,64,0),(1,68,0),(1,69,0),(0,69,0)
+        rows=dict.fromkeys(roles.owners,air)|{(0,y,0):sand for y in range(65,69)}|{foundation:stone}
+        for replacement in (air,sand,wet,(0x11111111,None),None):
+            with self.subTest(replacement=replacement):
+                floors,deps=sand_foundations(rows|{foundation:replacement},roles.owners,set(),69)
+                self.assertFalse(floors or deps)
+        floors,deps=sand_foundations(rows,roles.owners,set(),69)
+        self.assertEqual(floors,{top})
+        self.assertEqual(deps,{(0,y,0) for y in range(64,68)})
+        for altered, expected in (
+            ({below:sand},TerrainFit.CLEAR), ({at_feet:sand},TerrainFit.UNKNOWN),
+            ({body:sand},TerrainFit.BLOCKED), ({below:wet},TerrainFit.UNKNOWN), ({top:wet},TerrainFit.UNKNOWN),
+        ):
+            with self.subTest(altered=altered):
+                self.assertIs(fit(roles,rows|altered,sand_floors=floors),expected)
+        self.assertIs(fit(roles,rows),TerrainFit.UNKNOWN)

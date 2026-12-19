@@ -103,9 +103,10 @@ def _section_queries(owners, start, end):
         return SectionQuery(frozenset(head)),SectionQuery(frozenset(tail))
 
 
-def _compile_owned_point(rows, start, target, bounds, opening, goal, reverse, ticks):
+def _compile_owned_point(rows, start, target, bounds, opening, goal, reverse, ticks, *, sand_floors=None):
     goal_y=goal.position[1] if type(goal) is FootGoal else None
-    routes=_dry_route_candidates(rows,start,target,bounds,excluded_heading=reverse,goal_y=goal_y)
+    routes=_dry_route_candidates(rows,start,target,bounds,excluded_heading=reverse,goal_y=goal_y,
+                                 sand_floors=sand_floors)
     refusal=None
     for route in islice(routes,2):
         if type(goal) is FootGoal and route.cells[-1]!=goal.position:
@@ -220,7 +221,9 @@ class OwnedNavigation:
             self.wire.begin(tuple(map(p.encode, requests)), terrain_current)
             async with asyncio.timeout(timeout) as action_timeout:
                 await self.terrain.wait_announced(queries, opening)
-                cut = self.terrain.begin(queries, opening, self.wire)
+                # Preserve existing Foot, region, split-read and resume semantics.
+                sand_start = start if type(goal) is XZGoal and len(queries)==1 else None
+                cut = self.terrain.begin(queries, opening, self.wire, sand_start=sand_start)
                 rows = {}
                 for request in requests:
                     await self.packets.send(request, _navigation_wire=self.wire)
@@ -237,7 +240,8 @@ class OwnedNavigation:
                     if hypot(x-goal.position[0]-.5,z-goal.position[1]-.5)>goal.radius:
                         raise NoDryMotion("near_goal_model_outside_original_disk")
                 else:
-                    route,frames=_compile_owned_point(rows,start,target,bounds,opening,goal,reverse,ticks)
+                    route,frames=_compile_owned_point(rows,start,target,bounds,opening,goal,reverse,ticks,
+                                                       sand_floors=cut.sand_floors)
 
                 final_tick = start_tick + len(frames) - 1
                 if asyncio.get_running_loop().time()>=action_timeout.when():

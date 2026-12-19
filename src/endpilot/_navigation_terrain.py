@@ -13,6 +13,9 @@ type Layer = tuple[int, int | None]  # None is a read section with no secondary 
 type Rows = Mapping[Cell, Layer]
 
 _UNIT = ((0., 0., 0., 1., 1., 1.),)
+_SAND = 138639715
+_SANDSTONE = 2754680827
+_SAND_DEPTH = 4  # Descendants read, not a claim about how deep sand can be.
 
 
 class TerrainFit(Enum):
@@ -110,19 +113,66 @@ def _level_floor(primary, state, boxes) -> bool:
             and boxes == ((0., .5, 0., 1., 1., 1.),) and not state.unsafe_support and state.friction == .6)
 
 
+@cache
+def _sand_shapes() -> bool:
+    for block, ids in (("minecraft:sand", (9807, _SAND)), ("minecraft:sandstone", (6994, _SANDSTONE))):
+        if _lookup_state_ids(block,{}) != ids:
+            return False
+        state = vanilla_block_state(ids[1],hashed=True)
+        if (state is None or state.name != block or state.unresolved_overhang or state.is_air
+                or not _full_dry_floor(state, state.dry_collision_boxes
+                                       if state.dry_collision_boxes is not None else state.collision_boxes)):
+            return False
+    return True
+
+
+def dry_sand(row) -> bool:
+    return (row is not None and row[0]==_SAND and row[1] in (None,_dry_states().air) and _sand_shapes())
+
+
+def sand_shadow(owners, keys, feet_y):
+    # Only registered sections, and only the possible level or one-down band.
+    below=frozenset((x,y-d,z) for x,y,z in owners if feet_y-2<=y<=feet_y-1
+                    for d in range(1,_SAND_DEPTH+1) if signed_section((x,y-d,z)) in keys)-owners
+    return below if len(below)+len(owners)<=4096 else frozenset()
+
+
+def sand_foundations(rows, owners, dirty, feet_y):
+    """Return backed sand tops and their exact, clean downward dependencies."""
+    tops,dependencies=set(),set()
+    sandstone=(_SANDSTONE,None),(_SANDSTONE,_dry_states().air)
+    for x,y,z in owners:
+        if feet_y-2<=y<=feet_y-1 and dry_sand(rows.get((x,y,z))):
+            column=[]
+            for d in range(1,_SAND_DEPTH+1):
+                pos=x,y-d,z
+                row=rows.get(pos)
+                if pos in dirty:
+                    break
+                column.append(pos)
+                if row in sandstone:
+                    tops.add((x,y,z))
+                    dependencies.update(column)
+                    break
+                if not dry_sand(row):
+                    break
+    return frozenset(tops),frozenset(dependencies)
+
+
 def _contained(boxes) -> bool:
     # A box wholly inside a halo cell cannot enter a different owner's cell.
     # Unknown shapes and shapes extending out of their cell are not evidence.
     return boxes is not None and all(0 <= v <= 1 for box in boxes for v in box)
 
 
-def fit(roles: TerrainRoles, rows: Rows, *, dry_body: frozenset[Cell] | None = None) -> TerrainFit:
+def fit(roles: TerrainRoles, rows: Rows, *, dry_body: frozenset[Cell] | None = None,
+        sand_floors: frozenset[Cell] | None = None) -> TerrainFit:
     """Check the complete dry footprint; no missing data, cache, or fallback.
 
     A caller may restrict the known empty decoration to part of the body
     (for example, the lower part of a drop). Shape is not a support grant.
     """
-    return _fit(roles, rows, dry_body=dry_body)
+    return _fit(roles, rows, dry_body=dry_body, sand_floors=sand_floors)
 
 
 def fit_level(roles: TerrainRoles, rows: Rows) -> TerrainFit:
@@ -130,7 +180,7 @@ def fit_level(roles: TerrainRoles, rows: Rows) -> TerrainFit:
     return _fit(roles, rows, dry_body=None, extra_floor=_level_floor)
 
 
-def _fit(roles, rows, *, dry_body, extra_floor=None):
+def _fit(roles, rows, *, dry_body, extra_floor=None, sand_floors=None):
     if (not roles.owners or not roles.support<=roles.owners or not roles.body<=roles.owners
             or roles.support & roles.body):
         return TerrainFit.UNKNOWN
@@ -139,6 +189,7 @@ def _fit(roles, rows, *, dry_body, extra_floor=None):
     except ValueError:
         return TerrainFit.UNKNOWN
     blocked = unknown = False
+    lowest_feet = min((y for _,y,_ in roles.body),default=None) if sand_floors else None
     for pos in roles.owners:
         row = rows.get(pos)
         if (type(row) is not tuple or len(row)!=2 or type(row[0]) is not int or
@@ -146,6 +197,16 @@ def _fit(roles, rows, *, dry_body, extra_floor=None):
             unknown = True
             continue
         primary = row[0]
+        if lowest_feet is not None and primary == _SAND and dry_sand(row):
+            if pos in roles.body:
+                blocked = True
+            elif pos in roles.support:
+                unknown |= pos not in sand_floors
+            else:
+                # Exactly downward-moving stock sand cannot enter a sweep
+                # above its highest face. This grants no support or ground.
+                unknown |= pos not in sand_floors and pos[1]+1>lowest_feet
+            continue
         state = vanilla_block_state(primary, hashed=True)
         if (state is None or _is_falling_block(state.name)
                 or (state.unresolved_overhang and state.dry_collision_boxes is None)):
