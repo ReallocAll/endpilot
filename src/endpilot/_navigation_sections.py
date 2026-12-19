@@ -8,11 +8,11 @@ from dataclasses import dataclass
 from struct import iter_unpack
 from types import MappingProxyType
 
-from bedrock_protocol import DecodeError
+from bedrock_protocol import DecodeError, nbt
 
 from ._navigation_terrain import Cell, Rows, _dry_states, section_group, signed_section
 from .protocol import RawPacket
-from .subchunks import SubChunk, parse_sub_chunk_prefix
+from .subchunks import SubChunk, _decode_sub_chunk_actor, parse_sub_chunk_prefix
 
 
 class UnusableSectionReply(ValueError):
@@ -85,7 +85,7 @@ class SectionQuery:
             if entry.result.name=="SUCCESS_ALL_AIR" and data in (None,b""):
                 chunks[key]=None
             elif entry.result.name=="SUCCESS":
-                chunks[key]=_inline(key,data)
+                chunks[key]=_inline(protocol.binding,key,data)
             else:
                 raise UnusableSectionReply("terrain reply has no inline layer proof")
         air=_dry_states().air
@@ -95,12 +95,16 @@ class SectionQuery:
             if c is None:
                 rows[p]=(air,None)
             else:
+                chunk, actor_cells=c
+                # Supplemental state cannot grant support or clearance.
+                if p in actor_cells:
+                    continue
                 x,y,z=(v&15 for v in p)
-                rows[p]=(c.get_block(x,y,z),c.get_block(x,y,z,layer=1))
+                rows[p]=(chunk.get_block(x,y,z),chunk.get_block(x,y,z,layer=1))
         return MappingProxyType(rows)
 
 
-def _inline(key: Cell, data: bytes) -> SubChunk:
+def _inline(binding, key: Cell, data: bytes) -> tuple[SubChunk, frozenset[Cell]]:
     if (type(data) is not bytes or not 4<=len(data)<=32768 or data[0]!=9 or data[1] not in (1,2)
             or int.from_bytes(data[2:3],signed=True)!=key[1]):
         raise UnusableSectionReply("invalid signed inline section")
@@ -108,10 +112,6 @@ def _inline(key: Cell, data: bytes) -> SubChunk:
         chunk,end=parse_sub_chunk_prefix(data)
     except ValueError as error:
         raise UnusableSectionReply("invalid inline block palette") from error
-    # The first bounded lane accepts complete block-only sections. Do not
-    # interpret or silently discard a block-actor payload as navigation data.
-    if end!=len(data):
-        raise UnusableSectionReply("inline block actor tail is unsupported")
     for layer in chunk.storages:
         bits,size=layer.bits,len(layer.palette)
         if bits not in (0,1,2,3,4,5,6,8,16) or not 0<size<=1<<bits:
@@ -125,4 +125,23 @@ def _inline(key: Cell, data: bytes) -> SubChunk:
                     raise UnusableSectionReply("palette index outside the runtime storage")
                 word >>= bits
             remaining -= slots
-    return chunk
+    actor_cells=set()
+    while end<len(data):
+        if len(actor_cells)==256:
+            raise UnusableSectionReply("too many inline block actors")
+        try:
+            packet, next_end=_decode_sub_chunk_actor(binding,data,end)
+            root=packet.data
+            if (not end<next_end<=len(data)
+                    or not all(axis in root and isinstance(root[axis],nbt.IntTag) for axis in "xyz")
+                    or "id" not in root or not isinstance(root["id"],nbt.StringTag) or not root["id"].value
+                    or binding.encode(packet)!=b"\0\0\0"+data[end:next_end]):
+                raise ValueError("incomplete actor root")
+            pos=tuple(root[axis].value for axis in "xyz")
+        except (DecodeError,ValueError,TypeError,OverflowError) as error:
+            raise UnusableSectionReply("invalid inline block actor") from error
+        if signed_section(pos)!=key or pos in actor_cells:
+            raise UnusableSectionReply("foreign or duplicate inline block actor")
+        actor_cells.add(pos)
+        end=next_end
+    return chunk,frozenset(actor_cells)

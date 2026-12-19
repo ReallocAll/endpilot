@@ -31,7 +31,9 @@ from .simulation import (
     _AIR_FRICTION, _DRY_CRUISE_FLOORS, _EPSILON, _PLAYER_HALF_WIDTH, _POSE_TOLERANCE, _REST_SPEED,
     _horizontal_velocity, _jump_step, _manual_acceleration, _slide,
 )
-from .subchunks import SubChunk, _PalettedStorage, parse_biome_sections, parse_sub_chunk_prefix
+from .subchunks import (
+    SubChunk, _PalettedStorage, _decode_sub_chunk_actor, parse_biome_sections, parse_sub_chunk_prefix,
+)
 from .terrain_storage import TerrainSectionData, _TerrainEncoder, _TerrainWriter, _cell_key, _state_bytes
 
 # Network hash of minecraft:air.
@@ -1020,25 +1022,8 @@ class Blocks:
                 self._observe_block_entity(position, previous.get(position), roots.get(position))
 
     def _decode_block_entity_packet(self, data: bytes, offset: int) -> tuple[nbt.CompoundTag, int]:
-        binding = self.packets.protocol.binding
-        decode, packet = binding.decode, binding.BlockActorDataPacket
-        # Protocol 2225's BlockActorData body is three coordinates followed by the same network NBT root.
-        prefix = b"\x00\x00\x00"
-        # Probe a bounded window instead of copying the entire remaining suffix for every small root.
-        view = memoryview(data)
-        end = min(offset + 512, len(data))
-        while True:
-            try:
-                return decode(packet, b"".join((prefix, view[offset:end]))).data, end
-            except DecodeError as error:
-                if error.reason == "trailing bytes" and error.path == ():
-                    root_end = offset + error.offset - len(prefix)
-                    if not offset < root_end < end:
-                        raise
-                    return decode(packet, b"".join((prefix, view[offset:root_end]))).data, root_end
-                if error.reason != "truncated" or end == len(data):
-                    raise
-            end = min(offset + 2 * (end - offset), len(data))
+        packet, end = _decode_sub_chunk_actor(self.packets.protocol.binding, data, offset)
+        return packet.data, end
 
     def _read_section_block_entities(self, key, data, offset):
         decode = self._decode_block_entity

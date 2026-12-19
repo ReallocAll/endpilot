@@ -26,6 +26,30 @@
 import struct
 from dataclasses import dataclass
 
+from bedrock_protocol import DecodeError
+
+
+def _decode_sub_chunk_actor(binding, data: bytes, offset: int):
+    """Read one network compound with the v2225 block-actor codec."""
+    decode, packet = binding.decode, binding.BlockActorDataPacket
+    # Protocol 2225's BlockActorData body is three coordinates followed by the same network NBT root.
+    prefix = b"\x00\x00\x00"
+    # Probe a bounded window instead of copying the entire remaining suffix for every small root.
+    view = memoryview(data)
+    end = min(offset + 512, len(data))
+    while True:
+        try:
+            return decode(packet, b"".join((prefix, view[offset:end]))), end
+        except DecodeError as error:
+            if error.reason == "trailing bytes" and error.path == ():
+                root_end = offset + error.offset - len(prefix)
+                if not offset < root_end < end:
+                    raise
+                return decode(packet, b"".join((prefix, view[offset:root_end]))), root_end
+            if error.reason != "truncated" or end == len(data):
+                raise
+        end = min(offset + 2 * (end - offset), len(data))
+
 
 def _signed_varint(data: bytes, offset: int) -> tuple[int, int]:
     unsigned = 0
