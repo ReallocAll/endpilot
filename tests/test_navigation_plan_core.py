@@ -1,12 +1,13 @@
 """Pure route behavior for a continuous private navigation action."""
+from math import hypot
 from types import SimpleNamespace
 from unittest import TestCase
 
 from endpilot._navigation_action import _route_window
 from endpilot._navigation_motion import DryFrame, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
-from endpilot._navigation_plan import DryRoute, NoDryRoute, plan_dry_route
+from endpilot._navigation_plan import DryRoute, NoDryRoute, plan_dry_region, plan_dry_route
 from endpilot._navigation_terrain import standing_box
-from endpilot.navigation import FootGoal, XZGoal
+from endpilot.navigation import FootGoal, NearXZGoal, XZGoal
 
 _AIR=3690217760
 
@@ -122,3 +123,21 @@ class NavigationPlanCore(TestCase):
         with self.assertRaisesRegex(NoDryMotion,"neutral stance"):
             moving=DryFrame(neutral.look,position,(0.,0.,.01),0.)
             compile_dry_resume(route,moving,max_frames=20)
+
+    def test_one_near_search_can_stop_inside_a_disk_with_a_blocked_center(self):
+        opening=SimpleNamespace(ready=(.5,84.62001037597656,.5))
+        goal=NearXZGoal((-1,2),1.25)
+        start,targets,bounds,(query,)=_route_window(opening,goal)
+        center=(-1,83,2)
+        rows={p:(3727763636 if p[1]==82 or p==center else _AIR,None) for p in query.owners}
+        route=plan_dry_region(rows,start,targets,bounds)
+        self.assertIn(center,targets)
+        self.assertEqual(route.cells,((0,83,0),(0,83,1),(0,83,2)))
+        frames=compile_dry_motion(route,opening.ready,(0.,0.),max_frames=88)
+        x,_,z=frames[-1].position
+        self.assertLessEqual(hypot(x+.5,z-2.5),goal.radius)
+        self.assertEqual((goal.position,goal.radius),((-1,2),1.25))
+        with self.assertRaisesRegex(ValueError,"unobserved_at_opening"):
+            _route_window(SimpleNamespace(ready=(.5,opening.ready[1],2.5)),goal)
+        with self.assertRaisesRegex(ValueError,"invalid standing-height box"):
+            _route_window(opening,NearXZGoal((10**100,0),1e99))

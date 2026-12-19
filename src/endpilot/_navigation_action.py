@@ -1,15 +1,16 @@
 """Execute the first dry route on the original session's sole input lane."""
 
 import asyncio
-from math import isfinite, prod
+from fractions import Fraction
+from math import hypot, isfinite, isqrt, prod
 from types import MappingProxyType
 
-from ._navigation_motion import NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
-from ._navigation_plan import NoDryRoute, plan_dry_route
+from ._navigation_motion import _GOAL_RADIUS, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
+from ._navigation_plan import NoDryRoute, plan_dry_region, plan_dry_route
 from ._navigation_sections import SectionQuery
 from ._navigation_terrain import signed_section, standing_box
 from .client_clock import TICK_PERIOD_NS
-from .navigation import FootGoal, NavigationResult, XZGoal
+from .navigation import FootGoal, NearXZGoal, NavigationResult, XZGoal
 
 
 def _route_window(opening, goal):
@@ -19,7 +20,27 @@ def _route_window(opening, goal):
         raise ValueError("original_stance_unavailable")
     if abs(eye - 1.62 - start[1]) > 2**-14:
         raise ValueError("original_stance_unavailable")
-    return _goal_window(start, goal)
+    return _near_window(start, goal) if type(goal) is NearXZGoal else _goal_window(start, goal)
+
+
+def _near_window(start, goal: NearXZGoal):
+    x,z=goal.position
+    radius=Fraction(goal.radius)
+    if (start[0]-x)**2+(start[2]-z)**2<=int(radius**2):
+        raise ValueError("near_goal_unobserved_at_opening")
+    # Each candidate center leaves room for the full modeled stop tolerance.
+    interior=radius-Fraction(_GOAL_RADIUS)
+    if interior<0:
+        raise ValueError("near_goal_outside_model_tolerance")
+    squared=int(interior**2)
+    r=isqrt(squared)
+    y=start[1]
+    lo,hi=(min(start[0],x-r),y,min(start[2],z-r)),(max(start[0],x+r),y,max(start[2],z+r))
+    queries=_section_queries(standing_box(lo,hi).owners,start,(x,y,z))
+    candidates=frozenset((a,y,b) for a in range(x-r,x+r+1) for b in range(z-r,z+r+1)
+                         if (a-x)**2+(b-z)**2<=squared)
+    bounds=lo[0],lo[2],hi[0],hi[2]
+    return start,candidates,bounds,queries
 
 
 def _goal_window(start, goal):
@@ -102,7 +123,7 @@ class OwnedNavigation:
         if self._retained is not None:
             retained, self._retained = self._retained, None
             return await self._resume(goal, retained, ticks=ticks, timeout=timeout)
-        if type(goal) not in (XZGoal, FootGoal):
+        if type(goal) not in (XZGoal, FootGoal, NearXZGoal):
             return NavigationResult("rejected", 0, reason="unsupported_goal")
         self._validate_budget(ticks, timeout)
         opening = self.session._navigation_opening
@@ -145,10 +166,17 @@ class OwnedNavigation:
                     if not current():
                         return NavigationResult("unknown", 0, reason="movement_state_unavailable")
                     rows.update(cut.take(current))
-                route = plan_dry_route(rows, start, target, bounds, excluded_heading=reverse, goal_y=goal_y)
+                if type(goal) is NearXZGoal:
+                    route = plan_dry_region(rows, start, target, bounds, excluded_heading=reverse)
+                else:
+                    route = plan_dry_route(rows, start, target, bounds, excluded_heading=reverse, goal_y=goal_y)
                 if type(goal) is FootGoal and route.cells[-1] != goal.position:
                     return NavigationResult("unknown", 0, reason="exact_goal_unproved")
                 frames = compile_dry_motion(route, opening.ready, opening.look, max_frames=ticks)
+                if type(goal) is NearXZGoal:
+                    x,_,z=frames[-1].position
+                    if hypot(x-goal.position[0]-.5,z-goal.position[1]-.5)>goal.radius:
+                        raise NoDryMotion("near_goal_model_outside_original_disk")
 
                 for tick, frame in enumerate(frames, 1):
                     if tick > 1:
@@ -156,7 +184,7 @@ class OwnedNavigation:
                     await self.packets.send(frame.packet(self.packets.protocol, tick), _navigation_wire=self.wire)
                     submitted += tick > 4
                 terminal = frames[-1]
-                if (all(cell[1]==start[1] for cell in route.cells)
+                if (type(goal) is not NearXZGoal and all(cell[1]==start[1] for cell in route.cells)
                         and self.wire.park(p.encode(terminal.packet(p, self.wire.next_tick-1)))):
                     self._retained = terminal, MappingProxyType(rows), cut, asyncio.get_running_loop().time()
                 return NavigationResult("unknown", submitted, reason="effect_unobserved")

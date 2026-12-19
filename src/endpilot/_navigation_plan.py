@@ -68,16 +68,34 @@ class _Search:
         self.unknown |= state is TerrainFit.UNKNOWN
         return state is TerrainFit.CLEAR
 
-    def ground(self, start: Cell, end: Cell, *, excluded_heading: Cell | None=None) -> tuple[Cell, ...]:
+    def ground(self, start: Cell, end: Cell | frozenset[Cell], *,
+               excluded_heading: Cell | None=None) -> tuple[Cell, ...]:
         if not self.admit(standing_box(start,start)):
             return ()
         # Retain the direction per search state. Among paths of equal
         # length prefer fewer turns instead of whichever equal-cost parent
         # reached the cell first.
-        rising = end[1] == start[1]+1
+        if isinstance(end, frozenset):
+            if not end:
+                return ()
+            x,_,z=zip(*end,strict=True)
+            x0,x1,z0,z1=min(x),max(x),min(z),max(z)
+            def distance(p):
+                return max(x0-p[0],p[0]-x1,0)+max(z0-p[2],p[2]-z1,0)
+
+            reached=end.__contains__
+            rising=False
+        else:
+            def distance(p):
+                return _distance(p,end)
+
+            def reached(p):
+                return p==end
+
+            rising=end[1]==start[1]+1
         serial = count()
         initial = start, None
-        queue = [(_distance(start,end),0,0,next(serial),initial)]
+        queue = [(distance(start),0,0,next(serial),initial)]
         costs = {initial:(0,0)}
         previous = {}
         while queue:
@@ -86,7 +104,7 @@ class _Search:
                 continue
             self.spend()
             cell,heading = state
-            if cell==end:
+            if reached(cell):
                 path = deque((cell,))
                 while state!=initial:
                     state=previous[state]
@@ -117,7 +135,7 @@ class _Search:
                     if usable:
                         costs[next_state]=next_cost
                         previous[next_state]=state
-                        heappush(queue,(steps+1+_distance(nxt,end),next_turns,steps+1,next(serial),next_state))
+                        heappush(queue,(steps+1+distance(nxt),next_turns,steps+1,next(serial),next_state))
         return ()
 
     def lower(self, start: Cell, goal: Cell, *, excluded_heading: Cell | None=None) -> tuple[Cell, ...]:
@@ -174,6 +192,15 @@ def plan_dry_route(rows: Rows, start: Cell, goal: HorizontalGoal, bounds: Ground
     if (not path and goal_y in (None,above[1]) and end[1]<317
             and search.admit(standing_box(above,above))):
         path=search.ground(start,above,excluded_heading=excluded_heading)
+    if not path:
+        raise NoDryRoute("geometry_unproven" if search.unknown else "ordinary_plan_unavailable")
+    return DryRoute(path)
+
+def plan_dry_region(rows: Rows, start: Cell, targets: frozenset[Cell], bounds: GroundBounds, *,
+                    excluded_heading: Cell | None=None) -> DryRoute:
+    """One same-plane search to any admissible interior target."""
+    search=_Search(rows,bounds,2048)
+    path=search.ground(start,targets,excluded_heading=excluded_heading)
     if not path:
         raise NoDryRoute("geometry_unproven" if search.unknown else "ordinary_plan_unavailable")
     return DryRoute(path)
