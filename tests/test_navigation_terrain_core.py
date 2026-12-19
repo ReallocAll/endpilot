@@ -36,6 +36,8 @@ class NavigationTerrainCore(TestCase):
         self.assertIs(fit(roles,rows|{halo:(wall,None)}),TerrainFit.UNKNOWN)
         self.assertIs(fit(roles,rows|{(1,85,0):(oak,None)}),TerrainFit.BLOCKED)
         self.assertIs(fit(roles,rows|{(1,84,0):(slab,None)}),TerrainFit.UNKNOWN)
+        sand=138639715  # Exact full-block collision does not make gravity irrelevant.
+        self.assertIs(fit(roles,rows|{(1,84,0):(sand,None)}),TerrainFit.UNKNOWN)
 
     def test_drop_checks_upper_coast_and_actual_lower_body_separately(self):
         top,bottom,transit,coast=drop_phases((1,85,0),(1,84,1),(1,84,2))

@@ -6,7 +6,7 @@ from functools import cache
 from itertools import product
 from typing import Mapping
 
-from .block_data import _lookup_state_ids, vanilla_block_state
+from .block_data import _is_falling_block, _lookup_state_ids, vanilla_block_state
 
 type Cell = tuple[int, int, int]
 type Layer = tuple[int, int | None]  # None is a read section with no secondary layer.
@@ -127,7 +127,8 @@ def fit(roles: TerrainRoles, rows: Rows, *, dry_body: frozenset[Cell] | None = N
             continue
         primary = row[0]
         state = vanilla_block_state(primary, hashed=True)
-        if state is None or (state.unresolved_overhang and state.dry_collision_boxes is None):
+        if (state is None or _is_falling_block(state.name)
+                or (state.unresolved_overhang and state.dry_collision_boxes is None)):
             unknown = True
             continue
         boxes = state.dry_collision_boxes

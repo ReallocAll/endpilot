@@ -17,7 +17,8 @@ from bedrock_protocol import DecodeError, nbt
 
 from .block_catalog import _blocks_2225, _check_protocol, vanilla_blocks
 from .block_data import (
-    BlockCollisionBoxes, VanillaBlockState, _catalog, _lookup_state_ids, _state_lookup, _vanilla_state_light,
+    BlockCollisionBoxes, VanillaBlockState, _catalog, _is_falling_block,
+    _lookup_state_ids, _state_lookup, _vanilla_state_light,
     _vanilla_block_identity_2193, _vanilla_state_properties, _vanilla_state_survival_break_observed, vanilla_block_state,
 )
 from .block_raycast import (
@@ -83,10 +84,6 @@ _CONDITIONAL_TRAVERSAL_BLOCKS = frozenset({
     "minecraft:moving_block", "minecraft:piston_arm_collision", "minecraft:sticky_piston_arm_collision",
 })
 _CONDITIONAL_TRAVERSAL_SUFFIXES = ("_door", "trapdoor", "fence_gate", "_pressure_plate", "campfire", "_egg")
-_FALLING_BLOCKS = frozenset({
-    "minecraft:sand", "minecraft:red_sand", "minecraft:gravel",
-    "minecraft:suspicious_sand", "minecraft:suspicious_gravel",
-})
 _DIG_FLOW_OFFSETS = tuple(offset for offset in FACE_OFFSETS.values() if offset[1] >= 0)
 _NAVIGATION_DIG_CONTAINERS = frozenset({
     "minecraft:barrel", "minecraft:brewing_stand", "minecraft:chiseled_bookshelf",
@@ -167,10 +164,6 @@ async def _prepare_block_palette() -> None:
         vanilla_blocks(2225)
 
     await asyncio.to_thread(load)
-
-
-def _is_falling_block(name: str) -> bool:
-    return name in _FALLING_BLOCKS or name.endswith("_concrete_powder")
 
 
 def _publisher_bounds(packet) -> tuple[int, int, int, int]:

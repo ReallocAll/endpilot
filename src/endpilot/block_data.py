@@ -37,6 +37,16 @@ def matches_vanilla_palette(registry_checksum: int, block_properties, *, protoco
     return declaration.hexdigest() == _VANILLA_BLOCK_PROPERTIES_SHA256
 
 
+_FALLING_BLOCKS = frozenset({
+    "minecraft:sand", "minecraft:red_sand", "minecraft:gravel",
+    "minecraft:suspicious_sand", "minecraft:suspicious_gravel",
+})
+
+
+def _is_falling_block(name: str) -> bool:
+    return name in _FALLING_BLOCKS or name.endswith("_concrete_powder")
+
+
 @dataclass(frozen=True, slots=True)
 class MiningRule:
     required: frozenset[str] | None
