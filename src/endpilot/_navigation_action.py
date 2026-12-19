@@ -32,22 +32,28 @@ def _route_window(opening, goal):
 
 
 class OwnedNavigation:
-    def __init__(self, session, player_state):
+    def __init__(self, session, player_state, game_mode):
         self.session = session
         self.player_state = player_state
+        self.game_mode = game_mode
+        self.controls = session._navigation_controls
         self.packets = session.packets
         self.terrain = session._navigation_live_terrain
         self.wire = self.packets._claim_navigation_wire()
-        self.packets.subscribe_raw(self.terrain.observe_play)
+        self.packets.subscribe_raw(self._observe_play)
         self.packets.subscribe_reader_end(lambda _: self.terrain.close())
+
+    def _observe_play(self, raw):
+        self.terrain.observe_play(raw)
+        if self.packets._original_play_order(raw) is not None:
+            self.controls.observe(raw, self.session.player_id, self.session.player_unique_id)
 
     def _controls_current(self):
         state = self.player_state
-        width, height = state._collision_size
         return (self.session._end_state.result is None and self.session._dimensions.active is None
                 and state._ordinary_ground_controls() and not state.status_effects()
-                and (width is None or abs(width - .6) < .001)
-                and (height is None or abs(height - 1.8) < .05))
+                and self.game_mode() == self.packets.protocol.binding.GameType.SURVIVAL
+                and self.controls.current())
 
     async def navigate(self, goal, *, ticks, timeout):
         if type(goal) not in (XZGoal, FootGoal):
@@ -68,6 +74,7 @@ class OwnedNavigation:
         if type(goal) is FootGoal and goal.position[1] not in (start[1], start[1] - 1):
             return NavigationResult("unknown", 0, reason="unsupported_goal_height")
         submitted = 0
+        authority_revision = self.player_state.flight_authorization_revision
         try:
             self.wire.begin()
             async with asyncio.timeout(timeout):
@@ -85,7 +92,8 @@ class OwnedNavigation:
                 frames = compile_dry_motion(route, opening.ready, opening.look, max_frames=ticks)
 
                 def current():
-                    return cut.current() and self._controls_current()
+                    return (cut.current() and self._controls_current()
+                            and self.player_state.flight_authorization_revision == authority_revision)
 
                 if not current():
                     return NavigationResult("unknown", 0, reason="movement_state_unavailable")

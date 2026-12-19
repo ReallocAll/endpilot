@@ -282,6 +282,7 @@ class JoinSession:
         self.movement_packets = []
         self._navigation_opening_capture = None
         self._navigation_opening = None
+        self._navigation_controls = None
         self._navigation_live_terrain = None
         self.item_use_packets = []
         self.entity_packets = []
@@ -298,6 +299,7 @@ class JoinSession:
             raise RuntimeError("navigation opening capture must be selected before login")
         from ._navigation_opening import OpeningCapture
         self._navigation_opening_capture = OpeningCapture(self.packets)
+        self._navigation_controls = self._navigation_opening_capture.controls
 
     @property
     def enchantment_seed_at_join(self) -> int | None:

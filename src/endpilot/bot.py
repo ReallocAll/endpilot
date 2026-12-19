@@ -1107,7 +1107,7 @@ class Bot:
         if self._owned_navigation_selected:
             from ._navigation_action import OwnedNavigation
 
-            self._owned_navigation = OwnedNavigation(session, player_state)
+            self._owned_navigation = OwnedNavigation(session, player_state, lambda: self.game_mode)
             session.packets.start_receiving(_before_dispatch=session._receive_dimension_packet)
         else:
             self._movement.start(_before_dispatch=session._receive_dimension_packet)
