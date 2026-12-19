@@ -55,14 +55,14 @@ def standing_box(a: Cell, b: Cell) -> TerrainRoles:
 
 
 def section_group(owners: frozenset[Cell]) -> tuple[Cell, ...] | None:
-    """Return a tight signed group of actually required cells, or no scope."""
+    """Return an adjacent face or complete 2×2×2 group of required sections."""
     keys = tuple(sorted({signed_section(p) for p in owners}))
-    if not 1 <= len(keys) <= 4 or any(not -4 <= key[1] < 20 for key in keys):
+    if not (1 <= len(keys) <= 4 or len(keys) == 8) or any(not -4 <= key[1] < 20 for key in keys):
         return None
     spans = tuple(max(axis) - min(axis) for axis in zip(*keys, strict=True))
     axes = sum(spans)
-    # One adjacent face in any plane, never a volume or a disconnected pair.
-    if max(spans) > 1 or axes > 2 or (len(keys) == 2 and axes != 1):
+    # Preserve connected planar groups; three axes require a full cube.
+    if max(spans) > 1 or (axes == 3 and len(keys) != 8) or (len(keys) == 2 and axes != 1):
         return None
     return keys
 

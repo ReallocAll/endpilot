@@ -1,4 +1,5 @@
 """One exact signed reply or no geometry, independently of the transport."""
+from itertools import product
 from unittest import TestCase
 
 from endpilot._navigation_sections import SectionQuery, UnusableSectionReply
@@ -55,6 +56,25 @@ class NavigationSectionsCore(TestCase):
                     SectionQuery(frozenset((cells[0],cells[-1])))
         with self.assertRaises(ValueError):  # Even only four sections cannot span three axes.
             SectionQuery(frozenset(((0,63,0),(16,63,0),(16,64,0),(16,64,16))))
+
+    def test_three_axis_request_needs_every_adjacent_section(self):
+        p=Protocol(2225)
+        b=p.binding
+        owners=frozenset(product((-1,0),repeat=3))
+        query=SectionQuery(owners)
+        request=query.packet(p)
+        self.assertEqual(query.center,(-1,-1,-1))
+        self.assertEqual(query.offsets,tuple(product((0,1),repeat=3)))
+        entries=[b.SubChunkPacket.SubChunkPacketData(
+            sub_chunk_pos_offset=offset,result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR)
+            for offset in reversed(request.sub_chunk_pos_offsets)]
+        reply=b.SubChunkPacket(center_pos=request.center_pos,sub_chunk_data=entries)
+        self.assertEqual(dict(query.decode(p,p.encode(reply))),dict.fromkeys(owners,(3690217760,None)))
+        with self.assertRaises(ValueError):
+            SectionQuery(owners-{(0,0,0)})
+        reply.sub_chunk_data=entries[:-1]
+        with self.assertRaises(UnusableSectionReply):
+            query.decode(p,p.encode(reply))
 
     def test_actor_tail_does_not_supply_a_navigation_row(self):
         from bedrock_protocol import nbt

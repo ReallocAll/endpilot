@@ -10,7 +10,7 @@ class NavigationTerrainCore(TestCase):
         self.assertEqual(section_group(corner.owners),((-1,5,-1),(-1,5,0),(0,5,-1),(0,5,0)))
         vertical=standing_box((-11,-1,-11),(-12,-1,-9))
         self.assertEqual(section_group(vertical.owners),((-1,-1,-1),(-1,0,-1)))
-        self.assertIsNone(section_group(standing_box((0,63,0),(1,63,2)).owners))
+        self.assertEqual(len(section_group(standing_box((0,63,0),(1,63,2)).owners)),8)
 
     def test_missing_wet_and_unsupported_dry_shapes_stay_unknown(self):
         roles=standing_box((0,85,0),(0,85,0))

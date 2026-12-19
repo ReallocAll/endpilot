@@ -62,8 +62,9 @@ class SectionQuery:
                                    for dx,dy,dz in self.offsets])
 
     def decode(self, protocol, raw: RawPacket) -> Rows:
+        keys=self.keys
         if (protocol.number!=2225 or raw.header!=protocol.binding.SubChunkPacket.ID
-                or not 0<len(raw.body)<=4*32768+4096):
+                or not 0<len(raw.body)<=len(keys)*32768+4096):
             raise UnusableSectionReply("not one original terrain reply payload")
         try:
             reply=protocol.decode(raw)
@@ -72,7 +73,7 @@ class SectionQuery:
         if (type(reply) is not protocol.binding.SubChunkPacket or protocol.encode(reply)!=raw
                 or reply.cache_enabled or int(reply.dimension_type)!=0 or _xyz(reply.center_pos)!=self.center):
             raise UnusableSectionReply("wrong signed terrain reply")
-        keys_by_offset=dict(zip(self.offsets,self.keys,strict=True))
+        keys_by_offset=dict(zip(self.offsets,keys,strict=True))
         entries=reply.sub_chunk_data
         if len(entries)!=len(keys_by_offset):
             raise UnusableSectionReply("partial terrain reply")
