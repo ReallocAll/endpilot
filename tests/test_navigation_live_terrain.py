@@ -327,6 +327,11 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
         ):
             with self.subTest(fault=fault):
                 bot, auth, timeout = await self._connected_bot(fault)
+                if fault is None:
+                    bot._containers = object()
+                    with self.assertRaisesRegex(RuntimeError, "no current block-interaction pose"):
+                        await bot.use_item_on((6,70,8))
+                    self.assertEqual(auth, [])
                 with (patch("endpilot._navigation_action.TICK_PERIOD_NS", 0),
                       patch("endpilot._navigation_action.asyncio.timeout", timeout)):
                     result = await bot.navigate(FootGoal((6,70,8)), ticks=80, timeout=1.)
@@ -344,6 +349,9 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
                             continue
                         self.assertEqual(result.reason,"effect_unobserved")
                         prior = len(auth)
+                        with self.assertRaisesRegex(RuntimeError, "no current block-interaction pose"):
+                            await bot.use_item_on((6,70,8))
+                        self.assertEqual(len(auth), prior)
                         resumed = await bot.navigate(FootGoal((6,70,7)), ticks=80, timeout=1.)
                         self.assertEqual((resumed.status,resumed.reason,resumed.stand_position),
                                          ("unknown","effect_unobserved",None))

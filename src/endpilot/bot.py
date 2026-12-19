@@ -3981,6 +3981,8 @@ class Bot:
         containers, blocks = self._containers, self._blocks
         if containers is None or blocks is None:
             raise RuntimeError("player has not joined")
+        if self._owned_navigation is not None:
+            raise RuntimeError("owned navigation has no current block-interaction pose")
         await self.wait_for_position_sync()
         await containers.click_block(position, blocks, face=face, click_pos=click_pos)
 
