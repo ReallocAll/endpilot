@@ -333,23 +333,31 @@ def shape_id_rows(shape_ids):
 
 
 def _sampled_dry_owner_contained(rows):
-    # The pinned export samples one world context, not a proof of empty
-    # collision in all contexts. Use this family only for dry non-contact
-    # halo bounds; in particular it grants neither climbing nor support.
-    vines = {}
+    # These builtins have only sampled collision evidence, not declarations.
+    # Admit neither touching motion nor support, and never infer a family
+    # from plant/material tags or from an empty sample alone.
+    expected = {
+        "minecraft:vine": {(("vine_direction_bits", ("int", d)),) for d in range(16)},
+        "minecraft:wildflowers": {
+            (("growth", ("int", growth)), ("minecraft:cardinal_direction", ("string", direction)))
+            for growth, direction in product(range(8), ("north", "south", "east", "west"))
+        },
+    }
+    matches = []
     for index, row in enumerate(rows):
-        if row["name"] != "minecraft:vine":
+        name = row["name"]
+        if name not in expected:
             continue
-        states = parse_properties(row["states"])
-        kind, direction = states.get("vine_direction_bits", (None, None))
-        if (len(states) != 1 or kind != "int" or direction not in range(16) or direction in vines
-                or row["is_solid"] is not False or row["full_support_faces"] != 0
-                or _exported_collision_shape(row) != ()):
-            raise ValueError("unexpected sampled dry vine state")
-        vines[direction] = index
-    if set(vines) != set(range(16)):
-        raise ValueError("incomplete sampled dry vine family")
-    return sorted(vines.values())
+        state = tuple(sorted(parse_properties(row["states"]).items()))
+        if (state not in expected[name] or row["is_solid"] is not False or row["full_support_faces"] != 0
+                or _exported_collision_shape(row) != () or classify(row)[0] != "static"
+                or any(not 0 <= v <= 1 for field in ("outline", "visual_shape") for v in row[field])):
+            raise ValueError(f"unexpected sampled dry exterior state for {name}")
+        expected[name].remove(state)
+        matches.append(index)
+    if any(expected.values()):
+        raise ValueError("incomplete sampled dry exterior family")
+    return matches
 
 
 def generate_collision(rows, block_types):

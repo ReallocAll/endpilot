@@ -81,13 +81,16 @@ class VanillaBlockState:
     dry_owner_contained: bool = False
 
 
-def _dry_vine_halo_indices(raw: object, names: list[str]) -> frozenset[int]:
-    if (type(raw) is not list or len(raw) != 16
-            or any(type(index) is not int or not 0 <= index < len(names) for index in raw)):
+def _dry_exterior_indices(raw: object, names: list[str]) -> frozenset[int]:
+    # Verify generated indices against the independently loaded vanilla palette.
+    expected = {"minecraft:vine": 16, "minecraft:wildflowers": 32}
+    if (type(raw) is not list or len(raw) != sum(expected.values())
+            or any(type(index) is not int or not 0 <= index < len(names) for index in raw)
+            or any(names.count(name) != size for name, size in expected.items())):
         return frozenset()
     indices = frozenset(raw)
-    vines = frozenset(index for index, name in enumerate(names) if name == "minecraft:vine")
-    return indices if len(indices) == 16 and indices == vines else frozenset()
+    complete = frozenset(index for index, name in enumerate(names) if name in expected)
+    return indices if indices == complete else frozenset()
 
 
 @cache
@@ -117,7 +120,7 @@ def _catalog() -> tuple[tuple[VanillaBlockState | None, ...], dict[int, int]]:
     names = []
     for last, name in data["block_names"]:
         names.extend([name] * (last + 1 - len(names)))
-    dry_owner_contained = _dry_vine_halo_indices(collision.get("dry_owner_contained_ids"), names)
+    dry_owner_contained = _dry_exterior_indices(collision.get("dry_owner_contained_ids"), names)
     palette = tuple(
         None if index == terrain["unknown"] else VanillaBlockState(
             rules[rule_id], index == terrain["air"], index in cubes, index in unsafe,

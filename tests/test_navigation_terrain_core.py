@@ -1,8 +1,9 @@
 """Pure terrain checks for the new navigation core; no client or fixture state."""
+from itertools import product
 from unittest import TestCase
 
 from endpilot._navigation_terrain import TerrainFit, TerrainRoles, drop_phases, fit, section_group, standing_box
-from endpilot.block_data import _dry_vine_halo_indices, _lookup_state_ids, vanilla_block_state
+from endpilot.block_data import _dry_exterior_indices, _lookup_state_ids, vanilla_block_state
 
 
 class NavigationTerrainCore(TestCase):
@@ -52,33 +53,41 @@ class NavigationTerrainCore(TestCase):
         self.assertIs(fit(roles,rows|{(1,84,0):(sand,None)}),TerrainFit.UNKNOWN)
 
     def test_malformed_optional_halo_catalog_disables_all_evidence(self):
-        names=["minecraft:air"]+["minecraft:vine"]*16+["minecraft:wall"]
-        valid=list(range(1,17))
-        self.assertEqual(_dry_vine_halo_indices(valid,names),frozenset(valid))
+        names=["minecraft:air"]+["minecraft:vine"]*16+["minecraft:wildflowers"]*32+["minecraft:wall"]
+        valid=list(range(1,49))
+        self.assertEqual(_dry_exterior_indices(valid,names),frozenset(valid))
         malformed=(None, tuple(valid), [True]+valid[1:], [1.0]+valid[1:],
-                   [0]+valid[1:], [17]+valid[1:], [-1]+valid[1:], [18]+valid[1:],
+                   [0]+valid[1:], [49]+valid[1:], [-1]+valid[1:], [50]+valid[1:],
                    [2]+valid[1:], valid[:-1])
         for raw in malformed:
             with self.subTest(raw=raw):
-                self.assertFalse(_dry_vine_halo_indices(raw,names))
-        self.assertFalse(_dry_vine_halo_indices(valid,names+["minecraft:vine"]))
+                self.assertFalse(_dry_exterior_indices(raw,names))
+        self.assertFalse(_dry_exterior_indices(valid,names+["minecraft:vine"]))
+        self.assertFalse(_dry_exterior_indices(valid,names[:-2]+["minecraft:wall"]*2))
 
-    def test_sampled_vine_states_only_clear_dry_adjacent_owners(self):
+    def test_sampled_plant_states_only_clear_dry_adjacent_owners(self):
         roles=standing_box((0,85,0),(1,85,0))
         air,grass=3690217760,3727763636
         rows={p:(grass if p in roles.support else air,None) for p in roles.owners}
         halo,foot,floor=(-1,85,0),(1,85,0),(1,84,0)
-        for direction in range(16):
-            with self.subTest(direction=direction):
-                _,vine=_lookup_state_ids("minecraft:vine",{"vine_direction_bits":direction})
-                state=vanilla_block_state(vine,hashed=True)
+        states=[("minecraft:vine",{"vine_direction_bits":d}) for d in range(16)]
+        states.extend(("minecraft:wildflowers",{"minecraft:cardinal_direction":d,"growth":g})
+                      for d,g in product(("north","south","east","west"),range(8)))
+        for name,properties in states:
+            with self.subTest(name=name,properties=properties):
+                _,state_id=_lookup_state_ids(name,properties)
+                state=vanilla_block_state(state_id,hashed=True)
                 self.assertTrue(state.dry_owner_contained)
                 self.assertIsNone(state.collision_boxes)
                 self.assertIsNone(state.dry_collision_boxes)
-                self.assertIs(fit(roles,rows|{halo:(vine,None)}),TerrainFit.CLEAR)
-                self.assertIs(fit(roles,rows|{halo:(vine,air)}),TerrainFit.CLEAR)
+                self.assertIs(fit(roles,rows|{halo:(state_id,None)}),TerrainFit.CLEAR)
+                self.assertIs(fit(roles,rows|{halo:(state_id,air)}),TerrainFit.CLEAR)
                 for pos, secondary in ((halo,0x483b8b2a),(foot,None),(floor,None)):
-                    self.assertIs(fit(roles,rows|{pos:(vine,secondary)}),TerrainFit.UNKNOWN)
+                    self.assertIs(fit(roles,rows|{pos:(state_id,secondary)}),TerrainFit.UNKNOWN)
+        for name in ("minecraft:fern","minecraft:dandelion","minecraft:azure_bluet"):
+            _,state_id=_lookup_state_ids(name,{})
+            self.assertFalse(vanilla_block_state(state_id,hashed=True).dry_owner_contained)
+            self.assertIs(fit(roles,rows|{halo:(state_id,None)}),TerrainFit.UNKNOWN)
 
     def test_drop_checks_upper_coast_and_actual_lower_body_separately(self):
         top,bottom,transit,coast=drop_phases((1,85,0),(1,84,1),(1,84,2))
