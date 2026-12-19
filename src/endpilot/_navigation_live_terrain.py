@@ -1,0 +1,217 @@
+"""Original column and edit observations for one stock Overworld action."""
+
+import asyncio
+
+from bedrock_protocol import DecodeError
+
+from ._navigation_opening import OriginalOpening
+from ._navigation_sections import SectionQuery, UnusableSectionReply
+
+_MIN_Y, _MAX_Y = -4, 20
+
+
+def _xyz(pos):
+    return int(pos.x), int(pos.y), int(pos.z)
+
+
+class TerrainCut:
+    def __init__(self, source, query, wire):
+        self._source = source
+        self.query = query
+        self._wire = wire
+        self.ready = asyncio.Event()
+        self.rows_and_proof = None
+        self.reason: str | None = None
+
+    def current(self) -> bool:
+        return (self.reason is None and self.rows_and_proof is not None
+                and self._source._pending is self and not self._source._closed)
+
+    def _invalidate(self, reason: str):
+        if self.reason is None:
+            self.reason = reason
+            self.ready.set()
+
+
+class LiveTerrain:
+    """Watch the same login and PLAY reader; do not promote replay or cache."""
+
+    def __init__(self, packets):
+        if packets.protocol.number != 2225:
+            raise ValueError("unsupported live terrain protocol")
+        self._packets = packets
+        self._bounds = None
+        self._columns: dict[tuple[int, int], int] = {}
+        self._changed = asyncio.Event()
+        self._pending: TerrainCut | None = None
+        self._closed: str | None = None
+        self._opening: OriginalOpening | None = None
+        self._playing = False
+        self._early_motion: set[int] = set()
+
+    def observe_join(self, raw):
+        """Caller provides only original reads from the initial JOIN loop."""
+        if not self._playing and self._opening is None:
+            self._observe(raw, playing=False)
+
+    def observe_play(self, raw):
+        if self._packets._original_play_order(raw) is not None:
+            self._playing = True
+            self._observe(raw, playing=True)
+
+    async def wait_announced(self, query: SectionQuery, opening: OriginalOpening):
+        self._bind(opening)
+        while True:
+            if self._closed:
+                raise ValueError(self._closed)
+            if self._can_request(query):
+                return
+            self._changed.clear()
+            await self._changed.wait()
+
+    def begin(self, query: SectionQuery, opening: OriginalOpening, wire) -> TerrainCut:
+        self._bind(opening)
+        if (self._closed or not self._can_request(query) or self._pending is not None
+                or wire.packets is not self._packets or wire.request_cut is not None
+                or wire.task is not asyncio.current_task() or wire.reader is not self._packets._reader_task):
+            raise ValueError("the original terrain scope is unavailable")
+        self._pending = TerrainCut(self, query, wire)
+        return self._pending
+
+    def _bind(self, opening: OriginalOpening):
+        if (not isinstance(opening, OriginalOpening) or opening.packets is not self._packets
+                or (self._opening is not None and opening is not self._opening)):
+            raise ValueError("terrain requires the original player life")
+        self._opening = opening
+        if opening.runtime_id in self._early_motion or 0 in self._early_motion:
+            self.close("original ready pose changed")
+        self._early_motion.clear()
+
+    def close(self, reason: str = "original terrain observer closed"):
+        if self._closed is None:
+            self._closed = reason
+            if self._pending is not None:
+                self._pending._invalidate(reason)
+            self._changed.set()
+
+    def _published(self, x, z) -> bool:
+        box = self._bounds
+        return box is not None and box[0] <= x <= box[1] and box[2] <= z <= box[3]
+
+    def _can_request(self, query: SectionQuery) -> bool:
+        return all(self._published(x, z) and _MIN_Y <= y < self._columns.get((x, z), _MIN_Y)
+                   for x, y, z in query.keys)
+
+    def _observe(self, raw, *, playing):
+        if self._closed:
+            return
+        p = self._packets.protocol
+        b = p.binding
+        kind = raw.packet_id
+        if (kind in (b.ChangeDimensionPacket.ID, b.DisconnectPacket.ID, b.DeathInfoPacket.ID)
+                or playing and kind in (b.CorrectPlayerMovePredictionPacket.ID,
+                                      b.ServerPlayerPostMovePositionPacket.ID)):
+            self.close("original player world changed")
+            return
+        interest = (b.NetworkChunkPublisherUpdatePacket.ID, b.LevelChunkPacket.ID, b.DimensionDataPacket.ID)
+        if playing:
+            interest += (b.RespawnPacket.ID, b.SubChunkPacket.ID, b.UpdateBlockPacket.ID,
+                         b.UpdateBlockSyncedPacket.ID, b.UpdateSubChunkBlocksPacket.ID,
+                         b.MovePlayerPacket.ID, b.MoveActorAbsolutePacket.ID,
+                         b.MoveActorDeltaPacket.ID, b.SetActorMotionPacket.ID)
+        if kind not in interest:
+            return
+        # Before the request no block delta can overwrite its later snapshot.
+        cut = self._pending
+        active = cut is not None and cut._wire.request_cut is not None and cut.reason is None
+        if kind in (b.SubChunkPacket.ID, b.UpdateBlockPacket.ID, b.UpdateBlockSyncedPacket.ID,
+                    b.UpdateSubChunkBlocksPacket.ID) and not active:
+            return
+        try:
+            packet = p.decode(raw)
+            if raw.header != kind or p.encode(packet) != raw:
+                raise ValueError("noncanonical terrain observation")
+            if kind == b.NetworkChunkPublisherUpdatePacket.ID:
+                x, _, z = _xyz(packet.position)
+                r = int(packet.radius)
+                self._bounds = ((x-r) >> 4, (x+r) >> 4, (z-r) >> 4, (z+r) >> 4)
+                self._columns = {key: stop for key, stop in self._columns.items() if self._published(*key)}
+                if cut is not None and not self._can_request(cut.query):
+                    cut._invalidate("selected terrain left publication")
+                self._changed.set()
+            elif kind == b.LevelChunkPacket.ID:
+                self._observe_column(packet)
+            elif kind == b.DimensionDataPacket.ID:
+                if any(int(d.dimension_type) == 0 and (d.min_y, d.height_range) != (-64, 384)
+                       for d in packet.dimension_definitions.values()):
+                    self.close("unsupported original Overworld height")
+            elif kind == b.RespawnPacket.ID:
+                self._pose_changed(int(packet.runtime_id))
+            elif kind == b.MovePlayerPacket.ID:
+                self._pose_changed(int(packet.player_id))
+            elif kind in (b.MoveActorAbsolutePacket.ID, b.MoveActorDeltaPacket.ID):
+                self._pose_changed(int(packet.move_data.runtime_id))
+            elif kind == b.SetActorMotionPacket.ID:
+                if any((packet.motion.x, packet.motion.y, packet.motion.z)):
+                    self._pose_changed(int(packet.runtime_id))
+            elif kind == b.SubChunkPacket.ID:
+                self._observe_reply(cut, packet, raw)
+            elif kind == b.UpdateSubChunkBlocksPacket.ID:
+                layers = (packet.blocks_changed.standards, packet.blocks_changed.extras)
+                if any(_xyz(change.pos) in cut.query.owners for layer in layers for change in layer):
+                    cut._invalidate("selected terrain changed")
+            elif _xyz(packet.pos) in cut.query.owners:
+                cut._invalidate("selected terrain changed")
+        except (DecodeError, TypeError, ValueError):
+            self.close("invalid original terrain observation")
+
+    def _pose_changed(self, runtime: int):
+        opening = self._opening
+        if opening is None:
+            self._early_motion.add(runtime)
+            if len(self._early_motion) > 32:
+                self.close("original ready pose is unavailable")
+        elif runtime in (0, opening.runtime_id):
+            self.close("original ready pose changed")
+
+    def _observe_column(self, packet):
+        if int(packet.dimension_id) != 0 or packet.is_client_biome_update:
+            return
+        column = int(packet.pos.x), int(packet.pos.z)
+        if self._bounds is not None and not self._published(*column):
+            return
+        cut = self._pending
+        if cut is not None and any((x, z) == column for x, _, z in cut.query.keys):
+            cut._invalidate("selected terrain column was replaced")
+        limit = packet.client_request_sub_chunk_limit
+        if (not packet.cache_enabled and packet.sub_chunks_count == 0
+                and limit is not None and -1 <= int(limit) <= _MAX_Y - _MIN_Y):
+            self._columns[column] = _MAX_Y if limit == -1 else _MIN_Y + int(limit)
+            if len(self._columns) > 4096:
+                self.close("too many original terrain columns")
+        else:
+            self._columns.pop(column, None)
+        self._changed.set()
+
+    def _observe_reply(self, cut, packet, raw):
+        if int(packet.dimension_type) != 0:
+            return
+        x, y, z = center = _xyz(packet.center_pos)
+        keys = cut.query.keys
+        if center != cut.query.center and not any(
+                (x+dx, y+dy, z+dz) in keys
+                for entry in packet.sub_chunk_data for dx, dy, dz in (_xyz(entry.sub_chunk_pos_offset),)):
+            return
+        proof = self._packets._original_play_proof(raw)
+        if proof is None or proof.ingress <= cut._wire.request_cut:
+            return
+        if cut.rows_and_proof is not None:
+            cut._invalidate("selected terrain reply was replaced")
+            return
+        try:
+            rows = cut.query.decode(self._packets.protocol, raw)
+        except UnusableSectionReply:
+            cut._invalidate("original terrain reply did not match the request")
+            return
+        cut.rows_and_proof = rows, proof
+        cut.ready.set()
