@@ -60,6 +60,14 @@ class NavigationPlanCore(TestCase):
         route=plan_dry_route(rows,start,end[::2],bounds)
         self.assertEqual(route.cells,(start,lip,landing,end))
         self.assertEqual(plan_dry_route(rows,start,end[::2],bounds,goal_y=71),route)
+        frames=compile_dry_motion(route,(5.5,71.62001037597656,6.5),(0.,0.),max_frames=76)
+        edges=[(i,f.jump_edge) for i,f in enumerate(frames) if f.jump_edge]
+        self.assertEqual([edge for _,edge in edges],[1,-1])
+        self.assertEqual(edges[1][0],edges[0][0]+1)
+        self.assertGreater(max(f.position[1] for f in frames),72.85)
+        self.assertTrue(any(f.effort and f.look[1]==-90. for f in frames[edges[1][0]+1:]))
+        self.assertAlmostEqual(frames[-1].position[1],72.62,places=4)
+        self.assertEqual((frames[-1].effort,frames[-1].delta),(0.,(0.,0.,0.)))
         with self.assertRaises(NoDryRoute):
             plan_dry_route(rows,lip,end[::2],(5,7,6,8),goal_y=71)
         roof=(5,73,7)  # Clear at walking height, blocked at jump peak.

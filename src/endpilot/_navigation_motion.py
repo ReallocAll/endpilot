@@ -32,6 +32,7 @@ class DryFrame:
     position: XYZ  # Eye position as encoded on the wire.
     delta: XYZ
     effort: float
+    jump_edge: int = 0
 
     def packet(self, protocol, tick: int):
         """Encode a caller-supplied session tick; not an ownership grant."""
@@ -44,6 +45,13 @@ class DryFrame:
         dx, dy, dz = self.delta
         facing = b.Vec2(x=pitch, y=yaw)
         axis = b.Vec2(x=0., y=self.effort)
+        flags = b.PlayerAuthInputPacket.InputData
+        inputs = [flags.UP] if self.effort else []
+        if self.jump_edge==1:
+            inputs.extend((flags.JUMPING, flags.JUMP_CURRENT_RAW, flags.JUMP_DOWN,
+                           flags.JUMP_PRESSED_RAW, flags.START_JUMPING, flags.WANT_UP))
+        elif self.jump_edge==-1:
+            inputs.append(flags.JUMP_RELEASED_RAW)
         return b.PlayerAuthInputPacket(
             rot=facing, interact_rotation=facing, y_head_rot=yaw,
             pos=b.Vec3(x=x, y=eye, z=z),
@@ -52,7 +60,7 @@ class DryFrame:
             camera_orientation=b.Vec3(x=-sin(y)*cos(p), y=-sin(p), z=cos(y)*cos(p)),
             input_mode=b.InputMode.MOUSE, play_mode=b.ClientPlayMode.NORMAL,
             new_interaction_model=b.NewInteractionModel.CROSSHAIR,
-            input_data=[b.PlayerAuthInputPacket.InputData.UP] if self.effort else [],
+            input_data=inputs,
             client_tick=tick,
         )
 
@@ -106,9 +114,9 @@ def _effort(state: _State, origin: XZ, target: Cell, heading: Heading) -> float:
 
 
 def _frame(state: _State, origin: XZ, heading: Heading, effort: float, feet: float,
-           vertical: float=0.) -> DryFrame:
+           vertical: float=0., jump_edge: int=0, *, eye_offset: float=1.62) -> DryFrame:
     x,z=_wire_center(state.center(origin))
-    return DryFrame((0.,_YAW[heading]),(x,feet+1.62,z),(state.carry[0],vertical,state.carry[1]),effort)
+    return DryFrame((0.,_YAW[heading]),(x,feet+eye_offset,z),(state.carry[0],vertical,state.carry[1]),effort,jump_edge)
 
 
 def _approach_turn(state: _State, origin: XZ, begin: Cell, joint: Cell):
@@ -132,8 +140,7 @@ def _at_goal(state: _State, origin: XZ, target: Cell) -> bool:
                for x,z in (center,_wire_center(center)))
 
 
-def _flat_frames(route: DryRoute, origin: XZ):
-    state=_State()
+def _flat_frames(route: DryRoute, origin: XZ, state: _State = _State()):
     spans=route.spans
     for begin,joint in spans[:-1]:
         state=yield from _approach_turn(state,origin,begin,joint)
@@ -199,6 +206,74 @@ def _drop_frames(route: DryRoute, origin: XZ):
             return
 
 
+def _rise_frames(route: DryRoute, origin: XZ, eye_offset: float):
+    cells=route.cells
+    rises=[i for i,(a,b) in enumerate(zip(cells,cells[1:])) if a[1]!=b[1]]
+    if len(rises)!=1 or rises[0]<1:
+        raise NoDryMotion("expected one rise after a dry run-up")
+    i=rises[0]
+    runway,lip,landing=cells[i-1:i+2]
+    heading=_heading(lip,landing)
+    if landing[1]!=lip[1]+1 or _heading(runway,lip)!=heading:
+        raise NoDryMotion("rise requires a same-heading lower approach")
+    state=_State()
+    for begin,joint in DryRoute(cells[:i]).spans:
+        state=yield from _approach_turn(state,origin,begin,joint)
+    lower_lane=_lane(runway,lip)
+    for _ in range(12):
+        center=state.center(origin)
+        distance=_remaining(center,lip,heading)
+        carry=sum(v*h for v,h in zip(state.carry,heading,strict=True))
+        # With the jump ahead, taper towards a local launch envelope, not a tick.
+        if (.095<=distance<=.12 and .010<=carry<=.018
+                and all(abs(v-carry*h)<.003 for v,h in zip(state.carry,heading,strict=True))):
+            break
+        effort=0. if distance-carry/(1-_GROUND_DRAG)<=.10 else (1. if distance>.80 else .75)
+        state=_ground_step(state,heading,effort,origin,lower_lane)
+        yield _frame(state,origin,heading,effort,lip[1],eye_offset=eye_offset)
+    else:
+        raise NoDryMotion("no calibrated rise launch")
+
+    lane=_lane(lip,landing)
+    y,dy=float(lip[1]),.42
+    for tick in range(12):
+        effort=.5 if tick==0 else (0. if dy<0 and y+dy<=landing[1] else 1.)
+        if tick==0:
+            state=_ground_step(state,heading,effort,origin,lane)
+        else:
+            delta=tuple(v+.02*h*effort for v,h in zip(state.carry,heading,strict=True))
+            state=_State(tuple(p+d for p,d in zip(state.offset,delta,strict=True)),
+                         tuple(v*_AIR_DRAG for v in delta))
+        y_next=y+dy
+        center=state.center(origin)
+        for p in (center,_wire_center(center)):
+            if not _inside(p,lane):
+                raise NoDryMotion("outside rise corridor")
+            if min(y,y_next)<landing[1] and dy>0 and _remaining(p,lip,heading)<-.5+_BODY_HALF_WIDTH:
+                raise NoDryMotion("rising body would hit the ledge")
+        if y_next<=landing[1] and dy<0:
+            # Clamp to the route's proved upper plane only after entering its support.
+            if any(_remaining(p,landing,heading)>.30 for p in (center,_wire_center(center))):
+                raise NoDryMotion("predicted rise misses upper support")
+            yield _frame(state,origin,heading,effort,landing[1],eye_offset=eye_offset)
+            break
+        dy=_fall_velocity(dy)
+        y=y_next
+        yield _frame(state,origin,heading,effort,y,dy,1 if tick==0 else -1 if tick==1 else 0,
+                     eye_offset=eye_offset)
+    else:
+        raise NoDryMotion("rise did not land")
+
+    while state.carry!=(0.,0.):
+        state=_ground_step(state,heading,0.,origin,lane)
+        yield _frame(state,origin,heading,0.,landing[1],eye_offset=eye_offset)
+    if not _at_goal(state,origin,landing):
+        raise NoDryMotion("rise did not settle on its upper stance")
+    yield _frame(state,origin,heading,0.,landing[1],eye_offset=eye_offset)
+    if i+2<len(cells):
+        yield from _flat_frames(DryRoute(cells[i+1:]),origin,state)
+
+
 def opening_reverse(look: tuple[float, float]) -> Cell:
     """The one first step a centered stock opening cannot execute."""
     if look[0] == 0. and look[1] in (0., 90., -90., 180., -180.):
@@ -218,14 +293,18 @@ def compile_dry_motion(route: DryRoute, ready: XYZ, look: tuple[float, float], *
     reverse = opening_reverse(look)
     if (not all(map(isfinite,ready)) or ready[::2]!=origin or abs(ready[1]-1.62-y)>2**-14):
         raise NoDryMotion("not a dry centered original opening")
-    if any(abs(a[0]-b[0])+abs(a[2]-b[2])!=1 or b[1]-a[1] not in (0,-1)
+    if any(abs(a[0]-b[0])+abs(a[2]-b[2])!=1 or b[1]-a[1] not in (-1,0,1)
            for a,b in zip(route.cells,route.cells[1:])):
         raise NoDryMotion("unsupported dry route transition")
     if _heading(*route.cells[:2]) == reverse[::2]:
         raise NoDryMotion("opening turn outside the supported range")
     frames=[DryFrame(look,ready,(0.,0.,0.),0.)]*_OPENING_NEUTRALS
-    motion=_flat_frames if y==route.cells[-1][1] else _drop_frames
-    for frame in motion(route,origin):
+    if any(b[1]>a[1] for a,b in zip(route.cells,route.cells[1:])):
+        program=_rise_frames(route,origin,ready[1]-y)
+    else:
+        motion=_flat_frames if y==route.cells[-1][1] else _drop_frames
+        program=motion(route,origin)
+    for frame in program:
         if len(frames)==max_frames:
             raise NoDryMotion("input_budget")
         frames.append(frame)
