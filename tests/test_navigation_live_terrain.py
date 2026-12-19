@@ -71,7 +71,7 @@ class LiveTerrainTest(IsolatedAsyncioTestCase):
         cut = None
         self.wire.begin((self.p.encode(self.request),),lambda:cut is not None and cut.current())
         await self.emit()
-        with self.assertRaisesRegex(ValueError, "terrain scope"):
+        with self.assertRaisesRegex(ValueError, "terrain_scope"):
             self.source.begin((self.query,), self.opening, self.wire)
         wait = asyncio.create_task(self.source.wait_announced((self.query,), self.opening))
         self.addAsyncCleanup(self._cancel, wait)
@@ -82,7 +82,7 @@ class LiveTerrainTest(IsolatedAsyncioTestCase):
         await self.emit(self.column)
         await asyncio.wait_for(wait, 1.)
         cut = self.source.begin((self.query,), self.opening, self.wire)
-        with self.assertRaisesRegex(ValueError, "terrain scope"):
+        with self.assertRaisesRegex(ValueError, "terrain_scope"):
             self.source.begin((self.query,), self.opening, self.wire)
         await self.emit(self.reply)
         self.assertFalse(cut.ready.is_set())
@@ -107,9 +107,9 @@ class LiveTerrainTest(IsolatedAsyncioTestCase):
         await self.emit(self.b.MovePlayerPacket(player_id=8))
         await self.source.wait_announced((self.query,), self.opening)
         await self.emit(self.b.MovePlayerPacket(player_id=7))
-        with self.assertRaisesRegex(ValueError, "ready pose"):
+        with self.assertRaisesRegex(ValueError, "navigation_pose_changed"):
             await self.source.wait_announced((self.query,), self.opening)
-        with self.assertRaisesRegex(ValueError, "terrain scope"):
+        with self.assertRaisesRegex(ValueError, "terrain_scope"):
             self.source.begin((self.query,), self.opening, self.wire)
 
     async def test_two_exact_reads_before_one_input_lane_or_first_edit_revokes(self):
@@ -136,7 +136,7 @@ class LiveTerrainTest(IsolatedAsyncioTestCase):
                 a,c=map(p.encode,(self.request,request))
                 self.wire.begin((a,c),current)
                 await self.source.wait_announced(queries,self.opening)
-                with self.assertRaisesRegex(ValueError,"terrain scope"):
+                with self.assertRaisesRegex(ValueError,"terrain_scope"):
                     self.source.begin((self.query,self.query),self.opening,self.wire)
                 cut=self.source.begin(queries,self.opening,self.wire)
                 with self.assertRaisesRegex(RuntimeError,"next registered"):
@@ -154,7 +154,7 @@ class LiveTerrainTest(IsolatedAsyncioTestCase):
                     await self.emit(bad)
                     self.assertTrue(cut.ready.is_set())
                     self.assertFalse(cut.current())
-                    with self.assertRaisesRegex(ValueError,"selected terrain"):
+                    with self.assertRaisesRegex(ValueError,r"terrain_(cell_changed|receipt_replaced)"):
                         cut.take(current)
                 await self.emit(reply)
                 if change is None:
@@ -200,7 +200,7 @@ class LiveTerrainTest(IsolatedAsyncioTestCase):
                 async def resume():
                     self.wire.resume()
                     if edited:
-                        with self.assertRaisesRegex(ValueError,"selected terrain changed"):
+                        with self.assertRaisesRegex(ValueError,"terrain_cell_changed"):
                             await cut.add_cold(other,self.opening)
                         return
                     self.assertEqual(set(await cut.add_cold(other,self.opening)),other.owners)

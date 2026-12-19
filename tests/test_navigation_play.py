@@ -3,7 +3,7 @@ import asyncio
 from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 
-from endpilot.compression import PacketConnection
+from endpilot.compression import PacketConnection, _NavigationWireError
 from endpilot.protocol import Protocol, RawPacket, read_batch, write_batch
 
 
@@ -264,8 +264,9 @@ class NavigationPlay(IsolatedAsyncioTestCase):
         await asyncio.wait_for(paused.wait(),1.)
         self.assertFalse(packets._replayed)
         self.assertIsNone(packets._original_play_order(replay))
-        with self.assertRaisesRegex(RuntimeError,"not yet applied"):
+        with self.assertRaisesRegex(_NavigationWireError,"not yet applied") as blocked:
             await packets.send(b.PlayerAuthInputPacket(client_tick=1),_navigation_wire=owner)
+        self.assertEqual(blocked.exception.code,"play_dispatch_pending")
         self.assertEqual(sent,[b.SubChunkRequestPacket.ID])
         self.assertTrue(owner.retired)
 
@@ -326,3 +327,26 @@ class NavigationPlay(IsolatedAsyncioTestCase):
                 self.assertEqual([row.header for row in sent],[175,144,144]+([] if revoke else [144]))
                 with self.assertRaisesRegex(RuntimeError,"no retained"):
                     owner.resume()
+
+    async def test_owned_lower_write_error_exposes_only_its_fixed_reason(self):
+        p=Protocol(2225)
+        b=p.binding
+        link=_Wire(write_batch([]))
+        attempted=[]
+        async def send(data):
+            attempted.extend(read_batch(data))
+            raise RuntimeError("internal /tmp/private transport detail")
+        link.send=send
+        settings=b.NetworkSettingsPacket(compression_algorithm=b.PacketCompressionAlgorithm.NONE)
+        packets=PacketConnection(link,p,settings)
+        self.addAsyncCleanup(packets.close)
+        owner=packets._claim_navigation_wire()
+        packets.start_receiving()
+        request=p.encode(b.SubChunkRequestPacket())
+        owner.begin((request,),lambda:True)
+        with self.assertRaises(_NavigationWireError) as problem:
+            await packets.send(request,_navigation_wire=owner)
+        self.assertEqual(problem.exception.code,"transport_write_uncertain")
+        self.assertNotIn("/tmp",str(problem.exception))
+        self.assertTrue(owner.retired)
+        self.assertEqual(attempted,[request])

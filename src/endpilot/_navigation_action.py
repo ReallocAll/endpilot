@@ -10,6 +10,7 @@ from ._navigation_plan import NoDryRoute, plan_dry_region, plan_dry_route
 from ._navigation_sections import SectionQuery
 from ._navigation_terrain import signed_section, standing_box
 from .client_clock import TICK_PERIOD_NS
+from .compression import _NavigationWireError
 from .navigation import FootGoal, NearXZGoal, NavigationResult, XZGoal
 
 
@@ -112,6 +113,16 @@ class OwnedNavigation:
                 and self.game_mode() == self.packets.protocol.binding.GameType.SURVIVAL
                 and self.controls.current())
 
+    def _wire_reason(self, error: _NavigationWireError, cut) -> str:
+        if error.code == "wire_scope_unavailable":
+            if cut is not None and cut.reason is not None:
+                return cut.reason
+            if self.session._end_state.result is not None or self.session._dimensions.active is not None:
+                return "navigation_life_changed"
+            if cut is not None and cut.current() and self.wire.terrain_current is not None:
+                return "movement_state_unavailable"
+        return error.code
+
     @staticmethod
     def _validate_budget(ticks, timeout):
         if type(ticks) is not int or not 4 < ticks <= 160:
@@ -192,8 +203,12 @@ class OwnedNavigation:
             return NavigationResult("unknown", submitted, reason="navigation_timeout")
         except (NoDryRoute, NoDryMotion) as error:
             return NavigationResult("unknown", submitted, reason=str(error))
-        except (RuntimeError, ConnectionError, ValueError):
-            return NavigationResult("unknown", submitted, reason="navigation_interrupted")
+        except _NavigationWireError as error:
+            return NavigationResult("unknown", submitted, reason=self._wire_reason(error, cut))
+        except ConnectionError:
+            return NavigationResult("unknown", submitted, reason="navigation_transport_unavailable")
+        except (RuntimeError, ValueError):
+            return NavigationResult("unknown", submitted, reason=self.terrain._closed or "navigation_interrupted")
         finally:
             if self._retained is None:
                 self.wire.retire()
@@ -228,7 +243,7 @@ class OwnedNavigation:
                         fresh=SectionQuery(frozenset(missing))
                         rows=rows|await cut.add_cold(fresh, self.session._navigation_opening)
                     except ValueError as error:
-                        raise NoDryRoute(str(error)) from error
+                        raise NoDryRoute(cut.reason or "unsupported_resume_scope") from error
                 route = plan_dry_route(rows, start, target, bounds, goal_y=start[1])
                 if len(route.spans) != 1:
                     raise NoDryRoute("unsupported_resume_scope")
@@ -249,7 +264,11 @@ class OwnedNavigation:
             return NavigationResult("unknown", submitted, reason="navigation_timeout")
         except (NoDryRoute, NoDryMotion) as error:
             return NavigationResult("unknown", submitted, reason=str(error))
-        except (RuntimeError, ConnectionError):
+        except _NavigationWireError as error:
+            return NavigationResult("unknown", submitted, reason=self._wire_reason(error, cut))
+        except ConnectionError:
+            return NavigationResult("unknown", submitted, reason="navigation_transport_unavailable")
+        except RuntimeError:
             return NavigationResult("unknown", submitted, reason="navigation_interrupted")
         finally:
             self.wire.retire()

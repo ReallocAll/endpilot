@@ -157,6 +157,12 @@ class _PlayPacketProof:
     ingress: int
 
 
+class _NavigationWireError(RuntimeError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
 class _NavigationWire:
     """One opt-in writer; the caller still owns start and terrain validation."""
 
@@ -175,7 +181,7 @@ class _NavigationWire:
         reader, task = self.packets._reader_task, asyncio.current_task()
         if (self.retired or self.reader is not None or task is None or reader is None
                 or reader is task or reader.done() or reader.cancelling()):
-            raise RuntimeError("owned navigation requires an unused original reader and writer")
+            raise _NavigationWireError("wire_owner_unavailable", "owned navigation requires an unused original reader and writer")
         header = self.packets.protocol.binding.SubChunkRequestPacket.ID
         if (type(requests) is not tuple or not 1 <= len(requests) <= 2
                 or any(type(raw) is not RawPacket or raw.header != header or type(raw.body) is not bytes
@@ -187,10 +193,10 @@ class _NavigationWire:
 
     def _require_owner(self):
         if (self.retired or self.in_flight or self.task is None
-                or self.task is not asyncio.current_task() or self.task.cancelling()
-                or self.reader is not self.packets._reader_task
-                or self.reader.done() or self.reader.cancelling()):
-            raise RuntimeError("the player input and terrain writer is exclusively owned")
+                or self.task is not asyncio.current_task() or self.task.cancelling()):
+            raise _NavigationWireError("wire_owner_unavailable", "the player input and terrain writer is exclusively owned")
+        if self.reader is not self.packets._reader_task or self.reader.done() or self.reader.cancelling():
+            raise _NavigationWireError("play_reader_unavailable", "the original PLAY reader is unavailable")
 
     def admit_terrain(self, proof: _PlayPacketProof, current: Callable[[], bool]):
         """Consume the current request's proof without making past reads replaceable."""
@@ -201,12 +207,13 @@ class _NavigationWire:
                 or (self.terrain_current is not None and self.terrain_current is not current)
                 or proof.packets is not self.packets or proof.reader is not self.reader
                 or not cut<proof.ingress<=play.ingress or proof.order>play.order
-                or proof.raw.header != self.packets.protocol.binding.SubChunkPacket.ID
-                or current() is not True or self._request_current() is not True):
-            raise RuntimeError("navigation needs the original live terrain cut")
+                or proof.raw.header != self.packets.protocol.binding.SubChunkPacket.ID):
+            raise _NavigationWireError("wire_terrain_receipt_invalid", "navigation needs the original live terrain cut")
+        if current() is not True or self._request_current() is not True:
+            raise _NavigationWireError("wire_scope_unavailable", "navigation needs the original live terrain cut")
         self._require_owner()
         if play.receipt is not proof or self.request_cut != cut or self.read_count != index:
-            raise RuntimeError("the original live terrain cut was already consumed")
+            raise _NavigationWireError("wire_terrain_receipt_consumed", "the original live terrain cut was already consumed")
         play.receipt = None
         self.request_cut = None
         self.read_count += 1
@@ -214,29 +221,29 @@ class _NavigationWire:
 
     def entered(self, raw: RawPacket, owner):
         if owner is not self:
-            raise RuntimeError("the player input and terrain writer is exclusively owned")
+            raise _NavigationWireError("wire_owner_unavailable", "the player input and terrain writer is exclusively owned")
         self._require_owner()
         binding = self.packets.protocol.binding
         request = raw.header == binding.SubChunkRequestPacket.ID
         if not request and raw.header != binding.PlayerAuthInputPacket.ID:
-            raise RuntimeError("navigation does not own a foreign sub-client lane")
+            raise _NavigationWireError("wire_packet_unowned", "navigation does not own a foreign sub-client lane")
         index = self.read_count
         if request:
             if self.request_cut is not None or index >= len(self._requests) or raw != self._requests[index]:
-                raise RuntimeError("not the next registered terrain request")
+                raise _NavigationWireError("wire_request_invalid", "not the next registered terrain request")
         elif index != len(self._requests):
-            raise RuntimeError("original terrain authority is incomplete")
+            raise _NavigationWireError("wire_terrain_incomplete", "original terrain authority is incomplete")
         if (self._request_current() is not True
                 or self.terrain_current is not None and self.terrain_current() is not True):
             self.retire()
-            raise RuntimeError("the original terrain authority is unavailable")
+            raise _NavigationWireError("wire_scope_unavailable", "the original terrain authority is unavailable")
         self._require_owner()
         if index != self.read_count or self.request_cut is not None:
-            raise RuntimeError("navigation terrain ownership changed before link entry")
+            raise _NavigationWireError("wire_owner_changed", "navigation terrain ownership changed before link entry")
         # A queued or suspended dispatch may withdraw the earlier terrain.
         if (index or not request) and self._unapplied():
             self.retire()
-            raise RuntimeError("a PLAY packet is not yet applied")
+            raise _NavigationWireError("play_dispatch_pending", "a PLAY packet is not yet applied")
         if self.packets._supplied is not None:
             self.packets._supplied.check_open()
         if request:
@@ -244,7 +251,7 @@ class _NavigationWire:
         else:
             packet = self.packets.protocol.decode(raw)
             if packet.client_tick != self.next_tick:
-                raise RuntimeError("navigation input tick is not consecutive")
+                raise _NavigationWireError("wire_tick_conflict", "navigation input tick is not consecutive")
             self.next_tick += 1
             self._entered_auth = raw
         self.in_flight = True
@@ -271,14 +278,17 @@ class _NavigationWire:
 
     def resume(self):
         if not self._parked or self.retired:
-            raise RuntimeError("no retained navigation submission")
+            raise _NavigationWireError("wire_resume_unavailable", "no retained navigation submission")
         self._parked, self._resumed = False, True
         self.task = asyncio.current_task()
         self._require_owner()
         # Keep the existing read count, currentness guards and global tick.
-        if self._unapplied() or self._request_current() is not True or self.terrain_current() is not True:
+        if self._unapplied():
             self.retire()
-            raise RuntimeError("the retained navigation scope is unavailable")
+            raise _NavigationWireError("play_dispatch_pending", "the retained navigation scope is unavailable")
+        if self._request_current() is not True or self.terrain_current() is not True:
+            self.retire()
+            raise _NavigationWireError("wire_scope_unavailable", "the retained navigation scope is unavailable")
         self._resume_tick = self.next_tick
 
     def register_cold(self, request: RawPacket):
@@ -287,9 +297,10 @@ class _NavigationWire:
                 or self.request_cut is not None or self.read_count != len(self._requests)
                 or type(request) is not RawPacket
                 or request.header != self.packets.protocol.binding.SubChunkRequestPacket.ID
-                or type(request.body) is not bytes or request in self._requests
-                or self._request_current() is not True or self.terrain_current() is not True):
-            raise RuntimeError("not an unused resumed terrain request")
+                or type(request.body) is not bytes or request in self._requests):
+            raise _NavigationWireError("wire_request_invalid", "not an unused resumed terrain request")
+        if self._request_current() is not True or self.terrain_current() is not True:
+            raise _NavigationWireError("wire_scope_unavailable", "not an unused resumed terrain request")
         self._require_owner()
         self._requests += (request,)
         self._cold_registered = True
@@ -368,20 +379,22 @@ class PacketConnection:
         # An unauthorized caller must not run a link-entry callback.
         if guard is not None and protected:
             if _navigation_wire is not guard:
-                raise RuntimeError("the player input and terrain writer is exclusively owned")
+                raise _NavigationWireError("wire_owner_unavailable", "the player input and terrain writer is exclusively owned")
             guard._require_owner()
         elif _navigation_wire is not None:
-            raise RuntimeError("no navigation authority for this packet")
+            raise _NavigationWireError("wire_packet_unowned", "no navigation authority for this packet")
         if _before_send is not None:
             _before_send()
         if protected and self._navigation_wire is not guard:
-            raise RuntimeError("navigation ownership changed before transport entry")
+            raise _NavigationWireError("wire_owner_changed", "navigation ownership changed before transport entry")
         if guard is not None and protected:
             guard.entered(raw, _navigation_wire)
             completed = False
             try:
                 await self._link.send(data)
                 completed = True
+            except (RuntimeError, ConnectionError, TimeoutError, ValueError) as error:
+                raise _NavigationWireError("transport_write_uncertain", "owned lower-link write did not complete") from error
             finally:
                 guard.finish(completed)
         else:
