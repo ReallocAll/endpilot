@@ -280,6 +280,8 @@ class JoinSession:
         self.command_catalog_packets: list[RawPacket] = []
         self.commands_enabled: bool | None = None
         self.movement_packets = []
+        self._navigation_opening_capture = None
+        self._navigation_opening = None
         self.item_use_packets = []
         self.entity_packets = []
         self.form_packets = []
@@ -289,6 +291,12 @@ class JoinSession:
         self.terrain_packets = []
         self.replayed_dimension_packets: list[RawPacket] = []
         self._dimensions = _DimensionTransitions(packets)
+
+    def _capture_navigation_opening(self) -> None:
+        if self.player_uuid is not None or self._navigation_opening_capture is not None:
+            raise RuntimeError("navigation opening capture must be selected before login")
+        from ._navigation_opening import OpeningCapture
+        self._navigation_opening_capture = OpeningCapture(self.packets)
 
     @property
     def enchantment_seed_at_join(self) -> int | None:
@@ -600,8 +608,11 @@ class JoinSession:
             login.connection_request, getattr(binding, "GraphicsMode", None),
         )
 
+        opening = self._navigation_opening_capture
         while not self.spawned:
             raw = await self.packets.recv_raw()
+            if opening is not None:
+                opening.original(raw)
             await self._receive_dimension_packet(raw)
             if raw.packet_id in item_use_ids:
                 # Keep the observation and reset order until StartGame identifies the local player.
@@ -634,6 +645,10 @@ class JoinSession:
                     initialized = binding.SetLocalPlayerAsInitializedPacket()
                     initialized.player_id = self.player_id
                     await self.packets.send(initialized)
+                    if opening is not None:
+                        opening.initialized()
+                        self._navigation_opening = opening.finish()
+                        self._navigation_opening_capture = None
                     self.spawned = True
                 elif int(status) != 0:
                     raise LoginRefused._from_packet(f"server refused login: {status}", packet)
@@ -810,6 +825,10 @@ class JoinSession:
                         await asyncio.to_thread(_block_identities_2193)
                 else:
                     self.has_custom_blocks = bool(game.block_properties)
+                if opening is not None:
+                    opening.start_game(game,self.player_uuid,verified_stock=(
+                        raw.header==binding.StartGamePacket.ID and self._verified_vanilla_palette_protocol==2225
+                        and self.player_game_type=="SURVIVAL"))
                 self.environment_packets.append(game)
                 self.player_state_packets.append(game)
                 if on_world_start is not None:
