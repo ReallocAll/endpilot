@@ -16,11 +16,14 @@ def _xyz(pos):
 
 
 class TerrainCut:
-    def __init__(self, source, queries, wire, sand_start):
+    def __init__(self, source, queries, wire, sand_start, detour_owners):
         self._source = source
         self.queries = queries
         self.keys = frozenset(key for query in queries for key in query.keys)
-        self.owners = frozenset(pos for query in queries for pos in query.owners)
+        self.owners = frozenset(pos for query in queries for pos in query.owners)-detour_owners
+        # A fringe edit rules out that owner's use in a detour, not the
+        # original narrow action. The chosen detour promotes its cut.
+        self._detour_owners = set(detour_owners)
         self._wire = wire
         self._sand_start = sand_start
         # Observe prospective dependencies from request entry; edits here
@@ -65,6 +68,15 @@ class TerrainCut:
             self._invalidate("terrain_cell_changed")
         elif pos in self._sand_shadow:
             self._sand_dirty.add(pos)
+        else:
+            self._detour_owners.discard(pos)
+
+    def detour_rows(self, rows):
+        return {pos:row for pos,row in rows.items() if pos in self.owners or pos in self._detour_owners}
+
+    def watch_detour(self):
+        self.owners |= self._detour_owners
+        self._detour_owners.clear()
 
     def _sand_extra(self, rows):
         x,y,z=self._sand_start
@@ -128,18 +140,21 @@ class LiveTerrain:
             self._changed.clear()
             await self._changed.wait()
 
-    def begin(self, queries: tuple[SectionQuery, ...], opening: OriginalOpening, wire, *, sand_start=None) -> TerrainCut:
+    def begin(self, queries: tuple[SectionQuery, ...], opening: OriginalOpening, wire, *,
+              sand_start=None, detour_owners=frozenset()) -> TerrainCut:
         self._bind(opening)
         keys = [key for query in queries for key in query.keys]
         p = self._packets.protocol
         if (not 1 <= len(queries) <= 2 or len(keys) != len(set(keys))
                 or sum(len(query.owners) for query in queries) > 4096
+                or detour_owners and (len(queries)!=1 or sand_start is not None
+                                      or not detour_owners<queries[0].owners)
                 or self._closed or not all(self._can_request(query) for query in queries)
                 or self._pending is not None or wire.packets is not self._packets or wire.request_cut is not None
                 or wire.task is not asyncio.current_task() or wire.reader is not self._packets._reader_task
                 or tuple(p.encode(query.packet(p)) for query in queries) != wire._requests):
             raise ValueError("terrain_scope_unavailable")
-        self._pending = TerrainCut(self, queries, wire, sand_start if len(queries)==1 else None)
+        self._pending = TerrainCut(self, queries, wire, sand_start if len(queries)==1 else None, detour_owners)
         return self._pending
 
     def _bind(self, opening: OriginalOpening):

@@ -193,8 +193,9 @@ def _one_xz_targets(rows, start, goal, goal_y, *, flat_only):
 
 def _dry_route_candidates(rows: Rows, start: Cell, goal: HorizontalGoal, bounds: GroundBounds, *,
                    max_work: int=2048, excluded_heading: Cell | None=None,
-                   goal_y: int | None=None, flat_only: bool=False, sand_floors=None) -> Iterator[DryRoute]:
-    """One bounded traversal over full dry stances, with exact endpoint semantics."""
+                   goal_y: int | None=None, flat_only: bool=False, sand_floors=None,
+                   detour: tuple[Rows, GroundBounds] | None=None) -> Iterator[DryRoute]:
+    """Bounded traversal over full dry stances, with exact endpoint semantics."""
     if type(max_work) is not int or not 1<=max_work<=2048:
         raise ValueError("invalid dry route work limit")
     try:
@@ -227,6 +228,15 @@ def _dry_route_candidates(rows: Rows, start: Cell, goal: HorizontalGoal, bounds:
                                  vertical=not flat_only,height_goal=height_goal):
         found=True
         yield route
+    if not found and detour is not None and search.budget:
+        # A proved straight-lane route keeps priority. Only a remaining
+        # fraction of the original frontier budget is available to detour.
+        alternate_rows,alternate_bounds = detour
+        alternate = _Search(alternate_rows,alternate_bounds,search.budget)
+        for route in alternate.traverse(start,ends,excluded_heading=excluded_heading,vertical=False):
+            found=True
+            yield route
+        search.unknown |= alternate.unknown
     if not found:
         raise NoDryRoute("geometry_unproven" if search.unknown else "ordinary_plan_unavailable")
 

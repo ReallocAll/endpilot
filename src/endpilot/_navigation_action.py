@@ -103,10 +103,35 @@ def _section_queries(owners, start, end):
         return SectionQuery(frozenset(head)),SectionQuery(frozenset(tail))
 
 
-def _compile_owned_point(rows, start, target, bounds, opening, goal, reverse, ticks, *, sand_floors=None):
+def _same_axis_detour(start, target, query, bounds):
+    """Add a passing lane only where the original signed reply already covers it."""
+    x,z = target
+    if x != start[0] and z != start[2]:
+        return query, bounds
+    # One lateral cell permits passing a one-cell obstruction. Its outer
+    # halo still needs proof, even if the lane was in the existing halo.
+    axis = 0 if x == start[0] else 2
+    i = axis//2
+    keys = frozenset(query.keys)
+    owners = query.owners
+    extended = list(bounds)
+    for edge,step in ((i,-1),(i+2,1)):
+        lane = frozenset(
+            (*p[:axis],p[axis]+step,*p[axis+1:]) for p in query.owners
+            if p[axis] == bounds[edge]+step)
+        if lane and all(signed_section(p) in keys for p in lane):
+            owners |= lane
+            extended[edge] += step
+    if owners == query.owners or len(owners)>4096:
+        return query, bounds
+    return SectionQuery(owners), tuple(extended)
+
+
+def _compile_owned_point(rows, start, target, bounds, opening, goal, reverse, ticks, *,
+                         sand_floors=None, detour=None):
     goal_y=goal.position[1] if type(goal) is FootGoal else None
     routes=_dry_route_candidates(rows,start,target,bounds,excluded_heading=reverse,goal_y=goal_y,
-                                 sand_floors=sand_floors)
+                                 sand_floors=sand_floors,detour=detour)
     refusal=None
     for route in islice(routes,2):
         if type(goal) is FootGoal and route.cells[-1]!=goal.position:
@@ -204,6 +229,11 @@ class OwnedNavigation:
         goal_y=goal.position[1] if type(goal) is FootGoal else None
         if goal_y is not None and abs(goal_y-start[1])>2:
             return result("unknown", 0, reason="unsupported_goal_height")
+        detour_owners = frozenset()
+        if goal_y == start[1] and len(queries)==1:
+            widened,detour_bounds = _same_axis_detour(start,target,queries[0],bounds)
+            detour_owners = widened.owners-queries[0].owners
+            queries = (widened,)
         submitted = 0
         authority_revision = self.player_state.flight_authorization_revision
         cut = None
@@ -223,7 +253,8 @@ class OwnedNavigation:
                 await self.terrain.wait_announced(queries, opening)
                 # Preserve existing Foot, region, split-read and resume semantics.
                 sand_start = start if type(goal) is XZGoal and len(queries)==1 else None
-                cut = self.terrain.begin(queries, opening, self.wire, sand_start=sand_start)
+                cut = self.terrain.begin(queries, opening, self.wire, sand_start=sand_start,
+                                         detour_owners=detour_owners)
                 rows = {}
                 for request in requests:
                     await self.packets.send(request, _navigation_wire=self.wire)
@@ -240,8 +271,17 @@ class OwnedNavigation:
                     if hypot(x-goal.position[0]-.5,z-goal.position[1]-.5)>goal.radius:
                         raise NoDryMotion("near_goal_model_outside_original_disk")
                 else:
+                    detour = None
+                    if detour_owners:
+                        detour = cut.detour_rows(rows),detour_bounds
+                        rows = {pos:row for pos,row in rows.items() if pos not in detour_owners}
                     route,frames=_compile_owned_point(rows,start,target,bounds,opening,goal,reverse,ticks,
-                                                       sand_floors=cut.sand_floors)
+                                                       sand_floors=cut.sand_floors,detour=detour)
+                    if detour is not None:
+                        xmin,zmin,xmax,zmax = bounds
+                        if any(not (xmin<=x<=xmax and zmin<=z<=zmax) for x,_,z in route.cells):
+                            cut.watch_detour()
+                            rows = detour[0]
 
                 final_tick = start_tick + len(frames) - 1
                 if asyncio.get_running_loop().time()>=action_timeout.when():

@@ -232,7 +232,7 @@ class LiveTerrainTest(IsolatedAsyncioTestCase):
 
 
 class OwnedSubmissionTest(IsolatedAsyncioTestCase):
-    async def _connected_bot(self, fault=None):
+    async def _connected_bot(self, fault=None, *, detour=None, requests=None):
         p = Protocol(2225)
         b = p.binding
         link = Link()
@@ -240,7 +240,8 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
             compression_algorithm=b.PacketCompressionAlgorithm.NONE))
         self.addAsyncCleanup(packets.close)
         terrain = LiveTerrain(packets)
-        opening = OriginalOpening(packets, UUID(int=1), 7, 9, (5.5, 71.62, 6.5), (0., 0.), 1, 2)
+        x = 1 if detour is not None else 5
+        opening = OriginalOpening(packets, UUID(int=1), 7, 9, (x+.5, 71.62, 6.5), (0., 0.), 1, 2)
         session = SimpleNamespace(
             packets=packets, _navigation_opening=opening, _navigation_live_terrain=terrain,
             _navigation_controls=SimpleNamespace(observe=lambda *_: None, current=lambda: True),
@@ -261,6 +262,12 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
         # One runtime palette bit per block; the only solid layer is Y69.
         slab = bytes((9, 1, 4, 3)) + bytes.fromhex("20002000") * 128
         slab += bytes.fromhex("04bffbddc00497ddf69c04")  # hashed air, then grass_block
+        if detour in ("blocked", "early", "with_reply", "late"):
+            # Occupy one body cell in the direct corridor at (1,70,9).
+            pos = x*256 + 9*16 + 6
+            slab = bytearray(slab)
+            slab[4+pos//8] |= 1 << (pos%8)
+            slab = bytes(slab)
         if fault in ("sand", "sand_early", "sand_late"):
             # Y69..66 sand over Y65 sandstone, with Y65 outside the base query.
             slab = bytes((9, 1, 4, 5)) + bytes.fromhex("58050000") * 256
@@ -269,6 +276,10 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
         update = p.encode(b.UpdateBlockSyncedPacket(pos=backing, layer=1) if fault in (
             "sand_early", "sand_late", "unrelated_shadow") else
             b.UpdateBlockPacket(pos=b.BlockPos(x=5, y=69, z=6)))
+        if detour is not None:
+            # Outer halo of the only available lateral lane, not on the
+            # original cut. Going the other way needs an unrequested section.
+            update = p.encode(b.UpdateBlockPacket(pos=b.BlockPos(x=3, y=70, z=9)))
         applied = asyncio.Event()
         packets.subscribe_raw(lambda raw: applied.set() if raw == update else None)
         auth = []
@@ -284,6 +295,8 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
             (raw,) = read_batch(payload)
             q = p.decode(raw)
             if raw.packet_id == 175:
+                if requests is not None:
+                    requests.append(raw)
                 entry = b.SubChunkPacket.SubChunkPacketData(
                     sub_chunk_pos_offset=q.sub_chunk_pos_offsets[0],
                     result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS,
@@ -292,11 +305,13 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
                     entry.result = b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR
                     entry.serialized_sub_chunk = None
                 reply = p.encode(b.SubChunkPacket(center_pos=q.center_pos, sub_chunk_data=[entry]))
-                prefix = [update] if fault in ("sand_early", "unrelated_shadow") else []
-                link.incoming.put_nowait(write_batch([*prefix,reply]))
+                prefix = [update] if fault in ("sand_early", "unrelated_shadow") or detour == "early" else []
+                suffix = [update] if detour == "with_reply" else []
+                link.incoming.put_nowait(write_batch([*prefix,reply,*suffix]))
             elif raw.packet_id == 144:
                 auth.append(q)
-                if fault in ("before_direction", "sand_late", "unrelated_shadow") and q.client_tick == 4:
+                if (fault in ("before_direction", "sand_late", "unrelated_shadow")
+                        or detour in ("late", "clear_dirty")) and q.client_tick == 4:
                     link.incoming.put_nowait(write_batch([update]))
                     await applied.wait()
                 if q.client_tick == 5 and fault == "write_failed":
@@ -369,6 +384,38 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
                         if entered == 5:
                             self.assertTrue(auth[4].input_data)
         self.assertIsNone(NavigationResult("reached",0).submission)
+
+    async def test_same_section_detour_watches_its_fringe_only_when_used(self):
+        p = Protocol(2225)
+        goal = FootGoal((1,70,11))
+        expected_request = SectionQuery(frozenset({(1,70,6)})).packet(p)
+        traces = {}
+        for case,reason,disposition in (
+            ("clear", "effect_unobserved", "complete"),
+            ("clear_dirty", "effect_unobserved", "complete"),
+            ("blocked", "effect_unobserved", "complete"),
+            ("early", "geometry_unproven", "not_started"),
+            ("with_reply", "geometry_unproven", "not_started"),
+            ("late", "terrain_cell_changed", "aborted"),
+        ):
+            with self.subTest(case=case):
+                requests = []
+                bot,auth,_ = await self._connected_bot(detour=case,requests=requests)
+                with patch("endpilot._navigation_action.TICK_PERIOD_NS",0):
+                    result = await bot.navigate(goal,ticks=80,timeout=1.)
+                self.assertEqual(requests,[p.encode(expected_request)])
+                self.assertEqual((result.status,result.reason,result.stand_position),("unknown",reason,None))
+                opening = 0 if disposition == "not_started" else 4
+                self.assertEqual(result.submission,NavigationSubmission(opening,disposition))
+                traces[case] = [p.encode(packet) for packet in auth]
+                if case == "blocked":
+                    self.assertTrue(any(packet.pos.x>2 for packet in auth))
+                elif case.startswith("clear"):
+                    self.assertTrue(all(packet.pos.x==1.5 for packet in auth))
+                else:
+                    self.assertEqual(len(auth),opening)
+        self.assertEqual(traces["clear"],traces["clear_dirty"])
+        self.assertEqual(traces["blocked"][:4],traces["late"])
 
     async def test_real_reader_watches_only_proved_backing_for_fresh_xz(self):
         traces = {}
