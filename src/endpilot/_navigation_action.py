@@ -6,13 +6,15 @@ from itertools import islice
 from math import hypot, isfinite, isqrt, prod
 from types import MappingProxyType
 
-from ._navigation_motion import _GOAL_RADIUS, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
+from ._navigation_motion import (
+    _GOAL_RADIUS, _OPENING_NEUTRALS, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse,
+)
 from ._navigation_plan import NoDryRoute, _dry_route_candidates, plan_dry_region, plan_dry_route
 from ._navigation_sections import SectionQuery
 from ._navigation_terrain import signed_section, standing_box
 from .client_clock import TICK_PERIOD_NS
 from .compression import _NavigationWireError
-from .navigation import FootGoal, NearXZGoal, NavigationResult, XZGoal
+from .navigation import FootGoal, NearXZGoal, NavigationResult, NavigationSubmission, XZGoal
 
 
 def _route_window(opening, goal):
@@ -161,26 +163,46 @@ class OwnedNavigation:
         if type(timeout) not in (int, float) or not isfinite(timeout) or timeout <= 0:
             raise ValueError("owned navigation needs a finite positive timeout")
 
+    def _result(self, status, frames, *, reason, start_tick, final_tick, opening_limit=0):
+        entered = self.wire.next_tick - start_tick
+        definite = max(0, self.wire.definite_auth_tick - start_tick + 1)
+        if final_tick is not None and self.wire.definite_auth_tick == final_tick:
+            disposition = "complete"
+        elif entered > definite:
+            disposition = "uncertain"
+        elif entered:
+            disposition = "aborted"
+        else:
+            disposition = "not_started"
+        return NavigationResult(status, frames, reason=reason,
+                                submission=NavigationSubmission(min(definite, opening_limit), disposition))
+
     async def navigate(self, goal, *, ticks, timeout):
         if self._retained is not None:
             retained, self._retained = self._retained, None
             return await self._resume(goal, retained, ticks=ticks, timeout=timeout)
+        start_tick, final_tick = self.wire.next_tick, None
+
+        def result(status, frames, *, reason):
+            return self._result(status, frames, reason=reason, start_tick=start_tick,
+                                final_tick=final_tick, opening_limit=_OPENING_NEUTRALS)
+
         if type(goal) not in (XZGoal, FootGoal, NearXZGoal):
-            return NavigationResult("rejected", 0, reason="unsupported_goal")
+            return result("rejected", 0, reason="unsupported_goal")
         self._validate_budget(ticks, timeout)
         opening = self.session._navigation_opening
         if opening is None:
-            return NavigationResult("unknown", 0, reason="original_stance_unavailable")
+            return result("unknown", 0, reason="original_stance_unavailable")
         if self.wire.task is not None or self.wire.retired:
-            return NavigationResult("unknown", 0, reason="opening_already_used")
+            return result("unknown", 0, reason="opening_already_used")
         try:
             start, target, bounds, queries = _route_window(opening, goal)
             reverse = opening_reverse(opening.look)
         except ValueError as error:
-            return NavigationResult("unknown", 0, reason=str(error))
+            return result("unknown", 0, reason=str(error))
         goal_y=goal.position[1] if type(goal) is FootGoal else None
         if goal_y is not None and abs(goal_y-start[1])>2:
-            return NavigationResult("unknown", 0, reason="unsupported_goal_height")
+            return result("unknown", 0, reason="unsupported_goal_height")
         submitted = 0
         authority_revision = self.player_state.flight_authorization_revision
         cut = None
@@ -204,9 +226,9 @@ class OwnedNavigation:
                     await self.packets.send(request, _navigation_wire=self.wire)
                     await cut.ready.wait()
                     if not cut.current() or cut.rows_and_proof is None:
-                        return NavigationResult("unknown", 0, reason=cut.reason or "terrain_cut_unavailable")
+                        return result("unknown", 0, reason=cut.reason or "terrain_cut_unavailable")
                     if not current():
-                        return NavigationResult("unknown", 0, reason="movement_state_unavailable")
+                        return result("unknown", 0, reason="movement_state_unavailable")
                     rows.update(cut.take(current))
                 if type(goal) is NearXZGoal:
                     route = plan_dry_region(rows, start, target, bounds, excluded_heading=reverse)
@@ -217,39 +239,45 @@ class OwnedNavigation:
                 else:
                     route,frames=_compile_owned_point(rows,start,target,bounds,opening,goal,reverse,ticks)
 
+                final_tick = start_tick + len(frames) - 1
                 if asyncio.get_running_loop().time()>=action_timeout.when():
                     raise TimeoutError
                 for tick, frame in enumerate(frames, 1):
                     if tick > 1:
                         await asyncio.sleep(TICK_PERIOD_NS / 1_000_000_000)
                     await self.packets.send(frame.packet(self.packets.protocol, tick), _navigation_wire=self.wire)
-                    submitted += tick > 4
+                    submitted += tick > _OPENING_NEUTRALS
                 terminal = frames[-1]
                 if (type(goal) is not NearXZGoal and all(cell[1]==start[1] for cell in route.cells)
                         and self.wire.park(p.encode(terminal.packet(p, self.wire.next_tick-1)))):
                     self._retained = terminal, MappingProxyType(rows), cut, asyncio.get_running_loop().time()
-                return NavigationResult("unknown", submitted, reason="effect_unobserved")
+                return result("unknown", submitted, reason="effect_unobserved")
         except TimeoutError:
-            return NavigationResult("unknown", submitted, reason="navigation_timeout")
+            return result("unknown", submitted, reason="navigation_timeout")
         except (NoDryRoute, NoDryMotion) as error:
-            return NavigationResult("unknown", submitted, reason=str(error))
+            return result("unknown", submitted, reason=str(error))
         except _NavigationWireError as error:
-            return NavigationResult("unknown", submitted, reason=self._wire_reason(error, cut))
+            return result("unknown", submitted, reason=self._wire_reason(error, cut))
         except ConnectionError:
-            return NavigationResult("unknown", submitted, reason="navigation_transport_unavailable")
+            return result("unknown", submitted, reason="navigation_transport_unavailable")
         except (RuntimeError, ValueError):
-            return NavigationResult("unknown", submitted, reason=self.terrain._closed or "navigation_interrupted")
+            return result("unknown", submitted, reason=self.terrain._closed or "navigation_interrupted")
         finally:
             if self._retained is None:
                 self.wire.retire()
 
     async def _resume(self, goal, retained, *, ticks, timeout):
         terminal, rows, cut, completed_at = retained
+        start_tick, final_tick = self.wire.next_tick, None
+
+        def result(status, frames, *, reason):
+            return self._result(status, frames, reason=reason, start_tick=start_tick, final_tick=final_tick)
+
         submitted = 0
         try:
             self.wire.resume()
             if type(goal) not in (XZGoal, FootGoal):
-                return NavigationResult("rejected", 0, reason="unsupported_goal")
+                return result("rejected", 0, reason="unsupported_goal")
             self._validate_budget(ticks, timeout)
             async with asyncio.timeout(timeout):
                 # The cell is just a geometry index. The compiler uses the precise
@@ -278,6 +306,7 @@ class OwnedNavigation:
                 if len(route.spans) != 1:
                     raise NoDryRoute("unsupported_resume_scope")
                 frames = compile_dry_resume(route, terminal, max_frames=ticks)
+                final_tick = start_tick + len(frames) - 1
                 period = TICK_PERIOD_NS / 1_000_000_000
                 loop = asyncio.get_running_loop()
                 remaining = completed_at + period - loop.time()
@@ -289,16 +318,16 @@ class OwnedNavigation:
                         await asyncio.sleep(period)
                     await self.packets.send(frame.packet(p, tick), _navigation_wire=self.wire)
                     submitted += 1
-                return NavigationResult("unknown", submitted, reason="effect_unobserved")
+                return result("unknown", submitted, reason="effect_unobserved")
         except TimeoutError:
-            return NavigationResult("unknown", submitted, reason="navigation_timeout")
+            return result("unknown", submitted, reason="navigation_timeout")
         except (NoDryRoute, NoDryMotion) as error:
-            return NavigationResult("unknown", submitted, reason=str(error))
+            return result("unknown", submitted, reason=str(error))
         except _NavigationWireError as error:
-            return NavigationResult("unknown", submitted, reason=self._wire_reason(error, cut))
+            return result("unknown", submitted, reason=self._wire_reason(error, cut))
         except ConnectionError:
-            return NavigationResult("unknown", submitted, reason="navigation_transport_unavailable")
+            return result("unknown", submitted, reason="navigation_transport_unavailable")
         except RuntimeError:
-            return NavigationResult("unknown", submitted, reason="navigation_interrupted")
+            return result("unknown", submitted, reason="navigation_interrupted")
         finally:
             self.wire.retire()

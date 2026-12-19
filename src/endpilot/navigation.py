@@ -570,6 +570,20 @@ class NavigationPlan:
 
 
 @dataclass(frozen=True, slots=True)
+class NavigationSubmission:
+    """Local player-input evidence, not an observed effect.
+
+    Not started means no input entered the wire, including opening neutrals.
+    Uncertain means an entered write did not definitely return. Aborted means
+    a definite prefix; complete includes the terminal neutral. None of these
+    states establishes server application, arrival, or permission to continue.
+    """
+
+    opening_frames: int
+    disposition: Literal["not_started", "aborted", "uncertain", "complete"]
+
+
+@dataclass(frozen=True, slots=True)
 class NavigationResult:
     """An execution outcome, submitted moving frames and final block faces.
 
@@ -582,6 +596,7 @@ class NavigationResult:
     stand_position: Cell | None = None
     matches: tuple[BlockFaceMatch, ...] = ()
     reason: str | None = None
+    submission: NavigationSubmission | None = None
 
 
 @dataclass(frozen=True, slots=True)

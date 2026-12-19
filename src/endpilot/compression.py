@@ -175,6 +175,7 @@ class _NavigationWire:
         self.in_flight = self.retired = False
         self._parked = self._resumed = self._cold_registered = False
         self._entered_auth = self._definite_auth = None
+        self.definite_auth_tick = 0
         self.next_tick = 1
 
     def begin(self, requests: tuple[RawPacket, ...], request_current: Callable[[], bool]):
@@ -309,6 +310,7 @@ class _NavigationWire:
         self.in_flight = False
         if completed and self._entered_auth is not None:
             self._definite_auth = self._entered_auth
+            self.definite_auth_tick = self.next_tick - 1
         self._entered_auth = None
         if not completed:
             # A failed or cancelled send may already have entered the link.

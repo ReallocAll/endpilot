@@ -56,7 +56,7 @@ from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, BlockFaceMatch, BlockInteractionGoal, BlockInteractionMatch,
     BlockPlacementGoal, BlockPlacementMatch, BlockRef, EntityNearGoal, EntityVisibilityGoal, FootGoal, NavigationCosts,
     NavigationEdit, NavigationEvent, NavigationGoal, NavigationPassage, NavigationPlan, NavigationResult, NavigationRules, NearGoal,
-    NearXZGoal, XZGoal, YGoal,
+    NavigationSubmission, NearXZGoal, XZGoal, YGoal,
 )
 from .placement import BoatPlacementResult, EntityPlacementResult, PlacementInventoryChange, PlacementResult, WaterBucketFillResult
 from .player_state import DeathEvent, ExperienceBalance, GlideBoostEvent, PlayerAbilities, PlayerEffect, PlayerVitals
@@ -211,6 +211,7 @@ __all__ = [
     "NavigationPlan",
     "NavigationResult",
     "NavigationRules",
+    "NavigationSubmission",
     "NavigationTarget",
     "NearGoal",
     "NearXZGoal",

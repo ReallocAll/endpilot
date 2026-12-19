@@ -1,9 +1,13 @@
 """Exercise terrain ownership through the real opt-in PacketConnection reader."""
 
 import asyncio
+from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
 from uuid import UUID
 
+from endpilot import Bot, FootGoal, NavigationResult, NavigationSubmission
+from endpilot._navigation_action import OwnedNavigation
 from endpilot._navigation_live_terrain import LiveTerrain
 from endpilot._navigation_opening import OriginalOpening
 from endpilot._navigation_sections import SectionQuery
@@ -225,3 +229,127 @@ class LiveTerrainTest(IsolatedAsyncioTestCase):
     async def _cancel(task):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+class OwnedSubmissionTest(IsolatedAsyncioTestCase):
+    async def _connected_bot(self, fault=None):
+        p = Protocol(2225)
+        b = p.binding
+        link = Link()
+        packets = PacketConnection(link, p, b.NetworkSettingsPacket(
+            compression_algorithm=b.PacketCompressionAlgorithm.NONE))
+        self.addAsyncCleanup(packets.close)
+        terrain = LiveTerrain(packets)
+        opening = OriginalOpening(packets, UUID(int=1), 7, 9, (5.5, 71.62, 6.5), (0., 0.), 1, 2)
+        session = SimpleNamespace(
+            packets=packets, _navigation_opening=opening, _navigation_live_terrain=terrain,
+            _navigation_controls=SimpleNamespace(observe=lambda *_: None, current=lambda: True),
+            _end_state=SimpleNamespace(result=None), _dimensions=SimpleNamespace(active=None),
+            player_id=7, player_unique_id=9,
+        )
+        state = SimpleNamespace(flight_authorization_revision=0, status_effects=lambda: (),
+                                _ordinary_ground_controls=lambda: True)
+        bot = Bot("SubmissionProof", protocol=2225)
+        bot._movement = bot._blocks = object()
+        bot._owned_navigation = OwnedNavigation(session, state, lambda: b.GameType.SURVIVAL)
+        for packet in (
+            b.NetworkChunkPublisherUpdatePacket(position=b.BlockPos(x=5, y=70, z=6), radius=32),
+            b.LevelChunkPacket(pos=b.ChunkPos(x=0, z=0), client_request_sub_chunk_limit=9),
+        ):
+            terrain.observe_join(p.encode(packet))
+        packets.start_receiving()
+        # One runtime palette bit per block; the only solid layer is Y69.
+        slab = bytes((9, 1, 4, 3)) + bytes.fromhex("20002000") * 128
+        slab += bytes.fromhex("04bffbddc00497ddf69c04")  # hashed air, then grass_block
+        update = p.encode(b.UpdateBlockPacket(pos=b.BlockPos(x=5, y=69, z=6)))
+        applied = asyncio.Event()
+        packets.subscribe_raw(lambda raw: applied.set() if raw == update else None)
+        auth = []
+        deadlines = []
+        original_timeout = asyncio.timeout
+
+        def timeout(seconds):
+            scope = original_timeout(seconds)
+            deadlines.append(scope)
+            return scope
+
+        async def send(payload):
+            (raw,) = read_batch(payload)
+            q = p.decode(raw)
+            if raw.packet_id == 175:
+                entry = b.SubChunkPacket.SubChunkPacketData(
+                    sub_chunk_pos_offset=q.sub_chunk_pos_offsets[0],
+                    result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS,
+                    serialized_sub_chunk=slab)
+                if fault == "no_floor":
+                    entry.result = b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR
+                    entry.serialized_sub_chunk = None
+                link.incoming.put_nowait(write_batch([p.encode(b.SubChunkPacket(
+                    center_pos=q.center_pos, sub_chunk_data=[entry]))]))
+            elif raw.packet_id == 144:
+                auth.append(q)
+                if fault == "before_direction" and q.client_tick == 4:
+                    link.incoming.put_nowait(write_batch([update]))
+                    await applied.wait()
+                if q.client_tick == 5 and fault == "write_failed":
+                    raise ConnectionError("after input entered")
+                # This fixed route's compiled terminal neutral is tick 27.
+                if q.client_tick == 27 and fault == "final_write_failed":
+                    raise ConnectionError("after final neutral entered")
+                if q.client_tick == 27 and fault == "reader_after_final":
+                    reader = packets._reader_task
+                    reader.cancel()
+                    await asyncio.gather(reader, return_exceptions=True)
+                if q.client_tick == 5 and fault == "write_timeout":
+                    deadlines[-1].reschedule(asyncio.get_running_loop().time())
+                    await asyncio.Future()
+
+        link.send = send
+        return bot, auth, timeout
+
+    async def test_receipt_distinguishes_absence_veto_uncertain_and_complete(self):
+        for fault, expected, opening, entered in (
+            ("no_floor", "not_started", 0, 0),
+            ("before_direction", "aborted", 4, 4),
+            ("write_failed", "uncertain", 4, 5),
+            ("write_timeout", "uncertain", 4, 5),
+            ("final_write_failed", "uncertain", 4, 27),
+            ("reader_after_final", "complete", 4, 27),
+            (None, "complete", 4, None),
+        ):
+            with self.subTest(fault=fault):
+                bot, auth, timeout = await self._connected_bot(fault)
+                with (patch("endpilot._navigation_action.TICK_PERIOD_NS", 0),
+                      patch("endpilot._navigation_action.asyncio.timeout", timeout)):
+                    result = await bot.navigate(FootGoal((6,70,8)), ticks=80, timeout=1.)
+                    self.assertEqual((result.status,result.stand_position), ("unknown", None))
+                    self.assertEqual(result.submission, NavigationSubmission(opening,expected))
+                    if expected == "complete":
+                        self.assertEqual(result.frames,len(auth)-4)
+                        terminal = auth[-1]
+                        self.assertFalse(terminal.input_data)
+                        self.assertFalse(any((terminal.pos_delta.x,terminal.pos_delta.y,terminal.pos_delta.z)))
+                        self.assertTrue(all((v.x,v.y)==(0.,0.) for v in (
+                            terminal.move,terminal.analog_move_vector,terminal.raw_move_vector)))
+                        if fault == "reader_after_final":
+                            self.assertEqual((result.reason,len(auth)), ("play_reader_unavailable",entered))
+                            continue
+                        self.assertEqual(result.reason,"effect_unobserved")
+                        prior = len(auth)
+                        resumed = await bot.navigate(FootGoal((6,70,7)), ticks=80, timeout=1.)
+                        self.assertEqual((resumed.status,resumed.reason,resumed.stand_position),
+                                         ("unknown","effect_unobserved",None))
+                        self.assertEqual(resumed.submission, NavigationSubmission(0,"complete"))
+                        self.assertEqual([q.client_tick for q in auth],list(range(1,len(auth)+1)))
+                        self.assertEqual(resumed.frames,len(auth)-prior)
+                    else:
+                        self.assertEqual((result.frames,len(auth)),
+                                         (22 if fault == "final_write_failed" else 0,entered))
+                        self.assertEqual(result.reason, {
+                            "no_floor": "ordinary_plan_unavailable", "before_direction": "terrain_cell_changed",
+                            "write_failed": "transport_write_uncertain", "write_timeout": "navigation_timeout",
+                            "final_write_failed": "transport_write_uncertain",
+                        }[fault])
+                        if entered == 5:
+                            self.assertTrue(auth[4].input_data)
+        self.assertIsNone(NavigationResult("reached",0).submission)
