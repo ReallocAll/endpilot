@@ -167,7 +167,7 @@ class _NavigationWire:
         self.read_count = 0
         self.terrain_current = None
         self.in_flight = self.retired = False
-        self._parked = self._resumed = False
+        self._parked = self._resumed = self._cold_registered = False
         self._entered_auth = self._definite_auth = None
         self.next_tick = 1
 
@@ -279,6 +279,20 @@ class _NavigationWire:
         if self._unapplied() or self._request_current() is not True or self.terrain_current() is not True:
             self.retire()
             raise RuntimeError("the retained navigation scope is unavailable")
+        self._resume_tick = self.next_tick
+
+    def register_cold(self, request: RawPacket):
+        self._require_owner()
+        if (not self._resumed or self._cold_registered or self.next_tick != self._resume_tick
+                or self.request_cut is not None or self.read_count != len(self._requests)
+                or type(request) is not RawPacket
+                or request.header != self.packets.protocol.binding.SubChunkRequestPacket.ID
+                or type(request.body) is not bytes or request in self._requests
+                or self._request_current() is not True or self.terrain_current() is not True):
+            raise RuntimeError("not an unused resumed terrain request")
+        self._require_owner()
+        self._requests += (request,)
+        self._cold_registered = True
 
     def finish(self, completed: bool):
         self.in_flight = False

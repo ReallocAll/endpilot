@@ -164,6 +164,63 @@ class LiveTerrainTest(IsolatedAsyncioTestCase):
                     [raw for batch in self.link.sent for raw in read_batch(batch)],
                     [a,c,p.encode(auth)] if change is None else [a,c])
 
+    async def test_resumed_owner_reads_one_cold_group_or_old_edit_revokes(self):
+        for edited in (False,True):
+            with self.subTest(edited=edited):
+                await self.asyncSetUp()
+                b,p=self.b,self.p
+                other=SectionQuery(frozenset({(0,64,16)}))
+                request=other.packet(p)
+                reply=b.SubChunkPacket(center_pos=request.center_pos,sub_chunk_data=[
+                    b.SubChunkPacket.SubChunkPacketData(
+                        sub_chunk_pos_offset=request.sub_chunk_pos_offsets[0],
+                        result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR)])
+                for packet in (self.publisher,self.column,b.LevelChunkPacket(
+                        pos=b.ChunkPos(x=0,z=1),client_request_sub_chunk_limit=9)):
+                    self.source.observe_join(p.encode(packet))
+                self.packets.start_receiving()
+                cut=None
+
+                def current():
+                    return cut is not None and cut.current()
+
+                a,c=map(p.encode,(self.request,request))
+                self.wire.begin((a,),current)
+                cut=self.source.begin((self.query,),self.opening,self.wire)
+                await self.packets.send(a,_navigation_wire=self.wire)
+                await self.emit(self.reply)
+                cut.take(current)
+                first=p.encode(b.PlayerAuthInputPacket(client_tick=1))
+                await self.packets.send(first,_navigation_wire=self.wire)
+                self.assertTrue(self.wire.park(first))
+                started=asyncio.Event()
+                self.packets.subscribe_sent(lambda h: started.set() if h==175 else None)
+                second=p.encode(b.PlayerAuthInputPacket(client_tick=2))
+
+                async def resume():
+                    self.wire.resume()
+                    if edited:
+                        with self.assertRaisesRegex(ValueError,"selected terrain changed"):
+                            await cut.add_cold(other,self.opening)
+                        return
+                    self.assertEqual(set(await cut.add_cold(other,self.opening)),other.owners)
+                    self.assertEqual((self.wire.read_count,self.wire.next_tick),(2,2))
+                    with self.assertRaisesRegex(ValueError,"unsupported_resume_scope"):
+                        await cut.add_cold(other,self.opening)
+                    await self.packets.send(second,_navigation_wire=self.wire)
+
+                worker=asyncio.create_task(resume())
+                self.addAsyncCleanup(self._cancel,worker)
+                await asyncio.wait_for(started.wait(),1.)
+                if edited:
+                    await self.emit(b.UpdateBlockSyncedPacket(pos=b.BlockPos(x=-1,y=64,z=16)))
+                else:
+                    await self.emit(reply)
+                await asyncio.wait_for(worker,1.)
+                self.assertEqual(
+                    [raw for batch in self.link.sent for raw in read_batch(batch)],
+                    [a,first,c] if edited else [a,first,c,second])
+
     @staticmethod
     async def _cancel(task):
         task.cancel()

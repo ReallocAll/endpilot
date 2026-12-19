@@ -37,10 +37,27 @@ class TerrainCut:
         self.ready.clear()
         return rows
 
+    async def add_cold(self, query: SectionQuery, opening: OriginalOpening):
+        if (not self.current() or not self.keys.isdisjoint(query.keys)
+                or any(query.center == prior.center for prior in self.queries)
+                or len(self.owners) + len(query.owners) > 4096):
+            raise ValueError("unsupported_resume_scope")
+        await self._source.wait_announced((query,), opening, retained=self)
+        p = self._source._packets.protocol
+        request = query.packet(p)
+        self._wire.register_cold(p.encode(request))
+        self.queries += (query,)
+        self.keys |= frozenset(query.keys)
+        self.owners |= query.owners
+        await self._source._packets.send(request, _navigation_wire=self._wire)
+        await self.ready.wait()
+        return self.take(self._wire.terrain_current)
+
     def _invalidate(self, reason: str):
         if self.reason is None:
             self.reason = reason
             self.ready.set()
+            self._source._changed.set()
 
 
 class LiveTerrain:
@@ -69,11 +86,14 @@ class LiveTerrain:
             self._playing = True
             self._observe(raw, playing=True)
 
-    async def wait_announced(self, queries: tuple[SectionQuery, ...], opening: OriginalOpening):
+    async def wait_announced(self, queries: tuple[SectionQuery, ...], opening: OriginalOpening,
+                             *, retained: TerrainCut | None = None):
         self._bind(opening)
         while True:
             if self._closed:
                 raise ValueError(self._closed)
+            if retained is not None and not retained.current():
+                raise ValueError(retained.reason or "terrain_cut_unavailable")
             if all(self._can_request(query) for query in queries):
                 return
             self._changed.clear()

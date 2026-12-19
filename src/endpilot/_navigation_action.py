@@ -158,7 +158,7 @@ class OwnedNavigation:
                 terminal = frames[-1]
                 if (all(cell[1]==start[1] for cell in route.cells)
                         and self.wire.park(p.encode(terminal.packet(p, self.wire.next_tick-1)))):
-                    self._retained = terminal, MappingProxyType(rows), asyncio.get_running_loop().time()
+                    self._retained = terminal, MappingProxyType(rows), cut, asyncio.get_running_loop().time()
                 return NavigationResult("unknown", submitted, reason="effect_unobserved")
         except TimeoutError:
             return NavigationResult("unknown", submitted, reason="navigation_timeout")
@@ -171,7 +171,7 @@ class OwnedNavigation:
                 self.wire.retire()
 
     async def _resume(self, goal, retained, *, ticks, timeout):
-        terminal, rows, completed_at = retained
+        terminal, rows, cut, completed_at = retained
         submitted = 0
         try:
             self.wire.resume()
@@ -189,9 +189,18 @@ class OwnedNavigation:
                     _, target, bounds, queries = _goal_window(start, goal)
                 except ValueError as error:
                     raise NoDryRoute("unsupported_resume_scope") from error
-                if ((target[0]!=start[0] and target[1]!=start[2])
-                        or not all(query.owners <= rows.keys() for query in queries)):
+                if target[0]!=start[0] and target[1]!=start[2]:
                     raise NoDryRoute("unsupported_resume_scope")
+                needed=frozenset(pos for query in queries for pos in query.owners)
+                missing=needed-rows.keys()
+                if missing:
+                    try:
+                        # A missing projection in a previously read section is
+                        # not permission to reopen that section's response lane.
+                        fresh=SectionQuery(frozenset(missing))
+                        rows=rows|await cut.add_cold(fresh, self.session._navigation_opening)
+                    except ValueError as error:
+                        raise NoDryRoute(str(error)) from error
                 route = plan_dry_route(rows, start, target, bounds, goal_y=start[1])
                 if len(route.spans) != 1:
                     raise NoDryRoute("unsupported_resume_scope")
