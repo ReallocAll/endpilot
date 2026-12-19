@@ -1,6 +1,7 @@
 """Bounded route planning over one immutable dry terrain observation."""
 
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass
 from heapq import heappop, heappush
 from itertools import count
@@ -71,139 +72,142 @@ class _Search:
         self.unknown |= state is TerrainFit.UNKNOWN
         return state is TerrainFit.CLEAR
 
-    def ground(self, start: Cell, end: Cell | frozenset[Cell], *,
-               excluded_heading: Cell | None=None) -> tuple[Cell, ...]:
-        if not self.admit(standing_box(start,start)):
-            return ()
-        # Retain the direction per search state. Among paths of equal
-        # length prefer fewer turns instead of whichever equal-cost parent
-        # reached the cell first.
-        if isinstance(end, frozenset):
-            if not end:
-                return ()
-            x,_,z=zip(*end,strict=True)
-            x0,x1,z0,z1=min(x),max(x),min(z),max(z)
-            def distance(p):
-                return max(x0-p[0],p[0]-x1,0)+max(z0-p[2],p[2]-z1,0)
+    def admit_drop(self, lip: Cell, landing: Cell, stop: Cell) -> bool:
+        top,bottom,transit,coast=drop_phases(lip,landing,stop)
+        return all((
+            self.admit(top,dry_body=frozenset()),
+            self.admit(bottom),
+            self.admit(transit,dry_body=transit.body&bottom.body),
+            self.admit(coast,dry_body=frozenset()),
+        ))
 
-            reached=end.__contains__
-            rising=False
-        else:
-            def distance(p):
-                return _distance(p,end)
+    def traverse(self, start: Cell, ends: frozenset[Cell], *,
+                 excluded_heading: Cell | None, vertical: bool) -> Iterator[DryRoute]:
+        if not ends or not self.admit(standing_box(start,start)):
+            return
+        xs,_,zs=zip(*ends,strict=True)
+        x0,x1,z0,z1=min(xs),max(xs),min(zs),max(zs)
 
-            def reached(p):
-                return p==end
+        def distance(p):
+            return max(x0-p[0],p[0]-x1,0)+max(z0-p[2],p[2]-z1,0)
 
-            rising=end[1]==start[1]+1
-        serial = count()
-        initial = start, None
-        queue = [(distance(start),0,0,next(serial),initial)]
-        costs = {initial:(0,0)}
-        previous = {}
+        serial=count()
+        initial=start,None,False,False  # position, heading, fresh runway, used height
+        queue=[(distance(start),0,0,0,next(serial),initial)]
+        costs={initial:(0,0,0)}
+        previous={}
         while queue:
-            _,turns,steps,_,state = heappop(queue)
-            if costs[state] != (steps,turns):
+            _,changes,turns,steps,_,state=heappop(queue)
+            if costs[state]!=(steps,changes,turns):
                 continue
             self.spend()
-            cell,heading = state
-            if reached(cell):
-                path = deque((cell,))
+            cell,heading,runup,used_height=state
+            if cell in ends:
+                path=deque()
+                drop_length=0
                 while state!=initial:
-                    state=previous[state]
-                    path.appendleft(state[0])
-                return tuple(path)
-            for dx,dz in _DIRECTIONS:
-                x,y,z = cell
-                step_heading = dx,0,dz
-                if (state==initial and excluded_heading==step_heading
-                        or rising and heading==(-dx,0,-dz)):
+                    state,edge=previous[state]
+                    path.extendleft(reversed(edge))
+                    # Multiple drops can only use the composed two-cell macro.
+                    if len(edge)>1:
+                        drop_length=len(edge)
+                path.appendleft(start)
+                yield DryRoute(tuple(path),proved_drop_runout=2 if drop_length==2 else None)
+                continue
+            for direction,edge in self.successors(state,ends,vertical,excluded_heading):
+                y_changed=edge[-1][1]!=cell[1]
+                following=edge[-1],direction,not y_changed,used_height or y_changed
+                next_cost=(steps+len(edge),changes+int(y_changed),
+                           turns+int(heading is not None and heading!=direction))
+                if following in costs and costs[following]<=next_cost:
                     continue
-                # A jump is available once, only after a same-heading lower
-                # edge. The settled upper route can then turn as usual.
-                can_rise = rising and y==start[1] and heading==step_heading
-                for height in ((y,y+1) if can_rise else (y,)):
-                    nxt = x+dx,height,z+dz
-                    if not self.inside(nxt):
-                        continue
-                    next_state = nxt,step_heading
-                    next_turns = turns + int(heading is not None and heading!=step_heading)
-                    next_cost = steps+1,next_turns
-                    if next_state in costs and costs[next_state]<=next_cost:
-                        continue
-                    if height==y:
-                        usable=self.admit(standing_box(cell,nxt))
-                    else:
-                        usable=self.admit(rise_envelope(cell,nxt),dry_body=frozenset((cell,nxt)))
-                    if usable:
-                        costs[next_state]=next_cost
-                        previous[next_state]=state
-                        heappush(queue,(steps+1+distance(nxt),next_turns,steps+1,next(serial),next_state))
-        return ()
+                costs[following]=next_cost
+                previous[following]=state,edge
+                n,h,t=next_cost
+                heappush(queue,(n+distance(edge[-1]),h,t,n,next(serial),following))
 
-    def lower(self, start: Cell, goal: Cell, *, excluded_heading: Cell | None=None) -> tuple[Cell, ...]:
-        candidates = []
+    def successors(self, state, ends, vertical, excluded_heading):
+        cell,heading,runup,used_height=state
+        x,y,z=cell
         for dx,dz in _DIRECTIONS:
-            for n in (2,3):
-                lip=goal[0]-n*dx,start[1],goal[2]-n*dz
-                landing=(lip[0]+dx,goal[1],lip[2]+dz)
-                if not self.inside(lip) or not self.inside(landing):
-                    continue
-                candidates.append((_distance(start,lip)+n,lip,landing,dx,dz,n))
-        for _,lip,landing,dx,dz,n in sorted(candidates):
-            self.spend()
-            if lip==start and excluded_heading==(dx,0,dz):
+            direction=dx,0,dz
+            if (heading is None and direction==excluded_heading
+                    or used_height and heading==(-dx,0,-dz)):
                 continue
-            top,bottom,transit,coast=drop_phases(lip,landing,goal)
-            if not all((
-                self.admit(top,dry_body=frozenset()),
-                self.admit(bottom),
-                self.admit(transit,dry_body=transit.body&bottom.body),
-                self.admit(coast,dry_body=frozenset()),
-            )):
+            level=x+dx,y,z+dz
+            if not self.inside(level):
                 continue
-            upper=self.ground(start,lip,excluded_heading=excluded_heading)
-            if upper:
-                return upper+tuple((lip[0]+i*dx,goal[1],lip[2]+i*dz) for i in range(1,n+1))
-        return ()
+            if self.admit(standing_box(cell,level)):
+                yield direction,(level,)
+            if not vertical:
+                continue
+            if y<317 and runup and heading==direction:
+                upper=x+dx,y+1,z+dz
+                if self.admit(rise_envelope(cell,upper),dry_body=frozenset((cell,upper))):
+                    yield direction,(upper,)
+            if y<=-63 or used_height and not runup:
+                continue
+            landing=x+dx,y-1,z+dz
+            runout=x+2*dx,y-1,z+2*dz
+            stop=x+3*dx,y-1,z+3*dz
+            # Three-cell coasting is the legacy one-drop terminal program.
+            # Only select it atomically, with no other height transition.
+            if not used_height and stop in ends and self.admit_drop(cell,landing,stop):
+                yield direction,(landing,runout,stop)
+            if self.inside(runout) and self.admit_drop(cell,landing,runout):
+                yield direction,(landing,runout)
+
+
+def _one_xz_targets(rows, start, goal, goal_y, *, flat_only):
+    x,z=goal
+    _,y,_=start
+    air=_dry_states().air
+    wanted=set()
+    if goal_y in (None,y):
+        wanted.add((x,y,z))
+    if not flat_only:
+        below=(x,y-1,z)
+        if y>-63 and goal_y in (None,y-1) and rows.get(below) in ((air,None),(air,air)):
+            wanted.add(below)
+        if y<317 and goal_y in (None,y+1):
+            wanted.add((x,y+1,z))
+    return frozenset(wanted)
+
+
+def _dry_route_candidates(rows: Rows, start: Cell, goal: HorizontalGoal, bounds: GroundBounds, *,
+                   max_work: int=2048, excluded_heading: Cell | None=None,
+                   goal_y: int | None=None, flat_only: bool=False) -> Iterator[DryRoute]:
+    """One bounded traversal over full dry stances, with exact endpoint semantics."""
+    if type(max_work) is not int or not 1<=max_work<=2048:
+        raise ValueError("invalid dry route work limit")
+    try:
+        ends=_one_xz_targets(rows,start,goal,goal_y,flat_only=flat_only)
+    except ValueError as error:
+        raise NoDryRoute("stock_navigation_geometry_unavailable") from error
+    search=_Search(rows,bounds,max_work)
+    if not search.inside(start) or not search.inside((goal[0],start[1],goal[1])):
+        raise NoDryRoute("outside_terrain_window")
+    ends=frozenset(p for p in ends if search.admit(standing_box(p,p)))
+    found=False
+    for route in search.traverse(start,ends,excluded_heading=excluded_heading,vertical=not flat_only):
+        found=True
+        yield route
+    if not found:
+        raise NoDryRoute("geometry_unproven" if search.unknown else "ordinary_plan_unavailable")
 
 
 def plan_dry_route(rows: Rows, start: Cell, goal: HorizontalGoal, bounds: GroundBounds, *,
                    max_work: int=2048, excluded_heading: Cell | None=None,
-                   goal_y: int | None=None) -> DryRoute:
-    """Choose the exact height or a proved stance at this X/Z within one level."""
-    if type(max_work) is not int or not 1<=max_work<=2048:
-        raise ValueError("invalid dry route work limit")
-    try:
-        air = _dry_states().air
-    except ValueError as error:
-        raise NoDryRoute("stock_navigation_geometry_unavailable") from error
-    x,z=goal
-    end=x,start[1],z
-    search=_Search(rows,bounds,max_work)
-    if not search.inside(start) or not search.inside(end):
-        raise NoDryRoute("outside_terrain_window")
-    # A lower stance is eligible only below known dry air under the same
-    # horizontal target, not when upper support is simply missing.
-    under=x,end[1]-1,z
-    above=x,end[1]+1,z
-    path=()
-    if goal_y in (None,under[1]) and end[1]>-63 and rows.get(under) in ((air,None),(air,air)):
-        path=search.lower(start,under,excluded_heading=excluded_heading)
-    elif goal_y in (None,end[1]):
-        path=search.ground(start,end,excluded_heading=excluded_heading)
-    if (not path and goal_y in (None,above[1]) and end[1]<317
-            and search.admit(standing_box(above,above))):
-        path=search.ground(start,above,excluded_heading=excluded_heading)
-    if not path:
-        raise NoDryRoute("geometry_unproven" if search.unknown else "ordinary_plan_unavailable")
-    return DryRoute(path)
+                   goal_y: int | None=None, flat_only: bool=False) -> DryRoute:
+    return next(_dry_route_candidates(rows,start,goal,bounds,max_work=max_work,
+                                      excluded_heading=excluded_heading,goal_y=goal_y,flat_only=flat_only))
+
 
 def plan_dry_region(rows: Rows, start: Cell, targets: frozenset[Cell], bounds: GroundBounds, *,
                     excluded_heading: Cell | None=None) -> DryRoute:
     """One same-plane search to any admissible interior target."""
     search=_Search(rows,bounds,2048)
-    path=search.ground(start,targets,excluded_heading=excluded_heading)
-    if not path:
-        raise NoDryRoute("geometry_unproven" if search.unknown else "ordinary_plan_unavailable")
-    return DryRoute(path)
+    route=next(search.traverse(start,targets,excluded_heading=excluded_heading,vertical=False),None)
+    if route is not None:
+        return route
+    raise NoDryRoute("geometry_unproven" if search.unknown else "ordinary_plan_unavailable")

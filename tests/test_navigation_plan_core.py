@@ -3,7 +3,7 @@ from math import hypot
 from types import SimpleNamespace
 from unittest import TestCase
 
-from endpilot._navigation_action import _route_window
+from endpilot._navigation_action import _compile_owned_point, _route_window
 from endpilot._navigation_motion import DryFrame, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
 from endpilot._navigation_plan import DryRoute, NoDryRoute, plan_dry_region, plan_dry_route
 from endpilot._navigation_terrain import TerrainFit, drop_phases, fit, standing_box
@@ -34,6 +34,22 @@ class NavigationPlanCore(TestCase):
             compile_dry_motion(route,(5.5,71.62001037597656,6.5),(0.,17.),max_frames=76)
         with self.assertRaisesRegex(NoDryMotion,"frame budget"):
             compile_dry_motion(route,(5.5,71.62001037597656,6.5),(0.,0.),max_frames=1000)
+
+    def test_owned_point_can_compile_next_proved_goal_without_a_new_search(self):
+        ready=(.5,71.62001037597656,.5)
+        opening=SimpleNamespace(ready=ready,look=(0.,0.))
+        goal=XZGoal((2,6))
+        start,target,bounds,queries=_route_window(opening,goal)
+        heights=((70,69,70,70,70,69,71),(70,70,70,71,70,71,70),(69,70,69,71,70,70,70))
+        rows={p:(3727763636 if p[1]<(heights[p[0]][p[2]] if 0<=p[0]<3 and 0<=p[2]<7 else 68)
+                 else _AIR,None) for q in queries for p in q.owners}
+        reverse=opening_reverse(opening.look)
+        route=plan_dry_route(rows,start,target,bounds,excluded_heading=reverse)
+        with self.assertRaisesRegex(NoDryMotion,"no calibrated rise launch"):
+            compile_dry_motion(route,ready,opening.look,max_frames=76)
+        route,frames=_compile_owned_point(rows,start,target,bounds,opening,goal,reverse,76)
+        self.assertEqual((route.cells[-1],len(frames)),((2,70,6),68))
+        self.assertTrue(all(y==70 for _,y,_ in route.cells))
 
     def test_dry_quarter_turn_coasts_excess_carry_in_the_joint(self):
         for direction,yaw in ((1,0.),(-1,180.)):

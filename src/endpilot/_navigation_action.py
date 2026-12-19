@@ -2,11 +2,12 @@
 
 import asyncio
 from fractions import Fraction
+from itertools import islice
 from math import hypot, isfinite, isqrt, prod
 from types import MappingProxyType
 
 from ._navigation_motion import _GOAL_RADIUS, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
-from ._navigation_plan import NoDryRoute, plan_dry_region, plan_dry_route
+from ._navigation_plan import NoDryRoute, _dry_route_candidates, plan_dry_region, plan_dry_route
 from ._navigation_sections import SectionQuery
 from ._navigation_terrain import signed_section, standing_box
 from .client_clock import TICK_PERIOD_NS
@@ -88,6 +89,24 @@ def _section_queries(owners, start, end):
         return SectionQuery(frozenset(head)),SectionQuery(frozenset(tail))
 
 
+def _compile_owned_point(rows, start, target, bounds, opening, goal, reverse, ticks):
+    goal_y=goal.position[1] if type(goal) is FootGoal else None
+    routes=_dry_route_candidates(rows,start,target,bounds,excluded_heading=reverse,goal_y=goal_y)
+    refusal=None
+    for route in islice(routes,2):
+        if type(goal) is FootGoal and route.cells[-1]!=goal.position:
+            raise NoDryRoute("exact_goal_unproved")
+        try:
+            return route,compile_dry_motion(route,opening.ready,opening.look,max_frames=ticks)
+        except NoDryMotion as error:
+            if refusal is None:
+                refusal=str(error)
+    # No complete route raises NoDryRoute in the iterator, as does a spent
+    # frontier budget. If complete candidates merely fail to compile, report
+    # the original highest-ranked refusal; nothing has been sent.
+    raise NoDryMotion(refusal)
+
+
 class OwnedNavigation:
     def __init__(self, session, player_state, game_mode):
         self.session = session
@@ -165,7 +184,7 @@ class OwnedNavigation:
             p = self.packets.protocol
             requests = tuple(query.packet(p) for query in queries)
             self.wire.begin(tuple(map(p.encode, requests)), terrain_current)
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout(timeout) as action_timeout:
                 await self.terrain.wait_announced(queries, opening)
                 cut = self.terrain.begin(queries, opening, self.wire)
                 rows = {}
@@ -179,16 +198,15 @@ class OwnedNavigation:
                     rows.update(cut.take(current))
                 if type(goal) is NearXZGoal:
                     route = plan_dry_region(rows, start, target, bounds, excluded_heading=reverse)
-                else:
-                    route = plan_dry_route(rows, start, target, bounds, excluded_heading=reverse, goal_y=goal_y)
-                if type(goal) is FootGoal and route.cells[-1] != goal.position:
-                    return NavigationResult("unknown", 0, reason="exact_goal_unproved")
-                frames = compile_dry_motion(route, opening.ready, opening.look, max_frames=ticks)
-                if type(goal) is NearXZGoal:
+                    frames = compile_dry_motion(route, opening.ready, opening.look, max_frames=ticks)
                     x,_,z=frames[-1].position
                     if hypot(x-goal.position[0]-.5,z-goal.position[1]-.5)>goal.radius:
                         raise NoDryMotion("near_goal_model_outside_original_disk")
+                else:
+                    route,frames=_compile_owned_point(rows,start,target,bounds,opening,goal,reverse,ticks)
 
+                if asyncio.get_running_loop().time()>=action_timeout.when():
+                    raise TimeoutError
                 for tick, frame in enumerate(frames, 1):
                     if tick > 1:
                         await asyncio.sleep(TICK_PERIOD_NS / 1_000_000_000)
@@ -244,7 +262,7 @@ class OwnedNavigation:
                         rows=rows|await cut.add_cold(fresh, self.session._navigation_opening)
                     except ValueError as error:
                         raise NoDryRoute(cut.reason or "unsupported_resume_scope") from error
-                route = plan_dry_route(rows, start, target, bounds, goal_y=start[1])
+                route = plan_dry_route(rows, start, target, bounds, goal_y=start[1], flat_only=True)
                 if len(route.spans) != 1:
                     raise NoDryRoute("unsupported_resume_scope")
                 frames = compile_dry_resume(route, terminal, max_frames=ticks)
