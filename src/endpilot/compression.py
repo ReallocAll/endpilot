@@ -167,11 +167,13 @@ class _NavigationWire:
         self.read_count = 0
         self.terrain_current = None
         self.in_flight = self.retired = False
+        self._parked = self._resumed = False
+        self._entered_auth = self._definite_auth = None
         self.next_tick = 1
 
     def begin(self, requests: tuple[RawPacket, ...], request_current: Callable[[], bool]):
         reader, task = self.packets._reader_task, asyncio.current_task()
-        if (self.retired or self.task is not None or task is None or reader is None
+        if (self.retired or self.reader is not None or task is None or reader is None
                 or reader is task or reader.done() or reader.cancelling()):
             raise RuntimeError("owned navigation requires an unused original reader and writer")
         header = self.packets.protocol.binding.SubChunkRequestPacket.ID
@@ -232,8 +234,7 @@ class _NavigationWire:
         if index != self.read_count or self.request_cut is not None:
             raise RuntimeError("navigation terrain ownership changed before link entry")
         # A queued or suspended dispatch may withdraw the earlier terrain.
-        if (index or not request) and (self.packets._pending or self.packets._replayed
-                                      or self.packets._original_play.dispatching):
+        if (index or not request) and self._unapplied():
             self.retire()
             raise RuntimeError("a PLAY packet is not yet applied")
         if self.packets._supplied is not None:
@@ -245,15 +246,51 @@ class _NavigationWire:
             if packet.client_tick != self.next_tick:
                 raise RuntimeError("navigation input tick is not consecutive")
             self.next_tick += 1
+            self._entered_auth = raw
         self.in_flight = True
+
+    def _unapplied(self) -> bool:
+        return bool(self.packets._pending or self.packets._replayed or self.packets._original_play.dispatching)
+
+    def park(self, terminal: RawPacket) -> bool:
+        """Release a task after a definite neutral submission; not a rest report."""
+        self._require_owner()
+        if (self._resumed or self._definite_auth != terminal or self._request_current() is not True
+                or self.terrain_current is None or self.terrain_current() is not True):
+            return False
+        q = self.packets.protocol.decode(terminal)
+        if (q.client_tick != self.next_tick-1 or q.input_data or any(
+                v.x or v.y for v in (q.move, q.analog_move_vector, q.raw_move_vector))
+                or any((q.pos_delta.x, q.pos_delta.y, q.pos_delta.z))):
+            return False
+        self._require_owner()
+        if self._unapplied():
+            return False
+        self.task, self._parked = None, True
+        return True
+
+    def resume(self):
+        if not self._parked or self.retired:
+            raise RuntimeError("no retained navigation submission")
+        self._parked, self._resumed = False, True
+        self.task = asyncio.current_task()
+        self._require_owner()
+        # Keep the existing read count, currentness guards and global tick.
+        if self._unapplied() or self._request_current() is not True or self.terrain_current() is not True:
+            self.retire()
+            raise RuntimeError("the retained navigation scope is unavailable")
 
     def finish(self, completed: bool):
         self.in_flight = False
+        if completed and self._entered_auth is not None:
+            self._definite_auth = self._entered_auth
+        self._entered_auth = None
         if not completed:
             # A failed or cancelled send may already have entered the link.
-            self.retired = True
+            self.retire()
 
     def retire(self):
+        self._parked = False
         self.retired = True
 
 

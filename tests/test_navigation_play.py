@@ -268,3 +268,61 @@ class NavigationPlay(IsolatedAsyncioTestCase):
             await packets.send(b.PlayerAuthInputPacket(client_tick=1),_navigation_wire=owner)
         self.assertEqual(sent,[b.SubChunkRequestPacket.ID])
         self.assertTrue(owner.retired)
+
+    async def test_one_definite_neutral_can_transfer_the_same_tick_lane(self):
+        p=Protocol(2225)
+        b=p.binding
+        for revoke in (False,True):
+            with self.subTest(revoke=revoke):
+                link=_Wire(write_batch([]))
+                sent=[]
+                async def send(data):
+                    sent.extend(read_batch(data))
+                link.send=send
+                settings=b.NetworkSettingsPacket(compression_algorithm=b.PacketCompressionAlgorithm.NONE)
+                packets=PacketConnection(link,p,settings)
+                self.addAsyncCleanup(packets.close)
+                owner=packets._claim_navigation_wire()
+                ready=asyncio.get_running_loop().create_future()
+                def observe(raw):
+                    if raw.header==b.SubChunkPacket.ID:
+                        ready.set_result(packets._original_play_proof(raw))
+                live=True
+                def current():
+                    return live
+
+                packets.subscribe_raw(observe)
+                packets.start_receiving()
+                request=p.encode(b.SubChunkRequestPacket())
+                owner.begin((request,),current)
+                await packets.send(request,_navigation_wire=owner)
+                link.incoming.put_nowait(write_batch([p.encode(b.SubChunkPacket())]))
+                owner.admit_terrain(await asyncio.wait_for(ready,1.),current)
+                first=p.encode(b.PlayerAuthInputPacket(client_tick=1,move=b.Vec2(y=1.)))
+                await packets.send(first,_navigation_wire=owner)
+                self.assertFalse(owner.park(first))
+                neutral=p.encode(b.PlayerAuthInputPacket(client_tick=2))
+                self.assertFalse(owner.park(neutral))  # A predicted neutral does not release.
+                await packets.send(neutral,_navigation_wire=owner)
+                self.assertTrue(owner.park(neutral))
+                self.assertIsNone(owner.task)
+                live=not revoke
+
+                async def follow():
+                    if revoke:
+                        with self.assertRaisesRegex(RuntimeError,"retained navigation scope"):
+                            owner.resume()
+                        return
+                    owner.resume()
+                    self.assertEqual((owner.next_tick,owner.read_count),(3,1))
+                    with self.assertRaisesRegex(RuntimeError,"next registered"):
+                        await packets.send(request,_navigation_wire=owner)
+                    with self.assertRaisesRegex(RuntimeError,"not consecutive"):
+                        await packets.send(neutral,_navigation_wire=owner)
+                    third=p.encode(b.PlayerAuthInputPacket(client_tick=3))
+                    await packets.send(third,_navigation_wire=owner)
+                    self.assertFalse(owner.park(third))
+                await asyncio.create_task(follow())
+                self.assertEqual([row.header for row in sent],[175,144,144]+([] if revoke else [144]))
+                with self.assertRaisesRegex(RuntimeError,"no retained"):
+                    owner.resume()
