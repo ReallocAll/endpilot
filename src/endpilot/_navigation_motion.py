@@ -1,6 +1,6 @@
 """Compile a dry route into predicted inputs, without sending or claiming an effect."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import cos, hypot, isfinite, radians, sin
 from struct import Struct
 
@@ -308,4 +308,45 @@ def compile_dry_motion(route: DryRoute, ready: XYZ, look: tuple[float, float], *
         if len(frames)==max_frames:
             raise NoDryMotion("input_budget")
         frames.append(frame)
+    return tuple(frames)
+
+
+def compile_dry_resume(route: DryRoute, terminal: DryFrame, *, max_frames: int) -> tuple[DryFrame, ...]:
+    """Model one straight dry leg from a predicted pause, not confirmed rest."""
+    if len(route.cells)<2 or type(max_frames) is not int or not 0<max_frames<=_MAX_PROGRAM_FRAMES:
+        raise NoDryMotion("no continuation movement or frame budget")
+    start,end=route.cells[0],route.cells[-1]
+    x,eye,z=terminal.position
+    if (terminal.effort!=0. or terminal.delta!=(0.,0.,0.) or terminal.jump_edge!=0
+            or not all(map(isfinite,terminal.position))
+            or (int(x//1),int(z//1))!=start[::2] or abs(eye-1.62-start[1])>2**-14):
+        raise NoDryMotion("continuation needs a nominal neutral stance in its source cell")
+    heading=_heading(*route.cells[:2])
+    step=heading[0],0,heading[1]
+    if (heading not in _YAW
+            or any(tuple(t-s for s,t in zip(a,b,strict=True))!=step
+                   for a,b in zip(route.cells,route.cells[1:]))):
+        raise NoDryMotion("continuation needs one straight same-height leg")
+    if heading==opening_reverse(terminal.look)[::2]:
+        raise NoDryMotion("continuation turn outside the supported range")
+
+    # Conditional horizontal hypothesis only; a quiet link does not prove it.
+    error=.04
+    inset=_BODY_HALF_WIDTH+.02+error
+    lane=(min(start[0],end[0])+inset,min(start[2],end[2])+inset,
+          max(start[0],end[0])+1-inset,max(start[2],end[2])+1-inset)
+    origin=x,z
+    if not _inside(origin,lane):
+        raise NoDryMotion("continuation source envelope leaves the dry lane")
+    frames=[]
+    for frame in _flat_frames(route,origin):
+        if len(frames)==max_frames:
+            raise NoDryMotion("input_budget")
+        xx,_,zz=frame.position
+        if not _inside((xx,zz),lane):
+            raise NoDryMotion("continuation envelope leaves the dry lane")
+        frames.append(replace(frame,position=(xx,eye,zz)))
+    xx,_,zz=frames[-1].position
+    if hypot(abs(xx-end[0]-.5)+error,abs(zz-end[2]-.5)+error)>_GOAL_RADIUS:
+        raise NoDryMotion("continuation terminal envelope exceeds the goal")
     return tuple(frames)

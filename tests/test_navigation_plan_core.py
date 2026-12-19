@@ -3,8 +3,8 @@ from types import SimpleNamespace
 from unittest import TestCase
 
 from endpilot._navigation_action import _route_window
-from endpilot._navigation_motion import NoDryMotion, compile_dry_motion, opening_reverse
-from endpilot._navigation_plan import NoDryRoute, plan_dry_route
+from endpilot._navigation_motion import DryFrame, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
+from endpilot._navigation_plan import DryRoute, NoDryRoute, plan_dry_route
 from endpilot._navigation_terrain import standing_box
 from endpilot.navigation import FootGoal, XZGoal
 
@@ -103,3 +103,22 @@ class NavigationPlanCore(TestCase):
             _route_window(opening,XZGoal((52,6)))
         with self.assertRaisesRegex(ValueError,"outside_terrain_window"):
             _route_window(opening,XZGoal((5,6)))
+
+    def test_resume_preserves_off_center_pose_and_uses_no_opening_frames(self):
+        route=DryRoute(tuple((17,102,z) for z in range(49,45,-1)))
+        position=(17.504837036132812,103.62000274658203,49.496795654296875)
+        neutral=DryFrame((0.,-90.),position,(0.,0.,0.),0.)
+        frames=compile_dry_resume(route,neutral,max_frames=20)
+        self.assertEqual(len(frames),20)
+        self.assertEqual((frames[0].look,frames[0].effort),((0.,180.),1.))
+        self.assertTrue(all(f.position[:2]==position[:2] and not f.jump_edge for f in frames))
+        self.assertAlmostEqual(frames[0].position[2],position[2]-.098,places=5)
+        self.assertEqual((frames[-1].effort,frames[-1].delta),(0.,(0.,0.,0.)))
+        with self.assertRaisesRegex(NoDryMotion,"input_budget"):
+            compile_dry_resume(route,neutral,max_frames=19)
+        with self.assertRaisesRegex(NoDryMotion,"terminal envelope"):
+            wide=DryFrame(neutral.look,(17.6,*position[1:]),neutral.delta,0.)
+            compile_dry_resume(route,wide,max_frames=20)
+        with self.assertRaisesRegex(NoDryMotion,"neutral stance"):
+            moving=DryFrame(neutral.look,position,(0.,0.,.01),0.)
+            compile_dry_resume(route,moving,max_frames=20)
