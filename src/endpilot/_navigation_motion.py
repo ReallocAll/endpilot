@@ -171,26 +171,7 @@ def _fall_velocity(vertical: float) -> float:
     return (vertical-.08)*.98
 
 
-def _drop_frames(route: DryRoute, origin: XZ):
-    spans=route.spans
-    drops=[i for i,(a,b) in enumerate(spans) if a[1]!=b[1]]
-    if len(drops)!=1:
-        raise NoDryMotion("expected one continuous drop")
-    i=drops[0]
-    lip,landing=spans[i]
-    target=route.cells[-1]
-    heading=_heading(lip,landing)
-    if (landing[1]!=lip[1]-1 or i!=len(spans)-2 or _heading(landing,target)!=heading
-            or abs(target[0]-lip[0])+abs(target[2]-lip[2]) not in (2,3)):
-        raise NoDryMotion("no straight continuation after the drop")
-    upper=spans[:i]
-    runway=lip
-    if upper and _heading(*upper[-1])==heading:
-        runway,upper=upper[-1][0],upper[:-1]
-    state=_State()
-    for i,(begin,joint) in enumerate(upper):
-        onward=_heading(*upper[i+1]) if i+1<len(upper) else heading
-        state=yield from _approach_turn(state,origin,begin,joint,onward)
+def _drop_phase(state: _State, origin: XZ, runway: Cell, lip: Cell, target: Cell, heading: Heading):
     y,dy=lip[1],0.
     lane=_lane(runway,target)
     while True:
@@ -212,7 +193,7 @@ def _drop_frames(route: DryRoute, origin: XZ):
         if not effort and state.carry==(0.,0.) and not dy:
             if y!=target[1] or not _at_goal(state,origin,target):
                 raise NoDryMotion("outside lower goal after braking")
-            return
+            return state
 
 
 def _rise_approach(initial: _State, origin: XZ, runway: Cell, lip: Cell, heading: Heading):
@@ -267,21 +248,8 @@ def _rise_approach(initial: _State, origin: XZ, runway: Cell, lip: Cell, heading
     raise NoDryMotion("no calibrated rise launch")
 
 
-def _rise_frames(route: DryRoute, origin: XZ, eye_offset: float):
-    cells=route.cells
-    rises=[i for i,(a,b) in enumerate(zip(cells,cells[1:])) if a[1]!=b[1]]
-    if len(rises)!=1 or rises[0]<1:
-        raise NoDryMotion("expected one rise after a dry run-up")
-    i=rises[0]
-    runway,lip,landing=cells[i-1:i+2]
+def _rise_phase(state: _State, origin: XZ, runway: Cell, lip: Cell, landing: Cell, eye_offset: float):
     heading=_heading(lip,landing)
-    if landing[1]!=lip[1]+1 or _heading(runway,lip)!=heading:
-        raise NoDryMotion("rise requires a same-heading lower approach")
-    state=_State()
-    lower=DryRoute(cells[:i]).spans
-    for j,(begin,joint) in enumerate(lower):
-        onward=_heading(*lower[j+1]) if j+1<len(lower) else heading
-        state=yield from _approach_turn(state,origin,begin,joint,onward)
     for state,effort in _rise_approach(state,origin,runway,lip,heading):
         yield _frame(state,origin,heading,effort,lip[1],eye_offset=eye_offset)
 
@@ -321,8 +289,61 @@ def _rise_frames(route: DryRoute, origin: XZ, eye_offset: float):
     if not _at_goal(state,origin,landing):
         raise NoDryMotion("rise did not settle on its upper stance")
     yield _frame(state,origin,heading,0.,landing[1],eye_offset=eye_offset)
-    if i+2<len(cells):
-        yield from _flat_frames(DryRoute(cells[i+1:]),origin,state)
+    return state
+
+
+def _approach_spans(state: _State, origin: XZ, spans, heading: Heading):
+    for i,(begin,joint) in enumerate(spans):
+        onward=_heading(*spans[i+1]) if i+1<len(spans) else heading
+        state=yield from _approach_turn(state,origin,begin,joint,onward)
+    return state
+
+
+def _route_frames(route: DryRoute, origin: XZ, eye_offset: float):
+    cells=route.cells
+    state=_State()
+    start=0
+    for i,(lip,landing) in enumerate(zip(cells,cells[1:])):
+        if i<start or lip[1]==landing[1]:
+            continue
+        heading=_heading(lip,landing)
+        if start and i==start:
+            raise NoDryMotion("height transitions need a separate flat approach")
+        if landing[1]>lip[1]:
+            if i==start or _heading(cells[i-1],lip)!=heading:
+                raise NoDryMotion("rise requires a same-heading lower approach")
+            runway=cells[i-1]
+            lower=DryRoute(cells[start:i]).spans
+            state=yield from _approach_spans(state,origin,lower,heading)
+            state=yield from _rise_phase(state,origin,runway,lip,landing,eye_offset)
+            start=i+1
+        else:
+            # A composed drop owns only the marked two-cell runout. Do
+            # not infer use of a third coast cell from later flat travel.
+            if route.proved_drop_runout is None:
+                stop=len(cells)-1
+                if start or stop-i not in (2,3):
+                    raise NoDryMotion("drop runout is unproved")
+            elif route.proved_drop_runout==2:
+                stop=i+2
+            else:
+                raise NoDryMotion("drop runout is unproved")
+            if (stop>=len(cells) or any(b[1]!=landing[1] or _heading(a,b)!=heading
+                                      for a,b in zip(cells[i+1:stop],cells[i+2:stop+1]))):
+                raise NoDryMotion("no straight continuation after the drop")
+            upper=DryRoute(cells[start:i+1]).spans
+            runway=lip
+            if upper and _heading(*upper[-1])==heading:
+                runway,upper=upper[-1][0],upper[:-1]
+            state=yield from _approach_spans(state,origin,upper,heading)
+            state=yield from _drop_phase(state,origin,runway,lip,cells[stop],heading)
+            start=stop
+        if start<len(cells)-1:
+            onward=_heading(cells[start],cells[start+1])
+            if onward==(-heading[0],-heading[1]):
+                raise NoDryMotion("height transition cannot restart in reverse")
+    if start<len(cells)-1:
+        yield from _flat_frames(DryRoute(cells[start:]),origin,state)
 
 
 def opening_reverse(look: tuple[float, float]) -> Cell:
@@ -350,12 +371,7 @@ def compile_dry_motion(route: DryRoute, ready: XYZ, look: tuple[float, float], *
     if _heading(*route.cells[:2]) == reverse[::2]:
         raise NoDryMotion("opening turn outside the supported range")
     frames=[DryFrame(look,ready,(0.,0.,0.),0.)]*_OPENING_NEUTRALS
-    if any(b[1]>a[1] for a,b in zip(route.cells,route.cells[1:])):
-        program=_rise_frames(route,origin,ready[1]-y)
-    else:
-        motion=_flat_frames if y==route.cells[-1][1] else _drop_frames
-        program=motion(route,origin)
-    for frame in program:
+    for frame in _route_frames(route,origin,ready[1]-y):
         if len(frames)==max_frames:
             raise NoDryMotion("input_budget")
         frames.append(frame)

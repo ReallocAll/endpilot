@@ -16,6 +16,9 @@ _DIRECTIONS = ((0, 1), (1, 0), (0, -1), (-1, 0))
 @dataclass(frozen=True, slots=True)
 class DryRoute:
     cells: tuple[Cell, ...]
+    # Set to 2 only when the planner has proved that runout for every drop.
+    # None keeps the original single terminal drop contract.
+    proved_drop_runout: int | None = None
 
     @property
     def spans(self) -> tuple[tuple[Cell, Cell], ...]:

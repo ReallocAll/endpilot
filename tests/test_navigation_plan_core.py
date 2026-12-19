@@ -6,7 +6,7 @@ from unittest import TestCase
 from endpilot._navigation_action import _route_window
 from endpilot._navigation_motion import DryFrame, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
 from endpilot._navigation_plan import DryRoute, NoDryRoute, plan_dry_region, plan_dry_route
-from endpilot._navigation_terrain import standing_box
+from endpilot._navigation_terrain import TerrainFit, drop_phases, fit, standing_box
 from endpilot.navigation import FootGoal, NearXZGoal, XZGoal
 
 _AIR=3690217760
@@ -106,6 +106,28 @@ class NavigationPlanCore(TestCase):
         self.assertAlmostEqual(frames[-1].position[1],72.62,places=4)
         self.assertLessEqual(hypot(frames[-1].position[0]-1.5,frames[-1].position[2]-5.5),.12)
         self.assertEqual((frames[-1].effort,frames[-1].delta),(0.,(0.,0.,0.)))
+
+    def test_mixed_route_never_borrows_unproved_third_drop_coast_cell(self):
+        heights=(70,70,71,71,70,70,70)
+        cells=tuple((0,y,z) for z,y in enumerate(heights))
+        route=DryRoute(cells,proved_drop_runout=2)
+        short=drop_phases(*cells[3:6])
+        long=drop_phases(*cells[3:5],cells[6])
+        flat=standing_box(*cells[5:])
+        owners=frozenset.union(*(r.owners for r in (*short,*long,flat)))
+        floors={(x,y-1,z) for x,y,z in cells}|{(0,72,6)}
+        rows={p:(3727763636 if p in floors else _AIR,None) for p in owners}
+        self.assertTrue(all(fit(r,rows) is TerrainFit.CLEAR for r in (*short,flat)))
+        self.assertIs(fit(long[-1],rows),TerrainFit.BLOCKED)
+        ready=(.5,71.62001037597656,.5)
+        frames=compile_dry_motion(route,ready,(0.,0.),max_frames=76)
+        self.assertEqual([f.jump_edge for f in frames if f.jump_edge],[1,-1])
+        self.assertTrue(all(f.position[2]+.30<6 for f in frames if f.position[1]>71.6201))
+        self.assertAlmostEqual(frames[-1].position[1],71.62,places=4)
+        self.assertLessEqual(abs(frames[-1].position[2]-6.5),.12)
+        self.assertEqual((frames[-1].effort,frames[-1].delta),(0.,(0.,0.,0.)))
+        with self.assertRaisesRegex(NoDryMotion,"drop runout is unproved"):
+            compile_dry_motion(DryRoute(cells),ready,(0.,0.),max_frames=76)
 
     def test_xz_extra_head_rows_do_not_expand_request_but_exact_rise_can(self):
         opening=SimpleNamespace(ready=(5.5,62.62001037597656,6.5))
