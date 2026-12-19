@@ -15,17 +15,27 @@ def _xyz(pos):
 
 
 class TerrainCut:
-    def __init__(self, source, query, wire):
+    def __init__(self, source, queries, wire):
         self._source = source
-        self.query = query
+        self.queries = queries
+        self.keys = frozenset(key for query in queries for key in query.keys)
+        self.owners = frozenset(pos for query in queries for pos in query.owners)
         self._wire = wire
         self.ready = asyncio.Event()
         self.rows_and_proof = None
         self.reason: str | None = None
 
     def current(self) -> bool:
-        return (self.reason is None and self.rows_and_proof is not None
-                and self._source._pending is self and not self._source._closed)
+        return self.reason is None and self._source._pending is self and not self._source._closed
+
+    def take(self, current):
+        if self.rows_and_proof is None or not self.current():
+            raise ValueError(self.reason or "terrain_cut_unavailable")
+        rows, proof = self.rows_and_proof
+        self._wire.admit_terrain(proof, current)
+        self.rows_and_proof = None
+        self.ready.clear()
+        return rows
 
     def _invalidate(self, reason: str):
         if self.reason is None:
@@ -59,23 +69,28 @@ class LiveTerrain:
             self._playing = True
             self._observe(raw, playing=True)
 
-    async def wait_announced(self, query: SectionQuery, opening: OriginalOpening):
+    async def wait_announced(self, queries: tuple[SectionQuery, ...], opening: OriginalOpening):
         self._bind(opening)
         while True:
             if self._closed:
                 raise ValueError(self._closed)
-            if self._can_request(query):
+            if all(self._can_request(query) for query in queries):
                 return
             self._changed.clear()
             await self._changed.wait()
 
-    def begin(self, query: SectionQuery, opening: OriginalOpening, wire) -> TerrainCut:
+    def begin(self, queries: tuple[SectionQuery, ...], opening: OriginalOpening, wire) -> TerrainCut:
         self._bind(opening)
-        if (self._closed or not self._can_request(query) or self._pending is not None
-                or wire.packets is not self._packets or wire.request_cut is not None
-                or wire.task is not asyncio.current_task() or wire.reader is not self._packets._reader_task):
+        keys = [key for query in queries for key in query.keys]
+        p = self._packets.protocol
+        if (not 1 <= len(queries) <= 2 or len(keys) != len(set(keys))
+                or sum(len(query.owners) for query in queries) > 4096
+                or self._closed or not all(self._can_request(query) for query in queries)
+                or self._pending is not None or wire.packets is not self._packets or wire.request_cut is not None
+                or wire.task is not asyncio.current_task() or wire.reader is not self._packets._reader_task
+                or tuple(p.encode(query.packet(p)) for query in queries) != wire._requests):
             raise ValueError("the original terrain scope is unavailable")
-        self._pending = TerrainCut(self, query, wire)
+        self._pending = TerrainCut(self, queries, wire)
         return self._pending
 
     def _bind(self, opening: OriginalOpening):
@@ -123,7 +138,8 @@ class LiveTerrain:
             return
         # Before the request no block delta can overwrite its later snapshot.
         cut = self._pending
-        active = cut is not None and cut._wire.request_cut is not None and cut.reason is None
+        active = (cut is not None and cut.current()
+                  and (cut._wire.request_cut is not None or cut._wire.read_count))
         if kind in (b.SubChunkPacket.ID, b.UpdateBlockPacket.ID, b.UpdateBlockSyncedPacket.ID,
                     b.UpdateSubChunkBlocksPacket.ID) and not active:
             return
@@ -136,7 +152,7 @@ class LiveTerrain:
                 r = int(packet.radius)
                 self._bounds = ((x-r) >> 4, (x+r) >> 4, (z-r) >> 4, (z+r) >> 4)
                 self._columns = {key: stop for key, stop in self._columns.items() if self._published(*key)}
-                if cut is not None and not self._can_request(cut.query):
+                if cut is not None and not all(self._can_request(q) for q in cut.queries):
                     cut._invalidate("selected terrain left publication")
                 self._changed.set()
             elif kind == b.LevelChunkPacket.ID:
@@ -158,9 +174,9 @@ class LiveTerrain:
                 self._observe_reply(cut, packet, raw)
             elif kind == b.UpdateSubChunkBlocksPacket.ID:
                 layers = (packet.blocks_changed.standards, packet.blocks_changed.extras)
-                if any(_xyz(change.pos) in cut.query.owners for layer in layers for change in layer):
+                if any(_xyz(change.pos) in cut.owners for layer in layers for change in layer):
                     cut._invalidate("selected terrain changed")
-            elif _xyz(packet.pos) in cut.query.owners:
+            elif _xyz(packet.pos) in cut.owners:
                 cut._invalidate("selected terrain changed")
         except (DecodeError, TypeError, ValueError):
             self.close("invalid original terrain observation")
@@ -181,7 +197,7 @@ class LiveTerrain:
         if self._bounds is not None and not self._published(*column):
             return
         cut = self._pending
-        if cut is not None and any((x, z) == column for x, _, z in cut.query.keys):
+        if cut is not None and any((x, z) == column for x, _, z in cut.keys):
             cut._invalidate("selected terrain column was replaced")
         limit = packet.client_request_sub_chunk_limit
         if (not packet.cache_enabled and packet.sub_chunks_count == 0
@@ -197,10 +213,16 @@ class LiveTerrain:
         if int(packet.dimension_type) != 0:
             return
         x, y, z = center = _xyz(packet.center_pos)
-        keys = cut.query.keys
-        if center != cut.query.center and not any(
-                (x+dx, y+dy, z+dz) in keys
-                for entry in packet.sub_chunk_data for dx, dy, dz in (_xyz(entry.sub_chunk_pos_offset),)):
+        keys = {(x+d.x, y+d.y, z+d.z) for e in packet.sub_chunk_data for d in (e.sub_chunk_pos_offset,)}
+        index = cut._wire.read_count
+        if any(center==previous.center or not keys.isdisjoint(previous.keys)
+               for previous in cut.queries[:index]):
+            cut._invalidate("selected terrain reply was replaced")
+            return
+        if index==len(cut.queries) or cut._wire.request_cut is None:
+            return
+        query = cut.queries[index]
+        if center != query.center and keys.isdisjoint(query.keys):
             return
         proof = self._packets._original_play_proof(raw)
         if proof is None or proof.ingress <= cut._wire.request_cut:
@@ -209,7 +231,7 @@ class LiveTerrain:
             cut._invalidate("selected terrain reply was replaced")
             return
         try:
-            rows = cut.query.decode(self._packets.protocol, raw)
+            rows = query.decode(self._packets.protocol, raw)
         except UnusableSectionReply:
             cut._invalidate("original terrain reply did not match the request")
             return

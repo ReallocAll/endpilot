@@ -69,8 +69,8 @@ class NavigationPlay(IsolatedAsyncioTestCase):
                     proof_ready.set()
         packets.subscribe_raw(observe)
         packets.start_receiving()
-        owner.begin()
         request=b.SubChunkRequestPacket()
+        owner.begin((protocol.encode(request),),lambda:True)
         with self.assertRaises(RuntimeError):
             await packets.send(request,_before_send=lambda: self.fail("unowned callback ran"))
         await packets.send(request,_navigation_wire=owner)
@@ -119,8 +119,9 @@ class NavigationPlay(IsolatedAsyncioTestCase):
         packets.start_receiving()
 
         async def action():
-            owner.begin()
-            await packets.send(b.SubChunkRequestPacket(),_navigation_wire=owner)
+            request=protocol.encode(b.SubChunkRequestPacket())
+            owner.begin((request,),lambda:True)
+            await packets.send(request,_navigation_wire=owner)
 
         worker=asyncio.create_task(action())
         await asyncio.wait_for(entered.wait(),1.)
@@ -129,7 +130,7 @@ class NavigationPlay(IsolatedAsyncioTestCase):
             await worker
         self.assertTrue(owner.retired)
         with self.assertRaises(RuntimeError):
-            owner.begin()
+            owner.begin((protocol.encode(b.SubChunkRequestPacket()),),lambda:True)
 
     async def test_mid_callback_claim_cannot_let_legacy_input_through(self):
         p=Protocol(2225)
@@ -176,8 +177,9 @@ class NavigationPlay(IsolatedAsyncioTestCase):
         packets.subscribe_raw(observe)
         packets.start_receiving(_before_dispatch=before_dispatch)
         await asyncio.wait_for(paused.wait(),1.)
-        owner.begin()
-        await packets.send(b.SubChunkRequestPacket(),_navigation_wire=owner)
+        request=p.encode(b.SubChunkRequestPacket())
+        owner.begin((request,),lambda:True)
+        await packets.send(request,_navigation_wire=owner)
         released.set()
         await asyncio.wait_for(observed.wait(),1.)
         self.assertGreater(proofs[0].order,1)
@@ -206,8 +208,9 @@ class NavigationPlay(IsolatedAsyncioTestCase):
 
         packets.subscribe_raw(observe)
         packets.start_receiving()
-        owner.begin()
-        await packets.send(b.SubChunkRequestPacket(),_navigation_wire=owner)
+        request=p.encode(b.SubChunkRequestPacket())
+        owner.begin((request,),lambda:True)
+        await packets.send(request,_navigation_wire=owner)
         wire.incoming.put_nowait(write_batch([p.encode(b.SubChunkPacket())]))
         proof=await asyncio.wait_for(ready,1.)
 
@@ -251,8 +254,9 @@ class NavigationPlay(IsolatedAsyncioTestCase):
 
         packets.subscribe_raw(observe)
         packets.start_receiving(_before_dispatch=before_dispatch)
-        owner.begin()
-        await packets.send(b.SubChunkRequestPacket(),_navigation_wire=owner)
+        request=p.encode(b.SubChunkRequestPacket())
+        owner.begin((request,),lambda:True)
+        await packets.send(request,_navigation_wire=owner)
         wire.incoming.put_nowait(write_batch([p.encode(b.SubChunkPacket())]))
         owner.admit_terrain(await asyncio.wait_for(ready,1.),lambda:True)
         packets._replay_before_receiving((replay,))

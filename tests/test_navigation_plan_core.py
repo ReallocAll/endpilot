@@ -78,8 +78,8 @@ class NavigationPlanCore(TestCase):
 
     def test_xz_extra_head_rows_do_not_expand_request_but_exact_rise_can(self):
         opening=SimpleNamespace(ready=(5.5,62.62001037597656,6.5))
-        _,_,_,level=_route_window(opening,XZGoal((5,8)))
-        _,_,_,rise=_route_window(opening,FootGoal((5,62,8)))
+        _,_,_,(level,)=_route_window(opening,XZGoal((5,8)))
+        _,_,_,(rise,)=_route_window(opening,FootGoal((5,62,8)))
         self.assertEqual(level.keys,((0,3,0),))
         self.assertNotIn((5,64,7),level.owners)
         self.assertEqual(rise.keys,((0,3,0),(0,4,0)))
@@ -88,7 +88,7 @@ class NavigationPlanCore(TestCase):
     def test_range_follows_request_scope_and_frame_budget_not_manhattan_limit(self):
         ready=(5.5,71.62001037597656,6.5)
         opening=SimpleNamespace(ready=ready)
-        start,target,bounds,query=_route_window(opening,XZGoal((20,6)))
+        start,target,bounds,(query,)=_route_window(opening,XZGoal((20,6)))
         self.assertEqual(query.keys,((0,4,0),(1,4,0)))
         rows={p:(3727763636 if p[1]==69 else _AIR,None) for p in query.owners}
         route=plan_dry_route(rows,start,target,bounds)
@@ -96,7 +96,10 @@ class NavigationPlanCore(TestCase):
         self.assertTrue(compile_dry_motion(route,ready,(0.,-90.),max_frames=160))
         with self.assertRaisesRegex(NoDryMotion,"input_budget"):
             compile_dry_motion(route,ready,(0.,-90.),max_frames=25)
+        _,_,_,(head,tail)=_route_window(opening,XZGoal((36,6)))
+        self.assertEqual((head.keys,tail.keys),(((0,4,0),(1,4,0)),((2,4,0),)))
+        self.assertTrue(head.owners.isdisjoint(tail.owners))
         with self.assertRaisesRegex(ValueError,"invalid original terrain scope"):
-            _route_window(opening,XZGoal((36,6)))
+            _route_window(opening,XZGoal((52,6)))
         with self.assertRaisesRegex(ValueError,"outside_terrain_window"):
             _route_window(opening,XZGoal((5,6)))

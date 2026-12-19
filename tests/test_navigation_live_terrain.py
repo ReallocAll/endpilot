@@ -8,7 +8,7 @@ from endpilot._navigation_live_terrain import LiveTerrain
 from endpilot._navigation_opening import OriginalOpening
 from endpilot._navigation_sections import SectionQuery
 from endpilot.compression import PacketConnection
-from endpilot.protocol import Protocol, write_batch
+from endpilot.protocol import Protocol, read_batch, write_batch
 
 
 class Link:
@@ -68,11 +68,12 @@ class LiveTerrainTest(IsolatedAsyncioTestCase):
         self.source.observe_join(self.p.encode(self.publisher))
         self.packets._replay_before_receiving((self.p.encode(self.column),))
         self.packets.start_receiving()
-        self.wire.begin()
+        cut = None
+        self.wire.begin((self.p.encode(self.request),),lambda:cut is not None and cut.current())
         await self.emit()
         with self.assertRaisesRegex(ValueError, "terrain scope"):
-            self.source.begin(self.query, self.opening, self.wire)
-        wait = asyncio.create_task(self.source.wait_announced(self.query, self.opening))
+            self.source.begin((self.query,), self.opening, self.wire)
+        wait = asyncio.create_task(self.source.wait_announced((self.query,), self.opening))
         self.addAsyncCleanup(self._cancel, wait)
         self.column.client_request_sub_chunk_limit = 8  # section 4 needs limit >= 9.
         await self.emit(self.column)
@@ -80,16 +81,15 @@ class LiveTerrainTest(IsolatedAsyncioTestCase):
         self.column.client_request_sub_chunk_limit = 9
         await self.emit(self.column)
         await asyncio.wait_for(wait, 1.)
-        cut = self.source.begin(self.query, self.opening, self.wire)
+        cut = self.source.begin((self.query,), self.opening, self.wire)
         with self.assertRaisesRegex(ValueError, "terrain scope"):
-            self.source.begin(self.query, self.opening, self.wire)
+            self.source.begin((self.query,), self.opening, self.wire)
         await self.emit(self.reply)
         self.assertFalse(cut.ready.is_set())
         await self.packets.send(self.request, _navigation_wire=self.wire)
         await self.emit(self.reply)
-        rows, proof = cut.rows_and_proof
+        rows = cut.take(cut.current)
         self.assertEqual(rows[(-1, 64, 16)], (3690217760, None))
-        self.wire.admit_terrain(proof, cut.current)
         # A secondary-layer synchronized edit outside the owners is unrelated.
         await self.emit(self.b.UpdateBlockSyncedPacket(pos=self.b.BlockPos(x=-1, y=65, z=16), layer=1))
         self.assertTrue(cut.current())
@@ -103,14 +103,66 @@ class LiveTerrainTest(IsolatedAsyncioTestCase):
         for packet in (self.publisher, self.column):
             self.source.observe_join(self.p.encode(packet))
         self.packets.start_receiving()
-        self.wire.begin()
+        self.wire.begin((self.p.encode(self.request),),lambda:True)
         await self.emit(self.b.MovePlayerPacket(player_id=8))
-        await self.source.wait_announced(self.query, self.opening)
+        await self.source.wait_announced((self.query,), self.opening)
         await self.emit(self.b.MovePlayerPacket(player_id=7))
         with self.assertRaisesRegex(ValueError, "ready pose"):
-            await self.source.wait_announced(self.query, self.opening)
+            await self.source.wait_announced((self.query,), self.opening)
         with self.assertRaisesRegex(ValueError, "terrain scope"):
-            self.source.begin(self.query, self.opening, self.wire)
+            self.source.begin((self.query,), self.opening, self.wire)
+
+    async def test_two_exact_reads_before_one_input_lane_or_first_edit_revokes(self):
+        for change in (None,"edit","reply"):
+            with self.subTest(change=change):
+                await self.asyncSetUp()
+                b,p=self.b,self.p
+                other=SectionQuery(frozenset({(0,64,16)}))
+                request=other.packet(p)
+                reply=b.SubChunkPacket(center_pos=request.center_pos,sub_chunk_data=[
+                    b.SubChunkPacket.SubChunkPacketData(
+                        sub_chunk_pos_offset=request.sub_chunk_pos_offsets[0],
+                        result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR)])
+                for packet in (self.publisher,self.column,b.LevelChunkPacket(
+                        pos=b.ChunkPos(x=0,z=1),client_request_sub_chunk_limit=9)):
+                    self.source.observe_join(p.encode(packet))
+                self.packets.start_receiving()
+                queries=(self.query,other)
+                cut=None
+
+                def current():
+                    return cut is not None and cut.current()
+
+                a,c=map(p.encode,(self.request,request))
+                self.wire.begin((a,c),current)
+                await self.source.wait_announced(queries,self.opening)
+                with self.assertRaisesRegex(ValueError,"terrain scope"):
+                    self.source.begin((self.query,self.query),self.opening,self.wire)
+                cut=self.source.begin(queries,self.opening,self.wire)
+                with self.assertRaisesRegex(RuntimeError,"next registered"):
+                    await self.packets.send(c,_navigation_wire=self.wire)
+                await self.packets.send(a,_navigation_wire=self.wire)
+                await self.emit(self.reply,reply)  # Early second reply shares the first batch.
+                self.assertEqual(set(cut.take(current)),self.query.owners)
+                await self.packets.send(c,_navigation_wire=self.wire)
+                self.assertFalse(cut.ready.is_set())
+                auth=b.PlayerAuthInputPacket(client_tick=1)
+                with self.assertRaisesRegex(RuntimeError,"incomplete"):
+                    await self.packets.send(auth,_navigation_wire=self.wire)
+                if change is not None:
+                    bad=b.UpdateBlockSyncedPacket(pos=b.BlockPos(x=-1,y=64,z=16)) if change=="edit" else self.reply
+                    await self.emit(bad)
+                    self.assertTrue(cut.ready.is_set())
+                    self.assertFalse(cut.current())
+                    with self.assertRaisesRegex(ValueError,"selected terrain"):
+                        cut.take(current)
+                await self.emit(reply)
+                if change is None:
+                    self.assertEqual(set(cut.take(current)),other.owners)
+                    await self.packets.send(auth,_navigation_wire=self.wire)
+                self.assertEqual(
+                    [raw for batch in self.link.sent for raw in read_batch(batch)],
+                    [a,c,p.encode(auth)] if change is None else [a,c])
 
     @staticmethod
     async def _cancel(task):

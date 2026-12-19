@@ -1,7 +1,7 @@
 """Execute the first dry route on the original session's sole input lane."""
 
 import asyncio
-from math import isfinite
+from math import isfinite, prod
 
 from ._navigation_motion import NoDryMotion, compile_dry_motion, opening_reverse
 from ._navigation_plan import NoDryRoute, plan_dry_route
@@ -32,14 +32,33 @@ def _route_window(opening, goal):
     # head rows only from sections already required by the current/drop lane.
     lower_floor=frozenset() if raise_known else frozenset(
         (a,b-1,c) for a,b,c in roles.owners if b == start[1]-1)
-    query=SectionQuery(roles.owners|lower_floor)
+    owners=roles.owners|lower_floor
     if start[1]<317 and (goal_y is None or raise_known):
-        keys=query.keys
-        head=frozenset((a,b+1,c) for a,b,c in roles.owners
-                      if b==start[1]+2 and (raise_known or signed_section((a,b+1,c)) in keys))
-        if head:
-            query=SectionQuery(query.owners|head)
-    return start, (gx, gz), bounds, query
+        keys={signed_section(pos) for pos in owners}
+        owners|=frozenset((a,b+1,c) for a,b,c in roles.owners
+                          if b==start[1]+2 and (raise_known or signed_section((a,b+1,c)) in keys))
+    return start, (gx, gz), bounds, _section_queries(owners,start,end)
+
+
+def _section_queries(owners, start, end):
+    if not 0<len(owners)<=4096:
+        raise ValueError("invalid original terrain scope")
+    try:
+        return (SectionQuery(owners),)
+    except ValueError:
+        keys={signed_section(p) for p in owners}
+        axes=tuple(zip(*keys,strict=True))
+        spans=tuple(max(a)-min(a) for a in axes)
+        # Only one dense strip of three horizontal sections may need two reads.
+        if (max(spans)!=2 or spans[1]==2 or spans.count(2)!=1
+                or len(keys)!=prod(d+1 for d in spans)):
+            raise
+        axis=spans.index(2)
+        far=(max if end[axis]>start[axis] else min)(axes[axis])
+        head,tail=set(),set()
+        for pos in owners:
+            (tail if signed_section(pos)[axis]==far else head).add(pos)
+        return SectionQuery(frozenset(head)),SectionQuery(frozenset(tail))
 
 
 class OwnedNavigation:
@@ -79,7 +98,7 @@ class OwnedNavigation:
         if self.wire.task is not None or self.wire.retired:
             return NavigationResult("unknown", 0, reason="opening_already_used")
         try:
-            start, target, bounds, query = _route_window(opening, goal)
+            start, target, bounds, queries = _route_window(opening, goal)
             reverse = opening_reverse(opening.look)
         except ValueError as error:
             return NavigationResult("unknown", 0, reason=str(error))
@@ -88,29 +107,36 @@ class OwnedNavigation:
             return NavigationResult("unknown", 0, reason="unsupported_goal_height")
         submitted = 0
         authority_revision = self.player_state.flight_authorization_revision
+        cut = None
+
+        def terrain_current():
+            return cut is not None and cut.current()
+
+        def current():
+            return (terrain_current() and self._controls_current()
+                    and self.player_state.flight_authorization_revision == authority_revision)
+
         try:
-            self.wire.begin()
+            p = self.packets.protocol
+            requests = tuple(query.packet(p) for query in queries)
+            self.wire.begin(tuple(map(p.encode, requests)), terrain_current)
             async with asyncio.timeout(timeout):
-                await self.terrain.wait_announced(query, opening)
-                cut = self.terrain.begin(query, opening, self.wire)
-                await self.packets.send(query.packet(self.packets.protocol), _navigation_wire=self.wire)
-                await cut.ready.wait()
-                observed = cut.rows_and_proof
-                if observed is None:
-                    return NavigationResult("unknown", 0, reason="terrain_cut_unavailable")
-                rows, proof = observed
+                await self.terrain.wait_announced(queries, opening)
+                cut = self.terrain.begin(queries, opening, self.wire)
+                rows = {}
+                for request in requests:
+                    await self.packets.send(request, _navigation_wire=self.wire)
+                    await cut.ready.wait()
+                    if not cut.current() or cut.rows_and_proof is None:
+                        return NavigationResult("unknown", 0, reason=cut.reason or "terrain_cut_unavailable")
+                    if not current():
+                        return NavigationResult("unknown", 0, reason="movement_state_unavailable")
+                    rows.update(cut.take(current))
                 route = plan_dry_route(rows, start, target, bounds, excluded_heading=reverse, goal_y=goal_y)
                 if type(goal) is FootGoal and route.cells[-1] != goal.position:
                     return NavigationResult("unknown", 0, reason="exact_goal_unproved")
                 frames = compile_dry_motion(route, opening.ready, opening.look, max_frames=ticks)
 
-                def current():
-                    return (cut.current() and self._controls_current()
-                            and self.player_state.flight_authorization_revision == authority_revision)
-
-                if not current():
-                    return NavigationResult("unknown", 0, reason="movement_state_unavailable")
-                self.wire.admit_terrain(proof, current)
                 for tick, frame in enumerate(frames, 1):
                     if tick > 1:
                         await asyncio.sleep(TICK_PERIOD_NS / 1_000_000_000)

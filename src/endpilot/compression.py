@@ -164,16 +164,24 @@ class _NavigationWire:
         self.packets = packets
         self.task = self.reader = None
         self.request_cut = None
+        self.read_count = 0
         self.terrain_current = None
         self.in_flight = self.retired = False
         self.next_tick = 1
 
-    def begin(self):
+    def begin(self, requests: tuple[RawPacket, ...], request_current: Callable[[], bool]):
         reader, task = self.packets._reader_task, asyncio.current_task()
         if (self.retired or self.task is not None or task is None or reader is None
                 or reader is task or reader.done() or reader.cancelling()):
             raise RuntimeError("owned navigation requires an unused original reader and writer")
+        header = self.packets.protocol.binding.SubChunkRequestPacket.ID
+        if (type(requests) is not tuple or not 1 <= len(requests) <= 2
+                or any(type(raw) is not RawPacket or raw.header != header or type(raw.body) is not bytes
+                       for raw in requests)
+                or len({raw.body for raw in requests}) != len(requests)):
+            raise ValueError("invalid exact navigation terrain requests")
         self.reader, self.task = reader, task
+        self._requests, self._request_current = requests, request_current
 
     def _require_owner(self):
         if (self.retired or self.in_flight or self.task is None
@@ -183,19 +191,23 @@ class _NavigationWire:
             raise RuntimeError("the player input and terrain writer is exclusively owned")
 
     def admit_terrain(self, proof: _PlayPacketProof, current: Callable[[], bool]):
-        """Bind the caller's already validated terrain and lifetime guard."""
+        """Consume the current request's proof without making past reads replaceable."""
         self._require_owner()
         play = self.packets._original_play
-        if (self.request_cut is None or self.terrain_current is not None or play.receipt is not proof
+        cut, index = self.request_cut, self.read_count
+        if (cut is None or play.receipt is not proof
+                or (self.terrain_current is not None and self.terrain_current is not current)
                 or proof.packets is not self.packets or proof.reader is not self.reader
-                or not self.request_cut<proof.ingress<=play.ingress or proof.order>play.order
+                or not cut<proof.ingress<=play.ingress or proof.order>play.order
                 or proof.raw.header != self.packets.protocol.binding.SubChunkPacket.ID
-                or current() is not True):
+                or current() is not True or self._request_current() is not True):
             raise RuntimeError("navigation needs the original live terrain cut")
         self._require_owner()
-        if play.receipt is not proof or self.terrain_current is not None:
+        if play.receipt is not proof or self.request_cut != cut or self.read_count != index:
             raise RuntimeError("the original live terrain cut was already consumed")
         play.receipt = None
+        self.request_cut = None
+        self.read_count += 1
         self.terrain_current = current
 
     def entered(self, raw: RawPacket, owner):
@@ -203,29 +215,36 @@ class _NavigationWire:
             raise RuntimeError("the player input and terrain writer is exclusively owned")
         self._require_owner()
         binding = self.packets.protocol.binding
-        if raw.header == binding.SubChunkRequestPacket.ID:
-            if self.request_cut is not None:
-                raise RuntimeError("the original terrain request has already entered")
+        request = raw.header == binding.SubChunkRequestPacket.ID
+        if not request and raw.header != binding.PlayerAuthInputPacket.ID:
+            raise RuntimeError("navigation does not own a foreign sub-client lane")
+        index = self.read_count
+        if request:
+            if self.request_cut is not None or index >= len(self._requests) or raw != self._requests[index]:
+                raise RuntimeError("not the next registered terrain request")
+        elif index != len(self._requests):
+            raise RuntimeError("original terrain authority is incomplete")
+        if (self._request_current() is not True
+                or self.terrain_current is not None and self.terrain_current() is not True):
+            self.retire()
+            raise RuntimeError("the original terrain authority is unavailable")
+        self._require_owner()
+        if index != self.read_count or self.request_cut is not None:
+            raise RuntimeError("navigation terrain ownership changed before link entry")
+        # A queued or suspended dispatch may withdraw the earlier terrain.
+        if (index or not request) and (self.packets._pending or self.packets._replayed
+                                      or self.packets._original_play.dispatching):
+            self.retire()
+            raise RuntimeError("a PLAY packet is not yet applied")
+        if self.packets._supplied is not None:
+            self.packets._supplied.check_open()
+        if request:
             self.request_cut = self.packets._original_play.ingress
-        elif raw.header == binding.PlayerAuthInputPacket.ID:
-            if self.terrain_current is None or self.terrain_current() is not True:
-                self.retire()
-                raise RuntimeError("the original terrain authority is unavailable")
-            # Validity checks are synchronous but may retire the action or
-            # enqueue a replay. Never cross the link with an unapplied read.
-            self._require_owner()
-            if (self.packets._pending or self.packets._replayed
-                    or self.packets._original_play.dispatching):
-                self.retire()
-                raise RuntimeError("a PLAY packet is not yet applied")
-            if self.packets._supplied is not None:
-                self.packets._supplied.check_open()
+        else:
             packet = self.packets.protocol.decode(raw)
             if packet.client_tick != self.next_tick:
                 raise RuntimeError("navigation input tick is not consecutive")
             self.next_tick += 1
-        else:
-            raise RuntimeError("navigation does not own a foreign sub-client lane")
         self.in_flight = True
 
     def finish(self, completed: bool):
