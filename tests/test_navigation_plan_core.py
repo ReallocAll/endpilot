@@ -2,11 +2,12 @@
 from math import hypot
 from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import patch
 
 from endpilot._navigation_action import _compile_owned_point, _route_window
 from endpilot._navigation_motion import DryFrame, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
-from endpilot._navigation_plan import DryRoute, NoDryRoute, plan_dry_region, plan_dry_route
-from endpilot._navigation_terrain import TerrainFit, drop_phases, fit, standing_box
+from endpilot._navigation_plan import DryRoute, NoDryRoute, _Search, plan_dry_region, plan_dry_route
+from endpilot._navigation_terrain import TerrainFit, drop_phases, fit, rise_envelope, standing_box
 from endpilot.navigation import FootGoal, NearXZGoal, XZGoal
 
 _AIR=3690217760
@@ -50,6 +51,34 @@ class NavigationPlanCore(TestCase):
         route,frames=_compile_owned_point(rows,start,target,bounds,opening,goal,reverse,76)
         self.assertEqual((route.cells[-1],len(frames)),((2,70,6),68))
         self.assertTrue(all(y==70 for _,y,_ in route.cells))
+
+    def test_proved_flat_corner_skips_only_its_impossible_vertical_candidates(self):
+        start=(0,70,0)
+        straight=(0,1)
+        end=(1,70,2)
+        roles=standing_box(start,end)
+        rows={p:(3727763636 if p in roles.support else _AIR,None) for p in roles.owners}
+        # In the southward outer halo only; the eastward turn remains clear.
+        halo=(-1,70,2)
+        for replacement in (None,(_AIR,0x483b8b2a),(1646651022,None)):
+            with self.subTest(replacement=replacement):
+                sample=dict(rows)
+                if replacement is None:
+                    del sample[halo]
+                else:
+                    sample[halo]=replacement
+                state=fit(standing_box(start,(0,70,1)),sample)
+                self.assertIs(state,TerrainFit.UNKNOWN)
+                self.assertFalse(any(edge[-1][::2]==straight for _,edge in self._dry_successors(start,end,sample)))
+                self.assertIn(((1,0,0),((1,70,0),)),self._dry_successors(start,end,sample))
+        self.assertIn(((0,0,1),((0,70,1),)),self._dry_successors(start,end,rows,flat=True))
+
+    def _dry_successors(self,start,end,rows,*,flat=False):
+        search=_Search(rows,(0,0,1,2),2048)
+        with patch("endpilot._navigation_plan.rise_envelope",wraps=rise_envelope) as rise:
+            result=tuple(search.successors((start,(0,0,1),True,False),frozenset((end,)),True,None))
+        self.assertEqual(rise.call_count,0 if flat else 1)
+        return result
 
     def test_dry_quarter_turn_coasts_excess_carry_in_the_joint(self):
         for direction,yaw in ((1,0.),(-1,180.)):

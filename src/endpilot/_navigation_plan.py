@@ -139,6 +139,9 @@ class _Search:
                 continue
             if self.admit(standing_box(cell,level)):
                 yield direction,(level,)
+                # The foot cell is empty and the cell below is solid. A rise
+                # needs the first as support; a drop needs the second clear.
+                continue
             if not vertical:
                 continue
             if y<317 and runup and heading==direction:
