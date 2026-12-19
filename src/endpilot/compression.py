@@ -142,7 +142,9 @@ class _SuppliedTransport:
 @dataclass(slots=True)
 class _OriginalPlay:
     order: int = 0
+    ingress: int = 0  # One mark per original transport batch, not per dequeue.
     current: RawPacket | None = None
+    receipt: "_PlayPacketProof | None" = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +153,7 @@ class _PlayPacketProof:
     reader: asyncio.Task
     raw: RawPacket
     order: int
+    ingress: int
 
 
 class _NavigationWire:
@@ -173,7 +176,7 @@ class _NavigationWire:
 
     def _require_owner(self):
         if (self.retired or self.in_flight or self.task is None
-                or self.task is not asyncio.current_task()
+                or self.task is not asyncio.current_task() or self.task.cancelling()
                 or self.reader is not self.packets._reader_task
                 or self.reader.done() or self.reader.cancelling()):
             raise RuntimeError("the player input and terrain writer is exclusively owned")
@@ -181,12 +184,15 @@ class _NavigationWire:
     def admit_terrain(self, proof: _PlayPacketProof, current: Callable[[], bool]):
         """Bind the caller's already validated terrain and lifetime guard."""
         self._require_owner()
-        if (self.request_cut is None or self.terrain_current is not None
+        play = self.packets._original_play
+        if (self.request_cut is None or self.terrain_current is not None or play.receipt is not proof
                 or proof.packets is not self.packets or proof.reader is not self.reader
-                or not self.request_cut<proof.order<=self.packets._original_play_cut()
+                or not self.request_cut<proof.ingress<=play.ingress or proof.order>play.order
                 or proof.raw.header != self.packets.protocol.binding.SubChunkPacket.ID
                 or current() is not True):
             raise RuntimeError("navigation needs the original live terrain cut")
+        self._require_owner()
+        play.receipt = None
         self.terrain_current = current
 
     def entered(self, raw: RawPacket, owner):
@@ -197,11 +203,20 @@ class _NavigationWire:
         if raw.header == binding.SubChunkRequestPacket.ID:
             if self.request_cut is not None:
                 raise RuntimeError("the original terrain request has already entered")
-            self.request_cut = self.packets._original_play_cut()
+            self.request_cut = self.packets._original_play.ingress
         elif raw.header == binding.PlayerAuthInputPacket.ID:
             if self.terrain_current is None or self.terrain_current() is not True:
                 self.retire()
                 raise RuntimeError("the original terrain authority is unavailable")
+            # Validity checks are synchronous but may retire the action or
+            # enqueue a replay. Never cross the link with an unapplied read.
+            self._require_owner()
+            if (self.packets._pending or self.packets._replayed
+                    or self.packets._original_play.current is not None):
+                self.retire()
+                raise RuntimeError("an original PLAY batch is not yet applied")
+            if self.packets._supplied is not None:
+                self.packets._supplied.check_open()
             packet = self.packets.protocol.decode(raw)
             if packet.client_tick != self.next_tick:
                 raise RuntimeError("navigation input tick is not consecutive")
@@ -263,6 +278,10 @@ class PacketConnection:
             reader.result()
             raise ConnectionError("packet reader stopped")
         raw = packet if isinstance(packet, RawPacket) else self.protocol.encode(packet)
+        guard = self._navigation_wire
+        protected = raw.packet_id in (144, 175)
+        if guard is not None and protected:
+            raw = RawPacket(int(raw.header), bytes(raw.body))
         data = write_batch([raw])
         if self.algorithm != 65535:
             if self.threshold > 0 and len(data) >= self.threshold:
@@ -274,8 +293,6 @@ class PacketConnection:
             else:
                 data = b"\xff" + data
         # An unauthorized caller must not run a link-entry callback.
-        guard = self._navigation_wire
-        protected = raw.packet_id in (144, 175)
         if guard is not None and protected:
             if _navigation_wire is not guard:
                 raise RuntimeError("the player input and terrain writer is exclusively owned")
@@ -284,6 +301,8 @@ class PacketConnection:
             raise RuntimeError("no navigation authority for this packet")
         if _before_send is not None:
             _before_send()
+        if protected and self._navigation_wire is not guard:
+            raise RuntimeError("navigation ownership changed before transport entry")
         if guard is not None and protected:
             guard.entered(raw, _navigation_wire)
             completed = False
@@ -375,6 +394,8 @@ class PacketConnection:
                     except DecompressionError as error:
                         raise ValueError("invalid compressed batch") from error
             self._pending.extend(read_batch(data))
+            if _end_on_close and self._original_play is not None and self._pending:
+                self._original_play.ingress += 1
         raw = self._pending.popleft()
         if self._timeline is not None:
             self._timeline._record(self.protocol, raw, tick=self._pending_tick)
@@ -414,9 +435,12 @@ class PacketConnection:
 
     def _original_play_proof(self, raw: RawPacket) -> _PlayPacketProof | None:
         order = self._original_play_order(raw)
-        if order is None:
+        if order is None or raw.header != self.protocol.binding.SubChunkPacket.ID:
             return None
-        return _PlayPacketProof(self,self._reader_task,raw,order)
+        play = self._original_play
+        if play.receipt is None or play.receipt.raw is not raw:
+            play.receipt = _PlayPacketProof(self,self._reader_task,raw,order,play.ingress)
+        return play.receipt
 
     def subscribe_raw(self, callback):
         """Observe incoming packets after join without consuming another reader's stream."""

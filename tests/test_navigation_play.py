@@ -1,9 +1,10 @@
 """PLAY provenance is an opt-in property of the original reader, not replay."""
 import asyncio
+from dataclasses import replace
 from unittest import IsolatedAsyncioTestCase
 
 from endpilot.compression import PacketConnection
-from endpilot.protocol import Protocol, write_batch
+from endpilot.protocol import Protocol, RawPacket, read_batch, write_batch
 
 
 class _Wire:
@@ -78,6 +79,8 @@ class NavigationPlay(IsolatedAsyncioTestCase):
         wire.incoming.put_nowait(write_batch([protocol.encode(b.SubChunkPacket())]))
         await asyncio.wait_for(proof_ready.wait(),1.)
         current=True
+        with self.assertRaisesRegex(RuntimeError,"original live terrain cut"):
+            owner.admit_terrain(replace(proofs[0]),lambda:current)
         owner.admit_terrain(proofs[0],lambda:current)
         with self.assertRaises(RuntimeError):
             await packets.send(b.PlayerAuthInputPacket(client_tick=2),_navigation_wire=owner)
@@ -85,7 +88,12 @@ class NavigationPlay(IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 await packets.send(b.PlayerAuthInputPacket(client_tick=1),_navigation_wire=owner)
         await asyncio.create_task(foreign())
-        await packets.send(b.PlayerAuthInputPacket(client_tick=1),_navigation_wire=owner)
+        original=protocol.encode(b.PlayerAuthInputPacket(client_tick=1))
+        mutated=protocol.encode(b.PlayerAuthInputPacket(client_tick=2))
+        payload=bytearray(original.body)
+        await packets.send(RawPacket(original.header,payload),_navigation_wire=owner,
+                           _before_send=lambda:payload.__setitem__(slice(None),mutated.body))
+        self.assertEqual(tuple(read_batch(sent[1])),(original,))
         await packets.send(b.SetTimePacket(time=8))
         current=False
         with self.assertRaises(RuntimeError):
@@ -122,3 +130,57 @@ class NavigationPlay(IsolatedAsyncioTestCase):
         self.assertTrue(owner.retired)
         with self.assertRaises(RuntimeError):
             owner.begin()
+
+    async def test_mid_callback_claim_cannot_let_legacy_input_through(self):
+        p=Protocol(2225)
+        b=p.binding
+        wire=_Wire(b"")
+        sent=[]
+        async def send(data):
+            sent.append(data)
+        wire.send=send
+        settings=b.NetworkSettingsPacket(compression_algorithm=b.PacketCompressionAlgorithm.NONE)
+        packets=PacketConnection(wire,p,settings)
+        self.addAsyncCleanup(packets.close)
+        with self.assertRaisesRegex(RuntimeError,"ownership changed"):
+            await packets.send(b.PlayerAuthInputPacket(client_tick=1),
+                               _before_send=packets._claim_navigation_wire)
+        self.assertEqual(sent,[])
+
+    async def test_reply_dequeued_after_request_from_earlier_batch_is_not_fresh(self):
+        p=Protocol(2225)
+        b=p.binding
+        wire=_Wire(write_batch([p.encode(b.SetTimePacket(time=1)),p.encode(b.SubChunkPacket())]))
+        async def send(_data):
+            pass
+        wire.send=send
+        settings=b.NetworkSettingsPacket(compression_algorithm=b.PacketCompressionAlgorithm.NONE)
+        packets=PacketConnection(wire,p,settings)
+        self.addAsyncCleanup(packets.close)
+        owner=packets._claim_navigation_wire()
+        paused=asyncio.Event()
+        released=asyncio.Event()
+        observed=asyncio.Event()
+        proofs=[]
+
+        async def before_dispatch(raw):
+            if raw.header==b.SetTimePacket.ID:
+                paused.set()
+                await released.wait()
+
+        def observe(raw):
+            if raw.header==b.SubChunkPacket.ID:
+                proofs.append(packets._original_play_proof(raw))
+                observed.set()
+
+        packets.subscribe_raw(observe)
+        packets.start_receiving(_before_dispatch=before_dispatch)
+        await asyncio.wait_for(paused.wait(),1.)
+        owner.begin()
+        await packets.send(b.SubChunkRequestPacket(),_navigation_wire=owner)
+        released.set()
+        await asyncio.wait_for(observed.wait(),1.)
+        self.assertGreater(proofs[0].order,1)
+        self.assertEqual(proofs[0].ingress,owner.request_cut)
+        with self.assertRaisesRegex(RuntimeError,"original live terrain cut"):
+            owner.admit_terrain(proofs[0],lambda:True)
