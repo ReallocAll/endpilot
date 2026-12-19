@@ -26,6 +26,17 @@ class NavigationTerrainCore(TestCase):
         self.assertIs(fit(roles,rows|{foot:(short,)}),TerrainFit.UNKNOWN)
         self.assertIs(fit(TerrainRoles(frozenset(),roles.support,roles.body),rows),TerrainFit.UNKNOWN)
 
+    def test_leaf_litter_is_dry_body_cover_not_a_floor_or_coast_grant(self):
+        roles=standing_box((0,65,0),(1,65,0))
+        air,grass,litter=3690217760,3727763636,10836905
+        rows={p:(grass if p in roles.support else air,None) for p in roles.owners}
+        foot,floor=(1,65,0),(1,64,0)
+        self.assertIs(fit(roles,rows|{foot:(litter,None)}),TerrainFit.CLEAR)
+        self.assertIs(fit(roles,rows|{foot:(litter,air)}),TerrainFit.CLEAR)
+        self.assertIs(fit(roles,rows|{foot:(litter,0x483b8b2a)}),TerrainFit.UNKNOWN)
+        self.assertIs(fit(roles,rows|{floor:(litter,None)}),TerrainFit.UNKNOWN)
+        self.assertIs(fit(roles,rows|{foot:(litter,None)},dry_body=frozenset()),TerrainFit.UNKNOWN)
+
     def test_catalog_support_and_contained_halo_are_distinct(self):
         roles=standing_box((0,85,0),(1,85,0))
         air,oak,terracotta,slab,wall=3690217760,4065577688,2426825366,2055113703,1646651022

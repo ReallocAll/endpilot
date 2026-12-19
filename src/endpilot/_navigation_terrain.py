@@ -139,10 +139,12 @@ def fit(roles: TerrainRoles, rows: Rows, *, dry_body: frozenset[Cell] | None = N
             elif not _full_dry_floor(state, boxes):
                 unknown = True
         elif pos in roles.body:
+            # Collision-free dry ground cover is not a floor or generic air.
+            empty_cover = primary in states.empty_body or (
+                state.name == "minecraft:leaf_litter" and state.dry_collision_boxes == ())
             if boxes == _UNIT:
                 blocked = True
-            elif not (primary == states.air or primary in states.empty_body
-                      and (dry_body is None or pos in dry_body)):
+            elif not (primary == states.air or empty_cover and (dry_body is None or pos in dry_body)):
                 unknown = True
         elif not _contained(boxes):
             unknown = True
