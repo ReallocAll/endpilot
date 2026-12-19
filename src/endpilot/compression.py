@@ -145,6 +145,81 @@ class _OriginalPlay:
     current: RawPacket | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _PlayPacketProof:
+    packets: object
+    reader: asyncio.Task
+    raw: RawPacket
+    order: int
+
+
+class _NavigationWire:
+    """One opt-in writer; the caller still owns start and terrain validation."""
+
+    def __init__(self, packets):
+        self.packets = packets
+        self.task = self.reader = None
+        self.request_cut = None
+        self.terrain_current = None
+        self.in_flight = self.retired = False
+        self.next_tick = 1
+
+    def begin(self):
+        reader, task = self.packets._reader_task, asyncio.current_task()
+        if (self.retired or self.task is not None or task is None or reader is None
+                or reader is task or reader.done() or reader.cancelling()):
+            raise RuntimeError("owned navigation requires an unused original reader and writer")
+        self.reader, self.task = reader, task
+
+    def _require_owner(self):
+        if (self.retired or self.in_flight or self.task is None
+                or self.task is not asyncio.current_task()
+                or self.reader is not self.packets._reader_task
+                or self.reader.done() or self.reader.cancelling()):
+            raise RuntimeError("the player input and terrain writer is exclusively owned")
+
+    def admit_terrain(self, proof: _PlayPacketProof, current: Callable[[], bool]):
+        """Bind the caller's already validated terrain and lifetime guard."""
+        self._require_owner()
+        if (self.request_cut is None or self.terrain_current is not None
+                or proof.packets is not self.packets or proof.reader is not self.reader
+                or not self.request_cut<proof.order<=self.packets._original_play_cut()
+                or proof.raw.header != self.packets.protocol.binding.SubChunkPacket.ID
+                or current() is not True):
+            raise RuntimeError("navigation needs the original live terrain cut")
+        self.terrain_current = current
+
+    def entered(self, raw: RawPacket, owner):
+        if owner is not self:
+            raise RuntimeError("the player input and terrain writer is exclusively owned")
+        self._require_owner()
+        binding = self.packets.protocol.binding
+        if raw.header == binding.SubChunkRequestPacket.ID:
+            if self.request_cut is not None:
+                raise RuntimeError("the original terrain request has already entered")
+            self.request_cut = self.packets._original_play_cut()
+        elif raw.header == binding.PlayerAuthInputPacket.ID:
+            if self.terrain_current is None or self.terrain_current() is not True:
+                self.retire()
+                raise RuntimeError("the original terrain authority is unavailable")
+            packet = self.packets.protocol.decode(raw)
+            if packet.client_tick != self.next_tick:
+                raise RuntimeError("navigation input tick is not consecutive")
+            self.next_tick += 1
+        else:
+            raise RuntimeError("navigation does not own a foreign sub-client lane")
+        self.in_flight = True
+
+    def finish(self, completed: bool):
+        self.in_flight = False
+        if not completed:
+            # A failed or cancelled send may already have entered the link.
+            self.retired = True
+
+    def retire(self):
+        self.retired = True
+
+
 class PacketConnection:
     """Typed/raw packets over an already-negotiated message transport."""
 
@@ -169,6 +244,8 @@ class PacketConnection:
         self._reader_task = None
         self._read_start: asyncio.Event | None = None
         self._original_play: _OriginalPlay | None = None
+        self._navigation_wire: _NavigationWire | None = None
+        self._pre_play_navigation_traffic = False
         if self.algorithm not in (0, 1, 65535):
             raise NotImplementedError(f"compression algorithm {self.algorithm} is not supported")
 
@@ -176,7 +253,7 @@ class PacketConnection:
     def _link(self):
         return self.transport if self._supplied is None else self._supplied
 
-    async def send(self, packet, *, _before_send=None) -> None:
+    async def send(self, packet, *, _before_send=None, _navigation_wire=None) -> None:
         if self._supplied is not None:
             self._supplied.check_open()
         reader = self._reader_task
@@ -196,9 +273,29 @@ class PacketConnection:
                 data = bytes([self.algorithm]) + compressed if len(compressed) < len(data) else b"\xff" + data
             else:
                 data = b"\xff" + data
+        # An unauthorized caller must not run a link-entry callback.
+        guard = self._navigation_wire
+        protected = raw.packet_id in (144, 175)
+        if guard is not None and protected:
+            if _navigation_wire is not guard:
+                raise RuntimeError("the player input and terrain writer is exclusively owned")
+            guard._require_owner()
+        elif _navigation_wire is not None:
+            raise RuntimeError("no navigation authority for this packet")
         if _before_send is not None:
             _before_send()
-        await self._link.send(data)
+        if guard is not None and protected:
+            guard.entered(raw, _navigation_wire)
+            completed = False
+            try:
+                await self._link.send(data)
+                completed = True
+            finally:
+                guard.finish(completed)
+        else:
+            if protected and self._reader_task is None:
+                self._pre_play_navigation_traffic = True
+            await self._link.send(data)
         if self._timeline is not None and not isinstance(packet, RawPacket):
             self._timeline._record_sent(type(packet).__name__)
         acknowledgements = tuple(self._teleport_ack_subscribers.values()) if self._teleport_ack_subscribers else ()
@@ -287,6 +384,16 @@ class PacketConnection:
             self._original_play.current = raw
         return raw
 
+    def _claim_navigation_wire(self) -> _NavigationWire:
+        """Attach the private one-action writer before PLAY starts."""
+        if (self.protocol.number != 2225 or self._reader_task is not None
+                or self._navigation_wire is not None or self._pre_play_navigation_traffic):
+            raise RuntimeError("owned navigation requires unused stock PLAY transport")
+        if self._original_play is None:
+            self._track_original_play()
+        self._navigation_wire = _NavigationWire(self)
+        return self._navigation_wire
+
     def _track_original_play(self) -> None:
         """Opt in before PLAY; normal raw subscribers still see replay."""
         if self._reader_task is not None or self._original_play is not None:
@@ -304,6 +411,12 @@ class PacketConnection:
                 and asyncio.current_task() is self._reader_task):
             return play.order
         return None
+
+    def _original_play_proof(self, raw: RawPacket) -> _PlayPacketProof | None:
+        order = self._original_play_order(raw)
+        if order is None:
+            return None
+        return _PlayPacketProof(self,self._reader_task,raw,order)
 
     def subscribe_raw(self, callback):
         """Observe incoming packets after join without consuming another reader's stream."""
@@ -507,6 +620,8 @@ class PacketConnection:
             reader.cancel()
 
     async def _close_reader(self) -> None:
+        if self._navigation_wire is not None:
+            self._navigation_wire.retire()
         try:
             if self._reader_task is not None:
                 if self._supplied is None:
