@@ -77,6 +77,20 @@ class NavigationPlanCore(TestCase):
         with self.assertRaisesRegex(NoDryRoute,"geometry_unproven"):
             plan_dry_route({p:r for p,r in rows.items() if p!=roof},start,end[::2],bounds,goal_y=71)
 
+    def test_rise_can_condition_a_longer_lower_approach(self):
+        route=DryRoute(((0,70,0),(0,70,1),(0,70,2),(0,70,3),
+                        (0,71,4),(0,71,5),(1,71,5)))
+        frames=compile_dry_motion(route,(.5,71.62001037597656,.5),(0.,0.),max_frames=76)
+        press,release=(i for i,frame in enumerate(frames) if frame.jump_edge)
+        self.assertEqual((frames[press].jump_edge,frames[release].jump_edge,release-press),(1,-1,1))
+        before=frames[press-1]
+        self.assertTrue(.095<=3.5-before.position[2]<=.12)
+        self.assertTrue(.010<=before.delta[2]<=.018)
+        self.assertTrue(any(f.effort and f.look==(0.,-90.) for f in frames[release+1:]))
+        self.assertAlmostEqual(frames[-1].position[1],72.62,places=4)
+        self.assertLessEqual(hypot(frames[-1].position[0]-1.5,frames[-1].position[2]-5.5),.12)
+        self.assertEqual((frames[-1].effort,frames[-1].delta),(0.,(0.,0.,0.)))
+
     def test_xz_extra_head_rows_do_not_expand_request_but_exact_rise_can(self):
         opening=SimpleNamespace(ready=(5.5,62.62001037597656,6.5))
         _,_,_,(level,)=_route_window(opening,XZGoal((5,8)))

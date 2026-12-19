@@ -206,6 +206,58 @@ def _drop_frames(route: DryRoute, origin: XZ):
             return
 
 
+def _rise_approach(initial: _State, origin: XZ, runway: Cell, lip: Cell, heading: Heading):
+    lane=_lane(runway,lip)
+    near,far=.095,.12
+    slow,fast=.010,.018
+    loss=1-_GROUND_DRAG
+    limit=12
+
+    def sample(state):
+        distance=_remaining(state.center(origin),lip,heading)
+        carry=sum(v*h for v,h in zip(state.carry,heading,strict=True))
+        ready=(near<=distance<=far and slow<=carry<=fast
+               and all(abs(v-carry*h)<.003 for v,h in zip(state.carry,heading,strict=True)))
+        return distance,carry,ready
+
+    # Preserve the calibrated input stream when the original approach works.
+    state=initial
+    path=[]
+    for _ in range(limit):
+        distance,carry,ready=sample(state)
+        if ready:
+            return path
+        effort=0. if distance-carry/loss<=.10 else (1. if distance>.80 else .75)
+        state=_ground_step(state,heading,effort,origin,lane)
+        path.append((state,effort))
+
+    # Rank a few nearby trajectories by their coasting stop, but launch
+    # only from the same distance/carry window and through the same lane.
+    stop=(near+far)/2-(slow+fast)/(2*loss)
+    frontier=[(0.,initial,())]
+    for _ in range(limit-1):
+        options=[]
+        for _,state,path in frontier:
+            for effort in (0.,.5,.75,1.):
+                try:
+                    following=_ground_step(state,heading,effort,origin,lane)
+                except NoDryMotion:
+                    continue
+                if following==state:
+                    continue
+                distance,carry,ready=sample(following)
+                if distance<near and carry>=0.:
+                    continue
+                next_path=(*path,(following,effort))
+                if ready:
+                    return next_path
+                options.append((abs(distance-carry/loss-stop),following,next_path))
+        if not options:
+            break
+        frontier=sorted(options,key=lambda option:option[0])[:4]
+    raise NoDryMotion("no calibrated rise launch")
+
+
 def _rise_frames(route: DryRoute, origin: XZ, eye_offset: float):
     cells=route.cells
     rises=[i for i,(a,b) in enumerate(zip(cells,cells[1:])) if a[1]!=b[1]]
@@ -219,20 +271,8 @@ def _rise_frames(route: DryRoute, origin: XZ, eye_offset: float):
     state=_State()
     for begin,joint in DryRoute(cells[:i]).spans:
         state=yield from _approach_turn(state,origin,begin,joint)
-    lower_lane=_lane(runway,lip)
-    for _ in range(12):
-        center=state.center(origin)
-        distance=_remaining(center,lip,heading)
-        carry=sum(v*h for v,h in zip(state.carry,heading,strict=True))
-        # With the jump ahead, taper towards a local launch envelope, not a tick.
-        if (.095<=distance<=.12 and .010<=carry<=.018
-                and all(abs(v-carry*h)<.003 for v,h in zip(state.carry,heading,strict=True))):
-            break
-        effort=0. if distance-carry/(1-_GROUND_DRAG)<=.10 else (1. if distance>.80 else .75)
-        state=_ground_step(state,heading,effort,origin,lower_lane)
+    for state,effort in _rise_approach(state,origin,runway,lip,heading):
         yield _frame(state,origin,heading,effort,lip[1],eye_offset=eye_offset)
-    else:
-        raise NoDryMotion("no calibrated rise launch")
 
     lane=_lane(lip,landing)
     y,dy=float(lip[1]),.42
