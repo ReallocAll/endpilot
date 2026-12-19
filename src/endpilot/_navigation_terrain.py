@@ -146,7 +146,7 @@ def fit(roles: TerrainRoles, rows: Rows, *, dry_body: frozenset[Cell] | None = N
                 blocked = True
             elif not (primary == states.air or empty_cover and (dry_body is None or pos in dry_body)):
                 unknown = True
-        elif not _contained(boxes):
+        elif not (_contained(boxes) or boxes is None and state.dry_owner_contained):
             unknown = True
     return TerrainFit.UNKNOWN if unknown else TerrainFit.BLOCKED if blocked else TerrainFit.CLEAR
 

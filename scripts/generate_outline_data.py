@@ -332,6 +332,26 @@ def shape_id_rows(shape_ids):
     )
 
 
+def _sampled_dry_owner_contained(rows):
+    # The pinned export samples one world context, not a proof of empty
+    # collision in all contexts. Use this family only for dry non-contact
+    # halo bounds; in particular it grants neither climbing nor support.
+    vines = {}
+    for index, row in enumerate(rows):
+        if row["name"] != "minecraft:vine":
+            continue
+        states = parse_properties(row["states"])
+        kind, direction = states.get("vine_direction_bits", (None, None))
+        if (len(states) != 1 or kind != "int" or direction not in range(16) or direction in vines
+                or row["is_solid"] is not False or row["full_support_faces"] != 0
+                or _exported_collision_shape(row) != ()):
+            raise ValueError("unexpected sampled dry vine state")
+        vines[direction] = index
+    if set(vines) != set(range(16)):
+        raise ValueError("incomplete sampled dry vine family")
+    return sorted(vines.values())
+
+
 def generate_collision(rows, block_types):
     shapes = {None: 0, (): 1}
     shape_ids = []
@@ -349,6 +369,7 @@ def generate_collision(rows, block_types):
         '  "notice": "Generated from the MIT-licensed block_palette.json for EndPilot.",\n'
         f'  "shapes": [\n{shape_rows}\n  ],\n'
         f'  "dry_shape_ids": {json.dumps(dry_shape_ids)},\n'
+        f'  "dry_owner_contained_ids": {json.dumps(_sampled_dry_owner_contained(rows))},\n'
         f'  "shape_ids": [\n{shape_id_rows(shape_ids)}\n  ]\n'
         '}\n',
         sum(shape_id != 0 for shape_id in shape_ids) + len(dry_shape_ids), len(shapes) - 1,

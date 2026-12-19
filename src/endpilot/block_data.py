@@ -77,6 +77,17 @@ class VanillaBlockState:
     collision_boxes: BlockCollisionBoxes | None = None
     dry_collision_boxes: BlockCollisionBoxes | None = None
     friction: float = 0.6
+    # Sample-backed bound for a dry adjacent owner only, not a collision shape.
+    dry_owner_contained: bool = False
+
+
+def _dry_vine_halo_indices(raw: object, names: list[str]) -> frozenset[int]:
+    if (type(raw) is not list or len(raw) != 16
+            or any(type(index) is not int or not 0 <= index < len(names) for index in raw)):
+        return frozenset()
+    indices = frozenset(raw)
+    vines = frozenset(index for index, name in enumerate(names) if name == "minecraft:vine")
+    return indices if len(indices) == 16 and indices == vines else frozenset()
 
 
 @cache
@@ -106,6 +117,7 @@ def _catalog() -> tuple[tuple[VanillaBlockState | None, ...], dict[int, int]]:
     names = []
     for last, name in data["block_names"]:
         names.extend([name] * (last + 1 - len(names)))
+    dry_owner_contained = _dry_vine_halo_indices(collision.get("dry_owner_contained_ids"), names)
     palette = tuple(
         None if index == terrain["unknown"] else VanillaBlockState(
             rules[rule_id], index == terrain["air"], index in cubes, index in unsafe,
@@ -114,6 +126,7 @@ def _catalog() -> tuple[tuple[VanillaBlockState | None, ...], dict[int, int]]:
             plain_masonry=index in plain_masonry, collision_boxes=collision_shapes[collision_id],
             dry_collision_boxes=dry_collision_shapes.get(index),
             friction=friction_overrides.get(index, 0.6),
+            dry_owner_contained=index in dry_owner_contained,
         )
         for index, ((hash_id, rule_id), shape_id, collision_id) in enumerate(
             zip(data["palette"], outlines["shape_ids"], collision["shape_ids"], strict=True)
