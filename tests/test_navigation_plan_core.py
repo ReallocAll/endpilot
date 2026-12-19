@@ -80,6 +80,28 @@ class NavigationPlanCore(TestCase):
         self.assertEqual(rise.call_count,0 if flat else 1)
         return result
 
+    def test_exact_two_level_foot_uses_two_separate_proved_rises_inside_same_signed_read(self):
+        opening=SimpleNamespace(ready=(.5,71.62001037597656,.5),look=(0.,0.))
+        goal=FootGoal((0,72,6))
+        start,target,bounds,queries=_route_window(opening,goal)
+        _,_,_,one=_route_window(opening,FootGoal((0,71,6)))
+        self.assertEqual([q.keys for q in queries],[q.keys for q in one])
+        heights=(70,70,71,71,72,72,72)
+        rows={p:(3727763636 if p[0]==0 and 0<=p[2]<len(heights) and p[1]<heights[p[2]] else _AIR,None)
+              for q in queries for p in q.owners}
+        reverse=opening_reverse(opening.look)
+        route,frames=_compile_owned_point(rows,start,target,bounds,opening,goal,reverse,160)
+        self.assertEqual(route.cells[-1],goal.position)
+        self.assertEqual([b[1]-a[1] for a,b in zip(route.cells,route.cells[1:])],[0,1,0,1,0,0])
+        self.assertEqual([f.jump_edge for f in frames if f.jump_edge],[1,-1,1,-1])
+        self.assertEqual((frames[-1].effort,frames[-1].delta),(0.,(0.,0.,0.)))
+        del rows[0,74,4]  # Second jump's peak row, not the target's own stance.
+        with self.assertRaisesRegex(NoDryRoute,"geometry_unproven"):
+            _compile_owned_point(rows,start,target,bounds,opening,goal,reverse,160)
+        boundary=SimpleNamespace(ready=(.5,77.62001037597656,.5))
+        with self.assertRaisesRegex(ValueError,"unsupported_goal_height_scope"):
+            _route_window(boundary,FootGoal((0,78,6)))
+
     def test_dry_quarter_turn_coasts_excess_carry_in_the_joint(self):
         for direction,yaw in ((1,0.),(-1,180.)):
             with self.subTest(direction=direction):

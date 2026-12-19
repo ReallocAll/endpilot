@@ -82,7 +82,7 @@ class _Search:
         ))
 
     def traverse(self, start: Cell, ends: frozenset[Cell], *,
-                 excluded_heading: Cell | None, vertical: bool) -> Iterator[DryRoute]:
+                 excluded_heading: Cell | None, vertical: bool, height_goal: int | None=None) -> Iterator[DryRoute]:
         if not ends or not self.admit(standing_box(start,start)):
             return
         xs,_,zs=zip(*ends,strict=True)
@@ -114,7 +114,7 @@ class _Search:
                 path.appendleft(start)
                 yield DryRoute(tuple(path),proved_drop_runout=2 if drop_length==2 else None)
                 continue
-            for direction,edge in self.successors(state,ends,vertical,excluded_heading):
+            for direction,edge in self.successors(state,ends,vertical,excluded_heading,height_goal):
                 y_changed=edge[-1][1]!=cell[1]
                 following=edge[-1],direction,not y_changed,used_height or y_changed
                 next_cost=(steps+len(edge),changes+int(y_changed),
@@ -126,7 +126,7 @@ class _Search:
                 n,h,t=next_cost
                 heappush(queue,(n+distance(edge[-1]),h,t,n,next(serial),following))
 
-    def successors(self, state, ends, vertical, excluded_heading):
+    def successors(self, state, ends, vertical, excluded_heading, height_goal=None):
         cell,heading,runup,used_height=state
         x,y,z=cell
         for dx,dz in _DIRECTIONS:
@@ -144,11 +144,12 @@ class _Search:
                 continue
             if not vertical:
                 continue
-            if y<317 and runup and heading==direction:
+            if y<317 and (height_goal is None or y<height_goal) and runup and heading==direction:
                 upper=x+dx,y+1,z+dz
                 if self.admit(rise_envelope(cell,upper),dry_body=frozenset((cell,upper))):
                     yield direction,(upper,)
-            if y<=-63 or used_height and not runup:
+            if (y<=-63 or used_height and not runup
+                    or height_goal is not None and (y<=height_goal or not runup or heading!=direction)):
                 continue
             landing=x+dx,y-1,z+dz
             runout=x+2*dx,y-1,z+2*dz
@@ -165,6 +166,8 @@ def _one_xz_targets(rows, start, goal, goal_y, *, flat_only):
     x,z=goal
     _,y,_=start
     air=_dry_states().air
+    if not flat_only and goal_y in (y-2,y+2) and -63<=goal_y<=317:
+        return frozenset(((x,goal_y,z),))
     wanted=set()
     if goal_y in (None,y):
         wanted.add((x,y,z))
@@ -191,8 +194,10 @@ def _dry_route_candidates(rows: Rows, start: Cell, goal: HorizontalGoal, bounds:
     if not search.inside(start) or not search.inside((goal[0],start[1],goal[1])):
         raise NoDryRoute("outside_terrain_window")
     ends=frozenset(p for p in ends if search.admit(standing_box(p,p)))
+    height_goal=goal_y if not flat_only and goal_y in (start[1]-2,start[1]+2) else None
     found=False
-    for route in search.traverse(start,ends,excluded_heading=excluded_heading,vertical=not flat_only):
+    for route in search.traverse(start,ends,excluded_heading=excluded_heading,
+                                 vertical=not flat_only,height_goal=height_goal):
         found=True
         yield route
     if not found:

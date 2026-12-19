@@ -55,7 +55,10 @@ def _goal_window(start, goal):
     roles = standing_box(start, end)
     bounds = min(start[0], gx), min(start[2], gz), max(start[0], gx), max(start[2], gz)
     goal_y=goal.position[1] if type(goal) is FootGoal else None
-    raise_known=goal_y == start[1]+1
+    dy=goal_y-start[1] if goal_y is not None else 0
+    if abs(dy)==2 and not -63<=goal_y<=317:
+        raise ValueError("unsupported_goal_height")
+    raise_known=dy in (1,2)
     # Exact higher goals need no lower floor. For an XZ goal use additional
     # head rows only from sections already required by the current/drop lane.
     lower_floor=frozenset() if raise_known else frozenset(
@@ -65,6 +68,14 @@ def _goal_window(start, goal):
         keys={signed_section(pos) for pos in owners}
         owners|=frozenset((a,b+1,c) for a,b,c in roles.owners
                           if b==start[1]+2 and (raise_known or signed_section((a,b+1,c)) in keys))
+    if abs(dy)==2:
+        # The same-direction one-level action already defines the permitted
+        # signed keys. Add one owner row, but do not acquire a new section.
+        base_y,step=(start[1]+3,1) if dy>0 else (start[1]-2,-1)
+        extra=frozenset((a,b+step,c) for a,b,c in owners if b==base_y)
+        if not {signed_section(p) for p in extra}<={signed_section(p) for p in owners}:
+            raise ValueError("unsupported_goal_height_scope")
+        owners|=extra
     return start, (gx, gz), bounds, _section_queries(owners,start,end)
 
 
@@ -167,7 +178,7 @@ class OwnedNavigation:
         except ValueError as error:
             return NavigationResult("unknown", 0, reason=str(error))
         goal_y=goal.position[1] if type(goal) is FootGoal else None
-        if goal_y is not None and goal_y not in (start[1]-1,start[1],start[1]+1):
+        if goal_y is not None and abs(goal_y-start[1])>2:
             return NavigationResult("unknown", 0, reason="unsupported_goal_height")
         submitted = 0
         authority_revision = self.player_state.flight_authorization_revision
