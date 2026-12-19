@@ -139,6 +139,12 @@ class _SuppliedTransport:
         await self._idle.wait()
 
 
+@dataclass(slots=True)
+class _OriginalPlay:
+    order: int = 0
+    current: RawPacket | None = None
+
+
 class PacketConnection:
     """Typed/raw packets over an already-negotiated message transport."""
 
@@ -162,6 +168,7 @@ class PacketConnection:
         self._waiters = deque()
         self._reader_task = None
         self._read_start: asyncio.Event | None = None
+        self._original_play: _OriginalPlay | None = None
         if self.algorithm not in (0, 1, 65535):
             raise NotImplementedError(f"compression algorithm {self.algorithm} is not supported")
 
@@ -274,7 +281,29 @@ class PacketConnection:
         raw = self._pending.popleft()
         if self._timeline is not None:
             self._timeline._record(self.protocol, raw, tick=self._pending_tick)
+        if _end_on_close and self._original_play is not None:
+            # This branch dequeued from the wire batch, not _replayed.
+            self._original_play.order += 1
+            self._original_play.current = raw
         return raw
+
+    def _track_original_play(self) -> None:
+        """Opt in before PLAY; normal raw subscribers still see replay."""
+        if self._reader_task is not None or self._original_play is not None:
+            raise RuntimeError("original PLAY tracking must start before the reader")
+        self._original_play = _OriginalPlay()
+
+    def _original_play_cut(self) -> int:
+        if self._original_play is None:
+            raise RuntimeError("original PLAY tracking is disabled")
+        return self._original_play.order
+
+    def _original_play_order(self, raw: RawPacket) -> int | None:
+        play = self._original_play
+        if (play is not None and play.current is raw and self._reader_task is not None
+                and asyncio.current_task() is self._reader_task):
+            return play.order
+        return None
 
     def subscribe_raw(self, callback):
         """Observe incoming packets after join without consuming another reader's stream."""
@@ -425,14 +454,18 @@ class PacketConnection:
                 raw = await self._read_wire(_end_on_close=True)
                 if raw is None:
                     return
-                if before_dispatch is not None:
-                    await before_dispatch(raw)
-                self._notify(self._subscribers, raw)
-                while self._waiters:
-                    waiter = self._waiters.popleft()
-                    if not waiter.done():
-                        waiter.set_result(raw)
-                        break
+                try:
+                    if before_dispatch is not None:
+                        await before_dispatch(raw)
+                    self._notify(self._subscribers, raw)
+                    while self._waiters:
+                        waiter = self._waiters.popleft()
+                        if not waiter.done():
+                            waiter.set_result(raw)
+                            break
+                finally:
+                    if self._original_play is not None:
+                        self._original_play.current = None
         except asyncio.CancelledError:
             raise
         except Exception as error:
