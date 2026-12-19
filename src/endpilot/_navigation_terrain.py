@@ -71,14 +71,13 @@ def section_group(owners: frozenset[Cell]) -> tuple[Cell, ...] | None:
 @dataclass(frozen=True, slots=True)
 class _DryStates:
     air: int
-    floor: frozenset[int]
     empty_body: frozenset[int]
 
 
 @cache
 def _dry_states() -> _DryStates:
     """Versioned stock state identities and explicit dry collision evidence."""
-    def exact(name, shape, *, floor=False, explicit_dry=False):
+    def exact(name, shape, *, explicit_dry=False):
         name = "minecraft:" + name
         pair = _lookup_state_ids(name,{})
         state = None if pair is None else vanilla_block_state(pair[1],hashed=True)
@@ -87,17 +86,23 @@ def _dry_states() -> _DryStates:
         boxes = state.dry_collision_boxes
         if boxes is None and not explicit_dry:
             boxes = state.collision_boxes
-        if (boxes != shape or state.is_air != (name=="minecraft:air")
-                or floor and (not state.unit_cube or state.unsafe_support
-                              or state.unresolved_overhang or state.friction!=.6)):
+        if boxes != shape or state.is_air != (name=="minecraft:air"):
             raise ValueError("stock navigation shape changed")
         return pair[1]
 
     air = exact("air",())
-    floors = frozenset(exact(name,_UNIT,floor=True)
-                       for name in ("stone","cobblestone","dirt","grass_block"))
     short_grass = exact("short_grass",(),explicit_dry=True)
-    return _DryStates(air,floors,frozenset((air,short_grass)))
+    return _DryStates(air,frozenset((air,short_grass)))
+
+
+def _full_dry_floor(state, boxes) -> bool:
+    return state.unit_cube and boxes == _UNIT and not state.unsafe_support and state.friction == .6
+
+
+def _contained(boxes) -> bool:
+    # A box wholly inside a halo cell cannot enter a different owner's cell.
+    # Unknown shapes and shapes extending out of their cell are not evidence.
+    return boxes is not None and all(0 <= v <= 1 for box in boxes for v in box)
 
 
 def fit(roles: TerrainRoles, rows: Rows, *, dry_body: frozenset[Cell] | None = None) -> TerrainFit:
@@ -121,18 +126,25 @@ def fit(roles: TerrainRoles, rows: Rows, *, dry_body: frozenset[Cell] | None = N
             unknown = True
             continue
         primary = row[0]
+        state = vanilla_block_state(primary, hashed=True)
+        if state is None or (state.unresolved_overhang and state.dry_collision_boxes is None):
+            unknown = True
+            continue
+        boxes = state.dry_collision_boxes
+        if boxes is None:
+            boxes = state.collision_boxes
         if pos in roles.support:
             if primary == states.air:
                 blocked = True
-            elif primary not in states.floor:
+            elif not _full_dry_floor(state, boxes):
                 unknown = True
         elif pos in roles.body:
-            if primary in states.floor:
+            if boxes == _UNIT:
                 blocked = True
             elif not (primary == states.air or primary in states.empty_body
                       and (dry_body is None or pos in dry_body)):
                 unknown = True
-        elif primary not in states.floor and primary not in states.empty_body:
+        elif not _contained(boxes):
             unknown = True
     return TerrainFit.UNKNOWN if unknown else TerrainFit.BLOCKED if blocked else TerrainFit.CLEAR
 

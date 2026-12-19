@@ -199,6 +199,15 @@ def _drop_frames(route: DryRoute, origin: XZ):
             return
 
 
+def opening_reverse(look: tuple[float, float]) -> Cell:
+    """The one first step a centered stock opening cannot execute."""
+    if look[0] == 0. and look[1] in (0., 90., -90., 180., -180.):
+        for (dx, dz), yaw in _YAW.items():
+            if (look[1] - yaw) % 360. == 0.:
+                return -dx, 0, -dz
+    raise NoDryMotion("not a dry centered original opening")
+
+
 def compile_dry_motion(route: DryRoute, ready: XYZ, look: tuple[float, float], *,
                        max_frames: int) -> tuple[DryFrame, ...]:
     """Model one action from original centered READY; not a continuing session pose."""
@@ -206,14 +215,13 @@ def compile_dry_motion(route: DryRoute, ready: XYZ, look: tuple[float, float], *
         raise NoDryMotion("no movement or frame budget")
     x,y,z=route.cells[0]
     origin=x+.5,z+.5
-    if (not all(map(isfinite,(*ready,*look))) or ready[::2]!=origin
-            or abs(ready[1]-1.62-y)>2**-14 or look[0]!=0. or look[1] not in (0.,90.,-90.,180.,-180.)):
+    reverse = opening_reverse(look)
+    if (not all(map(isfinite,ready)) or ready[::2]!=origin or abs(ready[1]-1.62-y)>2**-14):
         raise NoDryMotion("not a dry centered original opening")
     if any(abs(a[0]-b[0])+abs(a[2]-b[2])!=1 or b[1]-a[1] not in (0,-1)
            for a,b in zip(route.cells,route.cells[1:])):
         raise NoDryMotion("unsupported dry route transition")
-    yaw=_YAW[_heading(*route.cells[:2])]
-    if abs((yaw-look[1]+180.)%360.-180.)>90.:
+    if _heading(*route.cells[:2]) == reverse[::2]:
         raise NoDryMotion("opening turn outside the supported range")
     frames=[DryFrame(look,ready,(0.,0.,0.),0.)]*_OPENING_NEUTRALS
     motion=_flat_frames if y==route.cells[-1][1] else _drop_frames

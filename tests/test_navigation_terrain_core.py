@@ -26,6 +26,17 @@ class NavigationTerrainCore(TestCase):
         self.assertIs(fit(roles,rows|{foot:(short,)}),TerrainFit.UNKNOWN)
         self.assertIs(fit(TerrainRoles(frozenset(),roles.support,roles.body),rows),TerrainFit.UNKNOWN)
 
+    def test_catalog_support_and_contained_halo_are_distinct(self):
+        roles=standing_box((0,85,0),(1,85,0))
+        air,oak,terracotta,slab,wall=3690217760,4065577688,2426825366,2055113703,1646651022
+        rows={p:(air,None) for p in roles.owners}
+        rows[(0,84,0)],rows[(1,84,0)]=(oak,None),(terracotta,None)
+        halo=(-1,85,0)
+        self.assertIs(fit(roles,rows|{halo:(slab,None)}),TerrainFit.CLEAR)
+        self.assertIs(fit(roles,rows|{halo:(wall,None)}),TerrainFit.UNKNOWN)
+        self.assertIs(fit(roles,rows|{(1,85,0):(oak,None)}),TerrainFit.BLOCKED)
+        self.assertIs(fit(roles,rows|{(1,84,0):(slab,None)}),TerrainFit.UNKNOWN)
+
     def test_drop_checks_upper_coast_and_actual_lower_body_separately(self):
         top,bottom,transit,coast=drop_phases((1,85,0),(1,84,1),(1,84,2))
         air,grass,short=3690217760,3727763636,2827903781

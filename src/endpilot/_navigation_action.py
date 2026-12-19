@@ -3,7 +3,7 @@
 import asyncio
 from math import isfinite
 
-from ._navigation_motion import NoDryMotion, compile_dry_motion
+from ._navigation_motion import NoDryMotion, compile_dry_motion, opening_reverse
 from ._navigation_plan import NoDryRoute, plan_dry_route
 from ._navigation_sections import SectionQuery
 from ._navigation_terrain import standing_box
@@ -69,6 +69,7 @@ class OwnedNavigation:
             return NavigationResult("unknown", 0, reason="opening_already_used")
         try:
             start, target, bounds, query = _route_window(opening, goal)
+            reverse = opening_reverse(opening.look)
         except ValueError as error:
             return NavigationResult("unknown", 0, reason=str(error))
         if type(goal) is FootGoal and goal.position[1] not in (start[1], start[1] - 1):
@@ -86,7 +87,7 @@ class OwnedNavigation:
                 if observed is None:
                     return NavigationResult("unknown", 0, reason="terrain_cut_unavailable")
                 rows, proof = observed
-                route = plan_dry_route(rows, start, target, bounds)
+                route = plan_dry_route(rows, start, target, bounds, excluded_heading=reverse)
                 if type(goal) is FootGoal and route.cells[-1] != goal.position:
                     return NavigationResult("unknown", 0, reason="exact_goal_unproved")
                 frames = compile_dry_motion(route, opening.ready, opening.look, max_frames=ticks)

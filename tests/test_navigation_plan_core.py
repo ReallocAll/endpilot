@@ -1,7 +1,7 @@
 """Pure route behavior for a continuous private navigation action."""
 from unittest import TestCase
 
-from endpilot._navigation_motion import NoDryMotion, compile_dry_motion
+from endpilot._navigation_motion import NoDryMotion, compile_dry_motion, opening_reverse
 from endpilot._navigation_plan import NoDryRoute, plan_dry_route
 from endpilot._navigation_terrain import standing_box
 
@@ -38,3 +38,12 @@ class NavigationPlanCore(TestCase):
         rows.pop((1,84,2))
         with self.assertRaisesRegex(NoDryRoute,"geometry_unproven"):
             plan_dry_route(rows,start,(1,2),(0,0,1,2))
+
+    def test_search_can_avoid_a_reverse_opening_without_discarding_the_goal(self):
+        start,end=(5,70,6),(4,70,4)
+        roles=standing_box(start,end)
+        rows={p:(3727763636 if p in roles.support else _AIR,None) for p in roles.owners}
+        look=(0.,0.)
+        route=plan_dry_route(rows,start,end[::2],(4,4,5,6),excluded_heading=opening_reverse(look))
+        self.assertEqual((route.cells[1],route.cells[-1]),((4,70,6),end))
+        self.assertTrue(compile_dry_motion(route,(5.5,71.62001037597656,6.5),look,max_frames=40))
