@@ -198,13 +198,29 @@ def _dry_route_candidates(rows: Rows, start: Cell, goal: HorizontalGoal, bounds:
     if type(max_work) is not int or not 1<=max_work<=2048:
         raise ValueError("invalid dry route work limit")
     try:
-        ends=_one_xz_targets(rows,start,goal,goal_y,flat_only=flat_only)
+        candidates=_one_xz_targets(rows,start,goal,goal_y,flat_only=flat_only)
     except ValueError as error:
         raise NoDryRoute("stock_navigation_geometry_unavailable") from error
     search=_Search(rows,bounds,max_work,sand_floors=sand_floors)
     if not search.inside(start) or not search.inside((goal[0],start[1],goal[1])):
         raise NoDryRoute("outside_terrain_window")
-    ends=frozenset(p for p in ends if search.admit(standing_box(p,p)))
+    ends=frozenset(p for p in candidates if search.admit(standing_box(p,p)))
+    if not ends:
+        # A non-air lower foot cell is not eligible for the downward action.
+        # It is only proved blocked if its already watched stance fails fit.
+        lower=(goal[0],start[1]-1,goal[1])
+        if not flat_only and start[1]>-63 and goal_y in (None,lower[1]) and lower not in candidates:
+            lower_fit=fit(standing_box(lower,lower),rows,sand_floors=sand_floors)
+            if lower_fit is TerrainFit.UNKNOWN:
+                search.unknown=True
+            elif lower_fit is TerrainFit.BLOCKED:
+                candidates=candidates|{lower}
+            else:
+                # A geometrically clear but unsupported action is not a blocker.
+                raise NoDryRoute("geometry_unproven" if search.unknown else "ordinary_plan_unavailable")
+        if candidates and not search.unknown:
+            raise NoDryRoute("goal_stance_blocked_in_window")
+        raise NoDryRoute("geometry_unproven" if search.unknown else "ordinary_plan_unavailable")
     height_goal=goal_y if not flat_only and goal_y in (start[1]-2,start[1]+2) else None
     found=False
     for route in search.traverse(start,ends,excluded_heading=excluded_heading,

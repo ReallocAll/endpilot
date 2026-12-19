@@ -142,6 +142,20 @@ class NavigationPlanCore(TestCase):
         rows.pop((1,84,2))
         with self.assertRaisesRegex(NoDryRoute,"geometry_unproven"):
             plan_dry_route(rows,start,(1,2),(0,0,1,2))
+        opening=SimpleNamespace(ready=(.5,86.62001037597656,.5))
+        _,target,bounds,queries=_route_window(opening,XZGoal((1,2)))
+        stone={p:(3727763636 if p[::2]==target else _AIR,None) for q in queries for p in q.owners}
+        with self.assertRaisesRegex(NoDryRoute,"goal_stance_blocked_in_window"):
+            plan_dry_route(stone,start,target,bounds)
+        with self.assertRaisesRegex(NoDryRoute,"goal_stance_blocked_in_window"):
+            plan_dry_route(stone,start,target,bounds,goal_y=84)
+        stone.pop((1,84,2))  # No proof for the pruned lower foot row.
+        with self.assertRaisesRegex(NoDryRoute,"geometry_unproven"):
+            plan_dry_route(stone,start,target,bounds,goal_y=84)
+        stone[(1,84,2)]=(3727763636,None)
+        stone.pop((2,88,3))  # Required halo of the upper candidate.
+        with self.assertRaisesRegex(NoDryRoute,"geometry_unproven"):
+            plan_dry_route(stone,start,target,bounds)
 
     def test_search_can_avoid_a_reverse_opening_without_discarding_the_goal(self):
         start,end=(5,70,6),(4,70,4)

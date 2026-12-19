@@ -354,7 +354,7 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
                         self.assertEqual((result.frames,len(auth)),
                                          (22 if fault == "final_write_failed" else 0,entered))
                         self.assertEqual(result.reason, {
-                            "no_floor": "ordinary_plan_unavailable", "before_direction": "terrain_cell_changed",
+                            "no_floor": "goal_stance_blocked_in_window", "before_direction": "terrain_cell_changed",
                             "write_failed": "transport_write_uncertain", "write_timeout": "navigation_timeout",
                             "final_write_failed": "transport_write_uncertain",
                         }[fault])
