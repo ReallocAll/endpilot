@@ -184,3 +184,83 @@ class NavigationPlay(IsolatedAsyncioTestCase):
         self.assertEqual(proofs[0].ingress,owner.request_cut)
         with self.assertRaisesRegex(RuntimeError,"original live terrain cut"):
             owner.admit_terrain(proofs[0],lambda:True)
+
+    async def test_reentrant_terrain_binding_cannot_replace_a_consumed_cut(self):
+        p=Protocol(2225)
+        b=p.binding
+        wire=_Wire(write_batch([p.encode(b.SetTimePacket(time=1))]))
+
+        async def send(_data):
+            pass
+
+        wire.send=send
+        settings=b.NetworkSettingsPacket(compression_algorithm=b.PacketCompressionAlgorithm.NONE)
+        packets=PacketConnection(wire,p,settings)
+        self.addAsyncCleanup(packets.close)
+        owner=packets._claim_navigation_wire()
+        ready=asyncio.get_running_loop().create_future()
+
+        def observe(raw):
+            if raw.header==b.SubChunkPacket.ID:
+                ready.set_result(packets._original_play_proof(raw))
+
+        packets.subscribe_raw(observe)
+        packets.start_receiving()
+        owner.begin()
+        await packets.send(b.SubChunkRequestPacket(),_navigation_wire=owner)
+        wire.incoming.put_nowait(write_batch([p.encode(b.SubChunkPacket())]))
+        proof=await asyncio.wait_for(ready,1.)
+
+        def inner():
+            return True
+
+        def outer():
+            owner.admit_terrain(proof,inner)
+            return True
+
+        with self.assertRaisesRegex(RuntimeError,"already consumed"):
+            owner.admit_terrain(proof,outer)
+        self.assertIs(owner.terrain_current,inner)
+
+    async def test_dispatched_replay_blocks_input_even_after_it_leaves_queue(self):
+        p=Protocol(2225)
+        b=p.binding
+        wire=_Wire(write_batch([p.encode(b.SetTimePacket(time=1))]))
+        sent=[]
+        paused=asyncio.Event()
+
+        async def send(data):
+            sent.extend(raw.header for raw in read_batch(data))
+
+        async def before_dispatch(raw):
+            if raw is replay:
+                paused.set()
+                await asyncio.Event().wait()
+
+        wire.send=send
+        replay=p.encode(b.SetTimePacket(time=2))
+        settings=b.NetworkSettingsPacket(compression_algorithm=b.PacketCompressionAlgorithm.NONE)
+        packets=PacketConnection(wire,p,settings)
+        self.addAsyncCleanup(packets.close)
+        owner=packets._claim_navigation_wire()
+        ready=asyncio.get_running_loop().create_future()
+
+        def observe(raw):
+            if raw.header==b.SubChunkPacket.ID:
+                ready.set_result(packets._original_play_proof(raw))
+
+        packets.subscribe_raw(observe)
+        packets.start_receiving(_before_dispatch=before_dispatch)
+        owner.begin()
+        await packets.send(b.SubChunkRequestPacket(),_navigation_wire=owner)
+        wire.incoming.put_nowait(write_batch([p.encode(b.SubChunkPacket())]))
+        owner.admit_terrain(await asyncio.wait_for(ready,1.),lambda:True)
+        packets._replay_before_receiving((replay,))
+        wire.incoming.put_nowait(write_batch([p.encode(b.SetTimePacket(time=3))]))
+        await asyncio.wait_for(paused.wait(),1.)
+        self.assertFalse(packets._replayed)
+        self.assertIsNone(packets._original_play_order(replay))
+        with self.assertRaisesRegex(RuntimeError,"not yet applied"):
+            await packets.send(b.PlayerAuthInputPacket(client_tick=1),_navigation_wire=owner)
+        self.assertEqual(sent,[b.SubChunkRequestPacket.ID])
+        self.assertTrue(owner.retired)

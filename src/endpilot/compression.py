@@ -144,6 +144,7 @@ class _OriginalPlay:
     order: int = 0
     ingress: int = 0  # One mark per original transport batch, not per dequeue.
     current: RawPacket | None = None
+    dispatching: bool = False  # Includes replay, which cannot be original.
     receipt: "_PlayPacketProof | None" = None
 
 
@@ -192,6 +193,8 @@ class _NavigationWire:
                 or current() is not True):
             raise RuntimeError("navigation needs the original live terrain cut")
         self._require_owner()
+        if play.receipt is not proof or self.terrain_current is not None:
+            raise RuntimeError("the original live terrain cut was already consumed")
         play.receipt = None
         self.terrain_current = current
 
@@ -212,9 +215,9 @@ class _NavigationWire:
             # enqueue a replay. Never cross the link with an unapplied read.
             self._require_owner()
             if (self.packets._pending or self.packets._replayed
-                    or self.packets._original_play.current is not None):
+                    or self.packets._original_play.dispatching):
                 self.retire()
-                raise RuntimeError("an original PLAY batch is not yet applied")
+                raise RuntimeError("a PLAY packet is not yet applied")
             if self.packets._supplied is not None:
                 self.packets._supplied.check_open()
             packet = self.packets.protocol.decode(raw)
@@ -591,6 +594,8 @@ class PacketConnection:
                 raw = await self._read_wire(_end_on_close=True)
                 if raw is None:
                     return
+                if self._original_play is not None:
+                    self._original_play.dispatching = True
                 try:
                     if before_dispatch is not None:
                         await before_dispatch(raw)
@@ -603,6 +608,7 @@ class PacketConnection:
                 finally:
                     if self._original_play is not None:
                         self._original_play.current = None
+                        self._original_play.dispatching = False
         except asyncio.CancelledError:
             raise
         except Exception as error:
