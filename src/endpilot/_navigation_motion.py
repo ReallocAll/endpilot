@@ -14,6 +14,7 @@ type Box = tuple[float, float, float, float]
 
 _PACK_XZ = Struct("<2f")
 _YAW = {(0, 1): 0., (-1, 0): 90., (0, -1): 180., (1, 0): -90.}
+_GROUND_ACCELERATION = .098
 _GROUND_DRAG = .55
 _AIR_DRAG = .91
 _BODY_HALF_WIDTH = .30
@@ -93,7 +94,7 @@ def _wire_center(point: XZ) -> XZ:
 
 
 def _ground_step(state: _State, heading: Heading, effort: float, origin: XZ, lane: Box) -> _State:
-    dx,dz=(v+.098*h*effort for v,h in zip(state.carry,heading,strict=True))
+    dx,dz=(v+_GROUND_ACCELERATION*h*effort for v,h in zip(state.carry,heading,strict=True))
     carry=tuple(0. if abs(v)<.003 else v for v in (_GROUND_DRAG*dx,_GROUND_DRAG*dz))
     next_state=_State((state.offset[0]+dx,state.offset[1]+dz),carry)
     center=next_state.center(origin)
@@ -110,7 +111,7 @@ def _effort(state: _State, origin: XZ, target: Cell, heading: Heading) -> float:
     distance=_remaining(state.center(origin),target,heading)
     speed=sum(c*d for c,d in zip(state.carry,heading,strict=True))
     desired=distance*(1-_GROUND_DRAG)-speed
-    return min((0.,.5,.75,1.),key=lambda effort:abs(desired-.098*effort))
+    return min((0.,.5,.75,1.),key=lambda effort:abs(desired-_GROUND_ACCELERATION*effort))
 
 
 def _frame(state: _State, origin: XZ, heading: Heading, effort: float, feet: float,
@@ -119,9 +120,11 @@ def _frame(state: _State, origin: XZ, heading: Heading, effort: float, feet: flo
     return DryFrame((0.,_YAW[heading]),(x,feet+eye_offset,z),(state.carry[0],vertical,state.carry[1]),effort,jump_edge)
 
 
-def _approach_turn(state: _State, origin: XZ, begin: Cell, joint: Cell):
+def _approach_turn(state: _State, origin: XZ, begin: Cell, joint: Cell, onward: Heading):
     heading=_heading(begin,joint)
     lane,overlap=_lane(begin,joint),_lane(joint,joint)
+    corner=heading[0]*onward[0]+heading[1]*onward[1]==0
+    incoming_axis=0 if heading[0] else 1
     while True:
         effort=_effort(state,origin,joint,heading)
         if not effort and state.carry==(0.,0.):
@@ -131,6 +134,11 @@ def _approach_turn(state: _State, origin: XZ, begin: Cell, joint: Cell):
         center=state.center(origin)
         if (_inside(center,overlap) and _inside(_wire_center(center),overlap)
                 and not _effort(state,origin,joint,heading)):
+            # Before crossing inputs, shed excess perpendicular carry on the
+            # old heading inside the joint, not by restarting from rest.
+            while corner and abs(state.carry[incoming_axis])>_GROUND_ACCELERATION*_GROUND_DRAG:
+                state=_ground_step(state,heading,0.,origin,overlap)
+                yield _frame(state,origin,heading,0.,begin[1])
             return state
 
 
@@ -142,8 +150,8 @@ def _at_goal(state: _State, origin: XZ, target: Cell) -> bool:
 
 def _flat_frames(route: DryRoute, origin: XZ, state: _State = _State()):
     spans=route.spans
-    for begin,joint in spans[:-1]:
-        state=yield from _approach_turn(state,origin,begin,joint)
+    for (begin,joint),onward in zip(spans,spans[1:]):
+        state=yield from _approach_turn(state,origin,begin,joint,_heading(*onward))
         if state.carry==(0.,0.):
             raise NoDryMotion("turn would require a separate restart")
     begin,target=spans[-1]
@@ -180,8 +188,9 @@ def _drop_frames(route: DryRoute, origin: XZ):
     if upper and _heading(*upper[-1])==heading:
         runway,upper=upper[-1][0],upper[:-1]
     state=_State()
-    for begin,joint in upper:
-        state=yield from _approach_turn(state,origin,begin,joint)
+    for i,(begin,joint) in enumerate(upper):
+        onward=_heading(*upper[i+1]) if i+1<len(upper) else heading
+        state=yield from _approach_turn(state,origin,begin,joint,onward)
     y,dy=lip[1],0.
     lane=_lane(runway,target)
     while True:
@@ -269,8 +278,10 @@ def _rise_frames(route: DryRoute, origin: XZ, eye_offset: float):
     if landing[1]!=lip[1]+1 or _heading(runway,lip)!=heading:
         raise NoDryMotion("rise requires a same-heading lower approach")
     state=_State()
-    for begin,joint in DryRoute(cells[:i]).spans:
-        state=yield from _approach_turn(state,origin,begin,joint)
+    lower=DryRoute(cells[:i]).spans
+    for j,(begin,joint) in enumerate(lower):
+        onward=_heading(*lower[j+1]) if j+1<len(lower) else heading
+        state=yield from _approach_turn(state,origin,begin,joint,onward)
     for state,effort in _rise_approach(state,origin,runway,lip,heading):
         yield _frame(state,origin,heading,effort,lip[1],eye_offset=eye_offset)
 

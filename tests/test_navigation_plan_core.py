@@ -35,6 +35,22 @@ class NavigationPlanCore(TestCase):
         with self.assertRaisesRegex(NoDryMotion,"frame budget"):
             compile_dry_motion(route,(5.5,71.62001037597656,6.5),(0.,0.),max_frames=1000)
 
+    def test_dry_quarter_turn_coasts_excess_carry_in_the_joint(self):
+        for direction,yaw in ((1,0.),(-1,180.)):
+            with self.subTest(direction=direction):
+                z=13*direction
+                route=DryRoute(tuple((0,70,i*direction) for i in range(14))+((1,70,z),(2,70,z)))
+                frames=compile_dry_motion(route,(.5,71.62001037597656,.5),(0.,yaw),max_frames=100)
+                turn=next(i for i,f in enumerate(frames) if f.effort and f.look==(0.,-90.))
+                coast=frames[turn-1]
+                self.assertGreater(abs(frames[turn-2].delta[2]),.0539)
+                self.assertEqual((coast.look,coast.effort),((0.,yaw),0.))
+                self.assertTrue(0.<abs(coast.delta[2])<=.0539)
+                self.assertLessEqual(abs(coast.position[2]-z-.5),.12)
+                self.assertGreater(abs(frames[turn].delta[2]),0.)
+                self.assertLessEqual(hypot(frames[-1].position[0]-2.5,frames[-1].position[2]-z-.5),.12)
+                self.assertEqual((frames[-1].effort,frames[-1].delta),(0.,(0.,0.,0.)))
+
     def test_unknown_support_is_not_used_to_drop(self):
         start=(0,85,0)
         rows={p:(3727763636 if p[1]==84 else _AIR,None)
