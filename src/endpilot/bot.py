@@ -269,6 +269,8 @@ class Bot:
         self._session_end_state: _SessionEndState | None = None
         self._session_end_observers: dict[object, Callable[[SessionEnd], None]] = {}
         self._movement: Movement | None = None
+        self._owned_navigation_selected = False
+        self._owned_navigation = None
         self._inventory: Inventory | None = None
         self._books: Books | None = None
         self._item_use: ItemUse | None = None
@@ -549,6 +551,12 @@ class Bot:
         session = self._session
         return None if session is None or self.session_end is not None else session.biome_definitions
 
+    def _use_owned_navigation(self) -> None:
+        """Select the isolated replacement before joining a test session."""
+        if self._clock is not None:
+            raise RuntimeError("owned navigation must be selected before joining")
+        self._owned_navigation_selected = True
+
     async def _join_session(
         self, connect, *endpoint, timeout: float, credential_provider: BedrockCredentialProvider | None,
         chunk_radius: int, locale: str, load_announced_terrain: bool = False,
@@ -567,6 +575,12 @@ class Bot:
                 raise ValueError("raknet_connection_timeout_ms must be an integer in 1..4294967295")
             kwargs["raknet_connection_timeout_ms"] = raknet_connection_timeout_ms
         protocol = None if self._auto_protocol else self.protocol
+        if self._owned_navigation_selected:
+            if (connect != JoinSession.connect_raknet or credential_provider is not None
+                    or protocol is None or protocol.number != 2225
+                    or load_announced_terrain or terrain_storage is not None or self._auto_respawn):
+                raise ValueError("owned navigation requires an isolated stock RakNet session")
+            kwargs["_owned_navigation"] = True
         _validate_join(protocol, chunk_radius, locale, timeout, online=credential_provider is not None)
         if on_resource_packs is None:
             on_resource_packs = self.default_resource_pack_handler
@@ -1090,7 +1104,13 @@ class Bot:
         if self._session is not session:
             return  # The caller reports the invalidated join.
         session.packets.subscribe_reader_end(session._dimensions.close)
-        self._movement.start(_before_dispatch=session._receive_dimension_packet)
+        if self._owned_navigation_selected:
+            from ._navigation_action import OwnedNavigation
+
+            self._owned_navigation = OwnedNavigation(session, player_state)
+            session.packets.start_receiving(_before_dispatch=session._receive_dimension_packet)
+        else:
+            self._movement.start(_before_dispatch=session._receive_dimension_packet)
         if self._harvest_tools is not None:
             self._harvest_tools.start()
 
@@ -2023,6 +2043,10 @@ class Bot:
         """
         if self._movement is None or self._blocks is None:
             raise RuntimeError("player has not joined")
+        if self._owned_navigation is not None:
+            if rules != NavigationRules() or follow or on_plan is not None or on_event is not None:
+                return NavigationResult("rejected", 0, reason="unsupported_navigation_options")
+            return await self._owned_navigation.navigate(goal, ticks=ticks, timeout=timeout)
         return await self._movement.navigate(
             self._blocks, goal, rules, ticks=ticks, timeout=timeout, follow=follow, on_plan=on_plan, on_event=on_event,
             edit_resources=self._navigation_edit_resources, apply_edit=self._apply_navigation_edit,
@@ -6160,6 +6184,7 @@ class Bot:
         session, self._session = self._session, None
         defer_reader_cancel = initiator is not None and initiator.kind == "recv"
         movement, self._movement = self._movement, None
+        self._owned_navigation = None
         inventory, self._inventory = self._inventory, None
         self._books = None
         item_use, self._item_use = self._item_use, None

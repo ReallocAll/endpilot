@@ -282,6 +282,7 @@ class JoinSession:
         self.movement_packets = []
         self._navigation_opening_capture = None
         self._navigation_opening = None
+        self._navigation_live_terrain = None
         self.item_use_packets = []
         self.entity_packets = []
         self.form_packets = []
@@ -402,6 +403,7 @@ class JoinSession:
         on_world_start: _WorldStartAdmission | None = None,
         _online_join: _PendingOnlineJoin | None = None,
         _address: str | None = None,
+        _owned_navigation: bool = False,
         _raw_boss_bars: bool = False,
         _retain_recipe_catalog: bool = True,
     ):
@@ -437,6 +439,7 @@ class JoinSession:
             _online_join=_online_join, _candidate_transport="raknet", chunk_radius=chunk_radius, locale=locale,
             retain_initial_chunks=retain_initial_chunks, on_resource_packs=on_resource_packs, on_world_start=on_world_start,
             _raw_boss_bars=_raw_boss_bars, _retain_recipe_catalog=_retain_recipe_catalog,
+            _owned_navigation=_owned_navigation,
         )
 
     @classmethod
@@ -527,7 +530,8 @@ class JoinSession:
     @classmethod
     async def _join_connected(
         cls, transport, identity, address, protocol, timeline, clock,
-        *, _online_join: _PendingOnlineJoin | None = None, _supplied: _SuppliedTransport | None = None, **join_options,
+        *, _online_join: _PendingOnlineJoin | None = None, _supplied: _SuppliedTransport | None = None,
+        _owned_navigation: bool = False, **join_options,
     ):
         if clock is None:
             clock = ClientClock()
@@ -542,6 +546,11 @@ class JoinSession:
                 clock.get_tick()
             packets = PacketConnection(transport, protocol, settings, timeline=timeline, clock=clock, _supplied=_supplied)
             session = cls(packets, identity, address, clock=clock)
+            if _owned_navigation:
+                from ._navigation_live_terrain import LiveTerrain
+
+                session._capture_navigation_opening()
+                session._navigation_live_terrain = LiveTerrain(packets)
             if _supplied is None:
                 await session.join(**join_options)
             else:
@@ -609,10 +618,13 @@ class JoinSession:
         )
 
         opening = self._navigation_opening_capture
+        navigation_terrain = self._navigation_live_terrain
         while not self.spawned:
             raw = await self.packets.recv_raw()
             if opening is not None:
                 opening.original(raw)
+            if navigation_terrain is not None:
+                navigation_terrain.observe_join(raw)
             await self._receive_dimension_packet(raw)
             if raw.packet_id in item_use_ids:
                 # Keep the observation and reset order until StartGame identifies the local player.

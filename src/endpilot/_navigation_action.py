@@ -1,0 +1,106 @@
+"""Execute the first dry route on the original session's sole input lane."""
+
+import asyncio
+from math import isfinite
+
+from ._navigation_motion import NoDryMotion, compile_dry_motion
+from ._navigation_plan import NoDryRoute, plan_dry_route
+from ._navigation_sections import SectionQuery
+from ._navigation_terrain import standing_box
+from .client_clock import TICK_PERIOD_NS
+from .navigation import FootGoal, NavigationResult, XZGoal
+
+
+def _route_window(opening, goal):
+    x, eye, z = opening.ready
+    start = int(x // 1), round(eye - 1.62), int(z // 1)
+    if not -62 <= start[1] <= 317 or (x, z) != (start[0] + .5, start[2] + .5):
+        raise ValueError("original_stance_unavailable")
+    if abs(eye - 1.62 - start[1]) > 2**-14:
+        raise ValueError("original_stance_unavailable")
+    gx, gz = goal.position[::2] if type(goal) is FootGoal else goal.position
+    dx, dz = abs(gx - start[0]), abs(gz - start[2])
+    if not 0 < dx + dz <= 12:
+        raise ValueError("outside_terrain_window")
+    end = gx, start[1], gz
+    roles = standing_box(start, end)
+    # The same observation covers a potential one-block-lower goal. Planning
+    # still has to prove each traversed floor and swept body from those rows.
+    lower_floor = frozenset((a, b - 1, c) for a, b, c in roles.owners if b == start[1] - 1)
+    bounds = min(start[0], gx), min(start[2], gz), max(start[0], gx), max(start[2], gz)
+    return start, (gx, gz), bounds, SectionQuery(roles.owners | lower_floor)
+
+
+class OwnedNavigation:
+    def __init__(self, session, player_state):
+        self.session = session
+        self.player_state = player_state
+        self.packets = session.packets
+        self.terrain = session._navigation_live_terrain
+        self.wire = self.packets._claim_navigation_wire()
+        self.packets.subscribe_raw(self.terrain.observe_play)
+        self.packets.subscribe_reader_end(lambda _: self.terrain.close())
+
+    def _controls_current(self):
+        state = self.player_state
+        width, height = state._collision_size
+        return (self.session._end_state.result is None and self.session._dimensions.active is None
+                and state._ordinary_ground_controls() and not state.status_effects()
+                and (width is None or abs(width - .6) < .001)
+                and (height is None or abs(height - 1.8) < .05))
+
+    async def navigate(self, goal, *, ticks, timeout):
+        if type(goal) not in (XZGoal, FootGoal):
+            return NavigationResult("rejected", 0, reason="unsupported_goal")
+        if type(ticks) is not int or not 4 < ticks <= 160:
+            raise ValueError("owned navigation needs 5..160 input frames")
+        if type(timeout) not in (int, float) or not isfinite(timeout) or timeout <= 0:
+            raise ValueError("owned navigation needs a finite positive timeout")
+        opening = self.session._navigation_opening
+        if opening is None:
+            return NavigationResult("unknown", 0, reason="original_stance_unavailable")
+        if self.wire.task is not None or self.wire.retired:
+            return NavigationResult("unknown", 0, reason="opening_already_used")
+        try:
+            start, target, bounds, query = _route_window(opening, goal)
+        except ValueError as error:
+            return NavigationResult("unknown", 0, reason=str(error))
+        if type(goal) is FootGoal and goal.position[1] not in (start[1], start[1] - 1):
+            return NavigationResult("unknown", 0, reason="unsupported_goal_height")
+        submitted = 0
+        try:
+            self.wire.begin()
+            async with asyncio.timeout(timeout):
+                await self.terrain.wait_announced(query, opening)
+                cut = self.terrain.begin(query, opening, self.wire)
+                await self.packets.send(query.packet(self.packets.protocol), _navigation_wire=self.wire)
+                await cut.ready.wait()
+                observed = cut.rows_and_proof
+                if observed is None:
+                    return NavigationResult("unknown", 0, reason="terrain_cut_unavailable")
+                rows, proof = observed
+                route = plan_dry_route(rows, start, target, bounds)
+                if type(goal) is FootGoal and route.cells[-1] != goal.position:
+                    return NavigationResult("unknown", 0, reason="exact_goal_unproved")
+                frames = compile_dry_motion(route, opening.ready, opening.look, max_frames=ticks)
+
+                def current():
+                    return cut.current() and self._controls_current()
+
+                if not current():
+                    return NavigationResult("unknown", 0, reason="movement_state_unavailable")
+                self.wire.admit_terrain(proof, current)
+                for tick, frame in enumerate(frames, 1):
+                    if tick > 1:
+                        await asyncio.sleep(TICK_PERIOD_NS / 1_000_000_000)
+                    await self.packets.send(frame.packet(self.packets.protocol, tick), _navigation_wire=self.wire)
+                    submitted += tick > 4
+                return NavigationResult("unknown", submitted, reason="effect_unobserved")
+        except TimeoutError:
+            return NavigationResult("unknown", submitted, reason="navigation_timeout")
+        except (NoDryRoute, NoDryMotion) as error:
+            return NavigationResult("unknown", submitted, reason=str(error))
+        except (RuntimeError, ConnectionError, ValueError):
+            return NavigationResult("unknown", submitted, reason="navigation_interrupted")
+        finally:
+            self.wire.retire()
