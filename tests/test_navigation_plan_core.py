@@ -6,7 +6,9 @@ from unittest.mock import patch
 
 from endpilot._navigation_action import _compile_owned_point, _route_window
 from endpilot._navigation_motion import DryFrame, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
-from endpilot._navigation_plan import DryRoute, NoDryRoute, _Search, plan_dry_region, plan_dry_route
+from endpilot._navigation_plan import (
+    DryRoute, NoDryRoute, _dry_route_candidates, _Search, plan_dry_region, plan_dry_route,
+)
 from endpilot._navigation_terrain import TerrainFit, drop_phases, fit, rise_envelope, standing_box
 from endpilot.navigation import FootGoal, NearXZGoal, XZGoal
 
@@ -164,7 +166,38 @@ class NavigationPlanCore(TestCase):
         look=(0.,0.)
         route=plan_dry_route(rows,start,end[::2],(4,4,5,6),excluded_heading=opening_reverse(look))
         self.assertEqual((route.cells[1],route.cells[-1]),((4,70,6),end))
-        self.assertTrue(compile_dry_motion(route,(5.5,71.62001037597656,6.5),look,max_frames=40))
+        ready=(5.5,71.62001037597656,6.5)
+        frames=compile_dry_motion(route,ready,look,max_frames=40)
+        goal=FootGoal(end)
+        self.assertEqual(_compile_owned_point(rows,start,end[::2],(4,4,5,6),
+                                              SimpleNamespace(ready=ready,look=look),goal,
+                                              opening_reverse(look),40),(route,frames))
+
+    def test_owned_reverse_opening_requires_a_proved_flat_first_edge(self):
+        opening=SimpleNamespace(ready=(5.5,71.62001037597656,6.5),look=(0.,0.))
+        reverse=opening_reverse(opening.look)
+        for drop in (False,True):
+            with self.subTest(drop=drop):
+                goal=FootGoal((5,69 if drop else 70,3))
+                start,target,bounds,queries=_route_window(opening,goal)
+                floors={(5,68 if drop and z<6 else 69,z) for z in range(3,7)}
+                rows={p:(3727763636 if p in floors else _AIR,None) for q in queries for p in q.owners}
+                route=plan_dry_route(rows,start,target,bounds,goal_y=goal.position[1])
+                self.assertEqual(route.cells[1],(5,69 if drop else 70,5))
+                if drop:
+                    with self.assertRaises(NoDryRoute):
+                        _compile_owned_point(rows,start,target,bounds,opening,goal,reverse,76)
+                    with self.assertRaisesRegex(NoDryMotion,"opening turn"):
+                        compile_dry_motion(route,opening.ready,opening.look,max_frames=76,allow_flat_reverse=True)
+                else:
+                    planned,frames=_compile_owned_point(rows,start,target,bounds,opening,goal,reverse,76)
+                    self.assertEqual(planned,route)
+                    self.assertEqual(frames[:4],(DryFrame(opening.look,opening.ready,(0.,0.,0.),0.),)*4)
+                    self.assertEqual((frames[4].look,frames[4].effort),((0.,180.),1.))
+                    self.assertLess(frames[4].delta[2],0.)
+                    with self.assertRaisesRegex(NoDryRoute,"planning_budget"):
+                        next(_dry_route_candidates(rows,start,target,bounds,max_work=4,excluded_heading=reverse,
+                                                   goal_y=70,allow_flat_reverse=True))
 
     def test_one_rise_requires_lower_runup_and_upper_headroom_and_can_turn(self):
         start,lip,landing,end=(5,70,6),(5,70,7),(5,71,8),(6,71,8)

@@ -93,7 +93,8 @@ class _Search:
         ))
 
     def traverse(self, start: Cell, ends: frozenset[Cell], *,
-                 excluded_heading: Cell | None, vertical: bool, height_goal: int | None=None) -> Iterator[DryRoute]:
+                 excluded_heading: Cell | None, vertical: bool, height_goal: int | None=None,
+                 reverse_opening: bool=False) -> Iterator[DryRoute]:
         if not ends or not self.stand(start,start):
             return
         xs,_,zs=zip(*ends,strict=True)
@@ -125,7 +126,8 @@ class _Search:
                 path.appendleft(start)
                 yield DryRoute(tuple(path),proved_drop_runout=2 if drop_length==2 else None)
                 continue
-            for direction,edge in self.successors(state,ends,vertical,excluded_heading,height_goal):
+            for direction,edge in self.successors(state,ends,vertical,excluded_heading,height_goal,
+                                                   reverse_opening=reverse_opening):
                 y_changed=edge[-1][1]!=cell[1]
                 following=edge[-1],direction,not y_changed,used_height or y_changed
                 next_cost=(steps+len(edge),changes+int(y_changed),
@@ -137,12 +139,13 @@ class _Search:
                 n,h,t=next_cost
                 heappush(queue,(n+distance(edge[-1]),h,t,n,next(serial),following))
 
-    def successors(self, state, ends, vertical, excluded_heading, height_goal=None):
+    def successors(self, state, ends, vertical, excluded_heading, height_goal=None, *, reverse_opening=False):
         cell,heading,runup,used_height=state
         x,y,z=cell
         for dx,dz in _DIRECTIONS:
             direction=dx,0,dz
-            if (heading is None and direction==excluded_heading
+            first_reverse = heading is None and direction==excluded_heading
+            if (heading is None and first_reverse!=reverse_opening
                     or used_height and heading==(-dx,0,-dz)):
                 continue
             level=x+dx,y,z+dz
@@ -153,7 +156,8 @@ class _Search:
                 # The foot cell is empty and the cell below is solid. A rise
                 # needs the first as support; a drop needs the second clear.
                 continue
-            if not vertical:
+            if not vertical or first_reverse:
+                # The reversal is only proved on a level, dry first edge.
                 continue
             if y<317 and (height_goal is None or y<height_goal) and runup and heading==direction:
                 upper=x+dx,y+1,z+dz
@@ -194,7 +198,8 @@ def _one_xz_targets(rows, start, goal, goal_y, *, flat_only):
 def _dry_route_candidates(rows: Rows, start: Cell, goal: HorizontalGoal, bounds: GroundBounds, *,
                    max_work: int=2048, excluded_heading: Cell | None=None,
                    goal_y: int | None=None, flat_only: bool=False, sand_floors=None,
-                   detour: tuple[Rows, GroundBounds] | None=None) -> Iterator[DryRoute]:
+                   detour: tuple[Rows, GroundBounds] | None=None,
+                   allow_flat_reverse: bool=False) -> Iterator[DryRoute]:
     """Bounded traversal over full dry stances, with exact endpoint semantics."""
     if type(max_work) is not int or not 1<=max_work<=2048:
         raise ValueError("invalid dry route work limit")
@@ -237,6 +242,14 @@ def _dry_route_candidates(rows: Rows, start: Cell, goal: HorizontalGoal, bounds:
             found=True
             yield route
         search.unknown |= alternate.unknown
+        search.budget = alternate.budget
+    if not found and allow_flat_reverse and excluded_heading is not None and search.budget:
+        # Prefer every existing nonreverse opening, including the signed
+        # detour. A reverse start may spend only the remaining work.
+        for route in search.traverse(start,ends,excluded_heading=excluded_heading,vertical=not flat_only,
+                                     height_goal=height_goal,reverse_opening=True):
+            found=True
+            yield route
     if not found:
         raise NoDryRoute("geometry_unproven" if search.unknown else "ordinary_plan_unavailable")
 

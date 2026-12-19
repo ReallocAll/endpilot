@@ -131,13 +131,14 @@ def _compile_owned_point(rows, start, target, bounds, opening, goal, reverse, ti
                          sand_floors=None, detour=None):
     goal_y=goal.position[1] if type(goal) is FootGoal else None
     routes=_dry_route_candidates(rows,start,target,bounds,excluded_heading=reverse,goal_y=goal_y,
-                                 sand_floors=sand_floors,detour=detour)
+                                 sand_floors=sand_floors,detour=detour,allow_flat_reverse=True)
     refusal=None
     for route in islice(routes,2):
         if type(goal) is FootGoal and route.cells[-1]!=goal.position:
             raise NoDryRoute("exact_goal_unproved")
         try:
-            return route,compile_dry_motion(route,opening.ready,opening.look,max_frames=ticks)
+            return route,compile_dry_motion(route,opening.ready,opening.look,max_frames=ticks,
+                                            allow_flat_reverse=True)
         except NoDryMotion as error:
             if refusal is None:
                 refusal=str(error)
