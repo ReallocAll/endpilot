@@ -1,8 +1,14 @@
 """PLAY provenance is an opt-in property of the original reader, not replay."""
 import asyncio
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
+from endpilot._navigation_action import OwnedNavigation, _goal_window
+from endpilot._navigation_motion import DryFrame, compile_dry_resume
+from endpilot._navigation_terrain import standing_box
+from endpilot.navigation import XZGoal
 from endpilot.compression import PacketConnection, _NavigationWireError
 from endpilot.protocol import Protocol, RawPacket, read_batch, write_batch
 
@@ -20,6 +26,50 @@ class _Wire:
 
 
 class NavigationPlay(IsolatedAsyncioTestCase):
+    async def test_expired_compilation_never_enters_retained_input_lane(self):
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        clock_offset = 0.
+        start = (17,102,49)
+        goal = XZGoal((17,46))
+        terminal = DryFrame((0.,-90.),(17.504837,103.62000274658203,49.496796),(0.,0.,0.),0.)
+        queries = _goal_window(start, goal)[-1]
+        support = standing_box(start,(17,102,46)).support
+        rows = {p:(3727763636 if p in support else 3690217760,None) for q in queries for p in q.owners}
+        wire = SimpleNamespace(next_tick=75, definite_auth_tick=74, retired=False)
+        wire.resume = lambda: None
+        def retire():
+            wire.retired = True
+        wire.retire = retire
+        sent = []
+
+        async def send(packet, **_kwargs):
+            # A free send lane need not yield to the timeout callback.
+            sent.append(packet.client_tick)
+            wire.definite_auth_tick = packet.client_tick
+            wire.next_tick += 1
+
+        def expire_after_compilation(*args, **kwargs):
+            nonlocal clock_offset
+            frames = compile_dry_resume(*args, **kwargs)
+            self.assertEqual(len(frames),20)
+            clock_offset = 2.
+            return frames
+
+        driver = OwnedNavigation.__new__(OwnedNavigation)
+        driver.wire = wire
+        driver.packets = SimpleNamespace(protocol=Protocol(2225),send=send)
+        driver._retained = terminal, rows, None, real_time()-1.
+        with patch.object(loop,"time",lambda:real_time()+clock_offset), patch(
+            "endpilot._navigation_action.compile_dry_resume", side_effect=expire_after_compilation
+        ):
+            result = await driver.navigate(goal,ticks=20,timeout=1.)
+        self.assertEqual((result.reason,result.frames,result.submission.disposition),
+                         ("navigation_timeout",0,"not_started"))
+        self.assertEqual(sent,[])
+        self.assertEqual(wire.next_tick,75)
+        self.assertTrue(wire.retired)
+
     async def test_same_payload_replay_is_not_an_original_reply(self):
         protocol=Protocol(2225)
         b=protocol.binding

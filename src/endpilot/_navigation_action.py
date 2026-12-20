@@ -413,7 +413,7 @@ class OwnedNavigation:
             if type(goal) not in (XZGoal, FootGoal):
                 return result("rejected", 0, reason="unsupported_goal")
             self._validate_budget(ticks, timeout)
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout(timeout) as action_timeout:
                 # The cell is just a geometry index. The compiler uses the precise
                 # previous submission, not a new READY or the goal's exact center.
                 x, eye, z = terminal.position
@@ -453,6 +453,9 @@ class OwnedNavigation:
                 for tick, frame in enumerate(frames, self.wire.next_tick):
                     if submitted:
                         await asyncio.sleep(period)
+                    # Compilation can consume the deadline without yielding.
+                    if loop.time() >= action_timeout.when():
+                        raise TimeoutError
                     await self.packets.send(frame.packet(p, tick), _navigation_wire=self.wire)
                     submitted += 1
                 return result("unknown", submitted, reason="effect_unobserved")
