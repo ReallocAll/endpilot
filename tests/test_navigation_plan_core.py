@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from endpilot._navigation_action import _compile_owned_point, _route_window
+from endpilot._navigation_action import _compile_owned_point, _level_foot_target, _route_window
 from endpilot._navigation_motion import DryFrame, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
 from endpilot._navigation_plan import (
     DryRoute, NoDryRoute, _dry_route_candidates, _Search, plan_dry_region, plan_dry_route,
@@ -328,7 +328,7 @@ class NavigationPlanCore(TestCase):
         with self.assertRaisesRegex(ValueError,"invalid standing-height box"):
             _route_window(opening,NearXZGoal((10**100,0),1e99))
 
-    def test_only_fresh_near_search_uses_the_exact_dry_top_at_integer_height(self):
+    def test_fresh_planar_search_uses_the_exact_dry_top_at_integer_height(self):
         opening=SimpleNamespace(ready=(.5,84.62001037597656,.5))
         start, targets, bounds, (query,)=_route_window(opening,NearXZGoal((0,2),.20))
         full, top, bottom, wet=3727763636,2459293329,4063546444,1211861802
@@ -343,3 +343,23 @@ class NavigationPlanCore(TestCase):
         for bad in ((bottom,None),(top,wet),(0,None),(854981140,None)):
             with self.subTest(floor=bad),self.assertRaises(NoDryRoute):
                 plan_dry_region(rows|{floor:bad},start,targets,bounds)
+
+
+    def test_exact_level_foot_uses_planar_route_only_for_a_proved_endpoint(self):
+        opening=SimpleNamespace(ready=(.5,84.62001037597656,.5))
+        goal=FootGoal((1,83,2))
+        start,_,bounds,(query,)=_route_window(opening,goal)
+        full,top,bottom,wet=3727763636,2459293329,4063546444,1211861802
+        rows={p:(full if p[1]==82 else _AIR,None) for p in query.owners}
+        source,terminal=(0,82,0),(1,82,2)
+        dry=rows|{source:(top,None),terminal:(top,None)}
+        self.assertIsNone(_level_foot_target(rows,start,goal))
+        self.assertEqual(_level_foot_target(dry,start,goal),goal.position)
+        route=plan_dry_region(dry,start,frozenset((goal.position,)),bounds)
+        self.assertEqual(route.cells[-1],goal.position)
+        self.assertTrue(all(y==83 for _,y,_ in route.cells))
+        self.assertIsNone(_level_foot_target(dry,start,FootGoal((1,82,2))))
+        self.assertIsNone(_level_foot_target(dry,start,XZGoal((1,2))))
+        for disallowed in ((bottom,None),(top,wet),(_AIR,None)):
+            with self.subTest(disallowed=disallowed):
+                self.assertIsNone(_level_foot_target(dry|{terminal:disallowed},start,goal))
