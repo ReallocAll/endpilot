@@ -7,7 +7,7 @@ from heapq import heappop, heappush
 from itertools import count
 
 from ._navigation_terrain import (
-    Cell, Rows, TerrainFit, TerrainRoles, _dry_states, drop_phases, fit, fit_level, rise_envelope, standing_box,
+    Cell, Rows, TerrainFit, TerrainRoles, drop_phases, dry_body_open, fit, fit_level, rise_envelope, standing_box,
 )
 
 type GroundBounds = tuple[int, int, int, int]
@@ -180,7 +180,6 @@ class _Search:
 def _one_xz_targets(rows, start, goal, goal_y, *, flat_only):
     x,z=goal
     _,y,_=start
-    dry=_dry_states()
     if not flat_only and goal_y in (y-2,y+2) and -63<=goal_y<=317:
         return frozenset(((x,goal_y,z),))
     wanted=set()
@@ -188,10 +187,7 @@ def _one_xz_targets(rows, start, goal, goal_y, *, flat_only):
         wanted.add((x,y,z))
     if not flat_only:
         below=(x,y-1,z)
-        row=rows.get(below)
-        if (y>-63 and goal_y in (None,y-1)
-                and type(row) is tuple and len(row)==2 and type(row[0]) is int
-                and row[0] in dry.empty_body and row[1] in (None,dry.air)):
+        if y>-63 and goal_y in (None,y-1) and dry_body_open(rows.get(below)):
             wanted.add(below)
         if y<317 and goal_y in (None,y+1):
             wanted.add((x,y+1,z))

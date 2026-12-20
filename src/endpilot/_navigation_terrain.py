@@ -101,6 +101,26 @@ def _full_dry_floor(state, boxes) -> bool:
     return state.unit_cube and boxes == _UNIT and not state.unsafe_support and state.friction == .6
 
 
+def _dry_primary(row, states: _DryStates) -> int | None:
+    if (type(row) is tuple and len(row)==2 and type(row[0]) is int
+            and (row[1] is None or type(row[1]) is int and row[1]==states.air)):
+        return row[0]
+    return None
+
+
+def _dry_body_cover(primary, state, states: _DryStates) -> bool:
+    return primary in states.empty_body or (
+        state.name == "minecraft:leaf_litter" and state.dry_collision_boxes == ())
+
+
+def dry_body_open(row) -> bool:
+    """Eligibility only; a route still has to prove support and clearance."""
+    states = _dry_states()
+    primary = _dry_primary(row,states)
+    state = vanilla_block_state(primary,hashed=True) if primary is not None else None
+    return state is not None and _dry_body_cover(primary,state,states)
+
+
 @cache
 def _level_top_slab() -> int | None:
     pair = _lookup_state_ids("minecraft:dark_oak_slab", {"minecraft:vertical_half": "top"})
@@ -192,11 +212,10 @@ def _fit(roles, rows, *, dry_body, extra_floor=None, sand_floors=None):
     lowest_feet = min((y for _,y,_ in roles.body),default=None) if sand_floors else None
     for pos in roles.owners:
         row = rows.get(pos)
-        if (type(row) is not tuple or len(row)!=2 or type(row[0]) is not int or
-                row[1] is not None and (type(row[1]) is not int or row[1]!=states.air)):
+        primary = _dry_primary(row,states)
+        if primary is None:
             unknown = True
             continue
-        primary = row[0]
         if lowest_feet is not None and primary == _SAND and dry_sand(row):
             if pos in roles.body:
                 blocked = True
@@ -223,8 +242,7 @@ def _fit(roles, rows, *, dry_body, extra_floor=None, sand_floors=None):
                 unknown = True
         elif pos in roles.body:
             # Collision-free dry ground cover is not a floor or generic air.
-            empty_cover = primary in states.empty_body or (
-                state.name == "minecraft:leaf_litter" and state.dry_collision_boxes == ())
+            empty_cover = _dry_body_cover(primary,state,states)
             if boxes == _UNIT:
                 blocked = True
             elif not (primary == states.air or empty_cover and (dry_body is None or pos in dry_body)):

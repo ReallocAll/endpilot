@@ -165,10 +165,12 @@ class NavigationPlanCore(TestCase):
             return _compile_owned_point(at,start,target,bounds,opening,goal,reverse,76)
         route,frames=pick(rows)
         self.assertEqual(route.cells[-1],end)
-        grass=2827903781
-        for secondary in (None,_AIR):
-            self.assertEqual(pick(rows|{end:(grass,secondary)}),(route,frames))
-        for unproved in ((grass,1211861802),(4175527249,None)):
+        grass, litter=2827903781,1541214755
+        for cover in (grass,litter):
+            for secondary in (None,_AIR):
+                with self.subTest(cover=cover,secondary=secondary):
+                    self.assertEqual(pick(rows|{end:(cover,secondary)}),(route,frames))
+        for unproved in ((grass,1211861802),(litter,1211861802),(4175527249,None)):
             with self.subTest(row=unproved),self.assertRaises(NoDryRoute):
                 pick(rows|{end:unproved})
 
