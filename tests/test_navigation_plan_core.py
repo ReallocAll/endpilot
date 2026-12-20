@@ -376,6 +376,22 @@ class NavigationPlanCore(TestCase):
             with self.subTest(floor=bad),self.assertRaises(NoDryRoute):
                 plan_dry_region(rows|{floor:bad},start,targets,bounds)
 
+    def test_near_region_can_depart_in_reverse_on_a_proved_level_lane(self):
+        opening=SimpleNamespace(ready=(.5,84.62001037597656,.5))
+        start,targets,bounds,(query,)=_route_window(opening,NearXZGoal((0,-3),.5))
+        rows={p:(3727763636 if p[1]==82 else _AIR,None) for p in query.owners}
+        reverse=(0,0,-1)
+        with self.assertRaisesRegex(NoDryRoute,"ordinary_plan_unavailable"):
+            plan_dry_region(rows,start,targets,bounds,excluded_heading=reverse)
+        route=plan_dry_region(rows,start,targets,bounds,excluded_heading=reverse,
+                              allow_flat_reverse=True)
+        self.assertEqual(route.cells,tuple((0,83,z) for z in range(0,-4,-1)))
+        frames=compile_dry_motion(route,opening.ready,(0.,0.),max_frames=40,allow_flat_reverse=True)
+        self.assertLessEqual(abs(frames[-1].position[2]+2.5),.12)
+        del rows[0,82,-1]
+        with self.assertRaisesRegex(NoDryRoute,"geometry_unproven"):
+            plan_dry_region(rows,start,targets,bounds,excluded_heading=reverse,allow_flat_reverse=True)
+
 
     def test_exact_level_foot_uses_planar_route_only_for_a_proved_endpoint(self):
         opening=SimpleNamespace(ready=(.5,84.62001037597656,.5))

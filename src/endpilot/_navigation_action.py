@@ -349,8 +349,10 @@ class OwnedNavigation:
                             raise NoDryRoute("ordinary_plan_unavailable")
                         cut.watch_detour(needed)
                     else:
-                        route = plan_dry_region(base, start, target, bounds, excluded_heading=reverse)
-                        frames = compile_dry_motion(route, opening.ready, opening.look, max_frames=ticks)
+                        route = plan_dry_region(base, start, target, bounds,
+                                                excluded_heading=reverse, allow_flat_reverse=True)
+                        frames = compile_dry_motion(route, opening.ready, opening.look,
+                                                    max_frames=ticks, allow_flat_reverse=True)
                     x,_,z=frames[-1].position
                     if hypot(x-goal.position[0]-.5,z-goal.position[1]-.5)>goal.radius:
                         raise NoDryMotion("near_goal_model_outside_original_disk")

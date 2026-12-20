@@ -262,7 +262,8 @@ def plan_dry_route(rows: Rows, start: Cell, goal: HorizontalGoal, bounds: Ground
 
 
 def plan_dry_region(rows: Rows, start: Cell, targets: frozenset[Cell], bounds: GroundBounds, *,
-                    excluded_heading: Cell | None=None, adjacent_levels: bool=False) -> DryRoute:
+                    excluded_heading: Cell | None=None, adjacent_levels: bool=False,
+                    allow_flat_reverse: bool=False) -> DryRoute:
     """One frontier for the selected set of interior stances."""
     search=_Search(rows,bounds,2048,stance_fit=fit if adjacent_levels else fit_level)
     if adjacent_levels:
@@ -270,6 +271,10 @@ def plan_dry_region(rows: Rows, start: Cell, targets: frozenset[Cell], bounds: G
                     if cell[1]!=start[1]}
         targets=frozenset(cell for cell in candidates if search.admit(standing_box(cell,cell)))
     route=next(search.traverse(start,targets,excluded_heading=excluded_heading,vertical=adjacent_levels),None)
+    if (route is None and not adjacent_levels and allow_flat_reverse
+            and excluded_heading is not None and search.budget):
+        route=next(search.traverse(start,targets,excluded_heading=excluded_heading,
+                                   vertical=False,reverse_opening=True),None)
     if route is not None:
         return route
     raise NoDryRoute("geometry_unproven" if search.unknown else "ordinary_plan_unavailable")
