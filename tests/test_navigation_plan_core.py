@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from endpilot._navigation_action import _compile_owned_point, _level_foot_target, _route_window
+from endpilot._navigation_action import _compile_owned_point, _level_foot_target, _near_height_scope, _route_window
 from endpilot._navigation_motion import DryFrame, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
 from endpilot._navigation_plan import (
     DryRoute, NoDryRoute, _dry_route_candidates, _Search, plan_dry_region, plan_dry_route,
@@ -16,6 +16,21 @@ _AIR=3690217760
 
 
 class NavigationPlanCore(TestCase):
+    def test_near_height_keeps_the_original_signed_section_scope(self):
+        goal = NearXZGoal((5,9),1.25)
+        for feet in (65,70):
+            with self.subTest(feet=feet):
+                opening = SimpleNamespace(ready=(5.5,feet+1.62,6.5))
+                start, _, _, (query,) = _route_window(opening, goal)
+                scope = _near_height_scope(start, goal, query)
+                if feet == 65:
+                    self.assertIsNone(scope)  # The extra lower floor lies in another section.
+                else:
+                    self.assertIsNotNone(scope)
+                    needed, widened = scope[-2:]
+                    self.assertEqual(widened.keys,query.keys)
+                    self.assertEqual(widened.owners,query.owners | needed)
+
     def test_one_goal_routes_around_gaps_through_two_turns(self):
         start=(5,70,6)
         bounds=(5,6,7,12)

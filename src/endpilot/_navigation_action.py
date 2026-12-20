@@ -127,6 +127,20 @@ def _same_axis_detour(start, target, query, bounds):
     return SectionQuery(owners), tuple(extended)
 
 
+def _near_height_scope(start, goal, query):
+    """Only project the point action from the same original reply."""
+    point = XZGoal(goal.position)
+    try:
+        _, target, bounds, queries = _goal_window(start, point)
+        if len(queries) != 1 or queries[0].keys != query.keys:
+            return None
+        required = queries[0].owners
+        enlarged = SectionQuery(query.owners | required)
+    except ValueError:
+        return None
+    return point, target, bounds, required, enlarged
+
+
 def _level_foot_target(rows, start, goal):
     if type(goal) is not FootGoal or goal.position[1] != start[1]:
         return None
@@ -246,10 +260,17 @@ class OwnedNavigation:
         if goal_y is not None and abs(goal_y-start[1])>2:
             return result("unknown", 0, reason="unsupported_goal_height")
         detour_owners = frozenset()
+        near_height = None
         if goal_y == start[1] and len(queries)==1:
             widened,detour_bounds = _same_axis_detour(start,target,queries[0],bounds)
             detour_owners = widened.owners-queries[0].owners
             queries = (widened,)
+        elif type(goal) is NearXZGoal and len(queries)==1:
+            near_height = _near_height_scope(start, goal, queries[0])
+            if near_height is not None:
+                widened = near_height[-1]
+                detour_owners = widened.owners-queries[0].owners
+                queries = (widened,)
         submitted = 0
         authority_revision = self.player_state.flight_authorization_revision
         cut = None
@@ -282,8 +303,22 @@ class OwnedNavigation:
                     rows.update(cut.take(current))
                 level_foot = None
                 if type(goal) is NearXZGoal:
-                    route = plan_dry_region(rows, start, target, bounds, excluded_heading=reverse)
-                    frames = compile_dry_motion(route, opening.ready, opening.look, max_frames=ticks)
+                    base = {pos: row for pos, row in rows.items() if pos not in detour_owners} if detour_owners else rows
+                    if near_height is not None and all(
+                            fit_level(standing_box(cell,cell),base) is TerrainFit.BLOCKED for cell in target):
+                        point, center, point_bounds, needed, _ = near_height
+                        watched = cut.detour_rows(rows)
+                        if not needed <= watched.keys():
+                            raise NoDryRoute("geometry_unproven")
+                        route,frames = _compile_owned_point(
+                            {cell: watched[cell] for cell in needed}, start, center, point_bounds,
+                            opening, point, reverse, ticks)
+                        if abs(route.cells[-1][1]-start[1]) != 1:
+                            raise NoDryRoute("ordinary_plan_unavailable")
+                        cut.watch_detour()
+                    else:
+                        route = plan_dry_region(base, start, target, bounds, excluded_heading=reverse)
+                        frames = compile_dry_motion(route, opening.ready, opening.look, max_frames=ticks)
                     x,_,z=frames[-1].position
                     if hypot(x-goal.position[0]-.5,z-goal.position[1]-.5)>goal.radius:
                         raise NoDryMotion("near_goal_model_outside_original_disk")

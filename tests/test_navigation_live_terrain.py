@@ -6,7 +6,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 from uuid import UUID
 
-from endpilot import Bot, FootGoal, NavigationResult, NavigationSubmission, XZGoal
+from endpilot import Bot, FootGoal, NavigationResult, NavigationSubmission, NearXZGoal, XZGoal
 from endpilot._navigation_action import OwnedNavigation
 from endpilot._navigation_live_terrain import LiveTerrain
 from endpilot._navigation_opening import OriginalOpening
@@ -232,7 +232,7 @@ class LiveTerrainTest(IsolatedAsyncioTestCase):
 
 
 class OwnedSubmissionTest(IsolatedAsyncioTestCase):
-    async def _connected_bot(self, fault=None, *, detour=None, requests=None):
+    async def _connected_bot(self, fault=None, *, detour=None, requests=None, rise=False):
         p = Protocol(2225)
         b = p.binding
         link = Link()
@@ -262,6 +262,13 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
         # One runtime palette bit per block; the only solid layer is Y69.
         slab = bytes((9, 1, 4, 3)) + bytes.fromhex("20002000") * 128
         slab += bytes.fromhex("04bffbddc00497ddf69c04")  # hashed air, then grass_block
+        if rise:
+            slab = bytearray(slab)
+            for column in range(16):
+                for z in range(8,16):
+                    pos = column*256 + z*16 + 6
+                    slab[4+pos//8] |= 1 << (pos%8)
+            slab = bytes(slab)
         if detour in ("blocked", "early", "with_reply", "late"):
             # Occupy one body cell in the direct corridor at (1,70,9).
             pos = x*256 + 9*16 + 6
@@ -280,6 +287,8 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
             # Outer halo of the only available lateral lane, not on the
             # original cut. Going the other way needs an unrequested section.
             update = p.encode(b.UpdateBlockPacket(pos=b.BlockPos(x=3, y=70, z=9)))
+        if fault in ("height_early", "height_late"):
+            update = p.encode(b.UpdateBlockPacket(pos=b.BlockPos(x=5, y=73, z=9)))
         applied = asyncio.Event()
         packets.subscribe_raw(lambda raw: applied.set() if raw == update else None)
         auth = []
@@ -305,12 +314,12 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
                     entry.result = b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR
                     entry.serialized_sub_chunk = None
                 reply = p.encode(b.SubChunkPacket(center_pos=q.center_pos, sub_chunk_data=[entry]))
-                prefix = [update] if fault in ("sand_early", "unrelated_shadow") or detour == "early" else []
+                prefix = [update] if fault in ("sand_early", "unrelated_shadow", "height_early") or detour == "early" else []
                 suffix = [update] if detour == "with_reply" else []
                 link.incoming.put_nowait(write_batch([*prefix,reply,*suffix]))
             elif raw.packet_id == 144:
                 auth.append(q)
-                if (fault in ("before_direction", "sand_late", "unrelated_shadow")
+                if (fault in ("before_direction", "sand_late", "unrelated_shadow", "height_late")
                         or detour in ("late", "clear_dirty")) and q.client_tick == 4:
                     link.incoming.put_nowait(write_batch([update]))
                     await applied.wait()
@@ -416,6 +425,34 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
                     self.assertEqual(len(auth),opening)
         self.assertEqual(traces["clear"],traces["clear_dirty"])
         self.assertEqual(traces["blocked"][:4],traces["late"])
+
+    async def test_near_height_uses_the_point_tape_only_when_the_plane_is_blocked(self):
+        p = Protocol(2225)
+        near = NearXZGoal((5,9),1.25)
+        traces, terrain_requests = {}, {}
+        for name, goal, rise, fault, expected in (
+            ("point", XZGoal(near.position), True, None, "effect_unobserved"),
+            ("near", near, True, None, "effect_unobserved"),
+            ("early", near, True, "height_early", "geometry_unproven"),
+            ("late", near, True, "height_late", "terrain_cell_changed"),
+            ("flat", near, False, None, "effect_unobserved"),
+            ("flat_dirty", near, False, "height_early", "effect_unobserved"),
+        ):
+            with self.subTest(name=name):
+                requests = terrain_requests[name] = []
+                bot,auth,_ = await self._connected_bot(fault=fault, rise=rise, requests=requests)
+                with patch("endpilot._navigation_action.TICK_PERIOD_NS",0):
+                    result = await bot.navigate(goal,ticks=80,timeout=1.)
+                self.assertEqual((result.status,result.reason,result.stand_position),("unknown",expected,None))
+                traces[name] = [p.encode(packet) for packet in auth]
+                if name == "near":
+                    self.assertAlmostEqual(auth[-1].pos.y,72.62,places=4)
+        self.assertEqual(traces["point"],traces["near"])
+        self.assertEqual(traces["flat"],traces["flat_dirty"])
+        self.assertEqual(traces["early"],[])
+        self.assertEqual(traces["late"],traces["near"][:4])
+        self.assertTrue(all(requests==terrain_requests["near"] for requests in terrain_requests.values()))
+        self.assertEqual(len(terrain_requests["near"]),1)
 
     async def test_real_reader_watches_only_proved_backing_for_fresh_xz(self):
         traces = {}
