@@ -262,10 +262,14 @@ def plan_dry_route(rows: Rows, start: Cell, goal: HorizontalGoal, bounds: Ground
 
 
 def plan_dry_region(rows: Rows, start: Cell, targets: frozenset[Cell], bounds: GroundBounds, *,
-                    excluded_heading: Cell | None=None) -> DryRoute:
-    """One same-plane search to any admissible interior target."""
-    search=_Search(rows,bounds,2048,stance_fit=fit_level)
-    route=next(search.traverse(start,targets,excluded_heading=excluded_heading,vertical=False),None)
+                    excluded_heading: Cell | None=None, adjacent_levels: bool=False) -> DryRoute:
+    """One frontier for the selected set of interior stances."""
+    search=_Search(rows,bounds,2048,stance_fit=fit if adjacent_levels else fit_level)
+    if adjacent_levels:
+        candidates={cell for x,_,z in targets for cell in _one_xz_targets(rows,start,(x,z),None,flat_only=False)
+                    if cell[1]!=start[1]}
+        targets=frozenset(cell for cell in candidates if search.admit(standing_box(cell,cell)))
+    route=next(search.traverse(start,targets,excluded_heading=excluded_heading,vertical=adjacent_levels),None)
     if route is not None:
         return route
     raise NoDryRoute("geometry_unproven" if search.unknown else "ordinary_plan_unavailable")

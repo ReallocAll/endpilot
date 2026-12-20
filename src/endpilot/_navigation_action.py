@@ -128,17 +128,28 @@ def _same_axis_detour(start, target, query, bounds):
 
 
 def _near_height_scope(start, goal, query):
-    """Only project the point action from the same original reply."""
+    """Project adjacent heights only inside the same original reply."""
     point = XZGoal(goal.position)
     try:
-        _, target, bounds, queries = _goal_window(start, point)
+        _, _, bounds, queries = _goal_window(start, point)
         if len(queries) != 1 or queries[0].keys != query.keys:
             return None
         required = queries[0].owners
         enlarged = SectionQuery(query.owners | required)
     except ValueError:
         return None
-    return point, target, bounds, required, enlarged
+    y = start[1]
+    extra = {y-1:y-2} if y > -63 else {}
+    if y < 317:
+        extra[y+2] = y+3
+    region = query.owners | frozenset((x,extra[row],z) for x,row,z in query.owners if row in extra)
+    combined = enlarged.owners | region
+    keys = set(query.keys)
+    if len(combined) <= 4096 and all(signed_section(cell) in keys for cell in combined):
+        enlarged = SectionQuery(combined)
+    else:
+        region = None
+    return point, bounds, required, region, enlarged
 
 
 def _level_point_target(rows, start, goal):
@@ -315,16 +326,28 @@ class OwnedNavigation:
                     base = {pos: row for pos, row in rows.items() if pos not in detour_owners} if detour_owners else rows
                     if near_height is not None and all(
                             fit_level(standing_box(cell,cell),base) is TerrainFit.BLOCKED for cell in target):
-                        point, center, point_bounds, needed, _ = near_height
+                        point, point_bounds, needed, region, _ = near_height
                         watched = cut.detour_rows(rows)
                         if not needed <= watched.keys():
                             raise NoDryRoute("geometry_unproven")
-                        route,frames = _compile_owned_point(
-                            {cell: watched[cell] for cell in needed}, start, center, point_bounds,
-                            opening, point, reverse, ticks)
+                        point_rows = {cell: watched[cell] for cell in needed}
+                        x,z = point.position
+                        if region is not None and all(
+                                fit(standing_box((x,y,z),(x,y,z)),point_rows) is TerrainFit.BLOCKED
+                                for y in range(max(-63,start[1]-1),min(317,start[1]+1)+1)):
+                            needed = region
+                            if not needed <= watched.keys():
+                                raise NoDryRoute("geometry_unproven")
+                            route = plan_dry_region(
+                                {cell: watched[cell] for cell in needed}, start, target, bounds,
+                                excluded_heading=reverse, adjacent_levels=True)
+                            frames = compile_dry_motion(route,opening.ready,opening.look,max_frames=ticks)
+                        else:
+                            route,frames = _compile_owned_point(
+                                point_rows, start, point.position, point_bounds, opening, point, reverse, ticks)
                         if abs(route.cells[-1][1]-start[1]) != 1:
                             raise NoDryRoute("ordinary_plan_unavailable")
-                        cut.watch_detour()
+                        cut.watch_detour(needed)
                     else:
                         route = plan_dry_region(base, start, target, bounds, excluded_heading=reverse)
                         frames = compile_dry_motion(route, opening.ready, opening.look, max_frames=ticks)

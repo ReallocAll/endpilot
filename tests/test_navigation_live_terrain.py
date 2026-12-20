@@ -268,6 +268,10 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
                 for z in range(8,16):
                     pos = column*256 + z*16 + 6
                     slab[4+pos//8] |= 1 << (pos%8)
+            if rise == "ring":
+                for column,z in ((6,8),(6,9),(6,10),(7,9)):
+                    pos = column*256 + z*16 + 7  # Block upper center and three adjacent stances.
+                    slab[4+pos//8] |= 1 << (pos%8)
             slab = bytes(slab)
         if detour in ("blocked", "early", "with_reply", "late"):
             # Occupy one body cell in the direct corridor at (1,70,9).
@@ -289,6 +293,8 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
             update = p.encode(b.UpdateBlockPacket(pos=b.BlockPos(x=3, y=70, z=9)))
         if fault in ("height_early", "height_late"):
             update = p.encode(b.UpdateBlockPacket(pos=b.BlockPos(x=5, y=73, z=9)))
+        if fault == "ring_late":
+            update = p.encode(b.UpdateBlockPacket(pos=b.BlockPos(x=7, y=73, z=9)))
         applied = asyncio.Event()
         packets.subscribe_raw(lambda raw: applied.set() if raw == update else None)
         auth = []
@@ -319,7 +325,7 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
                 link.incoming.put_nowait(write_batch([*prefix,reply,*suffix]))
             elif raw.packet_id == 144:
                 auth.append(q)
-                if (fault in ("before_direction", "sand_late", "unrelated_shadow", "height_late")
+                if (fault in ("before_direction", "sand_late", "unrelated_shadow", "height_late", "ring_late")
                         or detour in ("late", "clear_dirty")) and q.client_tick == 4:
                     link.incoming.put_nowait(write_batch([update]))
                     await applied.wait()
@@ -433,6 +439,7 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
         for name, goal, rise, fault, expected in (
             ("point", XZGoal(near.position), True, None, "effect_unobserved"),
             ("near", near, True, None, "effect_unobserved"),
+            ("ring_dirty", near, True, "ring_late", "effect_unobserved"),
             ("early", near, True, "height_early", "geometry_unproven"),
             ("late", near, True, "height_late", "terrain_cell_changed"),
             ("flat", near, False, None, "effect_unobserved"),
@@ -448,11 +455,25 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
                 if name == "near":
                     self.assertAlmostEqual(auth[-1].pos.y,72.62,places=4)
         self.assertEqual(traces["point"],traces["near"])
+        self.assertEqual(traces["near"],traces["ring_dirty"])
         self.assertEqual(traces["flat"],traces["flat_dirty"])
         self.assertEqual(traces["early"],[])
         self.assertEqual(traces["late"],traces["near"][:4])
         self.assertTrue(all(requests==terrain_requests["near"] for requests in terrain_requests.values()))
         self.assertEqual(len(terrain_requests["near"]),1)
+
+    async def test_near_height_can_stop_off_center_when_the_center_is_blocked(self):
+        p = Protocol(2225)
+        requests = []
+        bot, auth, _ = await self._connected_bot(rise="ring",requests=requests)
+        with patch("endpilot._navigation_action.TICK_PERIOD_NS",0):
+            result = await bot.navigate(NearXZGoal((6,9),1.25),ticks=80,timeout=1.)
+        self.assertEqual((result.status,result.reason,result.stand_position),("unknown","effect_unobserved",None))
+        self.assertEqual(len(requests),1)
+        self.assertEqual(requests[0],p.encode(SectionQuery(frozenset({(5,70,6)})).packet(p)))
+        self.assertAlmostEqual(auth[-1].pos.y,72.62,places=4)
+        self.assertAlmostEqual(auth[-1].pos.x,5.5,delta=.12)
+        self.assertAlmostEqual(auth[-1].pos.z,9.5,delta=.12)
 
     async def test_real_reader_watches_only_proved_backing_for_fresh_xz(self):
         traces = {}

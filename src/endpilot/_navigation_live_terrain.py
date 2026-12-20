@@ -74,9 +74,10 @@ class TerrainCut:
     def detour_rows(self, rows):
         return {pos:row for pos,row in rows.items() if pos in self.owners or pos in self._detour_owners}
 
-    def watch_detour(self):
-        self.owners |= self._detour_owners
-        self._detour_owners.clear()
+    def watch_detour(self, required=None):
+        chosen = self._detour_owners if required is None else self._detour_owners & required
+        self.owners |= chosen
+        self._detour_owners.difference_update(chosen)
 
     def _sand_extra(self, rows):
         x,y,z=self._sand_start

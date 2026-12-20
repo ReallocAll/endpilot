@@ -27,9 +27,9 @@ class NavigationPlanCore(TestCase):
                     self.assertIsNone(scope)  # The extra lower floor lies in another section.
                 else:
                     self.assertIsNotNone(scope)
-                    needed, widened = scope[-2:]
+                    needed, region, widened = scope[-3:]
                     self.assertEqual(widened.keys,query.keys)
-                    self.assertEqual(widened.owners,query.owners | needed)
+                    self.assertEqual(widened.owners,query.owners | needed | region)
 
     def test_one_goal_routes_around_gaps_through_two_turns(self):
         start=(5,70,6)
