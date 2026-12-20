@@ -53,11 +53,12 @@ class NavigationTerrainCore(TestCase):
         self.assertIs(fit(roles,rows|{(1,84,0):(sand,None)}),TerrainFit.UNKNOWN)
 
     def test_malformed_optional_halo_catalog_disables_all_evidence(self):
-        names=["minecraft:air","minecraft:bush"]+["minecraft:vine"]*16+["minecraft:wildflowers"]*32+["minecraft:wall"]
-        valid=list(range(1,50))
+        names=(["minecraft:air", "minecraft:bush"] + ["minecraft:spruce_leaves"]*4
+               + ["minecraft:vine"]*16 + ["minecraft:wildflowers"]*32 + ["minecraft:wall"])
+        valid=list(range(1,len(names)-1))
         self.assertEqual(_dry_exterior_indices(valid,names),frozenset(valid))
         malformed=(None, tuple(valid), [True]+valid[1:], [1.0]+valid[1:],
-                   [0]+valid[1:], [50]+valid[1:], [-1]+valid[1:], [51]+valid[1:],
+                   [0]+valid[1:], [len(names)-1]+valid[1:], [-1]+valid[1:], [len(names)]+valid[1:],
                    [2]+valid[1:], valid[:-1])
         for raw in malformed:
             with self.subTest(raw=raw):
@@ -71,6 +72,8 @@ class NavigationTerrainCore(TestCase):
         rows={p:(grass if p in roles.support else air,None) for p in roles.owners}
         halo,foot,floor=(-1,85,0),(1,85,0),(1,84,0)
         states=[("minecraft:bush",{})]+[("minecraft:vine",{"vine_direction_bits":d}) for d in range(16)]
+        states.extend(("minecraft:spruce_leaves",{"persistent_bit":p,"update_bit":u})
+                      for p,u in product(range(2),repeat=2))
         states.extend(("minecraft:wildflowers",{"minecraft:cardinal_direction":d,"growth":g})
                       for d,g in product(("north","south","east","west"),range(8)))
         for name,properties in states:
@@ -98,6 +101,10 @@ class NavigationTerrainCore(TestCase):
         self.assertIs(fit(transit,rows,dry_body=transit.body&bottom.body),TerrainFit.CLEAR)
         self.assertIs(fit(transit,rows,dry_body=frozenset()),TerrainFit.UNKNOWN)
         self.assertIs(fit(coast,rows|{(1,86,2):(short,None)},dry_body=frozenset()),TerrainFit.UNKNOWN)
+        spruce=(1404704691,None)
+        overhead=(1,86,1)
+        self.assertIs(fit(bottom,rows|{overhead:spruce}),TerrainFit.CLEAR)
+        self.assertIs(fit(transit,rows|{overhead:spruce},dry_body=transit.body&bottom.body),TerrainFit.UNKNOWN)
 
     def test_dry_sand_support_and_height_relative_halo_are_separate(self):
         roles=standing_box((0,69,0),(0,69,0))

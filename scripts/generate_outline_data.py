@@ -338,6 +338,10 @@ def _sampled_dry_owner_contained(rows):
     # from plant/material tags or from an empty sample alone.
     expected = {
         "minecraft:bush": {()},
+        "minecraft:spruce_leaves": {
+            (("persistent_bit", ("byte", persistent)), ("update_bit", ("byte", update)))
+            for persistent, update in product(range(2), repeat=2)
+        },
         "minecraft:vine": {(("vine_direction_bits", ("int", d)),) for d in range(16)},
         "minecraft:wildflowers": {
             (("growth", ("int", growth)), ("minecraft:cardinal_direction", ("string", direction)))
@@ -350,8 +354,10 @@ def _sampled_dry_owner_contained(rows):
         if name not in expected:
             continue
         state = tuple(sorted(parse_properties(row["states"]).items()))
+        # Spruce is a sampled full box: record containment, not traversability.
+        shape = (tuple(_UNIT_COLLISION[0]),) if name == "minecraft:spruce_leaves" else ()
         if (state not in expected[name] or row["is_solid"] is not False or row["full_support_faces"] != 0
-                or _exported_collision_shape(row) != () or classify(row)[0] != "static"
+                or _exported_collision_shape(row) != shape or classify(row)[0] != "static"
                 or any(not 0 <= v <= 1 for field in ("outline", "visual_shape") for v in row[field])):
             raise ValueError(f"unexpected sampled dry exterior state for {name}")
         expected[name].remove(state)
