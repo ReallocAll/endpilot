@@ -53,11 +53,11 @@ class NavigationTerrainCore(TestCase):
         self.assertIs(fit(roles,rows|{(1,84,0):(sand,None)}),TerrainFit.UNKNOWN)
 
     def test_malformed_optional_halo_catalog_disables_all_evidence(self):
-        names=["minecraft:air"]+["minecraft:vine"]*16+["minecraft:wildflowers"]*32+["minecraft:wall"]
-        valid=list(range(1,49))
+        names=["minecraft:air","minecraft:bush"]+["minecraft:vine"]*16+["minecraft:wildflowers"]*32+["minecraft:wall"]
+        valid=list(range(1,50))
         self.assertEqual(_dry_exterior_indices(valid,names),frozenset(valid))
         malformed=(None, tuple(valid), [True]+valid[1:], [1.0]+valid[1:],
-                   [0]+valid[1:], [49]+valid[1:], [-1]+valid[1:], [50]+valid[1:],
+                   [0]+valid[1:], [50]+valid[1:], [-1]+valid[1:], [51]+valid[1:],
                    [2]+valid[1:], valid[:-1])
         for raw in malformed:
             with self.subTest(raw=raw):
@@ -70,7 +70,7 @@ class NavigationTerrainCore(TestCase):
         air,grass=3690217760,3727763636
         rows={p:(grass if p in roles.support else air,None) for p in roles.owners}
         halo,foot,floor=(-1,85,0),(1,85,0),(1,84,0)
-        states=[("minecraft:vine",{"vine_direction_bits":d}) for d in range(16)]
+        states=[("minecraft:bush",{})]+[("minecraft:vine",{"vine_direction_bits":d}) for d in range(16)]
         states.extend(("minecraft:wildflowers",{"minecraft:cardinal_direction":d,"growth":g})
                       for d,g in product(("north","south","east","west"),range(8)))
         for name,properties in states:

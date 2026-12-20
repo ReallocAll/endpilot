@@ -337,6 +337,7 @@ def _sampled_dry_owner_contained(rows):
     # Admit neither touching motion nor support, and never infer a family
     # from plant/material tags or from an empty sample alone.
     expected = {
+        "minecraft:bush": {()},
         "minecraft:vine": {(("vine_direction_bits", ("int", d)),) for d in range(16)},
         "minecraft:wildflowers": {
             (("growth", ("int", growth)), ("minecraft:cardinal_direction", ("string", direction)))
