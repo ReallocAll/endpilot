@@ -202,7 +202,7 @@ def _dry_route_candidates(rows: Rows, start: Cell, goal: HorizontalGoal, bounds:
                    max_work: int=2048, excluded_heading: Cell | None=None,
                    goal_y: int | None=None, flat_only: bool=False, sand_floors=None,
                    detour: tuple[Rows, GroundBounds] | None=None,
-                   allow_flat_reverse: bool=False) -> Iterator[DryRoute]:
+                   allow_flat_reverse: bool=False, projected=None) -> Iterator[DryRoute]:
     """Bounded traversal over full dry stances, with exact endpoint semantics."""
     if type(max_work) is not int or not 1<=max_work<=2048:
         raise ValueError("invalid dry route work limit")
@@ -251,6 +251,14 @@ def _dry_route_candidates(rows: Rows, start: Cell, goal: HorizontalGoal, bounds:
         # detour. A reverse start may spend only the remaining work.
         for route in search.traverse(start,ends,excluded_heading=excluded_heading,vertical=not flat_only,
                                      height_goal=height_goal,reverse_opening=True):
+            found=True
+            yield route
+    if not found and projected is not None and search.budget:
+        # Revisit only within the original signed sections, sharing the
+        # narrow pass's work limit and already proved target stances.
+        search.rows,search.bounds=projected
+        for route in search.traverse(start,ends,excluded_heading=excluded_heading,vertical=not flat_only,
+                                     height_goal=height_goal):
             found=True
             yield route
     if not found:

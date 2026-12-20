@@ -6,7 +6,7 @@ from bedrock_protocol import DecodeError
 
 from ._navigation_opening import OriginalOpening
 from ._navigation_sections import SectionQuery, UnusableSectionReply
-from ._navigation_terrain import dry_sand, sand_foundations, sand_shadow
+from ._navigation_terrain import dry_sand, sand_foundations, sand_shadow, signed_section
 
 _MIN_Y, _MAX_Y = -4, 20
 
@@ -15,8 +15,29 @@ def _xyz(pos):
     return int(pos.x), int(pos.y), int(pos.z)
 
 
+class _ProjectedOwners(dict):
+    def __init__(self, cut, rows, low, high):
+        super().__init__(rows)
+        self.cut,self.low,self.high=cut,low,high
+        self.extra=set()
+
+    def get(self, pos, default=None):
+        if pos in self:
+            return super().get(pos,default)
+        cut=self.cut
+        if (cut._projector is None or not self.low<=pos[1]<=self.high
+                or pos in cut._projection_dirty or len(cut.owners)+len(self.extra)>=4096):
+            return default
+        row=cut._projector(pos)
+        if row is None:
+            return default
+        self[pos]=row
+        self.extra.add(pos)
+        return row
+
+
 class TerrainCut:
-    def __init__(self, source, queries, wire, sand_start, detour_owners):
+    def __init__(self, source, queries, wire, sand_start, detour_owners, project_detour=False):
         self._source = source
         self.queries = queries
         self.keys = frozenset(key for query in queries for key in query.keys)
@@ -25,6 +46,9 @@ class TerrainCut:
         # original narrow action. The chosen detour promotes its cut.
         self._detour_owners = set(detour_owners)
         self._wire = wire
+        self._project = project_detour
+        self._projector = None
+        self._projection_dirty = set()
         self._sand_start = sand_start
         # Observe prospective dependencies from request entry; edits here
         # only poison that proof, not the normal owner cut.
@@ -70,6 +94,34 @@ class TerrainCut:
             self._sand_dirty.add(pos)
         else:
             self._detour_owners.discard(pos)
+        # Optional owners are not part of the old route. Remember their edits
+        # until planning has selected and promoted an exact same-reply cut.
+        if self._project and pos not in self.owners and signed_section(pos) in self.keys:
+            if len(self._projection_dirty)==4096 and pos not in self._projection_dirty:
+                self.release_projection()
+            else:
+                self._projection_dirty.add(pos)
+
+    def retain_projector(self, lookup):
+        self._projector=lookup
+
+    def projected_detour(self, rows):
+        if not self.current() or self._projector is None or self.sand_floors is not None:
+            return None
+        xs,_,zs=zip(*self.keys,strict=True)
+        ys=[cell[1] for cell in self.owners]
+        return (_ProjectedOwners(self,rows,min(ys),max(ys)),
+                (min(xs)*16,min(zs)*16,max(xs)*16+15,max(zs)*16+15))
+
+    def promote_projection(self, rows):
+        if not self.current() or not self._project or rows.extra & self._projection_dirty:
+            raise ValueError("projected_terrain_unavailable")
+        self.owners |= rows.extra
+
+    def release_projection(self):
+        self._project=False
+        self._projector=None
+        self._projection_dirty.clear()
 
     def detour_rows(self, rows):
         return {pos:row for pos,row in rows.items() if pos in self.owners or pos in self._detour_owners}
@@ -142,7 +194,7 @@ class LiveTerrain:
             await self._changed.wait()
 
     def begin(self, queries: tuple[SectionQuery, ...], opening: OriginalOpening, wire, *,
-              sand_start=None, detour_owners=frozenset()) -> TerrainCut:
+              sand_start=None, detour_owners=frozenset(), project_detour=False) -> TerrainCut:
         self._bind(opening)
         keys = [key for query in queries for key in query.keys]
         p = self._packets.protocol
@@ -150,12 +202,14 @@ class LiveTerrain:
                 or sum(len(query.owners) for query in queries) > 4096
                 or detour_owners and (len(queries)!=1 or sand_start is not None
                                       or not detour_owners<queries[0].owners)
+                or project_detour and (len(queries)!=1 or detour_owners)
                 or self._closed or not all(self._can_request(query) for query in queries)
                 or self._pending is not None or wire.packets is not self._packets or wire.request_cut is not None
                 or wire.task is not asyncio.current_task() or wire.reader is not self._packets._reader_task
                 or tuple(p.encode(query.packet(p)) for query in queries) != wire._requests):
             raise ValueError("terrain_scope_unavailable")
-        self._pending = TerrainCut(self, queries, wire, sand_start if len(queries)==1 else None, detour_owners)
+        self._pending = TerrainCut(self, queries, wire, sand_start if len(queries)==1 else None,
+                                   detour_owners, project_detour)
         return self._pending
 
     def _bind(self, opening: OriginalOpening):
@@ -301,7 +355,8 @@ class LiveTerrain:
             return
         try:
             take_sand = index==0 and cut._sand_start is not None
-            rows = query.decode(self._packets.protocol, raw, extend=cut._sand_extra if take_sand else None)
+            rows = query.decode(self._packets.protocol, raw, extend=cut._sand_extra if take_sand else None,
+                                retain_projector=cut.retain_projector if cut._project else None)
             if take_sand:
                 rows = cut._seal_sand(rows, query.owners)
         except UnusableSectionReply:

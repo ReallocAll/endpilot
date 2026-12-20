@@ -103,6 +103,37 @@ class LiveTerrainTest(IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "authority"):
             await self.packets.send(self.b.PlayerAuthInputPacket(client_tick=2), _navigation_wire=self.wire)
 
+    async def test_optional_reply_owner_is_watched_only_after_promotion(self):
+        for packet in (self.publisher, self.column):
+            self.source.observe_join(self.p.encode(packet))
+        self.packets.start_receiving()
+        cut = None
+
+        def current():
+            return cut is not None and cut.current()
+
+        self.wire.begin((self.p.encode(self.request),),current)
+        cut=self.source.begin((self.query,),self.opening,self.wire,project_detour=True)
+        await self.packets.send(self.request,_navigation_wire=self.wire)
+        b=self.b
+        dirty=(-1,64,18)
+        added=(-1,64,19)
+        await self.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=-1,y=64,z=18)),self.reply)
+        projected,_=cut.projected_detour(cut.take(current))
+        self.assertIsNone(projected.get(dirty))
+        self.assertIsNone(projected.get((0,64,19)))  # No adjacent section.
+        self.assertIsNone(projected.get((-1,66,19)))  # No wider height band.
+        self.assertEqual(projected.get(added),(3690217760,None))
+        self.assertNotIn(added,cut.owners)
+        cut.promote_projection(projected)
+        cut.release_projection()
+        self.assertIn(added,cut.owners)
+        self.assertIsNone(projected.get((-1,64,20)))
+        await self.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=-1,y=64,z=18)))
+        self.assertTrue(cut.current())
+        await self.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=-1,y=64,z=19)))
+        self.assertFalse(cut.current())
+
     async def test_own_post_join_pose_cannot_be_rebound_to_a_later_action(self):
         for packet in (self.publisher, self.column):
             self.source.observe_join(self.p.encode(packet))

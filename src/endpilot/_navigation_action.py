@@ -177,10 +177,10 @@ def _level_point_target(rows, start, goal):
 
 
 def _compile_owned_point(rows, start, target, bounds, opening, goal, reverse, ticks, *,
-                         sand_floors=None, detour=None):
+                         sand_floors=None, detour=None, projected=None):
     goal_y=goal.position[1] if type(goal) is FootGoal else None
     routes=_dry_route_candidates(rows,start,target,bounds,excluded_heading=reverse,goal_y=goal_y,
-                                 sand_floors=sand_floors,detour=detour,allow_flat_reverse=True)
+                                 sand_floors=sand_floors,detour=detour,allow_flat_reverse=True,projected=projected)
     refusal=None
     for route in islice(routes,2):
         if type(goal) is FootGoal and route.cells[-1]!=goal.position:
@@ -310,8 +310,9 @@ class OwnedNavigation:
                 await self.terrain.wait_announced(queries, opening)
                 # Preserve existing Foot, region, split-read and resume semantics.
                 sand_start = start if type(goal) is XZGoal and len(queries)==1 else None
+                project_detour = (sand_start is not None and target[0]!=start[0] and target[1]!=start[2])
                 cut = self.terrain.begin(queries, opening, self.wire, sand_start=sand_start,
-                                         detour_owners=detour_owners)
+                                         detour_owners=detour_owners, project_detour=project_detour)
                 rows = {}
                 for request in requests:
                     await self.packets.send(request, _navigation_wire=self.wire)
@@ -366,14 +367,20 @@ class OwnedNavigation:
                         route = plan_dry_region(rows,start,frozenset((level_target,)),bounds,excluded_heading=reverse)
                         frames = compile_dry_motion(route,opening.ready,opening.look,max_frames=ticks)
                     else:
+                        projected=cut.projected_detour(rows) if project_detour else None
                         route,frames=_compile_owned_point(rows,start,target,bounds,opening,goal,reverse,ticks,
-                                                           sand_floors=cut.sand_floors,detour=detour)
+                                                           sand_floors=cut.sand_floors,detour=detour,
+                                                           projected=projected)
+                        if projected is not None and projected[0].extra:
+                            cut.promote_projection(projected[0])
+                            rows=dict(projected[0])
                     if detour is not None:
                         xmin,zmin,xmax,zmax = bounds
                         if any(not (xmin<=x<=xmax and zmin<=z<=zmax) for x,_,z in route.cells):
                             cut.watch_detour()
                             rows = detour[0]
 
+                cut.release_projection()
                 final_tick = start_tick + len(frames) - 1
                 if asyncio.get_running_loop().time()>=action_timeout.when():
                     raise TimeoutError
@@ -399,6 +406,8 @@ class OwnedNavigation:
         except (RuntimeError, ValueError):
             return result("unknown", submitted, reason=self.terrain._closed or "navigation_interrupted")
         finally:
+            if cut is not None:
+                cut.release_projection()
             if self._retained is None:
                 self.wire.retire()
 

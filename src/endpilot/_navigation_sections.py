@@ -61,7 +61,7 @@ class SectionQuery:
             sub_chunk_pos_offsets=[b.SubChunkPacket.SubChunkPosOffset(x=dx,y=dy,z=dz)
                                    for dx,dy,dz in self.offsets])
 
-    def decode(self, protocol, raw: RawPacket, *, extend=None) -> Rows:
+    def decode(self, protocol, raw: RawPacket, *, extend=None, retain_projector=None) -> Rows:
         keys=self.keys
         if (protocol.number!=2225 or raw.header!=protocol.binding.SubChunkPacket.ID
                 or not 0<len(raw.body)<=len(keys)*32768+4096):
@@ -91,18 +91,25 @@ class SectionQuery:
                 raise UnusableSectionReply("terrain reply has no inline layer proof")
         air=_dry_states().air
         rows={}
+        def lookup(p):
+            key=signed_section(p)
+            if key not in chunks:
+                return None
+            c=chunks[key]
+            if c is None:
+                return air,None
+            chunk,actor_cells=c
+            # Supplemental state cannot grant support or clearance.
+            if p in actor_cells:
+                return None
+            x,y,z=(v&15 for v in p)
+            return chunk.get_block(x,y,z),chunk.get_block(x,y,z,layer=1)
+
         def project(owners):
             for p in owners:
-                c=chunks[signed_section(p)]
-                if c is None:
-                    rows[p]=(air,None)
-                else:
-                    chunk, actor_cells=c
-                    # Supplemental state cannot grant support or clearance.
-                    if p in actor_cells:
-                        continue
-                    x,y,z=(v&15 for v in p)
-                    rows[p]=(chunk.get_block(x,y,z),chunk.get_block(x,y,z,layer=1))
+                row=lookup(p)
+                if row is not None:
+                    rows[p]=row
         project(self.owners)
         view=MappingProxyType(rows)
         if extend is not None:
@@ -110,6 +117,8 @@ class SectionQuery:
             if len(extra)+len(self.owners)>4096 or not all(signed_section(p) in chunks for p in extra):
                 raise UnusableSectionReply("extended owner outside signed reply")
             project(extra)
+        if retain_projector is not None:
+            retain_projector(lookup)
         return view
 
 
