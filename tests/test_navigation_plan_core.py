@@ -63,7 +63,10 @@ class NavigationPlanCore(TestCase):
                  else _AIR,None) for q in queries for p in q.owners}
         reverse=opening_reverse(opening.look)
         route=plan_dry_route(rows,start,target,bounds,excluded_heading=reverse)
-        with self.assertRaisesRegex(NoDryMotion,"no calibrated rise launch"):
+        # Finite coasting now finds a launch, but the whole first route still
+        # exceeds the caller's 76-frame budget.
+        self.assertEqual(len(compile_dry_motion(route,ready,opening.look,max_frames=160)),81)
+        with self.assertRaisesRegex(NoDryMotion,"input_budget"):
             compile_dry_motion(route,ready,opening.look,max_frames=76)
         route,frames=_compile_owned_point(rows,start,target,bounds,opening,goal,reverse,76)
         self.assertEqual((route.cells[-1],len(frames)),((2,70,6),68))

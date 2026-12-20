@@ -1,6 +1,7 @@
 """Compile a dry route into predicted inputs, without sending or claiming an effect."""
 
 from dataclasses import dataclass, replace
+from itertools import chain
 from math import cos, hypot, isfinite, radians, sin
 from struct import Struct
 
@@ -245,6 +246,40 @@ def _rise_approach(initial: _State, origin: XZ, runway: Cell, lip: Cell, heading
         if not options:
             break
         frontier=sorted(options,key=lambda option:option[0])[:4]
+    # A coasting-stop score does not preserve when the approach enters
+    # the launch window, or at what speed. After the incumbent search,
+    # try a bounded drive, optional weaker drive, then exact neutral coast.
+    def repeat(state, path, effort):
+        while len(path)<limit-1:
+            try:
+                following=_ground_step(state,heading,effort,origin,lane)
+            except NoDryMotion:
+                return
+            if following==state:
+                return
+            path=(*path,(following,effort))
+            yield following,path
+            state=following
+
+    def coast(state, path):
+        for state,path in chain(((state,path),),repeat(state,path,0.)):
+            distance,carry,ready=sample(state)
+            if ready:
+                return path
+            if distance<near or carry<slow:
+                break
+        return None
+
+    for effort in (.5,.75,1.):
+        for driven,path in repeat(initial,(),effort):
+            if (found:=coast(driven,path)) is not None:
+                return found
+            for taper in (.5,.75):
+                if taper>=effort:
+                    break
+                for tapered,prefix in repeat(driven,path,taper):
+                    if (found:=coast(tapered,prefix)) is not None:
+                        return found
     raise NoDryMotion("no calibrated rise launch")
 
 
