@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from endpilot._navigation_action import _compile_owned_point, _level_foot_target, _near_height_scope, _route_window
+from endpilot._navigation_action import _compile_owned_point, _level_point_target, _near_height_scope, _route_window
 from endpilot._navigation_motion import DryFrame, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
 from endpilot._navigation_plan import (
     DryRoute, NoDryRoute, _dry_route_candidates, _Search, plan_dry_region, plan_dry_route,
@@ -385,13 +385,16 @@ class NavigationPlanCore(TestCase):
         rows={p:(full if p[1]==82 else _AIR,None) for p in query.owners}
         source,terminal=(0,82,0),(1,82,2)
         dry=rows|{source:(top,None),terminal:(top,None)}
-        self.assertIsNone(_level_foot_target(rows,start,goal))
-        self.assertEqual(_level_foot_target(dry,start,goal),goal.position)
+        self.assertIsNone(_level_point_target(rows,start,goal))
+        self.assertEqual(_level_point_target(dry,start,goal),goal.position)
         route=plan_dry_region(dry,start,frozenset((goal.position,)),bounds)
         self.assertEqual(route.cells[-1],goal.position)
         self.assertTrue(all(y==83 for _,y,_ in route.cells))
-        self.assertIsNone(_level_foot_target(dry,start,FootGoal((1,82,2))))
-        self.assertIsNone(_level_foot_target(dry,start,XZGoal((1,2))))
+        self.assertIsNone(_level_point_target(dry,start,FootGoal((1,82,2))))
+        xz=XZGoal((1,2))
+        self.assertEqual(_level_point_target(dry,start,xz),goal.position)
+        self.assertIsNone(_level_point_target(rows|{terminal:(top,None)},start,xz))
         for disallowed in ((bottom,None),(top,wet),(_AIR,None)):
             with self.subTest(disallowed=disallowed):
-                self.assertIsNone(_level_foot_target(dry|{terminal:disallowed},start,goal))
+                self.assertIsNone(_level_point_target(dry|{terminal:disallowed},start,goal))
+                self.assertIsNone(_level_point_target(dry|{source:disallowed},start,xz))

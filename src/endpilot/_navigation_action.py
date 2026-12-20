@@ -141,18 +141,27 @@ def _near_height_scope(start, goal, query):
     return point, target, bounds, required, enlarged
 
 
-def _level_foot_target(rows, start, goal):
-    if type(goal) is not FootGoal or goal.position[1] != start[1]:
+def _level_point_target(rows, start, goal):
+    if type(goal) is FootGoal and goal.position[1] == start[1]:
+        target = goal.position
+    elif type(goal) is XZGoal:
+        x,z = goal.position
+        target = x,start[1],z
+    else:
         return None
-    roles = tuple(standing_box(cell,cell) for cell in (start,goal.position))
+    roles = tuple(standing_box(cell,cell) for cell in (start,target))
     fits = tuple(fit(role,rows) for role in roles)
+    # An XZ call can choose another height. Use the planar path only when
+    # the ordinary search cannot enter the original stance at all.
+    if type(goal) is XZGoal and fits[0] is not TerrainFit.UNKNOWN:
+        return None
     # Use the already-proven planar search only when a stance needs its
     # same-height support. Ordinary proved routes keep their existing search.
     if TerrainFit.UNKNOWN in fits and all(
             state is TerrainFit.CLEAR
             or state is TerrainFit.UNKNOWN and fit_level(role,rows) is TerrainFit.CLEAR
             for role,state in zip(roles,fits,strict=True)):
-        return goal.position
+        return target
     return None
 
 
@@ -301,7 +310,7 @@ class OwnedNavigation:
                     if not current():
                         return result("unknown", 0, reason="movement_state_unavailable")
                     rows.update(cut.take(current))
-                level_foot = None
+                level_target = None
                 if type(goal) is NearXZGoal:
                     base = {pos: row for pos, row in rows.items() if pos not in detour_owners} if detour_owners else rows
                     if near_height is not None and all(
@@ -327,9 +336,9 @@ class OwnedNavigation:
                     if detour_owners:
                         detour = cut.detour_rows(rows),detour_bounds
                         rows = {pos:row for pos,row in rows.items() if pos not in detour_owners}
-                    level_foot = _level_foot_target(rows,start,goal)
-                    if level_foot is not None:
-                        route = plan_dry_region(rows,start,frozenset((level_foot,)),bounds,excluded_heading=reverse)
+                    level_target = _level_point_target(rows,start,goal)
+                    if level_target is not None:
+                        route = plan_dry_region(rows,start,frozenset((level_target,)),bounds,excluded_heading=reverse)
                         frames = compile_dry_motion(route,opening.ready,opening.look,max_frames=ticks)
                     else:
                         route,frames=_compile_owned_point(rows,start,target,bounds,opening,goal,reverse,ticks,
@@ -349,7 +358,7 @@ class OwnedNavigation:
                     await self.packets.send(frame.packet(self.packets.protocol, tick), _navigation_wire=self.wire)
                     submitted += tick > _OPENING_NEUTRALS
                 terminal = frames[-1]
-                if (type(goal) is not NearXZGoal and level_foot is None
+                if (type(goal) is not NearXZGoal and level_target is None
                         and all(cell[1]==start[1] for cell in route.cells)
                         and self.wire.park(p.encode(terminal.packet(p, self.wire.next_tick-1)))):
                     self._retained = terminal, MappingProxyType(rows), cut, asyncio.get_running_loop().time()
