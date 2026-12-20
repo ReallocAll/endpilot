@@ -310,7 +310,7 @@ class OwnedNavigation:
                 await self.terrain.wait_announced(queries, opening)
                 # Preserve existing Foot, region, split-read and resume semantics.
                 sand_start = start if type(goal) is XZGoal and len(queries)==1 else None
-                project_detour = (sand_start is not None and target[0]!=start[0] and target[1]!=start[2])
+                project_detour = sand_start is not None
                 cut = self.terrain.begin(queries, opening, self.wire, sand_start=sand_start,
                                          detour_owners=detour_owners, project_detour=project_detour)
                 rows = {}
