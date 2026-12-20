@@ -380,7 +380,7 @@ def compile_dry_motion(route: DryRoute, ready: XYZ, look: tuple[float, float], *
 
 
 def compile_dry_resume(route: DryRoute, terminal: DryFrame, *, max_frames: int) -> tuple[DryFrame, ...]:
-    """Model one straight dry leg from a predicted pause, not confirmed rest."""
+    """Model a short dry continuation from a predicted pause, not confirmed rest."""
     if len(route.cells)<2 or type(max_frames) is not int or not 0<max_frames<=_MAX_PROGRAM_FRAMES:
         raise NoDryMotion("no continuation movement or frame budget")
     start,end=route.cells[0],route.cells[-1]
@@ -389,31 +389,39 @@ def compile_dry_resume(route: DryRoute, terminal: DryFrame, *, max_frames: int) 
             or not all(map(isfinite,terminal.position))
             or (int(x//1),int(z//1))!=start[::2] or abs(eye-1.62-start[1])>2**-14):
         raise NoDryMotion("continuation needs a nominal neutral stance in its source cell")
-    heading=_heading(*route.cells[:2])
-    step=heading[0],0,heading[1]
-    if (heading not in _YAW
-            or any(tuple(t-s for s,t in zip(a,b,strict=True))!=step
+    spans=route.spans
+    if (len(spans) not in (1,2)
+            or any(a[1]!=b[1] or abs(a[0]-b[0])+abs(a[2]-b[2])!=1
                    for a,b in zip(route.cells,route.cells[1:]))):
-        raise NoDryMotion("continuation needs one straight same-height leg")
-    if heading==opening_reverse(terminal.look)[::2]:
+        raise NoDryMotion("continuation needs one level leg or one right-angle turn")
+    headings=tuple(_heading(a,b) for a,b in spans)
+    if len(headings)==2 and sum(a*b for a,b in zip(*headings,strict=True)):
+        raise NoDryMotion("continuation turn needs a right angle")
+    if headings[0]==opening_reverse(terminal.look)[::2]:
         raise NoDryMotion("continuation turn outside the supported range")
 
     # Conditional horizontal hypothesis only; a quiet link does not prove it.
     error=.04
     inset=_BODY_HALF_WIDTH+.02+error
-    lane=(min(start[0],end[0])+inset,min(start[2],end[2])+inset,
-          max(start[0],end[0])+1-inset,max(start[2],end[2])+1-inset)
+    lanes=tuple((min(a[0],b[0])+inset,min(a[2],b[2])+inset,
+                 max(a[0],b[0])+1-inset,max(a[2],b[2])+1-inset)
+                for a,b in spans)
     origin=x,z
-    if not _inside(origin,lane):
+    if not _inside(origin,lanes[0]):
         raise NoDryMotion("continuation source envelope leaves the dry lane")
+    previous=origin
     frames=[]
     for frame in _flat_frames(route,origin):
         if len(frames)==max_frames:
             raise NoDryMotion("input_budget")
         xx,_,zz=frame.position
-        if not _inside((xx,zz),lane):
+        center=xx,zz
+        # Endpoints must share one convex lane; separate membership cannot
+        # prove the continuous sweep through the inside of a corner.
+        if not any(_inside(previous,lane) and _inside(center,lane) for lane in lanes):
             raise NoDryMotion("continuation envelope leaves the dry lane")
         frames.append(replace(frame,position=(xx,eye,zz)))
+        previous=center
     xx,_,zz=frames[-1].position
     if hypot(abs(xx-end[0]-.5)+error,abs(zz-end[2]-.5)+error)>_GOAL_RADIUS:
         raise NoDryMotion("continuation terminal envelope exceeds the goal")

@@ -310,6 +310,23 @@ class NavigationPlanCore(TestCase):
             moving=DryFrame(neutral.look,position,(0.,0.,.01),0.)
             compile_dry_resume(route,moving,max_frames=20)
 
+    def test_resume_one_elbow_keeps_the_existing_straight_prefix(self):
+        spine=tuple((17,102,z) for z in range(49,45,-1))
+        terminal=DryFrame((0.,-90.),(17.504837036132812,103.62000274658203,49.496795654296875),
+                          (0.,0.,0.),0.)
+        straight=compile_dry_resume(DryRoute(spine),terminal,max_frames=27)
+        route=DryRoute(spine+((16,102,46),))
+        result=compile_dry_resume(route,terminal,max_frames=27)
+        self.assertEqual(result[:16],straight[:16])
+        self.assertEqual((len(result),result[16].look,len(route.spans)),(27,(0.,90.),2))
+        self.assertEqual((result[-1].delta,result[-1].effort),((0.,0.,0.),0.))
+        self.assertTrue(all(f.position[1]==terminal.position[1] and not f.jump_edge for f in result))
+        for cells in (spine+((16,101,46),), spine+((16,102,46),(16,102,45)),
+                      spine+((17,102,47),)):
+            with self.subTest(cells=cells),self.assertRaises(NoDryMotion):
+                compile_dry_resume(DryRoute(cells),terminal,max_frames=40)
+
+
     def test_one_near_search_can_stop_inside_a_disk_with_a_blocked_center(self):
         opening=SimpleNamespace(ready=(.5,84.62001037597656,.5))
         goal=NearXZGoal((-1,2),1.25)

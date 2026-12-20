@@ -357,10 +357,11 @@ class OwnedNavigation:
                     _, target, bounds, queries = _goal_window(start, goal)
                 except ValueError as error:
                     raise NoDryRoute("unsupported_resume_scope") from error
-                if target[0]!=start[0] and target[1]!=start[2]:
-                    raise NoDryRoute("unsupported_resume_scope")
+                off_axis=target[0]!=start[0] and target[1]!=start[2]
                 needed=frozenset(pos for query in queries for pos in query.owners)
                 missing=needed-rows.keys()
+                if off_axis and (type(goal) is not FootGoal or missing or not needed<=cut.owners):
+                    raise NoDryRoute("unsupported_resume_scope")
                 if missing:
                     try:
                         # A missing projection in a previously read section is
@@ -369,8 +370,10 @@ class OwnedNavigation:
                         rows=rows|await cut.add_cold(fresh, self.session._navigation_opening)
                     except ValueError as error:
                         raise NoDryRoute(cut.reason or "unsupported_resume_scope") from error
-                route = plan_dry_route(rows, start, target, bounds, goal_y=start[1], flat_only=True)
-                if len(route.spans) != 1:
+                reverse=opening_reverse(terminal.look) if off_axis else None
+                route = plan_dry_route(rows, start, target, bounds, goal_y=start[1], flat_only=True,
+                                       excluded_heading=reverse)
+                if len(route.spans) != (2 if off_axis else 1):
                     raise NoDryRoute("unsupported_resume_scope")
                 frames = compile_dry_resume(route, terminal, max_frames=ticks)
                 final_tick = start_tick + len(frames) - 1
