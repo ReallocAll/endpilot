@@ -152,6 +152,26 @@ class NavigationPlanCore(TestCase):
                 self.assertLessEqual(hypot(frames[-1].position[0]-2.5,frames[-1].position[2]-z-.5),.12)
                 self.assertEqual((frames[-1].effort,frames[-1].delta),(0.,(0.,0.,0.)))
 
+    def test_lower_goal_allows_only_proved_dry_ground_cover(self):
+        opening=SimpleNamespace(ready=(.5,71.62001037597656,.5),look=(0.,0.))
+        goal=XZGoal((0,3))
+        start,target,bounds,queries=_route_window(opening,goal)
+        end=(0,69,3)
+        floors={(0,69,0)}|{(0,68,z) for z in range(1,4)}
+        rows={p:(3727763636 if p in floors else _AIR,None)
+              for q in queries for p in q.owners}
+        reverse=opening_reverse(opening.look)
+        def pick(at):
+            return _compile_owned_point(at,start,target,bounds,opening,goal,reverse,76)
+        route,frames=pick(rows)
+        self.assertEqual(route.cells[-1],end)
+        grass=2827903781
+        for secondary in (None,_AIR):
+            self.assertEqual(pick(rows|{end:(grass,secondary)}),(route,frames))
+        for unproved in ((grass,1211861802),(4175527249,None)):
+            with self.subTest(row=unproved),self.assertRaises(NoDryRoute):
+                pick(rows|{end:unproved})
+
     def test_unknown_support_is_not_used_to_drop(self):
         start=(0,85,0)
         rows={p:(3727763636 if p[1]==84 else _AIR,None)

@@ -180,7 +180,7 @@ class _Search:
 def _one_xz_targets(rows, start, goal, goal_y, *, flat_only):
     x,z=goal
     _,y,_=start
-    air=_dry_states().air
+    dry=_dry_states()
     if not flat_only and goal_y in (y-2,y+2) and -63<=goal_y<=317:
         return frozenset(((x,goal_y,z),))
     wanted=set()
@@ -188,7 +188,10 @@ def _one_xz_targets(rows, start, goal, goal_y, *, flat_only):
         wanted.add((x,y,z))
     if not flat_only:
         below=(x,y-1,z)
-        if y>-63 and goal_y in (None,y-1) and rows.get(below) in ((air,None),(air,air)):
+        row=rows.get(below)
+        if (y>-63 and goal_y in (None,y-1)
+                and type(row) is tuple and len(row)==2 and type(row[0]) is int
+                and row[0] in dry.empty_body and row[1] in (None,dry.air)):
             wanted.add(below)
         if y<317 and goal_y in (None,y+1):
             wanted.add((x,y+1,z))
@@ -212,8 +215,8 @@ def _dry_route_candidates(rows: Rows, start: Cell, goal: HorizontalGoal, bounds:
         raise NoDryRoute("outside_terrain_window")
     ends=frozenset(p for p in candidates if search.admit(standing_box(p,p)))
     if not ends:
-        # A non-air lower foot cell is not eligible for the downward action.
-        # It is only proved blocked if its already watched stance fails fit.
+        # A lower foot cell outside the proved dry ground-cover set is not
+        # eligible. Its already watched stance may still prove it blocked.
         lower=(goal[0],start[1]-1,goal[1])
         if not flat_only and start[1]>-63 and goal_y in (None,lower[1]) and lower not in candidates:
             lower_fit=fit(standing_box(lower,lower),rows,sand_floors=sand_floors)
