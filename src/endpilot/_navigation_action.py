@@ -207,6 +207,9 @@ class OwnedNavigation:
         self.packets = session.packets
         self.terrain = session._navigation_live_terrain
         self.wire = self.packets._claim_navigation_wire()
+        opening = session._navigation_opening
+        if opening is not None:
+            self.terrain._bind(opening)
         self.packets.subscribe_raw(self._observe_play)
         self.packets.subscribe_reader_end(lambda _: self.terrain.close())
         self._retained = None

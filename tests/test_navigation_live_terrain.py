@@ -283,12 +283,12 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
                                 _ordinary_ground_controls=lambda: True)
         bot = Bot("SubmissionProof", protocol=2225)
         bot._movement = bot._blocks = object()
-        bot._owned_navigation = OwnedNavigation(session, state, lambda: b.GameType.SURVIVAL)
         for packet in (
             b.NetworkChunkPublisherUpdatePacket(position=b.BlockPos(x=5, y=70, z=6), radius=32),
             b.LevelChunkPacket(pos=b.ChunkPos(x=0, z=0), client_request_sub_chunk_limit=9),
         ):
             terrain.observe_join(p.encode(packet))
+        bot._owned_navigation = OwnedNavigation(session, state, lambda: b.GameType.SURVIVAL)
         packets.start_receiving()
         # One runtime palette bit per block; the only solid layer is Y69.
         slab = bytes((9, 1, 4, 3)) + bytes.fromhex("20002000") * 128
@@ -375,6 +375,37 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
 
         link.send = send
         return bot, auth, timeout
+
+    async def test_foreign_play_motion_before_first_action_does_not_invalidate_opening(self):
+        for own_or_unknown in (None, 7, 0):
+            with self.subTest(own_or_unknown=own_or_unknown):
+                requests = []
+                bot, auth, _ = await self._connected_bot(requests=requests)
+                packets = bot._owned_navigation.packets
+                p, b = packets.protocol, packets.protocol.binding
+                actors = list(range(100, 133))
+                if own_or_unknown is not None:
+                    actors.append(own_or_unknown)
+                motion = [p.encode(b.MoveActorDeltaPacket(move_data=b.MoveActorDeltaData(
+                    runtime_id=actor, new_position_x=2.5))) for actor in actors]
+                marker = p.encode(b.SetTimePacket(time=41))
+                dispatched = asyncio.Event()
+                stop = packets.subscribe_raw(lambda raw: dispatched.set() if raw == marker else None)
+                try:
+                    packets.transport.incoming.put_nowait(write_batch([*motion, marker]))
+                    await asyncio.wait_for(dispatched.wait(), 1.)
+                finally:
+                    stop()
+                with patch("endpilot._navigation_action.TICK_PERIOD_NS", 0):
+                    result = await bot.navigate(FootGoal((6,70,8)), ticks=80, timeout=1.)
+                if own_or_unknown is None:
+                    self.assertEqual(result.reason, "effect_unobserved")
+                    self.assertEqual(result.submission, NavigationSubmission(4,"complete"))
+                    self.assertEqual((len(requests), len(auth)), (1,27))
+                else:
+                    self.assertEqual(result.reason, "navigation_pose_changed")
+                    self.assertEqual(result.submission, NavigationSubmission(0,"not_started"))
+                    self.assertEqual((requests, auth), ([], []))
 
     async def test_receipt_distinguishes_absence_veto_uncertain_and_complete(self):
         for fault, expected, opening, entered in (
