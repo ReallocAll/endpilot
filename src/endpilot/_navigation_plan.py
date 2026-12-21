@@ -3,6 +3,7 @@
 from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass
+from enum import Enum, auto
 from heapq import heappop, heappush
 from itertools import count
 
@@ -194,19 +195,46 @@ def _one_xz_targets(rows, start, goal, goal_y, *, flat_only):
     return frozenset(wanted)
 
 
+class PointSupport(Enum):
+    ORDINARY = auto()
+    SAME_PLANE_TOP_SLAB = auto()
+
+
+def point_support(rows: Rows, start: Cell, goal: HorizontalGoal, goal_y: int | None) -> PointSupport:
+    # Preserve the published point modes: XZ may select another height
+    # when its start is already proved; Foot can request this plane exactly.
+    if goal_y not in (None,start[1]):
+        return PointSupport.ORDINARY
+    cells=start,(goal[0],start[1],goal[1])
+    fits=tuple(fit_standing(c,c,rows,feet_y=start[1]) for c in cells)
+    if (goal_y is None and fits[0] is not TerrainFit.UNKNOWN) or TerrainFit.UNKNOWN not in fits:
+        return PointSupport.ORDINARY
+    if all(state is TerrainFit.CLEAR or state is TerrainFit.UNKNOWN and
+            fit_standing(c,c,rows,feet_y=start[1],admit_top_slab=True) is TerrainFit.CLEAR
+           for c,state in zip(cells,fits,strict=True)):
+        return PointSupport.SAME_PLANE_TOP_SLAB
+    return PointSupport.ORDINARY
+
+
 def _dry_route_candidates(rows: Rows, start: Cell, goal: HorizontalGoal, bounds: GroundBounds, *,
                    max_work: int=2048, excluded_heading: Cell | None=None,
                    goal_y: int | None=None, flat_only: bool=False, sand_floors=None,
                    detour: tuple[Rows, GroundBounds] | None=None,
-                   allow_flat_reverse: bool=False, projected=None) -> Iterator[DryRoute]:
+                   allow_flat_reverse: bool=False, projected=None,
+                   support: PointSupport=PointSupport.ORDINARY) -> Iterator[DryRoute]:
     """Bounded traversal over full dry stances, with exact endpoint semantics."""
+    slab_plane=support is PointSupport.SAME_PLANE_TOP_SLAB
+    if slab_plane:
+        flat_only=True
+        allow_flat_reverse=False
+        detour=projected=sand_floors=None
     if type(max_work) is not int or not 1<=max_work<=2048:
         raise ValueError("invalid dry route work limit")
     try:
         candidates=_one_xz_targets(rows,start,goal,goal_y,flat_only=flat_only)
     except ValueError as error:
         raise NoDryRoute("stock_navigation_geometry_unavailable") from error
-    search=_Search(rows,bounds,max_work,sand_floors=sand_floors)
+    search=_Search(rows,bounds,max_work,admit_top_slab=slab_plane,sand_floors=sand_floors)
     if not search.inside(start) or not search.inside((goal[0],start[1],goal[1])):
         raise NoDryRoute("outside_terrain_window")
     ends=frozenset(p for p in candidates if search.stand(p,p))

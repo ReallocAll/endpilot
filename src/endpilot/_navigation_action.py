@@ -9,7 +9,9 @@ from types import MappingProxyType
 from ._navigation_motion import (
     _GOAL_RADIUS, _OPENING_NEUTRALS, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse,
 )
-from ._navigation_plan import NoDryRoute, _dry_route_candidates, plan_dry_region, plan_dry_route
+from ._navigation_plan import (
+    NoDryRoute, PointSupport, _dry_route_candidates, plan_dry_region, plan_dry_route, point_support,
+)
 from ._navigation_sections import SectionQuery
 from ._navigation_terrain import TerrainFit, fit, fit_standing, signed_section, standing_box
 from .client_clock import TICK_PERIOD_NS
@@ -152,43 +154,21 @@ def _near_height_scope(start, goal, query):
     return point, bounds, required, region, enlarged
 
 
-def _level_point_target(rows, start, goal):
-    if type(goal) is FootGoal and goal.position[1] == start[1]:
-        target = goal.position
-    elif type(goal) is XZGoal:
-        x,z = goal.position
-        target = x,start[1],z
-    else:
-        return None
-    cells = start,target
-    fits = tuple(fit_standing(cell,cell,rows,feet_y=start[1]) for cell in cells)
-    # An XZ call can choose another height. Use the planar path only when
-    # the ordinary search cannot enter the original stance at all.
-    if type(goal) is XZGoal and fits[0] is not TerrainFit.UNKNOWN:
-        return None
-    # Use the already-proven planar search only when a stance needs its
-    # same-height support. Ordinary proved routes keep their existing search.
-    if TerrainFit.UNKNOWN in fits and all(
-            state is TerrainFit.CLEAR
-            or state is TerrainFit.UNKNOWN and fit_standing(
-                cell,cell,rows,feet_y=start[1],admit_top_slab=True) is TerrainFit.CLEAR
-            for cell,state in zip(cells,fits,strict=True)):
-        return target
-    return None
-
-
 def _compile_owned_point(rows, start, target, bounds, opening, goal, reverse, ticks, *,
-                         sand_floors=None, detour=None, projected=None):
+                         sand_floors=None, detour=None, projected=None,
+                         support: PointSupport=PointSupport.ORDINARY):
     goal_y=goal.position[1] if type(goal) is FootGoal else None
+    ordinary=support is PointSupport.ORDINARY
     routes=_dry_route_candidates(rows,start,target,bounds,excluded_heading=reverse,goal_y=goal_y,
-                                 sand_floors=sand_floors,detour=detour,allow_flat_reverse=True,projected=projected)
+                                 sand_floors=sand_floors,detour=detour,allow_flat_reverse=ordinary,
+                                 projected=projected,support=support)
     refusal=None
-    for route in islice(routes,2):
+    for route in islice(routes,2 if ordinary else 1):
         if type(goal) is FootGoal and route.cells[-1]!=goal.position:
             raise NoDryRoute("exact_goal_unproved")
         try:
             return route,compile_dry_motion(route,opening.ready,opening.look,max_frames=ticks,
-                                            allow_flat_reverse=True)
+                                            allow_flat_reverse=ordinary)
         except NoDryMotion as error:
             if refusal is None:
                 refusal=str(error)
@@ -326,7 +306,7 @@ class OwnedNavigation:
                     if not current():
                         return result("unknown", 0, reason="movement_state_unavailable")
                     rows.update(cut.take(current))
-                level_target = None
+                support = PointSupport.ORDINARY
                 if type(goal) is NearXZGoal:
                     base = {pos: row for pos, row in rows.items() if pos not in detour_owners} if detour_owners else rows
                     if near_height is not None and all(
@@ -366,18 +346,15 @@ class OwnedNavigation:
                     if detour_owners:
                         detour = cut.detour_rows(rows),detour_bounds
                         rows = {pos:row for pos,row in rows.items() if pos not in detour_owners}
-                    level_target = _level_point_target(rows,start,goal)
-                    if level_target is not None:
-                        route = plan_dry_region(rows,start,frozenset((level_target,)),bounds,excluded_heading=reverse)
-                        frames = compile_dry_motion(route,opening.ready,opening.look,max_frames=ticks)
-                    else:
-                        projected=cut.projected_detour(rows) if project_detour else None
-                        route,frames=_compile_owned_point(rows,start,target,bounds,opening,goal,reverse,ticks,
-                                                           sand_floors=cut.sand_floors,detour=detour,
-                                                           projected=projected)
-                        if projected is not None and projected[0].extra:
-                            cut.promote_projection(projected[0])
-                            rows=dict(projected[0])
+                    support=point_support(rows,start,target,goal.position[1] if type(goal) is FootGoal else None)
+                    projected=(cut.projected_detour(rows)
+                               if project_detour and support is PointSupport.ORDINARY else None)
+                    route,frames=_compile_owned_point(rows,start,target,bounds,opening,goal,reverse,ticks,
+                                                       sand_floors=cut.sand_floors,detour=detour,
+                                                       projected=projected,support=support)
+                    if projected is not None and projected[0].extra:
+                        cut.promote_projection(projected[0])
+                        rows=dict(projected[0])
                     if detour is not None:
                         xmin,zmin,xmax,zmax = bounds
                         if any(not (xmin<=x<=xmax and zmin<=z<=zmax) for x,_,z in route.cells):
@@ -394,7 +371,7 @@ class OwnedNavigation:
                     await self.packets.send(frame.packet(self.packets.protocol, tick), _navigation_wire=self.wire)
                     submitted += tick > _OPENING_NEUTRALS
                 terminal = frames[-1]
-                if (type(goal) is not NearXZGoal and level_target is None
+                if (type(goal) is not NearXZGoal and support is PointSupport.ORDINARY
                         and all(cell[1]==start[1] for cell in route.cells)
                         and self.wire.park(p.encode(terminal.packet(p, self.wire.next_tick-1)))):
                     self._retained = terminal, MappingProxyType(rows), cut, asyncio.get_running_loop().time()

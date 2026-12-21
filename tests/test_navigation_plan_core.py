@@ -4,10 +4,10 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from endpilot._navigation_action import _compile_owned_point, _level_point_target, _near_height_scope, _route_window
+from endpilot._navigation_action import _compile_owned_point, _near_height_scope, _route_window
 from endpilot._navigation_motion import DryFrame, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
 from endpilot._navigation_plan import (
-    DryRoute, NoDryRoute, _dry_route_candidates, _Search, plan_dry_region, plan_dry_route,
+    DryRoute, NoDryRoute, PointSupport, _dry_route_candidates, _Search, plan_dry_region, plan_dry_route, point_support,
 )
 from endpilot._navigation_terrain import TerrainFit, drop_phases, fit, rise_envelope, standing_box
 from endpilot.navigation import FootGoal, NearXZGoal, XZGoal
@@ -419,23 +419,30 @@ class NavigationPlanCore(TestCase):
 
 
     def test_exact_level_foot_uses_planar_route_only_for_a_proved_endpoint(self):
-        opening=SimpleNamespace(ready=(.5,84.62001037597656,.5))
+        opening=SimpleNamespace(ready=(.5,84.62001037597656,.5),look=(0.,0.))
         goal=FootGoal((1,83,2))
         start,_,bounds,(query,)=_route_window(opening,goal)
         full,top,bottom,wet=3727763636,2459293329,4063546444,1211861802
         rows={p:(full if p[1]==82 else _AIR,None) for p in query.owners}
         source,terminal=(0,82,0),(1,82,2)
         dry=rows|{source:(top,None),terminal:(top,None)}
-        self.assertIsNone(_level_point_target(rows,start,goal))
-        self.assertEqual(_level_point_target(dry,start,goal),goal.position)
-        route=plan_dry_region(dry,start,frozenset((goal.position,)),bounds)
-        self.assertEqual(route.cells[-1],goal.position)
-        self.assertTrue(all(y==83 for _,y,_ in route.cells))
-        self.assertIsNone(_level_point_target(dry,start,FootGoal((1,82,2))))
-        xz=XZGoal((1,2))
-        self.assertEqual(_level_point_target(dry,start,xz),goal.position)
-        self.assertIsNone(_level_point_target(rows|{terminal:(top,None)},start,xz))
+        ordinary,slab=PointSupport.ORDINARY,PointSupport.SAME_PLANE_TOP_SLAB
+        reverse=opening_reverse(opening.look)
+        self.assertIs(point_support(rows,start,(1,2),83),ordinary)
+        self.assertIs(point_support(dry,start,(1,2),83),slab)
+        self.assertIs(point_support(dry,start,(1,2),82),ordinary)
+        self.assertIs(point_support(dry,start,(1,2),None),slab)
+        self.assertIs(point_support(rows|{terminal:(top,None)},start,(1,2),None),ordinary)
+        expected=plan_dry_region(dry,start,frozenset((goal.position,)),bounds,excluded_heading=reverse)
+        for selected in (goal,XZGoal((1,2))):
+            route,frames=_compile_owned_point(dry,start,(1,2),bounds,opening,selected,reverse,40,support=slab)
+            self.assertEqual(route,expected)
+            self.assertEqual(frames,compile_dry_motion(expected,opening.ready,opening.look,max_frames=40))
+        reverse_only=opening_reverse((0.,180.))
+        reverse_goal=XZGoal((0,2))
+        with self.assertRaisesRegex(NoDryRoute,"ordinary_plan_unavailable"):
+            _compile_owned_point(dry,start,(0,2),(0,0,0,2),opening,reverse_goal,reverse_only,40,support=slab)
         for disallowed in ((bottom,None),(top,wet),(_AIR,None)):
             with self.subTest(disallowed=disallowed):
-                self.assertIsNone(_level_point_target(dry|{terminal:disallowed},start,goal))
-                self.assertIsNone(_level_point_target(dry|{source:disallowed},start,xz))
+                self.assertIs(point_support(dry|{terminal:disallowed},start,(1,2),83),ordinary)
+                self.assertIs(point_support(dry|{source:disallowed},start,(1,2),None),ordinary)
