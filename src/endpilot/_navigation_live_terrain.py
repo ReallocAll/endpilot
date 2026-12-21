@@ -113,10 +113,14 @@ class TerrainCut:
         return (_ProjectedOwners(self,rows,min(ys),max(ys)),
                 (min(xs)*16,min(zs)*16,max(xs)*16+15,max(zs)*16+15))
 
-    def promote_projection(self, rows):
-        if not self.current() or not self._project or rows.extra & self._projection_dirty:
+    def promote_projection(self, rows, *, selected=None):
+        extra=rows.extra if selected is None else selected-self.owners
+        if (not self.current() or not self._project or rows.cut is not self
+                or not extra<=rows.extra or extra & self._projection_dirty
+                or selected is not None and not selected<=rows.keys()):
             raise ValueError("projected_terrain_unavailable")
-        self.owners |= rows.extra
+        self.owners |= extra
+        return {pos:row for pos,row in rows.items() if pos in self.owners}
 
     def release_projection(self):
         self._project=False

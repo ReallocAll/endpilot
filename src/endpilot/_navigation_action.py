@@ -13,7 +13,9 @@ from ._navigation_plan import (
     NoDryRoute, PointSupport, _dry_route_candidates, plan_dry_region, plan_dry_route, point_support,
 )
 from ._navigation_sections import SectionQuery
-from ._navigation_terrain import TerrainFit, fit, fit_standing, signed_section, standing_box
+from ._navigation_terrain import (
+    TerrainFit, fit, fit_standing, projected_standing_owners, signed_section, standing_box,
+)
 from .client_clock import TICK_PERIOD_NS
 from .compression import _NavigationWireError
 from .navigation import FootGoal, NearXZGoal, NavigationResult, NavigationSubmission, XZGoal
@@ -353,8 +355,12 @@ class OwnedNavigation:
                                                        sand_floors=cut.sand_floors,detour=detour,
                                                        projected=projected,support=support)
                     if projected is not None and projected[0].extra:
-                        cut.promote_projection(projected[0])
-                        rows=dict(projected[0])
+                        selected=None
+                        if all(cell[1]==start[1] for cell in route.cells):
+                            selected=projected_standing_owners(route.cells,projected[0])
+                            if selected is None:
+                                raise NoDryRoute("projected_route_geometry_unproven")
+                        rows=cut.promote_projection(projected[0],selected=selected)
                     if detour is not None:
                         xmin,zmin,xmax,zmax = bounds
                         if any(not (xmin<=x<=xmax and zmin<=z<=zmax) for x,_,z in route.cells):

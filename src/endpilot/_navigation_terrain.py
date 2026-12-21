@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import cache
-from itertools import product
+from itertools import pairwise, product
 from typing import Mapping
 
 from .block_data import _is_falling_block, _lookup_state_ids, vanilla_block_state
@@ -201,6 +201,21 @@ def fit_standing(start: Cell, end: Cell, rows: Rows, *, feet_y: float,
         return TerrainFit.UNKNOWN
     return _fit(standing_box(start,end),rows,dry_body=None,sand_floors=sand_floors,
                 feet_y=feet_y,admit_top_slab=admit_top_slab)
+
+
+def projected_standing_owners(cells: tuple[Cell, ...], rows: Rows) -> frozenset[Cell] | None:
+    """Re-prove the actual cardinal sweep, not the frontier that chose it."""
+    if len(cells)<2:
+        return None
+    feet=cells[0][1]
+    needed=set()
+    for a,b in pairwise(cells):
+        if (abs(a[0]-b[0])+abs(a[2]-b[2])!=1
+                or fit_standing(a,b,rows,feet_y=feet) is not TerrainFit.CLEAR):
+            return None
+        # Each edge includes both endpoint footprints and the adjacent halo.
+        needed.update(standing_box(a,b).owners)
+    return frozenset(needed)
 
 
 def _fit(roles, rows, *, dry_body, feet_y=None, admit_top_slab=False, sand_floors=None):

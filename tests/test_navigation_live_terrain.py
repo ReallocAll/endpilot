@@ -134,6 +134,37 @@ class LiveTerrainTest(IsolatedAsyncioTestCase):
         await self.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=-1,y=64,z=19)))
         self.assertFalse(cut.current())
 
+    async def test_projection_keeps_only_chosen_owners_and_rejects_chosen_edit(self):
+        for changed in (False,True):
+            with self.subTest(chosen_edit=changed):
+                await self.asyncSetUp()
+                for packet in (self.publisher,self.column):
+                    self.source.observe_join(self.p.encode(packet))
+                self.packets.start_receiving()
+                self.wire.begin((self.p.encode(self.request),),lambda:True)
+                cut=self.source.begin((self.query,),self.opening,self.wire,project_detour=True)
+                await self.packets.send(self.request,_navigation_wire=self.wire)
+                await self.emit(self.reply)
+                projected,_=cut.projected_detour(cut.take(cut.current))
+                selected,discarded=(-1,64,18),(-1,64,19)
+                self.assertIsNotNone(projected.get(selected))
+                self.assertIsNotNone(projected.get(discarded))
+                dirty=selected if changed else discarded
+                await self.emit(self.b.UpdateBlockPacket(pos=self.b.BlockPos(x=dirty[0],y=dirty[1],z=dirty[2])))
+                if changed:
+                    with self.assertRaisesRegex(ValueError,"projected_terrain_unavailable"):
+                        cut.promote_projection(projected,selected=frozenset({selected}))
+                    self.assertEqual(cut.owners,self.query.owners)
+                    continue
+                retained=cut.promote_projection(projected,selected=frozenset({selected}))
+                cut.release_projection()
+                self.assertEqual(retained.keys(),self.query.owners|{selected})
+                self.assertNotIn(discarded,retained)
+                await self.emit(self.b.UpdateBlockPacket(pos=self.b.BlockPos(x=-1,y=64,z=19)))
+                self.assertTrue(cut.current())
+                await self.emit(self.b.UpdateBlockPacket(pos=self.b.BlockPos(x=-1,y=64,z=18)))
+                self.assertFalse(cut.current())
+
     async def test_own_post_join_pose_cannot_be_rebound_to_a_later_action(self):
         for packet in (self.publisher, self.column):
             self.source.observe_join(self.p.encode(packet))
