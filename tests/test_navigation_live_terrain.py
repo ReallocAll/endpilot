@@ -493,6 +493,68 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
                             self.assertTrue(auth[4].input_data)
         self.assertIsNone(NavigationResult("reached",0).submission)
 
+    async def test_final_successful_write_preserves_original_reader_invalidation(self):
+        for goal, terminal_tick, rise, resume in (
+            (XZGoal((6,8)), 27, False, False),
+            (FootGoal((6,70,8)), 27, False, False),
+            (NearXZGoal((6,8),.3), 27, False, False),
+            (XZGoal((5,9)), 39, True, False),
+            (FootGoal((6,70,7)), 38, False, True),
+        ):
+            baseline = None
+            for fault, reason in ((None, "effect_unobserved"),
+                                  ("correction", "navigation_prediction_corrected"),
+                                  ("terrain", "terrain_cell_changed"),
+                                  ("life", "navigation_life_changed"),
+                                  ("reader", "play_reader_unavailable")):
+                with self.subTest(goal=goal, fault=fault, rise=rise, resume=resume):
+                    bot, auth, _ = await self._connected_bot(rise=rise)
+                    packets = bot._owned_navigation.packets
+                    link, p = packets.transport, packets.protocol
+                    b = p.binding
+                    original_send = link.send
+                    tape = []
+
+                    async def send(payload):
+                        tape.append(payload)
+                        await original_send(payload)
+                        (raw,) = read_batch(payload)
+                        if not fault or raw.packet_id != 144 or p.decode(raw).client_tick != terminal_tick:
+                            return
+                        if fault == "reader":
+                            reader = packets._reader_task
+                            reader.cancel()
+                            await asyncio.gather(reader, return_exceptions=True)
+                            return
+                        update = p.encode({
+                            "correction": b.CorrectPlayerMovePredictionPacket(),
+                            "terrain": b.UpdateBlockPacket(pos=b.BlockPos(x=5,y=69,z=6)),
+                            "life": b.DeathInfoPacket(),
+                        }[fault])
+                        applied = asyncio.Event()
+                        unsubscribe = packets.subscribe_raw(lambda raw: applied.set() if raw == update else None)
+                        try:
+                            link.incoming.put_nowait(write_batch([update]))
+                            await asyncio.wait_for(applied.wait(), 1.)
+                        finally:
+                            unsubscribe()
+
+                    link.send = send
+                    with patch("endpilot._navigation_action.TICK_PERIOD_NS", 0):
+                        if resume:
+                            first = await bot.navigate(FootGoal((6,70,8)), ticks=80, timeout=1.)
+                            self.assertEqual(first.reason, "effect_unobserved")
+                        result = await bot.navigate(goal, ticks=80, timeout=1.)
+                    self.assertEqual(auth[-1].client_tick, terminal_tick)
+                    self.assertEqual((result.status, result.reason, result.stand_position),
+                                     ("unknown", reason, None))
+                    self.assertEqual(result.submission, NavigationSubmission(0 if resume else 4, "complete"))
+                    if fault:
+                        self.assertEqual(tape, baseline)
+                        self.assertIsNone(bot._owned_navigation._retained)
+                    else:
+                        baseline = tape
+
     async def test_same_section_detour_watches_its_fringe_only_when_used(self):
         p = Protocol(2225)
         goal = FootGoal((1,70,11))

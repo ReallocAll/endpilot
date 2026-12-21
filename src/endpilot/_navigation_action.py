@@ -218,6 +218,16 @@ class OwnedNavigation:
                 return "movement_state_unavailable"
         return error.code
 
+    def _completion_reason(self, cut) -> str:
+        # The last lower-link await can dispatch an invalidation while its
+        # receipt remains complete. Neither outcome confirms a server effect.
+        if cut.reason == "play_reader_ended":
+            return "play_reader_unavailable"
+        if cut.reason is not None:
+            return cut.reason
+        self.wire._require_owner()
+        return "effect_unobserved"
+
     @staticmethod
     def _validate_budget(ticks, timeout):
         if type(ticks) is not int or not 4 < ticks <= 160:
@@ -377,11 +387,13 @@ class OwnedNavigation:
                     await self.packets.send(frame.packet(self.packets.protocol, tick), _navigation_wire=self.wire)
                     submitted += tick > _OPENING_NEUTRALS
                 terminal = frames[-1]
-                if (type(goal) is not NearXZGoal and support is PointSupport.ORDINARY
+                reason = self._completion_reason(cut)
+                if (reason == "effect_unobserved" and type(goal) is not NearXZGoal
+                        and support is PointSupport.ORDINARY
                         and all(cell[1]==start[1] for cell in route.cells)
                         and self.wire.park(p.encode(terminal.packet(p, self.wire.next_tick-1)))):
                     self._retained = terminal, MappingProxyType(rows), cut, asyncio.get_running_loop().time()
-                return result("unknown", submitted, reason="effect_unobserved")
+                return result("unknown", submitted, reason=reason)
         except TimeoutError:
             return result("unknown", submitted, reason="navigation_timeout")
         except (NoDryRoute, NoDryMotion) as error:
@@ -456,7 +468,7 @@ class OwnedNavigation:
                         raise TimeoutError
                     await self.packets.send(frame.packet(p, tick), _navigation_wire=self.wire)
                     submitted += 1
-                return result("unknown", submitted, reason="effect_unobserved")
+                return result("unknown", submitted, reason=self._completion_reason(cut))
         except TimeoutError:
             return result("unknown", submitted, reason="navigation_timeout")
         except (NoDryRoute, NoDryMotion) as error:
