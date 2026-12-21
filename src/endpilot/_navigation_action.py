@@ -11,7 +11,7 @@ from ._navigation_motion import (
 )
 from ._navigation_plan import NoDryRoute, _dry_route_candidates, plan_dry_region, plan_dry_route
 from ._navigation_sections import SectionQuery
-from ._navigation_terrain import TerrainFit, fit, fit_level, signed_section, standing_box
+from ._navigation_terrain import TerrainFit, fit, fit_standing, signed_section, standing_box
 from .client_clock import TICK_PERIOD_NS
 from .compression import _NavigationWireError
 from .navigation import FootGoal, NearXZGoal, NavigationResult, NavigationSubmission, XZGoal
@@ -160,8 +160,8 @@ def _level_point_target(rows, start, goal):
         target = x,start[1],z
     else:
         return None
-    roles = tuple(standing_box(cell,cell) for cell in (start,target))
-    fits = tuple(fit(role,rows) for role in roles)
+    cells = start,target
+    fits = tuple(fit_standing(cell,cell,rows,feet_y=start[1]) for cell in cells)
     # An XZ call can choose another height. Use the planar path only when
     # the ordinary search cannot enter the original stance at all.
     if type(goal) is XZGoal and fits[0] is not TerrainFit.UNKNOWN:
@@ -170,8 +170,9 @@ def _level_point_target(rows, start, goal):
     # same-height support. Ordinary proved routes keep their existing search.
     if TerrainFit.UNKNOWN in fits and all(
             state is TerrainFit.CLEAR
-            or state is TerrainFit.UNKNOWN and fit_level(role,rows) is TerrainFit.CLEAR
-            for role,state in zip(roles,fits,strict=True)):
+            or state is TerrainFit.UNKNOWN and fit_standing(
+                cell,cell,rows,feet_y=start[1],admit_top_slab=True) is TerrainFit.CLEAR
+            for cell,state in zip(cells,fits,strict=True)):
         return target
     return None
 
@@ -326,7 +327,7 @@ class OwnedNavigation:
                 if type(goal) is NearXZGoal:
                     base = {pos: row for pos, row in rows.items() if pos not in detour_owners} if detour_owners else rows
                     if near_height is not None and all(
-                            fit_level(standing_box(cell,cell),base) is TerrainFit.BLOCKED for cell in target):
+                            fit_standing(cell,cell,base,feet_y=start[1],admit_top_slab=True) is TerrainFit.BLOCKED for cell in target):
                         point, point_bounds, needed, region, _ = near_height
                         watched = cut.detour_rows(rows)
                         if not needed <= watched.keys():

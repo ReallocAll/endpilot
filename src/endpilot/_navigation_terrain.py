@@ -127,12 +127,6 @@ def _level_top_slab() -> int | None:
     return 2459293329 if pair == (2605, 2459293329) else None
 
 
-def _level_floor(primary, state, boxes) -> bool:
-    # This exact dry top half was observed supporting level Bedrock movement.
-    return (primary == _level_top_slab() and state.name == "minecraft:dark_oak_slab"
-            and boxes == ((0., .5, 0., 1., 1., 1.),) and not state.unsafe_support and state.friction == .6)
-
-
 @cache
 def _sand_shapes() -> bool:
     for block, ids in (("minecraft:sand", (9807, _SAND)), ("minecraft:sandstone", (6994, _SANDSTONE))):
@@ -195,12 +189,21 @@ def fit(roles: TerrainRoles, rows: Rows, *, dry_body: frozenset[Cell] | None = N
     return _fit(roles, rows, dry_body=dry_body, sand_floors=sand_floors)
 
 
-def fit_level(roles: TerrainRoles, rows: Rows) -> TerrainFit:
-    """Check a fresh planar stance or sweep at one integer feet height."""
-    return _fit(roles, rows, dry_body=None, extra_floor=_level_floor)
+def fit_standing(start: Cell, end: Cell, rows: Rows, *, feet_y: float,
+                 admit_top_slab: bool = False, sand_floors: frozenset[Cell] | None = None) -> TerrainFit:
+    """Prove every column of a cardinal standing sweep at the given plane.
+
+    Require each floor face to cover its whole column, with empty dry body
+    volume above it. This is stronger than support at the two cell centers.
+    Signed owners and the adjoining halo stay on the integer grid.
+    """
+    if start[1]!=feet_y or end[1]!=feet_y or start[0]!=end[0] and start[2]!=end[2]:
+        return TerrainFit.UNKNOWN
+    return _fit(standing_box(start,end),rows,dry_body=None,sand_floors=sand_floors,
+                feet_y=feet_y,admit_top_slab=admit_top_slab)
 
 
-def _fit(roles, rows, *, dry_body, extra_floor=None, sand_floors=None):
+def _fit(roles, rows, *, dry_body, feet_y=None, admit_top_slab=False, sand_floors=None):
     if (not roles.owners or not roles.support<=roles.owners or not roles.body<=roles.owners
             or roles.support & roles.body):
         return TerrainFit.UNKNOWN
@@ -237,8 +240,13 @@ def _fit(roles, rows, *, dry_body, extra_floor=None, sand_floors=None):
         if pos in roles.support:
             if primary == states.air:
                 blocked = True
-            elif (not _full_dry_floor(state, boxes)
-                  and (extra_floor is None or not extra_floor(primary, state, boxes))):
+                continue
+            # Keep the existing native-backed top-slab scope. Its exact shape
+            # shares the same footprint and top-plane proof as a full block.
+            floor = _full_dry_floor(state,boxes) or (
+                admit_top_slab and primary == _level_top_slab() and state.name == "minecraft:dark_oak_slab"
+                and boxes == ((0.,.5,0.,1.,1.,1.),) and not state.unsafe_support and state.friction == .6)
+            if not floor or feet_y is not None and pos[1]+boxes[0][4]!=feet_y:
                 unknown = True
         elif pos in roles.body:
             # Collision-free dry ground cover is not a floor or generic air.

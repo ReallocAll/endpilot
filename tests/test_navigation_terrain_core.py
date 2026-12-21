@@ -2,7 +2,9 @@
 from itertools import product
 from unittest import TestCase
 
-from endpilot._navigation_terrain import TerrainFit, TerrainRoles, drop_phases, fit, section_group, standing_box, sand_foundations
+from endpilot._navigation_terrain import (
+    TerrainFit, TerrainRoles, drop_phases, fit, fit_standing, sand_foundations, section_group, standing_box,
+)
 from endpilot.block_data import _dry_exterior_indices, _lookup_state_ids, vanilla_block_state
 
 
@@ -51,6 +53,18 @@ class NavigationTerrainCore(TestCase):
         self.assertIs(fit(roles,rows|{(1,84,0):(slab,None)}),TerrainFit.UNKNOWN)
         sand=138639715  # Exact full-block collision does not make gravity irrelevant.
         self.assertIs(fit(roles,rows|{(1,84,0):(sand,None)}),TerrainFit.UNKNOWN)
+
+    def test_cardinal_standing_sweep_uses_one_exact_support_plane(self):
+        start,end=(0,85,0),(2,85,0)
+        roles=standing_box(start,end)
+        air,stone,top=(3690217760,None),(2150698529,None),(2459293329,None)
+        rows=dict.fromkeys(roles.owners,air)|dict.fromkeys(roles.support,stone)
+        middle=(1,84,0)
+        self.assertIs(fit_standing(start,end,rows,feet_y=85.),TerrainFit.CLEAR)
+        self.assertIs(fit_standing(start,end,rows,feet_y=85.5),TerrainFit.UNKNOWN)
+        self.assertIs(fit_standing(start,end,rows|{middle:air},feet_y=85.),TerrainFit.BLOCKED)
+        self.assertIs(fit_standing(start,end,rows|{middle:top},feet_y=85.),TerrainFit.UNKNOWN)
+        self.assertIs(fit_standing(start,end,rows|{middle:top},feet_y=85.,admit_top_slab=True),TerrainFit.CLEAR)
 
     def test_malformed_optional_halo_catalog_disables_all_evidence(self):
         names=(["minecraft:air", "minecraft:bush"] + ["minecraft:spruce_leaves"]*4

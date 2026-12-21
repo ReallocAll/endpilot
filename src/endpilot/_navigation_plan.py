@@ -7,7 +7,7 @@ from heapq import heappop, heappush
 from itertools import count
 
 from ._navigation_terrain import (
-    Cell, Rows, TerrainFit, TerrainRoles, drop_phases, dry_body_open, fit, fit_level, rise_envelope, standing_box,
+    Cell, Rows, TerrainFit, TerrainRoles, drop_phases, dry_body_open, fit, fit_standing, rise_envelope, standing_box,
 )
 
 type GroundBounds = tuple[int, int, int, int]
@@ -53,12 +53,12 @@ def _distance(a: Cell, b: Cell) -> int:
 
 
 class _Search:
-    def __init__(self, rows: Rows, bounds: GroundBounds, budget: int, *, stance_fit=fit, sand_floors=None):
+    def __init__(self, rows: Rows, bounds: GroundBounds, budget: int, *, admit_top_slab=False, sand_floors=None):
         self.rows = rows
         self.bounds = bounds
         self.budget = budget
         self.unknown = False
-        self.stance_fit = stance_fit
+        self.admit_top_slab = admit_top_slab
         self.sand_floors = sand_floors
 
     def spend(self) -> None:
@@ -76,8 +76,8 @@ class _Search:
                               sand_floors=self.sand_floors if allow_sand else None))
 
     def stand(self, start: Cell, end: Cell) -> bool:
-        roles = standing_box(start,end)
-        return self.admit(roles) if self.sand_floors else self.clear(self.stance_fit(roles,self.rows))
+        return self.clear(fit_standing(start,end,self.rows,feet_y=start[1],
+                                       admit_top_slab=self.admit_top_slab,sand_floors=self.sand_floors))
 
     def clear(self, state: TerrainFit) -> bool:
         self.unknown |= state is TerrainFit.UNKNOWN
@@ -209,7 +209,7 @@ def _dry_route_candidates(rows: Rows, start: Cell, goal: HorizontalGoal, bounds:
     search=_Search(rows,bounds,max_work,sand_floors=sand_floors)
     if not search.inside(start) or not search.inside((goal[0],start[1],goal[1])):
         raise NoDryRoute("outside_terrain_window")
-    ends=frozenset(p for p in candidates if search.admit(standing_box(p,p)))
+    ends=frozenset(p for p in candidates if search.stand(p,p))
     if not ends:
         # A lower foot cell outside the proved dry ground-cover set is not
         # eligible. Its already watched stance may still prove it blocked.
@@ -272,7 +272,7 @@ def plan_dry_region(rows: Rows, start: Cell, targets: frozenset[Cell], bounds: G
                     excluded_heading: Cell | None=None, adjacent_levels: bool=False,
                     allow_flat_reverse: bool=False) -> DryRoute:
     """One frontier for the selected set of interior stances."""
-    search=_Search(rows,bounds,2048,stance_fit=fit if adjacent_levels else fit_level)
+    search=_Search(rows,bounds,2048,admit_top_slab=not adjacent_levels)
     if adjacent_levels:
         candidates={cell for x,_,z in targets for cell in _one_xz_targets(rows,start,(x,z),None,flat_only=False)
                     if cell[1]!=start[1]}
