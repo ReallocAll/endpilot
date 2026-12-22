@@ -360,37 +360,46 @@ def _approach_spans(state: _State, origin: XZ, spans, heading: Heading):
 
 
 def _vertical_frames(route: DryRoute, origin: XZ, eye_offset: float):
-    """Compose one proved unit transition with the original flat compiler."""
+    """Compose proved phases using one state and one nominal input timeline."""
     cells = route.cells
-    i, = (i for i, (a, b) in enumerate(zip(cells, cells[1:])) if a[1] != b[1])
-    lip, landing = cells[i:i + 2]
-    heading = _heading(lip, landing)
+    runouts = dict(route.proved_drop_runouts)
     state = _State()
-    if landing[1] > lip[1]:
-        if route.proved_drop_runout is not None or i == 0 or _heading(cells[i - 1], lip) != heading:
-            raise NoDryMotion("rise requires a same-heading lower approach")
-        runway = cells[i - 1]
-        state = yield from _approach_spans(state, origin, DryRoute(cells[:i]).spans, heading)
-        state = yield from _rise_phase(state, origin, runway, lip, landing, eye_offset)
-        stop = i + 1
-    else:
-        length = route.proved_drop_runout
-        if length not in (2, 3) or (length == 3 and i + length != len(cells) - 1):
-            raise NoDryMotion("drop runout is unproved")
-        stop = i + length
-        if (stop >= len(cells) or any(b[1] != landing[1] or _heading(a, b) != heading
-                                       for a, b in zip(cells[i + 1:stop], cells[i + 2:stop + 1]))):
-            raise NoDryMotion("no straight continuation after the drop")
-        upper = DryRoute(cells[:i + 1]).spans
-        runway = lip
-        if upper and _heading(*upper[-1]) == heading:
-            runway, upper = upper[-1][0], upper[:-1]
-        state = yield from _approach_spans(state, origin, upper, heading)
-        state = yield from _drop_phase(state, origin, runway, lip, cells[stop], heading)
-    if stop < len(cells) - 1:
-        if _heading(cells[stop], cells[stop + 1]) == (-heading[0], -heading[1]):
-            raise NoDryMotion("height transition cannot restart in reverse")
-        yield from _flat_frames(DryRoute(cells[stop:]), origin, state)
+    start = 0
+    for i, (lip, landing) in enumerate(zip(cells, cells[1:])):
+        if lip[1] == landing[1]:
+            continue
+        if i < start or (start and i == start):
+            raise NoDryMotion("height transitions need a separate flat approach")
+        heading = _heading(lip, landing)
+        if landing[1] > lip[1]:
+            if i == start or _heading(cells[i - 1], lip) != heading:
+                raise NoDryMotion("rise requires a same-heading lower approach")
+            runway = cells[i - 1]
+            state = yield from _approach_spans(state, origin, DryRoute(cells[start:i]).spans, heading)
+            state = yield from _rise_phase(state, origin, runway, lip, landing, eye_offset)
+            start = i + 1
+        else:
+            length = runouts.pop(i, None)
+            if length not in (2, 3) or (length == 3 and (start or i + length != len(cells) - 1)):
+                raise NoDryMotion("drop runout is unproved")
+            stop = i + length
+            if (stop >= len(cells) or any(b[1] != landing[1] or _heading(a, b) != heading
+                                           for a, b in zip(cells[i + 1:stop], cells[i + 2:stop + 1]))):
+                raise NoDryMotion("no straight continuation after the drop")
+            upper = DryRoute(cells[start:i + 1]).spans
+            runway = lip
+            if upper and _heading(*upper[-1]) == heading:
+                runway, upper = upper[-1][0], upper[:-1]
+            state = yield from _approach_spans(state, origin, upper, heading)
+            state = yield from _drop_phase(state, origin, runway, lip, cells[stop], heading)
+            start = stop
+        if start < len(cells) - 1:
+            if _heading(cells[start], cells[start + 1]) == (-heading[0], -heading[1]):
+                raise NoDryMotion("height transition cannot restart in reverse")
+    if runouts:
+        raise NoDryMotion("unused drop runout proof")
+    if start < len(cells) - 1:
+        yield from _flat_frames(DryRoute(cells[start:]), origin, state)
 
 
 def opening_reverse(look: tuple[float, float]) -> Cell:
@@ -412,10 +421,11 @@ def _check_opening(route, ready, look, max_frames):
         raise NoDryMotion("not a dry centered original opening")
     changes = [b[1] - a[1] for a, b in zip(route.cells, route.cells[1:])]
     if (any(abs(a[0]-b[0])+abs(a[2]-b[2])!=1 for a,b in zip(route.cells,route.cells[1:]))
-            or any(dy not in (-1, 0, 1) for dy in changes)
-            or sum(bool(dy) for dy in changes) > 1
-            or (not any(changes) and route.proved_drop_runout is not None)):
+            or any(dy not in (-1, 0, 1) for dy in changes)):
         raise NoDryMotion("unsupported dry route transition")
+    drops = [i for i, dy in enumerate(changes) if dy == -1]
+    if drops != [i for i, _ in route.proved_drop_runouts]:
+        raise NoDryMotion("drop runout is unproved")
     if _heading(*route.cells[:2]) == reverse[::2]:
         raise NoDryMotion("opening turn outside the supported range")
     return origin

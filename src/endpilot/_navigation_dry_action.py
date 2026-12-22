@@ -11,7 +11,7 @@ from math import floor, isfinite
 from ._navigation_motion import DryFrame, NoDryMotion, XYZ, compile_dry_motion, opening_reverse
 from ._navigation_plan import DryRoute, GroundBounds, NoDryRoute, dry_route_candidates
 from ._navigation_sections import SectionQuery
-from ._navigation_terrain import Cell, standing_box
+from ._navigation_terrain import Cell, signed_section, standing_box
 from .navigation import FootGoal, XZGoal
 from .protocol import Protocol, RawPacket
 
@@ -24,6 +24,7 @@ class DryActionPlan:
     look: tuple[float,float]
     bounds: GroundBounds
     query: SectionQuery
+    height_bounds: tuple[int, int] | None = None
 
     @classmethod
     def from_opening(cls, ready: XYZ, look: tuple[float,float], goal: XZGoal | FootGoal) -> "DryActionPlan":
@@ -38,16 +39,42 @@ class DryActionPlan:
         target = goal.position if type(goal) is FootGoal else (goal.position[0], start[1], goal.position[1])
         if target[::2] == start[::2]:
             raise NoDryRoute("outside_terrain_window")
-        if abs(target[1] - start[1]) > 1 or not -63 <= target[1] <= 317:
+        dy = target[1] - start[1]
+        if abs(dy) > 2 or not -63 <= target[1] <= 317:
             raise NoDryRoute("unsupported_goal_height")
-        bounds=min(start[0],target[0]),min(start[2],target[2]),max(start[0],target[0]),max(start[2],target[2])
-        # The full vertical corridor and its owner halo are fixed before
-        # the reply. A new signed section is never inferred after reading.
-        level = target[0], start[1], target[2]
-        owners = standing_box(start, level).owners
-        if target[1] != start[1]:
-            owners |= standing_box((start[0], target[1], start[2]), target).owners
-        return cls(start, target, ready, look, bounds, SectionQuery(owners))
+        bounds = min(start[0], target[0]), min(start[2], target[2]), max(start[0], target[0]), max(start[2], target[2])
+
+        def plane(y):
+            return standing_box((start[0], y, start[2]), (target[0], y, target[2])).owners
+
+        # The original XZ and exact adjacent-height queries keep their
+        # signed corridor. Additional height planes cannot introduce a
+        # new section beyond the flat/first-unit read.
+        y = start[1]
+        owners = plane(y)
+        height_bounds = None
+        if dy:
+            step = 1 if dy > 0 else -1
+            owners |= plane(y + step)
+            if abs(dy) == 2:
+                extra = plane(target[1])
+                if not {signed_section(p) for p in extra} <= {signed_section(p) for p in owners}:
+                    raise NoDryRoute("unsupported_goal_height_scope")
+                owners |= extra
+                height_bounds = min(y, target[1]), max(y, target[1])
+        elif type(goal) is FootGoal:
+            # Exact equal-height goals may require a short up/down detour.
+            # Register the complete additional owner rows before any read.
+            keys = {signed_section(p) for p in owners}
+            optional = {height: plane(height) for height in (y - 1, y + 1)
+                        if -63 <= height <= 317}
+            available = {height: area for height, area in optional.items()
+                         if {signed_section(p) for p in area} <= keys}
+            widened = owners.union(*available.values())
+            if available and len(widened) <= 4096:
+                owners = widened
+                height_bounds = min(y, *available), max(y, *available)
+        return cls(start, target, ready, look, bounds, SectionQuery(owners), height_bounds)
 
     def compile(self, protocol: Protocol, reply: RawPacket, *, max_frames: int=160
                 ) -> tuple[DryRoute,tuple[DryFrame,...]]:
@@ -58,7 +85,8 @@ class DryActionPlan:
         """
         rows=self.query.decode(protocol,reply)
         routes=dry_route_candidates(rows,self.start,self.target,self.bounds,
-                                    excluded_heading=opening_reverse(self.look))
+                                    excluded_heading=opening_reverse(self.look),
+                                    height_bounds=self.height_bounds)
         refusal=None
         for route in islice(routes,2):
             try:

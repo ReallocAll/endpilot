@@ -15,9 +15,14 @@ type GroundBounds = tuple[int,int,int,int]
 @dataclass(frozen=True, slots=True)
 class DryRoute:
     cells: tuple[Cell, ...]
-    # Number of lower columns proved atomically by the single drop edge.
+    # (lip index, number of lower columns) for each individually proved drop.
     # Subsequent flat travel does not authorize a longer airborne runout.
-    proved_drop_runout: int | None = None
+    proved_drop_runouts: tuple[tuple[int, int], ...] = ()
+
+    @property
+    def proved_drop_runout(self) -> int | None:
+        """The former single-drop diagnostic for routes with one drop."""
+        return self.proved_drop_runouts[0][1] if len(self.proved_drop_runouts) == 1 else None
 
     @property
     def spans(self) -> tuple[tuple[Cell, Cell], ...]:
@@ -44,19 +49,26 @@ def _heading(a: Cell,b: Cell) -> Cell:
 
 
 def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBounds, *,
-                         excluded_heading: Cell, max_work: int = 2048) -> Iterator[DryRoute]:
+                         excluded_heading: Cell, max_work: int = 2048,
+                         height_bounds: tuple[int, int] | None = None) -> Iterator[DryRoute]:
     """One frontier with a shared work budget and exact endpoint height.
 
-    A distinct height admits just one monotonic unit change. A drop is an
-    atomic landing plus runway, not a sequence of guessed airborne cells.
-    Equal-height endpoints retain the original flat search.
+    Without additional signed height rows an exact adjacent goal admits one
+    monotonic unit change. With a predeclared height band, separated unit
+    phases can compose. Each drop owns an atomic landing plus runway.
     """
     if type(max_work) is not int or not 1 <= max_work <= 2048:
         raise ValueError("invalid dry route work limit")
     height = goal[1] - start[1]
-    if (height not in (-1, 0, 1) or start[::2] == goal[::2]
-            or not all(-63 <= p[1] <= 317 for p in (start, goal))):
+    band = height_bounds if height_bounds is not None else (min(start[1], goal[1]), max(start[1], goal[1]))
+    ymin, ymax = band
+    if (abs(height) > (2 if height_bounds is not None else 1)
+            or start[::2] == goal[::2] or not -63 <= ymin <= ymax <= 317
+            or not all(ymin <= p[1] <= ymax for p in (start, goal))):
         raise NoDryRoute("outside_terrain_window")
+    # A nonlevel exact target admits monotonic progress only. Equal-height
+    # destinations may use proved detours within the registered band.
+    composed = height_bounds is not None
     x0, z0, x1, z1 = bounds
 
     def inside(cell):
@@ -80,9 +92,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     if not clear(fit_standing(start, start, rows)):
         raise NoDryRoute("geometry_unproven" if unknown else "opening_stance_blocked")
 
-    def successors(cell, heading):
+    def successors(cell, heading, runup, used_height):
         x, y, z = cell
-        used_height = y != start[1]
         for dx, dz in _DIRECTIONS:
             direction = dx, 0, dz
             if (heading is None and direction == excluded_heading
@@ -96,23 +107,29 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                 # A proved flat edge's empty body and full floor contradict
                 # the support for a rise and the air needed by a drop.
                 continue
-            if used_height:
+            if used_height and (not composed or not runup):
                 continue
-            if height == 1 and heading == direction:
+            if (height >= 0 and y < ymax and (height == 0 or y < goal[1])
+                    and runup and heading == direction):
                 upper = x + dx, y + 1, z + dz
                 if clear(fit_rise(cell, upper, rows)):
                     yield direction, (upper,)
-            elif height == -1:
+            if (height <= 0 and y > ymin and (height == 0 or y > goal[1])):
+                # A second monotonic descent uses a fresh same-heading flat
+                # approach. Neither the preceding drop's runway nor a
+                # direct turn into the next descent establishes it.
+                if height == -2 and (not runup or heading != direction):
+                    continue
                 landing = x + dx, y - 1, z + dz
                 runout = x + 2 * dx, y - 1, z + 2 * dz
                 stop = x + 3 * dx, y - 1, z + 3 * dz
-                if stop == goal and clear(fit_drop(cell, landing, stop, rows)):
+                if not used_height and stop == goal and clear(fit_drop(cell, landing, stop, rows)):
                     yield direction, (landing, runout, stop)
                 if inside(runout) and clear(fit_drop(cell, landing, runout, rows)):
                     yield direction, (landing, runout)
 
     serial = count()
-    initial = start, None
+    initial = start, None, False, False
     queue = [(distance(start), 0, 0, 0, next(serial), initial)]
     costs = {initial: (0, 0, 0)}
     previous = {}
@@ -124,23 +141,26 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
         if not max_work:
             raise NoDryRoute("planning_budget")
         max_work -= 1
-        cell, heading = state
+        cell, heading, runup, used_height = state
         if cell == goal:
-            path = deque()
-            drop_runout = None
+            edges = deque()
             cursor = state
             while cursor != initial:
                 cursor, edge = previous[cursor]
-                path.extendleft(reversed(edge))
+                edges.appendleft(edge)
+            cells = [start]
+            drop_runouts = []
+            for edge in edges:
                 if len(edge) > 1:
-                    drop_runout = len(edge)
-            path.appendleft(start)
+                    drop_runouts.append((len(cells) - 1, len(edge)))
+                cells.extend(edge)
             found = True
-            yield DryRoute(tuple(path), proved_drop_runout=drop_runout)
+            yield DryRoute(tuple(cells), tuple(drop_runouts))
             continue
-        for direction, edge in successors(cell, heading):
-            following = edge[-1], direction
-            next_cost = (steps + len(edge), changes + int(edge[-1][1] != cell[1]),
+        for direction, edge in successors(cell, heading, runup, used_height):
+            changed = edge[-1][1] != cell[1]
+            following = edge[-1], direction, not changed, used_height or changed
+            next_cost = (steps + len(edge), changes + int(changed),
                          turns + int(heading is not None and heading != direction))
             if following in costs and costs[following] <= next_cost:
                 continue

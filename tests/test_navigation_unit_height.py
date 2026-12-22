@@ -1,12 +1,12 @@
-"""One exact signed dry rise/drop and refusal before any input is admitted."""
+"""Exact signed dry height actions and refusal before input is admitted."""
 
 from math import hypot
 from struct import pack
 from unittest import TestCase
 
 from endpilot._navigation_dry_action import DryActionPlan
-from endpilot._navigation_motion import NoDryMotion, opening_reverse
-from endpilot._navigation_plan import NoDryRoute, dry_route_candidates
+from endpilot._navigation_motion import NoDryMotion, compile_dry_motion, opening_reverse
+from endpilot._navigation_plan import DryRoute, NoDryRoute, dry_route_candidates
 from endpilot._navigation_sections import UnusableSectionReply
 from endpilot.block_data import _lookup_state_ids
 from endpilot.navigation import FootGoal, XZGoal
@@ -109,9 +109,83 @@ class DryUnitHeightContracts(TestCase):
         with self.assertRaises(NoDryRoute):
             plan.compile(self.protocol, self.protocol.encode(reply))
         with self.assertRaisesRegex(NoDryRoute, "unsupported_goal_height"):
-            DryActionPlan.from_opening(ready, (0., 0.), FootGoal((5, 63, 9)))
+            DryActionPlan.from_opening(ready, (0., 0.), FootGoal((5, 64, 9)))
         # XZ keeps its original same-height read scope and cannot speculate
         # on a nonlevel endpoint solely because a block occupies its feet.
         level = DryActionPlan.from_opening(ready, (0., 0.), XZGoal((5, 8)))
         self.assertEqual(level.query.keys, ((0, 3, 0),))
         self.assertEqual(level.target, (5, 61, 8))
+
+
+    def _terrace(self, heights):
+        cells = tuple((0, y, z) for z, y in enumerate(heights))
+        ready = (.5, heights[0] + 1.62001037597656, .5)
+        plan = DryActionPlan.from_opening(ready, (0., 0.), FootGoal(cells[-1]))
+        solids = {(0, y, z) for z, top in enumerate(heights) for y in range(min(heights) - 1, top)}
+        reply = self.protocol.encode(_terrain_reply(self.protocol, plan, solids))
+        return cells, plan, reply
+
+    def test_composed_height_phases_share_one_pinned_route(self):
+        fixtures = (
+            ((70, 70, 71, 71, 70, 70, 70), 62, (1, -1), ((3, 2),)),
+            ((70, 70, 69, 69, 69, 70, 70), 62, (1, -1), ((1, 2),)),
+            ((70, 70, 71, 71, 72, 72, 72), 68, (1, -1, 1, -1), ()),
+            ((70, 70, 69, 69, 69, 68, 68, 68), 61, (), ((1, 2), (4, 2))),
+        )
+        for heights, count, jump_edges, runouts in fixtures:
+            with self.subTest(heights=heights):
+                cells, plan, reply = self._terrace(heights)
+                route, frames = plan.compile(self.protocol, reply)
+                self.assertEqual((route.cells, route.proved_drop_runouts), (cells, runouts))
+                self.assertEqual((len(frames), tuple(f.jump_edge for f in frames if f.jump_edge)),
+                                 (count, jump_edges))
+                self.assertEqual((frames[-1].effort, frames[-1].delta), (0., (0., 0., 0.)))
+                self.assertAlmostEqual(frames[-1].position[1], heights[-1] + 1.62, places=4)
+                self.assertLessEqual(abs(frames[-1].position[2] - len(cells) + .5), .12)
+                if heights[0] == heights[-1]:
+                    # The original strict XZ read has exactly the same signed
+                    # request bytes but does not attempt an elevation detour.
+                    level = DryActionPlan.from_opening(plan.ready, plan.look, XZGoal(cells[-1][::2]))
+                    self.assertEqual(self.protocol.encode(level.query.packet(self.protocol)),
+                                     self.protocol.encode(plan.query.packet(self.protocol)))
+                    self.assertLess(level.query.owners, plan.query.owners)
+                    with self.assertRaises(NoDryRoute):
+                        level.compile(self.protocol, reply)
+                with self.assertRaisesRegex(NoDryMotion, "input_budget"):
+                    plan.compile(self.protocol, reply, max_frames=count - 1)
+
+    def test_composed_route_never_borrows_runout_or_new_height_scope(self):
+        # Remove a required owner from the second rise's peak or second
+        # drop's runway, leaving both end stances and the first action intact.
+        for heights, missing in (
+            ((70, 70, 71, 71, 72, 72, 72), (0, 74, 3)),
+            ((70, 70, 69, 69, 69, 68, 68, 68), (0, 67, 6)),
+        ):
+            with self.subTest(missing=missing):
+                _, plan, reply = self._terrace(heights)
+                rows = dict(plan.query.decode(self.protocol, reply))
+                del rows[missing]
+                with self.assertRaisesRegex(NoDryRoute, "geometry_unproven"):
+                    tuple(dry_route_candidates(rows, plan.start, plan.target, plan.bounds,
+                                               excluded_heading=opening_reverse(plan.look),
+                                               height_bounds=plan.height_bounds))
+
+        # The second event cannot launch directly from a landing or consume
+        # a preceding two-cell drop macro as its fresh flat runway.
+        for heights in ((70, 70, 71, 72, 72, 72), (70, 70, 69, 69, 68, 68, 68)):
+            with self.subTest(heights=heights):
+                _, plan, reply = self._terrace(heights)
+                with self.assertRaises(NoDryRoute):
+                    plan.compile(self.protocol, reply)
+
+        cells, plan, _ = self._terrace((70, 70, 71, 71, 70, 70, 70))
+        for bogus in ((), ((3, 3),)):
+            with self.subTest(runout=bogus), self.assertRaisesRegex(NoDryMotion, "drop runout"):
+                compile_dry_motion(DryRoute(cells, bogus), plan.ready, plan.look)
+
+        # A second-height displacement must not authorize a new signed
+        # section that the original first-unit query did not include.
+        for ready, goal in (((.5, 77.62001037597656, .5), (0, 78, 6)),
+                            ((.5, 67.62001037597656, .5), (0, 64, 7))):
+            with self.subTest(ready=ready), self.assertRaisesRegex(NoDryRoute, "unsupported_goal_height_scope"):
+                DryActionPlan.from_opening(ready, (0., 0.), FootGoal(goal))
