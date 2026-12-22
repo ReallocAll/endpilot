@@ -272,6 +272,7 @@ class Bot:
         self._session_end_state: _SessionEndState | None = None
         self._session_end_observers: dict[object, Callable[[SessionEnd], None]] = {}
         self._movement: Movement | None = None
+        self._owned_dry_session = None
         self._inventory: Inventory | None = None
         self._books: Books | None = None
         self._item_use: ItemUse | None = None
@@ -484,6 +485,7 @@ class Bot:
         terrain_storage: TerrainStorage | None = None, on_resource_packs: PackDecisionHandler | None = None,
         credential_provider: BedrockCredentialProvider | None = None,
         on_world_start: Callable[[WorldStart], bool | None] | None = None,
+        _owned_dry_navigation: bool = False,
     ) -> None:
         """Join on one already-connected message transport and own it through teardown.
 
@@ -492,6 +494,11 @@ class Bot:
         the first Bedrock message. The logical address is used verbatim in login.
         Credential acquisition precedes the game handshake deadline.
         """
+        if _owned_dry_navigation and (
+                self._auto_protocol or self.protocol.number != 2225 or self._input_source is not None
+                or self._on_input_sent is not None or self._auto_respawn or credential_provider is not None
+                or terrain_storage is not None or load_announced_terrain):
+            raise ValueError("owned dry navigation needs an explicit ordinary offline p2225 test session")
         if not isinstance(server_address, str):
             raise TypeError("server_address must be a string")
         if not server_address:
@@ -504,7 +511,7 @@ class Bot:
             load_screen=load_screen, retain_initial_chunks=retain_initial_chunks,
             load_announced_terrain=load_announced_terrain, terrain_storage=terrain_storage,
             on_resource_packs=on_resource_packs, on_world_start=on_world_start, _track_join=True,
-            _supplied_transport=transport,
+            _supplied_transport=transport, _owned_dry_navigation=_owned_dry_navigation,
         )
 
     @property
@@ -672,7 +679,10 @@ class Bot:
                 self.protocol = session.packets.protocol
             self._session_end_state = session._end_state
             if session.spawned:
-                self._player_state._start_spawn_observation(self._publish_spawn)
+                if self._owned_dry_session is not None:
+                    self._publish_spawn("initial")
+                else:
+                    self._player_state._start_spawn_observation(self._publish_spawn)
             if self._session_end_state is session._end_state:
                 session._set_session_end_observer(self._publish_session_end)
             if self._attempt is attempt:
@@ -858,6 +868,14 @@ class Bot:
         xuid = identity._xuid if isinstance(identity, _OnlineIdentity) else ""
         session._observe_session_end()
         session.observe_chunk_radius()
+
+        if session._owned_dry_capture is not None:
+            # Deliberately no legacy movement, inventory or position-bearing
+            # actions in the selected test session.
+            from ._navigation_owned_session import OwnedDrySession
+            driver = self._owned_dry_session = OwnedDrySession(session, session._owned_dry_capture)
+            driver.bind_reader(session._start_play_reader())
+            return
 
         bot_ref, session_ref = ref(self), ref(session)
 
@@ -2043,6 +2061,10 @@ class Bot:
         exception handler. Time spent observing before completion counts
         toward timeout.
         """
+        if self._owned_dry_session is not None:
+            if rules != NavigationRules() or follow or on_plan is not None or on_event is not None:
+                return NavigationResult("unknown", 0, reason="owned_navigation_options_unsupported")
+            return await self._owned_dry_session.navigate(goal, ticks=ticks, timeout=timeout)
         if self._movement is None or self._blocks is None:
             raise RuntimeError("player has not joined")
         return await self._movement.navigate(
@@ -6241,6 +6263,8 @@ class Bot:
         if supplied is None:
             self._attempt = None
         defer_reader_cancel = initiator is not None and initiator.kind == "recv"
+        driver, self._owned_dry_session = self._owned_dry_session, None
+        close_component(driver)
         movement, self._movement = self._movement, None
         inventory, self._inventory = self._inventory, None
         self._books = None

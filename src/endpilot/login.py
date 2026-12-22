@@ -280,6 +280,7 @@ class JoinSession:
         self.command_catalog_packets: list[RawPacket] = []
         self.commands_enabled: bool | None = None
         self.movement_packets = []
+        self._owned_dry_capture = None
         self.item_use_packets = []
         self.entity_packets = []
         self.form_packets = []
@@ -567,7 +568,11 @@ class JoinSession:
         on_world_start: _WorldStartAdmission | None = None,
         _raw_boss_bars: bool = False,
         _retain_recipe_catalog: bool = True,
+        _owned_dry_navigation: bool = False,
     ) -> None:
+        if _owned_dry_navigation:
+            from ._navigation_owned_session import DryJoinCapture
+            self._owned_dry_capture = DryJoinCapture(self.packets)
         packs = ResourcePackExchange(self.packets, on_resource_packs)
         try:
             await self._join(packs, chunk_radius=chunk_radius, locale=locale, load_screen=load_screen,
@@ -603,8 +608,11 @@ class JoinSession:
             login.connection_request, getattr(binding, "GraphicsMode", None),
         )
 
+        capture = self._owned_dry_capture
         while not self.spawned:
             raw = await self.packets.recv_raw()
+            if capture is not None:
+                capture.original(raw)
             await self._receive_dimension_packet(raw)
             if raw.packet_id in item_use_ids:
                 # Keep the observation and reset order until StartGame identifies the local player.
@@ -637,6 +645,8 @@ class JoinSession:
                     initialized = binding.SetLocalPlayerAsInitializedPacket()
                     initialized.player_id = self.player_id
                     await self.packets.send(initialized)
+                    if capture is not None:
+                        capture.opening.initialized()
                     self.spawned = True
                 elif int(status) != 0:
                     raise LoginRefused._from_packet(f"server refused login: {status}", packet)
@@ -813,6 +823,13 @@ class JoinSession:
                         await asyncio.to_thread(_block_identities_2193)
                 else:
                     self.has_custom_blocks = bool(game.block_properties)
+                if capture is not None:
+                    capture.opening.start_game(game, self.player_uuid, verified_stock=(
+                        raw.header == binding.StartGamePacket.ID
+                        and self._verified_vanilla_palette_protocol == 2225
+                        and self.player_game_type == "SURVIVAL"
+                        and self.reported_server_version == "1.26.65"
+                    ))
                 self.environment_packets.append(game)
                 self.player_state_packets.append(game)
                 if on_world_start is not None:

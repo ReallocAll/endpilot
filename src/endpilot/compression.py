@@ -153,6 +153,12 @@ class PacketConnection:
         self._clock = clock
         self._pending = deque()
         self._pending_tick: int | None = None
+        self._ingress_epoch = 0
+        self._read_epoch: int | None = None
+        self._dispatching = False
+        self._original_dispatch: tuple[RawPacket, int] | None = None
+        self._owned_navigation_guard = None
+        self._navigation_reader_idle: asyncio.Event | None = None
         self._replayed = deque()
         self._subscribers = []
         self._sent_subscribers = []
@@ -179,6 +185,31 @@ class PacketConnection:
         self._input_owner = object()
         return self._input_owner
 
+    def _install_owned_navigation_guard(self, owner, guard) -> None:
+        if (owner is None or owner is not self._input_owner or self._reader_task is not None
+                or self._owned_navigation_guard is not None):
+            raise RuntimeError("navigation guard needs the sole input owner before PLAY")
+        self._owned_navigation_guard = guard
+        self._navigation_reader_idle = asyncio.Event()
+
+    def _original_ingress(self, raw: RawPacket) -> int | None:
+        # Only synchronous dispatch of this exact object by the original
+        # reader constitutes receipt, not a copied packet or startup replay.
+        active = self._original_dispatch
+        if active is not None and active[0] is raw and asyncio.current_task() is self._reader_task:
+            return active[1]
+        return None
+
+    def _navigation_boundary_clear(self) -> bool:
+        reader = self._reader_task
+        return (reader is not None and not reader.done() and self._read_start is None
+                and not self._pending and not self._replayed and not self._dispatching)
+
+    async def _wait_navigation_reader_idle(self) -> None:
+        if self._navigation_reader_idle is None:
+            raise RuntimeError("navigation guard has not been installed")
+        await self._navigation_reader_idle.wait()
+
     def _revoke_player_input(self, owner) -> None:
         if owner is self._input_owner:
             self._input_owner = None
@@ -204,6 +235,12 @@ class PacketConnection:
         movement = self._managed_player_input and raw.packet_id == self.protocol.binding.PlayerAuthInputPacket.ID
         if movement and not self._owns_player_input(packet, raw, _input_owner):
             raise PermissionError("player input is reserved for the current driver")
+        navigation_guard = self._owned_navigation_guard
+        if navigation_guard is not None and (
+                movement or raw.packet_id == self.protocol.binding.SubChunkRequestPacket.ID):
+            navigation_guard(packet, raw, _input_owner, entering=False)
+        else:
+            navigation_guard = None
         data = write_batch([raw])
         if self.algorithm != 65535:
             if self.threshold > 0 and len(data) >= self.threshold:
@@ -218,6 +255,8 @@ class PacketConnection:
             _before_send()
         if movement and not self._owns_player_input(packet, raw, _input_owner):
             raise PermissionError("input owner revoked before link handoff")
+        if navigation_guard is not None:
+            navigation_guard(packet, raw, _input_owner, entering=True)
         await self._link.send(data)
         if self._timeline is not None and not isinstance(packet, RawPacket):
             self._timeline._record_sent(type(packet).__name__)
@@ -262,12 +301,21 @@ class PacketConnection:
 
     async def _read_wire(self, *, _end_on_close: bool = False) -> RawPacket | None:
         if self._replayed:
+            self._read_epoch = None
+            if self._navigation_reader_idle is not None:
+                self._navigation_reader_idle.clear()
             return self._replayed.popleft()
         while not self._pending:
             # The last receive can request local close and still return a valid batch.
             if _end_on_close and self._supplied is not None and self._supplied.closing:
                 return None
+            idle = self._navigation_reader_idle
+            if idle is not None:
+                idle.set()
             data = await self._link.recv()
+            if idle is not None:
+                idle.clear()
+            self._ingress_epoch += 1
             if self._timeline is not None and self._clock is not None:
                 # Login can suspend between packets from this same wire batch.
                 self._pending_tick = self._clock.tick
@@ -299,6 +347,7 @@ class PacketConnection:
                         raise ValueError("invalid compressed batch") from error
             self._pending.extend(read_batch(data))
         raw = self._pending.popleft()
+        self._read_epoch = self._ingress_epoch
         if self._timeline is not None:
             self._timeline._record(self.protocol, raw, tick=self._pending_tick)
         return raw
@@ -417,6 +466,8 @@ class PacketConnection:
         return True, None if reader.cancelled() else reader.exception()
 
     def _publish_reader_end(self, cause: BaseException | None) -> None:
+        if self._navigation_reader_idle is not None:
+            self._navigation_reader_idle.set()
         subscribers = tuple(self._reader_end_subscribers)
         self._reader_end_subscribers.clear()
         for callback in subscribers:
@@ -452,14 +503,23 @@ class PacketConnection:
                 raw = await self._read_wire(_end_on_close=True)
                 if raw is None:
                     return
-                if before_dispatch is not None:
-                    await before_dispatch(raw)
-                self._notify(self._subscribers, raw)
-                while self._waiters:
-                    waiter = self._waiters.popleft()
-                    if not waiter.done():
-                        waiter.set_result(raw)
-                        break
+                self._dispatching = True
+                try:
+                    if before_dispatch is not None:
+                        await before_dispatch(raw)
+                    if self._read_epoch is not None:
+                        self._original_dispatch = raw, self._read_epoch
+                    try:
+                        self._notify(self._subscribers, raw)
+                    finally:
+                        self._original_dispatch = None
+                    while self._waiters:
+                        waiter = self._waiters.popleft()
+                        if not waiter.done():
+                            waiter.set_result(raw)
+                            break
+                finally:
+                    self._dispatching = False
         except asyncio.CancelledError:
             raise
         except Exception as error:

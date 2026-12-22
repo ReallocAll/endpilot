@@ -122,3 +122,272 @@ class DryNavigationContracts(IsolatedAsyncioTestCase):
             self.plan.compile(p,p.encode(dry_reply(p,self.plan)),max_frames=5)
         with self.assertRaises(NoDryRoute):
             DryActionPlan.from_opening((-2.4,85.62,-2.5),(0.,0.),XZGoal((1,-1)))
+
+
+class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
+    async def make_bot(self, *, replay=False, version="1.26.65", ready=True, stock=True,
+                       startup_fault=None, expect_reader_error=False):
+        import asyncio
+        from unittest.mock import patch
+
+        from endpilot import Bot
+        from endpilot.protocol import write_batch
+
+        bot = Bot("DryRoute", protocol=2225)
+        async def close_bot():
+            if expect_reader_error:
+                with self.assertRaisesRegex(ConnectionError, "PLAY reader ended"):
+                    await bot.close()
+            else:
+                await bot.close()
+
+        self.addAsyncCleanup(close_bot)
+        p = bot.protocol
+        b = p.binding
+        start = (3.5, 85.62001037597656, 3.5)
+        goal = XZGoal((3, 6))
+        plan = DryActionPlan.from_opening(start, (0., 0.), goal)
+        response = dry_reply(p, plan)
+
+        class Wire:
+            def __init__(self):
+                self.incoming = asyncio.Queue()
+                self.sent = []
+                self.on_send = None
+                self.closes = 0
+
+            def emit(self, *packets):
+                self.incoming.put_nowait(write_batch(map(p.encode, packets)))
+
+            async def recv(self):
+                message = await self.incoming.get()
+                if isinstance(message, Exception):
+                    raise message
+                return message
+
+            async def send(self, data):
+                for raw in read_batch(data):
+                    packet = p.decode(raw)
+                    self.sent.append(packet)
+                    if self.on_send is not None:
+                        await self.on_send(packet)
+
+            async def close(self):
+                self.closes += 1
+
+        wire = Wire()
+        wire.emit(b.NetworkSettingsPacket(compression_algorithm=b.PacketCompressionAlgorithm.NONE))
+        collision = sum(1 << int(flag) for flag in
+                        (b.ActorFlags.HAS_COLLISION, b.ActorFlags.HAS_GRAVITY))
+        abilities = sum(1 << int(flag) for flag in
+                        (b.AbilitiesIndex.FLYING, b.AbilitiesIndex.NO_CLIP, b.AbilitiesIndex.WALK_SPEED))
+        startup = [
+            b.StartGamePacket(runtime_id=17, entity_id=18, block_network_ids_are_hashes=True,
+                              server_version=version),
+            b.UpdateAttributesPacket(runtime_id=17, attribute_data=[
+                b.AttributeData(name="minecraft:movement", current_value=.1, default_value=.1,
+                                max_value=.5, default_max_value=.5)]),
+            b.UpdateAbilitiesPacket(data=b.SerializedAbilitiesData(
+                target_player=18, layers=[b.SerializedAbilitiesData.SerializedLayer(
+                    abilities_set=abilities, ability_values=0, walk_speed=.1)])),
+            b.SetActorDataPacket(id=17, packed_items=b.SynchedActorData.CopyableDataList(data=[
+                b.DataItemEntry(id=0, payload=b.DataItemInt64Payload(value=collision)),
+                b.DataItemEntry(id=26, payload=b.DataItemBytePayload(value=0)),
+                b.DataItemEntry(id=92, payload=b.DataItemInt64Payload(value=0)),
+                b.DataItemEntry(id=130, payload=b.DataItemVec3Payload(value=b.Vec3(x=.6, y=1.8))),
+            ])),
+            b.NetworkChunkPublisherUpdatePacket(position=b.BlockPos(x=3, y=84, z=3), radius=32),
+            b.LevelChunkPacket(pos=b.ChunkPos(x=0, z=0), client_request_sub_chunk_limit=10),
+        ]
+        if startup_fault == "dead":
+            startup.append(b.SetHealthPacket(health=0))
+        elif startup_fault == "creative":
+            startup.append(b.SetPlayerGameTypePacket(player_game_type=b.GameType.CREATIVE))
+        if replay:
+            startup.append(response)
+        if ready:
+            startup.append(b.RespawnPacket(runtime_id=17, state=b.PlayerRespawnState.READY_TO_SPAWN,
+                                           pos=b.Vec3(x=start[0], y=start[1], z=start[2])))
+        startup.append(b.PlayStatusPacket(status=b.PlayStatus.PLAYER_SPAWN))
+        wire.emit(*startup)
+        # Synthetic StartGame has no real vanilla block declarations. Stub
+        # only the static classifier; the actual JOIN, original READY,
+        # gameplay packets, reader, typed writer and clock remain real.
+        with patch("endpilot.login.matches_vanilla_palette", return_value=stock):
+            await bot.join_transport(wire, server_address="127.0.0.1:19132", timeout=2,
+                                     retain_initial_chunks=replay, _owned_dry_navigation=True)
+        return bot, wire, plan, response, goal
+
+    async def test_selected_bot_uses_original_play_reply_and_single_owner(self):
+        import asyncio
+
+        from endpilot.protocol import RawPacket
+
+        bot, wire, plan, response, goal = await self.make_bot(replay=True)
+        p = bot.protocol
+        b = p.binding
+        request_seen = asyncio.Event()
+        seen = []
+
+        def observe(raw):
+            if raw.packet_id == b.SubChunkPacket.ID:
+                seen.append((bot.packets._original_ingress(raw),
+                             bot.packets._original_ingress(RawPacket(raw.header, bytes(raw.body)))))
+
+        bot.packets.subscribe_raw(observe)
+        async def on_send(packet):
+            if type(packet) is b.SubChunkRequestPacket:
+                request_seen.set()
+
+        wire.on_send = on_send
+        # Public typed/raw input and other terrain sends cannot use this lane.
+        with self.assertRaises(PermissionError):
+            await bot.packets.send(b.PlayerAuthInputPacket())
+        with self.assertRaises(PermissionError):
+            await bot.packets.send(plan.query.packet(p), _before_send=lambda: self.fail("foreign callback"))
+        task = asyncio.create_task(bot.navigate(goal, timeout=4))
+        self.addAsyncCleanup(self.cancel_task, task)
+        await asyncio.wait_for(request_seen.wait(), 1)
+        await asyncio.sleep(.07)
+        self.assertEqual([packet for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket], [])
+        wire.emit(response)
+        result = await asyncio.wait_for(task, 4)
+        inputs = [packet for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket]
+        self.assertEqual((result.status, result.reason, result.frames, result.stand_position),
+                         ("unknown", "effect_unobserved", 24, None))
+        self.assertEqual([packet.client_tick for packet in inputs], list(range(1, 25)))
+        self.assertEqual(len([packet for packet in wire.sent if type(packet) is b.SubChunkRequestPacket]), 1)
+        self.assertTrue(all(not packet.move.y for packet in inputs[:4]))
+        self.assertEqual((inputs[-1].move.y, inputs[-1].pos_delta.x, inputs[-1].pos_delta.z), (0., 0., 0.))
+        with self.assertRaises(RuntimeError):
+            _ = bot.position
+        self.assertIsNone(bot._movement)
+        self.assertIs(bot._owned_dry_session.reader, bot.packets._reader_task)
+        self.assertTrue(seen and any(epoch is not None for epoch, _ in seen))
+        self.assertTrue(all(copied is None for _, copied in seen))
+        with self.assertRaises(RuntimeError):
+            await bot.use_item_on((3, 84, 6))
+        self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
+        self.assertIsNone(bot.packets._input_owner)
+
+    async def test_matching_receipt_duplicate_and_inflight_edit_stop(self):
+        import asyncio
+
+        for fault in ("duplicate", "edit", "correction"):
+            with self.subTest(fault=fault):
+                bot, wire, plan, response, goal = await self.make_bot()
+                b = bot.protocol.binding
+                observed = asyncio.Event()
+                edit = (b.UpdateBlockPacket(pos=b.BlockPos(x=3, y=84, z=4))
+                        if fault == "edit" else b.CorrectPlayerMovePredictionPacket())
+                bot.packets.subscribe_raw(
+                    lambda raw: observed.set() if raw.packet_id == type(edit).ID else None)
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        wire.emit(response, response) if fault == "duplicate" else wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket and packet.client_tick == 1:
+                        wire.emit(edit)
+                        await asyncio.wait_for(observed.wait(), 1)
+
+                wire.on_send = on_send
+                result = await bot.navigate(goal, timeout=3)
+                expected = {"duplicate": (0, "terrain_receipt_replaced"),
+                            "edit": (1, "terrain_cell_changed"),
+                            "correction": (1, "navigation_prediction_corrected")}[fault]
+                self.assertEqual((result.frames, result.reason), expected)
+                self.assertEqual(len([packet for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket]),
+                                 expected[0])
+                self.assertIsNone(bot.packets._input_owner)
+                await bot.close()
+
+    async def test_no_ready_or_wrong_stock_and_cancelled_query_retire(self):
+        import asyncio
+
+        for options in ({"ready": False}, {"stock": False}, {"version": "1.26.66"},
+                        {"startup_fault": "dead"}, {"startup_fault": "creative"}):
+            with self.subTest(options=options):
+                bot, wire, plan, response, goal = await self.make_bot(**options)
+                b = bot.protocol.binding
+                result = await bot.navigate(goal, timeout=1)
+                self.assertEqual((result.frames, result.reason), (0, "original_stance_unavailable"))
+                self.assertFalse(any(type(packet) in (b.PlayerAuthInputPacket, b.SubChunkRequestPacket)
+                                     for packet in wire.sent))
+                await bot.close()
+        bot, wire, plan, response, goal = await self.make_bot()
+        b = bot.protocol.binding
+        entered = asyncio.Event()
+
+        async def on_send(packet):
+            if type(packet) is b.SubChunkRequestPacket:
+                entered.set()
+                await asyncio.Event().wait()
+
+        wire.on_send = on_send
+        task = asyncio.create_task(bot.navigate(goal, timeout=4))
+        self.addAsyncCleanup(self.cancel_task, task)
+        await asyncio.wait_for(entered.wait(), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertIsNone(bot.packets._input_owner)
+        self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
+        self.assertFalse(any(type(packet) is b.PlayerAuthInputPacket for packet in wire.sent))
+
+        bot, wire, plan, response, goal = await self.make_bot(expect_reader_error=True)
+        b = bot.protocol.binding
+
+        async def close_reader_on_request(packet):
+            if type(packet) is b.SubChunkRequestPacket:
+                wire.incoming.put_nowait(ConnectionError("PLAY reader ended"))
+
+        wire.on_send = close_reader_on_request
+        result = await bot.navigate(goal, timeout=2)
+        self.assertEqual(result.frames, 0)
+        self.assertIn(result.reason, ("play_reader_ended", "navigation_life_changed"))
+        self.assertFalse(any(type(packet) is b.PlayerAuthInputPacket for packet in wire.sent))
+        self.assertIsNone(bot.packets._input_owner)
+
+    async def test_final_release_and_uncertain_write_preserve_evidence(self):
+        import asyncio
+
+        cases = {
+            "outside": (24, "effect_unobserved"),
+            "final_edit": (24, "terrain_cell_changed"),
+            "uncertain": (0, "navigation_write_uncertain"),
+            "final_uncertain_edit": (23, "terrain_cell_changed"),
+        }
+        for fault, expected in cases.items():
+            with self.subTest(fault=fault):
+                bot, wire, plan, response, goal = await self.make_bot()
+                b = bot.protocol.binding
+                observed = asyncio.Event()
+                bot.packets.subscribe_raw(
+                    lambda raw: observed.set() if raw.packet_id == b.UpdateBlockPacket.ID else None)
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        if fault == "outside" and packet.client_tick == 1:
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=10, y=84, z=4)))
+                            await asyncio.wait_for(observed.wait(), 1)
+                        elif fault.startswith("final_") and packet.client_tick == 24:
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=3, y=84, z=4)))
+                            await asyncio.wait_for(observed.wait(), 1)
+                            if fault == "final_uncertain_edit":
+                                raise RuntimeError("link did not acknowledge final write")
+                        elif fault == "uncertain" and packet.client_tick == 1:
+                            raise RuntimeError("link did not acknowledge first write")
+
+                wire.on_send = on_send
+                result = await bot.navigate(goal, timeout=4)
+                self.assertEqual((result.frames, result.reason), expected)
+                self.assertEqual((result.status, result.stand_position), ("unknown", None))
+                self.assertIsNone(bot.packets._input_owner)
+                self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
+                await bot.close()
+
+    async def cancel_task(self, task):
+        task.cancel()
+        await __import__("asyncio").gather(task, return_exceptions=True)
