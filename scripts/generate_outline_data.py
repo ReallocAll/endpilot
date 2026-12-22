@@ -350,7 +350,16 @@ def _sampled_dry_owner_contained(rows, block_types):
     if small_flowers != {row["name"] for row in block_types
                           if row["material_type"] == 8 and "fertilize_area" in row["tags"]}:
         raise ValueError("unexpected stock small-flower family")
+    # Exact stock singletons physically witnessed outside the protected sweep
+    # in the p2225 dry sand-plant-halo contrast. Selection offset is not a
+    # collision shape or permission for body/support contact.
+    dry_plants = {
+        "minecraft:deadbush": (4209375573, False, True),
+        "minecraft:short_dry_grass": (1208577191, True, False),
+        "minecraft:tall_dry_grass": (935230755, True, False),
+    }
     expected = {
+        **{name: {()} for name in dry_plants},
         **{name: {()} for name in small_flowers},
         "minecraft:bush": {()},
         "minecraft:fern": {()},
@@ -376,7 +385,13 @@ def _sampled_dry_owner_contained(rows, block_types):
         shape = (tuple(_UNIT_COLLISION[0]),) if leaf else ()
         # Fern and small flowers have position-offset selection bounds.
         # Only their physical collision is relevant to this exterior bound.
-        offset_selection = name == "minecraft:fern" or name in small_flowers
+        plant = dry_plants.get(name)
+        if plant is not None and (row["id"] & 0xFFFFFFFF != plant[0]
+                                  or row["water_detection_rule"]["can_contain_liquid"] is not plant[2]
+                                  or row["friction"] != .6):
+            raise ValueError(f"unexpected dry exterior singleton for {name}")
+        offset_selection = (name == "minecraft:fern" or name in small_flowers
+                            or plant is not None and plant[1])
         if (state not in expected[name] or row["is_solid"] is not False or row["full_support_faces"] != 0
                 or _exported_collision_shape(row) != shape
                 or classify(row)[0] != ("position_offset" if offset_selection else "static")

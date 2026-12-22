@@ -106,6 +106,41 @@ class DryNavigationContracts(IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             await connection.send(packets[-1],_input_owner=owner)
 
+    def test_dry_plant_singletons_are_exterior_only(self):
+        from endpilot._navigation_terrain import fit_roles, standing_box, TerrainFit
+        from endpilot.block_data import vanilla_block_state
+
+        roles = standing_box((1, 64, 1), (1, 64, 2))
+        air = _lookup_state_ids("minecraft:air", {})[1]
+        stone = _lookup_state_ids("minecraft:stone", {})[1]
+        water = _lookup_state_ids("minecraft:water", {"liquid_depth": 0})[1]
+        dry = {pos: (stone if pos in roles.support else air, None) for pos in roles.owners}
+        halo = (0, 64, 1)
+        body = (1, 64, 1)
+        support = (1, 63, 1)
+        self.assertIn(halo, roles.owners - roles.body - roles.support)
+        self.assertEqual(fit_roles(roles, dry), TerrainFit.CLEAR)
+        for name, runtime_id in (("deadbush", 4209375573),
+                                 ("short_dry_grass", 1208577191),
+                                 ("tall_dry_grass", 935230755)):
+            with self.subTest(name=name):
+                self.assertEqual(_lookup_state_ids("minecraft:" + name, {})[1], runtime_id)
+                state = vanilla_block_state(runtime_id, hashed=True)
+                self.assertTrue(state.dry_owner_contained)
+                self.assertFalse(state.is_air)
+                self.assertIsNone(state.collision_boxes)
+                self.assertIsNone(state.dry_collision_boxes)
+                for extra in (None, air):
+                    self.assertEqual(fit_roles(roles, dry | {halo: (runtime_id, extra)}),
+                                     TerrainFit.CLEAR)
+                    for pos in (body, support):
+                        self.assertEqual(fit_roles(roles, dry | {pos: (runtime_id, extra)}),
+                                         TerrainFit.UNKNOWN)
+                self.assertEqual(fit_roles(roles, dry | {halo: (runtime_id, water)}),
+                                 TerrainFit.UNKNOWN)
+                self.assertEqual(fit_roles(roles, {p: row for p, row in dry.items() if p != halo}),
+                                 TerrainFit.UNKNOWN)
+
     def test_partial_foreign_or_unknown_geometry_cannot_compile(self):
         p=self.protocol
         reply=dry_reply(p,self.plan)
