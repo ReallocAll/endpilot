@@ -1,10 +1,11 @@
 """Proof of bounded ordinary dry sand backing, not a movement grant."""
 
 from dataclasses import dataclass
+from typing import Callable
 
 from ._navigation_terrain import (
     Cell, Rows, TerrainRoles, _dry_primary, _dry_states, _full_dry_floor,
-    section_group, signed_section,
+    TerrainFit, fit_roles, section_group, signed_section,
 )
 from .block_data import vanilla_block_state
 
@@ -127,3 +128,74 @@ def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
             y -= 1
         dependencies.update(chain)
     return SandBacking(frozenset(support), frozenset(halo), frozenset(dependencies))
+
+
+@dataclass(frozen=True, slots=True)
+class AdjacentSandNeed:
+    owners: frozenset[Cell]
+    known: frozenset[Cell]
+
+
+def adjacent_sand_need(roles: TerrainRoles, rows: Rows, *,
+                       registered: frozenset[Cell],
+                       charge: Callable[[], None] | None = None) -> AdjacentSandNeed | None:
+    """Observation-only need for one adjacent lower signed group.
+
+    This deliberately does not return SandBacking or TerrainFit.CLEAR.
+    All non-sand roles must already be independently clear; incomplete
+    exact ordinary sand chains may ask for their adjacent lower owners.
+    No route or movement is granted from a pending chain.
+    """
+    if (not roles.owners or not roles.support <= roles.owners
+            or not roles.body <= roles.owners or roles.support & roles.body
+            or not roles.owners <= rows.keys() <= registered
+            or len(registered) > 4096 or section_group(registered) is None):
+        return None
+    keys = {signed_section(p) for p in registered}
+    states = _dry_states()
+    known = set(roles.owners)
+    missing = set()
+    lowest = min((y for _, y, _ in roles.body), default=None)
+    for owner in sorted(roles.owners):
+        if charge is not None:
+            charge()
+        primary = _dry_primary(rows.get(owner), states)
+        if primary is None:
+            return None
+        if primary != _SAND:
+            # Observation eligibility is stricter than the full role
+            # fitter: a singleton cannot claim lower exterior water.
+            # No pending sand is ever presented as a proved floor.
+            singleton = frozenset({owner})
+            role = TerrainRoles(singleton, roles.support & singleton, roles.body & singleton)
+            if fit_roles(role, rows) is not TerrainFit.CLEAR:
+                return None
+            continue
+        if (owner in roles.body or owner not in roles.support
+                and (lowest is None or owner[1] + 1 > lowest)):
+            return None
+        x, y, z = owner
+        while True:
+            if charge is not None:
+                charge()
+            pos = (x, y, z)
+            if pos not in rows:
+                # Only an intact chain ending on the last registered
+                # signed row can request one adjacent lower section.
+                if (pos in registered or signed_section(pos) in keys or y < -64
+                        or y & 15 != 15 or signed_section((x, y + 1, z)) not in keys):
+                    return None
+                missing.update((x, h, z) for h in range(y, y - 16, -1))
+                if len(registered | missing) > 4096:
+                    return None
+                break
+            value = _dry_primary(rows[pos], states)
+            known.add(pos)
+            if _ordinary_cube(value, _SANDSTONE, "minecraft:sandstone"):
+                break
+            if not _ordinary_cube(value, _SAND, "minecraft:sand"):
+                return None
+            y -= 1
+    if not missing or section_group(registered | missing) is None:
+        return None
+    return AdjacentSandNeed(frozenset(missing), frozenset(known))

@@ -8,7 +8,7 @@ from time import perf_counter_ns
 
 from bedrock_protocol import DecodeError
 
-from ._navigation_dry_action import DryActionPlan
+from ._navigation_dry_action import DryActionPlan, NeedSandBacking
 from ._navigation_frontier import _route_owners, finish_frontier, initial_frontier, propose_frontier
 from ._navigation_motion import DryFrame, NoDryMotion, _MAX_PROGRAM_FRAMES, forward_tail
 from ._navigation_opening import OpeningCapture
@@ -108,6 +108,7 @@ class _ExpiredNavigationSlot(Exception):
 class _ReadCut:
     query: SectionQuery
     required_owners: frozenset[Cell]
+    backing_only: bool = False
 
 
 class OwnedDrySession:
@@ -140,6 +141,8 @@ class OwnedDrySession:
         self._watched_owners = set()
         self._dirty_fringe = set()
         self._handoff: tuple[DryFrame, int] | None = None
+        self._backing_source = None
+        self._backing_ready = False
         self._expected_packet = None
         self._expected_raw = None
         self._entered = False
@@ -217,7 +220,17 @@ class OwnedDrySession:
                     or len(self._registered_owners | self._query.owners) > 4096
                     or any(not set(query.keys).isdisjoint(self._query.keys) for query, _ in self._reads)):
                 raise PermissionError("terrain request is not the next disjoint registered cut")
-            if index:
+            if self._read_cuts[index].backing_only:
+                # Observation-only extension: exactly one proved original
+                # receipt, before *any* player input. This is not a
+                # movement handoff or a fabricated neutral frame.
+                if (index != 1 or self._dynamic or self._plan.stages
+                        or self._definite_frames or self._handoff is not None
+                        or self._backing_source is None
+                        or self._backing_source[0] is not self._reads[0][0]
+                        or self._backing_source[1] != self._reads[0][1]):
+                    raise PermissionError("backing read has no original opening receipt")
+            elif index:
                 if self._handoff is None:
                     raise PermissionError("frontier read has no definite neutral handoff")
                 terminal, tick = self._handoff
@@ -232,6 +245,7 @@ class OwnedDrySession:
                 self._handoff = None
         elif (type(packet) is not b.PlayerAuthInputPacket or self._reply is None
               or self._request_epoch is None
+              or (self._backing_source is not None and not self._backing_ready)
               or packet.client_tick != self._definite_frames + 1 or self._input_slot is None):
             raise PermissionError("input lacks the current original terrain receipt and slot")
         elif entering:
@@ -307,7 +321,8 @@ class OwnedDrySession:
             if any(not self.publication.allows(query) for query, _ in self._reads):
                 self._invalidate("terrain_publication_lost")
                 return
-            if (self._dynamic and len(self._reads) < len(self._read_cuts)
+            if ((self._dynamic or self._backing_source is not None)
+                    and len(self._reads) < len(self._read_cuts)
                     and not self.publication.allows(self._read_cuts[len(self._reads)].query)):
                 self._invalidate("terrain_publication_lost")
                 return
@@ -364,7 +379,24 @@ class OwnedDrySession:
                            and (center == query.center or not keys.isdisjoint(query.keys))]
                 if not matches:
                     return
-                if (len(matches) != 1 or matches[0][0] is not self._query
+                if self._backing_source is not None:
+                    # Two vertical single-section queries can share a
+                    # canonical center while their exact Y offsets differ.
+                    # Only a complete exact current key/offset set may
+                    # disambiguate that center, and old-key overlap never can.
+                    offsets = {_xyz(entry.sub_chunk_pos_offset) for entry in packet.sub_chunk_data}
+                    exact = [(query, cut) for query, cut in matches
+                             if center == query.center and keys == set(query.keys)
+                             and offsets == set(query.offsets)
+                             and len(packet.sub_chunk_data) == len(query.keys)]
+                    if (len(exact) != 1 or exact[0][0] is not self._query
+                            or exact[0][1] != self._request_epoch or self._reply is not None
+                            or any(query is not self._query and not keys.isdisjoint(query.keys)
+                                   for query, _ in matches)):
+                        self._invalidate("terrain_receipt_replaced")
+                    else:
+                        self._reply = raw
+                elif (len(matches) != 1 or matches[0][0] is not self._query
                         or matches[0][1] != self._request_epoch or self._reply is not None):
                     # The retained earlier cut remains watched. A replacement
                     # cannot be interpreted as the reply to a new disjoint read.
@@ -400,7 +432,7 @@ class OwnedDrySession:
             raise NoDryRoute("frontier_geometry_unproven")
         self._watched_owners.update(needed)
 
-    def _append_read_cut(self, query, required):
+    def _append_read_cut(self, query, required, *, backing_only=False):
         # The cut declares owners, not a future movement endpoint. Actual
         # registration/epoch fencing still happens only at link entry.
         oldkeys = {key for cut in self._read_cuts for key in cut.query.keys}
@@ -409,7 +441,7 @@ class OwnedDrySession:
                 or not oldkeys.isdisjoint(query.keys)
                 or len(owners | query.owners) > 4096 or len(self._read_cuts) >= 5):
             raise NoDryRoute("frontier_scope_unavailable")
-        self._read_cuts.append(_ReadCut(query, required))
+        self._read_cuts.append(_ReadCut(query, required, backing_only))
 
     async def _wait(self, predicate):
         while self._current() and not predicate():
@@ -465,6 +497,41 @@ class OwnedDrySession:
         await self._write(query.packet(self.protocol))
         await self._wait(lambda: self._reply is not None)
         return self._reply
+
+    async def _finish_backing(self, first, needed, *, max_frames, work_budget):
+        if (self._plan.stages or self._dynamic or self._definite_frames
+                or len(self._reads) != 1 or self._backing_source is not None
+                or not self._current() or not self.packets._navigation_boundary_clear()
+                or first is not self._reply or not self.publication.allows(needed.read.query)):
+            raise NoDryRoute("sand_backing_scope_unavailable")
+        remaining_ns = int((self._deadline - asyncio.get_running_loop().time()) * 1_000_000_000)
+        if needed.read.frame_count * TICK_PERIOD_NS > remaining_ns:
+            raise NoDryMotion("sand_backing_time_budget")
+        first_query, first_epoch = self._reads[0]
+        if (first_query is not self._query or first_epoch != self._request_epoch
+                or not self.controls.current()):
+            raise NoDryRoute("sand_backing_scope_unavailable")
+        first_rows = first_query.decode(self.protocol, first)
+        clean = {pos: row for pos, row in first_rows.items() if pos not in self._dirty_fringe}
+        # Keep the exact observed roles and known prefix of every pending
+        # sand chain watched while the lower observation is in flight.
+        self._promote_owners(needed.read.known, clean)
+        self._backing_source = first_query, first_epoch, first
+        self._append_read_cut(needed.read.query, frozenset(), backing_only=True)
+        reply = await self._read_stage(needed.read.query)
+        await self._wait_boundary()
+        route, frames, clean = self._plan.compile_backed(
+            self.protocol, first, needed.read, reply, max_frames=max_frames,
+            dirty=frozenset(self._dirty_fringe), work_budget=work_budget)
+        # The additional passive receipt and reproof may have consumed
+        # time reserved by the first preflight. Do not begin a program
+        # that already cannot fit the original full neutral-ended budget.
+        remaining_ns = int((self._deadline - asyncio.get_running_loop().time()) * 1_000_000_000)
+        if len(frames) * TICK_PERIOD_NS > remaining_ns:
+            raise NoDryMotion("sand_backing_time_budget")
+        self._promote_owners(self._plan.single_dependencies(route), clean)
+        self._backing_ready = True
+        return route, frames
 
     async def _submit_frames(self, frames, last_tick, earliest_ns):
         for frame in frames:
@@ -682,8 +749,13 @@ class OwnedDrySession:
                     else:
                         if self._plan.base_owners is not None or self._plan.sand_extra is not None:
                             await self._wait_boundary()
-                        route, frames = self._plan.compile(
-                            self.protocol, reply, max_frames=remaining, dirty=frozenset(self._dirty_fringe))
+                        try:
+                            route, frames = self._plan.compile(
+                                self.protocol, reply, max_frames=remaining, dirty=frozenset(self._dirty_fringe),
+                                work_budget=work_budget, allow_adjacent_backing=True)
+                        except NeedSandBacking as needed:
+                            route, frames = await self._finish_backing(
+                                reply, needed, max_frames=remaining, work_budget=work_budget)
                         needed = self._plan.single_dependencies(route)
                         if needed:
                             if (not self._current() or not self.packets._navigation_boundary_clear()

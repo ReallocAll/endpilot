@@ -12,7 +12,8 @@ from math import floor, isfinite
 from ._navigation_motion import DryFrame, NoDryMotion, XYZ, compile_dry_motion, compile_dry_resume, opening_reverse
 from ._navigation_plan import DryRoute, DryWorkBudget, GroundBounds, NoDryRoute, dry_route_candidates
 from ._navigation_sections import SectionQuery
-from ._navigation_sand import _SAND, UnprovedSand, prove_sand_backing, reserve_sand_descendants
+from ._navigation_sand import (_SAND, UnprovedSand, adjacent_sand_need,
+                               prove_sand_backing, reserve_sand_descendants)
 from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, fit_roles, fit_standing, signed_section, standing_box
 from .navigation import FootGoal, XZGoal
 from .protocol import Protocol, RawPacket
@@ -146,6 +147,21 @@ def _cold_frontier_route(rows: Rows, start: Cell, goal: Cell, cold: SectionQuery
 
 
 @dataclass(frozen=True, slots=True)
+class BackingRead:
+    query: SectionQuery
+    known: frozenset[Cell]
+    frame_count: int
+
+
+class NeedSandBacking(NoDryRoute):
+    """An observation-only proposal; never a partially compiled path."""
+
+    def __init__(self, read: BackingRead):
+        super().__init__("sand_backing_read_required")
+        self.read = read
+
+
+@dataclass(frozen=True, slots=True)
 class DryActionPlan:
     start: Cell
     target: Cell
@@ -273,7 +289,8 @@ class DryActionPlan:
         return self._height_owners(route.cells[-1][1]) | route.sand_dependencies
 
     def compile(self, protocol: Protocol, reply: RawPacket, *, max_frames: int=160,
-                dirty: frozenset[Cell] = frozenset()
+                dirty: frozenset[Cell] = frozenset(),
+                work_budget: DryWorkBudget | None = None, allow_adjacent_backing: bool = False
                 ) -> tuple[DryRoute,tuple[DryFrame,...]]:
         """Decode exactly the one expected reply and predict a neutral-ended program.
 
@@ -285,7 +302,7 @@ class DryActionPlan:
         ordinary = self.query if not self.sand_extra else SectionQuery(self.ordinary_owners)
         base = ordinary if self.base_owners is None else SectionQuery(self.base_owners)
         rows = base.decode(protocol, reply)
-        budget = DryWorkBudget()
+        budget = work_budget if work_budget is not None else DryWorkBudget()
         refusal = None
         attempts = 0
 
@@ -351,8 +368,78 @@ class DryActionPlan:
             result = try_goal(clean, self.target, None, 2, sand_registered=self.query.owners)
             if result is not None:
                 return result
+            if allow_adjacent_backing and attempts == 0:
+                read = self._adjacent_backing(clean, max_frames=max_frames, charge=budget.spend)
+                if read is not None:
+                    raise NeedSandBacking(read)
         raise refusal or NoDryRoute("ordinary_plan_unavailable")
 
+
+    def _adjacent_backing(self, rows: Rows, *, max_frames: int, charge=None) -> BackingRead | None:
+        # A single straight same-height corridor has a complete, bounded
+        # necessary sweep. No unproved detour or vertical movement may
+        # solicit another packet.
+        dx = self.target[0] - self.start[0]
+        dz = self.target[2] - self.start[2]
+        direction = (dx > 0) - (dx < 0), 0, (dz > 0) - (dz < 0)
+        if (self.stages or self.sand_extra is None or self.start[1] != self.target[1]
+                or bool(dx) == bool(dz) or direction == opening_reverse(self.look)):
+            return None
+        pending = adjacent_sand_need(standing_box(self.start, self.target), rows,
+                                     registered=self.query.owners, charge=charge)
+        if pending is None:
+            return None
+        try:
+            query = SectionQuery(pending.owners)
+        except ValueError:
+            return None
+        if not set(query.keys).isdisjoint(self.query.keys):
+            return None
+        # A nominal tape's length is a pure budget preflight. Discard
+        # it; no geometry or input authority follows from this estimate.
+        direct = DryRoute(tuple(tuple(a + i * b for a, b in zip(self.start, direction, strict=True))
+                                for i in range(abs(dx) + abs(dz) + 1)))
+        count = len(compile_dry_motion(direct, self.ready, self.look, max_frames=max_frames))
+        return BackingRead(query, pending.known, count)
+
+    def compile_backed(self, protocol: Protocol, first: RawPacket, read: BackingRead,
+                       reply: RawPacket, *, max_frames: int, dirty: frozenset[Cell],
+                       work_budget: DryWorkBudget
+                       ) -> tuple[DryRoute, tuple[DryFrame, ...], Rows]:
+        """Re-prove the original same-height goal from two actual receipts."""
+        initial = self.query.decode(protocol, first)
+        clean = {pos: row for pos, row in initial.items() if pos not in dirty}
+        if self._adjacent_backing(clean, max_frames=max_frames, charge=work_budget.spend) != read:
+            raise NoDryRoute("sand_backing_unproved")
+        further = read.query.decode(protocol, reply)
+        registered = self.query.owners | read.query.owners
+        if (not self.query.owners.isdisjoint(read.query.owners)
+                or len(registered) > 4096):
+            raise NoDryRoute("sand_registration_unavailable")
+        clean.update({pos: row for pos, row in further.items() if pos not in dirty})
+        roles = standing_box(self.start, self.target)
+        try:
+            proof = prove_sand_backing(roles, clean, registered=registered)
+        except UnprovedSand as error:
+            raise NoDryRoute("sand_backing_unproved") from error
+        if fit_standing(self.start, self.target, clean, sand_registered=registered) is not TerrainFit.CLEAR:
+            raise NoDryRoute("sand_backing_unproved")
+        refusal = None
+        routes = dry_route_candidates(clean, self.start, self.target, self.bounds,
+                                      excluded_heading=opening_reverse(self.look),
+                                      work_budget=work_budget, sand_registered=registered)
+        for route in islice(routes, 2):
+            try:
+                # This is a straight corridor; the complete sweep proof
+                # contains all of the actual route's backing dependencies.
+                route = replace(route, sand_dependencies=proof.dependencies)
+                frames = compile_dry_motion(route, self.ready, self.look, max_frames=max_frames)
+                if len(frames) != read.frame_count:
+                    raise NoDryMotion("sand_backing_program_changed")
+                return route, frames, clean
+            except NoDryMotion as error:
+                refusal = error
+        raise refusal or NoDryRoute("sand_backing_unproved")
 
     def _frontier_roles(self, index: int) -> TerrainRoles:
         end = self.stages[index].end
