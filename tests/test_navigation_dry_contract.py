@@ -30,7 +30,7 @@ def signed_varint(value):
     return bytes(result+[value])
 
 
-def dry_reply(protocol, plan, *, missing_floor=None, obstacle=None, actor=None, floor_holes=frozenset()):
+def dry_reply(protocol, plan, *, missing_floor=None, obstacle=None, actor=None, floor_holes=frozenset(), extra_obstacles=frozenset()):
     b=protocol.binding
     stone=_lookup_state_ids("minecraft:stone",{})[1]
     entries=[]
@@ -41,7 +41,7 @@ def dry_reply(protocol, plan, *, missing_floor=None, obstacle=None, actor=None, 
             for bit in range(32):
                 j=i+bit
                 pos=((key[0]<<4)+(j>>8),(key[1]<<4)+(j&15),(key[2]<<4)+((j>>4)&15))
-                if (pos[1]==plan.start[1]-1 and pos!=missing_floor and pos not in floor_holes) or pos==obstacle:
+                if (pos[1]==plan.start[1]-1 and pos!=missing_floor and pos not in floor_holes) or pos==obstacle or pos in extra_obstacles:
                     word|=1<<bit
             words.append(word)
         data=bytes((9,1,key[1]&255,3))+pack('<128I',*words)
@@ -116,7 +116,13 @@ class DryNavigationContracts(IsolatedAsyncioTestCase):
                 self.plan.compile(p,p.encode(reply))
         goal=self.plan.target
         floor=(goal[0],goal[1]-1,goal[2])
-        for changes in ({"missing_floor":floor},{"obstacle":goal},{"actor":goal}):
+        # A single full cube at the nominal target can itself support a
+        # higher XZ endpoint. A three-cell column blocks all admitted heights.
+        raised = p.encode(dry_reply(p,self.plan,obstacle=goal))
+        route, _ = self.plan.compile(p,raised)
+        self.assertEqual(route.cells[-1], (goal[0], goal[1] + 1, goal[2]))
+        wall = frozenset((goal[0], goal[1] + h, goal[2]) for h in range(3))
+        for changes in ({"missing_floor":floor},{"extra_obstacles":wall},{"actor":goal}):
             with self.subTest(changes=changes), self.assertRaises(NoDryRoute):
                 self.plan.compile(p,p.encode(dry_reply(p,self.plan,**changes)))
 
@@ -170,7 +176,7 @@ class _VirtualInputClock:
 
 class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
     async def make_bot(self, *, replay=False, version="1.26.65", ready=True, stock=True,
-                       startup_fault=None, expect_reader_error=False, unit_route=None, staged_goal=None):
+                       startup_fault=None, expect_reader_error=False, unit_route=None, staged_goal=None, xz_height=False):
         import asyncio
         from unittest.mock import patch
 
@@ -198,9 +204,11 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
 
             x, y, z = unit_route[0]
             start = (x + .5, y + 1.62001037597656, z + .5)
-            goal = FootGoal(unit_route[-1])
+            goal = XZGoal(unit_route[-1][::2]) if xz_height else FootGoal(unit_route[-1])
             plan = DryActionPlan.from_opening(start, (0., 0.), goal)
-            response = _terrain_reply(p, plan, {(a, b - 1, c) for a, b, c in unit_route})
+            solids = ({(a, yy, c) for a, y, c in unit_route for yy in range(min(q[1] for q in unit_route) - 1, y)}
+                      if xz_height else {(a, b - 1, c) for a, b, c in unit_route})
+            response = _terrain_reply(p, plan, solids)
 
         class Wire:
             def __init__(self):
@@ -954,6 +962,58 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 self.assertEqual([packet.client_tick for packet in wire.sent
                                   if type(packet) is b.PlayerAuthInputPacket], list(range(1, result.frames + 1)))
                 self.assertIsNone(bot.packets._input_owner)
+                await bot.close()
+
+    async def test_single_cut_xz_height_same_reader_and_dirty_band(self):
+        # Real synthetic transport/reader/clock/ownership; no runtime test patch
+        # beyond the existing synthetic JOIN palette classification.
+        for fault in ("unselected_edit", "selected_dirty", "promoted_edit", "reader_life", "owner_lost"):
+            with self.subTest(fault=fault):
+                heights = (70,) * 8 if fault == "unselected_edit" else (70, 70, 69, 69, 69, 68, 68, 68)
+                cells = tuple((3, y, z + 3) for z, y in enumerate(heights))
+                bot, wire, plan, response, goal = await self.make_bot(unit_route=cells, xz_height=True)
+                p, b = bot.protocol, bot.protocol.binding
+                route, frames = plan.compile(p, p.encode(response))
+                old = plan.read_stages[0].required_owners
+                fringe = plan.query.owners - old
+                critical = min(fringe if fault == "unselected_edit" else plan.single_dependencies(route) - old)
+                edit = b.UpdateBlockPacket(pos=b.BlockPos(x=critical[0], y=critical[1], z=critical[2]))
+                observed = asyncio.Event()
+                bot.packets.subscribe_raw(lambda raw: observed.set() if raw.packet_id == type(edit).ID else None)
+                reader = bot.packets._reader_task
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        if fault in ("unselected_edit", "selected_dirty"):
+                            wire.emit(edit, response)
+                        elif fault == "reader_life":
+                            wire.emit(b.SetHealthPacket(health=0), response)
+                        elif fault == "owner_lost":
+                            bot.packets._revoke_player_input(bot._owned_dry_session.owner)
+                            wire.emit(response)
+                        else:
+                            wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket and packet.client_tick == 1 and fault == "promoted_edit":
+                        wire.emit(edit)
+                        await observed.wait()
+                wire.on_send = on_send
+                result = await bot.navigate(goal, timeout=5)
+                expected = len(frames) if fault == "unselected_edit" else 1 if fault == "promoted_edit" else 0
+                self.assertEqual((result.status, result.frames, result.stand_position), ("unknown", expected, None))
+                if fault == "unselected_edit":
+                    self.assertEqual(result.reason, "effect_unobserved")
+                elif fault == "promoted_edit":
+                    self.assertEqual(result.reason, "terrain_cell_changed")
+                elif fault == "reader_life":
+                    self.assertEqual(result.reason, "navigation_life_changed")
+                elif fault == "owner_lost":
+                    self.assertEqual(result.reason, "navigation_input_owner_lost")
+                requests = [p.encode(packet) for packet in wire.sent if type(packet) is b.SubChunkRequestPacket]
+                self.assertEqual(requests, [p.encode(plan.query.packet(p))])
+                inputs = [p.encode(packet) for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket]
+                self.assertEqual(inputs, [p.encode(frame.packet(p, i)) for i, frame in enumerate(frames[:expected], 1)])
+                self.assertIs(bot._owned_dry_session.reader, reader)
+                self.assertIsNone(bot.packets._input_owner)
+                self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
                 await bot.close()
 
     async def cancel_task(self, task):

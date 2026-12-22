@@ -154,10 +154,11 @@ class DryActionPlan:
     query: SectionQuery
     height_bounds: tuple[int, int] | None = None
     stages: tuple[DryStage, ...] = ()
+    base_owners: frozenset[Cell] | None = None
 
     @property
     def read_stages(self) -> tuple[DryStage, ...]:
-        return self.stages or (DryStage(self.start, self.target, self.query),)
+        return self.stages or (DryStage(self.start, self.target, self.query, self.base_owners),)
 
     @classmethod
     def from_opening(cls, ready: XYZ, look: tuple[float,float], goal: XZGoal | FootGoal) -> "DryActionPlan":
@@ -214,9 +215,33 @@ class DryActionPlan:
                 raise
             stages = _axial_stages(start, target, owners)
             return cls(start, target, ready, look, bounds, stages[0].query, None, stages)
+        if type(goal) is XZGoal:
+            base = query.owners
+            keys = set(query.keys)
+            for height in (y - 1, y + 1, y - 2, y + 2):
+                if not -63 <= height <= 317:
+                    continue
+                step = 1 if height > y else -1
+                band = frozenset().union(*(plane(h) for h in range(y, height + step, step)))
+                if {signed_section(pos) for pos in band} <= keys and len(owners | band) <= 4096:
+                    owners |= band
+            if owners != base:
+                return cls(start, target, ready, look, bounds, SectionQuery(owners), base_owners=base)
         return cls(start, target, ready, look, bounds, query, height_bounds)
 
-    def compile(self, protocol: Protocol, reply: RawPacket, *, max_frames: int=160
+    def _height_owners(self, height: int):
+        y = self.start[1]
+        return frozenset().union(*(standing_box((self.start[0], h, self.start[2]),
+                                               (self.target[0], h, self.target[2])).owners
+                                  for h in range(min(y, height), max(y, height) + 1)))
+
+    def single_dependencies(self, route: DryRoute) -> frozenset[Cell]:
+        if self.base_owners is None or route.cells[-1][1] == self.start[1]:
+            return frozenset()
+        return self._height_owners(route.cells[-1][1])
+
+    def compile(self, protocol: Protocol, reply: RawPacket, *, max_frames: int=160,
+                dirty: frozenset[Cell] = frozenset()
                 ) -> tuple[DryRoute,tuple[DryFrame,...]]:
         """Decode exactly the one expected reply and predict a neutral-ended program.
 
@@ -225,20 +250,54 @@ class DryActionPlan:
         """
         if self.stages:
             raise NoDryRoute("staged_route_needs_current_stage")
-        rows=self.query.decode(protocol,reply)
-        routes=dry_route_candidates(rows,self.start,self.target,self.bounds,
-                                    excluded_heading=opening_reverse(self.look),
-                                    height_bounds=self.height_bounds)
-        refusal=None
-        for route in islice(routes,2):
+        base = self.query if self.base_owners is None else SectionQuery(self.base_owners)
+        rows = base.decode(protocol, reply)
+        budget = DryWorkBudget()
+        refusal = None
+        attempts = 0
+
+        def try_goal(view, target, band, limit):
+            nonlocal attempts, refusal
             try:
-                return route,compile_dry_motion(route,self.ready,self.look,max_frames=max_frames)
-            except NoDryMotion as error:
+                routes = dry_route_candidates(view, self.start, target, self.bounds,
+                                              excluded_heading=opening_reverse(self.look),
+                                              height_bounds=band, work_budget=budget)
+                for route in islice(routes, limit):
+                    attempts += 1
+                    try:
+                        return route, compile_dry_motion(route, self.ready, self.look, max_frames=max_frames)
+                    except NoDryMotion as error:
+                        if refusal is None:
+                            refusal = error
+            except NoDryRoute as error:
+                if str(error) == "planning_budget":
+                    raise
                 if refusal is None:
-                    refusal=error
-        if refusal is not None:
-            raise refusal
-        raise NoDryRoute("ordinary_plan_unavailable")
+                    refusal = error
+            return None
+
+        result = try_goal(rows, self.target, self.height_bounds, 2)
+        if result is not None:
+            return result
+        if self.base_owners is not None:
+            expanded = self.query.decode(protocol, reply)
+            y = self.start[1]
+            for h in (y - 1, y + 1, y - 2, y + 2):
+                if attempts >= 3:
+                    break
+                if not -63 <= h <= 317:
+                    continue
+                needed = self._height_owners(h)
+                if not needed <= expanded.keys() or needed & dirty:
+                    continue
+                target = self.target[0], h, self.target[2]
+                view = {pos: expanded[pos] for pos in needed}
+                if fit_standing(target, target, view) is not TerrainFit.CLEAR:
+                    continue
+                result = try_goal(view, target, (min(y, h), max(y, h)), min(2, 3 - attempts))
+                if result is not None:
+                    return result
+        raise refusal or NoDryRoute("ordinary_plan_unavailable")
 
 
     def _frontier_roles(self, index: int) -> TerrainRoles:

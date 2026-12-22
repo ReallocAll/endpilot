@@ -23,7 +23,7 @@ def _signed_varint(value):
     return bytes(result + [value])
 
 
-def _terrain_reply(protocol, plan, solids):
+def _terrain_reply(protocol, plan, solids, *, actor=None):
     b = protocol.binding
     air = _lookup_state_ids("minecraft:air", {})[1]
     stone = _lookup_state_ids("minecraft:stone", {})[1]
@@ -37,6 +37,13 @@ def _terrain_reply(protocol, plan, solids):
                 words[bit >> 5] |= 1 << (bit & 31)
         body = bytes((9, 1, key[1] & 255, 3)) + pack("<128I", *words)
         body += _signed_varint(2) + _signed_varint(air) + _signed_varint(stone)
+        if actor is not None and tuple(v >> 4 for v in actor) == key:
+            from bedrock_protocol import nbt
+            packet = b.BlockActorDataPacket(pos=b.BlockPos(x=0, y=0, z=0), data=nbt.CompoundTag({
+                "id": nbt.StringTag("FlowerPot"),
+                **{axis: nbt.IntTag(v) for axis, v in zip("xyz", actor, strict=True)},
+            }))
+            body += b.encode(packet)[3:]
         entries.append(b.SubChunkPacket.SubChunkPacketData(
             sub_chunk_pos_offset=offset, result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS,
             serialized_sub_chunk=body,
@@ -143,12 +150,12 @@ class DryUnitHeightContracts(TestCase):
                 self.assertAlmostEqual(frames[-1].position[1], heights[-1] + 1.62, places=4)
                 self.assertLessEqual(abs(frames[-1].position[2] - len(cells) + .5), .12)
                 if heights[0] == heights[-1]:
-                    # The original strict XZ read has exactly the same signed
-                    # request bytes but does not attempt an elevation detour.
+                    # This XZ extension chooses distinct endpoint heights,
+                    # not a same-height detour that needs a composed band.
                     level = DryActionPlan.from_opening(plan.ready, plan.look, XZGoal(cells[-1][::2]))
                     self.assertEqual(self.protocol.encode(level.query.packet(self.protocol)),
                                      self.protocol.encode(plan.query.packet(self.protocol)))
-                    self.assertLess(level.query.owners, plan.query.owners)
+                    self.assertLess(level.read_stages[0].required_owners, plan.query.owners)
                     with self.assertRaises(NoDryRoute):
                         level.compile(self.protocol, reply)
                 with self.assertRaisesRegex(NoDryMotion, "input_budget"):
@@ -189,3 +196,46 @@ class DryUnitHeightContracts(TestCase):
                             ((.5, 67.62001037597656, .5), (0, 64, 7))):
             with self.subTest(ready=ready), self.assertRaisesRegex(NoDryRoute, "unsupported_goal_height_scope"):
                 DryActionPlan.from_opening(ready, (0., 0.), FootGoal(goal))
+
+    def test_xz_same_signed_reply_selects_only_proved_nonlevel_target(self):
+        for heights, expected in (((70,) * 8, 43), ((70, 70, 69, 69, 69, 68, 68, 68), 61),
+                                  ((70, 70, 71, 71, 72, 72, 72), 68)):
+            cells, exact, _ = self._terrace(heights)
+            plan = DryActionPlan.from_opening(exact.ready, exact.look, XZGoal(cells[-1][::2]))
+            solids = {(0, y, z) for z, top in enumerate(heights) for y in range(min(heights) - 1, top)}
+            base = plan.read_stages[0].base_query
+            self.assertEqual(self.protocol.encode(plan.query.packet(self.protocol)),
+                             self.protocol.encode(base.packet(self.protocol)))
+            self.assertLessEqual(len(plan.query.owners), 4096)
+            raw = self.protocol.encode(_terrain_reply(self.protocol, plan, solids))
+            route, frames = plan.compile(self.protocol, raw)
+            self.assertEqual((route.cells, len(frames)), (cells, expected))
+            self.assertEqual((frames[-1].effort, frames[-1].delta), (0., (0., 0., 0.)))
+            self.assertAlmostEqual(frames[-1].position[1], heights[-1] + 1.62, places=4)
+            if heights[0] == heights[-1]:
+                self.assertEqual(plan.compile(self.protocol, raw, dirty=plan.query.owners - base.owners),
+                                 (route, frames))
+            else:
+                needed = plan.single_dependencies(route)
+                self.assertTrue(base.owners < needed <= plan.query.owners)
+                with self.assertRaises(NoDryRoute):
+                    plan.compile(self.protocol, raw, dirty=frozenset((min(needed - base.owners),)))
+                with self.assertRaises(ValueError):
+                    plan.compile(self.protocol, raw, max_frames=expected - 1)
+                # Missing original registered owner (actor payload) is not air.
+                missing = min(needed - base.owners)
+                with self.assertRaises(NoDryRoute):
+                    plan.compile(self.protocol, self.protocol.encode(
+                        _terrain_reply(self.protocol, plan, solids, actor=missing)))
+                # Remove an actual supporting owner on the lower/higher route.
+                broken = solids - {(0, heights[-1] - 1, len(heights) - 1)}
+                with self.assertRaises(NoDryRoute):
+                    plan.compile(self.protocol, self.protocol.encode(_terrain_reply(self.protocol, plan, broken)))
+
+        # No new signed key just to see the higher target.
+        cells, exact, _ = self._terrace((77, 77, 78, 78))
+        plan = DryActionPlan.from_opening(exact.ready, exact.look, XZGoal(cells[-1][::2]))
+        self.assertEqual(plan.query.keys, plan.read_stages[0].base_query.keys)
+        solids = {(0, y, z) for z, top in enumerate((77, 77, 78, 78)) for y in range(76, top)}
+        with self.assertRaises(NoDryRoute):
+            plan.compile(self.protocol, self.protocol.encode(_terrain_reply(self.protocol, plan, solids)))

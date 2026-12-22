@@ -526,7 +526,16 @@ class OwnedDrySession:
                             raise NoDryMotion("input_budget")
                         self._promote_stage(index, route, clean_rows())
                     else:
-                        _, frames = self._plan.compile(self.protocol, reply, max_frames=remaining)
+                        if self._plan.base_owners is not None:
+                            await self._wait_boundary()
+                        route, frames = self._plan.compile(
+                            self.protocol, reply, max_frames=remaining, dirty=frozenset(self._dirty_fringe))
+                        needed = self._plan.single_dependencies(route)
+                        if needed:
+                            if (not self._current() or not self.packets._navigation_boundary_clear()
+                                    or not needed <= self._registered_owners or needed & self._dirty_fringe):
+                                raise NoDryRoute("frontier_geometry_unproven")
+                            self._watched_owners.update(needed)
                     if last_tick is None:
                         last_tick = self.session.clock.get_tick()
                     last_tick, earliest_ns = await self._submit_frames(frames, last_tick, earliest_ns)
