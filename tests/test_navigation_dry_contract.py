@@ -1,5 +1,6 @@
 """One signed dry route produces typed inputs, not evidence of an effect."""
 
+import asyncio
 from math import hypot
 from struct import pack
 from unittest import IsolatedAsyncioTestCase
@@ -12,6 +13,7 @@ from endpilot._navigation_plan import NoDryRoute
 from endpilot._navigation_sections import UnusableSectionReply
 from endpilot.block_data import _lookup_state_ids
 from endpilot.compression import PacketConnection
+from endpilot.client_clock import TICK_PERIOD_NS
 from endpilot.navigation import XZGoal
 from endpilot.protocol import Protocol, read_batch
 
@@ -122,6 +124,42 @@ class DryNavigationContracts(IsolatedAsyncioTestCase):
             self.plan.compile(p,p.encode(dry_reply(p,self.plan)),max_frames=5)
         with self.assertRaises(NoDryRoute):
             DryActionPlan.from_opening((-2.4,85.62,-2.5),(0.,0.),XZGoal((1,-1)))
+
+
+class _VirtualInputClock:
+    """Deterministic current-slot clock; only action time is virtualized."""
+
+    def __init__(self, *, first_wake_late_ns=0):
+        self.now_ns = 0
+        self.tick = 0
+        self.deadline_ns = 0
+        self.first_wake_late_ns = first_wake_late_ns
+        self.on_sleep = None
+
+    def now(self):
+        return self.now_ns
+
+    def get_tick(self):
+        return self.tick
+
+    def advance(self, nanoseconds, *, publish=True):
+        self.now_ns += nanoseconds
+        if publish:
+            self.tick = self.now_ns // TICK_PERIOD_NS
+            self.deadline_ns = self.tick * TICK_PERIOD_NS
+
+    async def wait_until_tick(self, target):
+        if self.tick < target:
+            late = self.first_wake_late_ns if target == 1 else 0
+            self.advance(max(0, target * TICK_PERIOD_NS + late - self.now_ns))
+        await asyncio.sleep(0)
+        return self.tick
+
+    async def sleep(self, seconds):
+        if self.on_sleep is not None:
+            await self.on_sleep()
+        self.advance(round(seconds * 1_000_000_000))
+        await asyncio.sleep(0)
 
 
 class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
@@ -384,6 +422,119 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 result = await bot.navigate(goal, timeout=4)
                 self.assertEqual((result.frames, result.reason), expected)
                 self.assertEqual((result.status, result.stand_position), ("unknown", None))
+                self.assertIsNone(bot.packets._input_owner)
+                self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
+                await bot.close()
+
+    async def test_owned_cadence_uses_definite_completion_without_skipping_normal_slots(self):
+        from unittest.mock import patch
+
+        for case, late_ns, delay_ns in (
+                ("grid", 0, 0), ("late", 49_000_000, 500_000),
+                ("slow", 0, 120_000_000), ("expired_slot", 0, 0)):
+            with self.subTest(case=case):
+                bot, wire, plan, response, goal = await self.make_bot()
+                p = bot.protocol
+                b = p.binding
+                clock = _VirtualInputClock(first_wake_late_ns=late_ns)
+                entries, completions = [], []
+                _, frames = plan.compile(p, p.encode(response))
+                expected = [p.encode(frame.packet(p, tick))
+                            for tick, frame in enumerate(frames, 1)]
+                original_send = bot.packets.send
+                expired = False
+
+                async def send_after_possible_delay(packet, **kwargs):
+                    nonlocal expired
+                    if (case == "expired_slot" and not expired
+                            and type(packet) is b.PlayerAuthInputPacket and packet.client_tick == 2):
+                        # Synchronous encoding/preemption exhausted the selected slot.
+                        # The clock cannot publish another tick until this code yields.
+                        clock.advance(TICK_PERIOD_NS + 1, publish=False)
+                        expired = True
+                    await original_send(packet, **kwargs)
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        entries.append(clock.now_ns)
+                        if packet.client_tick == 1:
+                            clock.advance(delay_ns)
+                        completions.append(clock.now_ns)
+
+                wire.on_send = on_send
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep),
+                      patch.object(bot.packets, "send", new=send_after_possible_delay)):
+                    result = await bot.navigate(goal, timeout=4)
+                self.assertEqual((result.frames, result.reason), (24, "effect_unobserved"))
+                actual = [p.encode(packet) for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket]
+                self.assertEqual(actual, expected)
+                self.assertEqual(len([packet for packet in wire.sent
+                                      if type(packet) is b.SubChunkRequestPacket]), 1)
+                self.assertEqual(len(entries), 24)
+                self.assertTrue(all(start - completed >= TICK_PERIOD_NS
+                                    for completed, start in zip(completions, entries[1:])))
+                self.assertTrue(all(following - previous == TICK_PERIOD_NS
+                                    for previous, following in zip(entries[1:], entries[2:])))
+                if case == "grid":
+                    self.assertEqual(entries[0], TICK_PERIOD_NS)
+                    self.assertEqual(entries[1] - entries[0], TICK_PERIOD_NS)
+                elif case == "late":
+                    # The old nominal grid could have sent at 100ms after an
+                    # entry at 99ms and completion at 99.5ms. A full period
+                    # from definite completion still uses the same live slot.
+                    self.assertEqual(entries[:2], [99_000_000, 149_500_000])
+                elif case == "slow":
+                    self.assertEqual(entries[:2], [50_000_000, 220_000_000])
+                else:
+                    self.assertTrue(expired)
+                    self.assertEqual(entries[:2], [50_000_000, 150_000_001])
+                await bot.close()
+
+    async def test_owned_cadence_cancel_or_invalidate_during_remaining_wait(self):
+        from unittest.mock import patch
+
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                bot, wire, plan, response, goal = await self.make_bot()
+                b = bot.protocol.binding
+                clock = _VirtualInputClock(first_wake_late_ns=49_000_000)
+                waiting, observed = asyncio.Event(), asyncio.Event()
+                bot.packets.subscribe_raw(
+                    lambda raw: observed.set() if raw.packet_id == b.UpdateBlockPacket.ID else None)
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        wire.emit(response)
+
+                async def on_wait():
+                    waiting.set()
+                    if cancel:
+                        await asyncio.Future()
+                    else:
+                        wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=3, y=84, z=4)))
+                        await observed.wait()
+
+                wire.on_send = on_send
+                clock.on_sleep = on_wait
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+                    task = asyncio.create_task(bot.navigate(goal, timeout=3))
+                    self.addAsyncCleanup(self.cancel_task, task)
+                    await asyncio.wait_for(waiting.wait(), 1)
+                    if cancel:
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    else:
+                        result = await task
+                        self.assertEqual((result.frames, result.reason), (1, "terrain_cell_changed"))
+                inputs = [packet for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket]
+                self.assertEqual([packet.client_tick for packet in inputs], [1])
                 self.assertIsNone(bot.packets._input_owner)
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
                 await bot.close()

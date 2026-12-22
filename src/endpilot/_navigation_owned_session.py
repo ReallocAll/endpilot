@@ -1,6 +1,7 @@
 """A single dry action on the original session's existing typed input lane."""
 
 import asyncio
+from asyncio import sleep
 from math import isfinite
 from time import perf_counter_ns
 
@@ -8,7 +9,7 @@ from bedrock_protocol import DecodeError
 
 from ._navigation_dry_action import DryActionPlan
 from ._navigation_opening import OpeningCapture
-from .client_clock import _next_input_slot, _skip_expired_input_slots
+from .client_clock import TICK_PERIOD_NS, _skip_expired_input_slots
 from .navigation import NavigationResult, XZGoal
 
 
@@ -89,6 +90,10 @@ class _UncertainNavigationWrite(Exception):
     """The link was entered without a definite completed write."""
 
 
+class _ExpiredNavigationSlot(Exception):
+    """An input's selected clock slot expired before the link was entered."""
+
+
 class OwnedDrySession:
     """One selected test action, never a reusable standing pose or a fallback."""
 
@@ -114,6 +119,7 @@ class OwnedDrySession:
         self._expected_packet = None
         self._expected_raw = None
         self._entered = False
+        self._input_slot: tuple[int, int, int] | None = None
         self._definite_frames = 0
         self._unsubscribe = (
             self.packets.subscribe_raw(self._observe),
@@ -180,8 +186,17 @@ class OwnedDrySession:
             if entering:
                 self._request_epoch = self.packets._ingress_epoch
         elif (type(packet) is not b.PlayerAuthInputPacket or self._reply is None
-              or packet.client_tick != self._definite_frames + 1):
-            raise PermissionError("input lacks the current original terrain receipt")
+              or packet.client_tick != self._definite_frames + 1 or self._input_slot is None):
+            raise PermissionError("input lacks the current original terrain receipt and slot")
+        elif entering:
+            clock_tick, deadline_ns, earliest_ns = self._input_slot
+            clock = self.session.clock
+            now_ns = perf_counter_ns()
+            if (clock.get_tick() != clock_tick or clock.deadline_ns != deadline_ns
+                    or now_ns < earliest_ns
+                    or _skip_expired_input_slots(deadline_ns, now_ns) != deadline_ns):
+                # This is provably before link entry; the frame is still unsent.
+                raise _ExpiredNavigationSlot
         if entering:
             self._entered = True
 
@@ -323,6 +338,29 @@ class OwnedDrySession:
         if not self._current():
             raise PermissionError("owned navigation authority lost")
 
+    async def _wait_input_slot(self, after_tick: int, earliest_ns: int) -> tuple[int, int, int]:
+        clock = self.session.clock
+        while self._current():
+            if not self.packets._navigation_boundary_clear():
+                await self._wait_boundary()
+                continue
+            tick = clock.get_tick()
+            if tick <= after_tick:
+                await clock.wait_until_tick(after_tick + 1)
+                continue
+            deadline_ns = clock.deadline_ns
+            now_ns = perf_counter_ns()
+            if _skip_expired_input_slots(deadline_ns, now_ns) != deadline_ns:
+                after_tick = tick
+                continue
+            if now_ns < earliest_ns:
+                # Wait only the remainder of the current input cadence,
+                # then reread the executed slot and its authority.
+                await sleep((earliest_ns - now_ns) / 1_000_000_000)
+                continue
+            return tick, deadline_ns, earliest_ns
+        raise PermissionError("owned navigation authority lost")
+
     async def navigate(self, goal, *, ticks: int, timeout: float) -> NavigationResult:
         if self._used:
             return NavigationResult("unknown", 0, reason="owned_navigation_retired")
@@ -344,26 +382,29 @@ class OwnedDrySession:
                 await self._write(self._plan.query.packet(self.protocol))
                 await self._wait(lambda: self._reply is not None)
                 _, frames = self._plan.compile(self.protocol, self._reply, max_frames=ticks)
-                clock = self.session.clock
-                last_tick = clock.get_tick()
-                eligible_ns = 0
+                last_tick = self.session.clock.get_tick()
+                earliest_ns = 0
                 for tick, frame in enumerate(frames, 1):
+                    packet = frame.packet(self.protocol, tick)
                     while True:
-                        last_tick = await clock.wait_until_tick(last_tick + 1)
-                        deadline_ns = clock.deadline_ns
-                        if not self._current():
-                            raise PermissionError("owned navigation authority lost")
-                        if not self.packets._navigation_boundary_clear():
-                            await self._wait_boundary()
+                        slot = self._input_slot = await self._wait_input_slot(last_tick, earliest_ns)
+                        last_tick = slot[0]
+                        try:
+                            await self._write(packet)
+                        except _ExpiredNavigationSlot:
+                            # No link entry occurred. Discard the expired slot,
+                            # not the still-unsent frame.
                             continue
-                        if (deadline_ns >= eligible_ns and
-                                _skip_expired_input_slots(deadline_ns, perf_counter_ns()) == deadline_ns):
-                            break
-                    await self._write(frame.packet(self.protocol, tick))
-                    self._definite_frames += 1
+                        finally:
+                            self._input_slot = None
+                        # A completed write bounds its actual link entry from
+                        # above. Pace from that definite completion, not the
+                        # nominal grid deadline, even after a stalled send.
+                        earliest_ns = perf_counter_ns() + TICK_PERIOD_NS
+                        self._definite_frames += 1
+                        break
                     if not self._current():
                         break
-                    eligible_ns = _next_input_slot(deadline_ns, perf_counter_ns())
                 if self._reason is None:
                     self._invalidate("effect_unobserved")
         except asyncio.CancelledError:
