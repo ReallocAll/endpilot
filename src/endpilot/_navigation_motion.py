@@ -1,7 +1,7 @@
 """Compile a dry route into predicted inputs, without sending or claiming an effect."""
 
-from dataclasses import dataclass
-from itertools import chain
+from dataclasses import dataclass, replace
+from itertools import chain, pairwise
 from math import cos, hypot, isfinite, radians, sin
 from struct import Struct
 
@@ -440,8 +440,13 @@ def _bounded_motion(program, ready, look, max_frames):
     return tuple(frames)
 
 
-def _forward_reentry_spans(frames):
+def _forward_reentry_spans(frames, tail=()):
     previous, last_rise, previous_span = False, -2*_FORWARD_TAP_TICKS, -1
+    for tick, effort in enumerate(tail, -len(tail)):
+        forward = effort > _FORWARD_THRESHOLD
+        if forward and not previous:
+            last_rise = tick
+        previous = forward
     span, yaw = -1,None
     soft=set()
     for tick,frame in enumerate(frames):
@@ -478,5 +483,70 @@ def compile_dry_motion(route: DryRoute, ready: XYZ, look: tuple[float,float], *,
     if soft:=_forward_reentry_spans(frames[_OPENING_NEUTRALS:]):
         frames=build(soft)
         if _forward_reentry_spans(frames[_OPENING_NEUTRALS:]):
+            raise NoDryMotion("forward_reentry_unproved")
+    return frames
+
+
+def forward_tail(previous, frames):
+    """Retain only the numeric forward edges from definitely written frames."""
+    return (previous + tuple(frame.effort for frame in frames))[-(_FORWARD_TAP_TICKS + 1):]
+
+
+def compile_dry_resume(route: DryRoute, terminal: DryFrame, *, max_frames: int,
+                       forward_history: tuple[float, ...]) -> tuple[DryFrame, ...]:
+    """Model level continuation from a predicted neutral, never observed rest."""
+    if len(route.cells) < 2 or type(max_frames) is not int or not 0 < max_frames <= _MAX_PROGRAM_FRAMES:
+        raise NoDryMotion("no continuation movement or frame budget")
+    start, end = route.cells[0], route.cells[-1]
+    x, eye, z = terminal.position
+    if (terminal.effort != 0. or terminal.delta != (0., 0., 0.) or terminal.jump_edge
+            or not all(map(isfinite, terminal.position))
+            or (int(x // 1), int(z // 1)) != start[::2]
+            or abs(eye - 1.62 - start[1]) > 2**-14):
+        raise NoDryMotion("continuation needs a nominal neutral stance in its source cell")
+    if (route.proved_drop_runouts or any(cell[1] != start[1] for cell in route.cells)
+            or any(abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1 for a, b in pairwise(route.cells))):
+        raise NoDryMotion("continuation needs level cardinal legs")
+    spans = route.spans
+    headings = tuple(_heading(a, b) for a, b in spans)
+    if any(a * c + b * d for (a, b), (c, d) in pairwise(headings)):
+        raise NoDryMotion("continuation turn needs a right angle")
+    if headings[0] == opening_reverse(terminal.look)[::2]:
+        raise NoDryMotion("continuation turn outside the supported range")
+
+    # The recovered stock level model carries a conditional .04-block
+    # horizontal envelope. A neutral link submission is not evidence of rest.
+    error = .04
+    inset = _BODY_HALF_WIDTH + .02 + error
+    lanes = tuple((min(a[0], b[0]) + inset, min(a[2], b[2]) + inset,
+                   max(a[0], b[0]) + 1 - inset, max(a[2], b[2]) + 1 - inset)
+                  for a, b in spans)
+    origin = x, z
+    if not _inside(origin, lanes[0]):
+        raise NoDryMotion("continuation source envelope leaves the dry lane")
+
+    def build(soft):
+        previous = origin
+        frames = []
+        for frame in _flat_frames(route, origin, soft=soft):
+            if len(frames) == max_frames:
+                raise NoDryMotion("input_budget")
+            xx, _, zz = frame.position
+            center = xx, zz
+            # Both endpoints must share a convex lane; separate membership
+            # cannot prove the continuous sweep through an inside corner.
+            if not any(_inside(previous, lane) and _inside(center, lane) for lane in lanes):
+                raise NoDryMotion("continuation envelope leaves the dry lane")
+            frames.append(replace(frame, position=(xx, eye, zz)))
+            previous = center
+        xx, _, zz = frames[-1].position
+        if hypot(abs(xx - end[0] - .5) + error, abs(zz - end[2] - .5) + error) > _GOAL_RADIUS:
+            raise NoDryMotion("continuation terminal envelope exceeds the goal")
+        return tuple(frames)
+
+    frames = build(frozenset())
+    if soft := _forward_reentry_spans(frames, forward_history):
+        frames = build(soft)
+        if _forward_reentry_spans(frames, forward_history):
             raise NoDryMotion("forward_reentry_unproved")
     return frames

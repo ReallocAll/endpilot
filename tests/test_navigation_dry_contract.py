@@ -8,8 +8,8 @@ from unittest import IsolatedAsyncioTestCase
 from bedrock_protocol import nbt
 
 from endpilot._navigation_dry_action import DryActionPlan
-from endpilot._navigation_motion import NoDryMotion
-from endpilot._navigation_plan import NoDryRoute
+from endpilot._navigation_motion import DryFrame, NoDryMotion, compile_dry_resume, forward_tail
+from endpilot._navigation_plan import DryRoute, NoDryRoute
 from endpilot._navigation_sections import UnusableSectionReply
 from endpilot.block_data import _lookup_state_ids
 from endpilot.compression import PacketConnection
@@ -135,12 +135,18 @@ class _VirtualInputClock:
         self.deadline_ns = 0
         self.first_wake_late_ns = first_wake_late_ns
         self.on_sleep = None
+        self.closed = False
 
     def now(self):
         return self.now_ns
 
     def get_tick(self):
+        if self.closed:
+            raise ConnectionError("virtual clock closed")
         return self.tick
+
+    def stop(self, failure=None):
+        self.closed = True
 
     def advance(self, nanoseconds, *, publish=True):
         self.now_ns += nanoseconds
@@ -164,7 +170,7 @@ class _VirtualInputClock:
 
 class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
     async def make_bot(self, *, replay=False, version="1.26.65", ready=True, stock=True,
-                       startup_fault=None, expect_reader_error=False, unit_route=None):
+                       startup_fault=None, expect_reader_error=False, unit_route=None, staged_goal=None):
         import asyncio
         from unittest.mock import patch
 
@@ -184,7 +190,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         b = p.binding
         if unit_route is None:
             start = (3.5, 85.62001037597656, 3.5)
-            goal = XZGoal((3, 6))
+            goal = XZGoal(staged_goal if staged_goal is not None else (3, 6))
             plan = DryActionPlan.from_opening(start, (0., 0.), goal)
             response = dry_reply(p, plan)
         else:
@@ -246,6 +252,15 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
             b.NetworkChunkPublisherUpdatePacket(position=b.BlockPos(x=3, y=84, z=3), radius=32),
             b.LevelChunkPacket(pos=b.ChunkPos(x=0, z=0), client_request_sub_chunk_limit=10),
         ]
+        if staged_goal is not None:
+            radius = int(max(abs(start[0] - goal.position[0]), abs(start[2] - goal.position[1]))) + 32
+            columns = sorted({(x, z) for stage in plan.read_stages for x, _, z in stage.query.keys})
+            startup[-2:] = [
+                b.NetworkChunkPublisherUpdatePacket(position=b.BlockPos(x=int(start[0]), y=84,
+                                                                          z=int(start[2])), radius=radius),
+                *(b.LevelChunkPacket(pos=b.ChunkPos(x=x, z=z), client_request_sub_chunk_limit=10)
+                  for x, z in columns),
+            ]
         if startup_fault == "dead":
             startup.append(b.SetHealthPacket(health=0))
         elif startup_fault == "creative":
@@ -593,6 +608,191 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 self.assertIsNone(bot._movement)
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
                 await bot.close()
+
+
+    def _staged_programs(self, p, plan, ticks=320):
+        rows = {}
+        terminal = None
+        history = ()
+        responses, programs = [], []
+        for index, stage in enumerate(plan.stages):
+            reply = dry_reply(p, stage)
+            responses.append(reply)
+            rows.update(stage.query.decode(p, p.encode(reply)))
+            route, frames = plan.compile_stage(rows, index, terminal, history, max_frames=min(160, ticks))
+            self.assertEqual((route.cells[0], route.cells[-1]), (stage.start, stage.end))
+            self.assertEqual((frames[-1].effort, frames[-1].delta, frames[-1].jump_edge),
+                             (0., (0., 0., 0.), 0))
+            programs.append(frames)
+            ticks -= len(frames)
+            terminal = frames[-1]
+            history = forward_tail(history, frames)
+        return responses, programs
+
+    def test_recovered_level_resume_uses_off_center_neutral_without_opening_inputs(self):
+        route = DryRoute(tuple((17, 102, z) for z in range(49, 45, -1)))
+        position = 17.504837036132812, 103.62000274658203, 49.496795654296875
+        terminal = DryFrame((0., -90.), position, (0., 0., 0.), 0.)
+        frames = compile_dry_resume(route, terminal, max_frames=20, forward_history=())
+        self.assertEqual(len(frames), 20)
+        self.assertEqual((frames[0].look, frames[0].effort), ((0., 180.), 1.))
+        self.assertTrue(all(f.position[:2] == position[:2] and not f.jump_edge for f in frames))
+        self.assertAlmostEqual(frames[0].position[2], position[2] - .098, places=5)
+        self.assertEqual((frames[-1].effort, frames[-1].delta), (0., (0., 0., 0.)))
+        with self.assertRaises(NoDryMotion):
+            compile_dry_resume(route, terminal, max_frames=19, forward_history=())
+        moving = DryFrame(terminal.look, terminal.position, (0., 0., .01), 0.)
+        with self.assertRaises(NoDryMotion):
+            compile_dry_resume(route, moving, max_frames=20, forward_history=())
+        wide = DryFrame(terminal.look, (17.6, *position[1:]), terminal.delta, 0.)
+        with self.assertRaises(NoDryMotion):
+            compile_dry_resume(route, wide, max_frames=20, forward_history=())
+
+    async def test_selected_axial_goal_retains_one_clock_reader_and_disjoint_stages(self):
+        from unittest.mock import patch
+
+        for goal_z, expected_reads in ((36, 2), (52, 3)):
+            with self.subTest(goal_z=goal_z):
+                bot, wire, plan, _, goal = await self.make_bot(staged_goal=(3, goal_z))
+                p, b = bot.protocol, bot.protocol.binding
+                clock = _VirtualInputClock()
+                responses, programs = self._staged_programs(p, plan)
+                self.assertEqual(len(programs), expected_reads)
+                self.assertEqual(tuple(map(len, programs)),
+                                 (135, 34) if expected_reads == 2 else (135, 80, 34))
+                self.assertEqual(len(set(key for stage in plan.stages for key in stage.query.keys)),
+                                 sum(len(stage.query.keys) for stage in plan.stages))
+                self.assertEqual(plan.stages[-1].end, plan.target)
+                self.assertGreater(sum(len(program) for program in programs), 160)
+                expected, read_index, client_tick = [], 0, 0
+                for stage, program in zip(plan.stages, programs, strict=True):
+                    expected.append(p.encode(stage.query.packet(p)))
+                    for frame in program:
+                        client_tick += 1
+                        expected.append(p.encode(frame.packet(p, client_tick)))
+
+                entries = []
+
+                async def on_send(packet):
+                    nonlocal read_index
+                    if type(packet) is b.SubChunkRequestPacket:
+                        if read_index:
+                            self.assertEqual(len(entries), sum(len(f) for f in programs[:read_index]))
+                        self.assertEqual(p.encode(packet), p.encode(plan.stages[read_index].query.packet(p)))
+                        wire.emit(responses[read_index])
+                        read_index += 1
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        entries.append(clock.now_ns)
+
+                original_reader = bot.packets._reader_task
+                wire.on_send = on_send
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+                    result = await bot.navigate(goal, ticks=320, timeout=4)
+                actual = [p.encode(packet) for packet in wire.sent
+                          if type(packet) in (b.SubChunkRequestPacket, b.PlayerAuthInputPacket)]
+                self.assertEqual(actual, expected)
+                self.assertEqual((result.status, result.reason, result.frames, result.stand_position),
+                                 ("unknown", "effect_unobserved", client_tick, None))
+                self.assertEqual(read_index, expected_reads)
+                self.assertTrue(all(b - a >= TICK_PERIOD_NS for a, b in zip(entries, entries[1:])))
+                self.assertIs(original_reader, bot._owned_dry_session.reader)
+                self.assertIsNone(bot.packets._input_owner)
+                self.assertIsNone(bot._movement)
+                with self.assertRaises(RuntimeError):
+                    await bot.use_item_on(plan.target)
+                self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
+                await bot.close()
+
+    async def test_staged_handoff_never_drops_old_owner_or_receipt_authority(self):
+        from unittest.mock import patch
+
+        faults = ("known_frontier_obstruction", "next_announcement_lost", "neutral_uncertain",
+                  "neutral_corrected", "old_edit_during_read", "old_receipt_during_read",
+                  "correction_during_read", "reader_end", "old_edit_during_tail_write")
+        for fault in faults:
+            with self.subTest(fault=fault):
+                bot, wire, plan, _, goal = await self.make_bot(
+                    staged_goal=(3, 36), expect_reader_error=fault == "reader_end")
+                p, b = bot.protocol, bot.protocol.binding
+                clock = _VirtualInputClock()
+                responses, programs = self._staged_programs(p, plan)
+                head = len(programs[0])
+                read_count = 0
+                observed = asyncio.Event()
+                old_pos = plan.start
+                old_edit = b.UpdateBlockPacket(pos=b.BlockPos(x=old_pos[0], y=old_pos[1] - 1,
+                                                               z=old_pos[2]))
+                correction = b.CorrectPlayerMovePredictionPacket()
+                bot.packets.subscribe_raw(
+                    lambda raw: observed.set() if raw.packet_id in (type(old_edit).ID, type(correction).ID)
+                    else None)
+
+                async def on_send(packet):
+                    nonlocal read_count
+                    if type(packet) is b.SubChunkRequestPacket:
+                        read_count += 1
+                        if read_count == 1:
+                            if fault == "known_frontier_obstruction":
+                                x, y, z = plan.stages[0].end
+                                wire.emit(dry_reply(p, plan.stages[0], obstacle=(x, y, z + 1)))
+                            elif fault == "next_announcement_lost":
+                                wire.emit(responses[0], b.NetworkChunkPublisherUpdatePacket(
+                                    position=b.BlockPos(x=3, y=84, z=3), radius=16))
+                            else:
+                                wire.emit(responses[0])
+                        elif read_count == 2:
+                            if fault == "old_edit_during_read":
+                                wire.emit(old_edit)
+                                await observed.wait()
+                            elif fault == "old_receipt_during_read":
+                                wire.emit(responses[0], responses[1])
+                            elif fault == "correction_during_read":
+                                wire.emit(correction)
+                                await observed.wait()
+                            elif fault == "reader_end":
+                                wire.incoming.put_nowait(ConnectionError("PLAY reader ended"))
+                            else:
+                                wire.emit(responses[1])
+                        else:
+                            self.fail("unexpected extra request")
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        if packet.client_tick == head:
+                            if fault == "neutral_uncertain":
+                                raise RuntimeError("transport did not acknowledge neutral handoff")
+                            if fault == "neutral_corrected":
+                                wire.emit(correction)
+                                await observed.wait()
+                        if packet.client_tick == head + 1 and fault == "old_edit_during_tail_write":
+                            wire.emit(old_edit)
+                            await observed.wait()
+
+                wire.on_send = on_send
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+                    result = await bot.navigate(goal, ticks=320, timeout=4)
+                definite, attempted, reads, reasons = {
+                    "known_frontier_obstruction": (0, 0, 1, ("frontier_geometry_unproven",)),
+                    "next_announcement_lost": (0, 0, 1, ("frontier_terrain_unavailable",)),
+                    "neutral_uncertain": (head - 1, head, 1, ("navigation_write_uncertain",)),
+                    "neutral_corrected": (head, head, 1, ("navigation_prediction_corrected",)),
+                    "old_edit_during_read": (head, head, 2, ("terrain_cell_changed",)),
+                    "old_receipt_during_read": (head, head, 2, ("terrain_receipt_replaced",)),
+                    "correction_during_read": (head, head, 2, ("navigation_prediction_corrected",)),
+                    "reader_end": (head, head, 2, ("play_reader_ended", "navigation_life_changed")),
+                    "old_edit_during_tail_write": (head + 1, head + 1, 2, ("terrain_cell_changed",)),
+                }[fault]
+                self.assertEqual((result.status, result.frames, result.stand_position),
+                                 ("unknown", definite, None))
+                self.assertIn(result.reason, reasons)
+                self.assertEqual(read_count, reads)
+                self.assertEqual([packet.client_tick for packet in wire.sent
+                                  if type(packet) is b.PlayerAuthInputPacket], list(range(1, attempted + 1)))
+                self.assertIsNone(bot.packets._input_owner)
+                if fault != "reader_end":
+                    await bot.close()
 
     async def cancel_task(self, task):
         task.cancel()

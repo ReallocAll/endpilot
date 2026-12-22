@@ -8,7 +8,10 @@ from time import perf_counter_ns
 from bedrock_protocol import DecodeError
 
 from ._navigation_dry_action import DryActionPlan
+from ._navigation_motion import DryFrame, NoDryMotion, _MAX_PROGRAM_FRAMES, forward_tail
 from ._navigation_opening import OpeningCapture
+from ._navigation_plan import NoDryRoute
+from ._navigation_sections import SectionQuery
 from .client_clock import TICK_PERIOD_NS, _skip_expired_input_slots
 from .navigation import FootGoal, NavigationResult, XZGoal
 
@@ -114,8 +117,12 @@ class OwnedDrySession:
         self._task = None
         self._deadline = None
         self._plan = None
+        self._query: SectionQuery | None = None
         self._reply = None
         self._request_epoch = None
+        self._reads: list[tuple[SectionQuery, int]] = []
+        self._watched_owners = set()
+        self._handoff: tuple[DryFrame, int] | None = None
         self._expected_packet = None
         self._expected_raw = None
         self._entered = False
@@ -160,6 +167,8 @@ class OwnedDrySession:
               or self.opening.runtime_id != self.session.player_id
               or self.opening.unique_id != self.session.player_unique_id):
             self._invalidate("original_stance_unavailable")
+        elif self.packets._input_owner is not self.owner:
+            self._invalidate("navigation_input_owner_lost")
         elif self.controls.invalid:
             self._invalidate("navigation_controls_changed")
         elif self.publication.invalid:
@@ -174,18 +183,35 @@ class OwnedDrySession:
                 or packet is not self._expected_packet or raw != self._expected_raw
                 or self._entered):
             raise PermissionError("unregistered owned navigation write")
-        if (not self._current() or not self.controls.current()
-                or not self.publication.allows(self._plan.query)):
+        if (not self._current() or not self.controls.current() or self._query is None
+                or not self.publication.allows(self._query)
+                or any(not self.publication.allows(query) for query, _ in self._reads)):
             raise PermissionError("owned navigation authority lost")
         if not self.packets._navigation_boundary_clear():
             self._invalidate("navigation_reader_not_clear")
             raise PermissionError("unapplied PLAY receipt at navigation handoff")
         if type(packet) is b.SubChunkRequestPacket:
-            if self._request_epoch is not None:
-                raise PermissionError("terrain request already entered link")
+            stages = self._plan.read_stages
+            index = len(self._reads)
+            if (self._request_epoch is not None or index >= len(stages)
+                    or self._query is not stages[index].query
+                    or raw != self.protocol.encode(self._query.packet(self.protocol))
+                    or any(not set(query.keys).isdisjoint(self._query.keys) for query, _ in self._reads)):
+                raise PermissionError("terrain request is not the next disjoint registered cut")
+            if index:
+                if self._handoff is None:
+                    raise PermissionError("frontier read has no definite neutral handoff")
+                terminal, tick = self._handoff
+                if (tick != self._definite_frames or terminal.effort or terminal.jump_edge
+                        or terminal.delta != (0., 0., 0.)):
+                    raise PermissionError("frontier read has no definite neutral handoff")
             if entering:
                 self._request_epoch = self.packets._ingress_epoch
+                self._reads.append((self._query, self._request_epoch))
+                self._watched_owners.update(self._query.owners)
+                self._handoff = None
         elif (type(packet) is not b.PlayerAuthInputPacket or self._reply is None
+              or self._request_epoch is None
               or packet.client_tick != self._definite_frames + 1 or self._input_slot is None):
             raise PermissionError("input lacks the current original terrain receipt and slot")
         elif entering:
@@ -249,16 +275,16 @@ class OwnedDrySession:
             self._invalidate("navigation_controls_changed")
             return
         replaced = self.publication.observe(raw)
-        active = self._request_epoch is not None
-        query = None if self._plan is None else self._plan.query
+        active = bool(self._reads)
         if self.publication.invalid:
             self._invalidate("terrain_observation_invalid")
             return
-        if active and query is not None:
-            if replaced is not None and any((x, z) == replaced for x, _, z in query.keys):
+        if active:
+            if replaced is not None and any((x, z) == replaced
+                                            for query, _ in self._reads for x, _, z in query.keys):
                 self._invalidate("terrain_column_replaced")
                 return
-            if not self.publication.allows(query):
+            if any(not self.publication.allows(query) for query, _ in self._reads):
                 self._invalidate("terrain_publication_lost")
                 return
         self._changed.set()
@@ -305,22 +331,27 @@ class OwnedDrySession:
                 if packet.runtime_id in (0, self.opening.runtime_id) and any(_xyz(packet.motion)):
                     self._invalidate("navigation_pose_changed")
             elif kind == b.SubChunkPacket.ID:
-                if epoch <= self._request_epoch or int(packet.dimension_type) != 0:
+                if int(packet.dimension_type) != 0:
                     return
                 x, y, z = center = _xyz(packet.center_pos)
                 keys = {(x + offset.x, y + offset.y, z + offset.z)
                         for entry in packet.sub_chunk_data for offset in (entry.sub_chunk_pos_offset,)}
-                if center != query.center and keys.isdisjoint(query.keys):
+                matches = [(query, cut) for query, cut in self._reads if epoch > cut
+                           and (center == query.center or not keys.isdisjoint(query.keys))]
+                if not matches:
                     return
-                if self._reply is not None:
+                if (len(matches) != 1 or matches[0][0] is not self._query
+                        or matches[0][1] != self._request_epoch or self._reply is not None):
+                    # The retained earlier cut remains watched. A replacement
+                    # cannot be interpreted as the reply to a new disjoint read.
                     self._invalidate("terrain_receipt_replaced")
                 else:
                     self._reply = raw
             elif kind == b.UpdateSubChunkBlocksPacket.ID:
                 layers = packet.blocks_changed.standards, packet.blocks_changed.extras
-                if any(_xyz(change.pos) in query.owners for layer in layers for change in layer):
+                if any(_xyz(change.pos) in self._watched_owners for layer in layers for change in layer):
                     self._invalidate("terrain_cell_changed")
-            elif _xyz(packet.pos) in query.owners:
+            elif _xyz(packet.pos) in self._watched_owners:
                 self._invalidate("terrain_cell_changed")
         except (DecodeError, TypeError, ValueError):
             self._invalidate("terrain_observation_invalid")
@@ -361,11 +392,64 @@ class OwnedDrySession:
             return tick, deadline_ns, earliest_ns
         raise PermissionError("owned navigation authority lost")
 
+    async def _read_stage(self, query: SectionQuery):
+        index = len(self._reads)
+        stages = self._plan.read_stages
+        if index >= len(stages) or query is not stages[index].query:
+            raise NoDryRoute("frontier_scope_unavailable")
+        self._query = query
+        self._reply = None
+        self._request_epoch = None
+        if not index:
+            await self._wait(lambda: self.controls.current() and self.publication.allows(query))
+        elif not self.publication.allows(query):
+            raise NoDryRoute("frontier_terrain_unavailable")
+        await self._wait_boundary()
+        if index and not self.publication.allows(query):
+            raise NoDryRoute("frontier_terrain_unavailable")
+        # Link guard records this exact original ingress fence only at entry.
+        await self._write(query.packet(self.protocol))
+        await self._wait(lambda: self._reply is not None)
+        return self._reply
+
+    async def _submit_frames(self, frames, last_tick, earliest_ns):
+        for frame in frames:
+            packet = frame.packet(self.protocol, self._definite_frames + 1)
+            while True:
+                slot = self._input_slot = await self._wait_input_slot(last_tick, earliest_ns)
+                last_tick = slot[0]
+                try:
+                    await self._write(packet)
+                except _ExpiredNavigationSlot:
+                    # Only this still-unsent frame can select a fresh slot.
+                    continue
+                finally:
+                    self._input_slot = None
+                # Definite completion bounds actual link entry from above;
+                # keep the same cadence fence across later disjoint reads.
+                earliest_ns = perf_counter_ns() + TICK_PERIOD_NS
+                self._definite_frames += 1
+                break
+            if not self._current():
+                break
+        return last_tick, earliest_ns
+
     async def navigate(self, goal, *, ticks: int, timeout: float) -> NavigationResult:
         if self._used:
             return NavigationResult("unknown", 0, reason="owned_navigation_retired")
-        if type(goal) not in (XZGoal, FootGoal) or type(ticks) is not int or not 4 < ticks <= 160:
+        if type(goal) not in (XZGoal, FootGoal) or type(ticks) is not int or not 4 < ticks < 2**64:
             return NavigationResult("unknown", 0, reason="owned_navigation_options_unsupported")
+        early_plan = None
+        # The action budget may exceed one program only for an already
+        # representable multi-cut axial XZ scope. Preserve one-cut limits.
+        if ticks > _MAX_PROGRAM_FRAMES:
+            if type(goal) is XZGoal and self.opening is not None:
+                try:
+                    early_plan = DryActionPlan.from_opening(self.opening.ready, self.opening.look, goal)
+                except ValueError:
+                    pass
+            if early_plan is None or not early_plan.stages:
+                return NavigationResult("unknown", 0, reason="owned_navigation_options_unsupported")
         if not isfinite(timeout) or timeout <= 0:
             raise ValueError("navigation timeout must be positive and finite")
         self._used = True
@@ -375,36 +459,41 @@ class OwnedDrySession:
             async with asyncio.timeout(timeout):
                 if not self._current():
                     return NavigationResult("unknown", 0, reason=self._reason)
-                self._plan = DryActionPlan.from_opening(self.opening.ready, self.opening.look, goal)
-                await self._wait(lambda: self.controls.current() and self.publication.allows(self._plan.query))
-                await self._wait_boundary()
-                # Enter the exact request before any read can be accepted.
-                await self._write(self._plan.query.packet(self.protocol))
-                await self._wait(lambda: self._reply is not None)
-                _, frames = self._plan.compile(self.protocol, self._reply, max_frames=ticks)
-                last_tick = self.session.clock.get_tick()
+                self._plan = early_plan or DryActionPlan.from_opening(self.opening.ready, self.opening.look, goal)
+                stages = self._plan.read_stages
+                rows = {}
+                terminal = None
+                forward_history = ()
+                last_tick = None
                 earliest_ns = 0
-                for tick, frame in enumerate(frames, 1):
-                    packet = frame.packet(self.protocol, tick)
-                    while True:
-                        slot = self._input_slot = await self._wait_input_slot(last_tick, earliest_ns)
-                        last_tick = slot[0]
-                        try:
-                            await self._write(packet)
-                        except _ExpiredNavigationSlot:
-                            # No link entry occurred. Discard the expired slot,
-                            # not the still-unsent frame.
-                            continue
-                        finally:
-                            self._input_slot = None
-                        # A completed write bounds its actual link entry from
-                        # above. Pace from that definite completion, not the
-                        # nominal grid deadline, even after a stalled send.
-                        earliest_ns = perf_counter_ns() + TICK_PERIOD_NS
-                        self._definite_frames += 1
-                        break
+                for index, stage in enumerate(stages):
+                    remaining = min(_MAX_PROGRAM_FRAMES, ticks - self._definite_frames)
+                    if remaining <= 0:
+                        raise NoDryMotion("input_budget")
+                    reply = await self._read_stage(stage.query)
+                    if self._plan.stages:
+                        rows.update(stage.query.decode(self.protocol, reply))
+                        if index + 1 < len(stages) and not self.publication.allows(stages[index + 1].query):
+                            raise NoDryRoute("frontier_terrain_unavailable")
+                        _, frames = self._plan.compile_stage(
+                            rows, index, terminal, forward_history, max_frames=remaining)
+                        if index + 1 < len(stages) and len(frames) >= ticks - self._definite_frames:
+                            raise NoDryMotion("input_budget")
+                    else:
+                        _, frames = self._plan.compile(self.protocol, reply, max_frames=remaining)
+                    if last_tick is None:
+                        last_tick = self.session.clock.get_tick()
+                    last_tick, earliest_ns = await self._submit_frames(frames, last_tick, earliest_ns)
                     if not self._current():
                         break
+                    if index + 1 < len(stages):
+                        terminal = frames[-1]
+                        if terminal.effort or terminal.jump_edge or terminal.delta != (0., 0., 0.):
+                            raise NoDryMotion("frontier_handoff_unavailable")
+                        # Keep all earlier read dependencies, timing and exact
+                        # definite input history. This cursor is only a model.
+                        forward_history = forward_tail(forward_history, frames)
+                        self._handoff = terminal, self._definite_frames
                 if self._reason is None:
                     self._invalidate("effect_unobserved")
         except asyncio.CancelledError:
