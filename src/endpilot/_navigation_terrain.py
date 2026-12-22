@@ -142,15 +142,29 @@ def _lower_exterior_water(pos, roles) -> bool:
             and all((x,z) != (sx,sz) for sx,_,sz in roles.support))
 
 
-def fit_standing(start: Cell, end: Cell, rows: Rows) -> TerrainFit:
+def fit_standing(start: Cell, end: Cell, rows: Rows, *,
+                 sand_registered: frozenset[Cell] | None = None) -> TerrainFit:
     """Prove a dry full-block cardinal sweep with its entire owner halo."""
     if start[1]!=end[1] or start[0]!=end[0] and start[2]!=end[2]:
         return TerrainFit.UNKNOWN
-    return fit_roles(standing_box(start, end), rows)
+    roles = standing_box(start, end)
+    backing = None
+    if sand_registered is not None:
+        # Import only for the explicit same-height fallback; the proof
+        # module itself uses the ordinary terrain shape predicates.
+        from ._navigation_sand import _SAND, UnprovedSand, prove_sand_backing
+
+        if any(type(row := rows.get(pos)) is tuple and len(row) == 2 and row[0] == _SAND
+               for pos in roles.owners):
+            try:
+                backing = prove_sand_backing(roles, rows, registered=sand_registered)
+            except UnprovedSand:
+                return TerrainFit.UNKNOWN
+    return fit_roles(roles, rows, _sand_backing=backing)
 
 
 def fit_roles(roles: TerrainRoles, rows: Rows, *,
-              dry_body: frozenset[Cell] | None = None) -> TerrainFit:
+              dry_body: frozenset[Cell] | None = None, _sand_backing=None) -> TerrainFit:
     """Prove the full owner halo, limiting dry decorations by body role.
 
     For airborne phases, empty cover is allowed only in explicitly grounded
@@ -176,6 +190,14 @@ def fit_roles(roles: TerrainRoles, rows: Rows, *,
             continue
         if (state.name in ("minecraft:water","minecraft:flowing_water")
                 and primary in _stock_primary_water() and _lower_exterior_water(pos,roles)):
+            continue
+        # Only the specific support/halo owners whose dry downward
+        # chain was proved may bypass the ordinary falling-block veto.
+        # The original roles (including fluid/body tests) stay intact.
+        if (_sand_backing is not None and state.name == "minecraft:sand"
+                and primary == 138639715
+                and (pos in roles.support and pos in _sand_backing.support
+                     or pos not in roles.support | roles.body and pos in _sand_backing.halo)):
             continue
         if (_is_falling_block(state.name)
                 or state.unresolved_overhang and state.dry_collision_boxes is None

@@ -1,0 +1,129 @@
+"""Proof of bounded ordinary dry sand backing, not a movement grant."""
+
+from dataclasses import dataclass
+
+from ._navigation_terrain import (
+    Cell, Rows, TerrainRoles, _dry_primary, _dry_states, _full_dry_floor,
+    section_group, signed_section,
+)
+from .block_data import vanilla_block_state
+
+_SAND = 138639715
+_SANDSTONE = 2754680827
+
+
+class UnprovedSand(ValueError):
+    """The retained signed view cannot prove the support chain."""
+
+
+@dataclass(frozen=True, slots=True)
+class SandBacking:
+    support: frozenset[Cell]
+    halo: frozenset[Cell]
+    dependencies: frozenset[Cell]
+
+
+def reserve_sand_descendants(registered: frozenset[Cell],
+                             possible_floors: frozenset[Cell], *,
+                             global_remaining: int) -> frozenset[Cell]:
+    """Reserve possible downward chains before the original request.
+
+    Include only downward rows in already declared signed sections and
+    fail atomically on insufficient action-wide remaining row budget.
+    This does not widen a packet scope or inspect an unregistered reply.
+    The caller accounts for other windows when giving global_remaining.
+    """
+    if (not registered or not possible_floors <= registered
+            or type(global_remaining) is not int or not 0 <= global_remaining <= 4096
+            or len(registered) > 4096 or section_group(registered) is None):
+        raise UnprovedSand("sand_registration_unavailable")
+    keys = frozenset(signed_section(p) for p in registered)
+    extra = set()
+    for x, y, z in possible_floors:
+        for below in range(y - 1, -65, -1):
+            pos = (x, below, z)
+            if signed_section(pos) not in keys:
+                break
+            if pos not in registered:
+                extra.add(pos)
+                if len(extra) > global_remaining or len(registered) + len(extra) > 4096:
+                    raise UnprovedSand("sand_registration_budget")
+    return frozenset(extra)
+
+
+def _ordinary_cube(primary: int, expected: int, name: str) -> bool:
+    if primary != expected:
+        return False
+    state = vanilla_block_state(primary, hashed=True)
+    if state is None or state.name != name:
+        return False
+    boxes = state.dry_collision_boxes
+    if boxes is None and not state.unresolved_overhang:
+        boxes = state.collision_boxes
+    return _full_dry_floor(state, boxes)
+
+
+def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
+                       registered: frozenset[Cell],
+                       dirty: frozenset[Cell] = frozenset()) -> SandBacking:
+    """Prove only ordinary sand support/halo from original registered rows.
+
+    The caller still must prove all other body, floor and halo geometry
+    with the original roles, retain these dependencies under its sole
+    reader, and promote against the current receipt revision. No raw
+    reply decoding, synthetic floors, input, or stance observation here.
+    """
+    if (not roles.owners or not roles.support <= roles.owners
+            or not roles.body <= roles.owners or roles.support & roles.body
+            or not roles.owners <= registered or len(registered) > 4096
+            or section_group(registered) is None
+            or roles.owners & dirty or not roles.owners <= rows.keys()):
+        raise UnprovedSand("sand_owner_unavailable")
+    states = _dry_states()
+
+    def primary(pos):
+        if pos not in registered or pos in dirty:
+            raise UnprovedSand("sand_owner_unavailable")
+        value = _dry_primary(rows.get(pos), states)
+        if value is None:
+            raise UnprovedSand("sand_dry_row_unavailable")
+        return value
+
+    support = set()
+    halo = set()
+    dependencies = set()
+    lowest_feet = min((y for _, y, _ in roles.body), default=None)
+    # Deterministic finite walks: descend through distinct, pre-registered
+    # owners only. A known missing owner is not evidence of an arbitrary cap.
+    for owner in sorted(roles.owners):
+        value = _dry_primary(rows[owner], states)
+        if value != _SAND:
+            # A waterlogged ordinary sand candidate must not silently
+            # become a non-sand result that another caller might promote.
+            row = rows[owner]
+            if type(row) is tuple and row and row[0] == _SAND:
+                raise UnprovedSand("sand_dry_row_unavailable")
+            continue
+        if owner in roles.body:
+            raise UnprovedSand("sand_body_blocked")
+        if owner in roles.support:
+            support.add(owner)
+        elif lowest_feet is not None and owner[1] + 1 <= lowest_feet:
+            halo.add(owner)
+        else:
+            raise UnprovedSand("sand_halo_unproved")
+        x, y, z = owner
+        chain = set()
+        while True:
+            pos = x, y, z
+            if pos in dependencies:
+                break
+            value = primary(pos)
+            chain.add(pos)
+            if _ordinary_cube(value, _SANDSTONE, "minecraft:sandstone"):
+                break
+            if not _ordinary_cube(value, _SAND, "minecraft:sand"):
+                raise UnprovedSand("sand_backing_unproved")
+            y -= 1
+        dependencies.update(chain)
+    return SandBacking(frozenset(support), frozenset(halo), frozenset(dependencies))

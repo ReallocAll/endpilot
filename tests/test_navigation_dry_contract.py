@@ -59,6 +59,31 @@ def dry_reply(protocol, plan, *, missing_floor=None, obstacle=None, actor=None, 
                             sub_chunk_data=list(reversed(entries)))
 
 
+def sand_reply(protocol, plan, *, unsupported=None):
+    """A signed dry five-sand chain on full sandstone, no synthetic floor."""
+    b = protocol.binding
+    palette = (_AIR, 138639715, 2754680827, 2150698529)
+    entries = []
+    top = plan.start[1] - 1
+    bottom = top - 5
+    for key, offset in zip(plan.query.keys, plan.query.packet(protocol).sub_chunk_pos_offsets, strict=True):
+        words = [0] * 256
+        for j in range(4096):
+            x = (key[0] << 4) + (j >> 8)
+            y = (key[1] << 4) + (j & 15)
+            z = (key[2] << 4) + ((j >> 4) & 15)
+            value = 1 if bottom < y <= top else 2 if y == bottom else 0
+            if (x, y, z) == unsupported:
+                value = 0
+            words[j >> 4] |= value << ((j & 15) * 2)
+        data = bytes((9, 1, key[1] & 255, 5)) + pack("<256I", *words)
+        data += signed_varint(len(palette)) + b"".join(map(signed_varint, palette))
+        entries.append(b.SubChunkPacket.SubChunkPacketData(
+            sub_chunk_pos_offset=offset, result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS,
+            serialized_sub_chunk=data))
+    return b.SubChunkPacket(center_pos=plan.query.packet(protocol).center_pos, sub_chunk_data=entries)
+
+
 class DryNavigationContracts(IsolatedAsyncioTestCase):
     def setUp(self):
         self.protocol=Protocol(2225)
@@ -1162,6 +1187,131 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 self.assertIsNone(bot.packets._input_owner)
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
                 await bot.close()
+
+    async def test_single_cut_sand_backing_registered_and_watched(self):
+        from unittest.mock import patch
+
+        from endpilot._navigation_sections import SectionQuery
+
+        cells = tuple((3, 88, z) for z in range(3, 7))
+        deep = (3, 82, 4)
+        for kind, fault in (("xz", None), ("foot", None), ("xz", "unsupported"),
+                            ("xz", "dirty"), ("xz", "changed"), ("xz", "duplicate"),
+                            ("xz", "correction")):
+            with self.subTest(kind=kind, fault=fault):
+                bot, wire, plan, _, goal = await self.make_bot(
+                    unit_route=cells, xz_height=kind == "xz")
+                p, b = bot.protocol, bot.protocol.binding
+                driver = bot._owned_dry_session
+                clock = _VirtualInputClock()
+                response = sand_reply(p, plan, unsupported=deep if fault == "unsupported" else None)
+                raw = p.encode(response)
+                self.assertTrue(plan.sand_extra)
+                self.assertIn(deep, plan.sand_extra)
+                self.assertNotIn(deep, plan.read_stages[0].required_owners)
+                ordinary = SectionQuery(plan.ordinary_owners)
+                self.assertEqual(p.encode(ordinary.packet(p)), p.encode(plan.query.packet(p)))
+                decoded = []
+                original_decode = SectionQuery.decode
+
+                def record_decode(query, protocol, reply):
+                    decoded.append(len(query.owners))
+                    return original_decode(query, protocol, reply)
+
+                if fault != "unsupported":
+                    route, frames = plan.compile(p, raw)
+                    self.assertEqual(route.cells, cells)
+                    self.assertEqual(len(frames), 24)
+                    self.assertEqual(len(route.sand_dependencies), 108)
+                    self.assertIn(deep, plan.single_dependencies(route))
+                    self.assertTrue(route.sand_dependencies <= plan.query.owners)
+                else:
+                    with self.assertRaises(NoDryRoute):
+                        plan.compile(p, raw)
+                    frames = ()
+
+                observed = asyncio.Event()
+
+                def observe(raw):
+                    if raw.packet_id in (b.UpdateBlockPacket.ID, b.CorrectPlayerMovePredictionPacket.ID):
+                        observed.set()
+
+                bot.packets.subscribe_raw(observe)
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        self.assertIn(deep, driver._registered_owners)
+                        self.assertNotIn(deep, driver._watched_owners)
+                        if fault == "dirty":
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=3, y=82, z=4)), response)
+                        elif fault == "duplicate":
+                            wire.emit(response, response)
+                        else:
+                            wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        self.assertIn(deep, driver._watched_owners)
+                        self.assertTrue(route.sand_dependencies <= driver._watched_owners)
+                        if packet.client_tick == 1 and fault in ("changed", "correction"):
+                            if fault == "changed":
+                                wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=3, y=82, z=4)))
+                            else:
+                                wire.emit(b.CorrectPlayerMovePredictionPacket())
+                            await observed.wait()
+
+                wire.on_send = on_send
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep),
+                      patch.object(SectionQuery, "decode", new=record_decode)):
+                    result = await bot.navigate(goal, timeout=5)
+                expected = 24 if fault is None else 1 if fault in ("changed", "correction") else 0
+                self.assertEqual((result.status, result.frames, result.stand_position),
+                                 ("unknown", expected, None))
+                requests = [p.encode(q) for q in wire.sent if type(q) is b.SubChunkRequestPacket]
+                self.assertEqual(requests, [p.encode(plan.query.packet(p))])
+                inputs = [p.encode(q) for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
+                self.assertEqual(inputs, [p.encode(frame.packet(p, i)) for i, frame in enumerate(frames[:expected], 1)])
+                if fault is None:
+                    self.assertEqual(result.reason, "effect_unobserved")
+                    self.assertEqual(decoded[-1], len(plan.query.owners))
+                    self.assertTrue(route.sand_dependencies <= driver._watched_owners)
+                elif fault in ("changed", "correction", "duplicate"):
+                    self.assertEqual(result.reason, {"changed": "terrain_cell_changed",
+                                                     "correction": "navigation_prediction_corrected",
+                                                     "duplicate": "terrain_receipt_replaced"}[fault])
+                else:
+                    self.assertNotEqual(result.reason, "effect_unobserved")
+                self.assertIsNone(bot.packets._input_owner)
+                self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
+                await bot.close()
+
+    def test_sand_registration_budget_keeps_ordinary_scope(self):
+        plan = DryActionPlan.from_opening((3.5, 89.62001037597656, 3.5),
+                                          (0., 0.), XZGoal((27, 27)))
+        self.assertIsNone(plan.sand_extra)
+        self.assertEqual(len(plan.query.owners), 3645)
+        self.assertEqual(plan.ordinary_owners, plan.query.owners)
+        self.assertEqual(plan.query.keys, ((0, 5, 0), (0, 5, 1), (1, 5, 0), (1, 5, 1)))
+
+        # An ordinary route does not materialize its optional deeper rows.
+        from unittest.mock import patch
+        p = Protocol(2225)
+        ordinary = DryActionPlan.from_opening((3.5, 89.62001037597656, 3.5),
+                                               (0., 0.), XZGoal((3, 6)))
+        self.assertTrue(ordinary.sand_extra)
+        raw = p.encode(dry_reply(p, ordinary))
+        decoded = []
+        original_decode = SectionQuery.decode
+
+        def record(query, protocol, reply):
+            decoded.append(len(query.owners))
+            return original_decode(query, protocol, reply)
+
+        with patch.object(SectionQuery, "decode", new=record):
+            route, frames = ordinary.compile(p, raw)
+        self.assertEqual(decoded, [len(ordinary.base_owners or ordinary.ordinary_owners)])
+        self.assertFalse(route.sand_dependencies)
+        self.assertEqual(len(frames), 24)
 
     async def cancel_task(self, task):
         task.cancel()
