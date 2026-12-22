@@ -758,3 +758,35 @@ class CoreContracts(unittest.IsolatedAsyncioTestCase):
         await self.applied(bot, wire, self.block(TARGET, HASHED_AIR_RUNTIME_ID))
         self.assertEqual(await asyncio.wait_for(mining, 1), BlockUpdate(TARGET, HASHED_AIR_RUNTIME_ID, 0))
         await bot.close()
+
+    def test_sampled_exterior_catalog_does_not_replace_collision(self):
+        from endpilot.block_data import vanilla_block_state
+
+        leaves = vanilla_block_state(2110714365, hashed=True)  # Stock oak leaves.
+        flower = vanilla_block_state(3233502840, hashed=True)  # Stock cornflower.
+        self.assertTrue(leaves.dry_owner_contained)
+        self.assertTrue(flower.dry_owner_contained)
+        self.assertIsNone(leaves.collision_boxes)
+        self.assertEqual(leaves.dry_collision_boxes, ((0., 0., 0., 1., 1., 1.),))
+        self.assertEqual(flower.dry_collision_boxes, ())
+        for runtime_id in (8769, 8770, 8771):
+            quartz = vanilla_block_state(runtime_id, hashed=False)
+            self.assertEqual(quartz.name, "minecraft:quartz_pillar")
+            self.assertEqual(quartz.collision_boxes, ((0., 0., 0., 1., 1., 1.),))
+            self.assertFalse(quartz.dry_owner_contained)
+
+    def test_incomplete_or_unrelated_exterior_catalog_confers_no_bound(self):
+        import json
+        from importlib.resources import files
+        from endpilot.block_data import _dry_exterior_indices
+
+        root = files("endpilot")
+        harvest = json.loads(root.joinpath("data", "v2225", "harvest.json").read_text(encoding="utf-8"))
+        collision = json.loads(root.joinpath("data", "v2225", "collision.json").read_text(encoding="utf-8"))
+        names = []
+        for last, name in harvest["block_names"]:
+            names.extend([name] * (last + 1 - len(names)))
+        ids = collision["dry_owner_contained_ids"]
+        self.assertEqual(_dry_exterior_indices(ids, names), frozenset(ids))
+        for unproved in (None, ids[1:], ids[:-1] + [ids[0]], ids[:-1] + [8769], ids[:-1] + [True]):
+            self.assertEqual(_dry_exterior_indices(unproved, names), frozenset())

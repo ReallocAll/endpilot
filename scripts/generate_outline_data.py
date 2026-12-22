@@ -332,6 +332,68 @@ def shape_id_rows(shape_ids):
     )
 
 
+def _sampled_dry_owner_contained(rows, block_types):
+    # These builtins have only sampled collision evidence, not declarations.
+    # Admit neither touching motion nor support, and never infer a family
+    # from plant/material tags or from an empty sample alone.
+    leaf_names = {"minecraft:" + name for name in (
+            "acacia_leaves azalea_leaves azalea_leaves_flowered birch_leaves cherry_leaves "
+            "dark_oak_leaves jungle_leaves mangrove_leaves oak_leaves orange_poplar_leaves "
+            "pale_oak_leaves red_poplar_leaves spruce_leaves yellow_poplar_leaves"
+    ).split()}
+    # PMMP Flower inherits Flowable's empty collision. Only the complete
+    # pinned stock classic small-flower family gets this noncontact bound.
+    small_flowers = {"minecraft:" + name for name in (
+        "allium azure_bluet blue_orchid cornflower dandelion lily_of_the_valley "
+        "orange_tulip oxeye_daisy pink_tulip poppy red_tulip white_tulip"
+    ).split()}
+    if small_flowers != {row["name"] for row in block_types
+                          if row["material_type"] == 8 and "fertilize_area" in row["tags"]}:
+        raise ValueError("unexpected stock small-flower family")
+    expected = {
+        **{name: {()} for name in small_flowers},
+        "minecraft:bush": {()},
+        "minecraft:fern": {()},
+        **{name: {
+            (("persistent_bit", ("byte", persistent)), ("update_bit", ("byte", update)))
+            for persistent, update in product(range(2), repeat=2)
+        } for name in leaf_names},
+        "minecraft:vine": {(("vine_direction_bits", ("int", d)),) for d in range(16)},
+        "minecraft:wildflowers": {
+            (("growth", ("int", growth)), ("minecraft:cardinal_direction", ("string", direction)))
+            for growth, direction in product(range(8), ("north", "south", "east", "west"))
+        },
+    }
+    matches = []
+    for index, row in enumerate(rows):
+        name = row["name"]
+        if name not in expected:
+            continue
+        state = tuple(sorted(parse_properties(row["states"]).items()))
+        # All these stock leaves have a unit collider, never an empty one.
+        # This records containment only, not body clearance or support.
+        leaf = name in leaf_names
+        shape = (tuple(_UNIT_COLLISION[0]),) if leaf else ()
+        # Fern and small flowers have position-offset selection bounds.
+        # Only their physical collision is relevant to this exterior bound.
+        offset_selection = name == "minecraft:fern" or name in small_flowers
+        if (state not in expected[name] or row["is_solid"] is not False or row["full_support_faces"] != 0
+                or _exported_collision_shape(row) != shape
+                or classify(row)[0] != ("position_offset" if offset_selection else "static")
+                or offset_selection and row["water_detection_rule"]["can_contain_liquid"] is not False
+                or leaf and (row["outline"] != _UNIT_COLLISION[0]
+                             or row["visual_shape"] != _UNIT_COLLISION[0]
+                             or row["water_detection_rule"]["can_contain_liquid"] is not True)
+                or any(not 0 <= v <= 1 for v in row["visual_shape"])
+                or not offset_selection and any(not 0 <= v <= 1 for v in row["outline"])):
+            raise ValueError(f"unexpected sampled dry exterior state for {name}")
+        expected[name].remove(state)
+        matches.append(index)
+    if any(expected.values()):
+        raise ValueError("incomplete sampled dry exterior family")
+    return matches
+
+
 def generate_collision(rows, block_types):
     shapes = {None: 0, (): 1}
     shape_ids = []
@@ -349,6 +411,7 @@ def generate_collision(rows, block_types):
         '  "notice": "Generated from the MIT-licensed block_palette.json for EndPilot.",\n'
         f'  "shapes": [\n{shape_rows}\n  ],\n'
         f'  "dry_shape_ids": {json.dumps(dry_shape_ids)},\n'
+        f'  "dry_owner_contained_ids": {json.dumps(_sampled_dry_owner_contained(rows, block_types))},\n'
         f'  "shape_ids": [\n{shape_id_rows(shape_ids)}\n  ]\n'
         '}\n',
         sum(shape_id != 0 for shape_id in shape_ids) + len(dry_shape_ids), len(shapes) - 1,

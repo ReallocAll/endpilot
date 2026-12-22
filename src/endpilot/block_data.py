@@ -3,7 +3,7 @@
 import hashlib
 import json
 from bisect import bisect_left
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 from importlib.resources import files
 
@@ -67,6 +67,31 @@ class VanillaBlockState:
     collision_boxes: BlockCollisionBoxes | None = None
     dry_collision_boxes: BlockCollisionBoxes | None = None
     friction: float = 0.6
+    # A noncontact exterior bound, not body clearance or footing.
+    dry_owner_contained: bool = field(default=False, compare=False, repr=False, kw_only=True)
+
+
+def _dry_exterior_indices(raw: object, names: list[str]) -> frozenset[int]:
+    # Verify generated indices against the independently loaded vanilla palette.
+    leaves = (
+            "acacia_leaves azalea_leaves azalea_leaves_flowered birch_leaves cherry_leaves "
+            "dark_oak_leaves jungle_leaves mangrove_leaves oak_leaves orange_poplar_leaves "
+            "pale_oak_leaves red_poplar_leaves spruce_leaves yellow_poplar_leaves"
+    ).split()
+    small_flowers = (
+        "allium azure_bluet blue_orchid cornflower dandelion lily_of_the_valley "
+        "orange_tulip oxeye_daisy pink_tulip poppy red_tulip white_tulip"
+    ).split()
+    expected = {"minecraft:bush": 1, "minecraft:fern": 1, "minecraft:vine": 16,
+                "minecraft:wildflowers": 32, **{"minecraft:" + name: 4 for name in leaves},
+                **{"minecraft:" + name: 1 for name in small_flowers}}
+    if (type(raw) is not list or len(raw) != sum(expected.values())
+            or any(type(index) is not int or not 0 <= index < len(names) for index in raw)
+            or any(names.count(name) != size for name, size in expected.items())):
+        return frozenset()
+    indices = frozenset(raw)
+    complete = frozenset(index for index, name in enumerate(names) if name in expected)
+    return indices if indices == complete else frozenset()
 
 
 @cache
@@ -96,6 +121,7 @@ def _catalog() -> tuple[tuple[VanillaBlockState | None, ...], dict[int, int]]:
     names = []
     for last, name in data["block_names"]:
         names.extend([name] * (last + 1 - len(names)))
+    exterior = _dry_exterior_indices(collision.get("dry_owner_contained_ids"), names)
     palette = tuple(
         None if index == terrain["unknown"] else VanillaBlockState(
             rules[rule_id], index == terrain["air"], index in cubes, index in unsafe,
@@ -104,6 +130,7 @@ def _catalog() -> tuple[tuple[VanillaBlockState | None, ...], dict[int, int]]:
             plain_masonry=index in plain_masonry, collision_boxes=collision_shapes[collision_id],
             dry_collision_boxes=dry_collision_shapes.get(index),
             friction=friction_overrides.get(index, 0.6),
+            dry_owner_contained=index in exterior,
         )
         for index, ((hash_id, rule_id), shape_id, collision_id) in enumerate(
             zip(data["palette"], outlines["shape_ids"], collision["shape_ids"], strict=True)
