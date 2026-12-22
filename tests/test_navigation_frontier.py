@@ -1,0 +1,85 @@
+"""Synthetic recorded-view frontier only; no live transport or server."""
+from endpilot.block_data import _lookup_state_ids
+from endpilot._navigation_owned_session import DryPublication
+from endpilot.protocol import Protocol
+from endpilot._navigation_motion import forward_tail
+from endpilot._navigation_plan import DryWorkBudget,NoDryRoute
+from endpilot._navigation_sections import SectionQuery
+from unittest import TestCase
+from endpilot._navigation_frontier import propose_frontier
+air=_lookup_state_ids('minecraft:air',{})[1];stone=_lookup_state_ids('minecraft:stone',{})[1]
+owners=frozenset((x,y,z) for x in range(1,15) for z in range(1,16) for y in range(66,73))
+q=SectionQuery(owners)
+p=Protocol(2225);b=p.binding
+def publication(columns):
+ pub=DryPublication(p)
+ pub.observe(p.encode(b.NetworkChunkPublisherUpdatePacket(position=b.BlockPos(x=0,y=67,z=0),radius=80)))
+ for x,z in columns:
+  pub.observe(p.encode(b.LevelChunkPacket(pos=b.ChunkPos(x=x,z=z),client_request_sub_chunk_limit=10)))
+ return pub
+pub=publication([(0,z) for z in range(4)])
+def terrain(tops):return {pos:(stone if pos[1]<tops.get((pos[0],pos[2]),67) else air,None) for pos in owners}
+
+
+class DynamicFrontierContracts(TestCase):
+    def test_distinct_signed_frontier_proposals_and_refusals(self):
+        for xlim,expect in ((range(1,9),1),(range(7,15),-1)):
+         rows=terrain({(x,z):70 for x in xlim for z in (13,14)})
+         prop=propose_frontier(rows,(q,),pub.allows,(7,35),(7,67,3),(7.5,68.62001037597656,3.5),(0.,0.),visited=frozenset(),budget=DryWorkBudget(),remaining_frames=160,remaining_ns=10_000_000_000)
+         assert (prop.route.cells[-1][0]-7)*expect>0 and prop.route.cells[-1][1:]==(67,14)
+         assert prop.dependencies<=rows.keys() and prop.next_query.keys==((0,4,1),)
+         assert not prop.next_query.owners & rows.keys()
+         print('lateral',prop.route.cells[-1],len(prop.frames),len(prop.next_query.owners))
+        rows=terrain({(x,z):68 for x in range(1,15) for z in range(12,16)})
+        kw=dict(reads=(q,),allows=pub.allows,goal_xz=(7,52),start=(7,67,10),ready=(7.5,68.62001037597656,10.5),look=(0.,0.),visited=frozenset(),remaining_frames=400,remaining_ns=30_000_000_000)
+        budget=DryWorkBudget();prop=propose_frontier(rows,budget=budget,**kw)
+        assert prop.route.cells[-1]==(7,68,14) and len(prop.frames)==44
+        assert all(pos in rows for pos in prop.dependencies)
+        print('rise',len(prop.frames),len(prop.next_query.owners),budget.remaining)
+        # The second cut is supplied as distinct synthetic observation only after
+        # the pure first proposal; no unobserved owner is assumed by first compile.
+        rows2=rows|{pos:(stone if pos[1]<68 else air,None) for pos in prop.next_query.owners}
+        prop2=propose_frontier(rows2,(q,prop.next_query),pub.allows,(7,52),prop.route.cells[-1],None,None,visited=frozenset((prop.route.cells[0],)),budget=budget,remaining_frames=400-len(prop.frames),remaining_ns=27_000_000_000,terminal=prop.frames[-1],forward_history=forward_tail((),prop.frames))
+        assert prop2.route.cells[-1]==(7,68,30) and prop2.next_query.keys==((0,4,2),)
+        assert all(pos[1]==68 for pos in prop2.route.cells)
+        assert not prop2.next_query.owners & rows2.keys()
+        print('second',len(prop2.frames),len(prop2.next_query.owners),budget.remaining)
+        for name,over,rs in [('visited',dict(visited=frozenset(rows)),rows),
+                             ('no_publication',dict(allows=publication([(0,0)]).allows),rows),
+                             ('work',dict(budget=DryWorkBudget(0)),rows),
+                             ('frame',dict(remaining_frames=4),rows),
+                             ('time',dict(remaining_ns=100_000_000),rows),
+                             ('stage',dict(stage_cap=1),rows),
+                             ('no_progress',dict(goal_xz=(7,10)),rows),
+                             ('old_unknown',dict(),{k:v for k,v in rows.items() if k[2]!=15}),
+                             ('overlap',dict(reads=(q,q)),rows),
+                             ('foreign_row',dict(),rows|{(1,67,16):(air,None)})]:
+         d=kw|dict(budget=DryWorkBudget())|over
+         try: propose_frontier(rs,**d)
+         except NoDryRoute as e: print(name,'refused',e)
+         else: raise AssertionError(name)
+        more=frozenset((x,y,z) for x in range(16) for y in range(64,80) for z in range(16))-owners
+        full=SectionQuery(frozenset(set(owners)|set(sorted(more)[:4096-len(owners)])))
+        try:propose_frontier(rows,budget=DryWorkBudget(),**(kw|dict(reads=(full,))))
+        except NoDryRoute as e:print('owner cap refused',e)
+        else:raise AssertionError('owner cap')
+        # Rotate and translate into negative signed coordinates, use outward -X.
+        base=terrain({(x,z):70 for x in range(1,9) for z in (13,14)})
+        def rotate(p):x,y,z=p;return -1-z,y,x-32
+        rrows={rotate(k):v for k,v in base.items()};rq=SectionQuery(frozenset(rrows))
+        rpub=publication([(x,z) for x in range(-3,0) for z in range(-3,0)])
+        start=rotate((7,67,3));goal=rotate((7,67,35));ready=(start[0]+.5,start[1]+1.62001037597656,start[2]+.5)
+        rp=propose_frontier(rrows,(rq,),rpub.allows,goal[::2],start,ready,(0.,90.),visited=frozenset(),budget=DryWorkBudget(),remaining_frames=160,remaining_ns=10_000_000_000)
+        assert rp.next_query.keys==((-2,4,-2),) and rp.outward==(-1,0,0)
+        print('negative rotated',rp.route.cells[-1],len(rp.frames),rp.next_query.keys)
+
+        # The existing continuation compiler remains level-only. A new strip that
+        # requires a further rise must not re-run opening neutrals or pretend resume.
+        raised=rows|{pos:(stone if pos[1]<69 else air,None) for pos in prop.next_query.owners}
+        try:
+         propose_frontier(raised,(q,prop.next_query),pub.allows,(7,52),prop.route.cells[-1],None,None,
+                          visited=frozenset((prop.route.cells[0],)),budget=DryWorkBudget(),
+                          remaining_frames=400-len(prop.frames),remaining_ns=27_000_000_000,
+                          terminal=prop.frames[-1],forward_history=forward_tail((),prop.frames))
+        except NoDryRoute as e: print('vertical resume remains refused',e)
+        else: raise AssertionError('unproved vertical resume')
