@@ -669,7 +669,7 @@ class OwnedDrySession:
                             raise NoDryMotion("input_budget")
                         self._promote_stage(index, route, clean_rows())
                     else:
-                        if self._plan.base_owners is not None:
+                        if self._plan.base_owners is not None or self._plan.sand_extra is not None:
                             await self._wait_boundary()
                         route, frames = self._plan.compile(
                             self.protocol, reply, max_frames=remaining, dirty=frozenset(self._dirty_fringe))

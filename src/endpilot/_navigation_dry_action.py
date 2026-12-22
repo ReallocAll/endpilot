@@ -5,13 +5,14 @@ watch required and promoted terrain owners, and submit frames through its one ow
 """
 
 from collections.abc import Callable
-from dataclasses import dataclass
-from itertools import islice
+from dataclasses import dataclass, replace
+from itertools import islice, pairwise
 from math import floor, isfinite
 
 from ._navigation_motion import DryFrame, NoDryMotion, XYZ, compile_dry_motion, compile_dry_resume, opening_reverse
 from ._navigation_plan import DryRoute, DryWorkBudget, GroundBounds, NoDryRoute, dry_route_candidates
 from ._navigation_sections import SectionQuery
+from ._navigation_sand import _SAND, UnprovedSand, prove_sand_backing, reserve_sand_descendants
 from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, fit_roles, fit_standing, signed_section, standing_box
 from .navigation import FootGoal, XZGoal
 from .protocol import Protocol, RawPacket
@@ -155,10 +156,18 @@ class DryActionPlan:
     height_bounds: tuple[int, int] | None = None
     stages: tuple[DryStage, ...] = ()
     base_owners: frozenset[Cell] | None = None
+    sand_extra: frozenset[Cell] | None = None
+
+    @property
+    def ordinary_owners(self) -> frozenset[Cell]:
+        return self.query.owners - (self.sand_extra or frozenset())
 
     @property
     def read_stages(self) -> tuple[DryStage, ...]:
-        return self.stages or (DryStage(self.start, self.target, self.query, self.base_owners),)
+        base = self.base_owners
+        if base is None and self.sand_extra:
+            base = self.ordinary_owners
+        return self.stages or (DryStage(self.start, self.target, self.query, base),)
 
     @classmethod
     def from_opening(cls, ready: XYZ, look: tuple[float,float], goal: XZGoal | FootGoal) -> "DryActionPlan":
@@ -215,6 +224,7 @@ class DryActionPlan:
                 raise
             stages = _axial_stages(start, target, owners)
             return cls(start, target, ready, look, bounds, stages[0].query, None, stages)
+        base_owners = None
         if type(goal) is XZGoal:
             base = query.owners
             keys = set(query.keys)
@@ -226,8 +236,30 @@ class DryActionPlan:
                 if {signed_section(pos) for pos in band} <= keys and len(owners | band) <= 4096:
                     owners |= band
             if owners != base:
-                return cls(start, target, ready, look, bounds, SectionQuery(owners), base_owners=base)
-        return cls(start, target, ready, look, bounds, query, height_bounds)
+                base_owners = base
+                query = SectionQuery(owners)
+        sand_extra = None
+        if not dy:
+            # Reserve every potential floor/low-halo column in the
+            # original same-height corridor, but no new signed key.
+            floors = frozenset(pos for pos in plane(y) if pos[1] == y - 1)
+            try:
+                sand_extra = reserve_sand_descendants(
+                    query.owners, floors, global_remaining=4096 - len(query.owners))
+            except UnprovedSand:
+                pass  # Preserve the complete ordinary plan if it cannot fit.
+            if sand_extra:
+                try:
+                    extended = SectionQuery(query.owners | sand_extra)
+                except ValueError:
+                    sand_extra = None
+                else:
+                    if extended.keys == query.keys:
+                        query = extended
+                    else:
+                        sand_extra = None
+        return cls(start, target, ready, look, bounds, query, height_bounds,
+                   base_owners=base_owners, sand_extra=sand_extra)
 
     def _height_owners(self, height: int):
         y = self.start[1]
@@ -237,8 +269,8 @@ class DryActionPlan:
 
     def single_dependencies(self, route: DryRoute) -> frozenset[Cell]:
         if self.base_owners is None or route.cells[-1][1] == self.start[1]:
-            return frozenset()
-        return self._height_owners(route.cells[-1][1])
+            return route.sand_dependencies
+        return self._height_owners(route.cells[-1][1]) | route.sand_dependencies
 
     def compile(self, protocol: Protocol, reply: RawPacket, *, max_frames: int=160,
                 dirty: frozenset[Cell] = frozenset()
@@ -250,21 +282,33 @@ class DryActionPlan:
         """
         if self.stages:
             raise NoDryRoute("staged_route_needs_current_stage")
-        base = self.query if self.base_owners is None else SectionQuery(self.base_owners)
+        ordinary = self.query if not self.sand_extra else SectionQuery(self.ordinary_owners)
+        base = ordinary if self.base_owners is None else SectionQuery(self.base_owners)
         rows = base.decode(protocol, reply)
         budget = DryWorkBudget()
         refusal = None
         attempts = 0
 
-        def try_goal(view, target, band, limit):
+        def try_goal(view, target, band, limit, *, sand_registered=None):
             nonlocal attempts, refusal
             try:
                 routes = dry_route_candidates(view, self.start, target, self.bounds,
                                               excluded_heading=opening_reverse(self.look),
-                                              height_bounds=band, work_budget=budget)
+                                              height_bounds=band, work_budget=budget,
+                                              sand_registered=sand_registered)
                 for route in islice(routes, limit):
                     attempts += 1
                     try:
+                        if sand_registered is not None:
+                            # Re-prove only the selected sweep's exact
+                            # backing chains, never all explored branches.
+                            dependencies = frozenset().union(*(
+                                prove_sand_backing(standing_box(a, b), view,
+                                                   registered=sand_registered).dependencies
+                                for a, b in pairwise(route.cells)))
+                            if not dependencies:
+                                continue
+                            route = replace(route, sand_dependencies=dependencies)
                         return route, compile_dry_motion(route, self.ready, self.look, max_frames=max_frames)
                     except NoDryMotion as error:
                         if refusal is None:
@@ -280,7 +324,7 @@ class DryActionPlan:
         if result is not None:
             return result
         if self.base_owners is not None:
-            expanded = self.query.decode(protocol, reply)
+            expanded = ordinary.decode(protocol, reply)
             y = self.start[1]
             for h in (y - 1, y + 1, y - 2, y + 2):
                 if attempts >= 3:
@@ -297,6 +341,16 @@ class DryActionPlan:
                 result = try_goal(view, target, (min(y, h), max(y, h)), min(2, 3 - attempts))
                 if result is not None:
                     return result
+        # Only a geometry failure with actual ordinary sand in the
+        # original floor band opens the same-height sand fallback.
+        if (self.sand_extra is not None and attempts == 0
+                and any(pos[1] == self.start[1] - 1 and row[0] == _SAND
+                        for pos, row in rows.items())):
+            expanded = self.query.decode(protocol, reply)
+            clean = {pos: row for pos, row in expanded.items() if pos not in dirty}
+            result = try_goal(clean, self.target, None, 2, sand_registered=self.query.owners)
+            if result is not None:
+                return result
         raise refusal or NoDryRoute("ordinary_plan_unavailable")
 
 

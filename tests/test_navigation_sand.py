@@ -1,0 +1,82 @@
+"""Offline backing contracts; sand never grants a movement effect."""
+
+from unittest import TestCase
+
+from endpilot._navigation_sand import (
+    UnprovedSand, prove_sand_backing, reserve_sand_descendants,
+)
+from endpilot._navigation_terrain import standing_box, signed_section
+
+_AIR = (3690217760, None)
+_SAND = (138639715, None)
+_SANDSTONE = (2754680827, None)
+_RED_SAND = (4228105555, None)
+_STONE = (2150698529, None)
+
+
+class SandBackingContracts(TestCase):
+    def setup_strip(self):
+        roles = standing_box((0, 77, 0), (0, 77, 1))
+        rows = dict.fromkeys(roles.owners, _AIR)
+        floors = frozenset(p for p in roles.owners if p[1] == 76)
+        extra = reserve_sand_descendants(roles.owners, floors, global_remaining=200)
+        self.assertTrue(extra.isdisjoint(roles.owners))
+        registered = roles.owners | extra
+        self.assertEqual({signed_section(p) for p in registered},
+                         {signed_section(p) for p in roles.owners})
+        for x, y, z in floors:
+            for depth in range(5):
+                rows[x, y - depth, z] = _SAND
+            rows[x, y - 5, z] = _SANDSTONE
+        return roles, rows, registered, floors
+
+    def test_backing_depth_is_evidence_bounded_not_a_fixed_depth(self):
+        roles, rows, registered, floors = self.setup_strip()
+        proof = prove_sand_backing(roles, rows, registered=registered)
+        self.assertEqual(proof.support, roles.support)
+        self.assertEqual(proof.halo, floors - roles.support)
+        self.assertEqual(proof.dependencies, frozenset(
+            (x, y - d, z) for x, y, z in floors for d in range(6)))
+        self.assertTrue(proof.dependencies <= registered)
+        # Same code handles shallower and deeper observed backing.
+        x, y, z = next(iter(roles.support))
+        for depth in (1, 8):
+            alternate = rows | {(x, y - d, z): _SAND for d in range(depth)}
+            alternate[x, y - depth, z] = _SANDSTONE
+            result = prove_sand_backing(roles, alternate, registered=registered)
+            self.assertIn((x, y - depth, z), result.dependencies)
+
+    def test_unknown_dirty_wet_mixed_and_budget_refuse(self):
+        roles, rows, registered, floors = self.setup_strip()
+        x, y, z = next(iter(roles.support))
+        deep = (x, y - 2, z)
+        base = (x, y - 5, z)
+        for bad in (_AIR, _RED_SAND, _STONE, (_SAND[0], 0x483b8b2a),
+                    (0xffffffff, None)):
+            with self.subTest(bad=bad):
+                with self.assertRaises(UnprovedSand):
+                    prove_sand_backing(roles, rows | {deep: bad}, registered=registered)
+        red = prove_sand_backing(roles, rows | {(x, y, z): _RED_SAND},
+                                 registered=registered)
+        self.assertNotIn((x, y, z), red.support)
+        for pos in (deep, base):
+            with self.assertRaises(UnprovedSand):
+                prove_sand_backing(roles, {p: v for p, v in rows.items() if p != pos},
+                                   registered=registered)
+            with self.assertRaises(UnprovedSand):
+                prove_sand_backing(roles, rows, registered=registered - {pos})
+            with self.assertRaises(UnprovedSand):
+                prove_sand_backing(roles, rows, registered=registered, dirty=frozenset({pos}))
+        with self.assertRaises(UnprovedSand):
+            prove_sand_backing(roles, rows | {base: (_SANDSTONE[0], 0x483b8b2a)},
+                               registered=registered)
+        with self.assertRaises(UnprovedSand):
+            prove_sand_backing(roles, rows | {next(iter(roles.body)): _SAND},
+                               registered=registered)
+        with self.assertRaises(UnprovedSand):
+            reserve_sand_descendants(roles.owners, floors, global_remaining=1)
+        # Actual registered section bottom is the cap; no new section is
+        # silently added even if every retained lower owner is sand.
+        exhausted = rows | {p: _SAND for p in registered - roles.owners}
+        with self.assertRaises(UnprovedSand):
+            prove_sand_backing(roles, exhausted, registered=registered)

@@ -18,6 +18,7 @@ class DryRoute:
     # (lip index, number of lower columns) for each individually proved drop.
     # Subsequent flat travel does not authorize a longer airborne runout.
     proved_drop_runouts: tuple[tuple[int, int], ...] = ()
+    sand_dependencies: frozenset[Cell] = frozenset()
 
     @property
     def proved_drop_runout(self) -> int | None:
@@ -67,7 +68,8 @@ def _heading(a: Cell,b: Cell) -> Cell:
 def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBounds, *,
                          excluded_heading: Cell, max_work: int = 2048,
                          height_bounds: tuple[int, int] | None = None,
-                         work_budget: DryWorkBudget | None = None) -> Iterator[DryRoute]:
+                         work_budget: DryWorkBudget | None = None,
+                         sand_registered: frozenset[Cell] | None = None) -> Iterator[DryRoute]:
     """One frontier with a shared work budget and exact endpoint height.
 
     Without additional signed height rows an exact adjacent goal admits one
@@ -77,6 +79,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     if type(max_work) is not int or not 1 <= max_work <= 2048:
         raise ValueError("invalid dry route work limit")
     height = goal[1] - start[1]
+    if sand_registered is not None and (height or height_bounds is not None):
+        raise NoDryRoute("sand_height_unproved")
     band = height_bounds if height_bounds is not None else (min(start[1], goal[1]), max(start[1], goal[1]))
     ymin, ymax = band
     if (abs(height) > (2 if height_bounds is not None else 1)
@@ -104,9 +108,9 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
         unknown |= fit is TerrainFit.UNKNOWN
         return fit is TerrainFit.CLEAR
 
-    if not clear(fit_standing(goal, goal, rows)):
+    if not clear(fit_standing(goal, goal, rows, sand_registered=sand_registered)):
         raise NoDryRoute("geometry_unproven" if unknown else "goal_stance_blocked_in_window")
-    if not clear(fit_standing(start, start, rows)):
+    if not clear(fit_standing(start, start, rows, sand_registered=sand_registered)):
         raise NoDryRoute("geometry_unproven" if unknown else "opening_stance_blocked")
 
     def successors(cell, heading, runup, used_height):
@@ -119,7 +123,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
             level = x + dx, y, z + dz
             if not inside(level):
                 continue
-            if clear(fit_standing(cell, level, rows)):
+            if clear(fit_standing(cell, level, rows, sand_registered=sand_registered)):
                 yield direction, (level,)
                 # A proved flat edge's empty body and full floor contradict
                 # the support for a rise and the air needed by a drop.
