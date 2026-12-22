@@ -7,11 +7,12 @@ from math import hypot, isfinite, isqrt, prod
 from types import MappingProxyType
 
 from ._navigation_motion import (
-    _GOAL_RADIUS, _MAX_PROGRAM_FRAMES, _OPENING_NEUTRALS, NoDryMotion, compile_dry_motion, compile_dry_resume, forward_tail, opening_reverse,
+    _GOAL_RADIUS, _MAX_PROGRAM_FRAMES, _OPENING_NEUTRALS, NoDryMotion, _forward_reentry_spans,
+    compile_dry_motion, compile_dry_resume, forward_tail, opening_reverse,
 )
 from ._navigation_plan import (
     DryRoute, NoDryRoute, PointSupport, _dry_region_candidates, _dry_route_candidates,
-    _rolling_goal_routes, _signed_frontier_routes, plan_dry_route, point_support,
+    _Search, _nominate_continuous_descent, _rolling_goal_routes, _signed_frontier_routes, plan_dry_route, point_support,
 )
 from ._navigation_sections import SectionQuery
 from ._navigation_terrain import (
@@ -760,6 +761,7 @@ class OwnedNavigation:
             return await self.navigate(goal,ticks=_MAX_PROGRAM_FRAMES,timeout=timeout)
         cut,terminal = None,None
         lower_scope_used = False
+        predecessor = None
         forward_history = () if getattr(self.session,"reported_server_version",None)=="1.26.65" else None
         authority_revision = self.player_state.flight_authorization_revision
 
@@ -785,6 +787,7 @@ class OwnedNavigation:
                     next_window = None
                     remaining = min(_MAX_PROGRAM_FRAMES,ticks-(self.wire.next_tick-start_tick))
                     projected = selected = None
+                    progress_only = False
                     reverse = opening_reverse((opening if terminal is None else terminal).look)
 
                     def compile_leg(route):
@@ -817,8 +820,9 @@ class OwnedNavigation:
                         except (NoDryRoute,NoDryMotion) as error:
                             projected,pbounds = cut.projected_frontier(rows)
                             failure = str(error)
+                            search = _Search(projected,pbounds,2048) if predecessor is not None else None
                             for route in _rolling_goal_routes(projected,start,goal.position,pbounds,
-                                                               excluded_heading=reverse):
+                                                               excluded_heading=reverse,_search=search):
                                 if loop.time()>=deadline.when():
                                     raise TimeoutError
                                 try:
@@ -844,7 +848,34 @@ class OwnedNavigation:
                                             rolling_terminal=neutral,lower_support=True,
                                         ))
                                         continue
-                                return result(f"frontier_{failure}")
+                                if (search is None or forward_history is None or not current()
+                                        or self.wire._unapplied()):
+                                    return result(f"frontier_{failure}")
+                                cursor,definite_tick,owners = predecessor
+                                if (cursor is not terminal._contact_tail or definite_tick!=self.wire.next_tick-1
+                                        or not owners<=cut.owners or not owners<=rows.keys()
+                                        or not self.wire._neutral_boundary(p.encode(terminal.packet(p,definite_tick)))):
+                                    return result(f"frontier_{failure}")
+                                self.wire._require_owner()
+                                try:
+                                    nomination = _nominate_continuous_descent(
+                                        search,start,goal.position,reverse=reverse,
+                                        expired=lambda: loop.time()>=deadline.when())
+                                    if nomination is None:
+                                        return result(f"frontier_{failure}")
+                                    from ._navigation_contact import compile_continuous_descent
+                                    frames = compile_continuous_descent(
+                                        nomination,projected,cursor,max_frames=remaining,forward_history=forward_history)
+                                    if (not 0<len(frames)<=remaining or frames[-1].effort or frames[-1].jump_edge
+                                            or any(frames[-1].delta) or _forward_reentry_spans(frames,forward_history)):
+                                        return result(f"frontier_{failure}")
+                                    if loop.time()>=deadline.when():
+                                        raise TimeoutError
+                                    if not current() or self.wire._unapplied():
+                                        return result(f"frontier_{failure}")
+                                except (NoDryRoute,NoDryMotion):
+                                    return result(f"frontier_{failure}")
+                                selected,progress_only = nomination.owners,True
                     elif dynamic:
                         projected,pbounds = cut.projected_frontier(rows)
                         route,frames,next_window,selected = _select_rolling_face(
@@ -893,7 +924,9 @@ class OwnedNavigation:
                     if projected is not None:
                         rows = cut.promote_projection(projected,selected=(
                             _rolling_route_owners(route) if selected is None else selected))
-                    if next_window is None:
+                    if progress_only and (not current() or not selected<=cut.owners or self.wire._unapplied()):
+                        return result(self._completion_reason(cut) if cut.reason else "frontier_scope_unavailable")
+                    if next_window is None and not progress_only:
                         final_tick = self.wire.next_tick + len(frames)-1
                     for tick,frame in enumerate(frames,self.wire.next_tick):
                         delay = next_at-loop.time()
@@ -909,12 +942,20 @@ class OwnedNavigation:
                     reason = self._completion_reason(cut)
                     if reason!="effect_unobserved":
                         return result(reason)
+                    if progress_only:
+                        return result("frontier_progress_effect_unobserved")
                     if next_window is None:
                         return result(reason, self._modeled_arrival(
                             goal, frames[-1], final_tick, reason, deadline.when()))
                     if self.wire.next_tick-start_tick>=ticks:
                         return result("frontier_input_budget")
                     terminal = frames[-1]
+                    cursor = terminal._contact_tail
+                    owners = route._continuation_owners
+                    predecessor = None
+                    if (cursor is not None and owners and owners<=cut.owners and forward_history is not None
+                            and self.wire._neutral_boundary(p.encode(terminal.packet(p,self.wire.next_tick-1)))):
+                        predecessor = cursor,self.wire.definite_auth_tick,owners
                     x,eye,z = terminal.position
                     start = int(x//1),round(eye-1.62),int(z//1)
                     if start!=route.cells[-1]:

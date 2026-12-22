@@ -26,6 +26,7 @@ _BODY_HALF_WIDTH = .30
 _LANE_HALF_WIDTH = .36
 _LANE_MARGIN = .02
 _GOAL_RADIUS = .12
+_RESUME_HORIZONTAL_ERROR = .04
 _OPENING_NEUTRALS = 4
 _MAX_PROGRAM_FRAMES = 160
 # Stock 1.26.65 intent uses a numeric forward edge and a seven-tick timer.
@@ -48,6 +49,7 @@ class DryFrame:
     effort: float
     jump_edge: int = 0
     _drop_cursor: '_DropCursor | None' = field(default=None, repr=False, compare=False, kw_only=True)
+    _contact_tail: '_GroundTail | None' = field(default=None, repr=False, compare=False, kw_only=True)
 
     def packet(self, protocol, tick: int):
         """Encode a caller-supplied session tick; not an ownership grant."""
@@ -87,6 +89,16 @@ class _State:
 
     def center(self, origin: XZ) -> XZ:
         return origin[0]+self.offset[0], origin[1]+self.offset[1]
+
+
+@dataclass(frozen=True, slots=True)
+class _GroundTail:
+    """Exact nominal state from a proved clamp and unbroken grounded suffix."""
+
+    horizontal: _State
+    origin: XZ
+    feet: float
+    vertical: float
 
 
 class _DropStage(Enum):
@@ -300,18 +312,33 @@ def _drop_tick(state: _State, y: float, dy: float, origin: XZ, lane: Box,
 
 
 def _drop_phase(state: _State, origin: XZ, runway: Cell, lip: Cell, target: Cell, heading: Heading, *,
-                resume_error: float=0., contact: _DryDropContact | None=None):
+                resume_error: float=0., contact: _DryDropContact | None=None, signed_landing: Cell | None=None):
     y,dy=lip[1],0.
     lane=_lane(runway,target)
+    certified, falls = False, 0
+    if signed_landing is not None:
+        from ._navigation_contact import _signed_ground_step, _touches_floor
+
     while True:
+        previous=state
         cursor,effort=_drop_tick(state,y,dy,origin,lane,lip,target,heading,
                                  resume_error=resume_error,contact=contact)
         state,y,dy=cursor.horizontal,cursor.feet_y,cursor.vertical_carry
+        if signed_landing is not None:
+            after=state.center(origin)
+            if cursor.stage is _DropStage.LOWER_CLAMP:
+                certified=(falls>=2 and cursor.signed_y_shortened is True and y==signed_landing[1]
+                           and _touches_floor(contact,after,signed_landing)
+                           and _signed_ground_step(contact,after,after,y))
+            elif cursor.stage is _DropStage.RUNOUT and certified:
+                certified=_signed_ground_step(contact,previous.center(origin),after,y)
+            if cursor.stage is _DropStage.FALLING:
+                falls=falls+1 if cursor.signed_y_shortened is False else 0
         yield _frame(state,origin,heading,effort,y,dy,_drop_cursor=cursor)
         if not effort and state.carry==(0.,0.) and not dy:
             if y!=target[1] or not _at_goal(state,origin,target):
                 raise NoDryMotion("outside lower goal after braking")
-            return state
+            return state,certified
 
 
 def _rise_approach(initial: _State, origin: XZ, runway: Cell, lip: Cell, heading: Heading):
@@ -455,6 +482,7 @@ def _route_frames(route: DryRoute, origin: XZ, eye_offset: float, *, resume_erro
     cells=route.cells
     state=_State()
     start=0
+    certified=False
     for i,(lip,landing) in enumerate(zip(cells,cells[1:])):
         if i<start or lip[1]==landing[1]:
             continue
@@ -468,6 +496,7 @@ def _route_frames(route: DryRoute, origin: XZ, eye_offset: float, *, resume_erro
             lower=DryRoute(cells[start:i]).spans
             state=yield from _approach_spans(state,origin,lower,heading)
             state=yield from _rise_phase(state,origin,runway,lip,landing,eye_offset)
+            certified=False
             start=i+1
         else:
             # A composed drop owns only the marked two-cell runout. Do
@@ -488,17 +517,35 @@ def _route_frames(route: DryRoute, origin: XZ, eye_offset: float, *, resume_erro
             if upper and _heading(*upper[-1])==heading:
                 runway,upper=upper[-1][0],upper[:-1]
             state=yield from _approach_spans(state,origin,upper,heading)
-            contact=route._drop_contact
-            state=yield from _drop_phase(
-                state,origin,runway,lip,cells[stop],heading,resume_error=resume_error,
-                contact=contact[1] if contact is not None and contact[0]==lip else None)
+            match=route._drop_contact
+            contact=match[1] if match is not None and match[0]==lip else None
+            state,certified=yield from _drop_phase(
+                state,origin,runway,lip,cells[stop],heading,resume_error=resume_error,contact=contact,
+                signed_landing=landing if contact is not None and route._continuation_owners else None)
             start=stop
         if start<len(cells)-1:
             onward=_heading(cells[start],cells[start+1])
             if onward==(-heading[0],-heading[1]):
                 raise NoDryMotion("height transition cannot restart in reverse")
     if start<len(cells)-1:
-        yield from _flat_frames(DryRoute(cells[start:]),origin,state)
+        tail=DryRoute(cells[start:])
+        if not certified:
+            yield from _flat_frames(tail,origin,state)
+            return
+        from ._navigation_contact import _signed_ground_step
+
+        plane=cells[start][1]
+
+        def checked_ground(previous, heading, effort, base, lane):
+            nonlocal certified,state
+            state=_ground_step(previous,heading,effort,base,lane)
+            certified=certified and _signed_ground_step(contact,previous.center(base),state.center(base),plane)
+            return state
+
+        for frame in _flat_frames(tail,origin,state,step=checked_ground):
+            if certified and not frame.effort and state.carry==(0.,0.):
+                frame=replace(frame,_contact_tail=_GroundTail(state,origin,plane,_fall_velocity(0.)))
+            yield frame
 
 
 def opening_reverse(look: tuple[float, float]) -> Cell:
@@ -765,7 +812,7 @@ def compile_dry_resume(route: DryRoute, terminal: DryFrame, *, max_frames: int,
         raise NoDryMotion("continuation turn outside the supported range")
 
     # Conditional horizontal hypothesis only; a quiet link does not prove it.
-    error=.04
+    error=_RESUME_HORIZONTAL_ERROR
     inset=_BODY_HALF_WIDTH+.02+error
     lanes=tuple((min(a[0],b[0])+inset,min(a[2],b[2])+inset,
                  max(a[0],b[0])+1-inset,max(a[2],b[2])+1-inset)

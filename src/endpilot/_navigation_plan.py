@@ -27,6 +27,7 @@ class DryRoute:
     feet_plane: float | None = None
     shallow_upper: Cell | None = None
     _drop_contact: tuple[Cell, _DryDropContact] | None = field(default=None, compare=False, repr=False)
+    _continuation_owners: frozenset[Cell] = field(default=frozenset(), compare=False, repr=False)
 
     @property
     def spans(self) -> tuple[tuple[Cell, Cell], ...]:
@@ -136,12 +137,23 @@ class _Search:
                         drop_length=len(edge)
                         drops.append((cursor[0],edge[0],edge[-1]))
                 path.appendleft(start)
-                contact=None
+                cells=tuple(path)
+                contact, continuation = None, frozenset()
                 if len(drops)==1:
                     lip,landing,stop=drops[0]
-                    if (geometry:=dry_drop_contact(drop_phases(lip,landing,stop),self.rows)) is not None:
+                    roles=drop_phases(lip,landing,stop)
+                    geometry=dry_drop_contact(roles,self.rows)
+                    if geometry is not None and descent_floor is not None and drop_length==2:
+                        suffix=DryRoute(cells[cells.index(stop):]).spans
+                        if len(suffix)==1:
+                            watched=(*roles,standing_box(*suffix[0]))
+                            if (extended:=dry_drop_contact(watched,self.rows)) is not None:
+                                geometry=extended
+                                continuation=frozenset().union(*(part.owners for part in watched))
+                    if geometry is not None:
                         contact=lip,geometry
-                yield DryRoute(tuple(path),proved_drop_runout=2 if drop_length==2 else None,_drop_contact=contact)
+                yield DryRoute(cells,proved_drop_runout=2 if drop_length==2 else None,
+                               _drop_contact=contact,_continuation_owners=continuation)
                 if not expand_frontiers:
                     continue
             for direction,edge in self.successors(state,terminal_drops,vertical,excluded_heading,height_goal,
@@ -278,9 +290,9 @@ def _signed_frontier_choices(rows, start, target, bounds, cold_faces, *, exclude
         yield route,matched
 
 
-def _rolling_goal_routes(rows, start, target, bounds, *, excluded_heading):
+def _rolling_goal_routes(rows, start, target, bounds, *, excluded_heading, _search=None):
     """Find stances at the user's XZ compatible with the resumed motion model."""
-    search = _Search(rows,bounds,2048)
+    search = _Search(rows,bounds,2048) if _search is None else _search
     x,z = target
     y = start[1]
     ends = frozenset(cell for cell in ((x,y,z),(x,y-1,z)) if cell[1]>=-63
@@ -491,3 +503,74 @@ def plan_dry_region(rows: Rows, start: Cell, targets: frozenset[Cell], bounds: G
                     allow_flat_reverse: bool=False) -> DryRoute:
     return next(_dry_region_candidates(rows,start,targets,bounds,excluded_heading=excluded_heading,
                                       adjacent_levels=adjacent_levels,allow_flat_reverse=allow_flat_reverse))
+
+
+@dataclass(frozen=True, slots=True)
+class _ContinuousDescent:
+    """Geometry nomination only: no proof of movement, rest, or arrival."""
+
+    prefix: DryRoute
+    contacts: tuple[Cell, ...]  # starts at the lip
+    stop: Cell                 # grounded progress, not an arrival result
+    requested_xz: HorizontalGoal
+    roles: tuple[TerrainRoles, ...]
+
+    @property
+    def owners(self) -> frozenset[Cell]:
+        return frozenset().union(*(role.owners for role in self.roles))
+
+
+def _nominate_continuous_descent(search: _Search, start: Cell, target: HorizontalGoal, *,
+                                reverse: Cell, expired) -> _ContinuousDescent | None:
+    """Nominate once with the rolling planner's existing remaining work."""
+    end = target[0],start[1],target[1]
+    if not search.inside(start):
+        return None
+    choices = None
+    origin_distance = _distance(start,end)
+
+    def ahead(cell, dx, dz):
+        return cell[0]+dx,cell[1],cell[2]+dz
+
+    def accept(lip):
+        nonlocal choices
+        if expired():
+            raise TimeoutError
+        if lip==start:
+            return False
+        for dx,dz in _DIRECTIONS:
+            contacts,roles = [lip],[]
+            upper = lip
+            while _distance(upper,end) and upper[1]>-63:
+                if expired():
+                    raise TimeoutError
+                search.spend()
+                level = ahead(upper,dx,dz)
+                if not search.inside(level) or _distance(level,end)>=_distance(upper,end):
+                    break
+                if search.stand(upper,level):
+                    if len(contacts)>2 and _distance(level,end)<origin_distance:
+                        choices = tuple(contacts),level,(*roles,standing_box(upper,level))
+                        return True
+                    break
+                lower = level[0],level[1]-1,level[2]
+                top,bottom = standing_box(upper,upper),standing_box(lower,lower)
+                across = standing_box(upper,level)
+                transit = TerrainRoles(across.owners|bottom.owners,frozenset(),
+                                       across.body|bottom.body|{level})
+                if (not search.admit(top,dry_body=frozenset(),allow_sand=False)
+                        or not search.admit(bottom,dry_body=frozenset(),allow_sand=False)
+                        or not search.admit(transit,dry_body=frozenset(),allow_sand=False)):
+                    break
+                contacts.append(lower)
+                roles.extend((top,bottom,transit))
+                upper = lower
+        return False
+
+    route = next(search.traverse(start,frozenset((end,)),excluded_heading=reverse,
+                                 vertical=False,accept_frontier=accept),None)
+    if route is None:
+        return None
+    contacts,stop,roles = choices
+    return _ContinuousDescent(route,contacts,stop,target,
+                              (*(standing_box(a,b) for a,b in zip(route.cells,route.cells[1:])),*roles))

@@ -403,12 +403,14 @@ class _DryDropContact:
     def clip_y(self, center: tuple[float, float], feet: float, dy: float) -> tuple[float, bool] | None:
         """Vertical AABB step before horizontal motion, on exact dry owner rows."""
         x,z = center
+        return self._clip_y_owners(range(floor(x-.30),ceil(x+.30)),
+                                   range(floor(z-.30),ceil(z+.30)),feet,dy)
+
+    def _clip_y_owners(self, x: range, z: range, feet: float, dy: float) -> tuple[float, bool] | None:
         wanted = feet + dy
         y = wanted
         ground = False
-        for pos in product(range(floor(x-.30),ceil(x+.30)),
-                           range(ceil(wanted)-1,ceil(feet+1.8)),
-                           range(floor(z-.30),ceil(z+.30))):
+        for pos in product(x,range(ceil(wanted)-1,ceil(feet+1.8)),z):
             if pos not in self.known:
                 return None
             if pos not in self.cubes:
