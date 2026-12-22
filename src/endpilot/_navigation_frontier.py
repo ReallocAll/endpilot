@@ -85,12 +85,15 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
                      goal_xz: tuple[int,int], start: Cell, ready, look, *,
                      visited: frozenset[Cell], budget: DryWorkBudget, remaining_frames: int,
                      remaining_ns: int, terminal: DryFrame|None=None, forward_history: tuple[float,...]=(),
-                     stage_cap: int=5) -> FrontierProposal:
+                     stage_cap: int=5, resume_drop: bool=False,
+                     strict_refusal: bool=False) -> FrontierProposal:
     """Bounded selection of a reachable neutral cut; never complete a global goal."""
     if (not reads or type(stage_cap) is not int or not 1<=stage_cap<=5 or len(reads)>=stage_cap
             or type(remaining_frames) is not int or not 1<remaining_frames
             or type(remaining_ns) is not int or remaining_ns<=0):
         raise NoDryRoute("frontier_budget")
+    if resume_drop and (terminal is None or start[1] <= -63):
+        raise NoDryRoute("frontier_drop_unavailable")
     oldkeys=set(); registered=frozenset()
     for query in reads:
         if not oldkeys.isdisjoint(query.keys) or not allows(query):
@@ -111,7 +114,12 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
     initial_distance=distance(start)
     if not initial_distance:
         raise NoDryRoute("local_goal_not_frontier")
-    ys=range(max(-63,start[1]-2),min(317,start[1]+2)+1) if terminal is None else (start[1],)
+    if resume_drop:
+        ys = (start[1] - 1,)
+    elif terminal is None:
+        ys = range(max(-63, start[1] - 2), min(317, start[1] + 2) + 1)
+    else:
+        ys = (start[1],)
     # Candidate enumeration is bounded by the existing 4096 registered
     # owners; search work and compiler attempts are separately bounded.
     points=sorted((p for p in rows if p[1] in ys and 0<distance(p)<initial_distance and p not in visited),
@@ -119,6 +127,7 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
     bounds=(min(p[0] for p in rows)+1,min(p[2] for p in rows)+1,
             max(p[0] for p in rows)-1,max(p[2] for p in rows)-1)
     attempts=searches=0
+    motion_refusal = None
     for stance in points:
         # A candidate standing proof can be checked before consuming A*
         # work. Charge each point examined to the shared budget as well.
@@ -146,7 +155,9 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
                     limit=min(160,remaining_frames-1,remaining_ns//50_000_000-1)
                     frames=(compile_dry_motion(route,ready,look,max_frames=limit) if terminal is None
                             else compile_dry_resume(route,terminal,max_frames=limit,forward_history=forward_history))
-                except NoDryMotion: continue
+                except NoDryMotion as error:
+                    motion_refusal = motion_refusal or error
+                    continue
                 if not frames or frames[-1].effort or frames[-1].jump_edge or frames[-1].delta!=(0.,0.,0.):
                     continue
                 deps=_route_owners(route)
@@ -156,6 +167,10 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
                 return FrontierProposal(route,frames,deps|known,q,d)
         except NoDryRoute as error:
             if str(error)=="planning_budget": raise
+    # A caller considering another height must distinguish geometry
+    # exhaustion from an existing route that could not compile.
+    if strict_refusal and motion_refusal is not None:
+        raise motion_refusal
     raise NoDryRoute("frontier_geometry_unproven")
 
 @dataclass(frozen=True, slots=True)
@@ -226,7 +241,8 @@ class LocalFinish:
 
 def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, look, *,
                     terminal: DryFrame | None, forward_history: tuple[float, ...],
-                    budget: DryWorkBudget, max_frames: int) -> LocalFinish | None:
+                    budget: DryWorkBudget, max_frames: int,
+                    resume_drop: bool = False) -> LocalFinish | None:
     """Try an exact caller XZ goal only inside the current proved view."""
     if not rows or goal_xz == start[::2]:
         return None
@@ -236,8 +252,14 @@ def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, lo
               max(p[0] for p in rows) - 1, max(p[2] for p in rows) - 1)
     if not (bounds[0] <= goal_xz[0] <= bounds[2] and bounds[1] <= goal_xz[1] <= bounds[3]):
         return None
-    heights = (start[1],) if terminal is not None else (
-        start[1], start[1] - 1, start[1] + 1, start[1] - 2, start[1] + 2)
+    if resume_drop and (terminal is None or start[1] <= -63):
+        raise NoDryRoute("frontier_drop_unavailable")
+    if resume_drop:
+        heights = (start[1] - 1,)
+    elif terminal is not None:
+        heights = (start[1],)
+    else:
+        heights = (start[1], start[1] - 1, start[1] + 1, start[1] - 2, start[1] + 2)
     attempts = 0
     refusal = None
     for y in heights:

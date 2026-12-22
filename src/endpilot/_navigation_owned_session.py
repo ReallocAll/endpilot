@@ -9,7 +9,7 @@ from time import perf_counter_ns
 from bedrock_protocol import DecodeError
 
 from ._navigation_dry_action import DryActionPlan
-from ._navigation_frontier import finish_frontier, initial_frontier, propose_frontier
+from ._navigation_frontier import _route_owners, finish_frontier, initial_frontier, propose_frontier
 from ._navigation_motion import DryFrame, NoDryMotion, _MAX_PROGRAM_FRAMES, forward_tail
 from ._navigation_opening import OpeningCapture
 from ._navigation_plan import DryWorkBudget, NoDryRoute
@@ -493,6 +493,7 @@ class OwnedDrySession:
         visited = set()
         start = opening_cut.start
         terminal = None
+        previous_level = False
         history = ()
         last_tick = None
         earliest_ns = 0
@@ -508,15 +509,39 @@ class OwnedDrySession:
             limit = min(_MAX_PROGRAM_FRAMES, remaining, remaining_ns // TICK_PERIOD_NS)
             if limit <= 0:
                 raise NoDryMotion("input_budget")
-            local = finish_frontier(clean, goal.position, start, self.opening.ready, self.opening.look,
-                                    terminal=terminal, forward_history=history,
-                                    budget=budget, max_frames=limit)
-            if local is None:
-                proposal = propose_frontier(
+            def finish(*, resume_drop=False):
+                return finish_frontier(clean, goal.position, start, self.opening.ready, self.opening.look,
+                                       terminal=terminal, forward_history=history,
+                                       budget=budget, max_frames=limit, resume_drop=resume_drop)
+
+            def frontier(*, resume_drop=False):
+                return propose_frontier(
                     clean, tuple(q for q, _ in self._reads), self.publication.allows,
                     goal.position, start, self.opening.ready, self.opening.look,
                     visited=frozenset(visited), budget=budget, remaining_frames=remaining,
-                    remaining_ns=remaining_ns, terminal=terminal, forward_history=history)
+                    remaining_ns=remaining_ns, terminal=terminal, forward_history=history,
+                    resume_drop=resume_drop, strict_refusal=previous_level)
+
+            local = finish()
+            if local is None:
+                try:
+                    proposal = frontier()
+                except NoDryRoute as error:
+                    # The existing level finish and frontier always take
+                    # priority. Only a complete preceding level program
+                    # and a geometry refusal admit a lower-only search.
+                    last_cut = (len(self._reads) >= 5 and remaining > 1 and remaining_ns > 0
+                                and budget.remaining > 0 and str(error) == "frontier_budget")
+                    if (not previous_level or terminal is None or not self._current()
+                            or start[1] <= -63
+                            or (str(error) != "frontier_geometry_unproven" and not last_cut)):
+                        raise
+                    local = finish(resume_drop=True)
+                    if local is None:
+                        if last_cut:
+                            raise
+                        proposal = frontier(resume_drop=True)
+            if local is None:
                 route, frames, needed = proposal.route, proposal.frames, proposal.dependencies
                 next_start = route.cells[-1]
                 following = tuple(a + b for a, b in zip(next_start, proposal.outward, strict=True))
@@ -532,6 +557,14 @@ class OwnedDrySession:
                 route, frames, needed = local.route, local.frames, local.dependencies
                 if route.cells[0] != start or route.cells[-1][::2] != goal.position:
                     raise NoDryRoute("frontier_geometry_unproven")
+            if terminal is not None:
+                changes = [(i, b[1] - a[1]) for i, (a, b) in enumerate(zip(route.cells, route.cells[1:]))
+                           if a[1] != b[1]]
+                if changes:
+                    drops = [i for i, _ in route.proved_drop_runouts]
+                    if (not previous_level or len(changes) != 1 or changes[0][1] != -1
+                            or drops != [changes[0][0]] or not _route_owners(route) <= needed):
+                        raise NoDryRoute("frontier_drop_unavailable")
             self._promote_owners(needed, clean)
             if last_tick is None:
                 last_tick = self.session.clock.get_tick()
@@ -544,6 +577,7 @@ class OwnedDrySession:
             if terminal.effort or terminal.jump_edge or terminal.delta != (0., 0., 0.):
                 raise NoDryMotion("frontier_handoff_unavailable")
             history = forward_tail(history, frames)
+            previous_level = all(cell[1] == start[1] for cell in route.cells)
             visited.add(start)
             start = next_start
             self._handoff = terminal, self._definite_frames

@@ -1163,6 +1163,122 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
                 await bot.close()
 
+    async def test_dynamic_second_cut_uses_only_proved_single_drop(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from test_navigation_unit_height import _terrain_reply
+        from endpilot._navigation_frontier import propose_frontier
+
+        for fault in (None, "missing_runout", "dirty_runout", "ambiguous_lip",
+                      "correction", "promoted_dirty", "rise", "consecutive_drop", "level_budget"):
+            with self.subTest(fault=fault):
+                bot, wire, _, _, goal = await self.make_bot(
+                    dynamic_goal=(5, 35), dynamic_columns=((0, 0), (0, 1), (0, 2)))
+                p, b = bot.protocol, bot.protocol.binding
+                driver = bot._owned_dry_session
+                reader, owner = bot.packets._reader_task, bot.packets._input_owner
+                clock = _VirtualInputClock()
+                cuts, entries, handoffs = [], [], []
+                drop_attempts = []
+                observed = asyncio.Event()
+
+                def observe(raw):
+                    if raw.packet_id in (b.UpdateBlockPacket.ID, b.CorrectPlayerMovePredictionPacket.ID):
+                        observed.set()
+
+                bot.packets.subscribe_raw(observe)
+
+                async def on_send(packet):
+                    self.assertIs(bot.packets._reader_task, reader)
+                    self.assertIs(bot.packets._input_owner, owner)
+                    if type(packet) is b.SubChunkRequestPacket:
+                        query = driver._query
+                        self.assertEqual(p.encode(packet), p.encode(query.packet(p)))
+                        self.assertTrue(all(set(q.keys).isdisjoint(query.keys) for q in cuts))
+                        cuts.append(query)
+                        index = len(cuts) - 1
+                        if index:
+                            previous = [q for q in wire.sent if type(q) is b.PlayerAuthInputPacket][-1]
+                            self.assertEqual((previous.move.y, previous.pos_delta.x,
+                                              previous.pos_delta.y, previous.pos_delta.z), (0., 0., 0., 0.))
+                            handoffs.append(previous.client_tick)
+                        solids = set()
+                        for x, y, z in query.owners:
+                            if index == 0:
+                                top = 83
+                            elif index == 1:
+                                if fault == "rise":
+                                    top = 84
+                                elif fault == "level_budget" or (fault == "ambiguous_lip" and z <= 16):
+                                    top = 83
+                                else:
+                                    top = 82
+                            else:
+                                top = 81 if fault == "consecutive_drop" else 82
+                            if y <= top or (index == 1 and fault != "level_budget"
+                                            and x == 5 and 24 <= z <= 30 and 83 <= y <= 85):
+                                if not (index == 1 and fault == "missing_runout" and y == 82 and z == 17):
+                                    solids.add((x, y, z))
+                        response = _terrain_reply(p, SimpleNamespace(query=query), solids)
+                        if index == 1 and fault == "dirty_runout":
+                            changed = (b.UpdateBlockPacket(pos=b.BlockPos(x=x, y=82, z=17))
+                                       for x in range(2, 9))
+                            wire.emit(*changed, response)
+                        else:
+                            wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        entries.append(clock.now_ns)
+                        if packet.client_tick == 73 and fault in ("correction", "promoted_dirty"):
+                            observed.clear()
+                            if fault == "promoted_dirty":
+                                self.assertIn((5, 82, 17), driver._watched_owners)
+                                wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=5, y=82, z=17)))
+                            else:
+                                wire.emit(b.CorrectPlayerMovePredictionPacket())
+                            await observed.wait()
+
+                def observe_proposal(*args, **kwargs):
+                    drop_attempts.append(kwargs.get("resume_drop", False))
+                    return propose_frontier(*args, **kwargs)
+
+                wire.on_send = on_send
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep),
+                      patch("endpilot._navigation_owned_session.propose_frontier", new=observe_proposal)):
+                    result = await bot.navigate(goal, ticks=80 if fault == "level_budget" else 400,
+                                                timeout=30)
+                expected = (219 if fault is None else 182 if fault == "consecutive_drop"
+                            else 73 if fault in ("correction", "promoted_dirty") else 72)
+                self.assertEqual((result.status, result.frames, result.stand_position),
+                                 ("unknown", expected, None))
+                self.assertEqual(len(cuts), 3 if fault in (None, "consecutive_drop") else 2)
+                inputs = [q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
+                self.assertEqual([q.client_tick for q in inputs], list(range(1, expected + 1)))
+                self.assertTrue(all(b-a >= TICK_PERIOD_NS for a, b in zip(entries, entries[1:])))
+                self.assertLessEqual(sum(len(q.owners) for q in cuts), 4096)
+                if fault is None:
+                    self.assertEqual(result.reason, "effect_unobserved")
+                    self.assertEqual(handoffs, [72, 182])
+                    self.assertTrue(inputs[72].move.y > 0. and inputs[182].move.y > 0.)
+                    self.assertTrue(any(q.pos_delta.y < 0. for q in inputs[72:182]))
+                    self.assertAlmostEqual(inputs[181].pos.y, inputs[71].pos.y - 1., places=5)
+                    self.assertAlmostEqual(inputs[-1].pos.y, inputs[181].pos.y, places=5)
+                    self.assertLess(hypot(inputs[-1].pos.x - 5.5, inputs[-1].pos.z - 35.5), .12)
+                    self.assertTrue(any(q.rot.y != inputs[72].rot.y and q.move.y > 0.
+                                        for q in inputs[90:182]))
+                else:
+                    self.assertNotEqual(result.reason, "effect_unobserved")
+                    if fault == "level_budget":
+                        self.assertTrue(drop_attempts and not any(drop_attempts))
+                    if fault in ("correction", "promoted_dirty"):
+                        self.assertEqual(result.reason, "navigation_prediction_corrected"
+                                         if fault == "correction" else "terrain_cell_changed")
+                self.assertIs(driver.reader, reader)
+                self.assertIsNone(bot.packets._input_owner)
+                self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
+                await bot.close()
+
     async def cancel_task(self, task):
         task.cancel()
         await __import__("asyncio").gather(task, return_exceptions=True)
