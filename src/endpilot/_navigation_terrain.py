@@ -146,7 +146,19 @@ def fit_standing(start: Cell, end: Cell, rows: Rows) -> TerrainFit:
     """Prove a dry full-block cardinal sweep with its entire owner halo."""
     if start[1]!=end[1] or start[0]!=end[0] and start[2]!=end[2]:
         return TerrainFit.UNKNOWN
-    roles=standing_box(start,end)
+    return fit_roles(standing_box(start, end), rows)
+
+
+def fit_roles(roles: TerrainRoles, rows: Rows, *,
+              dry_body: frozenset[Cell] | None = None) -> TerrainFit:
+    """Prove the full owner halo, limiting dry decorations by body role.
+
+    For airborne phases, empty cover is allowed only in explicitly grounded
+    body slots. Collision-empty cover never grants support.
+    """
+    if (not roles.owners or not roles.support <= roles.owners
+            or not roles.body <= roles.owners or roles.support & roles.body):
+        return TerrainFit.UNKNOWN
     try:
         states=_dry_states()
     except ValueError:
@@ -181,8 +193,56 @@ def fit_standing(start: Cell, end: Cell, rows: Rows) -> TerrainFit:
         elif pos in roles.body:
             if boxes==_UNIT:
                 blocked=True
-            elif not _dry_body_cover(primary,state,states):
+            elif not (primary == states.air or _dry_body_cover(primary, state, states)
+                      and (dry_body is None or pos in dry_body)):
                 unknown=True
         elif not (_contained(boxes) or boxes is None and state.dry_owner_contained):
             unknown=True
     return TerrainFit.UNKNOWN if unknown else TerrainFit.BLOCKED if blocked else TerrainFit.CLEAR
+
+
+def rise_envelope(lip: Cell, landing: Cell) -> TerrainRoles:
+    """Full support and peak headroom for one cardinal +1 transition."""
+    x, y, z = lip
+    a, b, c = landing
+    if b != y + 1 or abs(a - x) + abs(c - z) != 1:
+        raise ValueError("expected a cardinal one-block rise")
+    lower = standing_box(lip, lip)
+    upper = standing_box((x, b, z), landing)
+    # The nominal jump peaks above 1.25 blocks; the 1.8-block body
+    # needs a third row above the lower stance, on both sides.
+    body = lower.body | upper.body | {(x, y + 3, z), (a, y + 3, c)}
+    return TerrainRoles(lower.owners | upper.owners, lower.support | {(a, y, c)}, body)
+
+
+def drop_phases(lip: Cell, landing: Cell, stop: Cell) -> tuple[TerrainRoles, ...]:
+    """Prove the whole lower runout, transit and airborne coast separately."""
+    dx, dy, dz = (b - a for a, b in zip(lip, landing, strict=True))
+    if (dy != -1 or abs(dx) + abs(dz) != 1
+            or stop not in tuple((lip[0] + n * dx, landing[1], lip[2] + n * dz) for n in (2, 3))):
+        raise ValueError("expected a cardinal one-block drop with a short lower runway")
+    upper_landing = landing[0], lip[1], landing[2]
+    upper_stop = stop[0], lip[1], stop[2]
+    top = standing_box(lip, lip)
+    bottom = standing_box(landing, stop)
+    upper = standing_box(lip, upper_landing)
+    fall = standing_box(landing, landing)
+    coast = standing_box(lip, upper_stop)
+    return (top, bottom, TerrainRoles(upper.owners | fall.owners, frozenset(), upper.body | fall.body),
+            TerrainRoles(coast.owners, frozenset(), coast.body))
+
+
+def fit_rise(lip: Cell, landing: Cell, rows: Rows) -> TerrainFit:
+    return fit_roles(rise_envelope(lip, landing), rows, dry_body=frozenset((lip, landing)))
+
+
+def fit_drop(lip: Cell, landing: Cell, stop: Cell, rows: Rows) -> TerrainFit:
+    top, bottom, transit, coast = drop_phases(lip, landing, stop)
+    states = (
+        fit_roles(top, rows, dry_body=frozenset()),
+        fit_roles(bottom, rows),
+        fit_roles(transit, rows, dry_body=transit.body & bottom.body),
+        fit_roles(coast, rows, dry_body=frozenset()),
+    )
+    return (TerrainFit.UNKNOWN if TerrainFit.UNKNOWN in states else
+            TerrainFit.BLOCKED if TerrainFit.BLOCKED in states else TerrainFit.CLEAR)

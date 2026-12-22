@@ -10,7 +10,7 @@ from bedrock_protocol import DecodeError
 from ._navigation_dry_action import DryActionPlan
 from ._navigation_opening import OpeningCapture
 from .client_clock import TICK_PERIOD_NS, _skip_expired_input_slots
-from .navigation import NavigationResult, XZGoal
+from .navigation import FootGoal, NavigationResult, XZGoal
 
 
 def _xyz(position):
@@ -364,7 +364,7 @@ class OwnedDrySession:
     async def navigate(self, goal, *, ticks: int, timeout: float) -> NavigationResult:
         if self._used:
             return NavigationResult("unknown", 0, reason="owned_navigation_retired")
-        if type(goal) is not XZGoal or type(ticks) is not int or not 4 < ticks <= 160:
+        if type(goal) not in (XZGoal, FootGoal) or type(ticks) is not int or not 4 < ticks <= 160:
             return NavigationResult("unknown", 0, reason="owned_navigation_options_unsupported")
         if not isfinite(timeout) or timeout <= 0:
             raise ValueError("navigation timeout must be positive and finite")

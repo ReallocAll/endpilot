@@ -14,7 +14,7 @@ from endpilot._navigation_sections import UnusableSectionReply
 from endpilot.block_data import _lookup_state_ids
 from endpilot.compression import PacketConnection
 from endpilot.client_clock import TICK_PERIOD_NS
-from endpilot.navigation import XZGoal
+from endpilot.navigation import FootGoal, XZGoal
 from endpilot.protocol import Protocol, read_batch
 
 _AIR=3690217760
@@ -164,7 +164,7 @@ class _VirtualInputClock:
 
 class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
     async def make_bot(self, *, replay=False, version="1.26.65", ready=True, stock=True,
-                       startup_fault=None, expect_reader_error=False):
+                       startup_fault=None, expect_reader_error=False, unit_route=None):
         import asyncio
         from unittest.mock import patch
 
@@ -182,10 +182,19 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         self.addAsyncCleanup(close_bot)
         p = bot.protocol
         b = p.binding
-        start = (3.5, 85.62001037597656, 3.5)
-        goal = XZGoal((3, 6))
-        plan = DryActionPlan.from_opening(start, (0., 0.), goal)
-        response = dry_reply(p, plan)
+        if unit_route is None:
+            start = (3.5, 85.62001037597656, 3.5)
+            goal = XZGoal((3, 6))
+            plan = DryActionPlan.from_opening(start, (0., 0.), goal)
+            response = dry_reply(p, plan)
+        else:
+            from test_navigation_unit_height import _terrain_reply
+
+            x, y, z = unit_route[0]
+            start = (x + .5, y + 1.62001037597656, z + .5)
+            goal = FootGoal(unit_route[-1])
+            plan = DryActionPlan.from_opening(start, (0., 0.), goal)
+            response = _terrain_reply(p, plan, {(a, b - 1, c) for a, b, c in unit_route})
 
         class Wire:
             def __init__(self):
@@ -536,6 +545,52 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 inputs = [packet for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket]
                 self.assertEqual([packet.client_tick for packet in inputs], [1])
                 self.assertIsNone(bot.packets._input_owner)
+                self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
+                await bot.close()
+
+    async def test_selected_session_unit_height_uses_same_owned_reader_and_slot(self):
+        from unittest.mock import patch
+
+        rise = ((5, 61, 6), (5, 61, 7), (5, 62, 8), (6, 62, 8))
+        drop = ((5, 65, 6), (5, 65, 7), (5, 64, 8), (5, 64, 9), (6, 64, 9))
+        for cells, edited in ((rise, False), (drop, False), (rise, True)):
+            with self.subTest(cells=cells, edited=edited):
+                bot, wire, plan, response, goal = await self.make_bot(unit_route=cells)
+                p = bot.protocol
+                b = p.binding
+                clock = _VirtualInputClock()
+                _, frames = plan.compile(p, p.encode(response))
+                seen = asyncio.Event()
+                bot.packets.subscribe_raw(
+                    lambda raw: seen.set() if raw.packet_id == b.UpdateBlockPacket.ID else None)
+                entries = []
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        entries.append(clock.now_ns)
+                        if edited and packet.client_tick == 1:
+                            # The new upper headroom row must be watched too.
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=5, y=64, z=7)))
+                            await seen.wait()
+
+                wire.on_send = on_send
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+                    result = await bot.navigate(goal, timeout=4)
+                count = 1 if edited else len(frames)
+                self.assertEqual((result.status, result.frames, result.reason, result.stand_position),
+                                 ("unknown", count, "terrain_cell_changed" if edited else "effect_unobserved", None))
+                requests = [p.encode(packet) for packet in wire.sent if type(packet) is b.SubChunkRequestPacket]
+                self.assertEqual(requests, [p.encode(plan.query.packet(p))])
+                inputs = [p.encode(packet) for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket]
+                self.assertEqual(inputs, [p.encode(frame.packet(p, tick))
+                                          for tick, frame in enumerate(frames[:count], 1)])
+                self.assertTrue(all(b - a == TICK_PERIOD_NS for a, b in zip(entries, entries[1:])))
+                self.assertIsNone(bot.packets._input_owner)
+                self.assertIsNone(bot._movement)
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
                 await bot.close()
 

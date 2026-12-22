@@ -1,4 +1,4 @@
-"""Build the first exact same-height action without granting session authority.
+"""Build one exact dry action without granting session authority.
 
 The session must authorize a current original opening and signed terrain receipt,
 watch the entire read scope, and submit frames through its one owned input driver.
@@ -12,7 +12,7 @@ from ._navigation_motion import DryFrame, NoDryMotion, XYZ, compile_dry_motion, 
 from ._navigation_plan import DryRoute, GroundBounds, NoDryRoute, dry_route_candidates
 from ._navigation_sections import SectionQuery
 from ._navigation_terrain import Cell, standing_box
-from .navigation import XZGoal
+from .navigation import FootGoal, XZGoal
 from .protocol import Protocol, RawPacket
 
 
@@ -26,8 +26,8 @@ class DryActionPlan:
     query: SectionQuery
 
     @classmethod
-    def from_opening(cls, ready: XYZ, look: tuple[float,float], goal: XZGoal) -> "DryActionPlan":
-        if type(goal) is not XZGoal or not all(map(isfinite,ready)):
+    def from_opening(cls, ready: XYZ, look: tuple[float,float], goal: XZGoal | FootGoal) -> "DryActionPlan":
+        if type(goal) not in (XZGoal, FootGoal) or not all(map(isfinite,ready)):
             raise NoDryRoute("unsupported original dry opening")
         x,eye,z=ready
         start=floor(x),round(eye-1.62),floor(z)
@@ -35,11 +35,19 @@ class DryActionPlan:
                 or abs(eye-1.62-start[1])>2**-14):
             raise NoDryRoute("original_stance_unavailable")
         opening_reverse(look)
-        target=goal.position[0],start[1],goal.position[1]
-        if target==start:
+        target = goal.position if type(goal) is FootGoal else (goal.position[0], start[1], goal.position[1])
+        if target[::2] == start[::2]:
             raise NoDryRoute("outside_terrain_window")
+        if abs(target[1] - start[1]) > 1 or not -63 <= target[1] <= 317:
+            raise NoDryRoute("unsupported_goal_height")
         bounds=min(start[0],target[0]),min(start[2],target[2]),max(start[0],target[0]),max(start[2],target[2])
-        return cls(start,target,ready,look,bounds,SectionQuery(standing_box(start,target).owners))
+        # The full vertical corridor and its owner halo are fixed before
+        # the reply. A new signed section is never inferred after reading.
+        level = target[0], start[1], target[2]
+        owners = standing_box(start, level).owners
+        if target[1] != start[1]:
+            owners |= standing_box((start[0], target[1], start[2]), target).owners
+        return cls(start, target, ready, look, bounds, SectionQuery(owners))
 
     def compile(self, protocol: Protocol, reply: RawPacket, *, max_frames: int=160
                 ) -> tuple[DryRoute,tuple[DryFrame,...]]:
