@@ -2,16 +2,19 @@
 
 import asyncio
 from asyncio import sleep
+from dataclasses import dataclass
 from math import isfinite
 from time import perf_counter_ns
 
 from bedrock_protocol import DecodeError
 
 from ._navigation_dry_action import DryActionPlan
+from ._navigation_frontier import finish_frontier, initial_frontier, propose_frontier
 from ._navigation_motion import DryFrame, NoDryMotion, _MAX_PROGRAM_FRAMES, forward_tail
 from ._navigation_opening import OpeningCapture
 from ._navigation_plan import DryWorkBudget, NoDryRoute
 from ._navigation_sections import SectionQuery
+from ._navigation_terrain import Cell, standing_box
 from .client_clock import TICK_PERIOD_NS, _skip_expired_input_slots
 from .navigation import FootGoal, NavigationResult, XZGoal
 
@@ -97,6 +100,12 @@ class _ExpiredNavigationSlot(Exception):
     """An input's selected clock slot expired before the link was entered."""
 
 
+@dataclass(frozen=True, slots=True)
+class _ReadCut:
+    query: SectionQuery
+    required_owners: frozenset[Cell]
+
+
 class OwnedDrySession:
     """One selected test action, never a reusable standing pose or a fallback."""
 
@@ -117,6 +126,8 @@ class OwnedDrySession:
         self._task = None
         self._deadline = None
         self._plan = None
+        self._read_cuts: list[_ReadCut] = []
+        self._dynamic = False
         self._query: SectionQuery | None = None
         self._reply = None
         self._request_epoch = None
@@ -187,17 +198,19 @@ class OwnedDrySession:
             raise PermissionError("unregistered owned navigation write")
         if (not self._current() or not self.controls.current() or self._query is None
                 or not self.publication.allows(self._query)
-                or any(not self.publication.allows(query) for query, _ in self._reads)):
+                or any(not self.publication.allows(query) for query, _ in self._reads)
+                or (self._dynamic and self._reads and len(self._reads) < len(self._read_cuts)
+                    and not self.publication.allows(self._read_cuts[len(self._reads)].query))):
             raise PermissionError("owned navigation authority lost")
         if not self.packets._navigation_boundary_clear():
             self._invalidate("navigation_reader_not_clear")
             raise PermissionError("unapplied PLAY receipt at navigation handoff")
         if type(packet) is b.SubChunkRequestPacket:
-            stages = self._plan.read_stages
             index = len(self._reads)
-            if (self._request_epoch is not None or index >= len(stages)
-                    or self._query is not stages[index].query
+            if (self._request_epoch is not None or index >= len(self._read_cuts)
+                    or self._query is not self._read_cuts[index].query
                     or raw != self.protocol.encode(self._query.packet(self.protocol))
+                    or len(self._registered_owners | self._query.owners) > 4096
                     or any(not set(query.keys).isdisjoint(self._query.keys) for query, _ in self._reads)):
                 raise PermissionError("terrain request is not the next disjoint registered cut")
             if index:
@@ -211,7 +224,7 @@ class OwnedDrySession:
                 self._request_epoch = self.packets._ingress_epoch
                 self._reads.append((self._query, self._request_epoch))
                 self._registered_owners.update(self._query.owners)
-                self._watched_owners.update(stages[index].required_owners)
+                self._watched_owners.update(self._read_cuts[index].required_owners)
                 self._handoff = None
         elif (type(packet) is not b.PlayerAuthInputPacket or self._reply is None
               or self._request_epoch is None
@@ -288,6 +301,10 @@ class OwnedDrySession:
                 self._invalidate("terrain_column_replaced")
                 return
             if any(not self.publication.allows(query) for query, _ in self._reads):
+                self._invalidate("terrain_publication_lost")
+                return
+            if (self._dynamic and len(self._reads) < len(self._read_cuts)
+                    and not self.publication.allows(self._read_cuts[len(self._reads)].query)):
                 self._invalidate("terrain_publication_lost")
                 return
         self._changed.set()
@@ -369,15 +386,26 @@ class OwnedDrySession:
             self._dirty_fringe.add(pos)
 
     def _promote_stage(self, index, route, rows):
-        # This runs synchronously after planning, while the only original
-        # reader has no unapplied receipt. Subsequent dispatch checks the
-        # newly promoted owners before another link entry.
+        self._promote_owners(self._plan.stage_dependencies(index, route), rows)
+
+    def _promote_owners(self, needed, rows):
+        # Synchronous promotion against the original reader's current view.
         if not self._current() or not self.packets._navigation_boundary_clear():
             raise PermissionError("frontier promotion authority lost")
-        needed = self._plan.stage_dependencies(index, route)
         if not needed <= self._registered_owners or not needed <= rows.keys() or needed & self._dirty_fringe:
             raise NoDryRoute("frontier_geometry_unproven")
         self._watched_owners.update(needed)
+
+    def _append_read_cut(self, query, required):
+        # The cut declares owners, not a future movement endpoint. Actual
+        # registration/epoch fencing still happens only at link entry.
+        oldkeys = {key for cut in self._read_cuts for key in cut.query.keys}
+        owners = set().union(*(cut.query.owners for cut in self._read_cuts))
+        if (type(query) is not SectionQuery or not required <= query.owners
+                or not oldkeys.isdisjoint(query.keys)
+                or len(owners | query.owners) > 4096 or len(self._read_cuts) >= 5):
+            raise NoDryRoute("frontier_scope_unavailable")
+        self._read_cuts.append(_ReadCut(query, required))
 
     async def _wait(self, predicate):
         while self._current() and not predicate():
@@ -417,8 +445,7 @@ class OwnedDrySession:
 
     async def _read_stage(self, query: SectionQuery):
         index = len(self._reads)
-        stages = self._plan.read_stages
-        if index >= len(stages) or query is not stages[index].query:
+        if index >= len(self._read_cuts) or query is not self._read_cuts[index].query:
             raise NoDryRoute("frontier_scope_unavailable")
         self._query = query
         self._reply = None
@@ -457,21 +484,90 @@ class OwnedDrySession:
                 break
         return last_tick, earliest_ns
 
+    async def _drive_dynamic(self, opening_cut, goal, ticks):
+        """Use the same original reader and typed input owner for each cut."""
+        self._dynamic = True
+        self._append_read_cut(opening_cut.query, opening_cut.required_owners)
+        rows = {}
+        budget = DryWorkBudget()
+        visited = set()
+        start = opening_cut.start
+        terminal = None
+        history = ()
+        last_tick = None
+        earliest_ns = 0
+        while self._current():
+            index = len(self._reads)
+            query = self._read_cuts[index].query
+            reply = await self._read_stage(query)
+            rows.update(query.decode(self.protocol, reply))
+            await self._wait_boundary()
+            clean = {pos: row for pos, row in rows.items() if pos not in self._dirty_fringe}
+            remaining = ticks - self._definite_frames
+            remaining_ns = int((self._deadline - asyncio.get_running_loop().time()) * 1_000_000_000)
+            limit = min(_MAX_PROGRAM_FRAMES, remaining, remaining_ns // TICK_PERIOD_NS)
+            if limit <= 0:
+                raise NoDryMotion("input_budget")
+            local = finish_frontier(clean, goal.position, start, self.opening.ready, self.opening.look,
+                                    terminal=terminal, forward_history=history,
+                                    budget=budget, max_frames=limit)
+            if local is None:
+                proposal = propose_frontier(
+                    clean, tuple(q for q, _ in self._reads), self.publication.allows,
+                    goal.position, start, self.opening.ready, self.opening.look,
+                    visited=frozenset(visited), budget=budget, remaining_frames=remaining,
+                    remaining_ns=remaining_ns, terminal=terminal, forward_history=history)
+                route, frames, needed = proposal.route, proposal.frames, proposal.dependencies
+                next_start = route.cells[-1]
+                following = tuple(a + b for a, b in zip(next_start, proposal.outward, strict=True))
+                required = standing_box(next_start, following).owners & proposal.next_query.owners
+                distance = lambda cell: abs(cell[0] - goal.position[0]) + abs(cell[2] - goal.position[1])
+                if (route.cells[0] != start or next_start in visited
+                        or not 0 < distance(next_start) < distance(start)
+                        or not required or not self.publication.allows(proposal.next_query)
+                        or len(frames) >= remaining):
+                    raise NoDryRoute("frontier_scope_unavailable")
+                self._append_read_cut(proposal.next_query, required)
+            else:
+                route, frames, needed = local.route, local.frames, local.dependencies
+                if route.cells[0] != start or route.cells[-1][::2] != goal.position:
+                    raise NoDryRoute("frontier_geometry_unproven")
+            self._promote_owners(needed, clean)
+            if last_tick is None:
+                last_tick = self.session.clock.get_tick()
+            last_tick, earliest_ns = await self._submit_frames(frames, last_tick, earliest_ns)
+            if not self._current():
+                break
+            if local is not None:
+                return
+            terminal = frames[-1]
+            if terminal.effort or terminal.jump_edge or terminal.delta != (0., 0., 0.):
+                raise NoDryMotion("frontier_handoff_unavailable")
+            history = forward_tail(history, frames)
+            visited.add(start)
+            start = next_start
+            self._handoff = terminal, self._definite_frames
+
     async def navigate(self, goal, *, ticks: int, timeout: float) -> NavigationResult:
         if self._used:
             return NavigationResult("unknown", 0, reason="owned_navigation_retired")
         if type(goal) not in (XZGoal, FootGoal) or type(ticks) is not int or not 4 < ticks < 2**64:
             return NavigationResult("unknown", 0, reason="owned_navigation_options_unsupported")
         early_plan = None
-        # The action budget may exceed one program only for an already
-        # representable multi-cut axial XZ scope. Preserve one-cut limits.
+        opening_cut = None
+        # Preserve every representable ordinary/axial plan and one-cut limit.
+        # Only an otherwise unrepresentable non-axial XZ opening may seek
+        # the dynamic observed frontier family.
         if ticks > _MAX_PROGRAM_FRAMES:
             if type(goal) is XZGoal and self.opening is not None:
                 try:
                     early_plan = DryActionPlan.from_opening(self.opening.ready, self.opening.look, goal)
                 except ValueError:
-                    pass
-            if early_plan is None or not early_plan.stages:
+                    try:
+                        opening_cut = initial_frontier(self.opening.ready, self.opening.look, goal.position)
+                    except ValueError:
+                        pass
+            if (early_plan is None or not early_plan.stages) and opening_cut is None:
                 return NavigationResult("unknown", 0, reason="owned_navigation_options_unsupported")
         if not isfinite(timeout) or timeout <= 0:
             raise ValueError("navigation timeout must be positive and finite")
@@ -482,8 +578,21 @@ class OwnedDrySession:
             async with asyncio.timeout(timeout):
                 if not self._current():
                     return NavigationResult("unknown", 0, reason=self._reason)
-                self._plan = early_plan or DryActionPlan.from_opening(self.opening.ready, self.opening.look, goal)
+                if opening_cut is None:
+                    try:
+                        self._plan = early_plan or DryActionPlan.from_opening(
+                            self.opening.ready, self.opening.look, goal)
+                    except ValueError:
+                        if type(goal) is not XZGoal:
+                            raise
+                        opening_cut = initial_frontier(self.opening.ready, self.opening.look, goal.position)
+                if opening_cut is not None:
+                    await self._drive_dynamic(opening_cut, goal, ticks)
+                    if self._reason is None:
+                        self._invalidate("effect_unobserved")
+                    return NavigationResult("unknown", self._definite_frames, reason=self._reason)
                 stages = self._plan.read_stages
+                self._read_cuts.extend(_ReadCut(stage.query, stage.required_owners) for stage in stages)
                 rows = {}
                 read_replies = []
                 expanded_prefix = 0

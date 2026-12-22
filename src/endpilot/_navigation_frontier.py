@@ -1,6 +1,7 @@
 """Pure proposed dynamic signed frontier. No reading or writing authority."""
 from dataclasses import dataclass
 from itertools import islice
+from math import floor, isfinite
 from typing import Callable
 
 from ._navigation_motion import DryFrame, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
@@ -156,3 +157,116 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
         except NoDryRoute as error:
             if str(error)=="planning_budget": raise
     raise NoDryRoute("frontier_geometry_unproven")
+
+@dataclass(frozen=True, slots=True)
+class InitialFrontier:
+    start: Cell
+    query: SectionQuery
+    required_owners: frozenset[Cell]
+
+
+def initial_frontier(ready, look, goal_xz: tuple[int, int]) -> InitialFrontier:
+    """A non-axial opening cut with exact known owner scope, not an endpoint.
+
+    The caller must first fail ordinary scope construction and then wait for
+    original publication of this exact group before submitting its request.
+    """
+    if not all(map(isfinite, ready)):
+        raise NoDryRoute("original_stance_unavailable")
+    x, eye, z = ready
+    start = floor(x), round(eye - 1.62), floor(z)
+    if (not -62 <= start[1] <= 317 or (x, z) != (start[0] + .5, start[2] + .5)
+            or abs(eye - 1.62 - start[1]) > 2**-14
+            or any(type(v) is not int or not -2**30 <= v < 2**30 for v in goal_xz)
+            or start[0] == goal_xz[0] or start[2] == goal_xz[1]):
+        raise NoDryRoute("frontier_opening_unavailable")
+    opening_reverse(look)
+    required = standing_box(start, start).owners
+    keys = {signed_section(p) for p in required}
+    axes = sorted((0, 2), key=lambda axis: -abs(goal_xz[axis // 2] - start[axis]))
+    for axis in axes:
+        across = 2 - axis
+        step = 1 if goal_xz[axis // 2] > start[axis] else -1
+        edge = (max(k[axis] for k in keys) * 16 + 14 if step > 0
+                else min(k[axis] for k in keys) * 16 + 1)
+        if (edge - start[axis]) * step <= 0:
+            continue
+        far = (*start[:axis], edge, *start[axis + 1:])
+        base = standing_box(start, far).owners
+        owners = frozenset((*p[:across], side, *p[across + 1:])
+                           for p in base
+                           for side in range(start[across] - 3, start[across] + 4)
+                           if signed_section((*p[:across], side, *p[across + 1:])) in keys)
+        if not required <= owners:
+            continue
+        # Keep optional height rows within the same original signed group.
+        expanded = owners | frozenset((a, h, c) for a, _, c in owners
+                                      for h in range(max(-64, start[1] - 3),
+                                                     min(319, start[1] + 4) + 1)
+                                      if signed_section((a, h, c)) in keys)
+        # A new cut must have room under the action cap for its prospective
+        # continuation; do not consume all owners to read optional height.
+        if len(expanded) < 4096:
+            owners = expanded
+        try:
+            query = SectionQuery(owners)
+        except ValueError:
+            continue
+        if set(query.keys) == keys and len(query.owners) < 4096:
+            return InitialFrontier(start, query, required)
+    raise NoDryRoute("frontier_opening_scope_unavailable")
+
+
+@dataclass(frozen=True, slots=True)
+class LocalFinish:
+    route: DryRoute
+    frames: tuple[DryFrame, ...]
+    dependencies: frozenset[Cell]
+
+
+def finish_frontier(rows: Rows, goal_xz: tuple[int, int], start: Cell, ready, look, *,
+                    terminal: DryFrame | None, forward_history: tuple[float, ...],
+                    budget: DryWorkBudget, max_frames: int) -> LocalFinish | None:
+    """Try an exact caller XZ goal only inside the current proved view."""
+    if not rows or goal_xz == start[::2]:
+        return None
+    if terminal is not None:
+        look = terminal.look
+    bounds = (min(p[0] for p in rows) + 1, min(p[2] for p in rows) + 1,
+              max(p[0] for p in rows) - 1, max(p[2] for p in rows) - 1)
+    if not (bounds[0] <= goal_xz[0] <= bounds[2] and bounds[1] <= goal_xz[1] <= bounds[3]):
+        return None
+    heights = (start[1],) if terminal is not None else (
+        start[1], start[1] - 1, start[1] + 1, start[1] - 2, start[1] + 2)
+    attempts = 0
+    refusal = None
+    for y in heights:
+        if not -63 <= y <= 317 or attempts >= 3:
+            continue
+        target = goal_xz[0], y, goal_xz[1]
+        if fit_standing(target, target, rows) is not TerrainFit.CLEAR:
+            continue
+        band = None if y == start[1] else (min(y, start[1]), max(y, start[1]))
+        try:
+            candidates = dry_route_candidates(rows, start, target, bounds,
+                                               excluded_heading=opening_reverse(look),
+                                               height_bounds=band, work_budget=budget)
+            for route in islice(candidates, min(2, 3 - attempts)):
+                attempts += 1
+                try:
+                    frames = (compile_dry_motion(route, ready, look, max_frames=max_frames)
+                              if terminal is None else compile_dry_resume(
+                                  route, terminal, max_frames=max_frames,
+                                  forward_history=forward_history))
+                except NoDryMotion as error:
+                    refusal = refusal or error
+                    continue
+                deps = _route_owners(route)
+                if deps <= rows.keys():
+                    return LocalFinish(route, frames, deps)
+        except NoDryRoute as error:
+            if str(error) == "planning_budget":
+                raise
+    if refusal is not None:
+        raise refusal
+    return None

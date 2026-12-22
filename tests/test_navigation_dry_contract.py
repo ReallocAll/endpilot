@@ -176,7 +176,8 @@ class _VirtualInputClock:
 
 class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
     async def make_bot(self, *, replay=False, version="1.26.65", ready=True, stock=True,
-                       startup_fault=None, expect_reader_error=False, unit_route=None, staged_goal=None, xz_height=False):
+                       startup_fault=None, expect_reader_error=False, unit_route=None, staged_goal=None, xz_height=False,
+                       dynamic_goal=None, dynamic_columns=None):
         import asyncio
         from unittest.mock import patch
 
@@ -196,9 +197,13 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         b = p.binding
         if unit_route is None:
             start = (3.5, 85.62001037597656, 3.5)
-            goal = XZGoal(staged_goal if staged_goal is not None else (3, 6))
-            plan = DryActionPlan.from_opening(start, (0., 0.), goal)
-            response = dry_reply(p, plan)
+            goal = XZGoal(dynamic_goal if dynamic_goal is not None else
+                          staged_goal if staged_goal is not None else (3, 6))
+            if dynamic_goal is None:
+                plan = DryActionPlan.from_opening(start, (0., 0.), goal)
+                response = dry_reply(p, plan)
+            else:
+                plan = response = None
         else:
             from test_navigation_unit_height import _terrain_reply
 
@@ -260,9 +265,10 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
             b.NetworkChunkPublisherUpdatePacket(position=b.BlockPos(x=3, y=84, z=3), radius=32),
             b.LevelChunkPacket(pos=b.ChunkPos(x=0, z=0), client_request_sub_chunk_limit=10),
         ]
-        if staged_goal is not None:
+        if staged_goal is not None or dynamic_goal is not None:
             radius = int(max(abs(start[0] - goal.position[0]), abs(start[2] - goal.position[1]))) + 32
-            columns = sorted({(x, z) for stage in plan.read_stages for x, _, z in stage.query.keys})
+            columns = (dynamic_columns if dynamic_goal is not None else
+                       sorted({(x, z) for stage in plan.read_stages for x, _, z in stage.query.keys}))
             startup[-2:] = [
                 b.NetworkChunkPublisherUpdatePacket(position=b.BlockPos(x=int(start[0]), y=84,
                                                                           z=int(start[2])), radius=radius),
@@ -1012,6 +1018,147 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 inputs = [p.encode(packet) for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket]
                 self.assertEqual(inputs, [p.encode(frame.packet(p, i)) for i, frame in enumerate(frames[:expected], 1)])
                 self.assertIs(bot._owned_dry_session.reader, reader)
+                self.assertIsNone(bot.packets._input_owner)
+                self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
+                await bot.close()
+
+    async def test_dynamic_nonaxial_original_reader_and_disjoint_neutral_cuts(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        bot, wire, _, _, goal = await self.make_bot(
+            dynamic_goal=(5, 35), dynamic_columns=((0, 0), (0, 1), (0, 2)))
+        p, b = bot.protocol, bot.protocol.binding
+        driver = bot._owned_dry_session
+        reader, owner = bot.packets._reader_task, bot.packets._input_owner
+        with self.assertRaises(ValueError):
+            DryActionPlan.from_opening(driver.opening.ready, driver.opening.look, goal)
+        clock = _VirtualInputClock()
+        cuts, entries, handoffs = [], [], []
+
+        async def on_send(packet):
+            self.assertIs(bot.packets._reader_task, reader)
+            self.assertIs(bot.packets._input_owner, owner)
+            if type(packet) is b.SubChunkRequestPacket:
+                query = driver._query
+                self.assertEqual(p.encode(packet), p.encode(query.packet(p)))
+                self.assertTrue(all(set(q.keys).isdisjoint(query.keys) for q in cuts))
+                cuts.append(query)
+                if len(cuts) > 1:
+                    previous = [q for q in wire.sent if type(q) is b.PlayerAuthInputPacket][-1]
+                    self.assertEqual((previous.move.y, previous.pos_delta.x,
+                                      previous.pos_delta.y, previous.pos_delta.z), (0., 0., 0., 0.))
+                    handoffs.append(previous.client_tick)
+                wire.emit(dry_reply(p, SimpleNamespace(query=query, start=(3, 84, 3))))
+            elif type(packet) is b.PlayerAuthInputPacket:
+                entries.append(clock.now_ns)
+
+        wire.on_send = on_send
+        with (patch.object(bot._session, "clock", clock),
+              patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+              patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+            result = await bot.navigate(goal, ticks=400, timeout=30)
+        self.assertEqual((result.status, result.reason, result.stand_position),
+                         ("unknown", "effect_unobserved", None))
+        self.assertEqual(len(cuts), 3)
+        self.assertEqual((result.frames, handoffs), (182, [72, 152]))
+        self.assertLessEqual(sum(len(q.owners) for q in cuts), 4096)
+        inputs = [packet for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket]
+        self.assertEqual([packet.client_tick for packet in inputs], list(range(1, result.frames + 1)))
+        self.assertTrue(all(not q.move.y for q in inputs[:4]))
+        self.assertTrue(all(inputs[i].move.y > 0. for i in handoffs))
+        self.assertTrue(all(b-a >= TICK_PERIOD_NS for a, b in zip(entries, entries[1:])))
+        self.assertLess(hypot(inputs[-1].pos.x - 5.5, inputs[-1].pos.z - 35.5), .12)
+        self.assertEqual(inputs[-1].move.y, 0.)
+        self.assertIs(driver.reader, reader)
+        self.assertIsNone(bot.packets._input_owner)
+        self.assertIsNone(bot._movement)
+        self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
+        await bot.close()
+
+    async def test_dynamic_frontier_refuses_dirty_unknown_and_lost_authority(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from endpilot._navigation_frontier import propose_frontier
+
+        for fault in ("unpublished", "unknown", "dirty", "correction",
+                      "lost_future", "old_edit", "old_reply", "budget", "frame_budget"):
+            with self.subTest(fault=fault):
+                columns = ((0, 0),) if fault == "unpublished" else ((0, 0), (0, 1), (0, 2))
+                bot, wire, _, _, goal = await self.make_bot(
+                    dynamic_goal=(5, 35), dynamic_columns=columns)
+                b = bot.protocol.binding
+                p = bot.protocol
+                driver = bot._owned_dry_session
+                clock = _VirtualInputClock()
+                raw_responses = []
+                observed = asyncio.Event()
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        query = driver._query
+                        response = dry_reply(p, SimpleNamespace(query=query, start=(3, 84, 3)),
+                                             missing_floor=(3, 83, 3) if fault == "unknown" else None)
+                        raw_responses.append(response)
+                        if len(raw_responses) == 1 and fault == "dirty":
+                            wire.emit(*(b.UpdateBlockPacket(pos=b.BlockPos(x=x, y=83, z=14))
+                                        for x in range(1, 6)), response)
+                        elif len(raw_responses) == 2 and fault == "old_edit":
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=3, y=83, z=3)), response)
+                        elif len(raw_responses) == 2 and fault == "old_reply":
+                            wire.emit(raw_responses[0], response)
+                        else:
+                            wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket and packet.client_tick == 1:
+                        if fault == "correction":
+                            wire.emit(b.CorrectPlayerMovePredictionPacket())
+                            await observed.wait()
+                        elif fault == "lost_future":
+                            wire.emit(b.NetworkChunkPublisherUpdatePacket(
+                                position=b.BlockPos(x=3, y=84, z=3), radius=0))
+                            await observed.wait()
+
+                def observe(raw):
+                    if raw.packet_id in (b.CorrectPlayerMovePredictionPacket.ID,
+                                         b.NetworkChunkPublisherUpdatePacket.ID):
+                        observed.set()
+
+                bot.packets.subscribe_raw(observe)
+                wire.on_send = on_send
+
+                def oversized_proposal(*args, **kwargs):
+                    # Even a faulty pure proposer cannot enlarge an actual
+                    # action's cumulative registered scope at the read cut.
+                    proposal = propose_frontier(*args, **kwargs)
+                    if fault != "budget":
+                        return proposal
+                    x, y, z = proposal.next_query.keys[0]
+                    oversized = SectionQuery(frozenset(
+                        (a, h, c) for a in range(x * 16, x * 16 + 16)
+                        for h in range(y * 16, y * 16 + 16)
+                        for c in range(z * 16, z * 16 + 16)))
+                    return replace(proposal, next_query=oversized)
+
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep),
+                      patch("endpilot._navigation_owned_session.propose_frontier", new=oversized_proposal)):
+                    result = await bot.navigate(goal, ticks=10 if fault == "frame_budget" else 400, timeout=30)
+                expected = (72 if fault in ("old_edit", "old_reply") else
+                            1 if fault in ("correction", "lost_future") else 0)
+                self.assertEqual((result.status, result.frames, result.stand_position),
+                                 ("unknown", expected, None))
+                self.assertNotEqual(result.reason, "effect_unobserved")
+                if fault in ("old_edit", "old_reply", "correction", "lost_future", "budget"):
+                    self.assertEqual(result.reason, {
+                        "old_edit": "terrain_cell_changed", "old_reply": "terrain_receipt_replaced",
+                        "correction": "navigation_prediction_corrected",
+                        "lost_future": "terrain_publication_lost",
+                        "budget": "frontier_scope_unavailable"}[fault])
+                reads = [q for q in wire.sent if type(q) is b.SubChunkRequestPacket]
+                self.assertEqual(len(reads), 2 if fault in ("old_edit", "old_reply") else 1)
+                self.assertLessEqual(len(driver._registered_owners), 4096)
                 self.assertIsNone(bot.packets._input_owner)
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
                 await bot.close()
