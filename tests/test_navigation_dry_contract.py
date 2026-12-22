@@ -9,8 +9,8 @@ from bedrock_protocol import nbt
 
 from endpilot._navigation_dry_action import DryActionPlan
 from endpilot._navigation_motion import DryFrame, NoDryMotion, compile_dry_resume, forward_tail
-from endpilot._navigation_plan import DryRoute, NoDryRoute
-from endpilot._navigation_sections import UnusableSectionReply
+from endpilot._navigation_plan import DryRoute, DryWorkBudget, NoDryRoute
+from endpilot._navigation_sections import SectionQuery, UnusableSectionReply
 from endpilot.block_data import _lookup_state_ids
 from endpilot.compression import PacketConnection
 from endpilot.client_clock import TICK_PERIOD_NS
@@ -30,7 +30,7 @@ def signed_varint(value):
     return bytes(result+[value])
 
 
-def dry_reply(protocol, plan, *, missing_floor=None, obstacle=None, actor=None):
+def dry_reply(protocol, plan, *, missing_floor=None, obstacle=None, actor=None, floor_holes=frozenset()):
     b=protocol.binding
     stone=_lookup_state_ids("minecraft:stone",{})[1]
     entries=[]
@@ -41,7 +41,7 @@ def dry_reply(protocol, plan, *, missing_floor=None, obstacle=None, actor=None):
             for bit in range(32):
                 j=i+bit
                 pos=((key[0]<<4)+(j>>8),(key[1]<<4)+(j&15),(key[2]<<4)+((j>>4)&15))
-                if (pos[1]==plan.start[1]-1 and pos!=missing_floor) or pos==obstacle:
+                if (pos[1]==plan.start[1]-1 and pos!=missing_floor and pos not in floor_holes) or pos==obstacle:
                     word|=1<<bit
             words.append(word)
         data=bytes((9,1,key[1]&255,3))+pack('<128I',*words)
@@ -615,11 +615,13 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         terminal = None
         history = ()
         responses, programs = [], []
+        work = DryWorkBudget()
         for index, stage in enumerate(plan.stages):
             reply = dry_reply(p, stage)
             responses.append(reply)
             rows.update(stage.query.decode(p, p.encode(reply)))
-            route, frames = plan.compile_stage(rows, index, terminal, history, max_frames=min(160, ticks))
+            route, frames = plan.compile_stage(rows, index, terminal, history,
+                                               max_frames=min(160, ticks), work_budget=work)
             self.assertEqual((route.cells[0], route.cells[-1]), (stage.start, stage.end))
             self.assertEqual((frames[-1].effort, frames[-1].delta, frames[-1].jump_edge),
                              (0., (0., 0., 0.), 0))
@@ -793,6 +795,166 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 self.assertIsNone(bot.packets._input_owner)
                 if fault != "reader_end":
                     await bot.close()
+
+
+    def _fringe_replies(self, p, plan, lane, *, gap=37, actor=None):
+        stage = plan.stages[1]
+        # A cross-section floor gap leaves exactly one lateral support lane.
+        holes = frozenset((x, stage.start[1] - 1, gap)
+                          for x in range(stage.fringe_bounds[0] - 1, stage.fringe_bounds[2] + 2)
+                          if x != lane)
+        return [dry_reply(p, step, floor_holes=holes if i == 1 else frozenset(),
+                          actor=actor if i == 1 else None)
+                for i, step in enumerate(plan.stages)]
+
+    def _fringe_programs(self, p, plan, responses):
+        rows, history, terminal = {}, (), None
+        routes, programs = [], []
+        work, ticks = DryWorkBudget(), 400
+        for index, (stage, reply) in enumerate(zip(plan.stages, responses, strict=True)):
+            rows.update(stage.query.decode(p, p.encode(reply)))
+            route, frames = plan.compile_stage(rows, index, terminal, history,
+                                               max_frames=min(160, ticks), work_budget=work)
+            routes.append(route)
+            programs.append(frames)
+            ticks -= len(frames)
+            terminal = frames[-1]
+            history = forward_tail(history, frames)
+        return routes, programs
+
+    async def test_axial_stage_detours_both_sides_with_lazy_existing_signed_proof(self):
+        from unittest.mock import patch
+
+        for lane in (2, 4):
+            with self.subTest(lane=lane):
+                bot, wire, plan, _, goal = await self.make_bot(staged_goal=(3, 52))
+                p, b = bot.protocol, bot.protocol.binding
+                self.assertLessEqual(sum(len(stage.query.owners) for stage in plan.stages), 4096)
+                for stage in plan.stages:
+                    self.assertEqual(p.encode(stage.query.packet(p)), p.encode(stage.base_query.packet(p)))
+                responses = self._fringe_replies(p, plan, lane)
+                routes, programs = self._fringe_programs(p, plan, responses)
+                self.assertEqual(tuple(map(len, programs)), (135, 93, 34))
+                self.assertIn((lane, 84, 37), routes[1].cells)
+                self.assertEqual(routes[1].cells[-1], plan.stages[1].end)
+
+                # Probe the shared A* work cap in the actual obstructed cut.
+                rows = {}
+                for stage, reply in zip(plan.stages[:2], responses[:2], strict=True):
+                    rows.update(stage.query.decode(p, p.encode(reply)))
+                work = DryWorkBudget(1)
+                with self.assertRaisesRegex(NoDryRoute, "planning_budget"):
+                    plan.compile_stage(rows, 1, programs[0][-1], forward_tail((), programs[0]),
+                                       max_frames=160, work_budget=work)
+                self.assertEqual(work.remaining, 0)
+
+                expected, tick = [], 0
+                for stage, program in zip(plan.stages, programs, strict=True):
+                    expected.append(p.encode(stage.base_query.packet(p)))
+                    for frame in program:
+                        tick += 1
+                        expected.append(p.encode(frame.packet(p, tick)))
+                decoded, requests = [], 0
+                original_decode = SectionQuery.decode
+
+                def record_decode(query, protocol, raw):
+                    decoded.append(len(query.owners))
+                    return original_decode(query, protocol, raw)
+
+                async def on_send(packet):
+                    nonlocal requests
+                    if type(packet) is b.SubChunkRequestPacket:
+                        if requests == 1:
+                            self.assertEqual(decoded, [len(plan.stages[0].required_owners)])
+                        wire.emit(responses[requests])
+                        requests += 1
+
+                clock = _VirtualInputClock()
+                wire.on_send = on_send
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep),
+                      patch.object(SectionQuery, "decode", new=record_decode)):
+                    result = await bot.navigate(goal, ticks=400, timeout=4)
+                actual = [p.encode(packet) for packet in wire.sent
+                          if type(packet) in (b.SubChunkRequestPacket, b.PlayerAuthInputPacket)]
+                self.assertEqual(actual, expected)
+                self.assertEqual((result.status, result.frames, result.reason, result.stand_position),
+                                 ("unknown", 262, "effect_unobserved", None))
+                self.assertEqual(requests, 3)
+                self.assertEqual(decoded, [len(plan.stages[0].required_owners),
+                                          len(plan.stages[1].required_owners),
+                                          len(plan.stages[0].query.owners),
+                                          len(plan.stages[1].query.owners),
+                                          len(plan.stages[2].required_owners)])
+                await bot.close()
+
+    async def test_optional_fringe_dirty_unknown_and_promoted_owners(self):
+        from unittest.mock import patch
+
+        faults = ("unselected_edit", "dirty_selected", "missing_boundary", "both_blocked",
+                  "dirty_prior", "promoted_prior", "global_frame_budget")
+        for fault in faults:
+            with self.subTest(fault=fault):
+                bot, wire, plan, _, goal = await self.make_bot(staged_goal=(3, 52))
+                p, b = bot.protocol, bot.protocol.binding
+                # At z32 the only side lane needs a fringe halo in the old
+                # z0..31 group; at z37 the same need is in the current group.
+                gap = 32 if fault in ("dirty_prior", "promoted_prior") else 37
+                critical = (1, 83, 30 if gap == 32 else 37)
+                unselected = (10, 83, 37)
+                responses = self._fringe_replies(
+                    p, plan, None if fault == "both_blocked" else 2, gap=gap,
+                    actor=critical if fault == "missing_boundary" else None)
+                ordinary = self._fringe_replies(p, plan, 2, gap=gap)
+                routes, programs = self._fringe_programs(p, plan, ordinary)
+                head = len(programs[0])
+                self.assertIn(critical, plan.stage_dependencies(1, routes[1]))
+                self.assertNotIn(critical, set().union(*(stage.required_owners for stage in plan.stages)))
+                self.assertNotIn(unselected, plan.stage_dependencies(1, routes[1]))
+                query_index, observed = 0, asyncio.Event()
+                change_pos = unselected if fault == "unselected_edit" else critical
+                edit = b.UpdateBlockPacket(pos=b.BlockPos(x=change_pos[0], y=change_pos[1], z=change_pos[2]))
+                bot.packets.subscribe_raw(lambda raw: observed.set() if raw.packet_id == type(edit).ID else None)
+
+                async def on_send(packet):
+                    nonlocal query_index
+                    if type(packet) is b.SubChunkRequestPacket:
+                        response = responses[query_index]
+                        query_index += 1
+                        if query_index == 2 and fault in ("unselected_edit", "dirty_selected", "dirty_prior"):
+                            wire.emit(response, edit)
+                        else:
+                            wire.emit(response)
+                    elif (type(packet) is b.PlayerAuthInputPacket and packet.client_tick == head + 1
+                          and fault == "promoted_prior"):
+                        wire.emit(edit)
+                        await observed.wait()
+
+                clock = _VirtualInputClock()
+                wire.on_send = on_send
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+                    result = await bot.navigate(goal, ticks=head + 1 if fault == "global_frame_budget" else 400,
+                                                timeout=4)
+                if fault == "unselected_edit":
+                    expected = sum(len(program) for program in programs)
+                    self.assertEqual((result.frames, result.reason, query_index),
+                                     (expected, "effect_unobserved", 3))
+                elif fault == "promoted_prior":
+                    self.assertEqual((result.frames, result.reason, query_index),
+                                     (head + 1, "terrain_cell_changed", 2))
+                else:
+                    self.assertEqual((result.frames, query_index), (head, 2))
+                    self.assertIn(result.reason, ("geometry_unproven", "ordinary_plan_unavailable",
+                                                  "frontier_geometry_unproven", "input_budget"))
+                self.assertEqual(result.status, "unknown")
+                self.assertIsNone(result.stand_position)
+                self.assertEqual([packet.client_tick for packet in wire.sent
+                                  if type(packet) is b.PlayerAuthInputPacket], list(range(1, result.frames + 1)))
+                self.assertIsNone(bot.packets._input_owner)
+                await bot.close()
 
     async def cancel_task(self, task):
         task.cancel()

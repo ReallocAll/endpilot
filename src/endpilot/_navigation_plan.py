@@ -44,13 +44,30 @@ class NoDryRoute(ValueError):
     """No complete route was proved in the current signed view."""
 
 
+@dataclass(slots=True)
+class DryWorkBudget:
+    """One bound on A* work shared by all stages of an owned action."""
+
+    remaining: int = 2048
+
+    def __post_init__(self):
+        if type(self.remaining) is not int or not 0 <= self.remaining <= 2048:
+            raise ValueError("invalid shared dry route work limit")
+
+    def spend(self):
+        if not self.remaining:
+            raise NoDryRoute("planning_budget")
+        self.remaining -= 1
+
+
 def _heading(a: Cell,b: Cell) -> Cell:
     return tuple(y-x for x,y in zip(a,b,strict=True))
 
 
 def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBounds, *,
                          excluded_heading: Cell, max_work: int = 2048,
-                         height_bounds: tuple[int, int] | None = None) -> Iterator[DryRoute]:
+                         height_bounds: tuple[int, int] | None = None,
+                         work_budget: DryWorkBudget | None = None) -> Iterator[DryRoute]:
     """One frontier with a shared work budget and exact endpoint height.
 
     Without additional signed height rows an exact adjacent goal admits one
@@ -141,6 +158,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
         if not max_work:
             raise NoDryRoute("planning_budget")
         max_work -= 1
+        if work_budget is not None:
+            work_budget.spend()
         cell, heading, runup, used_height = state
         if cell == goal:
             edges = deque()

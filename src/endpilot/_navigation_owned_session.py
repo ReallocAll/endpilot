@@ -10,7 +10,7 @@ from bedrock_protocol import DecodeError
 from ._navigation_dry_action import DryActionPlan
 from ._navigation_motion import DryFrame, NoDryMotion, _MAX_PROGRAM_FRAMES, forward_tail
 from ._navigation_opening import OpeningCapture
-from ._navigation_plan import NoDryRoute
+from ._navigation_plan import DryWorkBudget, NoDryRoute
 from ._navigation_sections import SectionQuery
 from .client_clock import TICK_PERIOD_NS, _skip_expired_input_slots
 from .navigation import FootGoal, NavigationResult, XZGoal
@@ -121,7 +121,9 @@ class OwnedDrySession:
         self._reply = None
         self._request_epoch = None
         self._reads: list[tuple[SectionQuery, int]] = []
+        self._registered_owners = set()
         self._watched_owners = set()
+        self._dirty_fringe = set()
         self._handoff: tuple[DryFrame, int] | None = None
         self._expected_packet = None
         self._expected_raw = None
@@ -208,7 +210,8 @@ class OwnedDrySession:
             if entering:
                 self._request_epoch = self.packets._ingress_epoch
                 self._reads.append((self._query, self._request_epoch))
-                self._watched_owners.update(self._query.owners)
+                self._registered_owners.update(self._query.owners)
+                self._watched_owners.update(stages[index].required_owners)
                 self._handoff = None
         elif (type(packet) is not b.PlayerAuthInputPacket or self._reply is None
               or self._request_epoch is None
@@ -349,12 +352,32 @@ class OwnedDrySession:
                     self._reply = raw
             elif kind == b.UpdateSubChunkBlocksPacket.ID:
                 layers = packet.blocks_changed.standards, packet.blocks_changed.extras
-                if any(_xyz(change.pos) in self._watched_owners for layer in layers for change in layer):
-                    self._invalidate("terrain_cell_changed")
-            elif _xyz(packet.pos) in self._watched_owners:
-                self._invalidate("terrain_cell_changed")
+                for layer in layers:
+                    for change in layer:
+                        self._observe_owner_change(_xyz(change.pos))
+            else:
+                self._observe_owner_change(_xyz(packet.pos))
         except (DecodeError, TypeError, ValueError):
             self._invalidate("terrain_observation_invalid")
+
+    def _observe_owner_change(self, pos):
+        if pos in self._watched_owners:
+            self._invalidate("terrain_cell_changed")
+        elif pos in self._registered_owners:
+            # Exclude an optional row edited after its request entered the
+            # link, including edits before the reply or a later promotion.
+            self._dirty_fringe.add(pos)
+
+    def _promote_stage(self, index, route, rows):
+        # This runs synchronously after planning, while the only original
+        # reader has no unapplied receipt. Subsequent dispatch checks the
+        # newly promoted owners before another link entry.
+        if not self._current() or not self.packets._navigation_boundary_clear():
+            raise PermissionError("frontier promotion authority lost")
+        needed = self._plan.stage_dependencies(index, route)
+        if not needed <= self._registered_owners or not needed <= rows.keys() or needed & self._dirty_fringe:
+            raise NoDryRoute("frontier_geometry_unproven")
+        self._watched_owners.update(needed)
 
     async def _wait(self, predicate):
         while self._current() and not predicate():
@@ -462,6 +485,25 @@ class OwnedDrySession:
                 self._plan = early_plan or DryActionPlan.from_opening(self.opening.ready, self.opening.look, goal)
                 stages = self._plan.read_stages
                 rows = {}
+                read_replies = []
+                expanded_prefix = 0
+                work_budget = DryWorkBudget()
+
+                def clean_rows():
+                    return {pos: row for pos, row in rows.items() if pos not in self._dirty_fringe}
+
+                def expand_rows():
+                    # Same immutable original replies, all allowed owners
+                    # registered at link entry. Only a failed straight proof
+                    # pays to materialize their optional fringe.
+                    nonlocal expanded_prefix
+                    while expanded_prefix < len(read_replies):
+                        read, raw = read_replies[expanded_prefix]
+                        if read.base_owners is not None:
+                            rows.update(read.query.decode(self.protocol, raw))
+                        expanded_prefix += 1
+                    return clean_rows()
+
                 terminal = None
                 forward_history = ()
                 last_tick = None
@@ -472,13 +514,17 @@ class OwnedDrySession:
                         raise NoDryMotion("input_budget")
                     reply = await self._read_stage(stage.query)
                     if self._plan.stages:
-                        rows.update(stage.query.decode(self.protocol, reply))
+                        read_replies.append((stage, reply))
+                        rows.update(stage.base_query.decode(self.protocol, reply))
+                        await self._wait_boundary()
                         if index + 1 < len(stages) and not self.publication.allows(stages[index + 1].query):
                             raise NoDryRoute("frontier_terrain_unavailable")
-                        _, frames = self._plan.compile_stage(
-                            rows, index, terminal, forward_history, max_frames=remaining)
+                        route, frames = self._plan.compile_stage(
+                            clean_rows(), index, terminal, forward_history, max_frames=remaining,
+                            work_budget=work_budget, expand_rows=expand_rows)
                         if index + 1 < len(stages) and len(frames) >= ticks - self._definite_frames:
                             raise NoDryMotion("input_budget")
+                        self._promote_stage(index, route, clean_rows())
                     else:
                         _, frames = self._plan.compile(self.protocol, reply, max_frames=remaining)
                     if last_tick is None:
