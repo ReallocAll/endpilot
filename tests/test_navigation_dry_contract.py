@@ -1115,7 +1115,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             DryActionPlan.from_opening(driver.opening.ready, driver.opening.look, goal)
         clock = _VirtualInputClock()
-        cuts, entries, handoffs = [], [], []
+        cuts, entries, handoffs, reads, completions = [], [], [], [], []
 
         async def on_send(packet):
             self.assertIs(bot.packets._reader_task, reader)
@@ -1125,6 +1125,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 self.assertEqual(p.encode(packet), p.encode(query.packet(p)))
                 self.assertTrue(all(set(q.keys).isdisjoint(query.keys) for q in cuts))
                 cuts.append(query)
+                reads.append(clock.now_ns)
                 if len(cuts) > 1:
                     previous = [q for q in wire.sent if type(q) is b.PlayerAuthInputPacket][-1]
                     self.assertEqual((previous.move.y, previous.pos_delta.x,
@@ -1133,6 +1134,9 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 wire.emit(dry_reply(p, SimpleNamespace(query=query, start=(3, 84, 3))))
             elif type(packet) is b.PlayerAuthInputPacket:
                 entries.append(clock.now_ns)
+                if packet.client_tick in (72, 152):
+                    clock.advance(7_000_000, publish=False)
+                completions.append(clock.now_ns)
 
         wire.on_send = on_send
         with (patch.object(bot._session, "clock", clock),
@@ -1149,6 +1153,10 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         self.assertTrue(all(not q.move.y for q in inputs[:4]))
         self.assertTrue(all(inputs[i].move.y > 0. for i in handoffs))
         self.assertTrue(all(b-a >= TICK_PERIOD_NS for a, b in zip(entries, entries[1:])))
+        for j, handoff in enumerate(handoffs, 1):
+            self.assertEqual(reads[j], completions[handoff - 1])
+            self.assertGreaterEqual(entries[handoff] - completions[handoff - 1],
+                                    4 * TICK_PERIOD_NS)
         self.assertLess(hypot(inputs[-1].pos.x - 5.5, inputs[-1].pos.z - 35.5), .12)
         self.assertEqual(inputs[-1].move.y, 0.)
         self.assertIs(driver.reader, reader)
@@ -1164,7 +1172,8 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         from endpilot._navigation_frontier import propose_frontier
 
         for fault in ("unpublished", "unknown", "dirty", "correction",
-                      "lost_future", "old_edit", "old_reply", "budget", "frame_budget"):
+                      "lost_future", "old_edit", "old_reply", "budget", "frame_budget",
+                      "dwell_correction", "dwell_old_edit", "dwell_deadline"):
             with self.subTest(fault=fault):
                 columns = ((0, 0),) if fault == "unpublished" else ((0, 0), (0, 1), (0, 2))
                 bot, wire, _, _, goal = await self.make_bot(
@@ -1191,6 +1200,20 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                             wire.emit(raw_responses[0], response)
                         else:
                             wire.emit(response)
+                        if len(raw_responses) == 2 and fault == "dwell_deadline":
+                            # A synthetic deadline shorter than the remaining
+                            # settle fence must not authorize a second program.
+                            driver._deadline = asyncio.get_running_loop().time() + .15
+                        if len(raw_responses) == 2 and fault in ("dwell_correction", "dwell_old_edit"):
+                            async def invalidate_during_settle():
+                                clock.on_sleep = None
+                                observed.clear()
+                                if fault == "dwell_correction":
+                                    wire.emit(b.CorrectPlayerMovePredictionPacket())
+                                else:
+                                    wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=3, y=83, z=3)))
+                                await observed.wait()
+                            clock.on_sleep = invalidate_during_settle
                     elif type(packet) is b.PlayerAuthInputPacket and packet.client_tick == 1:
                         if fault == "correction":
                             wire.emit(b.CorrectPlayerMovePredictionPacket())
@@ -1202,7 +1225,8 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
 
                 def observe(raw):
                     if raw.packet_id in (b.CorrectPlayerMovePredictionPacket.ID,
-                                         b.NetworkChunkPublisherUpdatePacket.ID):
+                                         b.NetworkChunkPublisherUpdatePacket.ID,
+                                         b.UpdateBlockPacket.ID):
                         observed.set()
 
                 bot.packets.subscribe_raw(observe)
@@ -1226,19 +1250,23 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                       patch("endpilot._navigation_owned_session.sleep", new=clock.sleep),
                       patch("endpilot._navigation_owned_session.propose_frontier", new=oversized_proposal)):
                     result = await bot.navigate(goal, ticks=10 if fault == "frame_budget" else 400, timeout=30)
-                expected = (72 if fault in ("old_edit", "old_reply") else
+                expected = (72 if fault in ("old_edit", "old_reply", "dwell_correction", "dwell_old_edit", "dwell_deadline") else
                             1 if fault in ("correction", "lost_future") else 0)
                 self.assertEqual((result.status, result.frames, result.stand_position),
                                  ("unknown", expected, None))
                 self.assertNotEqual(result.reason, "effect_unobserved")
-                if fault in ("old_edit", "old_reply", "correction", "lost_future", "budget"):
+                if fault in ("old_edit", "old_reply", "correction", "lost_future", "budget",
+                             "dwell_correction", "dwell_old_edit", "dwell_deadline"):
                     self.assertEqual(result.reason, {
                         "old_edit": "terrain_cell_changed", "old_reply": "terrain_receipt_replaced",
                         "correction": "navigation_prediction_corrected",
                         "lost_future": "terrain_publication_lost",
-                        "budget": "frontier_scope_unavailable"}[fault])
+                        "budget": "frontier_scope_unavailable",
+                        "dwell_correction": "navigation_prediction_corrected",
+                        "dwell_old_edit": "terrain_cell_changed",
+                        "dwell_deadline": "input_budget"}[fault])
                 reads = [q for q in wire.sent if type(q) is b.SubChunkRequestPacket]
-                self.assertEqual(len(reads), 2 if fault in ("old_edit", "old_reply") else 1)
+                self.assertEqual(len(reads), 2 if fault in ("old_edit", "old_reply", "dwell_correction", "dwell_old_edit", "dwell_deadline") else 1)
                 self.assertLessEqual(len(driver._registered_owners), 4096)
                 self.assertIsNone(bot.packets._input_owner)
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")

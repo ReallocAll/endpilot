@@ -19,6 +19,10 @@ from .client_clock import TICK_PERIOD_NS, _skip_expired_input_slots
 from .navigation import FootGoal, NavigationResult, XZGoal
 
 
+# Calibrated candidate, not an observed rest or arrival guarantee.
+_DYNAMIC_SETTLE_NS = 4 * TICK_PERIOD_NS
+
+
 def _xyz(position):
     return position.x, position.y, position.z
 
@@ -506,6 +510,9 @@ class OwnedDrySession:
             clean = {pos: row for pos, row in rows.items() if pos not in self._dirty_fringe}
             remaining = ticks - self._definite_frames
             remaining_ns = int((self._deadline - asyncio.get_running_loop().time()) * 1_000_000_000)
+            # The passive next read and pure planning can overlap settling;
+            # reserve any remaining fence time before budgeting movement.
+            remaining_ns -= max(0, earliest_ns - perf_counter_ns())
             limit = min(_MAX_PROGRAM_FRAMES, remaining, remaining_ns // TICK_PERIOD_NS)
             if limit <= 0:
                 raise NoDryMotion("input_budget")
@@ -576,6 +583,10 @@ class OwnedDrySession:
             terminal = frames[-1]
             if terminal.effort or terminal.jump_edge or terminal.delta != (0., 0., 0.):
                 raise NoDryMotion("frontier_handoff_unavailable")
+            # _submit_frames returns the last definite completion plus one
+            # tick. Keep one original clock, allow the next passive read now,
+            # but defer every next-cut input until the settling lower bound.
+            earliest_ns += _DYNAMIC_SETTLE_NS - TICK_PERIOD_NS
             history = forward_tail(history, frames)
             previous_level = all(cell[1] == start[1] for cell in route.cells)
             visited.add(start)
