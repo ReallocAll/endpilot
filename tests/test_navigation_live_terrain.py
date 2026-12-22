@@ -6,7 +6,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 from uuid import UUID
 
-from endpilot import Bot, FootGoal, NavigationResult, NavigationSubmission, NearXZGoal, XZGoal
+from endpilot import Bot, FootGoal, NavigationModeledArrival, NavigationResult, NavigationSubmission, NearXZGoal, XZGoal
 from endpilot._navigation_action import OwnedNavigation
 from endpilot._navigation_live_terrain import LiveTerrain
 from endpilot._navigation_opening import OriginalOpening
@@ -103,6 +103,96 @@ class LiveTerrainTest(IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "authority"):
             await self.packets.send(self.b.PlayerAuthInputPacket(client_tick=2), _navigation_wire=self.wire)
 
+    async def test_rolling_one_supplement_needs_no_redundant_auth(self):
+        b,p=self.b,self.p
+        for packet in (self.publisher,self.column,b.LevelChunkPacket(
+                pos=b.ChunkPos(x=0,z=1),client_request_sub_chunk_limit=9)):
+            self.source.observe_join(p.encode(packet))
+        self.packets.start_receiving()
+
+        def current():
+            return cut.current()
+
+        self.wire.begin((p.encode(self.request),),current,rolling_frontier=True)
+        cut=self.source.begin((self.query,),self.opening,self.wire,
+                              project_detour=True,rolling_projection=True)
+        await self.packets.send(self.request,_navigation_wire=self.wire)
+        await self.emit(self.reply)
+        cut.take(current)
+        neutral=b.PlayerAuthInputPacket(client_tick=1)
+        await self.packets.send(neutral,_navigation_wire=self.wire)
+        marker=p.encode(neutral)
+        base=SectionQuery(frozenset(((0,64,16),)))
+        lower=SectionQuery(frozenset(((0,48,16),)),center_at_key=True)
+        further=SectionQuery(frozenset(((0,32,16),)),center_at_key=True)
+        send=self.link.send
+
+        async def send_with_reply(payload):
+            await send(payload)
+            raw,=read_batch(payload)
+            if raw.packet_id==175:
+                q=p.decode(raw)
+                reply=b.SubChunkPacket(center_pos=q.center_pos,sub_chunk_data=[
+                    b.SubChunkPacket.SubChunkPacketData(sub_chunk_pos_offset=q.sub_chunk_pos_offsets[0],
+                        result=b.SubChunkPacket.SubChunkRequestResult.SUCCESS_ALL_AIR)
+                ])
+                self.link.incoming.put_nowait(write_batch([p.encode(reply)]))
+
+        self.link.send=send_with_reply
+        await cut.add_cold(base,self.opening,rolling_terminal=marker)
+        with self.assertRaisesRegex(RuntimeError,"neutral frontier"):
+            await cut.add_cold(lower,self.opening,rolling_terminal=marker)
+        rows=await cut.add_cold(lower,self.opening,rolling_terminal=marker,lower_support=True)
+        self.assertEqual(rows[(0,48,16)],(3690217760,None))
+        with self.assertRaisesRegex(RuntimeError,"neutral frontier"):
+            await cut.add_cold(further,self.opening,rolling_terminal=marker,lower_support=True)
+        self.assertEqual((self.wire.next_tick,self.wire.read_count),(2,3))
+        self.assertEqual([r.header for payload in self.link.sent for r in read_batch(payload)],
+                         [175,144,175,175])
+
+    async def test_motion_watch_narrows_only_the_current_admitted_cut(self):
+        for boundary in ("terminal", "restored", "changed", "retired", "dirty"):
+            with self.subTest(boundary=boundary):
+                await self.asyncSetUp()
+                for packet in (self.publisher, self.column):
+                    self.source.observe_join(self.p.encode(packet))
+                self.packets.start_receiving()
+                cut = None
+
+                def current():
+                    return cut is not None and cut.current()
+
+                self.wire.begin((self.p.encode(self.request),),current)
+                cut = self.source.begin((self.query,),self.opening,self.wire)
+                chosen = frozenset({(-1,64,16)})
+                original = cut.owners
+                await self.packets.send(self.request,_navigation_wire=self.wire)
+                cut.watch_motion(chosen, may_park=boundary != 'terminal')
+                self.assertEqual(cut.owners,original)
+                await self.emit(self.reply)
+                cut.watch_motion(chosen, may_park=boundary != 'terminal')
+                self.assertEqual(cut.owners,original)  # Reply not yet admitted.
+                cut.take(current)
+                if boundary == "retired":
+                    self.wire.retire()
+                elif boundary == "dirty":
+                    await self.emit(self.b.UpdateBlockPacket(pos=self.b.BlockPos(x=-1,y=65,z=17)))
+                cut.watch_motion(chosen, may_park=boundary != 'terminal')
+                narrowed = boundary not in ("retired", "dirty")
+                self.assertEqual(cut.owners, chosen if narrowed else original)
+                if boundary == "dirty":
+                    self.assertEqual(cut.reason,"terrain_cell_changed")
+                if boundary == "changed":
+                    await self.emit(self.b.UpdateBlockPacket(pos=self.b.BlockPos(x=-1,y=65,z=17)))
+                    self.assertTrue(cut.current())
+                    self.assertFalse(cut.restore_park_watch())
+                    self.assertFalse(cut.restore_park_watch())
+                elif boundary == "restored":
+                    self.assertTrue(cut.restore_park_watch())
+                    self.assertEqual(cut.owners, original)
+                    await self.emit(self.b.UpdateBlockPacket(pos=self.b.BlockPos(x=-1,y=65,z=17)))
+                    self.assertEqual(cut.reason,"terrain_cell_changed")
+
     async def test_optional_reply_owner_is_watched_only_after_promotion(self):
         for packet in (self.publisher, self.column):
             self.source.observe_join(self.p.encode(packet))
@@ -179,7 +269,7 @@ class LiveTerrainTest(IsolatedAsyncioTestCase):
             self.source.begin((self.query,), self.opening, self.wire)
 
     async def test_two_exact_reads_before_one_input_lane_or_first_edit_revokes(self):
-        for change in (None,"edit","reply"):
+        for change in (None,"edit","reply","optional"):
             with self.subTest(change=change):
                 await self.asyncSetUp()
                 b,p=self.b,self.p
@@ -193,7 +283,8 @@ class LiveTerrainTest(IsolatedAsyncioTestCase):
                         pos=b.ChunkPos(x=0,z=1),client_request_sub_chunk_limit=9)):
                     self.source.observe_join(p.encode(packet))
                 self.packets.start_receiving()
-                queries=(self.query,other)
+                optional=frozenset({(-1,64,18)}) if change=="optional" else frozenset()
+                queries=(SectionQuery(self.query.owners|optional),other)
                 cut=None
 
                 def current():
@@ -204,18 +295,25 @@ class LiveTerrainTest(IsolatedAsyncioTestCase):
                 await self.source.wait_announced(queries,self.opening)
                 with self.assertRaisesRegex(ValueError,"terrain_scope"):
                     self.source.begin((self.query,self.query),self.opening,self.wire)
-                cut=self.source.begin(queries,self.opening,self.wire)
+                with self.assertRaisesRegex(ValueError,"terrain_scope"):
+                    self.source.begin(queries,self.opening,self.wire,detour_owners=other.owners)
+                cut=self.source.begin(queries,self.opening,self.wire,detour_owners=optional)
                 with self.assertRaisesRegex(RuntimeError,"next registered"):
                     await self.packets.send(c,_navigation_wire=self.wire)
                 await self.packets.send(a,_navigation_wire=self.wire)
                 await self.emit(self.reply,reply)  # Early second reply shares the first batch.
-                self.assertEqual(set(cut.take(current)),self.query.owners)
+                head_rows=cut.take(current)
+                self.assertEqual(head_rows.keys(),self.query.owners|optional)
+                self.assertEqual(cut.owners,self.query.owners|other.owners)
+                if optional:
+                    await self.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=-1,y=64,z=18)))
+                    self.assertEqual(cut.detour_rows(head_rows).keys(),self.query.owners)
                 await self.packets.send(c,_navigation_wire=self.wire)
                 self.assertFalse(cut.ready.is_set())
                 auth=b.PlayerAuthInputPacket(client_tick=1)
                 with self.assertRaisesRegex(RuntimeError,"incomplete"):
                     await self.packets.send(auth,_navigation_wire=self.wire)
-                if change is not None:
+                if change in ("edit","reply"):
                     bad=b.UpdateBlockSyncedPacket(pos=b.BlockPos(x=-1,y=64,z=16)) if change=="edit" else self.reply
                     await self.emit(bad)
                     self.assertTrue(cut.ready.is_set())
@@ -223,12 +321,64 @@ class LiveTerrainTest(IsolatedAsyncioTestCase):
                     with self.assertRaisesRegex(ValueError,r"terrain_(cell_changed|receipt_replaced)"):
                         cut.take(current)
                 await self.emit(reply)
-                if change is None:
+                if change in (None,"optional"):
                     self.assertEqual(set(cut.take(current)),other.owners)
                     await self.packets.send(auth,_navigation_wire=self.wire)
                 self.assertEqual(
                     [raw for batch in self.link.sent for raw in read_batch(batch)],
-                    [a,c,p.encode(auth)] if change is None else [a,c])
+                    [a,c,p.encode(auth)] if change in (None,"optional") else [a,c])
+
+    async def test_optional_opening_tail_cannot_write_before_resolution(self):
+        for decision in ("waive", "head edit", "expired tail"):
+            with self.subTest(decision=decision):
+                await self.asyncSetUp()
+                b, p = self.b, self.p
+                tail = SectionQuery(frozenset({(0, 64, 16)}))
+                head_raw, tail_raw = map(p.encode, (self.request, tail.packet(p)))
+                for packet in (self.publisher, self.column):
+                    self.source.observe_join(p.encode(packet))
+                self.packets.start_receiving()
+                cut = None
+
+                def current():
+                    return cut is not None and cut.current()
+
+                self.wire.begin((head_raw, tail_raw), current, optional_opening_tail=True)
+                cut = self.source.begin((self.query,), self.opening, self.wire)
+                await self.packets.send(head_raw, _navigation_wire=self.wire)
+                with self.assertRaisesRegex(RuntimeError, "unentered"):
+                    self.wire.resolve_opening_tail(tail_raw, use=False)
+                await self.emit(self.reply)
+                self.assertEqual(cut.take(current).keys(), self.query.owners)
+
+                auth = p.encode(b.PlayerAuthInputPacket(client_tick=1))
+                for raw, error in ((tail_raw, "next registered"), (auth, "incomplete")):
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        await self.packets.send(raw, _navigation_wire=self.wire)
+                expected = [head_raw]
+                if decision == "waive":
+                    with self.assertRaisesRegex(RuntimeError, "unentered"):
+                        self.wire.resolve_opening_tail(head_raw, use=False)
+                    self.wire.resolve_opening_tail(tail_raw, use=False)
+                    with self.assertRaisesRegex(RuntimeError, "next registered"):
+                        await self.packets.send(tail_raw, _navigation_wire=self.wire)
+                    await self.packets.send(auth, _navigation_wire=self.wire)
+                    self.assertFalse(self.wire.park(auth))
+                    expected.append(auth)
+                elif decision == "head edit":
+                    await self.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=-1, y=64, z=16)))
+                    with self.assertRaisesRegex(RuntimeError, "authority"):
+                        self.wire.resolve_opening_tail(tail_raw, use=False)
+                else:
+                    column = p.encode(b.LevelChunkPacket(
+                        pos=b.ChunkPos(x=0, z=1), client_request_sub_chunk_limit=9))
+                    loop = asyncio.get_running_loop()
+                    loop.call_soon(self.link.incoming.put_nowait, write_batch([column]))
+                    async with asyncio.timeout(1.):
+                        with self.assertRaises(TimeoutError):
+                            await cut.add_cold(tail, self.opening, opening_tail=True, deadline=loop.time() - 1.)
+                    self.assertEqual(cut.queries, (self.query,))
+                self.assertEqual([raw for batch in self.link.sent for raw in read_batch(batch)], expected)
 
     async def test_resumed_owner_reads_one_cold_group_or_old_edit_revokes(self):
         for edited in (False,True):
@@ -303,7 +453,7 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
         self.addAsyncCleanup(packets.close)
         terrain = LiveTerrain(packets)
         x = 1 if detour is not None else 5
-        opening = OriginalOpening(packets, UUID(int=1), 7, 9, (x+.5, 71.62, 6.5), (0., 0.), 1, 2)
+        opening = OriginalOpening(packets, UUID(int=1), 7, 9, (x+.5, 71.62001037597656, 6.5), (0., 0.), 1, 2)
         session = SimpleNamespace(
             packets=packets, _navigation_opening=opening, _navigation_live_terrain=terrain,
             _navigation_controls=SimpleNamespace(observe=lambda *_: None, current=lambda: True),
@@ -396,6 +546,8 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
                 # This fixed route's compiled terminal neutral is tick 27.
                 if q.client_tick == 27 and fault == "final_write_failed":
                     raise ConnectionError("after final neutral entered")
+                if q.client_tick == 27 and fault == "deadline_after_final":
+                    deadlines[-1].reschedule(asyncio.get_running_loop().time())
                 if q.client_tick == 27 and fault == "reader_after_final":
                     reader = packets._reader_task
                     reader.cancel()
@@ -446,6 +598,7 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
             ("write_timeout", "uncertain", 4, 5),
             ("final_write_failed", "uncertain", 4, 27),
             ("reader_after_final", "complete", 4, 27),
+            ("deadline_after_final", "complete", 4, 27),
             (None, "complete", 4, None),
         ):
             with self.subTest(fault=fault):
@@ -460,6 +613,8 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
                     result = await bot.navigate(FootGoal((6,70,8)), ticks=80, timeout=1.)
                     self.assertEqual((result.status,result.stand_position), ("unknown", None))
                     self.assertEqual(result.submission, NavigationSubmission(opening,expected))
+                    if fault is not None:
+                        self.assertIsNone(result.modeled_arrival)
                     if expected == "complete":
                         self.assertEqual(result.frames,len(auth)-4)
                         terminal = auth[-1]
@@ -467,10 +622,13 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
                         self.assertFalse(any((terminal.pos_delta.x,terminal.pos_delta.y,terminal.pos_delta.z)))
                         self.assertTrue(all((v.x,v.y)==(0.,0.) for v in (
                             terminal.move,terminal.analog_move_vector,terminal.raw_move_vector)))
-                        if fault == "reader_after_final":
-                            self.assertEqual((result.reason,len(auth)), ("play_reader_unavailable",entered))
+                        if fault in ("reader_after_final", "deadline_after_final"):
+                            reason = "play_reader_unavailable" if fault == "reader_after_final" else "effect_unobserved"
+                            self.assertEqual((result.reason,len(auth)), (reason,entered))
                             continue
                         self.assertEqual(result.reason,"effect_unobserved")
+                        self.assertEqual(result.modeled_arrival, NavigationModeledArrival(
+                            (terminal.pos.x, 70., terminal.pos.z), terminal.client_tick))
                         prior = len(auth)
                         with self.assertRaisesRegex(RuntimeError, "no current block-interaction pose"):
                             await bot.use_item_on((6,70,8))
@@ -481,6 +639,8 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
                         self.assertEqual(resumed.submission, NavigationSubmission(0,"complete"))
                         self.assertEqual([q.client_tick for q in auth],list(range(1,len(auth)+1)))
                         self.assertEqual(resumed.frames,len(auth)-prior)
+                        self.assertEqual(resumed.modeled_arrival, NavigationModeledArrival(
+                            (auth[-1].pos.x, 70., auth[-1].pos.z), auth[-1].client_tick))
                     else:
                         self.assertEqual((result.frames,len(auth)),
                                          (22 if fault == "final_write_failed" else 0,entered))
@@ -492,6 +652,7 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
                         if entered == 5:
                             self.assertTrue(auth[4].input_data)
         self.assertIsNone(NavigationResult("reached",0).submission)
+        self.assertIsNone(NavigationResult("reached",0).modeled_arrival)
 
     async def test_final_successful_write_preserves_original_reader_invalidation(self):
         for goal, terminal_tick, rise, resume in (
@@ -506,7 +667,8 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
                                   ("correction", "navigation_prediction_corrected"),
                                   ("terrain", "terrain_cell_changed"),
                                   ("life", "navigation_life_changed"),
-                                  ("reader", "play_reader_unavailable")):
+                                  ("reader", "play_reader_unavailable"),
+                                  ("authority", "effect_unobserved")):
                 with self.subTest(goal=goal, fault=fault, rise=rise, resume=resume):
                     bot, auth, _ = await self._connected_bot(rise=rise)
                     packets = bot._owned_navigation.packets
@@ -520,6 +682,9 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
                         await original_send(payload)
                         (raw,) = read_batch(payload)
                         if not fault or raw.packet_id != 144 or p.decode(raw).client_tick != terminal_tick:
+                            return
+                        if fault == "authority":
+                            bot._owned_navigation.player_state.flight_authorization_revision += 1
                             return
                         if fault == "reader":
                             reader = packets._reader_task
@@ -552,8 +717,11 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
                     if fault:
                         self.assertEqual(tape, baseline)
                         self.assertIsNone(bot._owned_navigation._retained)
+                        self.assertIsNone(result.modeled_arrival)
                     else:
                         baseline = tape
+                        self.assertEqual(result.modeled_arrival, NavigationModeledArrival(
+                            (auth[-1].pos.x, 71. if rise else 70., auth[-1].pos.z), terminal_tick))
 
     async def test_same_section_detour_watches_its_fringe_only_when_used(self):
         p = Protocol(2225)
@@ -616,6 +784,56 @@ class OwnedSubmissionTest(IsolatedAsyncioTestCase):
         self.assertEqual(traces["late"],traces["near"][:4])
         self.assertTrue(all(requests==terrain_requests["near"] for requests in terrain_requests.values()))
         self.assertEqual(len(terrain_requests["near"]),1)
+
+    async def test_near_goal_can_use_a_second_proved_route_within_the_same_frame_budget(self):
+        goal = NearXZGoal((9, 12), .65)
+        traces = {}
+        for budget, expected, count, first_heading in (
+            (59, "effect_unobserved", 59, 0.),
+            (58, "effect_unobserved", 58, -90.),
+            (57, "input_budget", 0, None),
+        ):
+            with self.subTest(budget=budget):
+                requests = traces[budget] = []
+                bot, auth, _ = await self._connected_bot(requests=requests)
+                with patch("endpilot._navigation_action.TICK_PERIOD_NS", 0):
+                    result = await bot.navigate(goal, ticks=budget, timeout=1.)
+                self.assertEqual((result.status,result.reason,result.stand_position),("unknown",expected,None))
+                self.assertEqual(len(auth),count)
+                self.assertEqual(result.submission,NavigationSubmission(4,"complete") if count
+                                 else NavigationSubmission(0,"not_started"))
+                if count:
+                    self.assertEqual(auth[4].rot.x,0.)
+                    self.assertEqual(auth[4].rot.y,first_heading)
+                    self.assertAlmostEqual(auth[-1].pos.x,9.5,delta=.12)
+                    self.assertAlmostEqual(auth[-1].pos.z,12.5,delta=.12)
+        self.assertEqual(len(traces[59]),1)
+        self.assertEqual(traces[59],traces[58])
+        self.assertEqual(traces[59],traces[57])
+
+    async def test_near_projects_only_the_same_signed_reply_and_watches_the_chosen_detour(self):
+        goal = NearXZGoal((1, 11), .3)
+        requests = []
+        for mode,reason,disposition in (
+            ("blocked", "effect_unobserved", "complete"),
+            ("late", "terrain_cell_changed", "aborted"),
+        ):
+            with self.subTest(mode=mode):
+                trace=[]
+                bot,auth,_=await self._connected_bot(detour=mode,requests=trace)
+                with patch("endpilot._navigation_action.TICK_PERIOD_NS",0):
+                    result=await bot.navigate(goal,ticks=80,timeout=1.)
+                self.assertEqual((result.status,result.reason,result.stand_position),("unknown",reason,None))
+                self.assertEqual(result.submission,NavigationSubmission(4,disposition))
+                requests.append(trace)
+                if mode=="blocked":
+                    self.assertTrue(any(packet.pos.x>2 for packet in auth))
+                    self.assertAlmostEqual(auth[-1].pos.x,1.5,delta=.12)
+                    self.assertAlmostEqual(auth[-1].pos.z,11.5,delta=.12)
+                else:
+                    self.assertEqual(len(auth),4)
+        self.assertEqual(len(requests[0]),1)
+        self.assertEqual(requests[0],requests[1])
 
     async def test_near_height_can_stop_off_center_when_the_center_is_blocked(self):
         p = Protocol(2225)

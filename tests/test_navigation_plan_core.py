@@ -5,17 +5,250 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from endpilot._navigation_action import _compile_owned_point, _near_height_scope, _route_window
-from endpilot._navigation_motion import DryFrame, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
+from endpilot._navigation_motion import (
+    DryFrame, NoDryMotion, _FlatClearance, _compile_flat_clearance, _forward_reentry_spans, compile_dry_motion,
+    compile_dry_resume, forward_tail, opening_reverse,
+)
 from endpilot._navigation_plan import (
     DryRoute, NoDryRoute, PointSupport, _dry_route_candidates, _Search, plan_dry_region, plan_dry_route, point_support,
 )
-from endpilot._navigation_terrain import TerrainFit, drop_phases, fit, rise_envelope, standing_box
+from endpilot._navigation_terrain import TerrainFit, drop_phases, dry_drop_contact, fit, rise_envelope, signed_section, standing_box
+from endpilot._navigation_window import (
+    _rolling_frontier_exit, _rolling_goalward_faces, _rolling_lower_goal_scope,
+    _rolling_side_faces, _rolling_side_query, _select_rolling_face,
+)
 from endpilot.navigation import FootGoal, NearXZGoal, XZGoal
 
 _AIR=3690217760
 
 
 class NavigationPlanCore(TestCase):
+    def test_rolling_lower_goal_scope_requires_known_air_in_only_one_column(self):
+        start,goal = (1,104,64),XZGoal((-6,75))
+        key = (-1,6,4)
+        watched = frozenset((key,))
+        upper = {(x,y,z):(_AIR,None) for x in range(-7,-4) for y in range(96,112)
+                 for z in range(74,77)}
+        query,owners = _rolling_lower_goal_scope(upper,start,goal,watched)
+        self.assertEqual((query.keys,query.center,query.offsets,len(query.owners)),
+                         (((-1,5,4),),(-1,5,4),((0,0,0),),144))
+        self.assertEqual(owners,upper.keys())
+        self.assertIsNone(_rolling_lower_goal_scope(upper,start,goal,watched|{(-1,5,4)}))
+        changed=(-6,96,75)
+        for row in (None,(3727763636,None),(_AIR,3727763636)):
+            self.assertIsNone(_rolling_lower_goal_scope(upper|{changed:row},start,goal,watched))
+
+    def test_numeric_forward_reentry_carries_across_definite_programs(self):
+        def inputs(values):
+            return tuple(DryFrame((0.,yaw),(0.,85.62,0.),(0.,0.,0.),effort) for yaw,effort in values)
+        left=inputs(((0.,1.),(0.,.5),(0.,0.)))
+        right=inputs(((90.,1.),)*4+((90.,.5),(90.,0.),(0.,1.)))
+        self.assertEqual(_forward_reentry_spans(right,()),frozenset({0}))
+        self.assertEqual(_forward_reentry_spans(right,forward_tail((),left)),frozenset({0}))
+        self.assertEqual(_forward_reentry_spans(right[:3],forward_tail((),left)),frozenset({0}))
+        coast=inputs(((90.,.5),)*8)
+        self.assertFalse(_forward_reentry_spans(right[-1:],forward_tail((),left+coast)))
+
+    def test_flat_resume_recompiles_a_short_press_without_extra_wait(self):
+        cells=tuple((0,84,z) for z in range(2)) + ((1,84,1),)
+        cells+=tuple((1,84,z) for z in range(2,8))
+        terminal=DryFrame((0.,0.),(.46,85.62,.52),(0.,0.,0.),0.)
+        nominal=compile_dry_resume(DryRoute(cells),terminal,max_frames=160)
+        changed=compile_dry_resume(DryRoute(cells),terminal,max_frames=160,forward_history=())
+        self.assertTrue(_forward_reentry_spans(nominal,()))
+        self.assertFalse(_forward_reentry_spans(changed,()))
+        self.assertNotEqual(nominal,changed)
+        self.assertTrue(any(f.effort != g.effort for f,g in zip(nominal,changed)))
+        self.assertTrue(all(not f.jump_edge and f.position[1]==85.62 for f in changed))
+        self.assertEqual(changed[-1].delta,(0.,0.,0.))
+
+    def test_rolling_signed_flank_predecessor_follows_preferred_faces(self):
+        watched = frozenset(((0,4,0), (0,4,1), (-1,4,0)))
+        goal = XZGoal((-6,43))
+        start = (1,70,14)
+        faces = _rolling_goalward_faces(start,goal,watched)
+        self.assertEqual((faces[0][0],faces[0][3].keys),(2,((0,4,2),)))
+        self.assertIn((2,1,1,((-1,4,1),)),
+                      tuple((axis,step,group,query.keys) for axis,step,group,query in faces[1:]))
+        for axis,step,_,query in faces:
+            self.assertTrue(watched.isdisjoint(query.keys))
+            self.assertEqual(step,1 if axis==2 else -1)
+            for key in query.keys:
+                self.assertIn((*key[:axis],key[axis]-step,*key[axis+1:]),watched)
+        complete = watched | {(-1,4,1), (-1,4,2)}
+        self.assertIsNone(_rolling_goalward_faces(start,goal,complete))
+
+    def test_rolling_flank_halo_fallback_requires_net_progress_and_proved_roles(self):
+        start,goal = (42,72,126),XZGoal((43,144))
+        watched = frozenset(((1,4,7),(1,4,8),(2,4,7),(2,4,8)))
+        extent = standing_box((40,72,124),(46,72,132))
+        rows = {pos:(3727763636 if pos[1]==71 else _AIR,None) for pos in extent.owners}
+        ordinary = _rolling_goalward_faces(start,goal,watched)
+        side = _rolling_side_faces(start,goal,watched)
+        self.assertEqual(tuple(q.keys for _,_,_,q in side),(((3,4,8),),))
+        neutral = DryFrame((0.,0.),(42.5,73.62,126.5),(0.,0.,0.),0.)
+
+        def select(published, *, admit=lambda *_:True):
+            return _select_rolling_face(
+                rows,start,goal,(32,112,47,143),watched,ordinary,side_faces=side,
+                reverse=opening_reverse(neutral.look),descent_floor=71,can_request=published,
+                compile_leg=lambda route:compile_dry_resume(route,neutral,max_frames=160),
+                expired=lambda:False,side_admissible=admit,
+            )
+
+        with self.assertRaises(NoDryRoute):
+            select(lambda q:q.keys!=((3,4,8),))
+        with self.assertRaises(NoDryRoute):
+            select(lambda _:True,admit=lambda *_:False)
+        route,frames,(out,query),selected = select(lambda _:True)
+        dest=route.cells[-1]
+        distance=lambda p:abs(p[0]-43)+abs(p[2]-144)
+        self.assertLess(distance(dest),distance(out))
+        self.assertLess(distance(out),distance(start))
+        self.assertEqual((query.center,query.offsets),((3,4,8),((0,0,0),)))
+        self.assertEqual(frames[-1].delta,(0.,0.,0.))
+        self.assertEqual(frames[-1].effort,0.)
+        proof=standing_box(dest,out)
+        self.assertTrue(proof.body|proof.support <= selected)
+        self.assertTrue(proof.owners-query.owners <= selected)
+
+        extended = standing_box((42,72,126),(46,72,142))
+        rows.update({pos:(3727763636 if pos[1]==71 else _AIR,None)
+                     for pos in extended.owners})
+        _,_,(_,preferred),side_cut = select(lambda _:True)
+        self.assertEqual(preferred.keys,((2,4,9),))
+        self.assertIsNone(side_cut)
+
+        exposed=(47,72,130)
+        beyond,unsafe=_rolling_side_query(exposed,0,1,(3,4,8))
+        roles=standing_box(exposed,beyond)
+        known={pos:(3727763636 if pos in roles.support else _AIR,None)
+               for pos in roles.owners-unsafe.owners}
+        self.assertTrue(_rolling_frontier_exit(known,exposed,0,1,unsafe))
+        self.assertFalse(_rolling_frontier_exit(known,exposed,0,1,unsafe,exterior_only=True))
+
+    def test_rolling_flank_skips_unrelated_regressive_projection(self):
+        from endpilot._navigation_plan import _signed_frontier_choices
+
+        cold = (3,4,8)
+        stance = (46,72,130)
+        extent = standing_box((44,72,128),(47,72,132))
+        fetched = set()
+
+        class TrackedRows(dict):
+            def get(self,pos,default=None):
+                fetched.add(pos)
+                return super().get(pos,default)
+
+        rows = TrackedRows({pos:(3727763636 if pos[1]==71 else _AIR,None)
+                            for pos in extent.owners if signed_section(pos)!=cold})
+
+        def traverse(_search,_start,_ends,*,accept_frontier,**_):
+            if accept_frontier(stance):
+                yield DryRoute(((45,72,130),stance))
+
+        with patch.object(_Search,"traverse",traverse):
+            found=list(_signed_frontier_choices(
+                rows,(42,72,126),(43,144),(32,112,47,143),(frozenset((cold,)),),
+                excluded_heading=None,exterior_detours=frozenset((0,)),
+            ))
+        self.assertEqual(len(found),1)
+        self.assertEqual(found[0][1],(0,))
+        self.assertTrue(any(signed_section(p)==cold for p in fetched))
+        self.assertFalse(any(p[2]==128 for p in fetched))  # unrelated away-from-goal edge
+
+    def test_rejected_frontier_can_be_crossed_to_reach_a_later_candidate(self):
+        cells = tuple((x,70,3) for x in range(3,7))
+        rows = {pos:(_AIR,None) for pos in standing_box(cells[0],cells[-1]).owners}
+        rows.update({(x,69,z):(3727763636,None) for x,_,z in cells})
+        search = _Search(rows,(3,3,6,3),16)
+        routes = search.traverse(
+            cells[0],frozenset((cells[-1],)),excluded_heading=None,vertical=False,
+            accept_frontier=lambda cell: cell in (cells[1],cells[3]),expand_frontiers=True,
+        )
+        self.assertEqual(next(routes).cells,cells[:2])
+        self.assertEqual(next(routes).cells,cells)
+
+    def test_flat_clearance_checks_a_lateral_pulse_through_its_entire_sweep(self):
+        cells=((0,70,0),(1,70,0),(2,70,0),(3,70,0),(4,70,0),(4,70,1))
+        route=DryRoute(cells)
+        ready,look=(.5,71.62001037597656,.5),(0.,0.)
+        owners=standing_box(cells[0],cells[-1]).owners
+        floors=frozenset((x,y-1,z) for x,y,z in cells)
+
+        def proof(leaf=None, missing_floor=False, missing_upper=False):
+            rows={p:() for p in owners}
+            for x,y,z in floors:
+                rows[x,y,z]=((x,y,z,x+1,y+1,z+1),)
+            if leaf is not None:
+                x1,z1=leaf
+                for y in (70,71):
+                    rows[2,y,0]=((2.,y,0.,x1,y+1,z1),)
+            if missing_upper:
+                del rows[2,71,0]
+            return _FlatClearance(floors-{(3,69,0)} if missing_floor else floors,tuple(rows.items()))
+
+        def compile(proof, limit=36):
+            return _compile_flat_clearance(route,ready,look,proof,max_frames=limit)
+
+        ordinary=compile_dry_motion(route,ready,look,max_frames=36)
+        self.assertEqual(compile(proof()),ordinary)
+        narrow=proof((3.,.1825))
+        shifted=compile(narrow)
+        self.assertEqual((len(shifted),shifted[:4]),(36,ordinary[:4]))
+        self.assertEqual((shifted[4].look,shifted[4].effort),(look,.5))
+        self.assertAlmostEqual(shifted[11].position[2],.603409,places=6)
+        self.assertGreater(shifted[25].delta[0],0.)
+        self.assertEqual(shifted[-1].delta,(0.,0.,0.))
+        self.assertLess(hypot(shifted[-1].position[0]-4.5,shifted[-1].position[2]-1.5),.04)
+        # .223408688 would pass at the packed center alone, but not
+        # at the ideal center before float32 rounding.
+        for case,reject in (("across",proof((2.1825,1.))),("too narrow",proof((3.,.225))),
+                            ("ideal sweep",proof((3.,.223408688))),
+                            ("missing support",proof((3.,.1825),missing_floor=True)),
+                            ("unknown upper owner",proof((3.,.1825),missing_upper=True))):
+            with self.subTest(case=case),self.assertRaises(NoDryMotion):
+                compile(reject)
+        with self.assertRaises(NoDryMotion):
+            compile(narrow,35)
+
+    def test_stock_clearance_places_next_span_waypoint_during_turn(self):
+        from endpilot._navigation_clearance import compile_signed_clearance
+
+        start, target = (0,70,0), (4,5)
+        end = (target[0],70,target[1])
+        bounds = (0,0,4,5)
+        opening = SimpleNamespace(ready=(.5,71.62001037597656,.5),look=(0.,0.))
+        reverse = opening_reverse(opening.look)
+        rows = {pos:(_AIR,None) for pos in standing_box(start,end).owners}
+        rows.update({(x,69,0):(3727763636,None) for x in range(5)})
+        rows.update({(4,69,z):(3727763636,None) for z in range(1,6)})
+
+        def compile(lower, upper, secondary=None):
+            current = rows | {(4,70,3):(lower,secondary),(4,71,3):(upper,None)}
+            result = compile_signed_clearance(current,{},current,start,target,bounds,opening,reverse,160)
+            return result[0] if result else None
+
+        # These real p2225 spruce trapdoor states have opposite X-side
+        # panels, then a Z-side panel across the second span.
+        west = compile(3903516320,3903516320)
+        east = compile(1715472515,1715472515)
+        self.assertEqual((len(west),len(east)),(55,56))
+        for tape in (west,east):
+            self.assertEqual((tape[4].look,tape[4].effort),((0.,-90.),1.))
+            turn = next(i for i,frame in enumerate(tape) if frame.look==(0.,0.) and frame.effort)
+            self.assertGreater(turn,4)
+            self.assertEqual({frame.look[1] for frame in tape[4:] if frame.effort},{-90.,0.})
+            self.assertEqual(tape[-1].delta,(0.,0.,0.))
+        self.assertLess(west[-1].position[0]-4.,.62)
+        self.assertGreater(west[-1].position[0]-4.,.5625)
+        self.assertGreater(east[-1].position[0]-4.,.38)
+        self.assertLess(east[-1].position[0]-4.,.4375)
+        self.assertIsNone(compile(1030746814,1030746814))
+        self.assertIsNone(compile(3903516320,3903516320,1))
+        rows[(4,69,4)]=(_AIR,None)
+        self.assertIsNone(compile(3903516320,3903516320))
+
     def test_near_height_keeps_the_original_signed_section_scope(self):
         goal = NearXZGoal((5,9),1.25)
         for feet in (65,70):
@@ -297,6 +530,17 @@ class NavigationPlanCore(TestCase):
         self.assertAlmostEqual(frames[-1].position[1],71.62,places=4)
         self.assertLessEqual(abs(frames[-1].position[2]-6.5),.12)
         self.assertEqual((frames[-1].effort,frames[-1].delta),(0.,(0.,0.,0.)))
+        contact=dry_drop_contact(short,rows)
+        self.assertIsNotNone(contact)
+        self.assertEqual(contact.clip_y((.5,4.5),70.1,-.3),(70,True))
+        resolved=DryRoute(cells,proved_drop_runout=2,_drop_contact=(cells[3],contact))
+        clipped=compile_dry_motion(resolved,ready,(0.,0.),max_frames=76)
+        self.assertEqual(clipped,frames)
+        self.assertEqual([c.signed_y_shortened for f in clipped
+                          if (c:=f._drop_cursor) is not None and c.signed_y_shortened is not None],
+                         [False,False,False,False,True])
+        del rows[(0,69,4)]
+        self.assertIsNone(dry_drop_contact(short,rows))
         with self.assertRaisesRegex(NoDryMotion,"drop runout is unproved"):
             compile_dry_motion(DryRoute(cells),ready,(0.,0.),max_frames=76)
 
@@ -361,11 +605,67 @@ class NavigationPlanCore(TestCase):
         self.assertEqual((len(result),result[16].look,len(route.spans)),(27,(0.,90.),2))
         self.assertEqual((result[-1].delta,result[-1].effort),((0.,0.,0.),0.))
         self.assertTrue(all(f.position[1]==terminal.position[1] and not f.jump_edge for f in result))
-        for cells in (spine+((16,101,46),), spine+((16,102,46),(16,102,45)),
-                      spine+((17,102,47),)):
+        for cells in (spine+((16,101,46),), spine+((17,102,47),)):
             with self.subTest(cells=cells),self.assertRaises(NoDryMotion):
                 compile_dry_resume(DryRoute(cells),terminal,max_frames=40)
 
+
+    def test_resume_composes_multiple_right_angles_on_one_input_tape(self):
+        cells = tuple((x,72,0) for x in range(9)) + tuple((8,72,z) for z in range(1,6))
+        cells += tuple((x,72,5) for x in range(9,13)) + ((12,72,6),)
+        terminal = DryFrame((0.,-90.),(.4972686767578125,73.62,.455963134765625),(0.,0.,0.),0.)
+        route = DryRoute(cells)
+        frames = compile_dry_resume(route,terminal,max_frames=95)
+        turns = tuple(f.look[1] for i,f in enumerate(frames)
+                      if not i or frames[i-1].look!=f.look)
+        self.assertEqual(turns,(-90.,0.,-90.,0.))
+        self.assertEqual((len(frames),frames[0].effort,frames[-1].effort,frames[-1].delta),
+                         (95,1.,0.,(0.,0.,0.)))
+        self.assertTrue(all(f.position[1]==terminal.position[1] and not f.jump_edge for f in frames))
+        with self.assertRaisesRegex(NoDryMotion,"input_budget"):
+            compile_dry_resume(route,terminal,max_frames=94)
+
+    def test_resume_reuses_one_drop_after_a_level_approach(self):
+        cells=((0,85,0),(1,85,0),(1,84,1),(1,84,2))
+        route=DryRoute(cells,proved_drop_runout=2)
+        terminal=DryFrame((0.,0.),(.5,86.62,.5),(0.,0.,0.),0.)
+        frames=compile_dry_resume(route,terminal,max_frames=26)
+        self.assertEqual(len(frames),26)
+        self.assertEqual((frames[0].effort,frames[0].look,frames[0].position[1]),(1.,(0.,-90.),86.62))
+        self.assertTrue(all(not frame.jump_edge for frame in frames))
+        self.assertTrue(all(f.position[2]>.30+1+.04 for f in frames if f.position[1]<86.62))
+        self.assertIsNone(frames[0]._drop_cursor)
+        drops=[(f,f._drop_cursor) for f in frames if f._drop_cursor is not None]
+        stages=[c.stage.value for _,c in drops]
+        self.assertEqual([v for v in stages if v in ("departing","lower_clamp")],
+                         ["departing","lower_clamp"])
+        self.assertIn("falling",stages)
+        self.assertEqual(stages[-1],"runout")
+        self.assertTrue(any(c.horizontal.center(c.origin)!=f.position[::2] for f,c in drops))
+        self.assertTrue(all((c.horizontal.carry[0],c.vertical_carry,c.horizontal.carry[1])==f.delta
+                            for f,c in drops))
+        self.assertEqual((frames[-1].position[1],frames[-1].delta),(85.62,(0.,0.,0.)))
+        with self.assertRaisesRegex(NoDryMotion,"input_budget"):
+            compile_dry_resume(route,terminal,max_frames=25)
+        with self.assertRaisesRegex(NoDryMotion,"straight continuation"):
+            compile_dry_resume(DryRoute(cells[:3],proved_drop_runout=2),terminal,max_frames=40)
+        # Normal turns on both sides of the same signed drop and straight runout.
+        composed=cells+((2,84,2),(3,84,2),(3,84,3))
+        routed=DryRoute(composed,proved_drop_runout=2)
+        following=compile_dry_resume(routed,terminal,max_frames=48)
+        self.assertEqual(following[:len(frames)],frames)
+        self.assertEqual((len(following),following[-1].effort,following[-1].delta),
+                         (48,0.,(0.,0.,0.)))
+        self.assertTrue(all(not f.jump_edge and f.position[1]==85.62 for f in following[len(frames):]))
+        with self.assertRaisesRegex(NoDryMotion,"input_budget"):
+            compile_dry_resume(routed,terminal,max_frames=47)
+        with self.assertRaisesRegex(NoDryMotion,"drop runout is unproved"):
+            compile_dry_resume(DryRoute(composed),terminal,max_frames=80)
+        with self.assertRaisesRegex(NoDryMotion,"turn needs a right angle"):
+            compile_dry_resume(DryRoute(cells+(cells[-2],),proved_drop_runout=2),terminal,max_frames=80)
+        with self.assertRaisesRegex(NoDryMotion,"one proved unit drop"):
+            higher=(1,86,1),(1,86,2)
+            compile_dry_resume(DryRoute((*cells[:2],*higher)),terminal,max_frames=40)
 
     def test_one_near_search_can_stop_inside_a_disk_with_a_blocked_center(self):
         opening=SimpleNamespace(ready=(.5,84.62001037597656,.5))

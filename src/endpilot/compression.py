@@ -174,23 +174,57 @@ class _NavigationWire:
         self.terrain_current = None
         self.in_flight = self.retired = False
         self._parked = self._resumed = self._cold_registered = False
+        self._opening_tail = None  # None: ordinary; True: undecided; False: resolved/terminal.
+        self._unused_opening_tail = self._frontier_request = None
+        self._rolling_boundary = self._rolling_supplemented = None
         self._entered_auth = self._definite_auth = None
         self.definite_auth_tick = 0
         self.next_tick = 1
 
-    def begin(self, requests: tuple[RawPacket, ...], request_current: Callable[[], bool]):
+    def begin(self, requests: tuple[RawPacket, ...], request_current: Callable[[], bool], *,
+              optional_opening_tail: bool = False, rolling_frontier: bool = False):
         reader, task = self.packets._reader_task, asyncio.current_task()
         if (self.retired or self.reader is not None or task is None or reader is None
                 or reader is task or reader.done() or reader.cancelling()):
             raise _NavigationWireError("wire_owner_unavailable", "owned navigation requires an unused original reader and writer")
         header = self.packets.protocol.binding.SubChunkRequestPacket.ID
         if (type(requests) is not tuple or not 1 <= len(requests) <= 2
+                or optional_opening_tail and len(requests) != 2
+                or rolling_frontier and (optional_opening_tail or len(requests) != 1)
                 or any(type(raw) is not RawPacket or raw.header != header or type(raw.body) is not bytes
                        for raw in requests)
                 or len({raw.body for raw in requests}) != len(requests)):
             raise ValueError("invalid exact navigation terrain requests")
         self.reader, self.task = reader, task
         self._requests, self._request_current = requests, request_current
+        if rolling_frontier:
+            self._rolling_boundary = 1
+        if optional_opening_tail:
+            self._opening_tail = True
+
+    @property
+    def active_requests(self):
+        return self._requests[:1] if self._opening_tail else self._requests
+
+    def resolve_opening_tail(self, exact: RawPacket, *, use: bool):
+        """Choose the pre-bound second read before any opening input."""
+        self._require_owner()
+        if (self._opening_tail is not True or len(self._requests) != 2 or exact != self._requests[1]
+                or self.read_count != 1 or self.next_tick != 1 or self.request_cut is not None
+                or self.packets._original_play.receipt is not None or self._parked or self._resumed):
+            raise _NavigationWireError("wire_request_invalid", "not the unentered original opening tail")
+        if (self._request_current() is not True
+                or self.terrain_current is None or self.terrain_current() is not True):
+            self.retire()
+            raise _NavigationWireError("wire_scope_unavailable", "the original terrain authority is unavailable")
+        self._require_owner()
+        if self._unapplied():
+            self.retire()
+            raise _NavigationWireError("play_dispatch_pending", "a PLAY packet is not yet applied")
+        if not use:
+            self._unused_opening_tail = exact
+            self._requests = self._requests[:1]
+        self._opening_tail = False
 
     def _require_owner(self):
         if (self.retired or self.in_flight or self.task is None
@@ -230,7 +264,7 @@ class _NavigationWire:
             raise _NavigationWireError("wire_packet_unowned", "navigation does not own a foreign sub-client lane")
         index = self.read_count
         if request:
-            if self.request_cut is not None or index >= len(self._requests) or raw != self._requests[index]:
+            if self.request_cut is not None or index >= len(self.active_requests) or raw != self._requests[index]:
                 raise _NavigationWireError("wire_request_invalid", "not the next registered terrain request")
         elif index != len(self._requests):
             raise _NavigationWireError("wire_terrain_incomplete", "original terrain authority is incomplete")
@@ -260,20 +294,54 @@ class _NavigationWire:
     def _unapplied(self) -> bool:
         return bool(self.packets._pending or self.packets._replayed or self.packets._original_play.dispatching)
 
-    def park(self, terminal: RawPacket) -> bool:
-        """Release a task after a definite neutral submission; not a rest report."""
-        self._require_owner()
-        if (self._resumed or self._definite_auth != terminal or self._request_current() is not True
-                or self.terrain_current is None or self.terrain_current() is not True):
+    def _neutral_boundary(self, terminal: RawPacket) -> bool:
+        if self._definite_auth != terminal:
             return False
         q = self.packets.protocol.decode(terminal)
-        if (q.client_tick != self.next_tick-1 or q.input_data or any(
-                v.x or v.y for v in (q.move, q.analog_move_vector, q.raw_move_vector))
-                or any((q.pos_delta.x, q.pos_delta.y, q.pos_delta.z))):
+        return (q.client_tick == self.next_tick-1 and not q.input_data
+                and not any(v.x or v.y for v in (q.move,q.analog_move_vector,q.raw_move_vector))
+                and not any((q.pos_delta.x,q.pos_delta.y,q.pos_delta.z)))
+
+    def register_rolling_cold(self, request: RawPacket, terminal: RawPacket, *, supplemental=False):
+        """Bind one new read, optionally completing the current neutral's terrain cut."""
+        self._require_owner()
+        boundary = self._rolling_boundary
+        allowed = boundary is not None and (
+            boundary==self.next_tick and self._rolling_supplemented!=boundary
+            if supplemental else boundary<self.next_tick
+        )
+        if (not allowed
+                or self.request_cut is not None or self.read_count!=len(self._requests)
+                or type(request) is not RawPacket
+                or request.header!=self.packets.protocol.binding.SubChunkRequestPacket.ID
+                or type(request.body) is not bytes or request in self._requests
+                or not self._neutral_boundary(terminal)):
+            raise _NavigationWireError("wire_request_invalid", "not a new owned neutral frontier")
+        if self._request_current() is not True or self.terrain_current() is not True:
+            raise _NavigationWireError("wire_scope_unavailable", "the original terrain authority is unavailable")
+        if self._unapplied():
+            raise _NavigationWireError("play_dispatch_pending", "a PLAY packet is not yet applied")
+        self._rolling_boundary = self.next_tick
+        if supplemental:
+            self._rolling_supplemented = self.next_tick
+        self._requests += (request,)
+
+    def park(self, terminal: RawPacket, *, frontier: RawPacket | None = None) -> bool:
+        """Release a task after a definite neutral submission; not a rest report."""
+        self._require_owner()
+        if frontier is None:
+            if self._opening_tail is not None:
+                return False
+        elif self._opening_tail is not False or frontier != self._unused_opening_tail:
+            return False
+        if (self._resumed or self._rolling_boundary is not None or not self._neutral_boundary(terminal)
+                or self._request_current() is not True
+                or self.terrain_current is None or self.terrain_current() is not True):
             return False
         self._require_owner()
         if self._unapplied():
             return False
+        self._frontier_request = frontier
         self.task, self._parked = None, True
         return True
 
@@ -298,7 +366,8 @@ class _NavigationWire:
                 or self.request_cut is not None or self.read_count != len(self._requests)
                 or type(request) is not RawPacket
                 or request.header != self.packets.protocol.binding.SubChunkRequestPacket.ID
-                or type(request.body) is not bytes or request in self._requests):
+                or type(request.body) is not bytes or request in self._requests
+                or self._frontier_request is not None and request != self._frontier_request):
             raise _NavigationWireError("wire_request_invalid", "not an unused resumed terrain request")
         if self._request_current() is not True or self.terrain_current() is not True:
             raise _NavigationWireError("wire_scope_unavailable", "not an unused resumed terrain request")

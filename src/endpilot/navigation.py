@@ -584,10 +584,24 @@ class NavigationSubmission:
 
 
 @dataclass(frozen=True, slots=True)
+class NavigationModeledArrival:
+    """Historical terminal estimate after a definite neutral input submission.
+
+    Only the requested goal's axes were checked. This is not an observed
+    server position, a rest report, or permission for another action.
+    """
+
+    feet_position: tuple[float, float, float]
+    final_input_tick: int
+
+
+@dataclass(frozen=True, slots=True)
 class NavigationResult:
     """An execution outcome, submitted moving frames and final block faces.
 
     A rejected terrain edit carries the known denial in reason.
+    The owned navigator can report modeled_arrival while the actual effect
+    remains unknown. It never uses this estimate as stand_position.
     """
 
     status: Literal["reached", "unknown", "unreachable", "range_limited", "budget", "stopped", "rejected"]
@@ -597,6 +611,7 @@ class NavigationResult:
     matches: tuple[BlockFaceMatch, ...] = ()
     reason: str | None = None
     submission: NavigationSubmission | None = None
+    modeled_arrival: NavigationModeledArrival | None = None
 
 
 @dataclass(frozen=True, slots=True)

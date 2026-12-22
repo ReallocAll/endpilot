@@ -37,7 +37,8 @@ class _ProjectedOwners(dict):
 
 
 class TerrainCut:
-    def __init__(self, source, queries, wire, sand_start, detour_owners, project_detour=False):
+    def __init__(self, source, queries, wire, sand_start, detour_owners, project_detour=False,
+                 *, collect_clearance=False, rolling_projection=False):
         self._source = source
         self.queries = queries
         self.keys = frozenset(key for query in queries for key in query.keys)
@@ -46,9 +47,14 @@ class TerrainCut:
         # original narrow action. The chosen detour promotes its cut.
         self._detour_owners = set(detour_owners)
         self._wire = wire
+        self._park_fringe = None
         self._project = project_detour
         self._projector = None
+        self._rolling_projectors = {} if rolling_projection else None
         self._projection_dirty = set()
+        self.clearance_actor_rows = {} if collect_clearance else None
+        self._actor_dirty = set()
+        self._actor_watch = frozenset()
         self._sand_start = sand_start
         # Observe prospective dependencies from request entry; edits here
         # only poison that proof, not the normal owner cut.
@@ -71,15 +77,35 @@ class TerrainCut:
         self.ready.clear()
         return rows
 
-    async def add_cold(self, query: SectionQuery, opening: OriginalOpening):
-        if (not self.current() or not self.keys.isdisjoint(query.keys)
+    async def add_cold(self, query: SectionQuery, opening: OriginalOpening, *, opening_tail=False,
+                       deadline=None, rolling_terminal=None, lower_support=False):
+        if lower_support:
+            if rolling_terminal is None or self._rolling_projectors is None or not query.center_at_key:
+                raise ValueError("unsupported_lower_support_scope")
+            (x,y,z), = query.keys
+            if (x,y+1,z) not in self._rolling_projectors:
+                raise ValueError("unsupported_lower_support_scope")
+        if (opening_tail and rolling_terminal is not None
+                or not self.current() or not self.keys.isdisjoint(query.keys)
                 or any(query.center == prior.center for prior in self.queries)
                 or len(self.owners) + len(query.owners) > 4096):
             raise ValueError("unsupported_resume_scope")
-        await self._source.wait_announced((query,), opening, retained=self)
+        if rolling_terminal is None:
+            await self._source.wait_announced((query,), opening, retained=self)
+        elif not self._source._can_request(query):
+            raise ValueError("frontier_terrain_unavailable")
         p = self._source._packets.protocol
         request = query.packet(p)
-        self._wire.register_cold(p.encode(request))
+        encoded = p.encode(request)
+        if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+            raise TimeoutError
+        if opening_tail:
+            self._wire.resolve_opening_tail(encoded, use=True)
+            self._detour_owners.clear()
+        elif rolling_terminal is not None:
+            self._wire.register_rolling_cold(encoded, rolling_terminal, supplemental=lower_support)
+        else:
+            self._wire.register_cold(encoded)
         self.queries += (query,)
         self.keys |= frozenset(query.keys)
         self.owners |= query.owners
@@ -90,6 +116,9 @@ class TerrainCut:
     def _changed_owner(self, pos):
         if pos in self.owners:
             self._invalidate("terrain_cell_changed")
+        elif self._park_fringe and pos in self._park_fringe:
+            # Safe for the active sweep, but the broader rows can no longer park.
+            self._park_fringe = frozenset()
         elif pos in self._sand_shadow:
             self._sand_dirty.add(pos)
         else:
@@ -102,8 +131,45 @@ class TerrainCut:
             else:
                 self._projection_dirty.add(pos)
 
-    def retain_projector(self, lookup):
-        self._projector=lookup
+    def _changed_actor(self, pos):
+        if self._actor_watch:
+            if pos is None or pos in self._actor_watch:
+                self._invalidate("terrain_cell_changed")
+        elif pos is None:
+            self.clearance_actor_rows=None
+        elif signed_section(pos) in self.keys:
+            if len(self._actor_dirty)==4096 and pos not in self._actor_dirty:
+                self.clearance_actor_rows=None
+            else:
+                self._actor_dirty.add(pos)
+
+    def watch_clearance(self, rows, selected):
+        # Actor observations are prospective until an exact tape relies
+        # on them. Ordinary paths have no actor-based ownership changes.
+        if self.clearance_actor_rows is None or selected & self._actor_dirty:
+            self._invalidate("terrain_cell_changed")
+            return False
+        self.promote_projection(rows,selected=selected)
+        self._actor_watch=selected
+        return True
+
+    def retain_projector(self, lookup, keys):
+        if self._rolling_projectors is None:
+            self._projector=lookup
+        else:
+            self._rolling_projectors.update(dict.fromkeys(keys,lookup))
+            self._projector=self._project_rolling
+
+    def _project_rolling(self, pos):
+        lookup=self._rolling_projectors.get(signed_section(pos))
+        return None if lookup is None else lookup(pos)
+
+    def projected_frontier(self, rows):
+        if not self.current() or not self._rolling_projectors:
+            raise ValueError("projected_terrain_unavailable")
+        xs,ys,zs=zip(*self.keys,strict=True)
+        return (_ProjectedOwners(self,rows,min(ys)*16,max(ys)*16+15),
+                (min(xs)*16,min(zs)*16,max(xs)*16+15,max(zs)*16+15))
 
     def projected_detour(self, rows):
         if not self.current() or self._projector is None or self.sand_floors is not None:
@@ -122,10 +188,34 @@ class TerrainCut:
         self.owners |= extra
         return {pos:row for pos,row in rows.items() if pos in self.owners}
 
+    def watch_motion(self, owners, *, may_park=False):
+        # Narrow only with proof from the sole admitted reply.
+        wire = self._wire
+        if (self.current() and not wire.retired and wire.next_tick == 1 and not wire.in_flight
+                and wire.request_cut is None and wire.read_count == len(self.queries) == 1
+                and self.rows_and_proof is None and self._park_fringe is None
+                and owners and owners < self.owners):
+            if may_park:
+                self._park_fringe = self.owners - owners
+            self.owners = owners
+
+    def restore_park_watch(self) -> bool:
+        # Restore the broad snapshot in the same turn as wire.park; it
+        # cannot be recreated from old rows after any original fringe edit.
+        if not self.current() or self._park_fringe == frozenset():
+            return False
+        if self._park_fringe is not None:
+            self.owners |= self._park_fringe
+            self._park_fringe = None
+        return True
+
     def release_projection(self):
         self._project=False
         self._projector=None
+        if self._rolling_projectors is not None:
+            self._rolling_projectors.clear()
         self._projection_dirty.clear()
+        self._actor_dirty.clear()
 
     def detour_rows(self, rows):
         return {pos:row for pos,row in rows.items() if pos in self.owners or pos in self._detour_owners}
@@ -198,22 +288,26 @@ class LiveTerrain:
             await self._changed.wait()
 
     def begin(self, queries: tuple[SectionQuery, ...], opening: OriginalOpening, wire, *,
-              sand_start=None, detour_owners=frozenset(), project_detour=False) -> TerrainCut:
+              sand_start=None, detour_owners=frozenset(), project_detour=False,
+              collect_clearance=False, rolling_projection=False) -> TerrainCut:
         self._bind(opening)
         keys = [key for query in queries for key in query.keys]
         p = self._packets.protocol
         if (not 1 <= len(queries) <= 2 or len(keys) != len(set(keys))
                 or sum(len(query.owners) for query in queries) > 4096
-                or detour_owners and (len(queries)!=1 or sand_start is not None
-                                      or not detour_owners<queries[0].owners)
-                or project_detour and (len(queries)!=1 or detour_owners)
+                # Optional rows may belong to the first original reply only.
+                or detour_owners and (sand_start is not None or not detour_owners<queries[0].owners)
+                or project_detour and len(queries)!=1
+                or collect_clearance and (not project_detour or detour_owners)
+                or rolling_projection and (not project_detour or collect_clearance or detour_owners)
                 or self._closed or not all(self._can_request(query) for query in queries)
                 or self._pending is not None or wire.packets is not self._packets or wire.request_cut is not None
                 or wire.task is not asyncio.current_task() or wire.reader is not self._packets._reader_task
-                or tuple(p.encode(query.packet(p)) for query in queries) != wire._requests):
+                or tuple(p.encode(query.packet(p)) for query in queries) != wire.active_requests):
             raise ValueError("terrain_scope_unavailable")
         self._pending = TerrainCut(self, queries, wire, sand_start if len(queries)==1 else None,
-                                   detour_owners, project_detour)
+                                   detour_owners, project_detour,
+                                   collect_clearance=collect_clearance,rolling_projection=rolling_projection)
         return self._pending
 
     def _bind(self, opening: OriginalOpening):
@@ -253,20 +347,23 @@ class LiveTerrain:
                        else "navigation_pose_changed" if kind == b.ServerPlayerPostMovePositionPacket.ID
                        else "navigation_life_changed")
             return
+        cut = self._pending
+        actor_events = ((b.BlockActorDataPacket.ID, b.BlockEventPacket.ID)
+                        if (playing and cut is not None and not cut._wire.retired
+                            and cut.clearance_actor_rows is not None) else ())
         interest = (b.NetworkChunkPublisherUpdatePacket.ID, b.LevelChunkPacket.ID, b.DimensionDataPacket.ID)
         if playing:
             interest += (b.RespawnPacket.ID, b.SubChunkPacket.ID, b.UpdateBlockPacket.ID,
                          b.UpdateBlockSyncedPacket.ID, b.UpdateSubChunkBlocksPacket.ID,
                          b.MovePlayerPacket.ID, b.MoveActorAbsolutePacket.ID,
-                         b.MoveActorDeltaPacket.ID, b.SetActorMotionPacket.ID)
+                         b.MoveActorDeltaPacket.ID, b.SetActorMotionPacket.ID) + actor_events
         if kind not in interest:
             return
         # Before the request no block delta can overwrite its later snapshot.
-        cut = self._pending
         active = (cut is not None and cut.current()
                   and (cut._wire.request_cut is not None or cut._wire.read_count))
         if kind in (b.SubChunkPacket.ID, b.UpdateBlockPacket.ID, b.UpdateBlockSyncedPacket.ID,
-                    b.UpdateSubChunkBlocksPacket.ID) and not active:
+                    b.UpdateSubChunkBlocksPacket.ID) + actor_events and not active:
             return
         try:
             packet = p.decode(raw)
@@ -297,6 +394,8 @@ class LiveTerrain:
                     self._pose_changed(int(packet.runtime_id))
             elif kind == b.SubChunkPacket.ID:
                 self._observe_reply(cut, packet, raw)
+            elif kind in actor_events:
+                cut._changed_actor(_xyz(packet.pos))
             elif kind == b.UpdateSubChunkBlocksPacket.ID:
                 layers = (packet.blocks_changed.standards, packet.blocks_changed.extras)
                 for change in (change for layer in layers for change in layer):
@@ -306,7 +405,10 @@ class LiveTerrain:
             else:
                 cut._changed_owner(_xyz(packet.pos))
         except (DecodeError, TypeError, ValueError):
-            self.close("terrain_observation_invalid")
+            if kind in actor_events:
+                cut._changed_actor(None)
+            else:
+                self.close("terrain_observation_invalid")
 
     def _pose_changed(self, runtime: int):
         opening = self._opening
@@ -359,8 +461,11 @@ class LiveTerrain:
             return
         try:
             take_sand = index==0 and cut._sand_start is not None
+            actors = cut.clearance_actor_rows
             rows = query.decode(self._packets.protocol, raw, extend=cut._sand_extra if take_sand else None,
-                                retain_projector=cut.retain_projector if cut._project else None)
+                                retain_projector=(lambda lookup:cut.retain_projector(lookup,query.keys))
+                                if cut._project else None,
+                                retain_inline_actor=actors.__setitem__ if actors is not None else None)
             if take_sand:
                 rows = cut._seal_sand(rows, query.owners)
         except UnusableSectionReply:

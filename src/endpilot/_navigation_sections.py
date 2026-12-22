@@ -26,13 +26,16 @@ def _xyz(v) -> Cell:
 @dataclass(frozen=True, slots=True)
 class SectionQuery:
     owners: frozenset[Cell]
+    center_at_key: bool = False
 
     def __post_init__(self):
         if (type(self.owners) is not frozenset or not 0<len(self.owners)<=4096
                 or any(type(p) is not tuple or len(p)!=3 or
                        any(type(v) is not int or not -2**31<=v<2**31 for v in p)
                        for p in self.owners)
-                or section_group(self.owners) is None):
+                or section_group(self.owners) is None
+                or type(self.center_at_key) is not bool
+                or self.center_at_key and len(self.keys)!=1):
             raise ValueError("invalid original terrain scope")
 
     @property
@@ -45,7 +48,7 @@ class SectionQuery:
     def center(self) -> Cell:
         x,y,z=self.keys[0]
         # In a one-section request Y is an offset from the column origin.
-        return (x,0,z) if len(self.keys)==1 else (x,y,z)
+        return (x,0,z) if len(self.keys)==1 and not self.center_at_key else (x,y,z)
 
     @property
     def offsets(self) -> tuple[Cell, ...]:
@@ -61,7 +64,8 @@ class SectionQuery:
             sub_chunk_pos_offsets=[b.SubChunkPacket.SubChunkPosOffset(x=dx,y=dy,z=dz)
                                    for dx,dy,dz in self.offsets])
 
-    def decode(self, protocol, raw: RawPacket, *, extend=None, retain_projector=None) -> Rows:
+    def decode(self, protocol, raw: RawPacket, *, extend=None, retain_projector=None,
+               retain_inline_actor=None) -> Rows:
         keys=self.keys
         if (protocol.number!=2225 or raw.header!=protocol.binding.SubChunkPacket.ID
                 or not 0<len(raw.body)<=len(keys)*32768+4096):
@@ -91,7 +95,7 @@ class SectionQuery:
                 raise UnusableSectionReply("terrain reply has no inline layer proof")
         air=_dry_states().air
         rows={}
-        def lookup(p):
+        def lookup(p, *, capture_actor=False):
             key=signed_section(p)
             if key not in chunks:
                 return None
@@ -99,18 +103,22 @@ class SectionQuery:
             if c is None:
                 return air,None
             chunk,actor_cells=c
-            # Supplemental state cannot grant support or clearance.
-            if p in actor_cells:
-                return None
             x,y,z=(v&15 for v in p)
+            # Inline actors stay unavailable to ordinary navigation. The
+            # private diagnostic can inspect their owner row and exact kind.
+            if p in actor_cells:
+                if capture_actor and retain_inline_actor is not None:
+                    retain_inline_actor(p, (actor_cells[p], (chunk.get_block(x,y,z),
+                                                            chunk.get_block(x,y,z,layer=1))))
+                return None
             return chunk.get_block(x,y,z),chunk.get_block(x,y,z,layer=1)
 
-        def project(owners):
+        def project(owners, *, capture_actor=False):
             for p in owners:
-                row=lookup(p)
+                row=lookup(p, capture_actor=capture_actor)
                 if row is not None:
                     rows[p]=row
-        project(self.owners)
+        project(self.owners, capture_actor=True)
         view=MappingProxyType(rows)
         if extend is not None:
             extra=extend(view)
@@ -122,7 +130,7 @@ class SectionQuery:
         return view
 
 
-def _inline(binding, key: Cell, data: bytes) -> tuple[SubChunk, frozenset[Cell]]:
+def _inline(binding, key: Cell, data: bytes) -> tuple[SubChunk, dict[Cell, str]]:
     if (type(data) is not bytes or not 4<=len(data)<=32768 or data[0]!=9 or data[1] not in (1,2)
             or int.from_bytes(data[2:3],signed=True)!=key[1]):
         raise UnusableSectionReply("invalid signed inline section")
@@ -143,7 +151,7 @@ def _inline(binding, key: Cell, data: bytes) -> tuple[SubChunk, frozenset[Cell]]
                     raise UnusableSectionReply("palette index outside the runtime storage")
                 word >>= bits
             remaining -= slots
-    actor_cells=set()
+    actor_cells={}
     while end<len(data):
         if len(actor_cells)==256:
             raise UnusableSectionReply("too many inline block actors")
@@ -160,6 +168,6 @@ def _inline(binding, key: Cell, data: bytes) -> tuple[SubChunk, frozenset[Cell]]
             raise UnusableSectionReply("invalid inline block actor") from error
         if signed_section(pos)!=key or pos in actor_cells:
             raise UnusableSectionReply("foreign or duplicate inline block actor")
-        actor_cells.add(pos)
+        actor_cells[pos]=root["id"].value
         end=next_end
-    return chunk,frozenset(actor_cells)
+    return chunk,actor_cells

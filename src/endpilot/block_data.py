@@ -83,8 +83,18 @@ class VanillaBlockState:
 
 def _dry_exterior_indices(raw: object, names: list[str]) -> frozenset[int]:
     # Verify generated indices against the independently loaded vanilla palette.
-    expected = {"minecraft:bush": 1, "minecraft:spruce_leaves": 4,
-                "minecraft:vine": 16, "minecraft:wildflowers": 32}
+    leaves = (
+            "acacia_leaves azalea_leaves azalea_leaves_flowered birch_leaves cherry_leaves "
+            "dark_oak_leaves jungle_leaves mangrove_leaves oak_leaves orange_poplar_leaves "
+            "pale_oak_leaves red_poplar_leaves spruce_leaves yellow_poplar_leaves"
+    ).split()
+    small_flowers = (
+        "allium azure_bluet blue_orchid cornflower dandelion lily_of_the_valley "
+        "orange_tulip oxeye_daisy pink_tulip poppy red_tulip white_tulip"
+    ).split()
+    expected = {"minecraft:bush": 1, "minecraft:fern": 1, "minecraft:vine": 16,
+                "minecraft:wildflowers": 32, **{"minecraft:" + name: 4 for name in leaves},
+                **{"minecraft:" + name: 1 for name in small_flowers}}
     if (type(raw) is not list or len(raw) != sum(expected.values())
             or any(type(index) is not int or not 0 <= index < len(names) for index in raw)
             or any(names.count(name) != size for name, size in expected.items())):
