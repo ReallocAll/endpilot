@@ -8,7 +8,7 @@ from time import perf_counter_ns
 
 from bedrock_protocol import DecodeError
 
-from ._navigation_dry_action import DryActionPlan, NeedSandBacking
+from ._navigation_dry_action import DryActionPlan, NeedLowerHeight, NeedSupplementalRead
 from ._navigation_frontier import _route_owners, finish_frontier, initial_frontier, propose_frontier
 from ._navigation_motion import DryFrame, NoDryMotion, _MAX_PROGRAM_FRAMES, forward_tail
 from ._navigation_opening import OpeningCapture
@@ -499,18 +499,21 @@ class OwnedDrySession:
         return self._reply
 
     async def _finish_backing(self, first, needed, *, max_frames, work_budget):
+        lower = isinstance(needed, NeedLowerHeight)
+        scope_reason = "lower_height_scope_unavailable" if lower else "sand_backing_scope_unavailable"
+        time_reason = "lower_height_time_budget" if lower else "sand_backing_time_budget"
         if (self._plan.stages or self._dynamic or self._definite_frames
                 or len(self._reads) != 1 or self._backing_source is not None
                 or not self._current() or not self.packets._navigation_boundary_clear()
                 or first is not self._reply or not self.publication.allows(needed.read.query)):
-            raise NoDryRoute("sand_backing_scope_unavailable")
+            raise NoDryRoute(scope_reason)
         remaining_ns = int((self._deadline - asyncio.get_running_loop().time()) * 1_000_000_000)
         if needed.read.frame_count * TICK_PERIOD_NS > remaining_ns:
-            raise NoDryMotion("sand_backing_time_budget")
+            raise NoDryMotion(time_reason)
         first_query, first_epoch = self._reads[0]
         if (first_query is not self._query or first_epoch != self._request_epoch
                 or not self.controls.current()):
-            raise NoDryRoute("sand_backing_scope_unavailable")
+            raise NoDryRoute(scope_reason)
         first_rows = first_query.decode(self.protocol, first)
         clean = {pos: row for pos, row in first_rows.items() if pos not in self._dirty_fringe}
         # Keep the exact observed roles and known prefix of every pending
@@ -520,7 +523,8 @@ class OwnedDrySession:
         self._append_read_cut(needed.read.query, frozenset(), backing_only=True)
         reply = await self._read_stage(needed.read.query)
         await self._wait_boundary()
-        route, frames, clean = self._plan.compile_backed(
+        compile_supplemental = self._plan.compile_lower if lower else self._plan.compile_backed
+        route, frames, clean = compile_supplemental(
             self.protocol, first, needed.read, reply, max_frames=max_frames,
             dirty=frozenset(self._dirty_fringe), work_budget=work_budget)
         # The additional passive receipt and reproof may have consumed
@@ -528,7 +532,7 @@ class OwnedDrySession:
         # that already cannot fit the original full neutral-ended budget.
         remaining_ns = int((self._deadline - asyncio.get_running_loop().time()) * 1_000_000_000)
         if len(frames) * TICK_PERIOD_NS > remaining_ns:
-            raise NoDryMotion("sand_backing_time_budget")
+            raise NoDryMotion(time_reason)
         self._promote_owners(self._plan.single_dependencies(route), clean)
         self._backing_ready = True
         return route, frames
@@ -753,7 +757,7 @@ class OwnedDrySession:
                             route, frames = self._plan.compile(
                                 self.protocol, reply, max_frames=remaining, dirty=frozenset(self._dirty_fringe),
                                 work_budget=work_budget, allow_adjacent_backing=True)
-                        except NeedSandBacking as needed:
+                        except NeedSupplementalRead as needed:
                             route, frames = await self._finish_backing(
                                 reply, needed, max_frames=remaining, work_budget=work_budget)
                         needed = self._plan.single_dependencies(route)

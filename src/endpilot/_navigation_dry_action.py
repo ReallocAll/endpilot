@@ -14,7 +14,7 @@ from ._navigation_plan import DryRoute, DryWorkBudget, GroundBounds, NoDryRoute,
 from ._navigation_sections import SectionQuery
 from ._navigation_sand import (_SAND, UnprovedSand, adjacent_sand_need,
                                prove_sand_backing, reserve_sand_descendants)
-from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, fit_roles, fit_standing, signed_section, standing_box
+from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, fit_roles, fit_standing, section_group, signed_section, standing_box
 from .navigation import FootGoal, XZGoal
 from .protocol import Protocol, RawPacket
 
@@ -153,12 +153,22 @@ class BackingRead:
     frame_count: int
 
 
-class NeedSandBacking(NoDryRoute):
+class NeedSupplementalRead(NoDryRoute):
     """An observation-only proposal; never a partially compiled path."""
 
+    reason = "supplemental_read_required"
+
     def __init__(self, read: BackingRead):
-        super().__init__("sand_backing_read_required")
+        super().__init__(self.reason)
         self.read = read
+
+
+class NeedSandBacking(NeedSupplementalRead):
+    reason = "sand_backing_read_required"
+
+
+class NeedLowerHeight(NeedSupplementalRead):
+    reason = "lower_height_read_required"
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +183,7 @@ class DryActionPlan:
     stages: tuple[DryStage, ...] = ()
     base_owners: frozenset[Cell] | None = None
     sand_extra: frozenset[Cell] | None = None
+    lower_discovery: bool = False
 
     @property
     def ordinary_owners(self) -> frozenset[Cell]:
@@ -275,7 +286,8 @@ class DryActionPlan:
                     else:
                         sand_extra = None
         return cls(start, target, ready, look, bounds, query, height_bounds,
-                   base_owners=base_owners, sand_extra=sand_extra)
+                   base_owners=base_owners, sand_extra=sand_extra,
+                   lower_discovery=type(goal) is XZGoal)
 
     def _height_owners(self, height: int):
         y = self.start[1]
@@ -284,7 +296,7 @@ class DryActionPlan:
                                   for h in range(min(y, height), max(y, height) + 1)))
 
     def single_dependencies(self, route: DryRoute) -> frozenset[Cell]:
-        if self.base_owners is None or route.cells[-1][1] == self.start[1]:
+        if (self.base_owners is None and not self.lower_discovery) or route.cells[-1][1] == self.start[1]:
             return route.sand_dependencies
         return self._height_owners(route.cells[-1][1]) | route.sand_dependencies
 
@@ -372,7 +384,84 @@ class DryActionPlan:
                 read = self._adjacent_backing(clean, max_frames=max_frames, charge=budget.spend)
                 if read is not None:
                     raise NeedSandBacking(read)
+        if (allow_adjacent_backing and self.lower_discovery and attempts == 0
+                and not dirty and str(refusal) in ("geometry_unproven", "goal_stance_blocked_in_window")):
+            # A different height is not a landing claim. Only the observed,
+            # incomplete lower endpoint permits a bounded adjacent observation.
+            expanded = self.query.decode(protocol, reply)
+            read = self._adjacent_lower(expanded, max_frames=max_frames, charge=budget.spend)
+            if read is not None:
+                raise NeedLowerHeight(read)
         raise refusal or NoDryRoute("ordinary_plan_unavailable")
+
+    def _adjacent_lower(self, rows: Rows, *, max_frames: int, charge=None) -> BackingRead | None:
+        # First unit descent only. Never add a band for an already proved
+        # endpoint, an unknown opening, a FootGoal, or a staged action.
+        y = self.start[1]
+        if (not self.lower_discovery or self.stages or self.target[1] != y
+                or y <= -63 or not self.query.owners <= rows.keys()
+                or fit_standing(self.start, self.start, rows) is not TerrainFit.CLEAR
+                or fit_standing(self.target, self.target, rows) is TerrainFit.CLEAR):
+            return None
+        target = self.target[0], y - 1, self.target[2]
+        band = self._height_owners(y - 1)
+        missing = band - self.query.owners
+        oldkeys = set(self.query.keys)
+        if not missing or any(signed_section(p) in oldkeys for p in missing):
+            return None
+        newkeys = {signed_section(p) for p in missing}
+        if any((x, h + 1, z) not in oldkeys for x, h, z in newkeys):
+            return None
+        if len(self.query.owners | missing) > 4096 or section_group(self.query.owners | missing) is None:
+            return None
+        roles = standing_box(target, target)
+        present = roles.owners & self.query.owners
+        absent = roles.owners - present
+        if (not roles.support & absent or not absent <= missing
+                or not present or fit_roles(TerrainRoles(present, roles.support & present,
+                                                       roles.body & present), rows) is not TerrainFit.CLEAR):
+            return None
+        try:
+            query = SectionQuery(frozenset(missing))
+        except ValueError:
+            return None
+        if charge is not None:
+            for _ in roles.owners:
+                charge()
+        # Every horizontal cardinal cell requires at least one input in
+        # this modeled stock lane (per-frame displacement < one cell),
+        # plus its four fixed opening neutrals. This is a lower bound,
+        # not a hypothetical executable path or an ETA.
+        bound = 4 + abs(target[0] - self.start[0]) + abs(target[2] - self.start[2])
+        if bound > max_frames:
+            raise NoDryMotion("input_budget")
+        return BackingRead(query, frozenset(band & self.query.owners), bound)
+
+    def compile_lower(self, protocol: Protocol, first: RawPacket, read: BackingRead,
+                      reply: RawPacket, *, max_frames: int, dirty: frozenset[Cell],
+                      work_budget: DryWorkBudget) -> tuple[DryRoute, tuple[DryFrame, ...], Rows]:
+        """Prove one lower exact XZ endpoint from both current receipts."""
+        initial = self.query.decode(protocol, first)
+        if dirty or self._adjacent_lower(initial, max_frames=max_frames,
+                                         charge=work_budget.spend) != read:
+            raise NoDryRoute("lower_height_unproved")
+        further = read.query.decode(protocol, reply)
+        band = self._height_owners(self.start[1] - 1)
+        if not self.query.owners.isdisjoint(read.query.owners) or not band <= initial.keys() | further.keys():
+            raise NoDryRoute("lower_height_unproved")
+        view = {pos: row for pos, row in (initial | further).items() if pos in band}
+        target = self.target[0], self.start[1] - 1, self.target[2]
+        routes = dry_route_candidates(view, self.start, target, self.bounds,
+                                      excluded_heading=opening_reverse(self.look),
+                                      height_bounds=(target[1], self.start[1]), work_budget=work_budget)
+        refusal = None
+        for route in islice(routes, 2):
+            try:
+                frames = compile_dry_motion(route, self.ready, self.look, max_frames=max_frames)
+                return route, frames, view
+            except NoDryMotion as error:
+                refusal = error
+        raise refusal or NoDryRoute("lower_height_unproved")
 
 
     def _adjacent_backing(self, rows: Rows, *, max_frames: int, charge=None) -> BackingRead | None:
