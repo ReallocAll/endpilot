@@ -10,7 +10,9 @@ from time import perf_counter_ns
 from bedrock_protocol import DecodeError
 
 from ._navigation_dry_action import DryActionPlan, NeedLowerHeight, NeedSupplementalRead
-from ._navigation_frontier import _route_owners, finish_frontier, initial_frontier, propose_frontier
+from ._navigation_frontier import (
+    _route_owners, _with_plan_failure, finish_frontier, initial_frontier, propose_frontier,
+)
 from ._navigation_motion import DryFrame, NoDryMotion, _MAX_PROGRAM_FRAMES, forward_tail
 from ._navigation_opening import OpeningCapture
 from ._navigation_plan import DryRoute, DryWorkBudget, NoDryRoute
@@ -207,6 +209,7 @@ class OwnedDrySession:
         self._changed = asyncio.Event()
         self._reason = None
         self._terrain_notice = None
+        self._plan_failure = None
         self._used = False
         self._retired = False
         self._task = None
@@ -965,7 +968,7 @@ class OwnedDrySession:
 
     def _navigation_result(self):
         return NavigationResult("unknown", self._definite_frames, reason=self._reason,
-                                terrain_update=self._terrain_result())
+                                terrain_update=self._terrain_result(), plan_failure=self._plan_failure)
 
     def _observe_owner_change(self, pos):
         if pos in self._watched_owners:
@@ -1174,9 +1177,13 @@ class OwnedDrySession:
             if limit <= 0:
                 raise NoDryMotion("input_budget")
             def finish(*, resume_drop=False):
-                return finish_frontier(clean, goal.position, start, self.opening.ready, self.opening.look,
-                                       terminal=terminal, forward_history=history,
-                                       budget=budget, max_frames=limit, resume_drop=resume_drop)
+                try:
+                    return finish_frontier(clean, goal.position, start, self.opening.ready, self.opening.look,
+                                           terminal=terminal, forward_history=history,
+                                           budget=budget, max_frames=limit, resume_drop=resume_drop)
+                except NoDryMotion as error:
+                    _with_plan_failure(error, index, "motion_compile", "candidate_refused")
+                    raise
 
             def frontier(*, resume_drop=False):
                 return propose_frontier(
@@ -1413,6 +1420,8 @@ class OwnedDrySession:
         except TimeoutError:
             self._invalidate("navigation_timeout")
         except (ValueError, PermissionError, ConnectionError) as error:
+            if self._reason is None and self._dynamic:
+                self._plan_failure = getattr(error, "plan_failure", None)
             self._invalidate(str(error) if not isinstance(error, PermissionError) else "navigation_wire_rejected")
         except _UncertainNavigationWrite:
             # _write records uncertainty without replacing an earlier invalidation.

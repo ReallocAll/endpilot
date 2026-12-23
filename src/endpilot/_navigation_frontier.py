@@ -7,6 +7,7 @@ from typing import Callable
 from ._navigation_motion import DryFrame, NoDryMotion, compile_dry_motion, compile_dry_resume, opening_reverse
 from ._navigation_plan import DryRoute, DryWorkBudget, NoDryRoute, dry_route_candidates
 from ._navigation_sections import SectionQuery
+from .navigation import NavigationPlanFailure
 from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, fit_roles, fit_standing, signed_section, standing_box, rise_envelope, drop_phases
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +82,32 @@ def _next_query(stance, direction, rows, oldkeys, registered, allows):
         query=SectionQuery(expanded)
     return query, frozenset(present)
 
+def _with_plan_failure(error, stage, phase, cause, role=None, position=None):
+    error.plan_failure = NavigationPlanFailure(stage, phase, cause, role, position)
+    return error
+
+
+def _stance_failure(start, rows, fit, stage, phase):
+    roles = standing_box(start, start)
+    missing = roles.owners - rows.keys()
+    error = NoDryRoute("frontier_geometry_unproven")
+    for role, cells in (("support", roles.support), ("body", roles.body),
+                        ("halo", roles.owners - roles.support - roles.body)):
+        if missing & cells:
+            return _with_plan_failure(error, stage, phase, "missing_observation", role)
+    if fit is TerrainFit.BLOCKED:
+        # With complete rows and an established BLOCKED result, one
+        # failing required support/body cell is an observed blocker.
+        for role, cells in (("support", roles.support), ("body", roles.body)):
+            for pos in sorted(cells):
+                one = frozenset((pos,))
+                required = TerrainRoles(one, one & roles.support, one & roles.body)
+                if fit_roles(required, rows) is TerrainFit.BLOCKED:
+                    return _with_plan_failure(error, stage, phase, "stance_blocked", role, pos)
+        return _with_plan_failure(error, stage, phase, "stance_blocked")
+    return _with_plan_failure(error, stage, phase, "stance_unproven")
+
+
 def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callable[[SectionQuery],bool],
                      goal_xz: tuple[int,int], start: Cell, ready, look, *,
                      visited: frozenset[Cell], budget: DryWorkBudget, remaining_frames: int,
@@ -103,8 +130,11 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
         raise NoDryRoute("frontier_scope_unavailable")
     if not budget.remaining:
         raise NoDryRoute("planning_budget")
-    if fit_standing(start,start,rows) is not TerrainFit.CLEAR:
-        raise NoDryRoute("frontier_geometry_unproven")
+    stage = len(reads) - 1
+    opening_fit = fit_standing(start,start,rows)
+    if opening_fit is not TerrainFit.CLEAR:
+        phase = "opening_stance" if terminal is None else "handoff_stance"
+        raise _stance_failure(start, rows, opening_fit, stage, phase)
     if terminal is None:
         if tuple(ready[::2])!=(start[0]+.5,start[2]+.5) or abs(ready[1]-1.62-start[1])>2**-14:
             raise NoDryRoute("frontier_opening_unavailable")
@@ -122,9 +152,11 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
         ys = (start[1],)
     attempts=searches=0
     motion_refusal = None
+    motion_unfinished = False
+    known_no_routes = 0
 
     def search(rows, heights):
-        nonlocal attempts, searches, motion_refusal
+        nonlocal attempts, searches, motion_refusal, motion_unfinished, known_no_routes
         # Candidate enumeration is bounded by the existing 4096 registered
         # owners; search work and compiler attempts are separately bounded.
         points=sorted((p for p in rows if p[1] in heights and 0<distance(p)<initial_distance and p not in visited),
@@ -148,7 +180,10 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
                 continue
             searches+=1
             if searches>8 or attempts>=3:
-                raise NoDryRoute("frontier_candidate_budget")
+                error = NoDryRoute("frontier_candidate_budget")
+                if motion_refusal is not None or motion_unfinished:
+                    _with_plan_failure(error, stage, "motion_compile", "candidate_refused")
+                raise error
             band=(min(start[1],stance[1]),max(start[1],stance[1])) if start[1]!=stance[1] else None
             try:
                 for route in islice(dry_route_candidates(rows,start,stance,bounds,excluded_heading=opening_reverse(look),
@@ -162,6 +197,7 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
                         motion_refusal = motion_refusal or error
                         continue
                     if not frames or frames[-1].effort or frames[-1].jump_edge or frames[-1].delta!=(0.,0.,0.):
+                        motion_unfinished = True
                         continue
                     deps=_route_owners(route)
                     if not deps<=rows.keys():
@@ -170,6 +206,8 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
                     return FrontierProposal(route,frames,deps|known,q,d)
             except NoDryRoute as error:
                 if str(error)=="planning_budget": raise
+                if str(error)=="ordinary_plan_unavailable":
+                    known_no_routes += 1
         return None
 
     fringe = reads[0].opening_fringe if terminal is None and len(reads)==1 else frozenset()
@@ -190,8 +228,13 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
     # A caller considering another height must distinguish geometry
     # exhaustion from an existing route that could not compile.
     if strict_refusal and motion_refusal is not None:
-        raise motion_refusal
-    raise NoDryRoute("frontier_geometry_unproven")
+        raise _with_plan_failure(motion_refusal, stage, "motion_compile", "candidate_refused")
+    error = NoDryRoute("frontier_geometry_unproven")
+    if motion_refusal is not None or motion_unfinished:
+        raise _with_plan_failure(error, stage, "motion_compile", "candidate_refused")
+    cause = ("no_route_in_observed_window" if not attempts and searches
+             and searches == known_no_routes and registered <= rows.keys() else "geometry_unproven")
+    raise _with_plan_failure(error, stage, "frontier_search", cause)
 
 @dataclass(frozen=True, slots=True)
 class InitialFrontier:

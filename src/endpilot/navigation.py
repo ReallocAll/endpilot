@@ -586,6 +586,23 @@ class NavigationTerrainUpdate:
 
 
 @dataclass(frozen=True, slots=True)
+class NavigationPlanFailure:
+    """Optional evidence about the final owned-frontier refusal.
+
+    Stage is the zero-based observation cut. A missing role gives no block
+    position or state; position is only set for an observed blocker. A window
+    diagnosis does not rule out routes outside the selected view.
+    """
+
+    stage: int
+    phase: Literal["opening_stance", "handoff_stance", "frontier_search", "motion_compile"]
+    cause: Literal["missing_observation", "stance_blocked", "stance_unproven",
+                   "no_route_in_observed_window", "geometry_unproven", "candidate_refused"]
+    role: Literal["support", "body", "halo"] | None = None
+    position: Cell | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class NavigationResult:
     """An execution outcome, submitted moving frames and final block faces.
 
@@ -599,6 +616,8 @@ class NavigationResult:
     matches: tuple[BlockFaceMatch, ...] = ()
     reason: str | None = None
     terrain_update: NavigationTerrainUpdate | None = field(
+        default=None, kw_only=True, compare=False, repr=False)
+    plan_failure: NavigationPlanFailure | None = field(
         default=None, kw_only=True, compare=False, repr=False)
 
 

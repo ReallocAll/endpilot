@@ -55,7 +55,7 @@ from .movement import BlockApproach, ForwardInput, MovementState, PositionObserv
 from .navigation import (
     AllGoal, AnyGoal, BlockFaceGoal, BlockFaceMatch, BlockInteractionGoal, BlockInteractionMatch,
     BlockPlacementGoal, BlockPlacementMatch, BlockRef, EntityNearGoal, EntityVisibilityGoal, FootGoal, NavigationCosts,
-    NavigationEdit, NavigationEvent, NavigationGoal, NavigationPassage, NavigationPlan, NavigationResult, NavigationRules,
+    NavigationEdit, NavigationEvent, NavigationGoal, NavigationPassage, NavigationPlan, NavigationPlanFailure, NavigationResult, NavigationRules,
     NavigationTerrainUpdate, NearGoal,
     NearXZGoal, XZGoal, YGoal,
 )
@@ -210,6 +210,7 @@ __all__ = [
     "NavigationEdit",
     "NavigationPassage",
     "NavigationPlan",
+    "NavigationPlanFailure",
     "NavigationResult",
     "NavigationTerrainUpdate",
     "NavigationRules",
