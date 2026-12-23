@@ -1,22 +1,26 @@
 """Optional pure compiler seam for level, continuous cardinal waypoints.
 
 No action entry point: the caller must register all owners before a read,
-retain invalidation, and provide the original stock opening. Partial shapes
-are not admitted here; every corridor's entire floor/body/halo is proved.
+retain invalidation, and provide the original stock opening. No partial shape
+is admitted by default; opt-in proofs keep the entire floor/body/halo registered.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import pairwise
 from math import floor, hypot, isfinite
+from types import MappingProxyType
 
 from ._navigation_motion import (
     Box, DryFrame, Heading, NoDryMotion, XZ, XYZ, _State, _aim_effort,
     _bounded_motion, _frame, _forward_reentry_spans, _ground_step, _inside,
     _lane, _wire_center, _FULL_EFFORTS, _SOFT_EFFORTS, _GOAL_RADIUS,
-    _GROUND_ACCELERATION, _GROUND_DRAG, _MAX_PROGRAM_FRAMES, _OPENING_NEUTRALS,
+    _GROUND_ACCELERATION, _GROUND_DRAG, _LANE_HALF_WIDTH, _LANE_MARGIN,
+    _MAX_PROGRAM_FRAMES, _OPENING_NEUTRALS,
     opening_reverse,
 )
 from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, fit_roles, section_group, standing_box
+from .block_data import vanilla_block_state
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +30,70 @@ class LevelWaypoint:
     footprint: tuple[Cell, Cell]
     # Optional stricter *center-space* corridor. Never grants clearance.
     limits: Box | None = None
+
+
+type LocalBox = tuple[float, float, float, float, float, float]
+
+
+@dataclass(frozen=True, slots=True)
+class LocalShapeHalf:
+    owner: Cell
+    runtime: int
+    boxes: tuple[LocalBox, ...]
+
+
+# A trusted, independent resolver must prove both actual stock identities and
+# their state relationship. No resolver is installed in the product.
+type LocalPairResolver = Callable[[Rows], tuple[tuple[LocalShapeHalf, LocalShapeHalf], ...]]
+
+
+def _check_local_pairs(rows: Rows, roles: TerrainRoles, feet: int, lanes: tuple[Box, ...],
+                       resolver: LocalPairResolver) -> TerrainRoles:
+    if rows.keys()!=roles.owners:
+        raise NoDryMotion("waypoint_geometry_unproven")
+    pairs=resolver(MappingProxyType(dict(rows)))
+    if type(pairs) is not tuple or len(pairs)>len(roles.owners)//2:
+        raise NoDryMotion("invalid_waypoint_local_pairs")
+    resolved=set()
+    inset=_LANE_HALF_WIDTH+_LANE_MARGIN
+    for pair in pairs:
+        if (type(pair) is not tuple or len(pair)!=2 or any(type(h) is not LocalShapeHalf for h in pair)
+                or any(type(h.owner) is not tuple or len(h.owner)!=3
+                       or any(type(a) is not int for a in h.owner) for h in pair)):
+            raise NoDryMotion("invalid_waypoint_local_pair")
+        lower,upper=pair
+        x,y,z=lower.owner
+        if upper.owner!=(x,y+1,z):
+            raise NoDryMotion("invalid_waypoint_local_pair")
+        kind=None
+        for half in pair:
+            pos=half.owner
+            if (pos in resolved or pos not in roles.owners or pos in roles.support
+                    or type(half.runtime) is not int or rows[pos]!=(half.runtime,None)
+                    or type(half.boxes) is not tuple or not 1<=len(half.boxes)<=8):
+                raise NoDryMotion("waypoint_local_pair_unproved")
+            state=vanilla_block_state(half.runtime,hashed=True)
+            if state is None or state.is_air or (kind is not None and state.name!=kind):
+                raise NoDryMotion("waypoint_local_pair_unproved")
+            kind=state.name
+            x,y,z=pos
+            for box in half.boxes:
+                if (type(box) is not tuple or len(box)!=6
+                        or any(type(v) not in (int,float) or not 0<=v<=1 for v in box)
+                        or any(a>=b for a,b in zip(box[:3],box[3:],strict=True))):
+                    raise NoDryMotion("invalid_waypoint_local_box")
+                x0,y0,z0,x1,y1,z1=box
+                # Cover both original stock body owner rows. Use the whole
+                # convex center lane, including turn overlap, not only the
+                # sampled anchors. Horizontal contact is not clearance.
+                if y+y1>feet and y+y0<feet+2 and any(
+                        x+x0<=a[2]+inset and x+x1>=a[0]-inset
+                        and z+z0<=a[3]+inset and z+z1>=a[1]-inset for a in lanes):
+                    raise NoDryMotion("waypoint_local_shape_collision")
+            resolved.add(pos)
+    # Local shapes prove only these body/halo owners; full support and all
+    # other owners still use the unchanged ordinary terrain contract.
+    return TerrainRoles(roles.owners-resolved, roles.support, roles.body-resolved)
 
 
 def _waypoint_roles(legs: tuple[LevelWaypoint, ...]) -> TerrainRoles:
@@ -134,7 +202,8 @@ def _waypoint_frames(legs, lanes, headings, origin, feet, soft):
 
 def compile_level_waypoints(legs: tuple[LevelWaypoint, ...], rows: Rows,
                             registered_owners: frozenset[Cell], ready: XYZ,
-                            look: tuple[float, float], *, max_frames: int = 160) -> tuple[DryFrame, ...]:
+                            look: tuple[float, float], *, max_frames: int = 160,
+                            local_pairs: LocalPairResolver | None = None) -> tuple[DryFrame, ...]:
     """Compile one original level route; no sending, arrival, or continuation."""
     if (type(max_frames) is not int or not _OPENING_NEUTRALS < max_frames <= _MAX_PROGRAM_FRAMES
             or len(ready) != 3 or len(look) != 2 or not all(map(isfinite, (*ready, *look)))):
@@ -148,7 +217,7 @@ def compile_level_waypoints(legs: tuple[LevelWaypoint, ...], rows: Rows,
     if (type(registered_owners) is not frozenset or roles.owners != registered_owners
             or not rows.keys() <= registered_owners):
         raise NoDryMotion("waypoint_owner_scope")
-    if fit_roles(roles, rows) is not TerrainFit.CLEAR:
+    if local_pairs is None and fit_roles(roles, rows) is not TerrainFit.CLEAR:
         raise NoDryMotion("waypoint_geometry_unproven")
     lanes = []
     for leg in legs:
@@ -156,6 +225,10 @@ def compile_level_waypoints(legs: tuple[LevelWaypoint, ...], rows: Rows,
                 or any(p[1] != feet for p in leg.footprint)):
             raise NoDryMotion("waypoint_needs_level_corridor")
         lanes.append(_corridor(leg))
+    if local_pairs is not None:
+        remaining=_check_local_pairs(rows,roles,feet,tuple(lanes),local_pairs)
+        if fit_roles(remaining, rows) is not TerrainFit.CLEAR:
+            raise NoDryMotion("waypoint_geometry_unproven")
     points = (origin, *(leg.target for leg in legs))
     headings = tuple(_direction(a, b) for a, b in pairwise(points))
     if headings[0] == opening_reverse(look)[::2] or any(
