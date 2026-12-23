@@ -6,7 +6,8 @@ stand-alone leaf on an otherwise proved straight corridor.
 Geometry source for p2225: CloudburstMC/Data 0021592 (Apache-2.0),
 as indexed by LiteLDev/bedboo 1d8d2ae packages/bedrock-data/NOTICE.md.
 EndPilot's stock spruce calibration observed two opposed open leaves,
-including stale upper open bits. No shapes are inferred for other kinds.
+including stale upper open bits. Cloudburst's p2225 state-keyed collision
+boxes for the listed stock wooden doors all match spruce.
 """
 from dataclasses import dataclass
 
@@ -17,6 +18,16 @@ from ._navigation_waypoints import LevelWaypoint, LocalShapeHalf, compile_level_
 from .block_data import _lookup_state_ids, _vanilla_state_properties, vanilla_block_state
 
 _SPRUCE = "minecraft:spruce_door"
+_SPRUCE_ONLY = frozenset({_SPRUCE})
+# Exact p2225 state hashes joined to CloudburstMC/Data 0021592 blocks.json:
+# each listed kind has the same 32 state-keyed panel boxes as spruce.
+# This is for one leaf only; the old opposed-pair scope remains spruce.
+_SINGLE_WOOD_DOORS = _SPRUCE_ONLY | frozenset({
+    "minecraft:acacia_door", "minecraft:bamboo_door", "minecraft:birch_door",
+    "minecraft:cherry_door", "minecraft:crimson_door", "minecraft:dark_oak_door",
+    "minecraft:jungle_door", "minecraft:mangrove_door", "minecraft:pale_oak_door",
+    "minecraft:poplar_door", "minecraft:warped_door", "minecraft:wooden_door",
+})
 _FACING = "minecraft:cardinal_direction"
 _BITS = ("open_bit", "upper_block_bit", "door_hinge_bit")
 # Independently bounded search for one stand-alone leaf or one existing opposed pair.
@@ -76,25 +87,28 @@ def corridor_owners(start: Cell, target: Cell, original: frozenset[Cell], keys) 
     return out
 
 
-def _spruce_state(row):
+def _door_state(row, kinds):
     if row is None or row[1] is not None:
         return None
     runtime = row[0]
     state = vanilla_block_state(runtime, hashed=True)
-    if state is None or state.name != _SPRUCE:
+    if state is None or state.name not in kinds:
         return None
-    properties = _vanilla_state_properties(_SPRUCE, runtime, hashed=True)
+    properties = _vanilla_state_properties(state.name, runtime, hashed=True)
     if (set(properties) != {*_BITS, _FACING} or properties[_FACING] not in _OPEN_SIDE
             or any(type(properties[k]) is not int or properties[k] not in (0, 1) for k in _BITS)):
         return None
-    ids = _lookup_state_ids(_SPRUCE, properties)
-    return properties if ids is not None and ids[1] == runtime else None
+    ids = _lookup_state_ids(state.name, properties)
+    return (state.name, properties) if ids is not None and ids[1] == runtime else None
 
 
-def _open_leaf(rows: Rows, lower: Cell, side: int, positive: bool):
+def _open_leaf(rows: Rows, lower: Cell, side: int, positive: bool, *, kinds=_SPRUCE_ONLY):
     upper = lower[0], lower[1] + 1, lower[2]
-    lo, hi = _spruce_state(rows.get(lower)), _spruce_state(rows.get(upper))
-    if (lo is None or hi is None or (lo["upper_block_bit"], hi["upper_block_bit"]) != (0, 1)
+    low, high = _door_state(rows.get(lower), kinds), _door_state(rows.get(upper), kinds)
+    if low is None or high is None or low[0] != high[0]:
+        return None
+    lo, hi = low[1], high[1]
+    if ((lo["upper_block_bit"], hi["upper_block_bit"]) != (0, 1)
             or lo["open_bit"] != 1 or lo[_FACING] != hi[_FACING]):
         return None
     # Upper open and lower hinge can be stale. Validate their typed values,
@@ -134,7 +148,7 @@ def _compile_single(start, target, ready, look, rows, axes, *, max_frames, work_
         if door_cells != {lower, upper}:
             raise NoDryRoute("level_corridor_unproved")
         for positive in (False, True):
-            leaf = _open_leaf(rows, lower, side, positive)
+            leaf = _open_leaf(rows, lower, side, positive, kinds=_SINGLE_WOOD_DOORS)
             if leaf is not None:
                 resolved = along, positive, leaf[1]
                 break

@@ -1,4 +1,4 @@
-"""Source-only checks of one already-open stock spruce leaf through the owned path."""
+"""Source-only checks of one already-open stock wooden leaf through the owned path."""
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
 
@@ -6,12 +6,13 @@ from endpilot._navigation_corridor import LevelCorridorRoute, _MARGIN, _SEPARATI
 from endpilot._navigation_dry_action import DryActionPlan
 from endpilot._navigation_motion import NoDryMotion
 from endpilot._navigation_plan import DryWorkBudget, NoDryRoute
+from endpilot._navigation_sections import UnusableSectionReply
 from endpilot._navigation_terrain import standing_box
 from endpilot.navigation import XZGoal
 from endpilot.protocol import Protocol
 
 import test_navigation_dry_contract as stock
-from test_navigation_open_door_corridor import door_reply
+from test_navigation_open_door_corridor import door_reply, half_blocks
 from test_navigation_waypoint_shapes import _stock, spruce
 
 
@@ -74,13 +75,51 @@ class SingleOpenGeometry(TestCase):
                 self.assertTrue(all(lo <= v <= hi for v in cross),cross)
 
     def test_panel_across_lane_closed_wrong_wood_or_conflicting_wall_are_not_air(self):
-        for options in (dict(facing="south"),dict(opened=False),dict(kind="birch_door")):
+        for options in (dict(facing="south"),dict(opened=False),dict(kind="iron_door"),dict(kind="waxed_copper_door")):
             with self.subTest(options=options),self.assertRaises(NoDryRoute):
                 plan,_,door,walls=fixture(**options)
                 self.model(plan,door|walls)
         plan,lower,door,walls=fixture()
         with self.assertRaises((NoDryMotion,NoDryRoute)):
             self.model(plan,door|walls|{(lower[0],lower[1],lower[2]-1):_stock("stone")})
+
+    def test_each_verified_wood_matches_spruce_geometry_and_frames(self):
+        # p2225 exact Cloudburst block-state comparison, not a suffix rule.
+        kinds = (
+            "acacia", "bamboo", "birch", "cherry", "crimson", "dark_oak",
+            "jungle", "mangrove", "pale_oak", "poplar", "warped", "wooden",
+        )
+        for rotate,hinge in ((False,False),(False,True),(True,True)):
+            plan,_,door,walls=fixture(rotate=rotate,hinge=hinge)
+            baseline=self.model(plan,door|walls)
+            for kind in kinds:
+                with self.subTest(kind=kind,rotate=rotate,hinge=hinge):
+                    plan,_,door,walls=fixture(rotate=rotate,hinge=hinge,kind=kind+"_door")
+                    self.assertEqual(self.model(plan,door|walls),baseline)
+
+    def test_new_wood_requires_same_facing_species_dryness_and_single_leaf(self):
+        plan,lower,door,walls=fixture(kind="birch_door")
+        x,y,z=lower
+        upper=(x,y+1,z)
+        for top in (spruce("west",False,False,True,kind="acacia_door"),
+                    spruce("north",False,False,True,kind="birch_door"),
+                    spruce("west",True,False,False,kind="birch_door")):
+            with self.subTest(top=top),self.assertRaises(NoDryRoute):
+                self.model(plan,door|walls|{upper:top})
+        for wet in (lower,upper):
+            with self.subTest(wet=wet),self.assertRaises(UnusableSectionReply):
+                raw=self.p.encode(door_reply(self.p,plan,plants=door|walls,wet=wet))
+                plan.compile_open_corridor(self.p,raw,max_frames=80,dirty=frozenset(),
+                                           work_budget=DryWorkBudget())
+        # The same clear opposed pair still works in spruce; this change
+        # grants no birch double door, even with completely observed halves.
+        left=(x-1,y,z)
+        self.assertIs(type(self.model(plan,half_blocks(left,lower))[0]),LevelCorridorRoute)
+        birch_pair = {pos:spruce("west",not dy,not i if dy else False,bool(dy),kind="birch_door")
+                      for i,(px,py,pz) in enumerate((left,lower))
+                      for dy in (0,1) for pos in ((px,py+dy,pz),)}
+        with self.assertRaises(NoDryRoute):
+            self.model(plan,birch_pair)
 
     def test_missing_neighbour_upper_and_incomplete_second_column_fail_closed(self):
         plan,lower,door,walls=fixture()
@@ -98,8 +137,14 @@ class SingleOpenGeometry(TestCase):
 
 
 class SingleOpenOwnedEntry(IsolatedAsyncioTestCase):
-    async def test_actual_owned_navigate_uses_new_route_and_watches_door(self):
-        plan,lower,door,walls=fixture()
+    async def test_actual_owned_navigate_through_spruce(self):
+        await self.assert_owned_route("spruce_door")
+
+    async def test_actual_owned_navigate_through_birch(self):
+        await self.assert_owned_route("birch_door")
+
+    async def assert_owned_route(self, kind):
+        plan,lower,door,walls=fixture(kind=kind)
         goal=XZGoal(plan.target[::2])
         cols=tuple(sorted({(x,z) for x,_,z in plan.query.keys}))
         bot,wire,_,_,_=await stock.OwnedDrySessionContracts.make_bot(
