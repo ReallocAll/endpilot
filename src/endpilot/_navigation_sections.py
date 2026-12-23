@@ -62,6 +62,12 @@ class SectionQuery:
                                    for dx,dy,dz in self.offsets])
 
     def decode(self, protocol, raw: RawPacket) -> Rows:
+        return self._decode(protocol,raw,explicit_dry=False)
+
+    def decode_explicit_dry(self, protocol, raw: RawPacket) -> Rows:
+        return self._decode(protocol,raw,explicit_dry=True)
+
+    def _decode(self, protocol, raw: RawPacket, *, explicit_dry: bool) -> Rows:
         keys=self.keys
         if (protocol.number!=2225 or raw.header!=protocol.binding.SubChunkPacket.ID
                 or not 0<len(raw.body)<=len(keys)*32768+4096):
@@ -83,10 +89,13 @@ class SectionQuery:
             if key is None or entry.blob_id is not None:
                 raise UnusableSectionReply("foreign, duplicate or blob-backed terrain")
             data=entry.serialized_sub_chunk
-            if entry.result.name=="SUCCESS_ALL_AIR" and data in (None,b""):
+            if not explicit_dry and entry.result.name=="SUCCESS_ALL_AIR" and data in (None,b""):
                 chunks[key]=None
             elif entry.result.name=="SUCCESS":
-                chunks[key]=_inline(protocol.binding,key,data)
+                chunk,actors=_inline(protocol.binding,key,data)
+                if explicit_dry and (len(chunk.storages)!=1 or actors):
+                    raise UnusableSectionReply("terrain reply has no explicit dry corridor proof")
+                chunks[key]=chunk,actors
             else:
                 raise UnusableSectionReply("terrain reply has no inline layer proof")
         air=_dry_states().air

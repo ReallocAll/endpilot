@@ -13,7 +13,7 @@ from ._navigation_dry_action import DryActionPlan, NeedLowerHeight, NeedSuppleme
 from ._navigation_frontier import _route_owners, finish_frontier, initial_frontier, propose_frontier
 from ._navigation_motion import DryFrame, NoDryMotion, _MAX_PROGRAM_FRAMES, forward_tail
 from ._navigation_opening import OpeningCapture
-from ._navigation_plan import DryWorkBudget, NoDryRoute
+from ._navigation_plan import DryRoute, DryWorkBudget, NoDryRoute
 from ._navigation_predicted_place import LevelPlacementOrigin, level_placement_origin, plain_placement_state
 from ._navigation_sections import SectionQuery
 from ._navigation_terrain import Cell, _dry_primary, _dry_states, standing_box
@@ -965,7 +965,8 @@ class OwnedDrySession:
         compile_supplemental = self._plan.compile_lower if lower else self._plan.compile_backed
         route, frames, clean = compile_supplemental(
             self.protocol, first, needed.read, reply, max_frames=max_frames,
-            dirty=frozenset(self._dirty_fringe), work_budget=work_budget)
+            dirty=frozenset(self._dirty_fringe & (self._plan.query.owners | needed.read.query.owners)),
+            work_budget=work_budget)
         # The additional passive receipt and reproof may have consumed
         # time reserved by the first preflight. Do not begin a program
         # that already cannot fit the original full neutral-ended budget.
@@ -1196,15 +1197,38 @@ class OwnedDrySession:
                             raise NoDryMotion("input_budget")
                         self._promote_stage(index, route, clean_rows())
                     else:
-                        if self._plan.base_owners is not None or self._plan.sand_extra is not None:
+                        if (self._plan.base_owners is not None or self._plan.sand_extra is not None
+                                or (type(self._plan) is DryActionPlan and self._plan.corridor_query is not None)):
                             await self._wait_boundary()
+                        legacy_dirty=frozenset(self._dirty_fringe)
+                        if type(self._plan) is DryActionPlan:
+                            legacy_dirty &= self._plan.query.owners
                         try:
                             route, frames = self._plan.compile(
-                                self.protocol, reply, max_frames=remaining, dirty=frozenset(self._dirty_fringe),
+                                self.protocol, reply, max_frames=remaining, dirty=legacy_dirty,
                                 work_budget=work_budget, allow_adjacent_backing=True, allow_flat_reverse=True)
                         except NeedSupplementalRead as needed:
                             route, frames = await self._finish_backing(
                                 reply, needed, max_frames=remaining, work_budget=work_budget)
+                        except NoDryRoute as ordinary_refused:
+                            if (type(self._plan) is not DryActionPlan or str(ordinary_refused)!="geometry_unproven"
+                                    or self._plan.corridor_query is None or len(self._reads)!=1
+                                    or self._reads[0]!=(stage.query,self._request_epoch)
+                                    or self._reply is not reply or not self._current()
+                                    or not self.publication.allows(stage.query)
+                                    or not self.packets._navigation_boundary_clear()):
+                                raise
+                            try:
+                                route, frames = self._plan.compile_open_corridor(
+                                    self.protocol, reply, max_frames=remaining, dirty=frozenset(self._dirty_fringe),
+                                    work_budget=work_budget)
+                                available_ns=int((self._deadline-asyncio.get_running_loop().time())*1_000_000_000)
+                                if len(frames)*TICK_PERIOD_NS>available_ns:
+                                    raise NoDryMotion("level_corridor_time_budget")
+                            except ValueError:
+                                # Preserve the original ordinary rejection if the optional
+                                # geometry cannot be proved; do not broaden the cut.
+                                raise ordinary_refused from None
                         needed = self._plan.single_dependencies(route)
                         if needed:
                             if (not self._current() or not self.packets._navigation_boundary_clear()
@@ -1225,11 +1249,11 @@ class OwnedDrySession:
                         forward_history = forward_tail(forward_history, frames)
                         self._handoff = terminal, self._definite_frames
                 if (self._reason is None and type(self._plan) is DryActionPlan
-                        and len(stages) == len(self._reads) == 1):
+                        and type(route) is DryRoute and len(stages) == len(self._reads) == 1):
                     # An optional certificate never alters the navigation
                     # result or its original signed request/input tape.
                     try:
-                        observed = stage.query.decode(self.protocol, reply)
+                        observed = self._plan.query.decode(self.protocol, reply)
                         clean = {pos: row for pos, row in observed.items() if pos not in self._dirty_fringe}
                         self._prediction = level_placement_origin(route, frames, clean)
                     except ValueError:

@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from itertools import islice, pairwise
 from math import floor, isfinite
 
+from ._navigation_corridor import LevelCorridorRoute, compile_corridor, corridor_owners
 from ._navigation_motion import DryFrame, NoDryMotion, XYZ, compile_dry_motion, compile_dry_resume, opening_reverse
 from ._navigation_plan import DryRoute, DryWorkBudget, GroundBounds, NoDryRoute, dry_route_candidates
 from ._navigation_sections import SectionQuery
@@ -184,6 +185,7 @@ class DryActionPlan:
     base_owners: frozenset[Cell] | None = None
     sand_extra: frozenset[Cell] | None = None
     lower_discovery: bool = False
+    corridor_query: SectionQuery | None = None
 
     @property
     def ordinary_owners(self) -> frozenset[Cell]:
@@ -194,6 +196,10 @@ class DryActionPlan:
         base = self.base_owners
         if base is None and self.sand_extra:
             base = self.ordinary_owners
+        if self.corridor_query is not None:
+            # Register the potential side halo before the first request, but
+            # do not change legacy base/search/predicted-placement authority.
+            return (DryStage(self.start,self.target,self.corridor_query,base or self.ordinary_owners),)
         return self.stages or (DryStage(self.start, self.target, self.query, base),)
 
     @classmethod
@@ -285,9 +291,14 @@ class DryActionPlan:
                         query = extended
                     else:
                         sand_extra = None
+        alternate = None
+        if type(goal) is XZGoal and not dy:
+            owners = corridor_owners(start,target,query.owners,query.keys)
+            if owners:
+                alternate = SectionQuery(query.owners | owners)
         return cls(start, target, ready, look, bounds, query, height_bounds,
                    base_owners=base_owners, sand_extra=sand_extra,
-                   lower_discovery=type(goal) is XZGoal)
+                   lower_discovery=type(goal) is XZGoal, corridor_query=alternate)
 
     def _height_owners(self, height: int):
         y = self.start[1]
@@ -295,7 +306,9 @@ class DryActionPlan:
                                                (self.target[0], h, self.target[2])).owners
                                   for h in range(min(y, height), max(y, height) + 1)))
 
-    def single_dependencies(self, route: DryRoute) -> frozenset[Cell]:
+    def single_dependencies(self, route: DryRoute | LevelCorridorRoute) -> frozenset[Cell]:
+        if type(route) is LevelCorridorRoute:
+            return route.dependencies
         if (self.base_owners is None and not self.lower_discovery) or route.cells[-1][1] == self.start[1]:
             return route.sand_dependencies
         return self._height_owners(route.cells[-1][1]) | route.sand_dependencies
@@ -404,6 +417,15 @@ class DryActionPlan:
             if result is not None:
                 return result
         raise refusal or NoDryRoute("ordinary_plan_unavailable")
+
+    def compile_open_corridor(self, protocol, reply, *, max_frames, dirty, work_budget):
+        """A fallback candidate only from the original, pre-registered cut."""
+        query=self.corridor_query
+        if query is None or query.keys!=self.query.keys or self.stages or dirty:
+            raise NoDryRoute("level_corridor_unproved")
+        rows=query.decode_explicit_dry(protocol,reply)
+        return compile_corridor(self.start,self.target,self.ready,self.look,rows,
+                                max_frames=max_frames,work_budget=work_budget)
 
     def _adjacent_lower(self, rows: Rows, *, max_frames: int, charge=None) -> BackingRead | None:
         # First unit descent only. Never add a band for an already proved

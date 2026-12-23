@@ -1462,7 +1462,11 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 if not dirty:
                     self.assertEqual(result.reason,"effect_unobserved")
                     self.assertIn(feet,bot._owned_dry_session._watched_owners)
-                    self.assertEqual(bot._owned_dry_session._registered_owners,plan.query.owners)
+                    # The optional corridor side band is preregistered
+                    # but neither alters this tape nor adds watched authority.
+                    self.assertEqual(bot._owned_dry_session._registered_owners,plan.read_stages[0].query.owners)
+                    self.assertEqual(bot._owned_dry_session._watched_owners,plan.read_stages[0].required_owners)
+                    self.assertTrue(plan.query.owners <= bot._owned_dry_session._registered_owners)
                 else:
                     self.assertEqual(result.reason,"terrain_cell_changed")
                 await bot.close()
