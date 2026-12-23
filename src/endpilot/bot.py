@@ -9,7 +9,7 @@ from functools import partial, wraps
 from inspect import (
     getattr_static, isasyncgenfunction, isawaitable, iscoroutine, iscoroutinefunction, isfunction, signature,
 )
-from math import inf, isclose
+from math import inf, isclose, isfinite
 from re import Pattern, fullmatch
 from typing import Any, Literal, cast
 from uuid import UUID
@@ -91,7 +91,7 @@ from .navigation import (
     BlockPlacementGoal, NavigationEdit, NavigationEvent, NavigationGoal, NavigationPlan, NavigationResult, NavigationRules,
     _DEFAULT_SUPPORT_BLOCKS, _block_placement_probe, _tower_top_probe,
 )
-from .passages import _PassageClickUnavailable
+from .passages import _PassageClickUnavailable, _PassageObservation, _read_passage
 from .placement import (
     BoatPlacementResult, EntityPlacementResult, PlacementResult, observe_entity_placement, observe_placement,
     WaterBucketFillResult, observe_water_bucket_fill,
@@ -4012,6 +4012,107 @@ class Bot:
             raise RuntimeError("player has not joined")
         await self.wait_for_position_sync()
         await containers.click_block(position, blocks, face=face, click_pos=click_pos)
+
+    async def open_wooden_door(
+        self, lower: tuple[int, int, int], *, timeout: float = 5,
+    ) -> Literal["already_open", "opened", "unconfirmed"]:
+        """Observe or open a known, dry wooden door without toggling an open door.
+
+        Pass the lower half. To open a closed door, first aim at either half
+        and use an observed empty main hand. No aiming, movement, or terrain
+        request is performed here. This is an ordinary p2225 action, not an
+        owned navigation operation.
+
+        "opened" requires a matching server block change after one submitted
+        click; "already_open" needs no click. Neither result proves passage
+        or excludes concurrent server-side interactions. "unconfirmed" may
+        mean a click was submitted: there is no automatic retry.
+        """
+        if not isfinite(timeout) or timeout <= 0:
+            raise ValueError("door opening requires a positive finite timeout")
+        blocks, inventory, containers, session, movement = (
+            self._blocks, self._inventory, self._containers, self._session, self._movement,
+        )
+        if blocks is None or session is None:
+            raise RuntimeError("player has not joined")
+
+        def current():
+            if (self._blocks is not blocks or self._session is not session or self._movement is not movement
+                    or self._owned_dry_session is not None or self.session_end is not None
+                    or blocks._closed or blocks.dimension_id != dimension
+                    or self._inventory is not inventory or self._containers is not containers):
+                return None
+            state = _read_passage(blocks, lower)
+            return state if state is not None and len(state.parts) == 2 else None
+
+        def empty_hand():
+            if (inventory._selection_writes or inventory.held_item.predicted_count is not None
+                    or blocks.mining_target is not None or self._navigation_passage_permission() is False):
+                return False
+            slots = range(9) if inventory.held_item.selection_source == "default" else (inventory.selected_slot,)
+            return all((item := self._navigation_inventory_slot(inventory, slot)) is not None
+                       and (item.id, item.stack_size) == (0, 0) for slot in slots)
+
+        dimension = blocks.dimension_id
+        before = current()
+        if before is None:
+            return "unconfirmed"
+        if before.opened:
+            return "already_open"
+        if inventory is None or containers is None or movement is None or not empty_hand():
+            return "unconfirmed"
+
+        watch = None
+        def observed_external_open():
+            state = current()
+            return state is not None and state.opened and before.matches_toggle(state)
+
+        try:
+            async with asyncio.timeout(timeout):
+                await self.wait_for_position_sync(timeout)
+                if observed_external_open():
+                    return "already_open"
+                if current() != before or not empty_hand():
+                    return "unconfirmed"
+                hit = self.raycast_block(max_distance=4.)
+                x, y, z = lower
+                if (hit.status != "hit" or hit.dimension_id != dimension
+                        or hit.position not in (lower, (x, y + 1, z)) or hit.face not in range(6)
+                        or hit.click_pos is None or hit.distance is None or not 0 < hit.distance <= 4.):
+                    return "unconfirmed"
+                watch = _PassageObservation(blocks, lower, 2, self._navigation_passage_permission)
+                revision = watch.revision
+                eye = movement.input_position
+                slot, selection = inventory.selected_slot, inventory.selection_revision
+                watch.arm(before)
+                owner = asyncio.current_task()
+
+                def before_send():
+                    if owner is not None and owner.cancelling():
+                        raise asyncio.CancelledError
+                    if (current() != before or watch.revision != revision or movement.input_position != eye
+                            or inventory.selected_slot != slot or inventory.selection_revision != selection
+                            or not empty_hand() or self.raycast_block(max_distance=4.) != hit):
+                        raise _PassageClickUnavailable("wooden door opening changed before submission")
+                    watch.submitted = True
+
+                await containers.click_block(hit.position, blocks, face=hit.face, click_pos=hit.click_pos,
+                                             _before_send=before_send, _passage_owner=watch)
+                receipt = await asyncio.shield(watch.receipt)
+                if (receipt is not None and receipt[0].opened and before.matches_toggle(receipt[0])
+                        and watch.revision == receipt[1] and current() == receipt[0]):
+                    return "opened"
+        except _PassageClickUnavailable:
+            # Another actor may have already opened the door before this
+            # attempt reached the wire. In that case we did not toggle it.
+            if (watch is None or not watch.submitted) and observed_external_open():
+                return "already_open"
+        except TimeoutError:
+            pass
+        finally:
+            if watch is not None:
+                watch.release()
+        return "unconfirmed"
 
     async def place_block(
         self, against: tuple[int, int, int], *, face: int,
