@@ -120,7 +120,11 @@ def _remaining(point: XZ, target: Cell, heading: Heading) -> float:
 
 def _effort(state: _State, origin: XZ, target: Cell, heading: Heading, *,
             choices=_FULL_EFFORTS) -> float:
-    distance=_remaining(state.center(origin),target,heading)
+    return _aim_effort(state, origin, (target[0] + .5, target[2] + .5), heading, choices=choices)
+
+
+def _aim_effort(state: _State, origin: XZ, target: XZ, heading: Heading, *, choices=_FULL_EFFORTS) -> float:
+    distance=sum((t-p)*d for t,p,d in zip(target,state.center(origin),heading,strict=True))
     speed=sum(c*d for c,d in zip(state.carry,heading,strict=True))
     desired=distance*(1-_GROUND_DRAG)-speed
     return min(choices,key=lambda effort:abs(desired-_GROUND_ACCELERATION*effort))
