@@ -9,6 +9,18 @@ from ._navigation_plan import DryRoute, DryWorkBudget, NoDryRoute, dry_route_can
 from ._navigation_sections import SectionQuery
 from ._navigation_terrain import Cell, Rows, TerrainFit, TerrainRoles, fit_roles, fit_standing, signed_section, standing_box, rise_envelope, drop_phases
 
+# Side rows a normal signed frontier can pre-register around its center.
+_FRONTIER_SIDE_RADIUS = 3
+_DIRECTIONS = ((0,0,1),(1,0,0),(0,0,-1),(-1,0,0))
+
+def _distance(cell, goal_xz):
+    return abs(cell[0]-goal_xz[0])+abs(cell[2]-goal_xz[1])
+
+def _local_retreat_stance(start, stance, goal_xz):
+    return (stance[1]==start[1]
+            and 0<abs(stance[0]-start[0])+abs(stance[2]-start[2])<=_FRONTIER_SIDE_RADIUS
+            and _distance(stance,goal_xz)>=_distance(start,goal_xz)>0)
+
 @dataclass(frozen=True, slots=True)
 class FrontierProposal:
     route: DryRoute
@@ -71,7 +83,7 @@ def _next_query(stance, direction, rows, oldkeys, registered, allows):
     across=2-axis
     keys=set(query.keys)
     expanded=frozenset((*pos[:across],coord,*pos[across+1:])
-                       for pos in owners for coord in range(stance[across]-3,stance[across]+4)
+                       for pos in owners for coord in range(stance[across]-_FRONTIER_SIDE_RADIUS,stance[across]+_FRONTIER_SIDE_RADIUS+1)
                        if signed_section((*pos[:across],coord,*pos[across+1:])) in keys)
     expanded=owners|expanded
     expanded |= frozenset((x,yy,z) for x,y,z in expanded
@@ -81,12 +93,37 @@ def _next_query(stance, direction, rows, oldkeys, registered, allows):
         query=SectionQuery(expanded)
     return query, frozenset(present)
 
+def _options(stance, rows, oldkeys, registered, allows, goal_xz):
+    for dx,dy,dz in _DIRECTIONS:
+        next_cell = (stance[0]+dx,stance[1],stance[2]+dz)
+        if _distance(next_cell,goal_xz) >= _distance(stance,goal_xz):
+            continue
+        if q:=_next_query(stance,(dx,dy,dz),rows,oldkeys,registered,allows):
+            yield (dx,dy,dz),*q
+
+
+def has_local_retreat_scope(rows, reads, allows, goal_xz, start, *, visited, budget):
+    """Cheap bounded admission; no A* or additional signed permissions."""
+    oldkeys = {key for query in reads for key in query.keys}
+    registered = frozenset().union(*(query.owners for query in reads))
+    y=start[1]
+    for dx in range(-_FRONTIER_SIDE_RADIUS,_FRONTIER_SIDE_RADIUS+1):
+        for dz in range(-_FRONTIER_SIDE_RADIUS,_FRONTIER_SIDE_RADIUS+1):
+            candidate=(start[0]+dx,y,start[2]+dz)
+            if candidate in visited or candidate not in rows or not _local_retreat_stance(start,candidate,goal_xz):
+                continue
+            budget.spend()
+            if next(_options(candidate,rows,oldkeys,registered,allows,goal_xz),None):
+                return True
+    return False
+
+
 def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callable[[SectionQuery],bool],
                      goal_xz: tuple[int,int], start: Cell, ready, look, *,
                      visited: frozenset[Cell], budget: DryWorkBudget, remaining_frames: int,
                      remaining_ns: int, terminal: DryFrame|None=None, forward_history: tuple[float,...]=(),
                      stage_cap: int=5, resume_drop: bool=False,
-                     strict_refusal: bool=False) -> FrontierProposal:
+                     strict_refusal: bool=False, retreat: bool=False) -> FrontierProposal:
     """Bounded selection of a reachable neutral cut; never complete a global goal."""
     if (not reads or type(stage_cap) is not int or not 1<=stage_cap<=5 or len(reads)>=stage_cap
             or type(remaining_frames) is not int or not 1<remaining_frames
@@ -94,6 +131,8 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
         raise NoDryRoute("frontier_budget")
     if resume_drop and (terminal is None or start[1] <= -63):
         raise NoDryRoute("frontier_drop_unavailable")
+    if retreat and (terminal is None or resume_drop):
+        raise NoDryRoute("frontier_retreat_unavailable")
     oldkeys=set(); registered=frozenset()
     for query in reads:
         if not oldkeys.isdisjoint(query.keys) or not allows(query):
@@ -110,7 +149,7 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
             raise NoDryRoute("frontier_opening_unavailable")
     else:
         look=terminal.look
-    def distance(c): return abs(c[0]-goal_xz[0])+abs(c[2]-goal_xz[1])
+    def distance(c): return _distance(c,goal_xz)
     initial_distance=distance(start)
     if not initial_distance:
         raise NoDryRoute("local_goal_not_frontier")
@@ -120,6 +159,15 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
         ys = range(max(-63, start[1] - 2), min(317, start[1] + 2) + 1)
     else:
         ys = (start[1],)
+    def eligible(c):
+        if c in visited or not distance(c):
+            return False
+        if not retreat:
+            return distance(c)<initial_distance
+        # One local, level exploration handoff. Never jump back to a
+        # remote frontier or turn this into an intermediate goal.
+        return _local_retreat_stance(start,c,goal_xz)
+
     attempts=searches=0
     motion_refusal = None
 
@@ -127,7 +175,7 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
         nonlocal attempts, searches, motion_refusal
         # Candidate enumeration is bounded by the existing 4096 registered
         # owners; search work and compiler attempts are separately bounded.
-        points=sorted((p for p in rows if p[1] in heights and 0<distance(p)<initial_distance and p not in visited),
+        points=sorted((p for p in rows if p[1] in heights and eligible(p)),
                       key=lambda p:(distance(p),abs(p[1]-start[1]),p))
         bounds=(min(p[0] for p in rows)+1,min(p[2] for p in rows)+1,
                 max(p[0] for p in rows)-1,max(p[2] for p in rows)-1)
@@ -137,14 +185,8 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
             budget.spend()
             if fit_standing(stance,stance,rows) is not TerrainFit.CLEAR:
                 continue
-            options=[]
-            for dx,dz in ((0,1),(1,0),(0,-1),(-1,0)):
-                d=(dx,0,dz)
-                if distance((stance[0]+dx,stance[1],stance[2]+dz))>=distance(stance):
-                    continue
-                if q:=_next_query(stance,d,rows,oldkeys,registered,allows):
-                    options.append((d,*q))
-            if not options:
+            option=next(_options(stance,rows,oldkeys,registered,allows,goal_xz),None)
+            if option is None:
                 continue
             searches+=1
             if searches>8 or attempts>=3:
@@ -166,7 +208,7 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
                     deps=_route_owners(route)
                     if not deps<=rows.keys():
                         continue
-                    d,q,known=options[0]
+                    d,q,known=option
                     return FrontierProposal(route,frames,deps|known,q,d)
             except NoDryRoute as error:
                 if str(error)=="planning_budget": raise
@@ -191,7 +233,11 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
     # exhaustion from an existing route that could not compile.
     if strict_refusal and motion_refusal is not None:
         raise motion_refusal
-    raise NoDryRoute("frontier_geometry_unproven")
+    failure=NoDryRoute("frontier_geometry_unproven")
+    # The independent per-cut search/compile limits remain available to an
+    # exploration only if neither strict pass spent any of them.
+    failure.no_signed_candidate = searches==0
+    raise failure
 
 @dataclass(frozen=True, slots=True)
 class InitialFrontier:
@@ -230,7 +276,7 @@ def initial_frontier(ready, look, goal_xz: tuple[int, int]) -> InitialFrontier:
         base = standing_box(start, far).owners
         owners = frozenset((*p[:across], side, *p[across + 1:])
                            for p in base
-                           for side in range(start[across] - 3, start[across] + 4)
+                           for side in range(start[across] - _FRONTIER_SIDE_RADIUS, start[across] + _FRONTIER_SIDE_RADIUS + 1)
                            if signed_section((*p[:across], side, *p[across + 1:])) in keys)
         if not required <= owners:
             continue
@@ -249,7 +295,7 @@ def initial_frontier(ready, look, goal_xz: tuple[int, int]) -> InitialFrontier:
         # Keep exactly the same signed section keys and vertical roles.
         shoulders = frozenset((*p[:across], side, *p[across+1:])
                               for p in base
-                              for side in (start[across] - 4, start[across] + 4)
+                              for side in (start[across] - _FRONTIER_SIDE_RADIUS - 1, start[across] + _FRONTIER_SIDE_RADIUS + 1)
                               if signed_section((*p[:across], side, *p[across+1:])) in keys)
         fringe = shoulders-owners if len(owners | shoulders)<4096 else frozenset()
         try:

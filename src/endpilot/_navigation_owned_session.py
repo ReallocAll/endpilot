@@ -10,7 +10,10 @@ from time import perf_counter_ns
 from bedrock_protocol import DecodeError
 
 from ._navigation_dry_action import DryActionPlan, NeedLowerHeight, NeedSupplementalRead
-from ._navigation_frontier import _route_owners, finish_frontier, initial_frontier, propose_frontier
+from ._navigation_frontier import (
+    _local_retreat_stance, _route_owners, finish_frontier, has_local_retreat_scope,
+    initial_frontier, propose_frontier,
+)
 from ._navigation_motion import DryFrame, NoDryMotion, _MAX_PROGRAM_FRAMES, forward_tail
 from ._navigation_opening import OpeningCapture
 from ._navigation_plan import DryRoute, DryWorkBudget, NoDryRoute
@@ -1012,6 +1015,7 @@ class OwnedDrySession:
         start = opening_cut.start
         terminal = None
         previous_level = False
+        retreated = False
         history = ()
         last_tick = None
         earliest_ns = 0
@@ -1035,14 +1039,16 @@ class OwnedDrySession:
                                        terminal=terminal, forward_history=history,
                                        budget=budget, max_frames=limit, resume_drop=resume_drop)
 
-            def frontier(*, resume_drop=False):
+            def frontier(*, resume_drop=False, retreat=False):
                 return propose_frontier(
                     clean, tuple(q for q, _ in self._reads), self.publication.allows,
                     goal.position, start, self.opening.ready, self.opening.look,
                     visited=frozenset(visited), budget=budget, remaining_frames=remaining,
                     remaining_ns=remaining_ns, terminal=terminal, forward_history=history,
-                    resume_drop=resume_drop, strict_refusal=previous_level)
+                    resume_drop=resume_drop, strict_refusal=previous_level,
+                    **({"retreat": True} if retreat else {}))
 
+            exploring = False
             local = finish()
             if local is None:
                 try:
@@ -1061,15 +1067,41 @@ class OwnedDrySession:
                     if local is None:
                         if last_cut:
                             raise
-                        proposal = frontier(resume_drop=True)
+                        try:
+                            proposal = frontier(resume_drop=True)
+                        except NoDryRoute as drop_refused:
+                            if (retreated or not getattr(error, "no_signed_candidate", False)
+                                    or not getattr(drop_refused, "no_signed_candidate", False)
+                                    or not self._current()):
+                                raise
+                            if not has_local_retreat_scope(
+                                    clean,tuple(q for q,_ in self._reads),self.publication.allows,
+                                    goal.position,start,visited=visited,budget=budget):
+                                raise
+                            # The strict passes found no signed endpoint to
+                            # search. Use only the live remainder of this cut.
+                            remaining_ns = min(remaining_ns, int((self._deadline
+                                - asyncio.get_running_loop().time()) * 1_000_000_000)
+                                - max(0, earliest_ns - perf_counter_ns()))
+                            limit = min(_MAX_PROGRAM_FRAMES, remaining, remaining_ns // TICK_PERIOD_NS)
+                            if limit <= 0:
+                                raise
+                            try:
+                                proposal = frontier(retreat=True)
+                            except (NoDryRoute, NoDryMotion):
+                                raise drop_refused from None
+                            exploring = True
             if local is None:
                 route, frames, needed = proposal.route, proposal.frames, proposal.dependencies
                 next_start = route.cells[-1]
                 following = tuple(a + b for a, b in zip(next_start, proposal.outward, strict=True))
                 required = standing_box(next_start, following).owners & proposal.next_query.owners
                 distance = lambda cell: abs(cell[0] - goal.position[0]) + abs(cell[2] - goal.position[1])
-                if (route.cells[0] != start or next_start in visited
-                        or not 0 < distance(next_start) < distance(start)
+                delta = distance(next_start) - distance(start)
+                explore_step = (exploring and _local_retreat_stance(start,next_start,goal.position)
+                                and all(cell[1]==start[1] for cell in route.cells))
+                if (route.cells[0] != start or next_start in visited or not distance(next_start)
+                        or (not explore_step if exploring else delta>=0)
                         or not required or not self.publication.allows(proposal.next_query)
                         or len(frames) >= remaining):
                     raise NoDryRoute("frontier_scope_unavailable")
@@ -1105,6 +1137,7 @@ class OwnedDrySession:
             previous_level = all(cell[1] == start[1] for cell in route.cells)
             visited.add(start)
             start = next_start
+            retreated |= exploring
             self._handoff = terminal, self._definite_frames
 
     async def navigate(self, goal, *, ticks: int, timeout: float) -> NavigationResult:
