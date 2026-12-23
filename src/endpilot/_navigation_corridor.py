@@ -35,9 +35,13 @@ class LevelCorridorRoute:
 
 def _axes(start: Cell, target: Cell) -> tuple[int, int] | None:
     dx, dz = target[0] - start[0], target[2] - start[2]
-    if start[1] != target[1] or bool(dx) == bool(dz) or not 2 <= abs(dx or dz) <= _MAX_TRAVEL:
+    if start[1] != target[1]:
         return None
-    return (2, 0) if dx else (0, 2)  # side axis, travel axis
+    if 2 <= abs(dx) <= _MAX_TRAVEL and abs(dz) <= 1:
+        return 2, 0  # side axis, travel axis
+    if 2 <= abs(dz) <= _MAX_TRAVEL and abs(dx) <= 1:
+        return 0, 2
+    return None
 
 
 def _flank(pos: Cell, axis: int, step: int) -> Cell:
@@ -51,7 +55,13 @@ def corridor_owners(start: Cell, target: Cell, original: frozenset[Cell], keys) 
     if axes is None:
         return frozenset()
     side, _ = axes
+    offset = target[side] - start[side]
     allowed = set(keys)
+    if offset:
+        # Both leaves and the whole swept rectangle must already fit
+        # the ordinary query. No extra owner or section for a skew opening.
+        band = standing_box(start, target).owners
+        return band if band <= original and all(signed_section(p) in allowed for p in band) else frozenset()
     out = frozenset()
     for step in (-1, 1):
         try:
@@ -100,10 +110,14 @@ def compile_corridor(start, target, ready, look, rows: Rows, *, max_frames, work
         raise NoDryRoute("level_corridor_unproved")
     side, forward = axes
     sign = 1 if target[forward] > start[forward] else -1
+    offset = target[side] - start[side]
     scope = None
-    for shift in (-1, 1):
-        other_start, other_end = _flank(start, side, shift), _flank(target, side, shift)
-        band = standing_box(other_start, target).owners
+    shifts = (offset,) if offset else (-1, 1)
+    for shift in shifts:
+        other_start = _flank(start, side, shift)
+        other_end = _flank(target, side, -shift if offset else shift)
+        footprint = (start if offset else other_start, target)
+        band = standing_box(*footprint).owners
         if not band <= rows.keys():
             continue
         for along in range(start[forward] + sign, target[forward], sign):
@@ -118,12 +132,12 @@ def compile_corridor(start, target, ready, look, rows: Rows, *, max_frames, work
                 continue
             if scope is not None:
                 raise NoDryRoute("level_corridor_multiple_portals")
-            scope = (a, left[1], right[1], other_start, other_end)
+            scope = (a, left[1], right[1], other_start, other_end, footprint)
     if scope is None:
         raise NoDryRoute("level_corridor_unproved")
-    a, left, right, other_start, other_end = scope
+    a, left, right, other_start, other_end, footprint = scope
     seam = a[side] + 1.
-    side_center = start[side] + .5
+    side_center = target[side] + .5
     entry, exit = start[forward] + .5, target[forward] + .5
     # Side boxes are certified to face outwards. Compute the retained
     # center band from the leaf faces after inclusion of model margin.
@@ -148,9 +162,17 @@ def compile_corridor(start, target, ready, look, rows: Rows, *, max_frames, work
     exit_hi = exit+.5 if sign > 0 else far - _MARGIN - _SEPARATION
     # The full compiler footprint remains in force even where our limits
     # are wider along travel: a stop may brake slightly beyond an anchor.
+    entry_limits = None
+    if offset:
+        # Keep the entire turn lane, including braking carry and packed
+        # endpoints, in its end row with explicit positive separation.
+        # This narrows center-space only, not the existing body envelope.
+        turn_slack = .5 - _MARGIN - _SEPARATION
+        entry_limits = bounds(seam-1., entry-turn_slack, seam+1., entry+turn_slack)
+        exit_lo, exit_hi = max(exit_lo, exit-turn_slack), min(exit_hi, exit+turn_slack)
     legs = (
-        LevelWaypoint(xz(seam, entry), (other_start, start)),
-        LevelWaypoint(xz(seam, exit), (other_start, target),
+        LevelWaypoint(xz(seam, entry), (other_start, start), entry_limits),
+        LevelWaypoint(xz(seam, exit), footprint,
                       bounds(seam-half, f0-.5, seam+half, f1+.5)),
         LevelWaypoint(xz(side_center, exit), (other_end, target),
                       bounds(side_center-1.5, exit_lo, side_center+1.5, exit_hi)),

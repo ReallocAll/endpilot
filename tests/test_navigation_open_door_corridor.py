@@ -154,3 +154,128 @@ class CorridorSession(IsolatedAsyncioTestCase):
                 if mode=="complete":
                     self.assertEqual(r.reason,"effect_unobserved")
                 await bot.close()
+
+
+def opposite_lane_fixture():
+    """Synthetic corridor, different origin cells and a larger northbound span."""
+    ready = (4.5, 72.62001037597656, 12.5)
+    goal = XZGoal((5, 7))
+    doors = half_blocks((4,71,9), (5,71,9), "west")
+    return ready,goal,doors
+
+
+class OppositeLanePortalGeometry(TestCase):
+    def test_different_side_centers_and_no_read_expansion(self):
+        p = Protocol(2225)
+        ready, goal, doors = opposite_lane_fixture()
+        plan = DryActionPlan.from_opening(ready,LOOK,goal)
+        # Both opposite lanes were already covered by ordinary planner scope.
+        self.assertEqual(plan.corridor_query,plan.query)
+        self.assertEqual(plan.read_stages[0].query,plan.query)
+        self.assertEqual(len(plan.read_stages),1)
+        from endpilot._navigation_corridor import corridor_owners
+        from endpilot._navigation_terrain import standing_box
+        band=standing_box(plan.start,plan.target).owners
+        self.assertEqual(corridor_owners(plan.start,plan.target,plan.query.owners,()), frozenset())
+        self.assertEqual(corridor_owners(plan.start,plan.target,plan.query.owners-{min(band)},plan.query.keys),
+                         frozenset())
+        raw=p.encode(door_reply(p,plan,plants=doors))
+        with self.assertRaisesRegex(NoDryRoute,"geometry_unproven"):
+            plan.compile(p,raw)
+        route,frames=plan.compile_open_corridor(p,raw,max_frames=80,dirty=frozenset(),
+                                                work_budget=DryWorkBudget())
+        self.assertIs(type(route),LevelCorridorRoute)
+        self.assertEqual([leg.target for leg in route.waypoints],[(5.,12.5),(5.,7.5),(5.5,7.5)])
+        self.assertTrue(route.dependencies <= plan.query.owners)
+        self.assertEqual(frames[-1].look,(0.,-90.))
+        self.assertLess(abs(frames[-1].position[0]-5.5),.12)
+        self.assertLess(abs(frames[-1].position[2]-7.5),.12)
+        self.assertEqual(frames[-1].delta,(0.,0.,0.))
+        self.assertTrue(all(not f.jump_edge for f in frames))
+        ordinary,_=plan.compile(p,p.encode(door_reply(p,plan,plants={})))
+        self.assertIs(type(ordinary),DryRoute)
+
+    def test_synthetic_rotation_reflects_both_side_endpoints(self):
+        p=Protocol(2225)
+        ready=(2.5,66.62001037597656,6.5)
+        plan=DryActionPlan.from_opening(ready,(0.,90.),XZGoal((7,5)))
+        doors=half_blocks((5,65,5),(5,65,6),"north")
+        raw=p.encode(door_reply(p,plan,plants=doors))
+        route,frames=plan.compile_open_corridor(p,raw,max_frames=80,dirty=frozenset(),
+                                                work_budget=DryWorkBudget())
+        self.assertEqual([leg.target for leg in route.waypoints],[(2.5,6.),(7.5,6.),(7.5,5.5)])
+        self.assertEqual(frames[-1].look,(0.,180.))
+        self.assertLess(abs(frames[-1].position[2]-5.5),.12)
+
+    def test_never_cross_second_portal_or_expand_unknown_geometry(self):
+        from endpilot.block_data import _lookup_state_ids
+        p=Protocol(2225)
+        ready, goal, doors=opposite_lane_fixture()
+        plan=DryActionPlan.from_opening(ready,LOOK,goal)
+        for options in (dict(actor=(5,71,8)),dict(wet=(5,72,9))):
+            with self.subTest(options=options),self.assertRaises(UnusableSectionReply):
+                plan.compile_open_corridor(p,p.encode(door_reply(p,plan,plants=doors,**options)),
+                                           max_frames=80,dirty=frozenset(),work_budget=DryWorkBudget())
+        unknown=_lookup_state_ids("minecraft:chest",{"minecraft:cardinal_direction":"west"})[1]
+        for edit,msg in (
+            ({(6,71,7):unknown},"waypoint_geometry_unproven"),
+            (half_blocks((4,71,10),(5,71,10),"west"),"multiple_portals"),
+            ({(4,72,9):_stock("air")},"level_corridor_unproved"),
+        ):
+            with self.subTest(msg=msg),self.assertRaisesRegex((NoDryRoute,NoDryMotion),msg):
+                plan.compile_open_corridor(p,p.encode(door_reply(p,plan,plants=doors|edit)),
+                                           max_frames=80,dirty=frozenset(),work_budget=DryWorkBudget())
+        for goal in (XZGoal((5,11)),XZGoal((6,7)),XZGoal((5,2)),FootGoal((5,71,7))):
+            self.assertIsNone(DryActionPlan.from_opening(ready,LOOK,goal).corridor_query)
+
+
+class OppositeLanePortalSession(IsolatedAsyncioTestCase):
+    async def test_same_real_sdk_reader_watch_and_dirty_refusals_only_synthetic_wire(self):
+        ready,goal,doors=opposite_lane_fixture()
+        for mode in ("pass","edit_before","edit_during","unannounced"):
+            with self.subTest(mode=mode):
+                plan=DryActionPlan.from_opening(ready,LOOK,goal)
+                cols=tuple(sorted({(x,z) for x,_,z in plan.query.keys}))
+                bot,wire,_,_,_=await stock.OwnedDrySessionContracts.make_bot(
+                    self,dynamic_goal=goal.position,dynamic_columns=() if mode=="unannounced" else cols,
+                    opening_ready=ready,place_registry=True)
+                p,b=bot.protocol,bot.protocol.binding
+                raw=p.encode(door_reply(p,plan,plants=doors))
+                route,frames=plan.compile_open_corridor(p,raw,max_frames=80,dirty=frozenset(),
+                                                        work_budget=DryWorkBudget())
+                reader,owner=bot.packets._reader_task,bot.packets._input_owner
+                driver=bot._owned_dry_session
+                x,y,z=(4,71,9)
+                edit=b.UpdateBlockPacket(pos=b.BlockPos(x=x,y=y,z=z),runtime_id=_stock("stone"))
+                seen=0
+
+                async def send(packet):
+                    nonlocal seen
+                    if type(packet) is b.SubChunkRequestPacket:
+                        if mode=="edit_before":
+                            wire.emit(edit)
+                        wire.emit_raw(raw)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        seen+=1
+                        self.assertIs(bot.packets._reader_task,reader)
+                        self.assertIs(driver.owner,owner)
+                        self.assertEqual(driver._registered_owners,plan.query.owners)
+                        self.assertTrue(route.dependencies<=driver._watched_owners)
+                        self.assertEqual(p.encode(packet),p.encode(frames[seen-1].packet(p,seen)))
+                        if seen==6 and mode=="edit_during":
+                            wire.emit(edit)
+
+                wire.on_send=send
+                clock=stock._VirtualInputClock()
+                with (patch.object(bot._session,"clock",clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+                    result=await bot.navigate(goal,ticks=80,timeout=5)
+                self.assertEqual(seen,len(frames) if mode=="pass" else 6 if mode=="edit_during" else 0)
+                self.assertEqual(sum(type(q) is b.SubChunkRequestPacket for q in wire.sent),
+                                 0 if mode=="unannounced" else 1)
+                if mode=="pass":
+                    self.assertEqual(result.reason,"effect_unobserved")
+                self.assertIsNone(result.stand_position)
+                self.assertFalse(driver.has_predicted_placement())
+                await bot.close()
