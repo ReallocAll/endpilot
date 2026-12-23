@@ -18,6 +18,7 @@ from endpilot.navigation import FootGoal, XZGoal
 from endpilot.protocol import Protocol, read_batch
 
 _AIR=3690217760
+_STONE=_lookup_state_ids("minecraft:stone", {})[1]
 
 
 def signed_varint(value):
@@ -754,13 +755,25 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
     async def test_matching_receipt_duplicate_and_inflight_edit_stop(self):
         import asyncio
 
-        for fault in ("duplicate", "edit", "correction"):
+        for fault in ("duplicate", "edit", "correction", "same", "unknown", "block_event", "aggregate", "synced"):
             with self.subTest(fault=fault):
                 bot, wire, plan, response, goal = await self.make_bot()
                 b = bot.protocol.binding
                 observed = asyncio.Event()
-                edit = (b.UpdateBlockPacket(pos=b.BlockPos(x=3, y=84, z=4))
-                        if fault == "edit" else b.CorrectPlayerMovePredictionPacket())
+                pos = b.BlockPos(x=3, y=84, z=4)
+                edit = {
+                    "edit": b.UpdateBlockPacket(pos=pos,runtime_id=_STONE),
+                    "same": b.UpdateBlockPacket(pos=pos,runtime_id=_AIR),
+                    "unknown": b.UpdateBlockPacket(pos=pos,runtime_id=1),
+                    "block_event": b.BlockEventPacket(pos=pos),
+                    "aggregate": b.UpdateSubChunkBlocksPacket(
+                        sub_chunk_block_position=b.BlockPos(x=0,y=80,z=0),
+                        blocks_changed=b.UpdateSubChunkBlocksChangedInfo(standards=[
+                            b.UpdateSubChunkNetworkBlockInfo(pos=b.BlockPos(x=10,y=84,z=4),runtime_id=_AIR),
+                            b.UpdateSubChunkNetworkBlockInfo(pos=pos,runtime_id=_STONE),
+                        ])),
+                    "synced": b.UpdateBlockSyncedPacket(pos=pos,runtime_id=_STONE),
+                }.get(fault, b.CorrectPlayerMovePredictionPacket())
                 bot.packets.subscribe_raw(
                     lambda raw: observed.set() if raw.packet_id == type(edit).ID else None)
 
@@ -775,8 +788,26 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 result = await bot.navigate(goal, timeout=3)
                 expected = {"duplicate": (0, "terrain_receipt_replaced"),
                             "edit": (1, "terrain_cell_changed"),
-                            "correction": (1, "navigation_prediction_corrected")}[fault]
+                            "correction": (1, "navigation_prediction_corrected"),
+                            "same": (1, "terrain_cell_changed"), "unknown": (1, "terrain_cell_changed"),
+                            "block_event": (1, "terrain_cell_changed"), "aggregate": (1, "terrain_cell_changed"),
+                            "synced": (1, "terrain_cell_changed")}[fault]
                 self.assertEqual((result.frames, result.reason), expected)
+                diagnostic=result.terrain_update
+                if fault in ("duplicate","correction"):
+                    self.assertIsNone(diagnostic)
+                else:
+                    self.assertEqual((diagnostic.position,diagnostic.kind),((3,84,4),type(edit).__name__))
+                    if fault=="block_event":
+                        self.assertEqual((diagnostic.layer,diagnostic.before,diagnostic.after),(None,None,None))
+                    else:
+                        self.assertEqual((diagnostic.layer,diagnostic.before.name),(0,"minecraft:air"))
+                        if fault=="unknown":
+                            self.assertIsNone(diagnostic.after)
+                        elif fault=="same":
+                            self.assertEqual(diagnostic.before,diagnostic.after)
+                        else:
+                            self.assertEqual(diagnostic.after.runtime_id,_STONE)
                 self.assertEqual(len([packet for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket]),
                                  expected[0])
                 self.assertIs(bot.packets._input_owner, bot._movement._input_owner)

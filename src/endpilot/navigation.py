@@ -570,6 +570,22 @@ class NavigationPlan:
 
 
 @dataclass(frozen=True, slots=True)
+class NavigationTerrainUpdate:
+    """The first watched-cell notice that stopped navigation.
+
+    Before is the applicable planning observation, not necessarily the
+    instant before the notice. After is the state reported by that notice.
+    Unknown states are None; equal states can be re-announced by a server.
+    """
+
+    position: Cell
+    kind: str
+    layer: int | None
+    before: BlockState | None
+    after: BlockState | None
+
+
+@dataclass(frozen=True, slots=True)
 class NavigationResult:
     """An execution outcome, submitted moving frames and final block faces.
 
@@ -582,6 +598,8 @@ class NavigationResult:
     stand_position: Cell | None = None
     matches: tuple[BlockFaceMatch, ...] = ()
     reason: str | None = None
+    terrain_update: NavigationTerrainUpdate | None = field(
+        default=None, kw_only=True, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

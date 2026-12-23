@@ -17,10 +17,10 @@ from ._navigation_plan import DryRoute, DryWorkBudget, NoDryRoute
 from ._navigation_predicted_place import LevelPlacementOrigin, level_placement_origin, plain_placement_state
 from ._navigation_sections import SectionQuery
 from ._navigation_terrain import Cell, _dry_primary, _dry_states, standing_box
-from .block_data import vanilla_block_state
-from .blocks import Blocks
+from .block_data import _vanilla_state_properties, vanilla_block_state
+from .blocks import BlockState, Blocks
 from .client_clock import TICK_PERIOD_NS, _skip_expired_input_slots
-from .navigation import FootGoal, NavigationResult, XZGoal
+from .navigation import FootGoal, NavigationResult, NavigationTerrainUpdate, XZGoal
 from .placement import _PlacementInputStopped, observe_placement
 from .protocol import RawPacket
 
@@ -179,6 +179,7 @@ class OwnedDrySession:
         self.reader = None
         self._changed = asyncio.Event()
         self._reason = None
+        self._terrain_notice = None
         self._used = False
         self._retired = False
         self._task = None
@@ -829,7 +830,10 @@ class OwnedDrySession:
                     self._reply = raw
             else:
                 for pos in self._edited_cells(packet):
+                    first = self._reason is None
                     self._observe_owner_change(pos)
+                    if first and self._reason == "terrain_cell_changed":
+                        self._terrain_notice = self._terrain_notice_at(packet, pos)
         except (DecodeError, TypeError, ValueError):
             self._invalidate("terrain_observation_invalid")
 
@@ -850,6 +854,47 @@ class OwnedDrySession:
             return (_xyz(change.pos) for layer in (packet.blocks_changed.standards, packet.blocks_changed.extras)
                     for change in layer)
         return (_xyz(packet.pos),)
+
+    def _terrain_notice_at(self, notice, pos):
+        # Only copy typed metadata for the cell that already stopped the run.
+        b = self.protocol.binding
+        layer = reported = None
+        if type(notice) in (b.UpdateBlockPacket, b.UpdateBlockSyncedPacket):
+            layer, reported = int(notice.layer), int(notice.runtime_id)
+        elif type(notice) is b.UpdateSubChunkBlocksPacket:
+            changes = (notice.blocks_changed.standards, notice.blocks_changed.extras)
+            for i, entries in enumerate(changes):
+                if (match := next((e for e in entries if _xyz(e.pos) == pos), None)) is not None:
+                    layer, reported = i, int(match.runtime_id)
+                    break
+        return pos, type(notice).__name__, layer, reported
+
+    def _terrain_result(self):
+        if self._terrain_notice is None:
+            return None
+        pos, kind, layer, reported = self._terrain_notice
+        before = None
+        # Earlier disjoint cuts may no longer be retained. Do not consult
+        # the mutable world cache or retain additional original messages.
+        if (layer in (0, 1) and self._query is not None
+                and pos in self._query.owners and self._reply is not None):
+            try:
+                row = self._query.decode(self.protocol, self._reply).get(pos)
+                if row is not None:
+                    before = row[layer]
+            except (TypeError, ValueError):
+                pass
+
+        def state(runtime):
+            known = None if runtime is None else vanilla_block_state(runtime, hashed=True)
+            return None if known is None else BlockState(
+                runtime, known.name, _vanilla_state_properties(known.name, runtime, hashed=True))
+
+        return NavigationTerrainUpdate(pos, kind, layer, state(before), state(reported))
+
+    def _navigation_result(self):
+        return NavigationResult("unknown", self._definite_frames, reason=self._reason,
+                                terrain_update=self._terrain_result())
 
     def _observe_owner_change(self, pos):
         if pos in self._watched_owners:
@@ -1152,7 +1197,7 @@ class OwnedDrySession:
                     await self._drive_dynamic(opening_cut, goal, ticks)
                     if self._reason is None:
                         self._invalidate("effect_unobserved")
-                    return NavigationResult("unknown", self._definite_frames, reason=self._reason)
+                    return self._navigation_result()
                 stages = self._plan.read_stages
                 self._read_cuts.extend(_ReadCut(stage.query, stage.required_owners) for stage in stages)
                 rows = {}
@@ -1275,4 +1320,4 @@ class OwnedDrySession:
             self._retire()
             if acquired:
                 self.movement._action_lock.release()
-        return NavigationResult("unknown", self._definite_frames, reason=self._reason)
+        return self._navigation_result()
