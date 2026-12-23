@@ -96,15 +96,19 @@ def _check_local_pairs(rows: Rows, roles: TerrainRoles, feet: int, lanes: tuple[
     return TerrainRoles(roles.owners-resolved, roles.support, roles.body-resolved)
 
 
-# Stock p2225 collision data bounds all 16 connection states of each of
-# these two wooden fences at one full horizontal cell and 1.5 blocks high.
-# This is not an owner-contained shape: only a separated level lane can
-# prove it irrelevant. Leave positive separation beyond the usual margin.
-_FENCE_HALO_NAMES = frozenset(("minecraft:oak_fence", "minecraft:spruce_fence"))
-_FENCE_SEPARATION = 1 / 64
+# p2225 stock collision bounds across all connection/orientation states.
+# These bounds prove only noncontact, never body clearance or footing.
+_HALO_HEIGHT = {
+    "minecraft:oak_fence": 1.5,
+    "minecraft:spruce_fence": 1.5,
+    "minecraft:oak_stairs": 1.,
+    "minecraft:spruce_stairs": 1.,
+    "minecraft:birch_stairs": 1.,
+}
+_HALO_SEPARATION = 1 / 64
 
 
-def _separate_halo_fence(lane: Box, a: XZ, b: XZ, cell: Cell) -> Box:
+def _separate_halo_cell(lane: Box, a: XZ, b: XZ, cell: Cell, *, reason: str) -> Box:
     margin = _LANE_HALF_WIDTH + _LANE_MARGIN
     x, _, z = cell
     low = (x - margin, z - margin)
@@ -113,22 +117,22 @@ def _separate_halo_fence(lane: Box, a: XZ, b: XZ, cell: Cell) -> Box:
         return lane
     # Narrow the *center* lane on a side that keeps both endpoints. Every
     # intermediate nominal and wire-rounded center must still stay inside
-    # this narrower lane; neither the body margin nor the fence is shrunk.
+    # this narrower lane; neither the body margin nor the block envelope is shrunk.
     anchors = (a, b, _wire_center(a), _wire_center(b))
     for i in (0, 1):
         cut = list(lane)
-        if max(p[i] for p in anchors) <= low[i] - _FENCE_SEPARATION:
-            cut[i + 2] = min(cut[i + 2], low[i] - _FENCE_SEPARATION)
-        elif min(p[i] for p in anchors) >= high[i] + _FENCE_SEPARATION:
-            cut[i] = max(cut[i], high[i] + _FENCE_SEPARATION)
+        if max(p[i] for p in anchors) <= low[i] - _HALO_SEPARATION:
+            cut[i + 2] = min(cut[i + 2], low[i] - _HALO_SEPARATION)
+        elif min(p[i] for p in anchors) >= high[i] + _HALO_SEPARATION:
+            cut[i] = max(cut[i], high[i] + _HALO_SEPARATION)
         else:
             continue
         if all(_inside(p, tuple(cut)) for p in anchors):
             return tuple(cut)
-    raise NoDryMotion("waypoint_fence_envelope_contact")
+    raise NoDryMotion(reason)
 
 
-def _separate_fence_halo(roles: TerrainRoles, rows: Rows, feet: int,
+def _separate_known_halo(roles: TerrainRoles, rows: Rows, feet: int,
                          lanes: list[Box], points: tuple[XZ, ...]) -> frozenset[Cell]:
     separated = set()
     for cell in sorted(roles.owners - roles.support - roles.body):
@@ -136,14 +140,17 @@ def _separate_fence_halo(roles: TerrainRoles, rows: Rows, feet: int,
         if type(row) is not tuple or len(row) != 2 or type(row[0]) is not int or row[1] is not None:
             continue
         state = vanilla_block_state(row[0], hashed=True)
-        if (state is None or state.name not in _FENCE_HALO_NAMES or state.unresolved_overhang
+        height = _HALO_HEIGHT.get(state.name) if state is not None else None
+        if (height is None or state.unresolved_overhang
                 or not state.collision_boxes or not all(
-                    0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1.5 and 0 <= z0 < z1 <= 1
+                    0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= height and 0 <= z0 < z1 <= 1
                     for x0, y0, z0, x1, y1, z1 in state.collision_boxes)):
             continue
-        if cell[1] + 1.5 >= feet and cell[1] <= feet + 2.:
+        if cell[1] + height >= feet and cell[1] <= feet + 2.:
             for i, (a, b) in enumerate(pairwise(points)):
-                lanes[i] = _separate_halo_fence(lanes[i], a, b, cell)
+                reason = ("waypoint_fence_envelope_contact" if height == 1.5
+                          else "waypoint_stair_envelope_contact")
+                lanes[i] = _separate_halo_cell(lanes[i], a, b, cell, reason=reason)
         separated.add(cell)
     return frozenset(separated)
 
@@ -276,9 +283,9 @@ def compile_level_waypoints(legs: tuple[LevelWaypoint, ...], rows: Rows,
             raise NoDryMotion("waypoint_needs_level_corridor")
         lanes.append(_corridor(leg))
     points = (origin, *(leg.target for leg in legs))
-    fences = _separate_fence_halo(roles, rows, feet, lanes, points)
+    separated = _separate_known_halo(roles, rows, feet, lanes, points)
     remaining = roles if local_pairs is None else _check_local_pairs(rows, roles, feet, tuple(lanes), local_pairs)
-    if fit_roles(TerrainRoles(remaining.owners - fences, remaining.support, remaining.body), rows) is not TerrainFit.CLEAR:
+    if fit_roles(TerrainRoles(remaining.owners - separated, remaining.support, remaining.body), rows) is not TerrainFit.CLEAR:
         raise NoDryMotion("waypoint_geometry_unproven")
     headings = tuple(_direction(a, b) for a, b in pairwise(points))
     if headings[0] == opening_reverse(look)[::2] or any(
