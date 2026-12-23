@@ -73,6 +73,7 @@ class _DryStates:
     air: int
     empty_body: frozenset[int]
     dry_grass_feet: frozenset[int]
+    wildflower_feet: int | None
 
 
 @cache
@@ -103,7 +104,16 @@ def _dry_states() -> _DryStates:
         state = vanilla_block_state(runtime, hashed=True)
         if state is not None and state.name == name and not state.is_air and state.dry_feet_collision_boxes == ():
             feet.add(runtime)
-    return _DryStates(air, frozenset((air, short_grass)), frozenset(feet))
+    # One p2225 native ordinary-walk control: north/growth0, dry feet
+    # along +X. This is not global collision data for wildflowers.
+    flower_name = "minecraft:wildflowers"
+    flower = _lookup_state_ids(flower_name, {"minecraft:cardinal_direction": "north", "growth": 0})
+    flower_id = None
+    if flower == (22064, 558810419):
+        state = vanilla_block_state(flower[1], hashed=True)
+        if state is not None and not state.is_air and state.name == flower_name:
+            flower_id = flower[1]
+    return _DryStates(air, frozenset((air, short_grass)), frozenset(feet), flower_id)
 
 
 def _full_dry_floor(state, boxes) -> bool:
@@ -173,9 +183,36 @@ def dry_grass_feet_owners(rows: Rows) -> frozenset[Cell]:
     return candidates
 
 
+def dry_wildflower_crossing(start: Cell, end: Cell, rows: Rows) -> frozenset[Cell]:
+    """Scope one exact dry plant to the calibrated cardinal crossing."""
+    if start[1:] != end[1:] or end[0] - start[0] < 2:
+        return frozenset()
+    try:
+        states = _dry_states()
+    except ValueError:
+        return frozenset()
+    if states.wildflower_feet is None:
+        return frozenset()
+    water = _stock_primary_water()
+    plants = []
+    for pos, row in rows.items():
+        primary = _dry_primary(row, states)
+        if not water or primary is None or primary in water or primary in states.dry_grass_feet:
+            return frozenset()
+        if primary == states.wildflower_feet:
+            plants.append((pos, row[1]))
+    if len(plants) != 1:
+        return frozenset()
+    (x, y, z), secondary = plants[0]
+    if secondary is not None or (y, z) != start[1:] or not start[0] < x < end[0]:
+        return frozenset()
+    return frozenset(((x, y, z),))
+
+
 def fit_standing(start: Cell, end: Cell, rows: Rows, *,
                  sand_registered: frozenset[Cell] | None = None,
-                 _grass_feet: frozenset[Cell] = frozenset()) -> TerrainFit:
+                 _grass_feet: frozenset[Cell] = frozenset(),
+                 _wildflower_feet: frozenset[Cell] = frozenset()) -> TerrainFit:
     """Prove a dry full-block cardinal sweep with its entire owner halo."""
     if start[1]!=end[1] or start[0]!=end[0] and start[2]!=end[2]:
         return TerrainFit.UNKNOWN
@@ -195,12 +232,16 @@ def fit_standing(start: Cell, end: Cell, rows: Rows, *,
     # Only the standing cardinal feet row has paired stock proof. The
     # independent sand policy and the airborne/vertical fitters stay unchanged.
     feet = frozenset(p for p in roles.body & _grass_feet if p[1]==start[1]) if sand_registered is None else frozenset()
-    return fit_roles(roles, rows, _sand_backing=backing, _standing_feet=feet)
+    flowers = (frozenset(p for p in roles.body & _wildflower_feet if p[1] == start[1])
+               if sand_registered is None and end[0] == start[0] + 1 and end[2] == start[2]
+               else frozenset())
+    return fit_roles(roles, rows, _sand_backing=backing, _standing_feet=feet, _wildflower_feet=flowers)
 
 
 def fit_roles(roles: TerrainRoles, rows: Rows, *,
               dry_body: frozenset[Cell] | None = None, _sand_backing=None,
-              _standing_feet: frozenset[Cell] = frozenset()) -> TerrainFit:
+              _standing_feet: frozenset[Cell] = frozenset(),
+              _wildflower_feet: frozenset[Cell] = frozenset()) -> TerrainFit:
     """Prove the full owner halo, limiting dry decorations by body role.
 
     For airborne phases, empty cover is allowed only in explicitly grounded
@@ -236,7 +277,9 @@ def fit_roles(roles: TerrainRoles, rows: Rows, *,
                      or pos not in roles.support | roles.body and pos in _sand_backing.halo)):
             continue
         if (dry_body is None and _sand_backing is None
-                and pos in _standing_feet and pos in roles.body and primary in states.dry_grass_feet
+                and pos in roles.body
+                and (pos in _standing_feet and primary in states.dry_grass_feet
+                     or pos in _wildflower_feet and primary == states.wildflower_feet)
                 and rows[pos][1] is None):
             continue
         if (_is_falling_block(state.name)
