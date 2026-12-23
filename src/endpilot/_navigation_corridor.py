@@ -1,7 +1,7 @@
 """A bounded single portal on one signed, already registered dry level.
 
 The existing opposed-pair route remains first; the fallback admits one
-stand-alone leaf on an otherwise proved straight corridor.
+stand-alone leaf on an otherwise proved approach and exit corridor.
 
 Geometry source for p2225: CloudburstMC/Data 0021592 (Apache-2.0),
 as indexed by LiteLDev/bedboo 1d8d2ae packages/bedrock-data/NOTICE.md.
@@ -122,13 +122,13 @@ def _open_leaf(rows: Rows, lower: Cell, side: int, positive: bool, *, kinds=_SPR
 
 
 def _compile_single(start, target, ready, look, rows, axes, *, max_frames, work_budget):
-    """One already-open leaf in the original straight, full-height corridor."""
+    """Cross one open leaf, then turn only in a proved full-height exit row."""
     side, forward = axes
-    if start[side] != target[side]:
-        raise NoDryRoute("level_corridor_unproved")
+    offset = target[side] - start[side]
 
     sign = 1 if target[forward] > start[forward] else -1
-    owners = standing_box(start, target).owners
+    exit_cell = _flank(target, side, -offset)
+    owners = standing_box(start, exit_cell).owners | standing_box(exit_cell, target).owners
     if not owners <= rows.keys():
         raise NoDryRoute("level_corridor_missing_owner")
     # Do not reinterpret a damaged, closed, or incompletely observed pair as
@@ -179,11 +179,18 @@ def _compile_single(start, target, ready, look, rows, axes, *, max_frames, work_
 
     before = (start_v, near - clearance) if sign > 0 else (near + clearance, start_v + 1.)
     after = (far + clearance, end_v + 1.) if sign > 0 else (end_v, far - clearance)
+    target_cross = target[side] + .5
+    if offset:
+        # Restrict the full lateral lane to the target row after the body's
+        # trailing edge has cleared the door, including braking and rounding.
+        turn_slack = .5 - clearance
+        after = max(after[0], exit-turn_slack), min(after[1], exit+turn_slack)
     low, high = sorted((start_v, end_v))
     legs = (
         LevelWaypoint(xz(mid, entry), (start, start), limits(cross, before[0], cross + 1., before[1])),
-        LevelWaypoint(xz(mid, exit), (start, target), limits(lo, low, hi, high + 1.)),
-        LevelWaypoint(xz(cross + .5, exit), (target, target), limits(cross, after[0], cross + 1., after[1])),
+        LevelWaypoint(xz(mid, exit), (start, exit_cell), limits(lo, low, hi, high + 1.)),
+        LevelWaypoint(xz(target_cross, exit), (exit_cell, target),
+                      limits(min(cross, target[side]), after[0], max(cross, target[side])+1., after[1])),
     )
     frames = compile_level_waypoints(legs, {p: rows[p] for p in owners}, owners, ready, look,
                                      max_frames=max_frames, local_pairs=lambda _: (halves,))
