@@ -109,11 +109,12 @@ def _catalog() -> tuple[tuple[VanillaBlockState | None, ...], dict[int, int]]:
     collision = json.loads(resource.read_text(encoding="utf-8"))
     collision_shapes = tuple(None if shape is None else tuple(map(tuple, shape)) for shape in collision["shapes"])
     dry_collision_shapes = {index: collision_shapes[shape_id] for index, shape_id in collision["dry_shape_ids"]}
-    # p2225 paired native AIR/SHORT cohort: 8 sections / 32768 cells differ
+    # p2225 paired native AIR/SHORT/TALL cohorts: 8 sections / 32768 cells differ
     # at only the treatment owner; identical 24 inputs, crossing and stop.
     # Do not broaden this into general dry collision or footing evidence.
-    feet_shapes = {17496: ()} if (collision.get("dry_feet_shape_ids") == [[17496, 1]]
-                                   and collision_shapes[1] == ()) else {}
+    feet_shapes = dict.fromkeys((13226, 17496), ()) if (
+        collision.get("dry_feet_shape_ids") == [[13226, 1], [17496, 1]] and collision_shapes[1] == ()
+    ) else {}
     rules = [
         None if rule is None else MiningRule(
             None if rule[0] is None else frozenset(rule[0]), rule[1]

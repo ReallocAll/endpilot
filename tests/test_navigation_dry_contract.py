@@ -193,16 +193,22 @@ class DryNavigationContracts(IsolatedAsyncioTestCase):
                                  TerrainFit.UNKNOWN)
 
     def test_short_dry_grass_proof_is_only_for_dry_same_height_feet(self):
+        self._assert_grass_feet_boundary("short_dry_grass", (17496, 1208577191))
+
+    def test_tall_dry_grass_proof_is_only_for_dry_same_height_feet(self):
+        self._assert_grass_feet_boundary("tall_dry_grass", (13226, 935230755))
+
+    def _assert_grass_feet_boundary(self, name, expected):
         from endpilot._navigation_terrain import (fit_drop, fit_rise, fit_roles, fit_standing,
-                                                  short_dry_feet_owners, standing_box, TerrainFit)
+                                                  dry_grass_feet_owners, standing_box, TerrainFit)
         from endpilot.block_data import vanilla_block_state
         a, b = (0, 64, 0), (0, 64, 2)
         roles = standing_box(a, b)
         air = _lookup_state_ids("minecraft:air", {})[1]
         floor = _lookup_state_ids("minecraft:stone", {})[1]
         water = _lookup_state_ids("minecraft:water", {"liquid_depth": 0})[1]
-        pair = _lookup_state_ids("minecraft:short_dry_grass", {})
-        self.assertEqual(pair, (17496, 1208577191))
+        pair = _lookup_state_ids("minecraft:" + name, {})
+        self.assertEqual(pair, expected)
         short = pair[1]
         state = vanilla_block_state(short, hashed=True)
         self.assertEqual(state.dry_feet_collision_boxes, ())
@@ -210,13 +216,13 @@ class DryNavigationContracts(IsolatedAsyncioTestCase):
         dry = {p: (floor if p in roles.support else air, None) for p in roles.owners}
         feet = (0, 64, 1)
         good = dry | {feet: (short, None)}
-        scoped = short_dry_feet_owners(good)
+        scoped = dry_grass_feet_owners(good)
         self.assertEqual(scoped, {feet})
-        self.assertEqual(fit_standing(a, b, good, _short_feet=scoped), TerrainFit.CLEAR)
+        self.assertEqual(fit_standing(a, b, good, _grass_feet=scoped), TerrainFit.CLEAR)
         self.assertEqual(fit_standing(a, b, good), TerrainFit.UNKNOWN)
         self.assertEqual(fit_roles(roles, good), TerrainFit.UNKNOWN)
         self.assertEqual(fit_standing(a, b, good, sand_registered=roles.owners,
-                                      _short_feet=scoped), TerrainFit.UNKNOWN)
+                                      _grass_feet=scoped), TerrainFit.UNKNOWN)
         for rows in (
             dry | {(0, 65, 1): (short, None)},
             dry | {(0, 63, 1): (short, None)},
@@ -224,11 +230,12 @@ class DryNavigationContracts(IsolatedAsyncioTestCase):
             dry | {feet: (short, water)},
             good | {(-1, 63, 1): (water, None)},
             {p: row for p, row in good.items() if p != (-1, 63, 1)},
-            dry | {feet: (_lookup_state_ids("minecraft:tall_dry_grass", {})[1], None)},
+            good | {(0, 64, 2): (935230755 if short == 1208577191 else 1208577191, None)},
+            dry | {feet: (0, None)},
             dry | {feet: (_lookup_state_ids("minecraft:deadbush", {})[1], None)},
         ):
-            with self.subTest(short=short_dry_feet_owners(rows)):
-                self.assertEqual(fit_standing(a, b, rows, _short_feet=short_dry_feet_owners(rows)),
+            with self.subTest(short=dry_grass_feet_owners(rows)):
+                self.assertEqual(fit_standing(a, b, rows, _grass_feet=dry_grass_feet_owners(rows)),
                                  TerrainFit.UNKNOWN)
         from endpilot._navigation_terrain import rise_envelope, drop_phases
         up = (0, 65, 1)
@@ -247,9 +254,15 @@ class DryNavigationContracts(IsolatedAsyncioTestCase):
             self.assertEqual(fit_drop(a, land, stop, clear | {contact: (short, None)}), TerrainFit.UNKNOWN)
 
     def test_short_dry_feet_compiles_same_tape_and_never_uses_dirty_owner(self):
+        self._assert_grass_dry_feet_compiles_same_tape_and_never_uses_dirty_owner(1208577191)
+
+    def test_tall_dry_feet_compiles_same_tape_and_never_uses_dirty_owner(self):
+        self._assert_grass_dry_feet_compiles_same_tape_and_never_uses_dirty_owner(935230755)
+
+    def _assert_grass_dry_feet_compiles_same_tape_and_never_uses_dirty_owner(self, short):
         p = self.protocol
         plan = DryActionPlan.from_opening((.5,65.62001037597656,.5), (0.,0.), XZGoal((0,3)))
-        feet, short = (0,64,2), 1208577191
+        feet = (0,64,2)
         air_reply = p.encode(dry_reply(p,plan))
         short_reply = p.encode(dry_reply(p,plan,material=(feet,short)))
         old = plan.compile(p,air_reply,max_frames=24)
@@ -262,43 +275,54 @@ class DryNavigationContracts(IsolatedAsyncioTestCase):
                 plan.compile(p,short_reply,max_frames=24,dirty=frozenset((dirty,)))
 
     def test_flat_reverse_keeps_original_opening_and_refuses_short_feet_mix(self):
+        self._assert_reverse_refuses_grass_feet(1208577191)
+
+    def test_flat_reverse_keeps_original_opening_and_refuses_tall_feet_mix(self):
+        self._assert_reverse_refuses_grass_feet(935230755)
+
+    def _assert_reverse_refuses_grass_feet(self, short):
         from endpilot._navigation_plan import dry_route_candidates
         p = self.protocol
         plan = DryActionPlan.from_opening((3.5,85.62001037597656,3.5), (0.,0.), XZGoal((3,0)))
         clear = p.encode(dry_reply(p,plan))
         feet = (plan.start[0],plan.start[1],plan.start[2]-1)
-        short = p.encode(dry_reply(p,plan,material=(feet,1208577191)))
+        reply = p.encode(dry_reply(p,plan,material=(feet,short)))
         with self.assertRaises(NoDryRoute):
             plan.compile(p,clear)
         route, frames = plan.compile(p,clear,allow_flat_reverse=True)
         self.assertEqual(route.cells[1],feet)
         self.assertEqual(len(frames),24)
         with self.assertRaises(NoDryRoute):
-            plan.compile(p,short,allow_flat_reverse=True)
+            plan.compile(p,reply,allow_flat_reverse=True)
         # Also enforce the boundary at the planner even if a future caller
         # accidentally passes both independent opts.
         base = SectionQuery(plan.base_owners or plan.ordinary_owners)
-        rows = base.decode(p, short)
+        rows = base.decode(p, reply)
         with self.assertRaises(NoDryRoute):
             next(dry_route_candidates(rows,plan.start,plan.target,plan.bounds,excluded_heading=(0,0,-1),
-                                      flat_reverse_only=True,allow_short_feet=True))
+                                      flat_reverse_only=True,allow_grass_feet=True))
 
     def test_short_dry_feet_opt_in_has_no_vertical_search_grant(self):
+        self._assert_grass_dry_feet_opt_in_has_no_vertical_search_grant(1208577191)
+
+    def test_tall_dry_feet_opt_in_has_no_vertical_search_grant(self):
+        self._assert_grass_dry_feet_opt_in_has_no_vertical_search_grant(935230755)
+
+    def _assert_grass_dry_feet_opt_in_has_no_vertical_search_grant(self, short):
         from endpilot._navigation_plan import dry_route_candidates
         from endpilot._navigation_terrain import standing_box
         a, b = (0, 64, 0), (0, 64, 3)
         roles = standing_box(a, b)
         floor = _lookup_state_ids("minecraft:grass_block", {})[1]
-        short = _lookup_state_ids("minecraft:short_dry_grass", {})[1]
         rows = {p: (floor if p in roles.support else _AIR, None) for p in roles.owners}
         rows[b] = (short, None)
         bounds = (0, 0, 0, 3)
         excluded = (0, 0, -1)
         route = next(dry_route_candidates(rows, a, b, bounds, excluded_heading=excluded,
-                                          allow_short_feet=True))
+                                          allow_grass_feet=True))
         self.assertEqual(route.cells, tuple((0, 64, z) for z in range(4)))
-        for opts in ({}, {"allow_short_feet": True, "height_bounds": (63, 65)},
-                     {"allow_short_feet": True, "sand_registered": roles.owners}):
+        for opts in ({}, {"allow_grass_feet": True, "height_bounds": (63, 65)},
+                     {"allow_grass_feet": True, "sand_registered": roles.owners}):
             with self.subTest(opts=opts), self.assertRaises(NoDryRoute):
                 next(dry_route_candidates(rows, a, b, bounds, excluded_heading=excluded, **opts))
 
@@ -1227,6 +1251,12 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 await bot.close()
 
     async def test_short_feet_actual_reader_watches_same_signed_owners(self):
+        await self._assert_grass_feet_actual_reader(1208577191)
+
+    async def test_tall_feet_actual_reader_watches_same_signed_owners(self):
+        await self._assert_grass_feet_actual_reader(935230755)
+
+    async def _assert_grass_feet_actual_reader(self, runtime):
         from unittest.mock import patch
 
         feet = (0,64,2)
@@ -1235,7 +1265,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
             with self.subTest(dirty=dirty):
                 bot, wire, plan, _, goal = await self.make_bot(unit_route=cells, xz_height=True, staged_goal=(0,3))
                 p, b = bot.protocol, bot.protocol.binding
-                response = dry_reply(p, plan, material=(feet,1208577191))
+                response = dry_reply(p, plan, material=(feet,runtime))
                 ordinary = p.encode(dry_reply(p, plan))
                 _, frames = plan.compile(p, ordinary, max_frames=24)
                 edit = b.UpdateBlockPacket(pos=b.BlockPos(x=feet[0], y=feet[1], z=feet[2]))

@@ -72,7 +72,7 @@ def section_group(owners: frozenset[Cell]) -> tuple[Cell, ...] | None:
 class _DryStates:
     air: int
     empty_body: frozenset[int]
-    short_dry_feet: int | None
+    dry_grass_feet: frozenset[int]
 
 
 @cache
@@ -93,12 +93,17 @@ def _dry_states() -> _DryStates:
 
     air = exact("air",())
     short_grass = exact("short_grass",(),explicit_dry=True)
-    name = "minecraft:short_dry_grass"
-    pair = _lookup_state_ids(name,{})
-    state = vanilla_block_state(1208577191,hashed=True) if pair==(17496,1208577191) else None
-    feet = 1208577191 if (state is not None and state.name==name and not state.is_air
-                         and state.dry_feet_collision_boxes==()) else None
-    return _DryStates(air,frozenset((air,short_grass)),feet)
+    feet = set()
+    for name, index, runtime in (
+        ("minecraft:short_dry_grass", 17496, 1208577191),
+        ("minecraft:tall_dry_grass", 13226, 935230755),
+    ):
+        if _lookup_state_ids(name, {}) != (index, runtime):
+            continue
+        state = vanilla_block_state(runtime, hashed=True)
+        if state is not None and state.name == name and not state.is_air and state.dry_feet_collision_boxes == ():
+            feet.add(runtime)
+    return _DryStates(air, frozenset((air, short_grass)), frozenset(feet))
 
 
 def _full_dry_floor(state, boxes) -> bool:
@@ -148,17 +153,19 @@ def _lower_exterior_water(pos, roles) -> bool:
             and all((x,z) != (sx,sz) for sx,_,sz in roles.support))
 
 
-def short_dry_feet_owners(rows: Rows) -> frozenset[Cell]:
-    """Scoped opt-in for the one verified dry, no-secondary stock state."""
+def dry_grass_feet_owners(rows: Rows) -> frozenset[Cell]:
+    """Scoped opt-in for one verified dry, no-secondary stock material."""
     try:
         states = _dry_states()
     except ValueError:
         return frozenset()
-    if states.short_dry_feet is None:
+    contacts = {pos: row[0] for pos, row in rows.items()
+                if type(row) is tuple and len(row) == 2 and type(row[0]) is int
+                and row[0] in states.dry_grass_feet}
+    # Each native comparison proved one material, not mixed treatment.
+    if len(set(contacts.values())) != 1:
         return frozenset()
-    candidates = frozenset(pos for pos, row in rows.items() if row == (states.short_dry_feet, None))
-    if not candidates:
-        return candidates
+    candidates = frozenset(pos for pos in contacts if rows[pos][1] is None)
     water = _stock_primary_water()
     if not water or any((primary := _dry_primary(row, states)) is None or primary in water
                         for row in rows.values()):
@@ -168,7 +175,7 @@ def short_dry_feet_owners(rows: Rows) -> frozenset[Cell]:
 
 def fit_standing(start: Cell, end: Cell, rows: Rows, *,
                  sand_registered: frozenset[Cell] | None = None,
-                 _short_feet: frozenset[Cell] = frozenset()) -> TerrainFit:
+                 _grass_feet: frozenset[Cell] = frozenset()) -> TerrainFit:
     """Prove a dry full-block cardinal sweep with its entire owner halo."""
     if start[1]!=end[1] or start[0]!=end[0] and start[2]!=end[2]:
         return TerrainFit.UNKNOWN
@@ -187,7 +194,7 @@ def fit_standing(start: Cell, end: Cell, rows: Rows, *,
                 return TerrainFit.UNKNOWN
     # Only the standing cardinal feet row has paired stock proof. The
     # independent sand policy and the airborne/vertical fitters stay unchanged.
-    feet = frozenset(p for p in roles.body & _short_feet if p[1]==start[1]) if sand_registered is None else frozenset()
+    feet = frozenset(p for p in roles.body & _grass_feet if p[1]==start[1]) if sand_registered is None else frozenset()
     return fit_roles(roles, rows, _sand_backing=backing, _standing_feet=feet)
 
 
@@ -229,7 +236,7 @@ def fit_roles(roles: TerrainRoles, rows: Rows, *,
                      or pos not in roles.support | roles.body and pos in _sand_backing.halo)):
             continue
         if (dry_body is None and _sand_backing is None
-                and pos in _standing_feet and pos in roles.body and primary==states.short_dry_feet
+                and pos in _standing_feet and pos in roles.body and primary in states.dry_grass_feet
                 and rows[pos][1] is None):
             continue
         if (_is_falling_block(state.name)

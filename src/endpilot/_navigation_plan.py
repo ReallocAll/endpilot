@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from heapq import heappop, heappush
 from itertools import count
 
-from ._navigation_terrain import Cell, Rows, TerrainFit, fit_drop, fit_rise, fit_standing, short_dry_feet_owners
+from ._navigation_terrain import Cell, Rows, TerrainFit, fit_drop, fit_rise, fit_standing, dry_grass_feet_owners
 
 _DIRECTIONS=((0,1),(1,0),(0,-1),(-1,0))
 type GroundBounds = tuple[int,int,int,int]
@@ -71,7 +71,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                          work_budget: DryWorkBudget | None = None,
                          sand_registered: frozenset[Cell] | None = None,
                          flat_reverse_only: bool = False,
-                         allow_short_feet: bool = False) -> Iterator[DryRoute]:
+                         allow_grass_feet: bool = False) -> Iterator[DryRoute]:
     """One frontier with a shared work budget and exact endpoint height.
 
     Without additional signed height rows an exact adjacent goal admits one
@@ -94,7 +94,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     # A nonlevel exact target admits monotonic progress only. Equal-height
     # destinations may use proved detours within the registered band.
     composed = height_bounds is not None
-    short_feet = (short_dry_feet_owners(rows) if allow_short_feet and not flat_reverse_only and not height
+    grass_feet = (dry_grass_feet_owners(rows) if allow_grass_feet and not flat_reverse_only and not height
                   and height_bounds is None and sand_registered is None else frozenset())
     x0, z0, x1, z1 = bounds
 
@@ -114,9 +114,9 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
         unknown |= fit is TerrainFit.UNKNOWN
         return fit is TerrainFit.CLEAR
 
-    if not clear(fit_standing(goal, goal, rows, sand_registered=sand_registered, _short_feet=short_feet)):
+    if not clear(fit_standing(goal, goal, rows, sand_registered=sand_registered, _grass_feet=grass_feet)):
         raise NoDryRoute("geometry_unproven" if unknown else "goal_stance_blocked_in_window")
-    if not clear(fit_standing(start, start, rows, sand_registered=sand_registered, _short_feet=short_feet)):
+    if not clear(fit_standing(start, start, rows, sand_registered=sand_registered, _grass_feet=grass_feet)):
         raise NoDryRoute("geometry_unproven" if unknown else "opening_stance_blocked")
 
     def successors(cell, heading, runup, used_height):
@@ -130,7 +130,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
             level = x + dx, y, z + dz
             if not inside(level):
                 continue
-            if clear(fit_standing(cell, level, rows, sand_registered=sand_registered, _short_feet=short_feet)):
+            if clear(fit_standing(cell, level, rows, sand_registered=sand_registered, _grass_feet=grass_feet)):
                 yield direction, (level,)
                 # A proved flat edge's empty body and full floor contradict
                 # the support for a rise and the air needed by a drop.
