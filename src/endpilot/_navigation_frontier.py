@@ -223,6 +223,16 @@ def initial_frontier(ready, look, goal_xz: tuple[int, int]) -> InitialFrontier:
         # continuation; do not consume all owners to read optional height.
         if len(expanded) < 4096:
             owners = expanded
+        # Reserve one additional standing-height owner ring on each side
+        # before the original request enters the link. A three-cell
+        # lateral detour needs the fourth cell for its complete owner halo.
+        # Keep exactly the same signed section keys and vertical roles.
+        shoulders = frozenset((*p[:across], side, *p[across+1:])
+                              for p in base
+                              for side in (start[across] - 4, start[across] + 4)
+                              if signed_section((*p[:across], side, *p[across+1:])) in keys)
+        if len(owners | shoulders) < 4096:
+            owners |= shoulders
         try:
             query = SectionQuery(owners)
         except ValueError:
