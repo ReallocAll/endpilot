@@ -755,7 +755,9 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
     async def test_matching_receipt_duplicate_and_inflight_edit_stop(self):
         import asyncio
 
-        for fault in ("duplicate", "edit", "correction", "same", "unknown", "block_event", "aggregate", "synced"):
+        normal_tape = None
+        for fault in ("clean", "duplicate", "edit", "correction", "same", "same_early", "same_then_edit",
+                      "secondary", "unknown", "block_event", "aggregate", "synced"):
             with self.subTest(fault=fault):
                 bot, wire, plan, response, goal = await self.make_bot()
                 b = bot.protocol.binding
@@ -764,6 +766,9 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 edit = {
                     "edit": b.UpdateBlockPacket(pos=pos,runtime_id=_STONE),
                     "same": b.UpdateBlockPacket(pos=pos,runtime_id=_AIR),
+                    "same_early": b.UpdateBlockPacket(pos=pos,runtime_id=_AIR),
+                    "same_then_edit": b.UpdateBlockPacket(pos=pos,runtime_id=_AIR),
+                    "secondary": b.UpdateBlockPacket(pos=pos,layer=1,runtime_id=_AIR),
                     "unknown": b.UpdateBlockPacket(pos=pos,runtime_id=1),
                     "block_event": b.BlockEventPacket(pos=pos),
                     "aggregate": b.UpdateSubChunkBlocksPacket(
@@ -772,44 +777,64 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                             b.UpdateSubChunkNetworkBlockInfo(pos=b.BlockPos(x=10,y=84,z=4),runtime_id=_AIR),
                             b.UpdateSubChunkNetworkBlockInfo(pos=pos,runtime_id=_STONE),
                         ])),
-                    "synced": b.UpdateBlockSyncedPacket(pos=pos,runtime_id=_STONE),
+                    "synced": b.UpdateBlockSyncedPacket(pos=pos,runtime_id=_AIR),
                 }.get(fault, b.CorrectPlayerMovePredictionPacket())
                 bot.packets.subscribe_raw(
                     lambda raw: observed.set() if raw.packet_id == type(edit).ID else None)
 
                 async def on_send(packet):
                     if type(packet) is b.SubChunkRequestPacket:
-                        wire.emit(response, response) if fault == "duplicate" else wire.emit(response)
-                    elif type(packet) is b.PlayerAuthInputPacket and packet.client_tick == 1:
+                        if fault == "duplicate":
+                            wire.emit(response,response)
+                        elif fault == "same_early":
+                            wire.emit(response,edit)  # No increasing receipt epoch / no committed frames.
+                        else:
+                            wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket and packet.client_tick == (
+                            2 if fault in ("same","same_then_edit") else 1) and fault!="clean":
                         wire.emit(edit)
+                        await asyncio.wait_for(observed.wait(), 1)
+                    elif type(packet) is b.PlayerAuthInputPacket and packet.client_tick == 3 and fault=="same_then_edit":
+                        observed.clear()
+                        wire.emit(b.UpdateBlockPacket(pos=pos,runtime_id=_STONE))
                         await asyncio.wait_for(observed.wait(), 1)
 
                 wire.on_send = on_send
                 result = await bot.navigate(goal, timeout=3)
-                expected = {"duplicate": (0, "terrain_receipt_replaced"),
+                expected = {"clean": (24, "effect_unobserved"),
+                            "duplicate": (0, "terrain_receipt_replaced"),
                             "edit": (1, "terrain_cell_changed"),
                             "correction": (1, "navigation_prediction_corrected"),
-                            "same": (1, "terrain_cell_changed"), "unknown": (1, "terrain_cell_changed"),
+                            "same": (24, "effect_unobserved"), "same_early": (0, "terrain_cell_changed"),
+                            "same_then_edit": (3, "terrain_cell_changed"), "secondary": (1, "terrain_cell_changed"),
+                            "unknown": (1, "terrain_cell_changed"),
                             "block_event": (1, "terrain_cell_changed"), "aggregate": (1, "terrain_cell_changed"),
                             "synced": (1, "terrain_cell_changed")}[fault]
                 self.assertEqual((result.frames, result.reason), expected)
                 diagnostic=result.terrain_update
-                if fault in ("duplicate","correction"):
+                if fault in ("clean","duplicate","correction","same"):
                     self.assertIsNone(diagnostic)
                 else:
                     self.assertEqual((diagnostic.position,diagnostic.kind),((3,84,4),type(edit).__name__))
                     if fault=="block_event":
                         self.assertEqual((diagnostic.layer,diagnostic.before,diagnostic.after),(None,None,None))
+                    elif fault=="secondary":
+                        self.assertEqual(diagnostic.layer,1)
+                        self.assertIsNone(diagnostic.before)
                     else:
                         self.assertEqual((diagnostic.layer,diagnostic.before.name),(0,"minecraft:air"))
                         if fault=="unknown":
                             self.assertIsNone(diagnostic.after)
-                        elif fault=="same":
+                        elif fault in ("same_early","synced"):
                             self.assertEqual(diagnostic.before,diagnostic.after)
                         else:
                             self.assertEqual(diagnostic.after.runtime_id,_STONE)
-                self.assertEqual(len([packet for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket]),
-                                 expected[0])
+                tape=[bot.protocol.encode(q) for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
+                self.assertEqual(len(tape),expected[0])
+                if fault=="clean":
+                    normal_tape=tape
+                elif fault=="same":
+                    self.assertEqual(tape,normal_tape)
                 self.assertIs(bot.packets._input_owner, bot._movement._input_owner)
                 await bot.close()
 

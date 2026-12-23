@@ -16,7 +16,7 @@ from ._navigation_opening import OpeningCapture
 from ._navigation_plan import DryRoute, DryWorkBudget, NoDryRoute
 from ._navigation_predicted_place import LevelPlacementOrigin, level_placement_origin, plain_placement_state
 from ._navigation_sections import SectionQuery
-from ._navigation_terrain import Cell, _dry_primary, _dry_states, standing_box
+from ._navigation_terrain import Cell, _dry_primary, _dry_states, _full_dry_floor, standing_box
 from .block_data import _vanilla_state_properties, vanilla_block_state
 from .blocks import BlockState, Blocks
 from .client_clock import TICK_PERIOD_NS, _skip_expired_input_slots
@@ -31,6 +31,33 @@ _DYNAMIC_SETTLE_NS = 4 * TICK_PERIOD_NS
 # follow-up frame, wait for receipts only, not more synthetic rest frames.
 _PREDICTED_PLACE_NS = 6 * TICK_PERIOD_NS
 _PLACEMENT_RECEIPT_SECONDS = 1.
+
+
+# The only admitted transition is stock grass{} -> dirt{} during level travel.
+# The same full supporting/collision block and ordinary friction matter here;
+# mining, placement and any other block behavior are not equivalent.
+_GRASS_FLOOR = 3727763636
+_DIRT_FLOOR = 2186211206
+
+
+@dataclass(frozen=True, slots=True)
+class _LevelDependency:
+    # A complete legal prior row without a secondary layer is required
+    # before this entry can exist. The epoch is its latest observation.
+    primary: int
+    epoch: int
+    role: str
+
+
+def _equivalent_stock_floor(runtime):
+    name = {_GRASS_FLOOR: "minecraft:grass_block", _DIRT_FLOOR: "minecraft:dirt"}.get(runtime)
+    if name is None:
+        return False
+    state = vanilla_block_state(runtime, hashed=True)
+    return (state is not None and state.name == name and not state.unresolved_overhang
+            and state.dry_collision_boxes in (None, state.collision_boxes)
+            and _full_dry_floor(state, state.collision_boxes)
+            and not _vanilla_state_properties(name, runtime, hashed=True))
 
 
 def _xyz(position):
@@ -189,11 +216,14 @@ class OwnedDrySession:
         self._dynamic = False
         self._query: SectionQuery | None = None
         self._reply = None
+        self._reply_epoch = None
+        self._reply_rows = None
         self._request_epoch = None
         self._reads: list[tuple[SectionQuery, int]] = []
         self._registered_owners = set()
         self._watched_owners = set()
         self._dirty_fringe = set()
+        self._level_dependencies: dict[Cell, _LevelDependency] = {}
         self._handoff: tuple[DryFrame, int] | None = None
         self._backing_source = None
         self._backing_ready = False
@@ -226,6 +256,8 @@ class OwnedDrySession:
         if self._retired:
             return
         self._retired = True
+        self._reply_rows = None
+        self._level_dependencies.clear()
         for unsubscribe in self._unsubscribe:
             unsubscribe()
         terminal = self._last_definite_frame
@@ -820,16 +852,19 @@ class OwnedDrySession:
                                    for query, _ in matches)):
                         self._invalidate("terrain_receipt_replaced")
                     else:
-                        self._reply = raw
+                        self._reply, self._reply_epoch = raw, epoch
                 elif (len(matches) != 1 or matches[0][0] is not self._query
                         or matches[0][1] != self._request_epoch or self._reply is not None):
                     # The retained earlier cut remains watched. A replacement
                     # cannot be interpreted as the reply to a new disjoint read.
                     self._invalidate("terrain_receipt_replaced")
                 else:
-                    self._reply = raw
+                    self._reply, self._reply_epoch = raw, epoch
             else:
                 for pos in self._edited_cells(packet):
+                    if (self._reannounced_primary(packet, pos, epoch)
+                            or self._same_level_dependency(packet, pos, epoch)):
+                        continue
                     first = self._reason is None
                     self._observe_owner_change(pos)
                     if first and self._reason == "terrain_cell_changed":
@@ -855,6 +890,42 @@ class OwnedDrySession:
                     for change in layer)
         return (_xyz(packet.pos),)
 
+    def _reannounced_primary(self, notice, pos, epoch):
+        # Only one ordinary primary-layer notice of the exact known dry
+        # state in the current signed receipt. Other notice kinds, older
+        # cuts, optional cells, or notices without strict order still stop.
+        if (type(notice) is not self.protocol.binding.UpdateBlockPacket or int(notice.layer) != 0
+                or pos not in self._watched_owners or pos not in self._registered_owners
+                or pos in self._dirty_fringe or not self._definite_frames
+                or self._reply is None or self._reply_epoch is None or epoch <= self._reply_epoch
+                or self._query is None or pos not in self._query.owners
+                or not self._same_original_life()):
+            return False
+        runtime = int(notice.runtime_id)
+        if vanilla_block_state(runtime, hashed=True) is None:
+            return False
+        known = self._level_dependencies.get(pos)
+        if known is not None:
+            return epoch > known.epoch and runtime == known.primary
+        if self._reply_rows is None:
+            try:
+                self._reply_rows = self._query.decode(self.protocol, self._reply)
+            except (TypeError, ValueError):
+                return False
+        return _dry_primary(self._reply_rows.get(pos), _dry_states()) == runtime
+
+    def _same_level_dependency(self, notice, pos, epoch):
+        proven = self._level_dependencies.get(pos)
+        if (proven is None or proven.primary != _GRASS_FLOOR or epoch <= proven.epoch
+                or type(notice) is not self.protocol.binding.UpdateBlockPacket or int(notice.layer) != 0
+                or int(notice.runtime_id) != _DIRT_FLOOR or pos in self._dirty_fringe
+                or pos not in self._watched_owners or pos not in self._registered_owners
+                or not self._definite_frames or not self._same_original_life()
+                or not _equivalent_stock_floor(_DIRT_FLOOR)):
+            return False
+        self._level_dependencies[pos] = replace(proven, primary=_DIRT_FLOOR, epoch=epoch)
+        return True
+
     def _terrain_notice_at(self, notice, pos):
         # Only copy typed metadata for the cell that already stopped the run.
         b = self.protocol.binding
@@ -867,16 +938,16 @@ class OwnedDrySession:
                 if (match := next((e for e in entries if _xyz(e.pos) == pos), None)) is not None:
                     layer, reported = i, int(match.runtime_id)
                     break
-        return pos, type(notice).__name__, layer, reported
+        previous = self._level_dependencies.get(pos) if layer == 0 else None
+        return pos, type(notice).__name__, layer, reported, None if previous is None else previous.primary
 
     def _terrain_result(self):
         if self._terrain_notice is None:
             return None
-        pos, kind, layer, reported = self._terrain_notice
-        before = None
+        pos, kind, layer, reported, before = self._terrain_notice
         # Earlier disjoint cuts may no longer be retained. Do not consult
         # the mutable world cache or retain additional original messages.
-        if (layer in (0, 1) and self._query is not None
+        if (before is None and layer in (0, 1) and self._query is not None
                 and pos in self._query.owners and self._reply is not None):
             try:
                 row = self._query.decode(self.protocol, self._reply).get(pos)
@@ -905,7 +976,32 @@ class OwnedDrySession:
             self._dirty_fringe.add(pos)
 
     def _promote_stage(self, index, route, rows):
-        self._promote_owners(self._plan.stage_dependencies(index, route), rows)
+        needed = self._plan.stage_dependencies(index, route)
+        self._promote_owners(needed, rows)
+        # Only staged level movement has this cumulative proof. Keep the
+        # actual chosen roles separate from already watched base-only cells.
+        stage = self._plan.stages[index]
+        if self._query is not stage.query or self._reply_epoch is None:
+            return
+        support = {(x, y-1, z) for x,y,z in route.cells}
+        body = {(x, y+dy, z) for x,y,z in route.cells for dy in (0,1)}
+        if index + 1 < len(self._plan.stages):
+            frontier = self._plan._frontier_roles(index)
+            support.update(frontier.support)
+            body.update(frontier.body)
+        for pos in needed & self._level_dependencies.keys():
+            if pos in body:
+                self._level_dependencies.pop(pos)
+            else:
+                role = "support" if pos in support else "halo"
+                self._level_dependencies[pos] = replace(self._level_dependencies[pos], role=role)
+        for pos in (needed | stage.required_owners) & stage.query.owners & self._watched_owners:
+            row = rows.get(pos)
+            if (pos in body or pos in self._dirty_fringe or row is None or row[1] is not None
+                    or not _equivalent_stock_floor(row[0])):
+                continue
+            role = "support" if pos in support else "halo" if pos in needed else "base-only"
+            self._level_dependencies[pos] = _LevelDependency(row[0], self._reply_epoch, role)
 
     def _promote_owners(self, needed, rows):
         # Synchronous promotion against the original reader's current view.
@@ -969,6 +1065,8 @@ class OwnedDrySession:
             raise NoDryRoute("frontier_scope_unavailable")
         self._query = query
         self._reply = None
+        self._reply_epoch = None
+        self._reply_rows = None
         self._request_epoch = None
         if not index:
             await self._wait(lambda: self.controls.current() and self.publication.allows(query))
@@ -1206,7 +1304,11 @@ class OwnedDrySession:
                 work_budget = DryWorkBudget()
 
                 def clean_rows():
-                    return {pos: row for pos, row in rows.items() if pos not in self._dirty_fringe}
+                    # Never reintroduce an old palette row during lazy fringe
+                    # expansion after a certified current primary update.
+                    return {pos: (known.primary, None) if (known := self._level_dependencies.get(pos))
+                            is not None else row
+                            for pos, row in rows.items() if pos not in self._dirty_fringe}
 
                 def expand_rows():
                     # Same immutable original replies, all allowed owners
