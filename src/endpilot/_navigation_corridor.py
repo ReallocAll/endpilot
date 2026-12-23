@@ -1,7 +1,7 @@
-"""A bounded single portal on one signed, already registered dry level.
+"""Bounded open portals on one signed, already registered dry level.
 
-The existing opposed-pair route remains first; the fallback admits one
-stand-alone leaf on an otherwise proved approach and exit corridor.
+An opposed pair remains first. The in-line fallback admits one leaf or two
+separate equally aligned leaves sharing a proved continuous corridor.
 
 Geometry source for p2225: CloudburstMC/Data 0021592 (Apache-2.0),
 as indexed by LiteLDev/bedboo 1d8d2ae packages/bedrock-data/NOTICE.md.
@@ -119,8 +119,8 @@ def _open_leaf(rows: Rows, lower: Cell, side: int, positive: bool):
     return material_facing, tuple(LocalShapeHalf(pos, rows[pos][0], (tuple(box),)) for pos in (lower, upper))
 
 
-def _compile_single(start, target, ready, look, rows, axes, *, max_frames, work_budget):
-    """Cross one open leaf, then turn only in a proved full-height exit row."""
+def _compile_in_line(start, target, ready, look, rows, axes, *, max_frames, work_budget):
+    """Cross one or two in-line leaves before turning in a proved exit row."""
     side, forward = axes
     offset = target[side] - start[side]
 
@@ -129,12 +129,13 @@ def _compile_single(start, target, ready, look, rows, axes, *, max_frames, work_
     owners = standing_box(start, exit_cell).owners | standing_box(exit_cell, target).owners
     if not owners <= rows.keys():
         raise NoDryRoute("level_corridor_missing_owner")
-    # Do not reinterpret a damaged, closed, or incompletely observed pair as
-    # an isolated leaf. The whole unchanged body/support/halo is still proved
-    # by the waypoint compiler after the two exact door halves are resolved.
+    # Resolve every observed leaf independently. Never reinterpret half a
+    # portal, an adjacent double leaf, or a door outside the common lane.
     door_cells = {pos for pos in owners if (state := vanilla_block_state(rows[pos][0], hashed=True))
                   is not None and state.name.endswith("_door")}
-    resolved = None
+    resolved = []
+    if len(door_cells) not in (2, 4):
+        raise NoDryRoute("level_corridor_unproved")
     for along in range(start[forward] + sign, target[forward], sign):
         work_budget.spend()
         cell = list(start)
@@ -143,17 +144,25 @@ def _compile_single(start, target, ready, look, rows, axes, *, max_frames, work_
         if lower not in door_cells:
             continue
         upper = lower[0], lower[1] + 1, lower[2]
-        if door_cells != {lower, upper}:
+        if upper not in door_cells:
             raise NoDryRoute("level_corridor_unproved")
         for positive in (False, True):
             leaf = _open_leaf(rows, lower, side, positive)
             if leaf is not None:
-                resolved = along, positive, leaf[1]
+                if resolved and (abs(along - resolved[-1][0]) < 2
+                                 or (positive, leaf[0][1]) != resolved[-1][1:3]):
+                    raise NoDryRoute("level_corridor_unproved")
+                resolved.append((along, positive, leaf[0][1], leaf[1]))
+                door_cells.difference_update((lower, upper))
                 break
-    if resolved is None:
+        else:
+            raise NoDryRoute("level_corridor_unproved")
+    if door_cells or not resolved:
         raise NoDryRoute("level_corridor_unproved")
 
-    along, positive, halves = resolved
+    first, positive, _, _ = resolved[0]
+    last = resolved[-1][0]
+    local_pairs = tuple(halves for _, _, _, halves in resolved)
     clearance = _MARGIN + _SEPARATION
     cross = start[side]
     # Intersect safe center space against both the real panel and the
@@ -165,7 +174,7 @@ def _compile_single(start, target, ready, look, rows, axes, *, max_frames, work_
     mid = (lo + hi) / 2
     start_v, end_v = start[forward], target[forward]
     entry, exit = start_v + .5, end_v + .5
-    near, far = (along, along + 1) if sign > 0 else (along + 1, along)
+    near, far = (first, last + 1) if sign > 0 else (first + 1, last)
     if (near - entry) * sign <= clearance or (exit - far) * sign <= clearance:
         raise NoDryRoute("level_corridor_no_turn_space")
 
@@ -191,7 +200,7 @@ def _compile_single(start, target, ready, look, rows, axes, *, max_frames, work_
                       limits(min(cross, target[side]), after[0], max(cross, target[side])+1., after[1])),
     )
     frames = compile_level_waypoints(legs, {p: rows[p] for p in owners}, owners, ready, look,
-                                     max_frames=max_frames, local_pairs=lambda _: (halves,))
+                                     max_frames=max_frames, local_pairs=lambda _: local_pairs)
     return LevelCorridorRoute(legs, owners), frames
 
 
@@ -226,7 +235,7 @@ def compile_corridor(start, target, ready, look, rows: Rows, *, max_frames, work
                 raise NoDryRoute("level_corridor_multiple_portals")
             scope = (a, left[1], right[1], other_start, other_end, footprint)
     if scope is None:
-        return _compile_single(start, target, ready, look, rows, axes,
+        return _compile_in_line(start, target, ready, look, rows, axes,
                                max_frames=max_frames, work_budget=work_budget)
     a, left, right, other_start, other_end, footprint = scope
     seam = a[side] + 1.
