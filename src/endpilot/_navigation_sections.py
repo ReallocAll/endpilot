@@ -26,6 +26,9 @@ def _xyz(v) -> Cell:
 @dataclass(frozen=True, slots=True)
 class SectionQuery:
     owners: frozenset[Cell]
+    # Both projections are registered by the original query. This only
+    # marks opening rows used after the incumbent frontier has no route.
+    opening_fringe: frozenset[Cell] = frozenset()
 
     def __post_init__(self):
         if (type(self.owners) is not frozenset or not 0<len(self.owners)<=4096
@@ -34,6 +37,10 @@ class SectionQuery:
                        for p in self.owners)
                 or section_group(self.owners) is None):
             raise ValueError("invalid original terrain scope")
+        if (type(self.opening_fringe) is not frozenset or not self.opening_fringe < self.owners
+                or self.opening_fringe
+                and section_group(self.owners-self.opening_fringe)!=section_group(self.owners)):
+            raise ValueError("invalid opening owner fringe")
 
     @property
     def keys(self) -> tuple[Cell, ...]:

@@ -1,6 +1,7 @@
 """A bounded dry bank detour in an already-signed opening, not a native test."""
 
 from unittest import TestCase
+from unittest.mock import patch
 
 from endpilot._navigation_frontier import initial_frontier, propose_frontier
 from endpilot._navigation_plan import DryWorkBudget, NoDryRoute
@@ -56,3 +57,37 @@ class OpeningSideRingContracts(TestCase):
         self.assertTrue(set(proposal.next_query.keys).isdisjoint(expanded.keys))
         self.assertLessEqual(len(expanded.owners | proposal.next_query.owners), 4096)
         self.assertEqual(proposal.frames[-1].delta, (0., 0., 0.))
+
+    def test_incumbent_priority_and_shared_candidate_limit(self):
+        opening = initial_frontier((.5, 85.62001037597656, .5), (0., 0.), (5, 35))
+        expanded = opening.query
+        ordinary = SectionQuery(frozenset(pos for pos in expanded.owners if abs(pos[0]) <= 3))
+        fringe = expanded.owners - ordinary.owners
+        pub = publication([(x, z) for x in (-1, 0) for z in (-1, 0, 1, 2)])
+        rows = {pos:(stone if pos[1] < 84 else air, None) for pos in expanded.owners}
+
+        def propose(query, seen):
+            return propose_frontier(
+                seen, (query,), pub.allows, (5, 35), opening.start,
+                (.5, 85.62001037597656, .5), (0., 0.), visited=frozenset(),
+                budget=DryWorkBudget(), remaining_frames=400, remaining_ns=29_000_000_000)
+
+        primary = {pos: rows[pos] for pos in ordinary.owners}
+        baseline = propose(ordinary, primary)
+        widened = propose(expanded, rows)
+        self.assertEqual((widened.route, widened.frames, widened.next_query),
+                         (baseline.route, baseline.frames, baseline.next_query))
+        self.assertFalse(widened.dependencies & fringe)
+
+        # The observed views do not each get their own eight A* searches.
+        tried = []
+        def no_route(view, *args, **kwargs):
+            tried.append((len(view),len(args),kwargs["work_budget"]))
+            raise NoDryRoute("ordinary_plan_unavailable")
+
+        with patch("endpilot._navigation_frontier.dry_route_candidates", no_route):
+            with self.assertRaisesRegex(NoDryRoute, "frontier_candidate_budget"):
+                propose(expanded, rows)
+        self.assertEqual(len(tried), 8)
+        self.assertEqual({count for count, _, _ in tried},{len(primary),len(rows)})
+        self.assertEqual(len({id(budget) for _, _, budget in tried}),1)

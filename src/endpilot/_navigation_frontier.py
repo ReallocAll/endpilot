@@ -120,53 +120,73 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
         ys = range(max(-63, start[1] - 2), min(317, start[1] + 2) + 1)
     else:
         ys = (start[1],)
-    # Candidate enumeration is bounded by the existing 4096 registered
-    # owners; search work and compiler attempts are separately bounded.
-    points=sorted((p for p in rows if p[1] in ys and 0<distance(p)<initial_distance and p not in visited),
-                  key=lambda p:(distance(p),abs(p[1]-start[1]),p))
-    bounds=(min(p[0] for p in rows)+1,min(p[2] for p in rows)+1,
-            max(p[0] for p in rows)-1,max(p[2] for p in rows)-1)
     attempts=searches=0
     motion_refusal = None
-    for stance in points:
-        # A candidate standing proof can be checked before consuming A*
-        # work. Charge each point examined to the shared budget as well.
-        budget.spend()
-        if fit_standing(stance,stance,rows) is not TerrainFit.CLEAR:
-            continue
-        options=[]
-        for dx,dz in ((0,1),(1,0),(0,-1),(-1,0)):
-            d=(dx,0,dz)
-            if distance((stance[0]+dx,stance[1],stance[2]+dz))>=distance(stance):
+
+    def search(rows, heights):
+        nonlocal attempts, searches, motion_refusal
+        # Candidate enumeration is bounded by the existing 4096 registered
+        # owners; search work and compiler attempts are separately bounded.
+        points=sorted((p for p in rows if p[1] in heights and 0<distance(p)<initial_distance and p not in visited),
+                      key=lambda p:(distance(p),abs(p[1]-start[1]),p))
+        bounds=(min(p[0] for p in rows)+1,min(p[2] for p in rows)+1,
+                max(p[0] for p in rows)-1,max(p[2] for p in rows)-1)
+        for stance in points:
+            # A candidate standing proof can be checked before consuming A*
+            # work. Charge each point examined to the shared budget as well.
+            budget.spend()
+            if fit_standing(stance,stance,rows) is not TerrainFit.CLEAR:
                 continue
-            if q:=_next_query(stance,d,rows,oldkeys,registered,allows):
-                options.append((d,*q))
-        if not options:
-            continue
-        searches+=1
-        if searches>8 or attempts>=3:
-            raise NoDryRoute("frontier_candidate_budget")
-        band=(min(start[1],stance[1]),max(start[1],stance[1])) if start[1]!=stance[1] else None
-        try:
-            for route in islice(dry_route_candidates(rows,start,stance,bounds,excluded_heading=opening_reverse(look),
-                                                      height_bounds=band,work_budget=budget),min(2,3-attempts)):
-                attempts+=1
-                try:
-                    limit=min(160,remaining_frames-1,remaining_ns//50_000_000-1)
-                    frames=(compile_dry_motion(route,ready,look,max_frames=limit) if terminal is None
-                            else compile_dry_resume(route,terminal,max_frames=limit,forward_history=forward_history))
-                except NoDryMotion as error:
-                    motion_refusal = motion_refusal or error
+            options=[]
+            for dx,dz in ((0,1),(1,0),(0,-1),(-1,0)):
+                d=(dx,0,dz)
+                if distance((stance[0]+dx,stance[1],stance[2]+dz))>=distance(stance):
                     continue
-                if not frames or frames[-1].effort or frames[-1].jump_edge or frames[-1].delta!=(0.,0.,0.):
-                    continue
-                deps=_route_owners(route)
-                if not deps<=rows.keys():
-                    continue
-                d,q,known=options[0]
-                return FrontierProposal(route,frames,deps|known,q,d)
-        except NoDryRoute as error:
-            if str(error)=="planning_budget": raise
+                if q:=_next_query(stance,d,rows,oldkeys,registered,allows):
+                    options.append((d,*q))
+            if not options:
+                continue
+            searches+=1
+            if searches>8 or attempts>=3:
+                raise NoDryRoute("frontier_candidate_budget")
+            band=(min(start[1],stance[1]),max(start[1],stance[1])) if start[1]!=stance[1] else None
+            try:
+                for route in islice(dry_route_candidates(rows,start,stance,bounds,excluded_heading=opening_reverse(look),
+                                                          height_bounds=band,work_budget=budget),min(2,3-attempts)):
+                    attempts+=1
+                    try:
+                        limit=min(160,remaining_frames-1,remaining_ns//50_000_000-1)
+                        frames=(compile_dry_motion(route,ready,look,max_frames=limit) if terminal is None
+                                else compile_dry_resume(route,terminal,max_frames=limit,forward_history=forward_history))
+                    except NoDryMotion as error:
+                        motion_refusal = motion_refusal or error
+                        continue
+                    if not frames or frames[-1].effort or frames[-1].jump_edge or frames[-1].delta!=(0.,0.,0.):
+                        continue
+                    deps=_route_owners(route)
+                    if not deps<=rows.keys():
+                        continue
+                    d,q,known=options[0]
+                    return FrontierProposal(route,frames,deps|known,q,d)
+            except NoDryRoute as error:
+                if str(error)=="planning_budget": raise
+        return None
+
+    fringe = reads[0].opening_fringe if terminal is None and len(reads)==1 else frozenset()
+    if fringe & rows.keys():
+        primary = {pos: row for pos, row in rows.items() if pos not in fringe}
+        accepted = search(primary,ys)
+        if accepted is not None:
+            return accepted
+        # Keep successful ordinary opening choices. A wider *level* detour
+        # may be considered only after genuine geometry exhaustion, using
+        # the remaining original candidate and route-work budget.
+        if motion_refusal is None and searches<8 and attempts<3:
+            accepted = search(rows,(start[1],))
+    else:
+        accepted = search(rows,ys)
+    if accepted is not None:
+        return accepted
     # A caller considering another height must distinguish geometry
     # exhaustion from an existing route that could not compile.
     if strict_refusal and motion_refusal is not None:
@@ -231,10 +251,9 @@ def initial_frontier(ready, look, goal_xz: tuple[int, int]) -> InitialFrontier:
                               for p in base
                               for side in (start[across] - 4, start[across] + 4)
                               if signed_section((*p[:across], side, *p[across+1:])) in keys)
-        if len(owners | shoulders) < 4096:
-            owners |= shoulders
+        fringe = shoulders-owners if len(owners | shoulders)<4096 else frozenset()
         try:
-            query = SectionQuery(owners)
+            query = SectionQuery(owners|fringe,fringe)
         except ValueError:
             continue
         if set(query.keys) == keys and len(query.owners) < 4096:
