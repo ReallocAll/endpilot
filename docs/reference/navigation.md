@@ -244,6 +244,16 @@ optional `reason`. The frame budget also includes landing waits and
 braking before a replan. Terminal input release can take additional
 frames within `timeout`.
 
+A result with `status="unknown"` and `reason="effect_unobserved"` means
+movement input was submitted, but arrival was not confirmed. Do not treat it
+as `reached` or infer `stand_position` from the planned endpoint.
+
+When present, `plan_failure` describes the final planning refusal, including
+the zero-based stage, phase, cause, and any available role or observed
+blocker position. A refusal with zero moving frames means no movement frames
+were submitted. A failure within the observed window does not establish that
+no route exists elsewhere.
+
 ## Stop a route
 
 Call `await bot.stop_moving()` while a navigation is active to request a stop
