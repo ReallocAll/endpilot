@@ -658,6 +658,25 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
                 await bot.close()
 
+    async def test_parked_rise_candidate_does_not_enable_unwitnessed_owned_input(self):
+        cells = ((3, 85, 3), (4, 86, 3))
+        bot, wire, plan, response, goal = await self.make_bot(unit_route=cells)
+        p = bot.protocol
+        b = p.binding
+
+        async def on_send(packet):
+            if type(packet) is b.SubChunkRequestPacket:
+                wire.emit(response)
+
+        wire.on_send = on_send
+        result = await bot.navigate(goal, timeout=4)
+        self.assertEqual((result.status, result.frames, result.reason, result.stand_position),
+                         ("unknown", 0, "ordinary_plan_unavailable", None))
+        requests = [p.encode(packet) for packet in wire.sent if type(packet) is b.SubChunkRequestPacket]
+        self.assertEqual(requests, [p.encode(plan.query.packet(p))])
+        self.assertFalse(any(type(packet) is b.PlayerAuthInputPacket for packet in wire.sent))
+        self.assertIsNone(bot.packets._input_owner)
+
     async def test_selected_session_unit_height_uses_same_owned_reader_and_slot(self):
         from unittest.mock import patch
 
