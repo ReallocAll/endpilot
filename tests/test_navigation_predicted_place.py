@@ -9,7 +9,9 @@ from endpilot._navigation_motion import DryFrame
 from endpilot._navigation_predicted_place import LevelPlacementOrigin
 from endpilot._navigation_terrain import standing_box
 from endpilot.block_data import _lookup_state_ids
+from endpilot.blocks import HASHED_AIR_RUNTIME_ID, HASHED_UNKNOWN_RUNTIME_ID
 from endpilot.client_clock import TICK_PERIOD_NS
+from endpilot.protocol import RawPacket
 
 
 class PredictedPlacementContracts(IsolatedAsyncioTestCase):
@@ -147,6 +149,99 @@ class PredictedPlacementContracts(IsolatedAsyncioTestCase):
         self.assertIs(self.bot.packets._reader_task, self.reader)
         self.assertIs(self.bot.packets._input_owner, self.owner)
         self.assertEqual(len(self.sends(b.InventoryTransactionPacket)), 1)
+
+    async def test_post_neutral_original_same_values_preserve_dual_receipts_only(self):
+        await self.joined()
+        await self.navigate()
+        b = self.b
+
+        async def effect(packet):
+            if type(packet) is b.PlayerAuthInputPacket and packet.client_tick == self.final_tick + 1:
+                # A copied packet outside original dispatch is not a new
+                # dependency observation even if its header/body decode.
+                changed = b.UpdateBlockPacket(pos=b.BlockPos(x=3, y=83, z=5), runtime_id=dry._AIR)
+                self.driver._observe_resume(self.p.encode(changed))
+                asyncio.get_running_loop().call_soon(
+                    self.wire.emit, self.slot(1), self.world(self.support), self.world(),
+                    self.world((10, 84, 10)), self.world(self.support), self.slot(1),
+                )
+
+        self.effect = effect
+        result = await self.place()
+        self.assertEqual((result.submitted, result.reason), (True, "observations_complete"))
+        self.assertEqual((result.inventory_change.before.count, result.inventory_change.after.count), (2, 1))
+        self.assertEqual(result.world_change.after.position, self.target)
+        self.assertEqual(len(self.sends(b.InventoryTransactionPacket)), 1)
+        self.assertEqual(len(self.sends(b.PlayerAuthInputPacket)), self.final_tick + 1)
+        late = self.world(self.support)
+        await self.applied(late.ID, late)
+        self.assertIsNone(self.bot.position_observation)
+        self.assertFalse(self.driver.allows_ordinary_input())
+        await self.denied()
+
+    async def test_post_neutral_rows_that_only_look_unchanged_do_not_complete(self):
+        for scenario in ("different", "secondary", "aggregate_same", "aggregate_mixed", "subclient",
+                         "in_flight",
+                         "unknown_palette_row", "changed_secondary_cache", "target_changed_back"):
+            with self.subTest(scenario=scenario):
+                await self.joined()
+                unknown = (3, 80, 3)  # optional registered row, not a proved route/interaction dependency
+                if scenario == "unknown_palette_row":
+                    self.response = dry.dry_reply(self.p, self.plan, material=(unknown, HASHED_UNKNOWN_RUNTIME_ID))
+                await self.navigate()
+                b = self.b
+                support = b.BlockPos(x=self.support[0], y=self.support[1], z=self.support[2])
+                target = b.BlockPos(x=self.target[0], y=self.target[1], z=self.target[2])
+                same = self.world(self.support)
+                alternate = _lookup_state_ids("minecraft:cobblestone", {})[1]
+                standard_changes = [b.UpdateSubChunkNetworkBlockInfo(pos=support, runtime_id=self.stone)]
+                if scenario == "aggregate_mixed":
+                    standard_changes.append(b.UpdateSubChunkNetworkBlockInfo(
+                        pos=b.BlockPos(x=3, y=83, z=6), runtime_id=alternate))
+                aggregate = b.UpdateSubChunkBlocksPacket(
+                    sub_chunk_block_position=b.BlockPos(x=0, y=80, z=0),
+                    blocks_changed=b.UpdateSubChunkBlocksChangedInfo(standards=standard_changes),
+                )
+                fault = {
+                    "different": b.UpdateBlockPacket(pos=support, runtime_id=alternate),
+                    "secondary": b.UpdateBlockPacket(pos=support, layer=1, runtime_id=HASHED_AIR_RUNTIME_ID),
+                    "aggregate_same": aggregate,
+                    "aggregate_mixed": aggregate,
+                    "subclient": RawPacket(same.ID | (1 << 10), self.p.encode(same).body),
+                    "in_flight": same,
+                    "unknown_palette_row": b.UpdateBlockPacket(
+                        pos=b.BlockPos(x=unknown[0], y=unknown[1], z=unknown[2]),
+                        runtime_id=HASHED_UNKNOWN_RUNTIME_ID),
+                    "changed_secondary_cache": same,
+                    "target_changed_back": b.UpdateBlockPacket(pos=target, runtime_id=dry._AIR),
+                }[scenario]
+                sequence = [self.slot(1), self.world(), fault, self.slot(1)]
+                if scenario == "unknown_palette_row":
+                    self.assertEqual(self.driver._prediction.rows[unknown], (HASHED_UNKNOWN_RUNTIME_ID, None))
+                actual = [r if isinstance(r, RawPacket) else self.p.encode(r) for r in sequence]
+
+                async def effect(packet):
+                    if type(packet) is not b.PlayerAuthInputPacket or packet.client_tick != self.final_tick + 1:
+                        return
+                    if scenario == "changed_secondary_cache":
+                        # A known absent layer differs from explicit air in
+                        # the applied snapshot, even if both appear unoccupied.
+                        self.bot._blocks._updates[(*self.support, 1)] = HASHED_AIR_RUNTIME_ID
+                    if scenario == "in_flight":
+                        assert not self.driver._placement.neutral_definite
+                        await self.applied(b.InventorySlotPacket.ID, *sequence)
+                    else:
+                        asyncio.get_running_loop().call_soon(self.wire.emit_raw, *actual)
+
+                self.effect = effect
+                result = await self.place()
+                self.assertEqual((result.submitted, result.reason), (True, "precondition_failed"))
+                self.assertEqual((result.inventory_change.before.count, result.inventory_change.after.count), (2, 1))
+                self.assertEqual(result.world_change.after.position, self.target)
+                await self.denied()
+                self.assertFalse(self.driver.allows_ordinary_input())
+                self.assertEqual(len(self.sends(b.InventoryTransactionPacket)), 1)
+                self.assertEqual(len(self.sends(b.PlayerAuthInputPacket)), self.final_tick + 1)
 
     async def test_in_flight_dual_receipts_wait_for_definite_click(self):
         await self.joined()

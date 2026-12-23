@@ -16,8 +16,9 @@ from ._navigation_opening import OpeningCapture
 from ._navigation_plan import DryWorkBudget, NoDryRoute
 from ._navigation_predicted_place import LevelPlacementOrigin, level_placement_origin, plain_placement_state
 from ._navigation_sections import SectionQuery
-from ._navigation_terrain import Cell, standing_box
+from ._navigation_terrain import Cell, _dry_primary, _dry_states, standing_box
 from .block_data import vanilla_block_state
+from .blocks import Blocks
 from .client_clock import TICK_PERIOD_NS, _skip_expired_input_slots
 from .navigation import FootGoal, NavigationResult, XZGoal
 from .placement import _PlacementInputStopped, observe_placement
@@ -129,6 +130,7 @@ class _PlacementLane:
     expected_name: str | None
     deadline_ns: int
     selection_current: Callable[[], bool]
+    blocks: Blocks
     packet: object = None
     raw: RawPacket | None = None
     sender: asyncio.Task | None = None
@@ -136,6 +138,7 @@ class _PlacementLane:
     click_entered: bool = False
     click_definite: bool = False
     neutral_entered: bool = False
+    neutral_definite: bool = False
 
     def expects(self, runtime_id):
         if not plain_placement_state(runtime_id):
@@ -342,8 +345,9 @@ class OwnedDrySession:
                     # body; its actual primary-layer receipt is not floor drift.
                     continue
                 if pos in self._watched_owners or place is not None and pos in place.origin.rows:
-                    self.withdraw_ordinary_input()
-                    break
+                    if not self._same_placement_row(place, packet, pos):
+                        self.withdraw_ordinary_input()
+                        break
                 if self._prediction is not None and pos in self._prediction.rows:
                     self._prediction = None
             return
@@ -400,6 +404,25 @@ class OwnedDrySession:
                 and self._same_original_life() and self.controls.current()
                 and self.movement._action_lock.locked() and place.selection_current()
                 and all(self.publication.allows(query) for query, _ in self._reads))
+
+    def _same_placement_row(self, place, packet, pos):
+        # Stock can re-announce neighboring values with the placement
+        # receipt. This exception is for receipt collection *after* the
+        # final write only; it can never authorize any further input.
+        if (place is None or not place.click_definite or not place.neutral_definite
+                or not self._placement_current(place) or pos == place.target
+                or type(packet) is not self.protocol.binding.UpdateBlockPacket or int(packet.layer) != 0):
+            return False
+        row = place.origin.rows.get(pos)
+        runtime = packet.runtime_id
+        if (row is None or _dry_primary(row, _dry_states()) != runtime
+                or vanilla_block_state(runtime, hashed=True) is None
+                or place.blocks._closed or place.blocks.dimension_id != 0):
+            return False
+        main = place.blocks.observed_block(pos)
+        secondary = place.blocks.observed_block(pos, layer=1)
+        return (main is not None and main.runtime_id == runtime and secondary is not None
+                and secondary.is_air is True and secondary.runtime_id == row[1])
 
     async def place_predicted(self, containers, blocks, creative, against, held_slot, can_build, **options):
         async with self.movement._action_lock:
@@ -458,7 +481,7 @@ class OwnedDrySession:
             _, released = self._last_definite_slot
             place = self._placement = _PlacementLane(
                 origin, target, replace(origin.frame, look=aim),
-                expected_id, expected_name, released + _PREDICTED_PLACE_NS, same_selection)
+                expected_id, expected_name, released + _PREDICTED_PLACE_NS, same_selection, blocks)
             packet = containers._block_click_packet(against, blocks, face=1, click_pos=(.5, 1., .5),
                                                    origin=origin.frame.position)
             try:
@@ -485,6 +508,7 @@ class OwnedDrySession:
                     # This placement link needs the one following AUTH;
                     # neither a missing receipt nor a late write is retried.
                     await self._write_placement(place, place.neutral.packet(self.protocol, self.movement._tick))
+                    place.neutral_definite = True
                     return 1
                 except _ExpiredNavigationSlot:
                     continue
