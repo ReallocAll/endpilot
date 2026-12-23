@@ -1,5 +1,8 @@
 """A bounded single portal on one signed, already registered dry level.
 
+The existing opposed-pair route remains first; the fallback admits one
+stand-alone leaf on an otherwise proved straight corridor.
+
 Geometry source for p2225: CloudburstMC/Data 0021592 (Apache-2.0),
 as indexed by LiteLDev/bedboo 1d8d2ae packages/bedrock-data/NOTICE.md.
 EndPilot's stock spruce calibration observed two opposed open leaves,
@@ -16,7 +19,7 @@ from .block_data import _lookup_state_ids, _vanilla_state_properties, vanilla_bl
 _SPRUCE = "minecraft:spruce_door"
 _FACING = "minecraft:cardinal_direction"
 _BITS = ("open_bit", "upper_block_bit", "door_hinge_bit")
-# Independently bounded search. No dynamic or multi-portal search.
+# Independently bounded search for one stand-alone leaf or one existing opposed pair.
 _MAX_TRAVEL = 8
 _THICKNESS = 3 / 16
 _SEPARATION = 1 / 64  # Added clearance after the existing 0.38 envelope.
@@ -104,6 +107,75 @@ def _open_leaf(rows: Rows, lower: Cell, side: int, positive: bool):
     return lo[_FACING], tuple(LocalShapeHalf(pos, rows[pos][0], (tuple(box),)) for pos in (lower, upper))
 
 
+def _compile_single(start, target, ready, look, rows, axes, *, max_frames, work_budget):
+    """One already-open leaf in the original straight, full-height corridor."""
+    side, forward = axes
+    if start[side] != target[side]:
+        raise NoDryRoute("level_corridor_unproved")
+
+    sign = 1 if target[forward] > start[forward] else -1
+    owners = standing_box(start, target).owners
+    if not owners <= rows.keys():
+        raise NoDryRoute("level_corridor_missing_owner")
+    # Do not reinterpret a damaged, closed, or incompletely observed pair as
+    # an isolated leaf. The whole unchanged body/support/halo is still proved
+    # by the waypoint compiler after the two exact door halves are resolved.
+    door_cells = {pos for pos in owners if (state := vanilla_block_state(rows[pos][0], hashed=True))
+                  is not None and state.name.endswith("_door")}
+    resolved = None
+    for along in range(start[forward] + sign, target[forward], sign):
+        work_budget.spend()
+        cell = list(start)
+        cell[forward] = along
+        lower = tuple(cell)
+        if lower not in door_cells:
+            continue
+        upper = lower[0], lower[1] + 1, lower[2]
+        if door_cells != {lower, upper}:
+            raise NoDryRoute("level_corridor_unproved")
+        for positive in (False, True):
+            leaf = _open_leaf(rows, lower, side, positive)
+            if leaf is not None:
+                resolved = along, positive, leaf[1]
+                break
+    if resolved is None:
+        raise NoDryRoute("level_corridor_unproved")
+
+    along, positive, halves = resolved
+    clearance = _MARGIN + _SEPARATION
+    cross = start[side]
+    # Intersect safe center space against both the real panel and the
+    # opposite jamb. The aperture width is 1 - 3/16, not an air cell.
+    lo = cross + (0. if positive else _THICKNESS) + clearance
+    hi = cross + (1. - _THICKNESS if positive else 1.) - clearance
+    if lo >= hi:
+        raise NoDryRoute("level_corridor_unproved")
+    mid = (lo + hi) / 2
+    start_v, end_v = start[forward], target[forward]
+    entry, exit = start_v + .5, end_v + .5
+    near, far = (along, along + 1) if sign > 0 else (along + 1, along)
+    if (near - entry) * sign <= clearance or (exit - far) * sign <= clearance:
+        raise NoDryRoute("level_corridor_no_turn_space")
+
+    def xz(cross, along):
+        return (cross, along) if side == 0 else (along, cross)
+
+    def limits(c0, f0, c1, f1):
+        return (*xz(c0, f0), *xz(c1, f1))
+
+    before = (start_v, near - clearance) if sign > 0 else (near + clearance, start_v + 1.)
+    after = (far + clearance, end_v + 1.) if sign > 0 else (end_v, far - clearance)
+    low, high = sorted((start_v, end_v))
+    legs = (
+        LevelWaypoint(xz(mid, entry), (start, start), limits(cross, before[0], cross + 1., before[1])),
+        LevelWaypoint(xz(mid, exit), (start, target), limits(lo, low, hi, high + 1.)),
+        LevelWaypoint(xz(cross + .5, exit), (target, target), limits(cross, after[0], cross + 1., after[1])),
+    )
+    frames = compile_level_waypoints(legs, {p: rows[p] for p in owners}, owners, ready, look,
+                                     max_frames=max_frames, local_pairs=lambda _: (halves,))
+    return LevelCorridorRoute(legs, owners), frames
+
+
 def compile_corridor(start, target, ready, look, rows: Rows, *, max_frames, work_budget):
     axes = _axes(start, target)
     if axes is None:
@@ -134,7 +206,8 @@ def compile_corridor(start, target, ready, look, rows: Rows, *, max_frames, work
                 raise NoDryRoute("level_corridor_multiple_portals")
             scope = (a, left[1], right[1], other_start, other_end, footprint)
     if scope is None:
-        raise NoDryRoute("level_corridor_unproved")
+        return _compile_single(start, target, ready, look, rows, axes,
+                               max_frames=max_frames, work_budget=work_budget)
     a, left, right, other_start, other_end, footprint = scope
     seam = a[side] + 1.
     side_center = target[side] + .5
