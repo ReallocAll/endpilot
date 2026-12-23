@@ -1090,6 +1090,8 @@ class Movement:
         self._on_input_clock_failure = _on_input_clock_failure
         self._input_source = input_source
         self._input_owner = None
+        self._owned_dry = None
+        self._selected_input_earliest_ns = 0
         self._prediction_enabled = prediction_enabled
         self._on_input_sent = on_input_sent
         self._gap_jump_allowed = _gap_jump_allowed
@@ -1225,11 +1227,14 @@ class Movement:
     @property
     def _can_send_input(self) -> bool:
         return (self._input_position is not None and not self._closing
-                and not self._changing_dimension and not self._respawn_pending)
+                and not self._changing_dimension and not self._respawn_pending
+                and (self._owned_dry is None or self._owned_dry.allows_ordinary_input()))
 
     def _require_input(self) -> None:
         if self._closing:
             raise ConnectionError("movement is closed")
+        if self._owned_dry is not None and not self._owned_dry.allows_ordinary_input():
+            raise PermissionError("owned navigation requires a current observed pose")
         if self._changing_dimension:
             raise RuntimeError("player input is unavailable during a dimension transition")
         if self._respawn_pending:
@@ -1348,6 +1353,8 @@ class Movement:
             self._clear_horse_input()
 
     def _require_ground_input(self) -> None:
+        if self._owned_dry is not None:
+            self._require_input()
         if self._entities is not None and self._entities.vehicle() is not None:
             raise RuntimeError("ground movement requires leaving the vehicle")
         if self._awaiting_dismount_pose:
@@ -2031,6 +2038,8 @@ class Movement:
 
     async def wait_for_position_sync(self, timeout: float | None = 15) -> tuple[float, float, float]:
         """Wait for a server position, or fail promptly if the stream is lost."""
+        if self._owned_dry is not None and not self._owned_dry.allows_ordinary_input():
+            raise PermissionError("owned navigation requires a current observed pose")
         if not self._updated.is_set() and hasattr(self.packets, "wait_for_packet"):
             b = self.packets.protocol.binding
             positions = (
@@ -2222,6 +2231,8 @@ class Movement:
         self._rotation = (pitch, yaw)
 
     def set_rotation(self, pitch: float, yaw: float) -> None:
+        if self._owned_dry is not None:
+            self._require_input()
         self._set_facing(*_finite_rotation(pitch, yaw))
 
     async def set_rotation_and_wait(
@@ -2337,6 +2348,10 @@ class Movement:
                            track_ground_release: bool = False):
         """Submit one predicted frame; only a later server observation proves acceptance."""
         self._require_input()
+        if self._owned_dry is not None:
+            while (remaining := self._selected_input_earliest_ns - perf_counter_ns()) > 0:
+                await asyncio.sleep(remaining / 1_000_000_000)
+                self._require_input()
         sneaking, sprint_key, release_sprint = self._sneaking, self._sprint_key, self._sprint_release_pending
         held = self._held_controls
         if control_update is not None:
@@ -2822,7 +2837,6 @@ class Movement:
         may_have_sent = False
         track_tread_fall = tread_fall or (tread_release is not None and ordinary_step is not None)
         transport_started = False
-        owner_args = {} if self._input_owner is None else {"_input_owner": self._input_owner}
         try:
             if moves and not leaves_speed_stance and direction_guard is None:
                 self._ground_speed_moved_sequence = position_sequence
@@ -2843,9 +2857,9 @@ class Movement:
                     if leaves_ground_release:
                         self._predicted_ground_release = None
 
-                await self.packets.send(packet, _before_send=mark_input_submission, **owner_args)
+                await self._send_typed_input(packet, before_send=mark_input_submission)
             else:
-                await self.packets.send(packet, **owner_args)
+                await self._send_typed_input(packet)
             if tread_fall:
                 self._tread_fall_release = None
             # An asynchronous transport may suspend before enqueueing the frame.
@@ -3188,6 +3202,15 @@ class Movement:
             return step
         return replace(step, velocity=(0., _jump_step(feet[1], -math.inf, vy)[1], 0.))
 
+    async def _send_typed_input(self, packet, *, before_send=None):
+        """One transport seam for ordinary inputs and exact owned frames."""
+        owner_args = {} if self._input_owner is None else {"_input_owner": self._input_owner}
+        if before_send is not None:
+            owner_args["_before_send"] = before_send
+        await self.packets.send(packet, **owner_args)
+        if self._owned_dry is not None:
+            self._selected_input_earliest_ns = perf_counter_ns() + TICK_PERIOD_NS
+
     async def _run_inputs(self, reader):
         last_tick = self._clock.tick
         eligible_ns = 0
@@ -3195,6 +3218,7 @@ class Movement:
             last_tick = await self._clock.wait_until_tick(last_tick + 1)
             deadline_ns = self._clock.deadline_ns
             if (self._changing_dimension or self._respawn_pending or deadline_ns < eligible_ns
+                    or (self._owned_dry is not None and not self._owned_dry.allows_ordinary_input())
                     or (not self._updated.is_set() and self._boat_input is None)):
                 continue
             waited_for_action = self._action_lock.locked()
@@ -3203,6 +3227,7 @@ class Movement:
                 if self._closing or (reader is not None and reader.cancelled()):
                     return
                 if (self._changing_dimension or self._respawn_pending
+                        or (self._owned_dry is not None and not self._owned_dry.allows_ordinary_input())
                         or (self._active_boat() is None and not self._updated.is_set())):
                     continue
                 eligible_ns = _skip_expired_input_slots(deadline_ns, perf_counter_ns())

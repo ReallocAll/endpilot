@@ -114,15 +114,28 @@ class _ReadCut:
 class OwnedDrySession:
     """One selected test action, never a reusable standing pose or a fallback."""
 
-    def __init__(self, session, capture: DryJoinCapture):
+    def __init__(self, session, capture: DryJoinCapture, movement):
         self.session = session
+        self.movement = movement
+        movement._owned_dry = self
         self.packets = session.packets
         self.protocol = self.packets.protocol
         self.opening = capture.opening.finish()
         self.controls = capture.opening.controls
         self.publication = capture.publication
-        self.owner = self.packets._claim_player_input()
-        self.packets._install_owned_navigation_guard(self.owner, self._before_link)
+        self.owner = movement._input_owner
+        self.packets._install_owned_navigation_guard(
+            self.owner, self._before_link, on_link_failure=self._ordinary_link_failed)
+        b = self.protocol.binding
+        self._position_writes = frozenset(kind.ID for kind in (
+            b.InventoryTransactionPacket, b.InteractPacket, b.PlayerActionPacket,
+            b.MovePlayerPacket, b.RequestAbilityPacket,
+        ))
+        self._resume_cut = None
+        self._resume_pose = None
+        self._resume_unsubscribe = None
+        self._ordinary = False
+        self._last_definite_frame = None
         self.reader = None
         self._changed = asyncio.Event()
         self._reason = None
@@ -166,14 +179,165 @@ class OwnedDrySession:
     def close(self):
         self._invalidate("navigation_life_changed")
         self._retire()
+        self.withdraw_ordinary_input()
 
     def _retire(self):
         if self._retired:
             return
         self._retired = True
-        self.packets._revoke_player_input(self.owner)
         for unsubscribe in self._unsubscribe:
             unsubscribe()
+        terminal = self._last_definite_frame
+        if (self._reason == "effect_unobserved" and terminal is not None
+                and not (terminal.effort or terminal.jump_edge) and terminal.delta == (0., 0., 0.)
+                and self._same_original_life()):
+            self._resume_cut = (self.movement._tick - 1, self.packets._ingress_epoch)
+            # Movement is already observing PLAY, so its position is applied
+            # before this subscriber can pin the current original report.
+            self._resume_unsubscribe = self.packets.subscribe_raw(self._observe_resume)
+
+    def _same_original_life(self):
+        return (self.opening is not None and self.opening.packets is self.packets
+                and self.opening.player_uuid == self.session.player_uuid
+                and self.opening.runtime_id == self.session.player_id
+                and self.opening.unique_id == self.session.player_unique_id
+                and self.reader is not None and self.reader is self.packets._reader_task
+                and not self.reader.done() and self.packets._input_owner is self.owner
+                and self.session._end_state.result is None and self.session.dimension_id == 0
+                and self.session._dimensions.active is None and not self.movement._respawn_pending)
+
+    def withdraw_ordinary_input(self):
+        self._ordinary = False
+        self._resume_cut = self._resume_pose = None
+        stop, self._resume_unsubscribe = self._resume_unsubscribe, None
+        if stop is not None:
+            stop()
+
+    def _ordinary_link_failed(self, kind):
+        b = self.protocol.binding
+        if self._ordinary and kind in self._position_writes | {b.PlayerAuthInputPacket.ID}:
+            self.withdraw_ordinary_input()
+
+    def allows_ordinary_input(self):
+        if self._ordinary:
+            if self._same_original_life():
+                return True
+            self.withdraw_ordinary_input()
+            return False
+        if self._resume_pose is None or not self.packets._navigation_boundary_clear():
+            return False
+        observation, rotation = self._resume_pose
+        if (not self._same_original_life() or self.movement.position_observation is not observation
+                or self.movement.input_position != observation.position):
+            self.withdraw_ordinary_input()
+            return False
+        self._resume_cut = self._resume_pose = None
+        self.movement._set_facing(*rotation)
+        self._ordinary = True
+        return True
+
+    def _observe_resume(self, raw):
+        try:
+            self._observe_resume_pose(raw)
+        except Exception:
+            self.withdraw_ordinary_input()
+            raise
+
+    def _observe_resume_pose(self, raw):
+        epoch = self.packets._original_ingress(raw)
+        if epoch is None:
+            return
+        b = self.protocol.binding
+        kind = raw.packet_id
+        if self._ordinary:
+            if (not self._same_original_life() or kind in (
+                    b.ChangeDimensionPacket.ID, b.DisconnectPacket.ID, b.DeathInfoPacket.ID,
+                    b.StartGamePacket.ID, b.RespawnPacket.ID)
+                    or kind == b.RemoveActorPacket.ID
+                    and self.protocol.decode(raw).entity_id == self.opening.unique_id
+                    or kind == b.SetHealthPacket.ID and self.protocol.decode(raw).health <= 0):
+                self.withdraw_ordinary_input()
+            return
+        if self._resume_cut is None:
+            return
+        tick, after = self._resume_cut
+        if epoch <= after:
+            return
+        if not self._same_original_life() or kind in (
+            b.ChangeDimensionPacket.ID, b.DisconnectPacket.ID, b.DeathInfoPacket.ID,
+            b.StartGamePacket.ID, b.RespawnPacket.ID, b.CorrectPlayerMovePredictionPacket.ID,
+            b.ServerPlayerPostMovePositionPacket.ID, b.SetActorLinkPacket.ID,
+        ):
+            self.withdraw_ordinary_input()
+            return
+        self.controls.observe(raw, self.opening.runtime_id, self.opening.unique_id)
+        if not self.controls.current():
+            self.withdraw_ordinary_input()
+            return
+        replaced = self.publication.observe(raw)
+        if (self.publication.invalid or any(
+            not self.publication.allows(query) or replaced is not None
+            and any((x, z) == replaced for x, _, z in query.keys)
+            for query, _ in self._reads
+        )):
+            self.withdraw_ordinary_input()
+            return
+        if kind == b.SubChunkPacket.ID:
+            packet = self.protocol.decode(raw)
+            if (raw.header != kind or self.protocol.encode(packet) != raw
+                    or int(packet.dimension_type) == 0 and self._matching_reads(packet, epoch)):
+                self.withdraw_ordinary_input()
+            return
+        if kind in (b.UpdateBlockPacket.ID, b.UpdateBlockSyncedPacket.ID,
+                    b.UpdateSubChunkBlocksPacket.ID, b.BlockActorDataPacket.ID, b.BlockEventPacket.ID):
+            packet = self.protocol.decode(raw)
+            if (raw.header != kind or self.protocol.encode(packet) != raw
+                    or any(pos in self._watched_owners for pos in self._edited_cells(packet))):
+                self.withdraw_ordinary_input()
+            return
+        if kind not in (
+            b.MovePlayerPacket.ID, b.MoveActorAbsolutePacket.ID, b.MoveActorDeltaPacket.ID,
+            b.SetActorMotionPacket.ID, b.SetHealthPacket.ID, b.RemoveActorPacket.ID,
+            b.SetPlayerGameTypePacket.ID, b.UpdatePlayerGameTypePacket.ID, b.PlayStatusPacket.ID,
+        ):
+            return
+        try:
+            packet = self.protocol.decode(raw)
+            if raw.header != kind or self.protocol.encode(packet) != raw:
+                raise ValueError("noncanonical pose report")
+            if kind == b.MovePlayerPacket.ID:
+                if packet.player_id != self.opening.runtime_id:
+                    return
+                position = _xyz(packet.pos)
+                rotation = packet.rot.x, packet.rot.y
+                observation = self.movement.position_observation
+                if (packet.tick == tick and int(packet.reset_position) == 0 and packet.on_ground
+                        and not packet.riding_id and all(map(isfinite, position + rotation))
+                        and observation is not None and observation.source == "MovePlayer"
+                        and observation.position == position):
+                    self._resume_pose = observation, rotation
+                    return
+            elif kind in (b.MoveActorAbsolutePacket.ID, b.MoveActorDeltaPacket.ID):
+                if packet.move_data.runtime_id not in (0, self.opening.runtime_id):
+                    return
+            elif kind == b.SetActorMotionPacket.ID:
+                if packet.runtime_id not in (0, self.opening.runtime_id) or not any(_xyz(packet.motion)):
+                    return
+            elif kind == b.RemoveActorPacket.ID:
+                if packet.entity_id != self.opening.unique_id:
+                    return
+            elif kind == b.SetHealthPacket.ID:
+                if packet.health > 0:
+                    return
+            elif kind == b.UpdatePlayerGameTypePacket.ID:
+                if packet.target_player != self.opening.unique_id:
+                    return
+            elif kind == b.PlayStatusPacket.ID:
+                if int(packet.status) != 3:
+                    return
+        except (DecodeError, TypeError, ValueError):
+            pass
+        self.withdraw_ordinary_input()
 
     def _current(self):
         if self._reason is not None or self._retired:
@@ -199,6 +363,17 @@ class OwnedDrySession:
 
     def _before_link(self, packet, raw, owner, *, entering: bool):
         b = self.protocol.binding
+        kind = raw.packet_id
+        if kind not in (b.PlayerAuthInputPacket.ID, b.SubChunkRequestPacket.ID):
+            if kind not in self._position_writes or self.allows_ordinary_input():
+                return
+            # The original reader must still finish a server dimension handshake.
+            if (type(packet) is b.PlayerActionPacket and packet.action == b.PlayerActionType.CHANGE_DIMENSION_ACK
+                    and asyncio.current_task() is self.reader and self.session._dimensions.active is not None):
+                return
+            raise PermissionError("position action lacks a current observed pose")
+        if self.allows_ordinary_input():
+            return
         if (owner is not self.owner or asyncio.current_task() is not self._task
                 or packet is not self._expected_packet or raw != self._expected_raw
                 or self._entered):
@@ -246,7 +421,7 @@ class OwnedDrySession:
         elif (type(packet) is not b.PlayerAuthInputPacket or self._reply is None
               or self._request_epoch is None
               or (self._backing_source is not None and not self._backing_ready)
-              or packet.client_tick != self._definite_frames + 1 or self._input_slot is None):
+              or packet.client_tick != self.movement._tick or self._input_slot is None):
             raise PermissionError("input lacks the current original terrain receipt and slot")
         elif entering:
             clock_tick, deadline_ns, earliest_ns = self._input_slot
@@ -257,6 +432,9 @@ class OwnedDrySession:
                     or _skip_expired_input_slots(deadline_ns, now_ns) != deadline_ns):
                 # This is provably before link entry; the frame is still unsent.
                 raise _ExpiredNavigationSlot
+            # Publish the entered tick before transport can suspend and PLAY
+            # can observe a correction for it. An uncertain write burns it.
+            self.movement._tick += 1
         if entering:
             self._entered = True
 
@@ -265,7 +443,10 @@ class OwnedDrySession:
         self._expected_raw = self.protocol.encode(packet)
         self._entered = False
         try:
-            await self.packets.send(packet, _input_owner=self.owner)
+            if type(packet) is self.protocol.binding.PlayerAuthInputPacket:
+                await self.movement._send_typed_input(packet)
+            else:
+                await self.packets.send(packet, _input_owner=self.owner)
         except Exception as error:
             if self._entered:
                 self._invalidate("navigation_write_uncertain")
@@ -372,11 +553,8 @@ class OwnedDrySession:
             elif kind == b.SubChunkPacket.ID:
                 if int(packet.dimension_type) != 0:
                     return
-                x, y, z = center = _xyz(packet.center_pos)
-                keys = {(x + offset.x, y + offset.y, z + offset.z)
-                        for entry in packet.sub_chunk_data for offset in (entry.sub_chunk_pos_offset,)}
-                matches = [(query, cut) for query, cut in self._reads if epoch > cut
-                           and (center == query.center or not keys.isdisjoint(query.keys))]
+                center, keys = self._reply_geometry(packet)
+                matches = self._matching_reads(packet, epoch, geometry=(center, keys))
                 if not matches:
                     return
                 if self._backing_source is not None:
@@ -403,15 +581,29 @@ class OwnedDrySession:
                     self._invalidate("terrain_receipt_replaced")
                 else:
                     self._reply = raw
-            elif kind == b.UpdateSubChunkBlocksPacket.ID:
-                layers = packet.blocks_changed.standards, packet.blocks_changed.extras
-                for layer in layers:
-                    for change in layer:
-                        self._observe_owner_change(_xyz(change.pos))
             else:
-                self._observe_owner_change(_xyz(packet.pos))
+                for pos in self._edited_cells(packet):
+                    self._observe_owner_change(pos)
         except (DecodeError, TypeError, ValueError):
             self._invalidate("terrain_observation_invalid")
+
+    @staticmethod
+    def _reply_geometry(packet):
+        x, y, z = center = _xyz(packet.center_pos)
+        keys = {(x + offset.x, y + offset.y, z + offset.z)
+                for entry in packet.sub_chunk_data for offset in (entry.sub_chunk_pos_offset,)}
+        return center, keys
+
+    def _matching_reads(self, packet, epoch, *, geometry=None):
+        center, keys = self._reply_geometry(packet) if geometry is None else geometry
+        return [(query, cut) for query, cut in self._reads if epoch > cut
+                and (center == query.center or not keys.isdisjoint(query.keys))]
+
+    def _edited_cells(self, packet):
+        if type(packet) is self.protocol.binding.UpdateSubChunkBlocksPacket:
+            return (_xyz(change.pos) for layer in (packet.blocks_changed.standards, packet.blocks_changed.extras)
+                    for change in layer)
+        return (_xyz(packet.pos),)
 
     def _observe_owner_change(self, pos):
         if pos in self._watched_owners:
@@ -539,7 +731,7 @@ class OwnedDrySession:
 
     async def _submit_frames(self, frames, last_tick, earliest_ns):
         for frame in frames:
-            packet = frame.packet(self.protocol, self._definite_frames + 1)
+            packet = frame.packet(self.protocol, self.movement._tick)
             while True:
                 slot = self._input_slot = await self._wait_input_slot(last_tick, earliest_ns)
                 last_tick = slot[0]
@@ -554,6 +746,7 @@ class OwnedDrySession:
                 # keep the same cadence fence across later disjoint reads.
                 earliest_ns = perf_counter_ns() + TICK_PERIOD_NS
                 self._definite_frames += 1
+                self._last_definite_frame = frame
                 break
             if not self._current():
                 break
@@ -690,8 +883,11 @@ class OwnedDrySession:
         self._used = True
         self._task = asyncio.current_task()
         self._deadline = asyncio.get_running_loop().time() + timeout
+        acquired = False
         try:
             async with asyncio.timeout(timeout):
+                await self.movement._action_lock.acquire()
+                acquired = True
                 if not self._current():
                     return NavigationResult("unknown", 0, reason=self._reason)
                 if opening_cut is None:
@@ -794,4 +990,6 @@ class OwnedDrySession:
         finally:
             self._task = None
             self._retire()
+            if acquired:
+                self.movement._action_lock.release()
         return NavigationResult("unknown", self._definite_frames, reason=self._reason)

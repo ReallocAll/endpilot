@@ -397,7 +397,7 @@ class _VirtualInputClock:
 class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
     async def make_bot(self, *, replay=False, version="1.26.65", ready=True, stock=True,
                        startup_fault=None, expect_reader_error=False, unit_route=None, staged_goal=None, xz_height=False,
-                       dynamic_goal=None, dynamic_columns=None, unit_columns=None):
+                       dynamic_goal=None, dynamic_columns=None, unit_columns=None, opening_ready=None):
         import asyncio
         from unittest.mock import patch
 
@@ -416,7 +416,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         p = bot.protocol
         b = p.binding
         if unit_route is None:
-            start = (3.5, 85.62001037597656, 3.5)
+            start = (3.5, 85.62001037597656, 3.5) if opening_ready is None else opening_ready
             goal = XZGoal(dynamic_goal if dynamic_goal is not None else
                           staged_goal if staged_goal is not None else (3, 6))
             if dynamic_goal is None:
@@ -567,16 +567,186 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         self.assertEqual(len([packet for packet in wire.sent if type(packet) is b.SubChunkRequestPacket]), 1)
         self.assertTrue(all(not packet.move.y for packet in inputs[:4]))
         self.assertEqual((inputs[-1].move.y, inputs[-1].pos_delta.x, inputs[-1].pos_delta.z), (0., 0., 0.))
-        with self.assertRaises(RuntimeError):
-            _ = bot.position
-        self.assertIsNone(bot._movement)
+        self.assertIsNone(bot.position)
+        self.assertIsNone(bot.position_observation)
+        self.assertIsNotNone(bot._movement)
         self.assertIs(bot._owned_dry_session.reader, bot.packets._reader_task)
         self.assertTrue(seen and any(epoch is not None for epoch, _ in seen))
         self.assertTrue(all(copied is None for _, copied in seen))
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(PermissionError):
             await bot.use_item_on((3, 84, 6))
         self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
-        self.assertIsNone(bot.packets._input_owner)
+        self.assertIs(bot.packets._input_owner, bot._movement._input_owner)
+
+    async def test_owned_route_then_observed_place_and_same_writer_item_input(self):
+        from time import perf_counter_ns
+
+        bot, wire, plan, response, goal = await self.make_bot()
+        p, reader, owner = bot.protocol, bot.packets._reader_task, bot.packets._input_owner
+        b = p.binding
+        write_slot = lambda count: b.InventorySlotPacket(
+            inventory_id=b.ContainerID.INVENTORY, slot=0,
+            item=b.SerializedNetworkItemStackDescriptor(id=1, stack_size=count),
+        )
+        support, target = (4, 83, 6), (4, 84, 6)
+        placed_id = _lookup_state_ids("minecraft:stone", {})[1]
+        request = asyncio.Event()
+        place_sent, finish_place_write = asyncio.Event(), asyncio.Event()
+        entered_at = {}
+
+        async def on_send(packet):
+            if type(packet) is b.SubChunkRequestPacket:
+                request.set()
+            elif type(packet) is b.PlayerAuthInputPacket:
+                entered_at[packet.client_tick] = perf_counter_ns()
+            elif type(packet) is b.InventoryTransactionPacket:
+                place_sent.set()
+                await finish_place_write.wait()
+
+        wire.on_send = on_send
+        raw_click = p.encode(b.InventoryTransactionPacket())
+        for active in (False, True):
+            if active:
+                running = asyncio.create_task(bot.navigate(goal, timeout=4))
+                self.addAsyncCleanup(self.cancel_task, running)
+                await asyncio.wait_for(request.wait(), 1)
+            with self.assertRaisesRegex(PermissionError, "current observed pose"):
+                await bot.packets.send(raw_click, _before_send=lambda: self.fail("a refused click was marked"))
+            self.assertFalse(place_sent.is_set())
+        wire.emit(response, b.SetPlayerGameTypePacket(player_game_type=b.GameType.SURVIVAL), write_slot(2))
+        result = await asyncio.wait_for(running, 4)
+        self.assertEqual((result.reason, result.frames, result.stand_position), ("effect_unobserved", 24, None))
+        self.assertIsNone(bot.position)
+        with self.assertRaises(PermissionError):
+            await bot.use_item_on(support)
+        _, frames = plan.compile(p, p.encode(response))
+        tape = [raw for raw in wire.sent_raw if raw.packet_id in (
+            b.SubChunkRequestPacket.ID, b.PlayerAuthInputPacket.ID)]
+        self.assertEqual(tape, [p.encode(plan.query.packet(p)),
+                                *(p.encode(f.packet(p, i)) for i, f in enumerate(frames, 1))])
+        self.assertEqual(bot.held_item.observed_item.count, 2)
+        self.assertTrue(bot._blocks.observed_block(target).is_air)
+        self.assertEqual(bot._creative.game_mode, b.GameType.SURVIVAL)
+        self.assertIs(bot.held_item.predicted_count, None)
+        self.assertIs(bot._blocks.observed_block(support).is_air, False)
+
+        # Grounded, exact-tick report on the original reader, not the nominal
+        # terminal. An observed different coordinate supplies the use origin.
+        final = next(packet for packet in reversed(wire.sent) if type(packet) is b.PlayerAuthInputPacket)
+        pose = b.MovePlayerPacket(player_id=17, pos=b.Vec3(x=3.52, y=final.pos.y, z=final.pos.z),
+                                  rot=b.Vec2(x=0., y=0.), on_ground=True, tick=final.client_tick)
+        got_pose = asyncio.create_task(bot.packets.wait_for_packet(b.MovePlayerPacket.ID, timeout=1))
+        await asyncio.sleep(0)
+        wire.emit(pose)
+        await got_pose
+        expected_position = pose.pos.x, pose.pos.y, pose.pos.z
+        self.assertEqual(bot.position, expected_position)
+        self.assertEqual(await bot.wait_for_position_sync(), expected_position)
+
+        placement = asyncio.create_task(bot.place_block(
+            support, face=1, expected_runtime_id=placed_id, timeout=2))
+        self.addAsyncCleanup(self.cancel_task, placement)
+        await asyncio.wait_for(place_sent.wait(), 1)
+        click = next(packet for packet in reversed(wire.sent) if type(packet) is b.InventoryTransactionPacket)
+        tx = click.variant_transaction
+        self.assertEqual((tx.from_pos.x, tx.from_pos.y, tx.from_pos.z), expected_position)
+        self.assertEqual((tx.slot, tx.item.stack_size), (0, 2))
+        terrain_applied = asyncio.create_task(bot.packets.wait_for_packet(b.UpdateBlockPacket.ID, timeout=1))
+        await asyncio.sleep(0)
+        wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=4, y=84, z=6), runtime_id=placed_id))
+        await terrain_applied
+        self.assertFalse(placement.done(), "world change alone is not survival placement")
+        inventory_applied = asyncio.create_task(bot.packets.wait_for_packet(b.InventorySlotPacket.ID, timeout=1))
+        await asyncio.sleep(0)
+        wire.emit(write_slot(1))
+        await inventory_applied
+        self.assertFalse(placement.done(), "both receipts do not turn an in-flight write into a definite one")
+        finish_place_write.set()
+        placed = await placement
+        self.assertEqual((placed.reason, placed.inventory_change.before.count, placed.inventory_change.after.count),
+                         ("observations_complete", 2, 1))
+
+        item_tick = await bot.place_against(bot._blocks.observed_block((4, 83, 5)), face=1)
+        movement = [packet for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket]
+        item_input = next(packet for packet in movement if packet.client_tick == item_tick)
+        self.assertIsNotNone(item_input.item_use_transaction)
+        self.assertGreater(item_tick, final.client_tick)
+        self.assertEqual([packet.client_tick for packet in movement], list(range(1, item_tick + 1)))
+        self.assertTrue(all(entered_at[packet.client_tick] - entered_at[packet.client_tick - 1] >= TICK_PERIOD_NS
+                            for packet in movement if packet.client_tick > final.client_tick))
+        self.assertIs(bot.packets._reader_task, reader)
+        self.assertIs(bot.packets._input_owner, owner)
+        self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
+
+        async def uncertain_click(packet):
+            if type(packet) is b.InventoryTransactionPacket:
+                raise OSError("unknown link disposition")
+
+        wire.on_send = uncertain_click
+        with self.assertRaisesRegex(OSError, "unknown link disposition"):
+            await bot.use_item_on(support)
+        sent = len(wire.sent)
+        with self.assertRaises(PermissionError):
+            await bot.packets.send(raw_click)
+        self.assertEqual(len(wire.sent), sent)
+        self.assertIsNone(bot.position)
+
+    async def test_owned_post_cut_wrong_tick_correction_or_new_life_does_not_resume(self):
+        from unittest.mock import patch
+
+        for fault in ("old_tick", "future_tick", "correction", "respawn", "unlanded", "wrong_reader",
+                      "floor_changed", "late_terrain", "dimension"):
+            with self.subTest(fault=fault):
+                bot, wire, plan, response, goal = await self.make_bot()
+                b = bot.protocol.binding
+                clock = _VirtualInputClock()
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        wire.emit(response)
+
+                wire.on_send = on_send
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+                    result = await bot.navigate(goal, timeout=4)
+                self.assertEqual((result.reason, result.frames), ("effect_unobserved", 24))
+                # Replaying a typed report outside original dispatch cannot rebase.
+                pose = b.MovePlayerPacket(player_id=17, pos=b.Vec3(x=3.5, y=85.62, z=6.5),
+                                          on_ground=True, tick=result.frames)
+                if fault == "wrong_reader":
+                    raw = bot.protocol.encode(pose)
+                    bot.packets._notify(bot.packets._subscribers, raw)
+                else:
+                    wrong = {
+                        "old_tick": b.MovePlayerPacket(player_id=17, pos=pose.pos, on_ground=True, tick=23),
+                        "future_tick": b.MovePlayerPacket(player_id=17, pos=pose.pos, on_ground=True, tick=25),
+                        "correction": b.CorrectPlayerMovePredictionPacket(tick=24, pos=pose.pos, on_ground=True),
+                        "respawn": b.RespawnPacket(runtime_id=17, state=b.PlayerRespawnState.READY_TO_SPAWN,
+                                                   pos=pose.pos),
+                        "unlanded": b.MovePlayerPacket(player_id=17, pos=pose.pos, on_ground=False, tick=24),
+                        "floor_changed": b.UpdateBlockPacket(pos=b.BlockPos(x=3, y=83, z=6), runtime_id=_AIR),
+                        "late_terrain": response,
+                        "dimension": b.ChangeDimensionPacket(dimension_id=1, pos=pose.pos),
+                    }[fault]
+                    final = asyncio.create_task(bot.packets.wait_for_packet(b.MovePlayerPacket.ID, timeout=1))
+                    await asyncio.sleep(0)
+                    if fault == "dimension":
+                        wire.emit(wrong, b.PlayerActionPacket(
+                            runtime_id=17, action=b.PlayerActionType.CHANGE_DIMENSION_ACK), pose)
+                    else:
+                        wire.emit(wrong, pose)
+                    await final
+                    await asyncio.sleep(0)
+                    if fault == "dimension":
+                        self.assertTrue(any(type(q) is b.PlayerActionPacket
+                                            and q.action == b.PlayerActionType.CHANGE_DIMENSION_ACK for q in wire.sent))
+                with self.assertRaises(PermissionError):
+                    await bot.packets.send(b.InventoryTransactionPacket(),
+                                           _before_send=lambda: self.fail("fault admitted a position write"))
+                self.assertFalse(any(type(packet) is b.InventoryTransactionPacket for packet in wire.sent))
+                self.assertIsNone(bot.position)
+                await bot.close()
 
     async def test_matching_receipt_duplicate_and_inflight_edit_stop(self):
         import asyncio
@@ -606,7 +776,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 self.assertEqual((result.frames, result.reason), expected)
                 self.assertEqual(len([packet for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket]),
                                  expected[0])
-                self.assertIsNone(bot.packets._input_owner)
+                self.assertIs(bot.packets._input_owner, bot._movement._input_owner)
                 await bot.close()
 
     async def test_no_ready_or_wrong_stock_and_cancelled_query_retire(self):
@@ -638,7 +808,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await task
-        self.assertIsNone(bot.packets._input_owner)
+        self.assertIs(bot.packets._input_owner, bot._movement._input_owner)
         self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
         self.assertFalse(any(type(packet) is b.PlayerAuthInputPacket for packet in wire.sent))
 
@@ -692,7 +862,10 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 result = await bot.navigate(goal, timeout=4)
                 self.assertEqual((result.frames, result.reason), expected)
                 self.assertEqual((result.status, result.stand_position), ("unknown", None))
-                self.assertIsNone(bot.packets._input_owner)
+                self.assertIs(bot.packets._input_owner, bot._movement._input_owner)
+                if fault != "outside":
+                    with self.assertRaises(PermissionError):
+                        await bot.packets.send(b.InventoryTransactionPacket())
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
                 await bot.close()
 
@@ -805,7 +978,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                         self.assertEqual((result.frames, result.reason), (1, "terrain_cell_changed"))
                 inputs = [packet for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket]
                 self.assertEqual([packet.client_tick for packet in inputs], [1])
-                self.assertIsNone(bot.packets._input_owner)
+                self.assertIs(bot.packets._input_owner, bot._movement._input_owner)
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
                 await bot.close()
 
@@ -850,8 +1023,8 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 self.assertEqual(inputs, [p.encode(frame.packet(p, tick))
                                           for tick, frame in enumerate(frames[:count], 1)])
                 self.assertTrue(all(b - a == TICK_PERIOD_NS for a, b in zip(entries, entries[1:])))
-                self.assertIsNone(bot.packets._input_owner)
-                self.assertIsNone(bot._movement)
+                self.assertIs(bot.packets._input_owner, bot._movement._input_owner)
+                self.assertIsNotNone(bot._movement)
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
                 await bot.close()
 
@@ -901,7 +1074,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                     self.assertTrue(all(b-a == TICK_PERIOD_NS for a,b in zip(writes,writes[1:])))
                 else:
                     self.assertEqual((actual,result.frames), ([],0))
-                self.assertIsNone(bot.packets._input_owner)
+                self.assertIs(bot.packets._input_owner, bot._movement._input_owner)
                 await bot.close()
 
     def _staged_programs(self, p, plan, ticks=320):
@@ -994,9 +1167,9 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 self.assertEqual(read_index, expected_reads)
                 self.assertTrue(all(b - a >= TICK_PERIOD_NS for a, b in zip(entries, entries[1:])))
                 self.assertIs(original_reader, bot._owned_dry_session.reader)
-                self.assertIsNone(bot.packets._input_owner)
-                self.assertIsNone(bot._movement)
-                with self.assertRaises(RuntimeError):
+                self.assertIs(bot.packets._input_owner, bot._movement._input_owner)
+                self.assertIsNotNone(bot._movement)
+                with self.assertRaises(PermissionError):
                     await bot.use_item_on(plan.target)
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
                 await bot.close()
@@ -1086,7 +1259,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 self.assertEqual(read_count, reads)
                 self.assertEqual([packet.client_tick for packet in wire.sent
                                   if type(packet) is b.PlayerAuthInputPacket], list(range(1, attempted + 1)))
-                self.assertIsNone(bot.packets._input_owner)
+                self.assertIs(bot.packets._input_owner, None if fault == "reader_end" else bot._movement._input_owner)
                 if fault != "reader_end":
                     await bot.close()
 
@@ -1247,7 +1420,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 self.assertIsNone(result.stand_position)
                 self.assertEqual([packet.client_tick for packet in wire.sent
                                   if type(packet) is b.PlayerAuthInputPacket], list(range(1, result.frames + 1)))
-                self.assertIsNone(bot.packets._input_owner)
+                self.assertIs(bot.packets._input_owner, bot._movement._input_owner)
                 await bot.close()
 
     async def test_short_feet_actual_reader_watches_same_signed_owners(self):
@@ -1339,7 +1512,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 inputs = [p.encode(packet) for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket]
                 self.assertEqual(inputs, [p.encode(frame.packet(p, i)) for i, frame in enumerate(frames[:expected], 1)])
                 self.assertIs(bot._owned_dry_session.reader, reader)
-                self.assertIsNone(bot.packets._input_owner)
+                self.assertIs(bot.packets._input_owner, None if fault == "owner_lost" else bot._movement._input_owner)
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
                 await bot.close()
 
@@ -1400,8 +1573,8 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         self.assertLess(hypot(inputs[-1].pos.x - 5.5, inputs[-1].pos.z - 35.5), .12)
         self.assertEqual(inputs[-1].move.y, 0.)
         self.assertIs(driver.reader, reader)
-        self.assertIsNone(bot.packets._input_owner)
-        self.assertIsNone(bot._movement)
+        self.assertIs(bot.packets._input_owner, bot._movement._input_owner)
+        self.assertIsNotNone(bot._movement)
         self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
         await bot.close()
 
@@ -1508,7 +1681,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 reads = [q for q in wire.sent if type(q) is b.SubChunkRequestPacket]
                 self.assertEqual(len(reads), 2 if fault in ("old_edit", "old_reply", "dwell_correction", "dwell_old_edit", "dwell_deadline") else 1)
                 self.assertLessEqual(len(driver._registered_owners), 4096)
-                self.assertIsNone(bot.packets._input_owner)
+                self.assertIs(bot.packets._input_owner, bot._movement._input_owner)
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
                 await bot.close()
 
@@ -1624,7 +1797,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                         self.assertEqual(result.reason, "navigation_prediction_corrected"
                                          if fault == "correction" else "terrain_cell_changed")
                 self.assertIs(driver.reader, reader)
-                self.assertIsNone(bot.packets._input_owner)
+                self.assertIs(bot.packets._input_owner, bot._movement._input_owner)
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
                 await bot.close()
 
@@ -1741,7 +1914,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                                                      "duplicate": "terrain_receipt_replaced"}[fault])
                 else:
                     self.assertNotEqual(result.reason, "effect_unobserved")
-                self.assertIsNone(bot.packets._input_owner)
+                self.assertIs(bot.packets._input_owner, bot._movement._input_owner)
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
                 await bot.close()
 

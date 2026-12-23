@@ -869,14 +869,6 @@ class Bot:
         session._observe_session_end()
         session.observe_chunk_radius()
 
-        if session._owned_dry_capture is not None:
-            # Deliberately no legacy movement, inventory or position-bearing
-            # actions in the selected test session.
-            from ._navigation_owned_session import OwnedDrySession
-            driver = self._owned_dry_session = OwnedDrySession(session, session._owned_dry_capture)
-            driver.bind_reader(session._start_play_reader())
-            return
-
         bot_ref, session_ref = ref(self), ref(session)
 
         def publish_error(error: RecoverableError) -> None:
@@ -908,8 +900,13 @@ class Bot:
             _on_input_clock_failure=session._stop_clock_after_input_failure,
         )
         self._movement._bind_player_input()
-        # Install the dimension hook before an extension can start the reader.
+        if session._owned_dry_capture is not None:
+            from ._navigation_owned_session import OwnedDrySession
+            self._owned_dry_session = OwnedDrySession(session, session._owned_dry_capture, self._movement)
+        # Install the dimension hook and action guard before starting PLAY.
         reader = session._start_play_reader()
+        if self._owned_dry_session is not None:
+            self._owned_dry_session.bind_reader(reader)
         if self._inventory_enabled:
             self._inventory = Inventory(
                 session.packets, session.player_id,
@@ -1580,6 +1577,8 @@ class Bot:
     def position(self) -> tuple[float, float, float] | None:
         if self._movement is None:
             raise RuntimeError("player has not joined")
+        if self._owned_dry_session is not None and not self._owned_dry_session.allows_ordinary_input():
+            return None
         return self._movement.position
 
     @property
@@ -1587,6 +1586,8 @@ class Bot:
         """Read the last accepted own position report without sending input."""
         if self._movement is None:
             raise RuntimeError("player has not joined")
+        if self._owned_dry_session is not None and not self._owned_dry_session.allows_ordinary_input():
+            return None
         return self._movement.position_observation
 
     @property
@@ -1594,6 +1595,8 @@ class Bot:
         """Current predicted motion and inputs, and server grounding, corrections and poses."""
         if self._movement is None:
             raise RuntimeError("player has not joined")
+        if self._owned_dry_session is not None and not self._owned_dry_session.allows_ordinary_input():
+            raise PermissionError("owned navigation requires a current observed pose")
         return self._movement.state
 
     @property
@@ -4031,10 +4034,12 @@ class Bot:
         containers, blocks, creative = self._containers, self._blocks, self._creative
         if containers is None or blocks is None or creative is None:
             raise RuntimeError("player has not joined")
+        driver = self._owned_dry_session
         result = await observe_placement(
             containers, blocks, creative, against,
             face=face, expected_runtime_id=expected_runtime_id, expected_block_name=expected_block_name,
             replace=replace, click_pos=click_pos, timeout=timeout,
+            _validate_click=None if driver is None else driver.allows_ordinary_input,
         )
         if self._blocks is blocks:
             self._notify_placement_completion(result, self._placement_completion_observers,

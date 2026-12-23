@@ -149,6 +149,6 @@ class LowerHeightContracts(IsolatedAsyncioTestCase):
                     self.assertNotEqual(result.reason,"effect_unobserved")
                     if fault == "late_second":
                         self.assertEqual(result.reason,"lower_height_time_budget")
-                self.assertIsNone(bot.packets._input_owner)
+                self.assertIs(bot.packets._input_owner, bot._movement._input_owner)
                 self.assertEqual((await bot.navigate(goal)).reason,"owned_navigation_retired")
                 await bot.close()

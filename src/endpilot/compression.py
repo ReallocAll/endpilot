@@ -158,6 +158,7 @@ class PacketConnection:
         self._dispatching = False
         self._original_dispatch: tuple[RawPacket, int] | None = None
         self._owned_navigation_guard = None
+        self._owned_navigation_link_failed = None
         self._navigation_reader_idle: asyncio.Event | None = None
         self._replayed = deque()
         self._subscribers = []
@@ -185,11 +186,12 @@ class PacketConnection:
         self._input_owner = object()
         return self._input_owner
 
-    def _install_owned_navigation_guard(self, owner, guard) -> None:
+    def _install_owned_navigation_guard(self, owner, guard, *, on_link_failure=None) -> None:
         if (owner is None or owner is not self._input_owner or self._reader_task is not None
                 or self._owned_navigation_guard is not None):
             raise RuntimeError("navigation guard needs the sole input owner before PLAY")
         self._owned_navigation_guard = guard
+        self._owned_navigation_link_failed = on_link_failure
         self._navigation_reader_idle = asyncio.Event()
 
     def _original_ingress(self, raw: RawPacket) -> int | None:
@@ -236,11 +238,10 @@ class PacketConnection:
         if movement and not self._owns_player_input(packet, raw, _input_owner):
             raise PermissionError("player input is reserved for the current driver")
         navigation_guard = self._owned_navigation_guard
-        if navigation_guard is not None and (
-                movement or raw.packet_id == self.protocol.binding.SubChunkRequestPacket.ID):
+        if navigation_guard is not None:
+            # Reject known competing actions before a submission callback can
+            # mark them as possibly sent. The selected guard ignores other traffic.
             navigation_guard(packet, raw, _input_owner, entering=False)
-        else:
-            navigation_guard = None
         data = write_batch([raw])
         if self.algorithm != 65535:
             if self.threshold > 0 and len(data) >= self.threshold:
@@ -257,7 +258,12 @@ class PacketConnection:
             raise PermissionError("input owner revoked before link handoff")
         if navigation_guard is not None:
             navigation_guard(packet, raw, _input_owner, entering=True)
-        await self._link.send(data)
+        try:
+            await self._link.send(data)
+        except BaseException:
+            if self._owned_navigation_link_failed is not None:
+                self._owned_navigation_link_failed(raw.packet_id)
+            raise
         if self._timeline is not None and not isinstance(packet, RawPacket):
             self._timeline._record_sent(type(packet).__name__)
         acknowledgements = tuple(self._teleport_ack_subscribers.values()) if self._teleport_ack_subscribers else ()

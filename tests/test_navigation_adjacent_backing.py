@@ -187,7 +187,7 @@ class AdjacentBackingContracts(IsolatedAsyncioTestCase):
                         self.assertEqual(result.reason, "sand_backing_time_budget")
                     else:
                         self.assertNotEqual(result.reason, "effect_unobserved")
-                self.assertIsNone(bot.packets._input_owner)
+                self.assertIs(bot.packets._input_owner, bot._movement._input_owner)
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
                 await bot.close()
 
