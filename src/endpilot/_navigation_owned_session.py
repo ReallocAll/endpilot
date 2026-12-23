@@ -2,7 +2,8 @@
 
 import asyncio
 from asyncio import sleep
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from math import isfinite
 from time import perf_counter_ns
 
@@ -13,14 +14,22 @@ from ._navigation_frontier import _route_owners, finish_frontier, initial_fronti
 from ._navigation_motion import DryFrame, NoDryMotion, _MAX_PROGRAM_FRAMES, forward_tail
 from ._navigation_opening import OpeningCapture
 from ._navigation_plan import DryWorkBudget, NoDryRoute
+from ._navigation_predicted_place import LevelPlacementOrigin, level_placement_origin, plain_placement_state
 from ._navigation_sections import SectionQuery
 from ._navigation_terrain import Cell, standing_box
+from .block_data import vanilla_block_state
 from .client_clock import TICK_PERIOD_NS, _skip_expired_input_slots
 from .navigation import FootGoal, NavigationResult, XZGoal
+from .placement import _PlacementInputStopped, observe_placement
+from .protocol import RawPacket
 
 
 # Calibrated candidate, not an observed rest or arrival guarantee.
 _DYNAMIC_SETTLE_NS = 4 * TICK_PERIOD_NS
+# Keep the predicted action adjacent to the original stream. After the one
+# follow-up frame, wait for receipts only, not more synthetic rest frames.
+_PREDICTED_PLACE_NS = 6 * TICK_PERIOD_NS
+_PLACEMENT_RECEIPT_SECONDS = 1.
 
 
 def _xyz(position):
@@ -111,6 +120,31 @@ class _ReadCut:
     backing_only: bool = False
 
 
+@dataclass(slots=True)
+class _PlacementLane:
+    origin: LevelPlacementOrigin
+    target: Cell
+    neutral: DryFrame
+    expected_id: int | None
+    expected_name: str | None
+    deadline_ns: int
+    selection_current: Callable[[], bool]
+    packet: object = None
+    raw: RawPacket | None = None
+    sender: asyncio.Task | None = None
+    before_click: Callable[[], None] | None = None
+    click_entered: bool = False
+    click_definite: bool = False
+    neutral_entered: bool = False
+
+    def expects(self, runtime_id):
+        if not plain_placement_state(runtime_id):
+            return False
+        if self.expected_id is not None:
+            return runtime_id == self.expected_id
+        return vanilla_block_state(runtime_id, hashed=True).name == self.expected_name
+
+
 class OwnedDrySession:
     """One selected test action, never a reusable standing pose or a fallback."""
 
@@ -136,6 +170,9 @@ class OwnedDrySession:
         self._resume_unsubscribe = None
         self._ordinary = False
         self._last_definite_frame = None
+        self._last_definite_slot = None
+        self._prediction = None
+        self._placement = None
         self.reader = None
         self._changed = asyncio.Event()
         self._reason = None
@@ -208,6 +245,7 @@ class OwnedDrySession:
 
     def withdraw_ordinary_input(self):
         self._ordinary = False
+        self._prediction = None
         self._resume_cut = self._resume_pose = None
         stop, self._resume_unsubscribe = self._resume_unsubscribe, None
         if stop is not None:
@@ -215,7 +253,7 @@ class OwnedDrySession:
 
     def _ordinary_link_failed(self, kind):
         b = self.protocol.binding
-        if self._ordinary and kind in self._position_writes | {b.PlayerAuthInputPacket.ID}:
+        if (self._ordinary or self._placement is not None) and kind in self._position_writes | {b.PlayerAuthInputPacket.ID}:
             self.withdraw_ordinary_input()
 
     def allows_ordinary_input(self):
@@ -224,14 +262,15 @@ class OwnedDrySession:
                 return True
             self.withdraw_ordinary_input()
             return False
-        if self._resume_pose is None or not self.packets._navigation_boundary_clear():
+        if (self._placement is not None or self._resume_pose is None
+                or not self.packets._navigation_boundary_clear()):
             return False
         observation, rotation = self._resume_pose
         if (not self._same_original_life() or self.movement.position_observation is not observation
                 or self.movement.input_position != observation.position):
             self.withdraw_ordinary_input()
             return False
-        self._resume_cut = self._resume_pose = None
+        self._resume_cut = self._resume_pose = self._prediction = None
         self.movement._set_facing(*rotation)
         self._ordinary = True
         return True
@@ -291,9 +330,22 @@ class OwnedDrySession:
         if kind in (b.UpdateBlockPacket.ID, b.UpdateBlockSyncedPacket.ID,
                     b.UpdateSubChunkBlocksPacket.ID, b.BlockActorDataPacket.ID, b.BlockEventPacket.ID):
             packet = self.protocol.decode(raw)
-            if (raw.header != kind or self.protocol.encode(packet) != raw
-                    or any(pos in self._watched_owners for pos in self._edited_cells(packet))):
+            if raw.header != kind or self.protocol.encode(packet) != raw:
                 self.withdraw_ordinary_input()
+                return
+            place = self._placement
+            for pos in self._edited_cells(packet):
+                if (place is not None and place.click_entered and pos == place.target
+                        and type(packet) is b.UpdateBlockPacket and int(packet.layer) == 0
+                        and place.expects(packet.runtime_id)):
+                    # The one admitted inert cube is outside the protected
+                    # body; its actual primary-layer receipt is not floor drift.
+                    continue
+                if pos in self._watched_owners or place is not None and pos in place.origin.rows:
+                    self.withdraw_ordinary_input()
+                    break
+                if self._prediction is not None and pos in self._prediction.rows:
+                    self._prediction = None
             return
         if kind not in (
             b.MovePlayerPacket.ID, b.MoveActorAbsolutePacket.ID, b.MoveActorDeltaPacket.ID,
@@ -311,7 +363,7 @@ class OwnedDrySession:
                 position = _xyz(packet.pos)
                 rotation = packet.rot.x, packet.rot.y
                 observation = self.movement.position_observation
-                if (packet.tick == tick and int(packet.reset_position) == 0 and packet.on_ground
+                if (self._placement is None and packet.tick == tick and int(packet.reset_position) == 0 and packet.on_ground
                         and not packet.riding_id and all(map(isfinite, position + rotation))
                         and observation is not None and observation.source == "MovePlayer"
                         and observation.position == position):
@@ -339,6 +391,168 @@ class OwnedDrySession:
             pass
         self.withdraw_ordinary_input()
 
+    def has_predicted_placement(self):
+        return self._placement is not None or (
+            self._prediction is not None and not self.allows_ordinary_input())
+
+    def _placement_current(self, place):
+        return (place is not None and self._placement is place and self._resume_cut is not None
+                and self._same_original_life() and self.controls.current()
+                and self.movement._action_lock.locked() and place.selection_current()
+                and all(self.publication.allows(query) for query, _ in self._reads))
+
+    async def place_predicted(self, containers, blocks, creative, against, held_slot, can_build, **options):
+        async with self.movement._action_lock:
+            if not self.allows_ordinary_input():
+                return await self._place_predicted_locked(
+                    containers, blocks, creative, against, held_slot, can_build, options)
+        return await observe_placement(containers, blocks, creative, against, **options,
+                                       _validate_click=self.allows_ordinary_input)
+
+    async def _place_predicted_locked(self, containers, blocks, creative, against, held_slot, can_build, options):
+        origin = self._prediction
+        place = None
+        registry = self.session.item_registry
+        inventory = containers.inventory
+        selection = inventory.selection_revision
+
+        def same_selection():
+            return (inventory.selection_revision == selection and not inventory._selection_writes
+                    and self.session.item_registry is registry)
+
+        def valid_click():
+            return (place is not None and self._placement_current(place)
+                    and can_build() and held_slot(inventory, inventory.selected_slot) is not None)
+
+        async def click(before_send):
+            nonlocal place
+            # Public argument validation and the ordinary slot/air
+            # baseline have already run in observe_placement.
+            face, pos = options["face"], options["click_pos"]
+            if (origin is None or origin is not self._prediction or self._resume_cut is None
+                    or self._resume_pose is not None or options["replace"] or face != 1
+                    or pos is not None and tuple(pos) != (.5, 1., .5)
+                    or registry is None or self.session.item_registry is not registry
+                    or containers.window is not None or blocks.dimension_id != 0):
+                raise _PlacementInputStopped("precondition_failed")
+            target = against[0], against[1] + 1, against[2]
+            support = origin.against(against)
+            baseline = blocks.observed_block(against)
+            extra = blocks.observed_block(target, layer=1)
+            item = held_slot(containers.inventory, containers.inventory.selected_slot)
+            name = None if item is None else registry.name_for_id(item.id)
+            block = None if name is None else blocks._navigation_support_state(name, ordinary_friction=True)
+            expected_id, expected_name = options["expected_runtime_id"], options["expected_block_name"]
+            expected_state = None if expected_id is None else blocks._vanilla_state(expected_id)
+            if (support is None or baseline is None or baseline.runtime_id != support
+                    or blocks._placement_support(against) is not True or extra is None or not extra.is_air
+                    or block is None or not plain_placement_state(block.runtime_id)
+                    or (expected_id is not None and (expected_state is None or expected_state.name != name
+                                                     or not plain_placement_state(expected_id)))
+                    or (expected_name is not None and expected_name != name)):
+                raise _PlacementInputStopped("precondition_failed")
+            # Stand still and aim normally in the one AUTH that can carry
+            # the server's next-tick processing of this transaction.
+            aim = self.movement._rotation_towards(
+                (against[0] + .5, target[1], against[2] + .5), origin.frame.position)
+            _, released = self._last_definite_slot
+            place = self._placement = _PlacementLane(
+                origin, target, replace(origin.frame, look=aim),
+                expected_id, expected_name, released + _PREDICTED_PLACE_NS, same_selection)
+            packet = containers._block_click_packet(against, blocks, face=1, click_pos=(.5, 1., .5),
+                                                   origin=origin.frame.position)
+            try:
+                await self._write_placement(place, packet, before_send=before_send)
+            except PermissionError:
+                if place.click_entered:
+                    raise
+                raise _PlacementInputStopped("precondition_failed") from None
+            place.click_definite = True
+
+        async def advance(done):
+            if not self._placement_current(place):
+                raise _PlacementInputStopped("precondition_failed")
+            if place.neutral_entered:
+                return 0
+            current = lambda: (not done() and self._placement_current(place)
+                               and perf_counter_ns() < place.deadline_ns)
+            clock_tick, released = self._last_definite_slot
+            while current():
+                try:
+                    self._input_slot = await self._wait_input_slot(
+                        clock_tick, released + TICK_PERIOD_NS, current=current)
+                    clock_tick = self._input_slot[0]
+                    # This placement link needs the one following AUTH;
+                    # neither a missing receipt nor a late write is retried.
+                    await self._write_placement(place, place.neutral.packet(self.protocol, self.movement._tick))
+                    return 1
+                except _ExpiredNavigationSlot:
+                    continue
+                except Exception as error:
+                    if place.neutral_entered:
+                        raise _PlacementInputStopped("send_failed") from None
+                    if isinstance(error, PermissionError):
+                        break
+                    raise
+                finally:
+                    self._input_slot = None
+            if done():
+                return 0
+            raise _PlacementInputStopped("precondition_failed")
+
+        try:
+            timeout = options["timeout"]
+            if isfinite(timeout) and timeout >= 0:
+                options = {**options, "timeout": min(timeout, _PLACEMENT_RECEIPT_SECONDS)}
+            result = await observe_placement(
+                containers, blocks, creative, against, **options, _validate_click=valid_click,
+                _owned_click=click, _owned_advance=advance)
+            if result.reason == "observations_complete" and not self._placement_current(place):
+                return replace(result, reason="precondition_failed")
+            return result
+        finally:
+            self._prediction = None
+            if place is not None:
+                self.withdraw_ordinary_input()
+                self._placement = None
+
+    async def _write_placement(self, place, packet, *, before_send=None):
+        place.packet = packet
+        place.raw = self.protocol.encode(packet)
+        place.sender = asyncio.current_task()
+        place.before_click = before_send
+        try:
+            if before_send is not None:
+                await self.packets.send(packet)
+            else:
+                await self.movement._send_typed_input(packet)
+        finally:
+            place.packet = place.raw = place.sender = place.before_click = None
+
+    def _guard_placement(self, packet, raw, owner, *, entering):
+        place = self._placement
+        b = self.protocol.binding
+        if (packet is not place.packet or raw != place.raw or asyncio.current_task() is not place.sender
+                or not self._placement_current(place) or not self.packets._navigation_boundary_clear()
+                or perf_counter_ns() >= place.deadline_ns):
+            raise PermissionError("unregistered predicted placement write")
+        if (type(packet) is b.InventoryTransactionPacket and not place.click_entered
+                and place.before_click is not None):
+            if entering:
+                # Mark possible submission only after the last link check;
+                # no authority check follows this callback before transport.
+                place.before_click()
+                place.click_entered = True
+            return
+        if (type(packet) is b.PlayerAuthInputPacket and owner is self.owner and place.click_definite
+                and not place.neutral_entered and self._input_slot is not None
+                and packet.client_tick == self.movement._tick):
+            if entering:
+                self._enter_input_slot()
+                place.neutral_entered = True
+            return
+        raise PermissionError("unregistered predicted placement write")
+
     def _current(self):
         if self._reason is not None or self._retired:
             return False
@@ -364,6 +578,11 @@ class OwnedDrySession:
     def _before_link(self, packet, raw, owner, *, entering: bool):
         b = self.protocol.binding
         kind = raw.packet_id
+        if self._placement is not None:
+            if kind in (b.InventoryTransactionPacket.ID, b.PlayerAuthInputPacket.ID):
+                return self._guard_placement(packet, raw, owner, entering=entering)
+            if kind in (b.ItemStackRequestPacket.ID, b.MobEquipmentPacket.ID):
+                raise PermissionError("inventory action conflicts with predicted placement")
         if kind not in (b.PlayerAuthInputPacket.ID, b.SubChunkRequestPacket.ID):
             if kind not in self._position_writes or self.allows_ordinary_input():
                 return
@@ -424,19 +643,22 @@ class OwnedDrySession:
               or packet.client_tick != self.movement._tick or self._input_slot is None):
             raise PermissionError("input lacks the current original terrain receipt and slot")
         elif entering:
-            clock_tick, deadline_ns, earliest_ns = self._input_slot
-            clock = self.session.clock
-            now_ns = perf_counter_ns()
-            if (clock.get_tick() != clock_tick or clock.deadline_ns != deadline_ns
-                    or now_ns < earliest_ns
-                    or _skip_expired_input_slots(deadline_ns, now_ns) != deadline_ns):
-                # This is provably before link entry; the frame is still unsent.
-                raise _ExpiredNavigationSlot
-            # Publish the entered tick before transport can suspend and PLAY
-            # can observe a correction for it. An uncertain write burns it.
-            self.movement._tick += 1
+            self._enter_input_slot()
         if entering:
             self._entered = True
+
+    def _enter_input_slot(self):
+        clock_tick, deadline_ns, earliest_ns = self._input_slot
+        clock = self.session.clock
+        now_ns = perf_counter_ns()
+        if (clock.get_tick() != clock_tick or clock.deadline_ns != deadline_ns
+                or now_ns < earliest_ns
+                or _skip_expired_input_slots(deadline_ns, now_ns) != deadline_ns):
+            # This is provably before link entry; the frame is still unsent.
+            raise _ExpiredNavigationSlot
+        # Publish the entered tick before transport can suspend and PLAY
+        # can observe a correction for it. An uncertain write burns it.
+        self.movement._tick += 1
 
     async def _write(self, packet):
         self._expected_packet = packet
@@ -648,11 +870,12 @@ class OwnedDrySession:
         if not self._current():
             raise PermissionError("owned navigation authority lost")
 
-    async def _wait_input_slot(self, after_tick: int, earliest_ns: int) -> tuple[int, int, int]:
+    async def _wait_input_slot(self, after_tick: int, earliest_ns: int, *, current=None) -> tuple[int, int, int]:
         clock = self.session.clock
-        while self._current():
+        current = self._current if current is None else current
+        while current():
             if not self.packets._navigation_boundary_clear():
-                await self._wait_boundary()
+                await self.packets._wait_navigation_reader_idle()
                 continue
             tick = clock.get_tick()
             if tick <= after_tick:
@@ -744,7 +967,9 @@ class OwnedDrySession:
                     self._input_slot = None
                 # Definite completion bounds actual link entry from above;
                 # keep the same cadence fence across later disjoint reads.
-                earliest_ns = perf_counter_ns() + TICK_PERIOD_NS
+                released = perf_counter_ns()
+                self._last_definite_slot = slot[0], released
+                earliest_ns = released + TICK_PERIOD_NS
                 self._definite_frames += 1
                 self._last_definite_frame = frame
                 break
@@ -975,6 +1200,16 @@ class OwnedDrySession:
                         # definite input history. This cursor is only a model.
                         forward_history = forward_tail(forward_history, frames)
                         self._handoff = terminal, self._definite_frames
+                if (self._reason is None and type(self._plan) is DryActionPlan
+                        and len(stages) == len(self._reads) == 1):
+                    # An optional certificate never alters the navigation
+                    # result or its original signed request/input tape.
+                    try:
+                        observed = stage.query.decode(self.protocol, reply)
+                        clean = {pos: row for pos, row in observed.items() if pos not in self._dirty_fringe}
+                        self._prediction = level_placement_origin(route, frames, clean)
+                    except ValueError:
+                        pass
                 if self._reason is None:
                     self._invalidate("effect_unobserved")
         except asyncio.CancelledError:

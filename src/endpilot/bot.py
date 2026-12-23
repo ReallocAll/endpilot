@@ -4035,12 +4035,17 @@ class Bot:
         if containers is None or blocks is None or creative is None:
             raise RuntimeError("player has not joined")
         driver = self._owned_dry_session
-        result = await observe_placement(
-            containers, blocks, creative, against,
-            face=face, expected_runtime_id=expected_runtime_id, expected_block_name=expected_block_name,
-            replace=replace, click_pos=click_pos, timeout=timeout,
-            _validate_click=None if driver is None else driver.allows_ordinary_input,
-        )
+        options = dict(face=face, expected_runtime_id=expected_runtime_id, expected_block_name=expected_block_name,
+                       replace=replace, click_pos=click_pos, timeout=timeout)
+        if driver is not None and driver.has_predicted_placement():
+            result = await driver.place_predicted(
+                containers, blocks, creative, against, self._navigation_inventory_slot,
+                lambda: not self._navigation_edit_permission_denied("place"), **options)
+        else:
+            result = await observe_placement(
+                containers, blocks, creative, against, **options,
+                _validate_click=None if driver is None else driver.allows_ordinary_input,
+            )
         if self._blocks is blocks:
             self._notify_placement_completion(result, self._placement_completion_observers,
                                               "placement completion observer failed")

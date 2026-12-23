@@ -22,6 +22,8 @@ _AIR_DRAG = .91
 _BODY_HALF_WIDTH = .30
 _LANE_HALF_WIDTH = .36
 _LANE_MARGIN = .02
+# Conditional per-axis allowance in the stock dry level model, not an observed error.
+_LEVEL_HANDOFF_ERROR = .04
 _GOAL_RADIUS = .12
 _OPENING_NEUTRALS = 4
 _MAX_PROGRAM_FRAMES = 160
@@ -624,7 +626,7 @@ def compile_dry_resume(route: DryRoute, terminal: DryFrame, *, max_frames: int,
 
     # The recovered stock level model carries a conditional .04-block
     # horizontal envelope. A neutral link submission is not evidence of rest.
-    error = .04
+    error = _LEVEL_HANDOFF_ERROR
     inset = _BODY_HALF_WIDTH + .02 + error
     lanes = tuple((min(a[0], b[0]) + inset, min(a[2], b[2]) + inset,
                    max(a[0], b[0]) + 1 - inset, max(a[2], b[2]) + 1 - inset)

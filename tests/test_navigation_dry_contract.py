@@ -397,7 +397,8 @@ class _VirtualInputClock:
 class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
     async def make_bot(self, *, replay=False, version="1.26.65", ready=True, stock=True,
                        startup_fault=None, expect_reader_error=False, unit_route=None, staged_goal=None, xz_height=False,
-                       dynamic_goal=None, dynamic_columns=None, unit_columns=None, opening_ready=None):
+                       dynamic_goal=None, dynamic_columns=None, unit_columns=None, opening_ready=None,
+                       place_registry=False):
         import asyncio
         from unittest.mock import patch
 
@@ -507,6 +508,8 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 *(b.LevelChunkPacket(pos=b.ChunkPos(x=x, z=z), client_request_sub_chunk_limit=20)
                   for x, z in unit_columns),
             ]
+        if place_registry:
+            startup.append(b.ItemRegistryPacket(items=[b.ItemData(id=1, name="minecraft:stone")]))
         if startup_fault == "dead":
             startup.append(b.SetHealthPacket(health=0))
         elif startup_fault == "creative":

@@ -335,6 +335,10 @@ def _covered_sniffer_spawn(
     return spawn_x, spawn_y, spawn_z
 
 
+class _PlacementInputStopped(Exception):
+    """The owned placement lane can no longer safely advance."""
+
+
 async def _wait_for_placement[Result](
     submit: Coroutine[None, None, _PlacementReason | None],
     finished: asyncio.Future[_PlacementReason],
@@ -359,6 +363,8 @@ async def _wait_for_placement[Result](
                         if not finished.done():
                             await advance()
                 return result(await finished)
+        except _PlacementInputStopped as error:
+            return result(error.args[0])
         except TimeoutError:
             return result("timed_out")
         finally:
@@ -385,6 +391,8 @@ async def observe_placement(
     timeout: float = 15,
     _validate_click: Callable[[], bool] | None = None,
     _advance: Callable[[], Awaitable[int]] | None = None,
+    _owned_click=None,
+    _owned_advance=None,
 ) -> PlacementResult:
     """Send one click, then wait for both observations or an observation boundary."""
     if face not in FACE_OFFSETS:
@@ -466,6 +474,10 @@ async def observe_placement(
 
     def on_block(change: BlockChange) -> None:
         nonlocal world_change
+        if _owned_click is not None:
+            active = packets._original_dispatch
+            if active is None or packets._original_ingress(active[0]) is None:
+                return
         if not receiving_receipts() or finished.done() or world_change is not None:
             return
         if replace:
@@ -482,6 +494,8 @@ async def observe_placement(
 
     def on_packet(raw) -> None:
         nonlocal inventory_baseline, inventory_change, last_slot_descriptor
+        if _owned_click is not None and packets._original_ingress(raw) is None:
+            return
         if raw.packet_id == binding.ChangeDimensionPacket.ID:
             finish("dimension_changed")
         elif raw.packet_id == binding.DisconnectPacket.ID:
@@ -521,16 +535,22 @@ async def observe_placement(
 
     async def submit() -> _PlacementReason | None:
         nonlocal submitted, inventory_baseline, last_slot_descriptor
+        if _owned_click is None:
+            try:
+                await movement.wait_for_position_sync(timeout=None)
+            except ConnectionError:
+                return "disconnected"
+            if movement.input_position is None:
+                return "precondition_failed"
         try:
-            await movement.wait_for_position_sync(timeout=None)
-        except ConnectionError:
-            return "disconnected"
-        if movement.input_position is None:
-            return "precondition_failed"
-        try:
-            await containers.click_block(against, blocks, face=face, click_pos=click_pos, _before_send=before_send)
+            if _owned_click is None:
+                await containers.click_block(against, blocks, face=face, click_pos=click_pos, _before_send=before_send)
+            else:
+                await _owned_click(before_send)
         except _PreconditionChanged:
             return "precondition_failed"
+        except _PlacementInputStopped:
+            raise
         except Exception:
             if submitted is False:
                 raise
@@ -549,7 +569,7 @@ async def observe_placement(
     unsubscribe_end = packets.subscribe_reader_end(lambda _cause: finish("disconnected"))
     return await _wait_for_placement(
         submit(), finished, timeout, result, unsubscribe_block, unsubscribe_packet, unsubscribe_end,
-        advance=_advance,
+        advance=_advance if _owned_advance is None else lambda: _owned_advance(finished.done),
     )
 
 

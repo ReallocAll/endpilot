@@ -1271,15 +1271,9 @@ class Containers:
             raise _InventoryMoveNotSubmitted("window_changed")
         raise RuntimeError("container window closed or changed before its contents arrived")
 
-    async def click_block(
-        self, position: tuple[int, int, int], blocks, *, face: int,
-        click_pos: tuple[float, float, float] | None = None,
-        _before_send: Callable[[], None] | None = None,
-        _passage_owner: _PassageObservation | None = None,
-    ) -> None:
-        """Submit a single use-on transaction after position synchronization."""
+    def _block_click_packet(self, position, blocks, *, face, click_pos, origin):
         b = self.packets.protocol.binding
-        x, y, z = self.movement.input_position
+        x, y, z = origin
         observed = blocks.observed_block(position)
         runtime_id = 0 if observed is None or observed.runtime_id is None else observed.runtime_id
         px, py, pz = position
@@ -1301,10 +1295,21 @@ class Containers:
             client_predicted_result=b.ItemUseInventoryTransaction.PredictedResult.SUCCESS,
             client_cooldown_state=b.ItemUseInventoryTransaction.ClientCooldownState.OFF,
         )
-        packet = b.InventoryTransactionPacket(
+        return b.InventoryTransactionPacket(
             legacy_request_id=b.ItemStackLegacyRequestId(raw_id=0),
             legacy_set_item_slots=None, variant_transaction=transaction,
         )
+
+    async def click_block(
+        self, position: tuple[int, int, int], blocks, *, face: int,
+        click_pos: tuple[float, float, float] | None = None,
+        _before_send: Callable[[], None] | None = None,
+        _passage_owner: _PassageObservation | None = None,
+    ) -> None:
+        """Submit a single use-on transaction after position synchronization."""
+        px, py, pz = position
+        packet = self._block_click_packet(position, blocks, face=face, click_pos=click_pos,
+                                          origin=self.movement.input_position)
         guard_passage = isinstance(blocks, Blocks) and self.packets.protocol.number == 2225
         if not guard_passage and _before_send is None:
             await self.packets.send(packet)
