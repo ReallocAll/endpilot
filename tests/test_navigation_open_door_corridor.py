@@ -19,9 +19,9 @@ READY = (.5, 65.62001037597656, .5)
 GOAL = XZGoal((0, 3))
 
 
-def half_blocks(left=(-1,64,2), right=(0,64,2), facing="west", high_positive=True):
+def half_blocks(left=(-1,64,2), right=(0,64,2), facing="west", high_positive=True, *, kind="spruce_door"):
     # Test reference placement from typed stock state, including stale upper open.
-    return {pos: spruce(facing, not upper, hinge if upper else False, bool(upper))
+    return {pos: spruce(facing, not upper, hinge if upper else False, bool(upper), kind=kind)
             for i,(x,y,z) in enumerate((left,right))
             for hinge in (bool(i) != high_positive,)
             for upper in (0,1) for pos in ((x,y+upper,z),)}
@@ -78,6 +78,42 @@ class CorridorGeometry(TestCase):
         self.assertIsNone(DryActionPlan.from_opening(READY,LOOK,FootGoal((0,65,3))).corridor_query)
         self.assertIsNone(DryActionPlan.from_opening(READY,LOOK,XZGoal((4,3))).corridor_query)
 
+    def test_matching_birch_and_oak_pairs_compile_like_spruce(self):
+        variants = (
+            (self.plan, (-1,64,2), (0,64,2), "west"),
+            (DryActionPlan.from_opening((17.5,65.62001037597656,17.5), LOOK, XZGoal((20,17))),
+             (19,64,17), (19,64,18), "north"),
+        )
+        for plan,left,right,facing in variants:
+            expected = self.compile(plan,door_reply(self.p,plan,plants=half_blocks(left,right,facing)))
+            for kind in ("birch_door","wooden_door"):
+                with self.subTest(kind=kind,facing=facing):
+                    doors = half_blocks(left,right,facing,kind=kind)
+                    self.assertEqual(self.compile(plan,door_reply(self.p,plan,plants=doors)),expected)
+
+    def test_an_opposed_pair_requires_matching_material_facing_and_open_halves(self):
+        birch = half_blocks(kind="birch_door")
+        oak = half_blocks(kind="wooden_door")
+        left,right=(-1,64,2),(0,64,2)
+        left_upper,right_upper=(-1,65,2),(0,65,2)
+        cross_facing = {
+            # Rightward panel, same outline and dry geometry but not the
+            # same facing as the west-facing, outward left leaf.
+            right:spruce("east",True,False,False,kind="birch_door"),
+            right_upper:spruce("east",False,True,True,kind="birch_door"),
+        }
+        for kind, doors in (
+            ("mixed species",birch|{right:oak[right],right_upper:oak[right_upper]}),
+            ("metal",half_blocks(kind="iron_door")),
+            ("malformed facing",birch|cross_facing),
+            ("one closed",birch|{left:spruce("west",False,False,False,kind="birch_door")}),
+            ("one upper missing",birch|{left_upper:_stock("air")}),
+        ):
+            with self.subTest(kind=kind),self.assertRaises((NoDryRoute,NoDryMotion)):
+                self.compile(self.plan,door_reply(self.p,self.plan,plants=doors))
+        with self.assertRaises(UnusableSectionReply):
+            self.compile(self.plan,door_reply(self.p,self.plan,plants=birch,wet=right_upper))
+
     def test_bad_shape_wet_dirty_missing_halo_and_extra_portal_refuse(self):
         upper=(-1,65,2)
         lower=(0,64,2)
@@ -105,7 +141,7 @@ class CorridorGeometry(TestCase):
 
 class CorridorSession(IsolatedAsyncioTestCase):
     async def test_original_owned_route_and_change_stops(self):
-        for mode in ("complete","dirty_before","closed_during","late_duplicate","respawn","time_budget"):
+        for mode in ("complete","complete_birch","dirty_before","closed_during","late_duplicate","respawn","time_budget"):
             with self.subTest(mode=mode):
                 plan=DryActionPlan.from_opening(READY,LOOK,GOAL)
                 cols=tuple(sorted({(x,z) for x,_,z in plan.query.keys}))
@@ -113,7 +149,8 @@ class CorridorSession(IsolatedAsyncioTestCase):
                     dynamic_columns=cols,opening_ready=READY,place_registry=True)
                 p=bot.protocol; b=p.binding; d=bot._owned_dry_session
                 reader,owner=bot.packets._reader_task,bot.packets._input_owner
-                raw=p.encode(door_reply(p,plan,plants=half_blocks()))
+                kind="birch_door" if mode=="complete_birch" else "spruce_door"
+                raw=p.encode(door_reply(p,plan,plants=half_blocks(kind=kind)))
                 expected,compiled=plan.compile_open_corridor(p,raw,max_frames=80,dirty=frozenset(),
                                                               work_budget=DryWorkBudget())
                 seen=0
@@ -149,9 +186,9 @@ class CorridorSession(IsolatedAsyncioTestCase):
                 self.assertIsNone(r.stand_position)
                 self.assertIsNone(d._prediction)
                 self.assertFalse(d.has_predicted_placement())
-                self.assertEqual(seen,35 if mode=="complete" else 0 if mode in ("dirty_before","time_budget") else 7)
+                self.assertEqual(seen,35 if mode in ("complete","complete_birch") else 0 if mode in ("dirty_before","time_budget") else 7)
                 self.assertEqual(r.frames,6 if mode=="respawn" else seen)
-                if mode=="complete":
+                if mode in ("complete","complete_birch"):
                     self.assertEqual(r.reason,"effect_unobserved")
                 await bot.close()
 

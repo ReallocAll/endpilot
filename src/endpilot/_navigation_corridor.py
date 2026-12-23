@@ -17,16 +17,13 @@ from ._navigation_terrain import Cell, Rows, signed_section, standing_box
 from ._navigation_waypoints import LevelWaypoint, LocalShapeHalf, compile_level_waypoints, waypoint_owners
 from .block_data import _lookup_state_ids, _vanilla_state_properties, vanilla_block_state
 
-_SPRUCE = "minecraft:spruce_door"
-_SPRUCE_ONLY = frozenset({_SPRUCE})
 # Exact p2225 state hashes joined to CloudburstMC/Data 0021592 blocks.json:
 # each listed kind has the same 32 state-keyed panel boxes as spruce.
-# This is for one leaf only; the old opposed-pair scope remains spruce.
-_SINGLE_WOOD_DOORS = _SPRUCE_ONLY | frozenset({
+_WOODEN_DOORS = frozenset({
     "minecraft:acacia_door", "minecraft:bamboo_door", "minecraft:birch_door",
     "minecraft:cherry_door", "minecraft:crimson_door", "minecraft:dark_oak_door",
     "minecraft:jungle_door", "minecraft:mangrove_door", "minecraft:pale_oak_door",
-    "minecraft:poplar_door", "minecraft:warped_door", "minecraft:wooden_door",
+    "minecraft:poplar_door", "minecraft:spruce_door", "minecraft:warped_door", "minecraft:wooden_door",
 })
 _FACING = "minecraft:cardinal_direction"
 _BITS = ("open_bit", "upper_block_bit", "door_hinge_bit")
@@ -87,12 +84,12 @@ def corridor_owners(start: Cell, target: Cell, original: frozenset[Cell], keys) 
     return out
 
 
-def _door_state(row, kinds):
+def _door_state(row):
     if row is None or row[1] is not None:
         return None
     runtime = row[0]
     state = vanilla_block_state(runtime, hashed=True)
-    if state is None or state.name not in kinds:
+    if state is None or state.name not in _WOODEN_DOORS:
         return None
     properties = _vanilla_state_properties(state.name, runtime, hashed=True)
     if (set(properties) != {*_BITS, _FACING} or properties[_FACING] not in _OPEN_SIDE
@@ -102,9 +99,9 @@ def _door_state(row, kinds):
     return (state.name, properties) if ids is not None and ids[1] == runtime else None
 
 
-def _open_leaf(rows: Rows, lower: Cell, side: int, positive: bool, *, kinds=_SPRUCE_ONLY):
+def _open_leaf(rows: Rows, lower: Cell, side: int, positive: bool):
     upper = lower[0], lower[1] + 1, lower[2]
-    low, high = _door_state(rows.get(lower), kinds), _door_state(rows.get(upper), kinds)
+    low, high = _door_state(rows.get(lower)), _door_state(rows.get(upper))
     if low is None or high is None or low[0] != high[0]:
         return None
     lo, hi = low[1], high[1]
@@ -118,7 +115,8 @@ def _open_leaf(rows: Rows, lower: Cell, side: int, positive: bool, *, kinds=_SPR
         return None
     box = [0., 0., 0., 1., 1., 1.]
     box[axis if positive else axis+3] = (1. - _THICKNESS) if positive else _THICKNESS
-    return lo[_FACING], tuple(LocalShapeHalf(pos, rows[pos][0], (tuple(box),)) for pos in (lower, upper))
+    material_facing = low[0], lo[_FACING]
+    return material_facing, tuple(LocalShapeHalf(pos, rows[pos][0], (tuple(box),)) for pos in (lower, upper))
 
 
 def _compile_single(start, target, ready, look, rows, axes, *, max_frames, work_budget):
@@ -148,7 +146,7 @@ def _compile_single(start, target, ready, look, rows, axes, *, max_frames, work_
         if door_cells != {lower, upper}:
             raise NoDryRoute("level_corridor_unproved")
         for positive in (False, True):
-            leaf = _open_leaf(rows, lower, side, positive, kinds=_SINGLE_WOOD_DOORS)
+            leaf = _open_leaf(rows, lower, side, positive)
             if leaf is not None:
                 resolved = along, positive, leaf[1]
                 break
@@ -221,6 +219,7 @@ def compile_corridor(start, target, ready, look, rows: Rows, *, max_frames, work
             b = _flank(a, side, shift)
             a, b = sorted((a, b), key=lambda p: p[side])
             left, right = _open_leaf(rows, a, side, False), _open_leaf(rows, b, side, True)
+            # Both outward leaves must also agree on material and facing.
             if left is None or right is None or left[0] != right[0]:
                 continue
             if scope is not None:

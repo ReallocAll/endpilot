@@ -12,7 +12,7 @@ from endpilot.navigation import XZGoal
 from endpilot.protocol import Protocol
 
 import test_navigation_dry_contract as stock
-from test_navigation_open_door_corridor import door_reply, half_blocks
+from test_navigation_open_door_corridor import door_reply
 from test_navigation_waypoint_shapes import _stock, spruce
 
 
@@ -97,7 +97,7 @@ class SingleOpenGeometry(TestCase):
                     plan,_,door,walls=fixture(rotate=rotate,hinge=hinge,kind=kind+"_door")
                     self.assertEqual(self.model(plan,door|walls),baseline)
 
-    def test_new_wood_requires_same_facing_species_dryness_and_single_leaf(self):
+    def test_single_wood_requires_same_facing_species_and_dryness(self):
         plan,lower,door,walls=fixture(kind="birch_door")
         x,y,z=lower
         upper=(x,y+1,z)
@@ -111,15 +111,6 @@ class SingleOpenGeometry(TestCase):
                 raw=self.p.encode(door_reply(self.p,plan,plants=door|walls,wet=wet))
                 plan.compile_open_corridor(self.p,raw,max_frames=80,dirty=frozenset(),
                                            work_budget=DryWorkBudget())
-        # The same clear opposed pair still works in spruce; this change
-        # grants no birch double door, even with completely observed halves.
-        left=(x-1,y,z)
-        self.assertIs(type(self.model(plan,half_blocks(left,lower))[0]),LevelCorridorRoute)
-        birch_pair = {pos:spruce("west",not dy,not i if dy else False,bool(dy),kind="birch_door")
-                      for i,(px,py,pz) in enumerate((left,lower))
-                      for dy in (0,1) for pos in ((px,py+dy,pz),)}
-        with self.assertRaises(NoDryRoute):
-            self.model(plan,birch_pair)
 
     def test_missing_neighbour_upper_and_incomplete_second_column_fail_closed(self):
         plan,lower,door,walls=fixture()
