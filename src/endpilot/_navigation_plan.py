@@ -69,7 +69,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
                          excluded_heading: Cell, max_work: int = 2048,
                          height_bounds: tuple[int, int] | None = None,
                          work_budget: DryWorkBudget | None = None,
-                         sand_registered: frozenset[Cell] | None = None) -> Iterator[DryRoute]:
+                         sand_registered: frozenset[Cell] | None = None,
+                         flat_reverse_only: bool = False) -> Iterator[DryRoute]:
     """One frontier with a shared work budget and exact endpoint height.
 
     Without additional signed height rows an exact adjacent goal admits one
@@ -79,6 +80,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     if type(max_work) is not int or not 1 <= max_work <= 2048:
         raise ValueError("invalid dry route work limit")
     height = goal[1] - start[1]
+    if flat_reverse_only and (height or height_bounds is not None or sand_registered is not None):
+        raise NoDryRoute("flat_reverse_scope_unavailable")
     if sand_registered is not None and (height or height_bounds is not None):
         raise NoDryRoute("sand_height_unproved")
     band = height_bounds if height_bounds is not None else (min(start[1], goal[1]), max(start[1], goal[1]))
@@ -117,7 +120,8 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
         x, y, z = cell
         for dx, dz in _DIRECTIONS:
             direction = dx, 0, dz
-            if (heading is None and direction == excluded_heading
+            reverse = direction == excluded_heading
+            if (heading is None and reverse != flat_reverse_only
                     or used_height and heading == (-dx, 0, -dz)):
                 continue
             level = x + dx, y, z + dz

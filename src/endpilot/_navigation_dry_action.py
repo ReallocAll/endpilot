@@ -302,7 +302,8 @@ class DryActionPlan:
 
     def compile(self, protocol: Protocol, reply: RawPacket, *, max_frames: int=160,
                 dirty: frozenset[Cell] = frozenset(),
-                work_budget: DryWorkBudget | None = None, allow_adjacent_backing: bool = False
+                work_budget: DryWorkBudget | None = None, allow_adjacent_backing: bool = False,
+                allow_flat_reverse: bool = False
                 ) -> tuple[DryRoute,tuple[DryFrame,...]]:
         """Decode exactly the one expected reply and predict a neutral-ended program.
 
@@ -318,13 +319,13 @@ class DryActionPlan:
         refusal = None
         attempts = 0
 
-        def try_goal(view, target, band, limit, *, sand_registered=None):
+        def try_goal(view, target, band, limit, *, sand_registered=None, flat_reverse_only=False):
             nonlocal attempts, refusal
             try:
                 routes = dry_route_candidates(view, self.start, target, self.bounds,
                                               excluded_heading=opening_reverse(self.look),
                                               height_bounds=band, work_budget=budget,
-                                              sand_registered=sand_registered)
+                                              sand_registered=sand_registered, flat_reverse_only=flat_reverse_only)
                 for route in islice(routes, limit):
                     attempts += 1
                     try:
@@ -338,7 +339,8 @@ class DryActionPlan:
                             if not dependencies:
                                 continue
                             route = replace(route, sand_dependencies=dependencies)
-                        return route, compile_dry_motion(route, self.ready, self.look, max_frames=max_frames)
+                        return route, compile_dry_motion(route, self.ready, self.look, max_frames=max_frames,
+                                                         allow_flat_reverse=flat_reverse_only)
                     except NoDryMotion as error:
                         if refusal is None:
                             refusal = error
@@ -392,6 +394,13 @@ class DryActionPlan:
             read = self._adjacent_lower(expanded, max_frames=max_frames, charge=budget.spend)
             if read is not None:
                 raise NeedLowerHeight(read)
+        # Offline candidate only: no runtime caller opts in. Reuse the
+        # original ordinary rows and share the search budget with earlier
+        # attempts; no extra request or reverse height transition.
+        if allow_flat_reverse and attempts == 0 and not dirty and self.start[1] == self.target[1]:
+            result = try_goal(rows, self.target, None, 2, flat_reverse_only=True)
+            if result is not None:
+                return result
         raise refusal or NoDryRoute("ordinary_plan_unavailable")
 
     def _adjacent_lower(self, rows: Rows, *, max_frames: int, charge=None) -> BackingRead | None:
