@@ -325,7 +325,10 @@ class DryActionPlan:
                 routes = dry_route_candidates(view, self.start, target, self.bounds,
                                               excluded_heading=opening_reverse(self.look),
                                               height_bounds=band, work_budget=budget,
-                                              sand_registered=sand_registered, flat_reverse_only=flat_reverse_only)
+                                              sand_registered=sand_registered, flat_reverse_only=flat_reverse_only,
+                                              allow_short_feet=(not flat_reverse_only and band is None
+                                                                and target[1] == self.start[1]
+                                                                and sand_registered is None and not dirty))
                 for route in islice(routes, limit):
                     attempts += 1
                     try:

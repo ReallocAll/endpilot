@@ -72,6 +72,7 @@ def section_group(owners: frozenset[Cell]) -> tuple[Cell, ...] | None:
 class _DryStates:
     air: int
     empty_body: frozenset[int]
+    short_dry_feet: int | None
 
 
 @cache
@@ -92,7 +93,12 @@ def _dry_states() -> _DryStates:
 
     air = exact("air",())
     short_grass = exact("short_grass",(),explicit_dry=True)
-    return _DryStates(air,frozenset((air,short_grass)))
+    name = "minecraft:short_dry_grass"
+    pair = _lookup_state_ids(name,{})
+    state = vanilla_block_state(1208577191,hashed=True) if pair==(17496,1208577191) else None
+    feet = 1208577191 if (state is not None and state.name==name and not state.is_air
+                         and state.dry_feet_collision_boxes==()) else None
+    return _DryStates(air,frozenset((air,short_grass)),feet)
 
 
 def _full_dry_floor(state, boxes) -> bool:
@@ -142,8 +148,27 @@ def _lower_exterior_water(pos, roles) -> bool:
             and all((x,z) != (sx,sz) for sx,_,sz in roles.support))
 
 
+def short_dry_feet_owners(rows: Rows) -> frozenset[Cell]:
+    """Scoped opt-in for the one verified dry, no-secondary stock state."""
+    try:
+        states = _dry_states()
+    except ValueError:
+        return frozenset()
+    if states.short_dry_feet is None:
+        return frozenset()
+    candidates = frozenset(pos for pos, row in rows.items() if row == (states.short_dry_feet, None))
+    if not candidates:
+        return candidates
+    water = _stock_primary_water()
+    if not water or any((primary := _dry_primary(row, states)) is None or primary in water
+                        for row in rows.values()):
+        return frozenset()
+    return candidates
+
+
 def fit_standing(start: Cell, end: Cell, rows: Rows, *,
-                 sand_registered: frozenset[Cell] | None = None) -> TerrainFit:
+                 sand_registered: frozenset[Cell] | None = None,
+                 _short_feet: frozenset[Cell] = frozenset()) -> TerrainFit:
     """Prove a dry full-block cardinal sweep with its entire owner halo."""
     if start[1]!=end[1] or start[0]!=end[0] and start[2]!=end[2]:
         return TerrainFit.UNKNOWN
@@ -160,11 +185,15 @@ def fit_standing(start: Cell, end: Cell, rows: Rows, *,
                 backing = prove_sand_backing(roles, rows, registered=sand_registered)
             except UnprovedSand:
                 return TerrainFit.UNKNOWN
-    return fit_roles(roles, rows, _sand_backing=backing)
+    # Only the standing cardinal feet row has paired stock proof. The
+    # independent sand policy and the airborne/vertical fitters stay unchanged.
+    feet = frozenset(p for p in roles.body & _short_feet if p[1]==start[1]) if sand_registered is None else frozenset()
+    return fit_roles(roles, rows, _sand_backing=backing, _standing_feet=feet)
 
 
 def fit_roles(roles: TerrainRoles, rows: Rows, *,
-              dry_body: frozenset[Cell] | None = None, _sand_backing=None) -> TerrainFit:
+              dry_body: frozenset[Cell] | None = None, _sand_backing=None,
+              _standing_feet: frozenset[Cell] = frozenset()) -> TerrainFit:
     """Prove the full owner halo, limiting dry decorations by body role.
 
     For airborne phases, empty cover is allowed only in explicitly grounded
@@ -198,6 +227,10 @@ def fit_roles(roles: TerrainRoles, rows: Rows, *,
                 and primary == 138639715
                 and (pos in roles.support and pos in _sand_backing.support
                      or pos not in roles.support | roles.body and pos in _sand_backing.halo)):
+            continue
+        if (dry_body is None and _sand_backing is None
+                and pos in _standing_feet and pos in roles.body and primary==states.short_dry_feet
+                and rows[pos][1] is None):
             continue
         if (_is_falling_block(state.name)
                 or state.unresolved_overhang and state.dry_collision_boxes is None

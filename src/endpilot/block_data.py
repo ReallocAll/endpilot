@@ -67,6 +67,8 @@ class VanillaBlockState:
     collision_boxes: BlockCollisionBoxes | None = None
     dry_collision_boxes: BlockCollisionBoxes | None = None
     friction: float = 0.6
+    # Grounded same-height feet evidence, not a general collision shape.
+    dry_feet_collision_boxes: BlockCollisionBoxes | None = field(default=None, kw_only=True)
     # A noncontact exterior bound, not body clearance or footing.
     dry_owner_contained: bool = field(default=False, compare=False, repr=False, kw_only=True)
 
@@ -107,6 +109,11 @@ def _catalog() -> tuple[tuple[VanillaBlockState | None, ...], dict[int, int]]:
     collision = json.loads(resource.read_text(encoding="utf-8"))
     collision_shapes = tuple(None if shape is None else tuple(map(tuple, shape)) for shape in collision["shapes"])
     dry_collision_shapes = {index: collision_shapes[shape_id] for index, shape_id in collision["dry_shape_ids"]}
+    # p2225 paired native AIR/SHORT cohort: 8 sections / 32768 cells differ
+    # at only the treatment owner; identical 24 inputs, crossing and stop.
+    # Do not broaden this into general dry collision or footing evidence.
+    feet_shapes = {17496: ()} if (collision.get("dry_feet_shape_ids") == [[17496, 1]]
+                                   and collision_shapes[1] == ()) else {}
     rules = [
         None if rule is None else MiningRule(
             None if rule[0] is None else frozenset(rule[0]), rule[1]
@@ -130,6 +137,7 @@ def _catalog() -> tuple[tuple[VanillaBlockState | None, ...], dict[int, int]]:
             _LADDER_FACINGS.get(hash_id), _PISTON_FACINGS.get(hash_id),
             plain_masonry=index in plain_masonry, collision_boxes=collision_shapes[collision_id],
             dry_collision_boxes=dry_collision_shapes.get(index),
+            dry_feet_collision_boxes=feet_shapes.get(index),
             friction=friction_overrides.get(index, 0.6),
             dry_owner_contained=index in exterior,
         )
