@@ -258,7 +258,7 @@ class _VirtualInputClock:
 class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
     async def make_bot(self, *, replay=False, version="1.26.65", ready=True, stock=True,
                        startup_fault=None, expect_reader_error=False, unit_route=None, staged_goal=None, xz_height=False,
-                       dynamic_goal=None, dynamic_columns=None):
+                       dynamic_goal=None, dynamic_columns=None, unit_columns=None):
         import asyncio
         from unittest.mock import patch
 
@@ -300,11 +300,15 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
             def __init__(self):
                 self.incoming = asyncio.Queue()
                 self.sent = []
+                self.sent_raw = []
                 self.on_send = None
                 self.closes = 0
 
             def emit(self, *packets):
                 self.incoming.put_nowait(write_batch(map(p.encode, packets)))
+
+            def emit_raw(self, *raw):
+                self.incoming.put_nowait(write_batch(raw))
 
             async def recv(self):
                 message = await self.incoming.get()
@@ -314,6 +318,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
 
             async def send(self, data):
                 for raw in read_batch(data):
+                    self.sent_raw.append(raw)
                     packet = p.decode(raw)
                     self.sent.append(packet)
                     if self.on_send is not None:
@@ -355,6 +360,13 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                                                                           z=int(start[2])), radius=radius),
                 *(b.LevelChunkPacket(pos=b.ChunkPos(x=x, z=z), client_request_sub_chunk_limit=10)
                   for x, z in columns),
+            ]
+        if unit_columns is not None:
+            startup[-2:] = [
+                b.NetworkChunkPublisherUpdatePacket(position=b.BlockPos(
+                    x=plan.start[0], y=plan.start[1], z=plan.start[2]), radius=96),
+                *(b.LevelChunkPacket(pos=b.ChunkPos(x=x, z=z), client_request_sub_chunk_limit=20)
+                  for x, z in unit_columns),
             ]
         if startup_fault == "dead":
             startup.append(b.SetHealthPacket(health=0))
@@ -704,6 +716,54 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
                 await bot.close()
 
+
+    async def test_direct_flat_reverse_preserves_one_scope_and_reader(self):
+        from unittest.mock import patch
+
+        flat = ((5,64,6),(5,64,5),(5,64,4),(5,64,3))
+        drop = ((5,64,6),(5,63,5),(5,63,4),(5,63,3))
+        for cells, edit, scope in ((flat, False, True), (flat, True, True),
+                                   (flat, False, False), (drop, False, True)):
+            with self.subTest(cells=cells, edit=edit, scope=scope):
+                bot, wire, plan, response, goal = await self.make_bot(
+                    unit_route=cells, unit_columns=((0,0),) if scope else ())
+                p = bot.protocol
+                b = p.binding
+                clock = _VirtualInputClock()
+                owner = bot.packets._input_owner
+                reader = bot.packets._reader_task
+                writes = []
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        if edit:
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=5,y=63,z=5)))
+                        wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        self.assertIs(bot.packets._reader_task, reader)
+                        self.assertIs(bot.packets._input_owner, owner)
+                        self.assertIsNotNone(owner)
+                        writes.append(clock.now_ns)
+
+                wire.on_send = on_send
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+                    result = await bot.navigate(goal, timeout=4)
+                actual = [raw for raw in wire.sent_raw if raw.packet_id == 144]
+                requests = [raw for raw in wire.sent_raw if raw.packet_id == 175]
+                self.assertEqual(requests, [p.encode(plan.query.packet(p))] if scope else [])
+                if cells == flat and not edit and scope:
+                    _, predicted = plan.compile(p, p.encode(response), allow_flat_reverse=True)
+                    self.assertEqual(actual, [p.encode(frame.packet(p, i))
+                                              for i, frame in enumerate(predicted, 1)])
+                    self.assertEqual((result.frames,result.reason,result.stand_position),
+                                     (len(predicted),"effect_unobserved",None))
+                    self.assertTrue(all(b-a == TICK_PERIOD_NS for a,b in zip(writes,writes[1:])))
+                else:
+                    self.assertEqual((actual,result.frames), ([],0))
+                self.assertIsNone(bot.packets._input_owner)
+                await bot.close()
 
     def _staged_programs(self, p, plan, ticks=320):
         rows = {}

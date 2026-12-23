@@ -394,9 +394,8 @@ class DryActionPlan:
             read = self._adjacent_lower(expanded, max_frames=max_frames, charge=budget.spend)
             if read is not None:
                 raise NeedLowerHeight(read)
-        # Offline candidate only: no runtime caller opts in. Reuse the
-        # original ordinary rows and share the search budget with earlier
-        # attempts; no extra request or reverse height transition.
+        # Reuse the original ordinary rows and share the search budget
+        # with earlier attempts; no extra read or reverse height change.
         if allow_flat_reverse and attempts == 0 and not dirty and self.start[1] == self.target[1]:
             result = try_goal(rows, self.target, None, 2, flat_reverse_only=True)
             if result is not None:

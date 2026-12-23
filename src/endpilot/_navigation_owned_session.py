@@ -756,7 +756,7 @@ class OwnedDrySession:
                         try:
                             route, frames = self._plan.compile(
                                 self.protocol, reply, max_frames=remaining, dirty=frozenset(self._dirty_fringe),
-                                work_budget=work_budget, allow_adjacent_backing=True)
+                                work_budget=work_budget, allow_adjacent_backing=True, allow_flat_reverse=True)
                         except NeedSupplementalRead as needed:
                             route, frames = await self._finish_backing(
                                 reply, needed, max_frames=remaining, work_budget=work_budget)
