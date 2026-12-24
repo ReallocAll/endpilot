@@ -11,7 +11,7 @@ from bedrock_protocol import DecodeError
 
 from ._navigation_dry_action import DryActionPlan, NeedLowerHeight, NeedSupplementalRead, dry_opening_cell
 from ._navigation_frontier import (
-    _goal_progress, _route_owners, _with_plan_failure, finish_frontier, finish_near_frontier,
+    _goal_progress, _route_owners, _route_phases, _with_plan_failure, finish_frontier, finish_near_frontier,
     initial_frontier, propose_frontier,
 )
 from ._navigation_motion import DryFrame, NoDryMotion, _MAX_PROGRAM_FRAMES, forward_tail
@@ -1005,6 +1005,31 @@ class OwnedDrySession:
             role = "support" if pos in support else "halo" if pos in needed else "base-only"
             self._level_dependencies[pos] = _LevelDependency(row[0], self._reply_epoch, role)
 
+    def _remember_nonlevel_floor(self, stage, route, reply):
+        # The ordinary height planner proves every phase without the
+        # material-specific level crossings or sand support fallbacks.
+        if (self._query is not stage.query or self._reply is not reply
+                or self._reply_epoch is None or not self._current()
+                or not self.packets._navigation_boundary_clear()):
+            return
+        try:
+            rows = stage.query.decode(self.protocol, reply)
+        except (TypeError, ValueError):
+            # A valid plan may not have needed every optional row.
+            return
+        phases = tuple(_route_phases(route))
+        body = frozenset().union(*(phase.body for phase in phases))
+        support = frozenset().union(*(phase.support for phase in phases))
+        owners = frozenset().union(*(phase.owners for phase in phases))
+        eligible = ((owners | stage.required_owners) & stage.query.owners
+                    & self._registered_owners & self._watched_owners)
+        for pos in eligible - body - self._dirty_fringe:
+            row = rows.get(pos)
+            if row is None or row[1] is not None or not _equivalent_stock_floor(row[0]):
+                continue
+            role = "support" if pos in support else "halo" if pos in owners else "base-only"
+            self._level_dependencies[pos] = _LevelDependency(row[0], self._reply_epoch, role)
+
     def _promote_owners(self, needed, rows):
         # Synchronous promotion against the original reader's current view.
         if not self._current() or not self.packets._navigation_boundary_clear():
@@ -1384,10 +1409,15 @@ class OwnedDrySession:
                         legacy_dirty=frozenset(self._dirty_fringe)
                         if type(self._plan) is DryActionPlan:
                             legacy_dirty &= self._plan.query.owners
+                        ordinary_nonlevel = False
                         try:
                             route, frames = self._plan.compile(
                                 self.protocol, reply, max_frames=remaining, dirty=legacy_dirty,
                                 work_budget=work_budget, allow_adjacent_backing=True, allow_flat_reverse=True)
+                            ordinary_nonlevel = (type(self._plan) is DryActionPlan
+                                                 and type(route) is DryRoute
+                                                 and not route.sand_dependencies
+                                                 and any(cell[1] != route.cells[0][1] for cell in route.cells))
                         except NeedSupplementalRead as needed:
                             route, frames = await self._finish_backing(
                                 reply, needed, max_frames=remaining, work_budget=work_budget)
@@ -1433,6 +1463,8 @@ class OwnedDrySession:
                                     or not needed <= self._registered_owners or needed & self._dirty_fringe):
                                 raise NoDryRoute("frontier_geometry_unproven")
                             self._watched_owners.update(needed)
+                        if ordinary_nonlevel:
+                            self._remember_nonlevel_floor(stage, route, reply)
                     if last_tick is None:
                         last_tick = self.session.clock.get_tick()
                     last_tick, earliest_ns = await self._submit_frames(frames, last_tick, earliest_ns)

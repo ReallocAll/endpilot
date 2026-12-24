@@ -18,19 +18,25 @@ class FrontierProposal:
     next_query: SectionQuery
     outward: Cell
 
-def _route_owners(route):
-    owners=set()
+def _route_phases(route):
     i=0
     drop=dict(route.proved_drop_runouts)
     while i+1<len(route.cells):
         a,b=route.cells[i:i+2]
-        if a[1]==b[1]: owners.update(standing_box(a,b).owners); i+=1
-        elif b[1]==a[1]+1: owners.update(rise_envelope(a,b).owners); i+=1
+        if a[1]==b[1]:
+            yield standing_box(a,b)
+            i+=1
+        elif b[1]==a[1]+1:
+            yield rise_envelope(a,b)
+            i+=1
         else:
             n=drop[i]; stop=route.cells[i+n]
-            for phase in drop_phases(a,b,stop): owners.update(phase.owners)
+            yield from drop_phases(a,b,stop)
             i+=n
-    return frozenset(owners)
+
+
+def _route_owners(route):
+    return frozenset().union(*(phase.owners for phase in _route_phases(route)))
 
 def _next_query(stance, direction, rows, oldkeys, registered, allows):
     dx,_,dz=direction

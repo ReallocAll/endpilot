@@ -1744,6 +1744,62 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
                 await bot.close()
 
+    async def test_single_cut_two_rises_preserve_equivalent_floor_update(self):
+        from unittest.mock import patch
+
+        grass = _lookup_state_ids("minecraft:grass_block", {})[1]
+        dirt = _lookup_state_ids("minecraft:dirt", {})[1]
+        cells = tuple((3, y, z + 3) for z, y in enumerate((70, 70, 71, 71, 72, 72, 72)))
+        covered = (3, 69, 9)
+        obstacles = frozenset((x, yy, z) for x, y, z in cells for yy in range(70, y))
+        for fault in ("equivalent", "air", "secondary", "equivalent_then_air"):
+            with self.subTest(fault=fault):
+                bot, wire, plan, _, goal = await self.make_bot(unit_route=cells, xz_height=True)
+                p, b = bot.protocol, bot.protocol.binding
+                response = dry_reply(p, plan, extra_obstacles=obstacles, material=(covered, grass))
+                route, frames = plan.compile(p, p.encode(response))
+                self.assertEqual((route.cells, len(frames)), (cells, 68))
+                self.assertIn(covered, plan.read_stages[0].required_owners)
+                seen = asyncio.Event()
+                bot.packets.subscribe_raw(
+                    lambda raw: seen.set() if raw.packet_id == b.UpdateBlockPacket.ID else None)
+                clock = _VirtualInputClock()
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        if packet.client_tick == 6 or (fault == "equivalent_then_air" and packet.client_tick == 10):
+                            seen.clear()
+                            wire.emit(b.UpdateBlockPacket(
+                                pos=b.BlockPos(x=covered[0], y=covered[1], z=covered[2]),
+                                runtime_id=_AIR if fault == "air" or packet.client_tick == 10 else dirt,
+                                layer=1 if fault == "secondary" else 0))
+                            await seen.wait()
+
+                wire.on_send = on_send
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+                    result = await bot.navigate(goal, timeout=5)
+                count = 68 if fault == "equivalent" else 10 if fault == "equivalent_then_air" else 6
+                self.assertEqual((result.status, result.frames, result.stand_position), ("unknown", count, None))
+                self.assertEqual(result.reason, "effect_unobserved" if count == 68 else "terrain_cell_changed")
+                if count == 68:
+                    self.assertIsNone(result.terrain_update)
+                else:
+                    update = result.terrain_update
+                    self.assertEqual(update.position, covered)
+                    self.assertEqual(update.layer, 1 if fault == "secondary" else 0)
+                    if fault != "secondary":
+                        self.assertEqual(update.before.runtime_id, dirt if fault == "equivalent_then_air" else grass)
+                    self.assertEqual(update.after.runtime_id, dirt if fault == "secondary" else _AIR)
+                self.assertEqual([p.encode(packet) for packet in wire.sent if type(packet) is b.SubChunkRequestPacket],
+                                 [p.encode(plan.query.packet(p))])
+                self.assertEqual([p.encode(packet) for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket],
+                                 [p.encode(frame.packet(p, i)) for i, frame in enumerate(frames[:count], 1)])
+                await bot.close()
+
     async def test_same_xz_composed_level_watches_intermediate_height(self):
         from unittest.mock import patch
 
