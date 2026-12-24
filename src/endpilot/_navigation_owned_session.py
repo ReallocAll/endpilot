@@ -1283,14 +1283,15 @@ class OwnedDrySession:
             limit = min(_MAX_PROGRAM_FRAMES, remaining, remaining_ns // TICK_PERIOD_NS)
             if limit <= 0:
                 raise NoDryMotion("input_budget")
-            def finish(*, resume_drop=False, sand_registered=None):
+            def finish(*, resume_drop=False, sand_registered=None, resume_double_drop=False):
                 view = all_clean if type(sand_registered) is RegisteredHalo else clean
                 try:
                     if near:
                         return finish_near_frontier(view, goal, start, self.opening.ready, self.opening.look,
                                                     terminal=terminal, forward_history=history,
                                                     budget=budget, max_frames=limit,
-                                                    sand_registered=sand_registered, resume_drop=resume_drop)
+                                                    sand_registered=sand_registered, resume_drop=resume_drop,
+                                                    resume_double_drop=resume_double_drop)
                     return finish_frontier(view, frontier_goal, start, self.opening.ready, self.opening.look,
                                            terminal=terminal, forward_history=history,
                                            budget=budget, max_frames=limit, resume_drop=resume_drop,
@@ -1311,6 +1312,7 @@ class OwnedDrySession:
                     higher_rows=higher_rows if higher and backing is None and not resume_drop
                     and not backing_extra and not has_registered_halo_candidate(clean, start[1]) else None)
 
+            double_drop = False
             local = finish()
             if (local is None and near and index == 0 and terminal is None
                     and self._current() and not query.owners & self._dirty_fringe
@@ -1328,6 +1330,9 @@ class OwnedDrySession:
                     # and a geometry refusal admit a lower-only search.
                     last_cut = (len(self._reads) >= 5 and remaining > 1 and remaining_ns > 0
                                 and budget.remaining > 0 and str(error) == "frontier_budget")
+                    double_geometry = False
+                    level_geometry = (getattr(error, "plan_failure", None) is None
+                                      or error.plan_failure.phase != "motion_compile")
                     if (previous_level and terminal is not None and self._current()
                             and start[1] > -63
                             and (str(error) == "frontier_geometry_unproven" or last_cut)):
@@ -1341,6 +1346,10 @@ class OwnedDrySession:
                             error = lower_error
                         else:
                             error = None
+                        double_geometry = (error is not None and near and start[1] > -62
+                            and level_geometry and str(error) == "frontier_geometry_unproven"
+                            and (getattr(error, "plan_failure", None) is None
+                                 or error.plan_failure.phase != "motion_compile"))
                     if error is not None:
                         # An additional horizontal proof may use only the
                         # already registered, current rows and original budget.
@@ -1356,10 +1365,22 @@ class OwnedDrySession:
                                 error = halo_error
                             else:
                                 error = None
+                        below = (start[0], start[1]-1, start[2])
+                        if (error is not None and double_geometry and self._current()
+                                and budget.remaining and clean.get(below) != (_SAND, None)
+                                and str(error) == "frontier_geometry_unproven"
+                                and (getattr(error, "plan_failure", None) is None
+                                     or error.plan_failure.phase != "motion_compile")):
+                            # Only a local finish in these same registered rows
+                            # may compose the second ordinary descent. Never use
+                            # it to propose another read or cut.
+                            local = finish(resume_drop=True, resume_double_drop=True)
+                            if local is not None:
+                                double_drop = True
+                                error = None
                         # Sand may support feet only from its own completely
                         # observed ordinary chain, never from a gravel halo.
                         if error is not None:
-                            below = (start[0], start[1]-1, start[2])
                             if (not near or str(error) != "frontier_geometry_unproven"
                                     or not self._current() or clean.get(below) != (_SAND, None)):
                                 raise error
@@ -1389,8 +1410,10 @@ class OwnedDrySession:
                            if a[1] != b[1]]
                 if changes:
                     drops = [i for i, _ in route.proved_drop_runouts]
-                    if (not previous_level or len(changes) != 1 or changes[0][1] != -1
-                            or drops != [changes[0][0]] or not _route_owners(route) <= needed):
+                    expected_drops = 2 if double_drop and local is not None else 1
+                    if (not previous_level or len(changes) != expected_drops
+                            or any(dy != -1 for _, dy in changes)
+                            or drops != [i for i, _ in changes] or not _route_owners(route) <= needed):
                         raise NoDryRoute("frontier_drop_unavailable")
             self._promote_owners(needed, higher_rows)
             if last_tick is None:

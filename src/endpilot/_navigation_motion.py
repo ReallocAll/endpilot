@@ -599,8 +599,9 @@ def _packed_y(value: float) -> float:
 
 
 def _compile_drop_resume(route: DryRoute, terminal: DryFrame, *, max_frames: int,
-                         forward_history: tuple[float, ...]) -> tuple[DryFrame, ...]:
-    """One ordinary drop from a conditionally bounded previous neutral.
+                         forward_history: tuple[float, ...],
+                         allow_double_drop: bool = False) -> tuple[DryFrame, ...]:
+    """Ordinary drops from a conditionally bounded previous neutral.
 
     The caller owns definite-write identity, posture, terrain and correction
     guards. This is not observed rest. No opening frames are inserted.
@@ -613,10 +614,12 @@ def _compile_drop_resume(route: DryRoute, terminal: DryFrame, *, max_frames: int
         # .08-wide uncertainty interval from this handoff.
         raise NoDryMotion("continuation rise launch envelope unproved")
     drops = [i for i, dy in enumerate(changes) if dy == -1]
-    if (any(dy not in (0, -1) for dy in changes) or len(drops) != 1
+    if (any(dy not in (0, -1) for dy in changes)
+            or len(drops) != (2 if allow_double_drop else 1)
             or drops != [i for i, _ in route.proved_drop_runouts]
             or any(abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1 for a, b in pairwise(cells))):
-        raise NoDryMotion("continuation needs one proved cardinal drop")
+        raise NoDryMotion("continuation needs two proved cardinal drops" if allow_double_drop
+                          else "continuation needs one proved cardinal drop")
     headings = tuple(_heading(a, b) for a, b in pairwise(cells))
     if (headings[0] == opening_reverse(terminal.look)[::2]
             or any(a * c + b * d < 0 for (a, b), (c, d) in pairwise(headings))):
@@ -636,18 +639,31 @@ def _compile_drop_resume(route: DryRoute, terminal: DryFrame, *, max_frames: int
     eye_offset = eye - start[1]
     upper_eye, lower_eye = eye, end[1] + eye_offset
     upper_wire, lower_wire = _packed_y(upper_eye), _packed_y(lower_eye)
-    if upper_wire - lower_wire != 1.:
-        raise NoDryMotion("continuation packed height changes the support plane")
+    if allow_double_drop:
+        middle_eye = start[1] - 1 + eye_offset
+        middle_wire = _packed_y(middle_eye)
+        if upper_wire - middle_wire != 1. or middle_wire - lower_wire != 1.:
+            raise NoDryMotion("continuation packed height changes the support plane")
+        planes = ((upper_eye, upper_wire), (middle_eye, middle_wire), (lower_eye, lower_wire))
+    else:
+        if upper_wire - lower_wire != 1.:
+            raise NoDryMotion("continuation packed height changes the support plane")
+        planes = ((upper_eye, upper_wire), (lower_eye, lower_wire))
+    phase = 0
     frames = []
     for frame in _vertical_frames(route, origin, eye_offset, resume_error=error):
         if len(frames) == max_frames:
             raise NoDryMotion("input_budget")
         yy = frame.position[1]
         wire_y = _packed_y(yy)
-        if not ((yy == upper_eye and wire_y == upper_wire)
-                or (yy == lower_eye and wire_y == lower_wire)
-                or (lower_eye < yy < upper_eye and lower_wire < wire_y < upper_wire)):
+        top_eye, top_wire = planes[phase]
+        next_eye, next_wire = planes[phase + 1]
+        if not ((yy == top_eye and wire_y == top_wire)
+                or (yy == next_eye and wire_y == next_wire)
+                or (next_eye < yy < top_eye and next_wire < wire_y < top_wire)):
             raise NoDryMotion("continuation packed height changes descent phase")
+        if yy == next_eye and phase + 2 < len(planes):
+            phase += 1
         frames.append(frame)
     if (not frames or frames[-1].position[1] != lower_eye
             or frames[-1].effort or frames[-1].delta != (0., 0., 0.)
@@ -659,7 +675,8 @@ def _compile_drop_resume(route: DryRoute, terminal: DryFrame, *, max_frames: int
 
 
 def compile_dry_resume(route: DryRoute, terminal: DryFrame, *, max_frames: int,
-                       forward_history: tuple[float, ...]) -> tuple[DryFrame, ...]:
+                       forward_history: tuple[float, ...],
+                       allow_double_drop: bool = False) -> tuple[DryFrame, ...]:
     """Model a bounded continuation from a predicted neutral, never observed rest."""
     if len(route.cells) < 2 or type(max_frames) is not int or not 0 < max_frames <= _MAX_PROGRAM_FRAMES:
         raise NoDryMotion("no continuation movement or frame budget")
@@ -674,7 +691,10 @@ def compile_dry_resume(route: DryRoute, terminal: DryFrame, *, max_frames: int,
         raise NoDryMotion("continuation needs a nominal neutral stance in its source cell")
     if any(cell[1] != start[1] for cell in route.cells):
         return _compile_drop_resume(route, terminal, max_frames=max_frames,
-                                    forward_history=forward_history)
+                                    forward_history=forward_history,
+                                    allow_double_drop=allow_double_drop)
+    if allow_double_drop:
+        raise NoDryMotion("continuation needs two proved cardinal drops")
     if (route.proved_drop_runouts
             or any(abs(a[0] - b[0]) + abs(a[2] - b[2]) != 1 for a, b in pairwise(route.cells))):
         raise NoDryMotion("continuation needs level cardinal legs")

@@ -145,6 +145,116 @@ class DynamicNearDropContracts(IsolatedAsyncioTestCase):
         self.assertEqual((result.frames,len(cuts),handoffs),(161,3,[72,161]))
         self.assertNotEqual(result.reason,"effect_unobserved")
 
+    async def test_two_ordinary_drops_finish_in_one_observed_continuation(self):
+        from endpilot._navigation_motion import compile_dry_resume, NoDryMotion
+        from endpilot._navigation_plan import DryRoute
+
+        area = NearXZGoal((5,32),2)
+        for fault in (None, "early", "missing", "dirty", "unpublished", "budget", "changed"):
+            with self.subTest(fault=fault):
+                bot,wire,_,_,goal=await stock.OwnedDrySessionContracts.make_bot(
+                    self,dynamic_goal=area.position,near_goal=area,opening_ready=READY,
+                    dynamic_columns=((0,0),) if fault=="unpublished" else ((0,0),(0,1),(0,2)),
+                    public_experimental=True)
+                p,b=bot.protocol,bot.protocol.binding
+                driver=bot._owned_dry_session
+                clock=_VirtualInputClock()
+                cuts,receipts=[],[]
+                observed=asyncio.Event()
+                bot.packets.subscribe_raw(lambda raw:observed.set() if raw.packet_id==b.UpdateBlockPacket.ID else None)
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        query=driver._query
+                        self.assertTrue(all(set(q.keys).isdisjoint(query.keys) for q in cuts))
+                        cuts.append(query)
+                        # Complete stone platform, no corridor walls or route
+                        # forcing. The second slope belongs to this same cut.
+                        lip=19 if fault=="early" else 20
+                        solids={(x,y,z) for x,y,z in query.owners
+                                if y<=83-(z>15)-(z>lip)
+                                and not (fault=="missing" and y==81 and z==22)}
+                        response=_terrain_reply(p,SimpleNamespace(query=query),solids)
+                        receipts.append(p.encode(response))
+                        if len(cuts)==2 and fault=="dirty":
+                            wire.emit(*(b.UpdateBlockPacket(pos=b.BlockPos(x=x,y=81,z=22),runtime_id=AIR)
+                                        for x in range(16)))
+                        wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket and packet.client_tick==73 and fault=="changed":
+                        target=(5,81,22)
+                        self.assertIn(target,driver._watched_owners)
+                        observed.clear()
+                        wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=5,y=81,z=22),runtime_id=AIR))
+                        await observed.wait()
+                wire.on_send=on_send
+                with (patch.object(bot._session,"clock",clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+                    result=await bot.navigate(goal,ticks=100 if fault=="budget" else 400,timeout=30)
+                frames=[q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
+                self.assertEqual((result.status,result.stand_position,result.frames),("unknown",None,len(frames)))
+                self.assertEqual([q.client_tick for q in frames],list(range(1,len(frames)+1)))
+                self.assertEqual((cuts[0].keys,len(cuts[0].owners)),(((0,5,0),),840))
+                self.assertEqual(len(cuts),1 if fault=="unpublished" else 2)
+                if len(cuts)==2:
+                    self.assertEqual((cuts[1].keys,len(cuts[1].owners)),(((0,5,1),),896))
+                if fault is None:
+                    self.assertEqual((result.reason,len(frames)),("effect_unobserved",171))
+                    self.assertTrue(goal._contains_column((int(frames[-1].pos.x),int(frames[-1].pos.z))))
+                    self.assertEqual((frames[-1].move.y,frames[-1].pos_delta.x,frames[-1].pos_delta.y,
+                                      frames[-1].pos_delta.z),(0.,0.,0.,0.))
+                    y=frames[71].pos.y
+                    self.assertAlmostEqual(frames[-1].pos.y,y-2.,places=5)
+                    self.assertTrue(any(q.pos.y==y-1. for q in frames[72:]))
+                    self.assertTrue(all(a.pos.y>=b.pos.y for a,b in zip(frames[71:],frames[72:])))
+                    self.assertIn((5,81,22),driver._watched_owners)
+                    # No silent use of the opt-in profile by the existing
+                    # public continuation compiler.
+                    rows0=cuts[0].decode(p,receipts[0])
+                    budget=DryWorkBudget()
+                    head=propose_frontier(rows0,(cuts[0],),driver.publication.allows,goal,START,READY,(0.,0.),
+                        visited=frozenset(),budget=budget,remaining_frames=400,remaining_ns=30_000_000_000)
+                    self.assertEqual((len(head.frames),head.route.cells[-1]),(72,(5,84,14)))
+                    rows=rows0|cuts[1].decode(p,receipts[1])
+                    history=forward_tail((),head.frames)
+                    route=DryRoute(tuple((5,84-(z>15)-(z>20),z) for z in range(14,31)),((1,2),(6,2)))
+                    with self.assertRaisesRegex(NoDryMotion,"one proved cardinal drop"):
+                        compile_dry_resume(route,head.frames[-1],max_frames=160,forward_history=history)
+                    tail=finish_near_frontier(rows,goal,head.route.cells[-1],READY,(0.,0.),
+                        terminal=head.frames[-1],forward_history=history,budget=budget,max_frames=160,
+                        resume_drop=True,resume_double_drop=True)
+                    self.assertEqual((tail.route,len(tail.frames),len(tail.dependencies)),(route,99,252))
+                    self.assertTrue(_route_owners(route)<=tail.dependencies<=driver._watched_owners)
+                    self.assertEqual([p.encode(q) for q in frames],
+                        [p.encode(frame.packet(p,i)) for i,frame in enumerate(head.frames+tail.frames,1)])
+                    # A different heading uses the same continuous error
+                    # envelope; geometric clearance alone cannot admit it.
+                    from endpilot._navigation_frontier import _route_phases
+                    from endpilot._navigation_terrain import fit_roles, TerrainFit
+                    turn=DryRoute(tuple((5,84-(z>15),z) for z in range(14,20))
+                                  +tuple((x,83-(x>8),19) for x in range(6,13)),((1,2),(8,2)))
+                    turn_rows={pos:(2150698529 if y<=83-(z>15)-(z>15 and x>8) else AIR,None)
+                               for pos in _route_owners(turn) for x,y,z in (pos,)}
+                    self.assertTrue(all(fit_roles(phase,turn_rows) is TerrainFit.CLEAR
+                                        for phase in _route_phases(turn)))
+                    with self.assertRaisesRegex(NoDryMotion,"continuation departure timing is unproved"):
+                        compile_dry_resume(turn,head.frames[-1],max_frames=160,forward_history=history,
+                                           allow_double_drop=True)
+                    for limit in (1,98):
+                        with self.assertRaisesRegex(NoDryMotion,"input_budget"):
+                            compile_dry_resume(route,head.frames[-1],max_frames=limit,forward_history=history,
+                                               allow_double_drop=True)
+                else:
+                    self.assertEqual(len(frames),0 if fault=="unpublished" else 73 if fault=="changed" else 72)
+                    self.assertNotEqual(result.reason,"effect_unobserved")
+                    if fault=="changed":
+                        self.assertEqual(result.reason,"terrain_cell_changed")
+                    elif fault=="early":
+                        self.assertEqual(result.reason,"continuation departure timing is unproved")
+                    elif fault=="budget":
+                        self.assertEqual(result.reason,"input_budget")
+                await bot.close()
+
     async def test_opening_multi_rise_to_ordinary_level_continuation(self):
         from bisect import bisect_left
         from test_navigation_dry_contract import sand_reply
