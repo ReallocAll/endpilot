@@ -108,11 +108,17 @@ class ThinSnowFeet(TestCase):
                 clean | {P: (SNOW, WATER)}, clean | {P: (SNOW, STONE)},
                 good | {(0, 63, 2): (STONE, None)},
                 {p: r for p, r in good.items() if p != (0, 63, 1)},
-                good | {(0, 64, 1): (SNOW, None)},
                 good | {(0, 64, 1): (WATER, None)}):
             with self.subTest(rows=rows.get(P)):
                 scope = dry_calibrated_crossing(A, B, rows)
                 self.assertIsNot(fit_standing(a, b, rows, _calibrated_feet=scope), TerrainFit.CLEAR)
+        # Later five-cell native contact on grass proves this repeated
+        # ordinary crossing. The old singleton/opening rule remains separate.
+        repeated = good | {(0, 64, 1): (SNOW, None)}
+        scope = dry_calibrated_crossing(A, B, repeated)
+        self.assertEqual(scope, {P, (0, 64, 1)})
+        self.assertIs(fit_standing(a,b,repeated,_calibrated_feet=scope),TerrainFit.CLEAR)
+        self.assertEqual(dry_calibrated_crossing(A,B,repeated|{(0,63,1):(DIRT,None)}),frozenset())
 
     def test_exact_opening_departure_matches_air_without_stationary_permission(self):
         protocol = Protocol(2225)

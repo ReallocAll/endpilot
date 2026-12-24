@@ -161,6 +161,11 @@ def _dry_states() -> _DryStates:
         if (state is not None and not state.is_air and state.name == snow_name
                 and state.collision_boxes == ()):
             crossings.append(_FeetCrossing(frozenset({snow[1]}), (0, 1), floors, opening=True))
+            # The later five-cell native +Z comparison established repeat
+            # contact on grass, between empty feet cells, not at departure.
+            if _GRASS_FLOOR in floors:
+                crossings.append(_FeetCrossing(frozenset({snow[1]}), (0, 1), frozenset({_GRASS_FLOOR}),
+                                               repeatable=True, whole_corridor=True))
     # Two matched p2225 native +X walks on exact grass covered all 32
     # wildflower identities in consecutive runs. Keep the older singleton
     # declaration above independently; this group has only the new grass/
