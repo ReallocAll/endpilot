@@ -614,8 +614,9 @@ class NavigationFrontierSummary:
 class NavigationPlanFailure:
     """Optional evidence about the final owned-frontier refusal.
 
-    Stage is the zero-based observation cut. A missing role gives no block
-    position or state; position is only set for an observed blocker. A window
+    Stage is the zero-based observation cut. A position identifies an observed
+    blocker or an owner whose observed row could not prove the stance; an
+    unproven owner is not necessarily blocked. A window
     diagnosis does not rule out routes outside the selected view.
     """
 

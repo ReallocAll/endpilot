@@ -309,7 +309,8 @@ def fit_standing(start: Cell, end: Cell, rows: Rows, *,
 def fit_roles(roles: TerrainRoles, rows: Rows, *,
               dry_body: frozenset[Cell] | None = None, _sand_backing=None,
               _standing_feet: frozenset[Cell] = frozenset(),
-              _calibrated_feet: frozenset[Cell] = frozenset()) -> TerrainFit:
+              _calibrated_feet: frozenset[Cell] = frozenset(),
+              _unproven: set[Cell] | None = None) -> TerrainFit:
     """Prove the full owner halo, limiting dry decorations by body role.
 
     For airborne phases, empty cover is allowed only in explicitly grounded
@@ -328,10 +329,14 @@ def fit_roles(roles: TerrainRoles, rows: Rows, *,
         primary=_dry_primary(rows.get(pos),states)
         if primary is None:
             unknown=True
+            if _unproven is not None:
+                _unproven.add(pos)
             continue
         state=vanilla_block_state(primary,hashed=True)
         if state is None:
             unknown=True
+            if _unproven is not None:
+                _unproven.add(pos)
             continue
         if (state.name in ("minecraft:water","minecraft:flowing_water")
                 and primary in _stock_primary_water() and _lower_exterior_water(pos,roles)):
@@ -355,6 +360,8 @@ def fit_roles(roles: TerrainRoles, rows: Rows, *,
                 or state.unresolved_overhang and state.dry_collision_boxes is None
                 and (not state.dry_owner_contained or pos in roles.body or pos in roles.support)):
             unknown=True
+            if _unproven is not None:
+                _unproven.add(pos)
             continue
         boxes=state.dry_collision_boxes
         if boxes is None:
@@ -364,14 +371,20 @@ def fit_roles(roles: TerrainRoles, rows: Rows, *,
                 blocked=True
             elif not _full_dry_floor(state,boxes):
                 unknown=True
+                if _unproven is not None:
+                    _unproven.add(pos)
         elif pos in roles.body:
             if boxes==_UNIT:
                 blocked=True
             elif not (primary == states.air or _dry_body_cover(primary, state, states)
                       and (dry_body is None or pos in dry_body)):
                 unknown=True
+                if _unproven is not None:
+                    _unproven.add(pos)
         elif not (_contained(boxes) or boxes is None and state.dry_owner_contained):
             unknown=True
+            if _unproven is not None:
+                _unproven.add(pos)
     return TerrainFit.UNKNOWN if unknown else TerrainFit.BLOCKED if blocked else TerrainFit.CLEAR
 
 

@@ -22,6 +22,38 @@ def terrain(tops):return {pos:(stone if pos[1]<tops.get((pos[0],pos[2]),67) else
 
 
 class DynamicFrontierContracts(TestCase):
+    def test_opening_stance_unproven_reports_observed_owner(self):
+        start = (7, 67, 10)
+        kw = dict(reads=(q,), allows=pub.allows, goal_xz=(7,52), start=start,
+                  ready=(7.5,68.62001037597656,10.5), look=(0.,0.), visited=frozenset(),
+                  remaining_frames=400, remaining_ns=30_000_000_000)
+        support, body, halo = (7,66,10), start, (6,67,10)
+        for role, pos in (("support", support), ("body", body), ("halo", halo)):
+            with self.subTest(role=role):
+                rows = terrain({})
+                rows[pos] = (air, stone)  # Non-dry secondary observation.
+                with self.assertRaises(NoDryRoute) as refusal:
+                    propose_frontier(rows, budget=DryWorkBudget(), **kw)
+                self.assertEqual(str(refusal.exception), "frontier_geometry_unproven")
+                failure = refusal.exception.plan_failure
+                self.assertEqual((failure.stage, failure.phase, failure.cause, failure.role, failure.position),
+                                 (0, "opening_stance", "stance_unproven", role, pos))
+
+        for cause, role, expected, row in (
+            ("missing_observation", "support", None, None),
+            ("stance_blocked", "support", support, (air, None)),
+        ):
+            with self.subTest(cause=cause):
+                rows = terrain({})
+                if row is None:
+                    del rows[support]
+                else:
+                    rows[support] = row
+                with self.assertRaises(NoDryRoute) as refusal:
+                    propose_frontier(rows, budget=DryWorkBudget(), **kw)
+                failure = refusal.exception.plan_failure
+                self.assertEqual((failure.cause, failure.role, failure.position), (cause, role, expected))
+
     def test_distinct_signed_frontier_proposals_and_refusals(self):
         for xlim,expect in ((range(1,9),1),(range(7,15),-1)):
          rows=terrain({(x,z):70 for x in xlim for z in (13,14)})

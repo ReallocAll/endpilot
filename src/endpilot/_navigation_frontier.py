@@ -112,6 +112,14 @@ def _stance_failure(start, rows, fit, stage, phase):
                 if fit_roles(required, rows) is TerrainFit.BLOCKED:
                     return _with_plan_failure(error, stage, phase, "stance_blocked", role, pos)
         return _with_plan_failure(error, stage, phase, "stance_blocked")
+    # Repeat only the failed stance proof, retaining the full roles. In
+    # particular, the exterior-water test depends on support and body together.
+    unproven = set()
+    if fit_roles(roles, rows, _unproven=unproven) is TerrainFit.UNKNOWN:
+        for role, cells in (("support", roles.support), ("body", roles.body),
+                            ("halo", roles.owners - roles.support - roles.body)):
+            if candidates := unproven & cells:
+                return _with_plan_failure(error, stage, phase, "stance_unproven", role, min(candidates))
     return _with_plan_failure(error, stage, phase, "stance_unproven")
 
 
