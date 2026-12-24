@@ -220,8 +220,8 @@ def _crossing_floor(pos: Cell, rule: _FeetCrossing, rows: Rows) -> bool:
 
 def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
                             allow_opening: bool = False) -> frozenset[Cell]:
-    """Scope one exact dry foot-layer treatment to its calibrated crossing."""
-    if start[1] != end[1] or (start[0] == end[0]) == (start[2] == end[2]):
+    """Scope one calibrated crossing or the initial directed departure."""
+    if start[1] != end[1] or start[::2] == end[::2]:
         return frozenset()
     try:
         states = _dry_states()
@@ -240,12 +240,15 @@ def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
     pos, secondary, rule = contacts[0]
     x, y, z = pos
     dx, dz = rule.direction
+    if secondary is not None or y != start[1] or not _crossing_floor(pos, rule, rows):
+        return frozenset()
+    if pos == start:
+        # Only the first directed sweep may use this opening contact.
+        # The later route's destination does not define its departure.
+        return frozenset((pos,)) if allow_opening and rule.opening else frozenset()
     ex, ez = end[0]-start[0], end[2]-start[2]
     px, pz = x-start[0], z-start[2]
-    if (secondary is not None or y != start[1] or ex*dz != ez*dx or px*dz != pz*dx
-            or not (0 < px*dx+pz*dz < ex*dx+ez*dz
-                    or allow_opening and rule.opening and pos == start and ex*dx+ez*dz > 0)
-            or not _crossing_floor(pos, rule, rows)):
+    if ex*dz != ez*dx or px*dz != pz*dx or not 0 < px*dx+pz*dz < ex*dx+ez*dz:
         return frozenset()
     return frozenset((pos,))
 

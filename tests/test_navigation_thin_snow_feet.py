@@ -95,7 +95,7 @@ class ThinSnowFeet(TestCase):
                 plan.compile(protocol, protocol.encode(dry_reply(protocol, plan, material=(A, material),
                                                                  solid_runtime=floor)))
         for target, look in (((3, 0), (0., 0.)), ((0, -3), (0., 0.)),
-                             ((1, 3), (0., 0.)), ((0, 3), (0., -90.))):
+                             ((0, 3), (0., -90.))):
             other = DryActionPlan.from_opening(ready, look, XZGoal(target))
             with self.subTest(target=target, look=look), self.assertRaises(NoDryRoute):
                 other.compile(protocol, protocol.encode(dry_reply(protocol, other, material=(A, SNOW),
@@ -114,6 +114,31 @@ class ThinSnowFeet(TestCase):
                      {p: row for p, row in clean.items() if p != (0, 63, 0)}):
             scoped = dry_calibrated_crossing(A, B, rows, allow_opening=True)
             self.assertIsNot(fit_standing(A, (0, 64, 1), rows, _calibrated_feet=scoped), TerrainFit.CLEAR)
+
+    def test_opening_departure_can_turn_after_first_proved_edge(self):
+        protocol = Protocol(2225)
+        ready = (.5, 65.62001037597656, .5)
+        target = (1, 64, 3)
+        plan = DryActionPlan.from_opening(ready, (0., 0.), XZGoal(target[::2]))
+        raw = protocol.encode(dry_reply(protocol, plan, material=(A, SNOW), solid_runtime=GRASS))
+        route, frames = plan.compile(protocol, raw)
+        self.assertEqual(route.cells[:2], (A, (0, 64, 1)))
+        self.assertEqual(route.cells[-1], target)
+        self.assertGreater(len(route.spans), 1)
+        self.assertNotIn(A, route.cells[1:])
+        self.assertEqual((frames[-1].effort, frames[-1].delta), (0., (0., 0., 0.)))
+        with self.assertRaises(NoDryRoute):
+            plan.compile(protocol, raw, dirty=frozenset((A,)))
+        roles = standing_box(A, target)
+        rows = rows_for(roles) | {A: (SNOW, None), (0, 63, -1): (GRASS, None)}
+        scope = dry_calibrated_crossing(A, target, rows, allow_opening=True)
+        self.assertEqual(scope, {A})
+        self.assertIs(fit_standing(A, (0, 64, 1), rows, _calibrated_feet=scope), TerrainFit.CLEAR)
+        for a, b in ((A, A), (A, (1, 64, 0)), (A, (0, 64, -1)), ((0, 64, 1), A)):
+            with self.subTest(sweep=(a, b)):
+                self.assertIsNot(fit_standing(a, b, rows, _calibrated_feet=scope), TerrainFit.CLEAR)
+        self.assertEqual(dry_calibrated_crossing(A, (1, 65, 3), rows, allow_opening=True), frozenset())
+        self.assertEqual(dry_calibrated_crossing(A, target, rows), frozenset())
 
     def test_airborne_roles_remain_unproved(self):
         lip, land = (0, 64, 0), (0, 65, 1)
