@@ -256,8 +256,9 @@ async def exchange(client: httpx.AsyncClient, access_token: str, public_key: str
     # The Bedrock service calls its Windows 10 and 11 category "Windows10".
     if system == "Windows" and platform.release() in ("10", "11"):
         device.update(platform="Windows10", type="Windows10")
-        if _has_windows_minecraft_store_package():
-            device["storePlatform"] = "uwp.store"
+        device["storePlatform"] = "uwp.store" if _has_windows_minecraft_store_package() else "Unknown"
+    elif system == "Linux":
+        device.update(platform="Linux", type="Linux", storePlatform="Unknown")
     session = await _post(client, "minecraft-session", f"{_MINECRAFT_AUTH}/api/v1.0/session/start", {
         "user": {
             "tokenType": "PlayFab", "token": ticket, "language": "en", "languageCode": "en-US", "regionCode": "US",

@@ -169,7 +169,7 @@ class XboxAccountDiagnosticTest(unittest.TestCase):
             ("xsts-bedrock", " This occurred during Xbox identity authorization."),
             ("xsts-playfab", " This occurred during Xbox identity authorization."),
             ("playfab-login", " This occurred during Minecraft game authentication."),
-            ("minecraft-session", " This occurred during Minecraft game authentication."),
+            ("minecraft-session", " This occurred during Minecraft game session startup."),
             ("minecraft-multiplayer-token", " This occurred during Minecraft game authentication."),
             ("bedrock-chain", " This occurred during Minecraft game authentication."),
             ("PRIVATE_STAGE_SENTINEL", ""),

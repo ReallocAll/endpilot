@@ -412,7 +412,9 @@ def _exchange_failure_detail(error: Exception) -> str:
         if type(stage) is str:
             if stage in ("xbox-user", "xsts-bedrock", "xsts-playfab"):
                 detail += " This occurred during Xbox identity authorization."
-            elif stage in ("playfab-login", "minecraft-session", "minecraft-multiplayer-token", "bedrock-chain"):
+            elif stage == "minecraft-session":
+                detail += " This occurred during Minecraft game session startup."
+            elif stage in ("playfab-login", "minecraft-multiplayer-token", "bedrock-chain"):
                 detail += " This occurred during Minecraft game authentication."
         return detail
     return {
@@ -500,7 +502,7 @@ def main(argv: list[str] | None = None) -> int:
         elif not xbox_command:
             message = "Connection failed. Check the server address, settings and transport dependencies."
         elif args.command == "join":
-            message = "Xbox sign-in or connection failed. Check the Xbox extra and server settings."
+            message = "Xbox sign-in or connection failed. Check the Xbox extra and server settings." + _exchange_failure_detail(error)
         elif args.command == "account" and args.account_command == "add":
             message = _account_add_failure_message(error)
         else:
