@@ -44,8 +44,11 @@ class ContactClusterTerrain(TestCase):
         self.assertEqual(dry_calibrated_crossing(ROOT,END,rows),frozenset())
         self.assertEqual(dry_calibrated_crossing(START,ROOT,rows),frozenset())
         self.assertEqual(dry_calibrated_crossing(END,START,rows),frozenset())
+        explicit = rows|{UPPER:(PAIR[UPPER][0],AIR)}
+        self.assertEqual(dry_calibrated_crossing(START,END,explicit),scope)
+        self.assertIs(fit_standing((2,67,3),ROOT,explicit,_calibrated_feet=scope),TerrainFit.CLEAR)
         for bad in (rows|{ROOT:(AIR,None)},rows|{UPPER:(AIR,None)},
-                    rows|{UPPER:(PAIR[ROOT][0],None)},rows|{UPPER:(PAIR[UPPER][0],AIR)},
+                    rows|{UPPER:(PAIR[ROOT][0],None)},rows|{UPPER:(PAIR[UPPER][0],STONE)},
                     rows|{(3,66,3):(STONE,None)},rows|{(4,66,3):(STONE,None)},
                     {p:r for p,r in rows.items() if p!=UPPER},
                     rows|{UPPER:(AIR,None),(3,68,4):PAIR[UPPER]},
@@ -133,13 +136,16 @@ class RepeatedContactClusterTerrain(TestCase):
             self.assertIs(fit_standing((x,67,3),(x+1,67,3),rows,_calibrated_feet=scope),TerrainFit.CLEAR)
         self.assertEqual(dry_calibrated_crossing(REPEAT_END,START,rows),frozenset())
         self.assertEqual(dry_calibrated_crossing(START,(9,68,3),rows),frozenset())
+        explicit = rows|{(6,68,3):(PAIR[UPPER][0],AIR)}
+        self.assertEqual(dry_calibrated_crossing(START,REPEAT_END,explicit),scope)
+        self.assertIs(fit_standing((5,67,3),(6,67,3),explicit,_calibrated_feet=scope),TerrainFit.CLEAR)
         for bad in (
                 rows|{(6,67,3):(AIR,None)}, rows|{(6,68,3):(AIR,None)},
                 rows|{(6,66,3):(STONE,None)}, rows|{(6,68,3):PAIR[ROOT]},
                 rows|{(6,68,3):(AIR,None),(6,68,4):PAIR[UPPER]},
                 rows|{(6,67,4):PAIR[ROOT],(6,68,4):PAIR[UPPER]},
                 rows|{(5,67,3):(558810419,None)}, rows|{(5,68,3):PAIR[UPPER]},
-                rows|{(6,68,3):(PAIR[UPPER][0],AIR)},
+                rows|{(6,68,3):(PAIR[UPPER][0],STONE)},
                 {p:r for p,r in rows.items() if p!=(6,68,3)},
                 {p:r for p,r in rows.items() if p!=(5,69,3)}):
             self.assertEqual(dry_calibrated_crossing(START,REPEAT_END,bad),frozenset())

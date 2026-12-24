@@ -61,7 +61,10 @@ class WildflowerFeet(TestCase):
         for contact in ((2, 65, 0), (2, 63, 0)):
             self.assertIs(fit_standing(a, b, clean | {contact: (FLOWER, None)},
                                       _calibrated_feet={contact}), TerrainFit.UNKNOWN)
-        for rows in (clean | {P: (FLOWER, WATER)}, clean | {P: (FLOWER, AIR)},
+        explicit = clean | {P: (FLOWER, AIR)}
+        self.assertEqual(dry_calibrated_crossing(A, B, explicit), scope)
+        self.assertIs(fit_standing(a, b, explicit, _calibrated_feet=scope), TerrainFit.CLEAR)
+        for rows in (clean | {P: (FLOWER, WATER)}, clean | {P: (FLOWER, STONE)},
                      {p: r for p, r in good.items() if p != P},
                      {p: r for p, r in good.items() if p != halo},
                      good | {(1, 64, 0): (FLOWER, None)}):

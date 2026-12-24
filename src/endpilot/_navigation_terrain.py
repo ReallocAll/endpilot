@@ -191,6 +191,7 @@ def _equivalent_stock_floor(runtime):
 
 
 def _dry_primary(row, states: _DryStates) -> int | None:
+    """Exact primary from absent or exact-air secondary; never rewrite the observed row."""
     if (type(row) is tuple and len(row)==2 and type(row[0]) is int
             and (row[1] is None or type(row[1]) is int and row[1]==states.air)):
         return row[0]
@@ -234,7 +235,7 @@ def _lower_exterior_water(pos, roles) -> bool:
 
 
 def dry_grass_feet_owners(rows: Rows) -> frozenset[Cell]:
-    """Scoped opt-in for one verified dry, no-secondary stock material."""
+    """Scoped opt-in for one verified stock material with absent or exact-air secondary."""
     try:
         states = _dry_states()
     except ValueError:
@@ -245,7 +246,8 @@ def dry_grass_feet_owners(rows: Rows) -> frozenset[Cell]:
     # Each native comparison proved one material, not mixed treatment.
     if len(set(contacts.values())) != 1:
         return frozenset()
-    candidates = frozenset(pos for pos in contacts if rows[pos][1] is None)
+    candidates = frozenset(pos for pos, runtime in contacts.items()
+                           if _dry_primary(rows[pos], states) == runtime)
     water = _stock_primary_water()
     if not water or any((primary := _dry_primary(row, states)) is None or primary in water
                         for row in rows.values()):
@@ -262,8 +264,8 @@ def _crossing_floor(pos: Cell, rule: _FeetCrossing, rows: Rows) -> bool:
         return True
     x, y, z = pos
     dx, dz = rule.direction
-    return all(type(row := rows.get((x+dx*i, y-1, z+dz*i))) is tuple
-               and len(row) == 2 and type(row[0]) is int and row[0] in rule.floor and row[1] is None
+    states = _dry_states()
+    return all(_dry_primary(rows.get((x+dx*i, y-1, z+dz*i)), states) in rule.floor
                for i in (-1, 0, 1))
 
 
@@ -271,7 +273,8 @@ def _crossing_members(root: Cell, rule: _FeetCrossing, rows: Rows) -> frozenset[
     parts = {root: rule.runtime}
     parts.update({tuple(a+b for a,b in zip(root, offset, strict=True)): runtime
                   for offset, runtime in rule.members})
-    if any(rows.get(pos) != (runtime, None) for pos, runtime in parts.items()):
+    states = _dry_states()
+    if any(_dry_primary(rows.get(pos), states) != runtime for pos, runtime in parts.items()):
         return frozenset()
     return frozenset(parts)
 
@@ -319,10 +322,12 @@ def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows, *,
     ex, ez = end[0]-start[0], end[2]-start[2]
     roots = set()
     combined = set()
-    for pos, secondary, observed_rule in contacts:
+    for pos, _, observed_rule in contacts:
         x,y,z = pos
+        # The exact contact and all its members already require a dry primary;
+        # an explicitly observed air layer does not add collision.
         cluster = _crossing_members(pos, observed_rule, rows)
-        if (secondary is not None or y != start[1] or not _crossing_floor(pos, observed_rule, rows)
+        if (y != start[1] or not _crossing_floor(pos, observed_rule, rows)
                 or not cluster or combined & cluster):
             return frozenset()
         if pos == start:
@@ -443,11 +448,10 @@ def fit_roles(roles: TerrainRoles, rows: Rows, *,
                 and pos in roles.body
                 and (pos in _standing_feet and primary in states.dry_grass_feet
                      or pos in _calibrated_feet and _crossing_rule(primary, states) is not None
-                     and (pos[0],pos[1]-1,pos[2]) in roles.support)
-                and rows[pos][1] is None):
+                     and (pos[0],pos[1]-1,pos[2]) in roles.support)):
             continue
         if (dry_body is None and _sand_backing is None and pos in _calibrated_cluster
-                and pos not in roles.support and rows[pos][1] is None):
+                and pos not in roles.support):
             continue
         if (_is_falling_block(state.name)
                 or state.unresolved_overhang and state.dry_collision_boxes is None

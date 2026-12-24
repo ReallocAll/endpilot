@@ -74,7 +74,10 @@ class ThinSnowFeet(TestCase):
             self.assertEqual(scope, {contact})
             self.assertIs(fit_standing(first, end, rows, _calibrated_feet=scope), TerrainFit.CLEAR)
             self.assertIs(fit_standing(contact, contact, rows, _calibrated_feet=scope), TerrainFit.UNKNOWN)
-            for refusal in (rows | {floor: (DIRT, AIR)}, rows | {floor: (DIRT, WATER)},
+            explicit = rows | {floor: (DIRT, AIR)}
+            self.assertEqual(dry_calibrated_crossing(A, B, explicit, allow_opening=True), scope)
+            self.assertIs(fit_standing(first, end, explicit, _calibrated_feet=scope), TerrainFit.CLEAR)
+            for refusal in (rows | {floor: (DIRT, STONE)}, rows | {floor: (DIRT, WATER)},
                             rows | {floor: (STONE, None)}, {p: r for p, r in rows.items() if p != before}):
                 self.assertEqual(dry_calibrated_crossing(A, B, refusal, allow_opening=True), frozenset())
 
@@ -96,10 +99,13 @@ class ThinSnowFeet(TestCase):
         for pos in ((0, 65, 2), (0, 63, 2)):
             self.assertIsNot(fit_standing(a, b, clean | {pos: (SNOW, None)},
                                          _calibrated_feet={pos}), TerrainFit.CLEAR)
+        explicit = clean | {P: (SNOW, AIR)}
+        self.assertEqual(dry_calibrated_crossing(A, B, explicit), scope)
+        self.assertIs(fit_standing(a, b, explicit, _calibrated_feet=scope), TerrainFit.CLEAR)
         for rows in (
                 clean | {P: (state("snow_layer", height=1, covered_bit=False), None)},
                 clean | {P: (state("snow_layer", height=0, covered_bit=True), None)},
-                clean | {P: (SNOW, WATER)}, clean | {P: (SNOW, AIR)},
+                clean | {P: (SNOW, WATER)}, clean | {P: (SNOW, STONE)},
                 good | {(0, 63, 2): (STONE, None)},
                 {p: r for p, r in good.items() if p != (0, 63, 1)},
                 good | {(0, 64, 1): (SNOW, None)},
@@ -139,8 +145,12 @@ class ThinSnowFeet(TestCase):
         self.assertIs(fit_standing(A, A, clean, _calibrated_feet=scope), TerrainFit.UNKNOWN)
         self.assertIs(fit_standing(A, (0, 64, 1), clean, _calibrated_feet=scope), TerrainFit.CLEAR)
         self.assertEqual(dry_calibrated_crossing(A, A, clean, allow_opening=True), frozenset())
+        explicit = clean | {A: (SNOW, AIR)}
+        self.assertEqual(dry_calibrated_crossing(A, B, explicit, allow_opening=True), scope)
+        self.assertIs(fit_standing(A, A, explicit, _calibrated_feet=scope), TerrainFit.UNKNOWN)
+        self.assertIs(fit_standing(A, (0, 64, 1), explicit, _calibrated_feet=scope), TerrainFit.CLEAR)
         for rows in (clean | {A: (SNOW, WATER)},
-                     clean | {A: (SNOW, AIR)},
+                     clean | {A: (SNOW, STONE)},
                      clean | {(0, 63, 0): (AIR, None)},
                      {p: row for p, row in clean.items() if p != (0, 63, 0)}):
             scoped = dry_calibrated_crossing(A, B, rows, allow_opening=True)

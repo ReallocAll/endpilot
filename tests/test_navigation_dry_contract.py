@@ -226,11 +226,15 @@ class DryNavigationContracts(IsolatedAsyncioTestCase):
         self.assertEqual(fit_roles(roles, good), TerrainFit.UNKNOWN)
         self.assertEqual(fit_standing(a, b, good, sand_registered=roles.owners,
                                       _grass_feet=scoped), TerrainFit.UNKNOWN)
+        explicit = dry | {feet: (short, air)}
+        self.assertEqual(dry_grass_feet_owners(explicit), scoped)
+        self.assertIs(fit_standing(a, b, explicit, _grass_feet=scoped), TerrainFit.CLEAR)
+        self.assertEqual(explicit[feet], (short, air))
         for rows in (
             dry | {(0, 65, 1): (short, None)},
             dry | {(0, 63, 1): (short, None)},
-            dry | {feet: (short, air)},
             dry | {feet: (short, water)},
+            dry | {feet: (short, floor)},
             good | {(-1, 63, 1): (water, None)},
             {p: row for p, row in good.items() if p != (-1, 63, 1)},
             good | {(0, 64, 2): (935230755 if short == 1208577191 else 1208577191, None)},
