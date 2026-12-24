@@ -88,7 +88,7 @@ from .movement import (
     PredictionStep, _Control, _NavigationEditResources,
 )
 from .navigation import (
-    BlockPlacementGoal, NavigationEdit, NavigationEvent, NavigationGoal, NavigationPlan, NavigationResult, NavigationRules, NavigationStart,
+    BlockPlacementGoal, NavigationEdit, NavigationEvent, NavigationGoal, NavigationObservation, NavigationPlan, NavigationResult, NavigationRules, NavigationStart,
     _DEFAULT_SUPPORT_BLOCKS, _block_placement_probe, _tower_top_probe,
 )
 from .passages import _PassageClickUnavailable, _PassageObservation, _read_passage
@@ -1600,6 +1600,12 @@ class Bot:
         """
         session = self._owned_dry_session
         return None if session is None else session.navigation_start()
+
+    @property
+    def navigation_observation(self) -> NavigationObservation | None:
+        """Read the current unconsumed final-input report without resuming input."""
+        session = self._owned_dry_session
+        return None if session is None else session.navigation_observation()
 
     @property
     def position_observation(self) -> PositionObservation | None:

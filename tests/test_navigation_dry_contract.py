@@ -919,7 +919,12 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         wire.emit(pose)
         await got_pose
         expected_position = pose.pos.x, pose.pos.y, pose.pos.z
+        report = bot.navigation_observation
+        self.assertEqual(report.position, expected_position)
+        self.assertEqual(report.client_tick, final.client_tick)
+        self.assertEqual(bot.navigation_observation, report)
         self.assertEqual(bot.position, expected_position)
+        self.assertIsNone(bot.navigation_observation)
         self.assertEqual(await bot.wait_for_position_sync(), expected_position)
 
         placement = asyncio.create_task(bot.place_block(
@@ -970,10 +975,131 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         self.assertEqual(len(wire.sent), sent)
         self.assertIsNone(bot.position)
 
+    async def test_navigation_observation_is_latest_read_only_original_final_report(self):
+        from dataclasses import FrozenInstanceError
+        from unittest.mock import patch
+        from endpilot import Bot, NavigationObservation
+
+        self.assertIsNone(Bot("Unjoined", protocol=2225).navigation_observation)
+        bot,wire,_,response,goal=await self.make_bot(public_experimental=True)
+        b=bot.protocol.binding
+        driver=bot._owned_dry_session
+        movement=bot._movement
+        self.assertIsNone(bot.navigation_observation)
+        clock=_VirtualInputClock()
+        async def send(packet):
+            if type(packet) is b.SubChunkRequestPacket:
+                wire.emit(response)
+            elif type(packet) is b.PlayerAuthInputPacket:
+                self.assertIsNone(bot.navigation_observation)
+        wire.on_send=send
+        with (patch.object(bot._session,"clock",clock),
+              patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+              patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+            result=await bot.navigate(goal,ticks=160,timeout=20)
+        self.assertEqual((result.status,result.reason,result.frames,result.stand_position),
+                         ("unknown","effect_unobserved",24,None))
+        self.assertIsNone(bot.navigation_observation)
+        self.assertIsNone(bot.navigation_start)
+        def snapshot():
+            return (driver._resume_cut,driver._resume_pose,driver._prediction,driver._ordinary,
+                    movement.position_observation,movement.input_position,movement._input_origin_revision,
+                    movement._rotation,movement._tick,len(wire.sent_raw))
+        before_dispatch=[]
+        bot.packets.subscribe_raw(lambda raw:before_dispatch.append(bot.navigation_observation)
+                                  if raw.packet_id==b.MovePlayerPacket.ID else None)
+        previous=None
+        for x,z in ((3.5,6.5),(4.5,8.5)):
+            pose=b.MovePlayerPacket(player_id=17,pos=b.Vec3(x=x,y=85.62,z=z),
+                                    rot=b.Vec2(x=0.,y=90.),on_ground=True,tick=24)
+            pending=asyncio.create_task(bot.packets.wait_for_packet(b.MovePlayerPacket.ID,timeout=1))
+            await asyncio.sleep(0)
+            wire.emit(pose)
+            await pending
+            await asyncio.sleep(0)
+            # A report can be received while another part of the same batch
+            # remains pending; no control or public pose proof during dispatch.
+            self.assertIsNone(before_dispatch[-1])
+            actual=movement.position_observation
+            before=snapshot()
+            with (patch.object(driver,"allows_ordinary_input",side_effect=AssertionError("consumed")),
+                  patch.object(driver,"_current",side_effect=AssertionError("retired action"))):
+                report=bot.navigation_observation
+                self.assertEqual(report,bot.navigation_observation)
+            self.assertEqual(snapshot(),before)
+            self.assertIs(type(report),NavigationObservation)
+            self.assertEqual((report.position,report.sequence,report.client_tick,report.source,report.on_ground),
+                             (actual.position,actual.sequence,24,"MovePlayer",True))
+            self.assertEqual(report.position,(pose.pos.x,pose.pos.y,pose.pos.z))
+            with self.assertRaises(FrozenInstanceError):
+                report.client_tick=25
+            if previous is not None:
+                self.assertGreater(report.sequence,previous.sequence)
+                self.assertNotEqual(report.position,previous.position)
+            previous=report
+            self.assertEqual((result.status,result.reason,result.frames,result.stand_position),
+                             ("unknown","effect_unobserved",24,None))
+            self.assertFalse(driver._ordinary)
+            with patch.object(movement,"_input_position",(0.,0.,0.)):
+                self.assertIsNone(bot.navigation_observation)
+            with patch.object(driver.controls,"current",return_value=False):
+                self.assertIsNone(bot.navigation_observation)
+            self.assertEqual(snapshot(),before)
+            if x == 3.5:
+                # Copy/replay can update the ordinary observation but cannot
+                # replace the original reader's pinned certificate.
+                pinned=driver._resume_pose
+                bot.packets._notify(bot.packets._subscribers,bot.protocol.encode(pose))
+                self.assertIs(driver._resume_pose,pinned)
+                self.assertIsNot(movement.position_observation,pinned[0])
+                self.assertIsNone(bot.navigation_observation)
+                self.assertIs(driver._resume_pose,pinned)
+        # The existing ordinary getter can consume the still-current proof;
+        # the new getter never does so itself.
+        self.assertEqual(bot.position,previous.position)
+        self.assertTrue(driver._ordinary)
+        self.assertIsNone(bot.navigation_observation)
+        self.assertEqual((await bot.navigate(goal)).reason,"owned_navigation_retired")
+        await bot.close()
+        self.assertIsNone(bot.navigation_observation)
+
+    async def test_navigation_observation_withholds_pose_during_pending_terrain(self):
+        from unittest.mock import patch
+        bot,wire,_,response,goal=await self.make_bot(public_experimental=True)
+        b=bot.protocol.binding
+        d=bot._owned_dry_session
+        clock=_VirtualInputClock()
+        async def send(packet):
+            if type(packet) is b.SubChunkRequestPacket:
+                wire.emit(response)
+        wire.on_send=send
+        with (patch.object(bot._session,"clock",clock),
+              patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+              patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+            result=await bot.navigate(goal,ticks=160,timeout=20)
+        self.assertEqual((result.reason,result.frames),("effect_unobserved",24))
+        pose=b.MovePlayerPacket(player_id=17,pos=b.Vec3(x=3.5,y=85.62,z=6.5),
+                                on_ground=True,tick=result.frames)
+        intermediate=[]
+        def observe(raw):
+            if raw.packet_id==b.MovePlayerPacket.ID:
+                intermediate.append((d._resume_pose is not None,bot.navigation_observation))
+        bot.packets.subscribe_raw(observe)
+        applied=asyncio.create_task(bot.packets.wait_for_packet(b.UpdateBlockPacket.ID,timeout=1))
+        await asyncio.sleep(0)
+        wire.emit(pose,b.UpdateBlockPacket(pos=b.BlockPos(x=3,y=83,z=6),runtime_id=_AIR))
+        await applied
+        await asyncio.sleep(0)
+        self.assertEqual(intermediate,[(True,None)])
+        self.assertIsNone(bot.navigation_observation)
+        self.assertIsNone(d._resume_pose)
+        self.assertIsNone(bot.position)
+        await bot.close()
+
     async def test_owned_post_cut_wrong_tick_correction_or_new_life_does_not_resume(self):
         from unittest.mock import patch
 
-        for fault in ("old_tick", "future_tick", "correction", "respawn", "unlanded", "wrong_reader",
+        for fault in ("old_tick", "future_tick", "correction", "respawn", "unlanded", "riding", "wrong_reader",
                       "floor_changed", "late_terrain", "dimension"):
             with self.subTest(fault=fault):
                 bot, wire, plan, response, goal = await self.make_bot()
@@ -990,6 +1116,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                       patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
                     result = await bot.navigate(goal, timeout=4)
                 self.assertEqual((result.reason, result.frames), ("effect_unobserved", 24))
+                self.assertIsNone(bot.navigation_observation)
                 # Replaying a typed report outside original dispatch cannot rebase.
                 pose = b.MovePlayerPacket(player_id=17, pos=b.Vec3(x=3.5, y=85.62, z=6.5),
                                           on_ground=True, tick=result.frames)
@@ -1004,6 +1131,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                         "respawn": b.RespawnPacket(runtime_id=17, state=b.PlayerRespawnState.READY_TO_SPAWN,
                                                    pos=pose.pos),
                         "unlanded": b.MovePlayerPacket(player_id=17, pos=pose.pos, on_ground=False, tick=24),
+                        "riding": b.MovePlayerPacket(player_id=17, pos=pose.pos, on_ground=True, tick=24, riding_id=44),
                         "floor_changed": b.UpdateBlockPacket(pos=b.BlockPos(x=3, y=83, z=6), runtime_id=_AIR),
                         "late_terrain": response,
                         "dimension": b.ChangeDimensionPacket(dimension_id=1, pos=pose.pos),
@@ -1020,6 +1148,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                     if fault == "dimension":
                         self.assertTrue(any(type(q) is b.PlayerActionPacket
                                             and q.action == b.PlayerActionType.CHANGE_DIMENSION_ACK for q in wire.sent))
+                self.assertIsNone(bot.navigation_observation)
                 with self.assertRaises(PermissionError):
                     await bot.packets.send(b.InventoryTransactionPacket(),
                                            _before_send=lambda: self.fail("fault admitted a position write"))

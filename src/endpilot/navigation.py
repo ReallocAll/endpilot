@@ -641,6 +641,21 @@ class NavigationStart:
 
 
 @dataclass(frozen=True, slots=True)
+class NavigationObservation:
+    """A current, unconsumed grounded report for the final owned input.
+
+    Position is the original server MovePlayer coordinate, not a computed
+    feet position. This report does not establish arrival or physical rest.
+    """
+
+    position: Point
+    sequence: int
+    client_tick: int
+    source: Literal["MovePlayer"] = field(default="MovePlayer", init=False)
+    on_ground: Literal[True] = field(default=True, init=False)
+
+
+@dataclass(frozen=True, slots=True)
 class NavigationResult:
     """An execution outcome, submitted moving frames and final block faces.
 

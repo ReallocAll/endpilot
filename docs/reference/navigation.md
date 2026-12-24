@@ -292,6 +292,18 @@ arrival. Do not use it in place of `position_observation` or as proof that
 another movement or interaction can execute. It becomes unavailable once
 the owned navigation is used or its original session is invalidated.
 
+After an experimental navigation returns, `bot.navigation_observation`
+may expose a `NavigationObservation` for an original, grounded server
+`MovePlayer` report matching its final definite input tick. It contains
+the raw server `position` (not computed feet), session-local `sequence`,
+`client_tick`, `source="MovePlayer"`, and `on_ground=True`. It returns
+`None` when no such current report is available or its proof has been
+invalidated or consumed by ordinary input. Reading it does not wait,
+send input, resume ordinary control, or consume the report. Use this
+property to inspect the report without the ordinary-control handoff.
+It is not a history, an arrival or rest guarantee, or a new navigation opening;
+the original `NavigationResult` remains unchanged.
+
 ## Read the result
 
 | Status | Where it appears | Meaning |

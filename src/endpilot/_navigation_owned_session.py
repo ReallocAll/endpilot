@@ -29,7 +29,7 @@ from ._navigation_terrain import (
 from .block_data import _vanilla_state_properties, vanilla_block_state
 from .blocks import BlockState, Blocks
 from .client_clock import TICK_PERIOD_NS, _skip_expired_input_slots
-from .navigation import FootGoal, NearXZGoal, NavigationResult, NavigationStart, NavigationTerrainUpdate, XZGoal
+from .navigation import FootGoal, NearXZGoal, NavigationObservation, NavigationResult, NavigationStart, NavigationTerrainUpdate, XZGoal
 from .placement import _PlacementInputStopped, observe_placement
 from .protocol import RawPacket
 
@@ -341,6 +341,23 @@ class OwnedDrySession:
         except ValueError:
             return None
         return NavigationStart(cell)
+
+    def navigation_observation(self) -> NavigationObservation | None:
+        # Read the original, unconsumed resume proof without acquiring input
+        # authority or changing its facing, position, or lifetime.
+        if (not self._retired or self._reason != "effect_unobserved" or self._ordinary
+                or self._resume_cut is None or self._resume_pose is None or self._placement is not None
+                or not self._same_original_life() or not self.packets._navigation_boundary_clear()
+                or not self.controls.current() or self.publication.invalid
+                or any(not self.publication.allows(query) for query, _ in self._reads)):
+            return None
+        tick, _ = self._resume_cut
+        observation, _ = self._resume_pose
+        if (tick != self.movement._tick - 1 or observation.source != "MovePlayer"
+                or self.movement.position_observation is not observation
+                or self.movement.input_position != observation.position):
+            return None
+        return NavigationObservation(observation.position, observation.sequence, tick)
 
     def allows_ordinary_input(self):
         if self._ordinary:
