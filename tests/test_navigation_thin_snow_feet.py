@@ -19,6 +19,7 @@ def state(name, **properties):
 SNOW = state("snow_layer", height=0, covered_bit=False)
 AIR = state("air")
 GRASS = state("grass_block")
+DIRT = state("dirt")
 STONE = state("stone")
 WATER = state("water", liquid_depth=0)
 A, B, P = (0, 64, 0), (0, 64, 3), (0, 64, 2)
@@ -46,6 +47,36 @@ class ThinSnowFeet(TestCase):
         with self.assertRaises(NoDryRoute):
             plan.compile(protocol, protocol.encode(dry_reply(protocol, plan, material=(P, SNOW),
                                                              solid_runtime=STONE)))
+
+    def test_dirt_crossing_and_opening_match_grass_contract(self):
+        protocol = Protocol(2225)
+        ready = (.5, 65.62001037597656, .5)
+        plan = DryActionPlan.from_opening(ready, (0., 0.), XZGoal((0, 3)))
+        self.assertEqual(DIRT, 2186211206)
+        for contact in (P, A):
+            with self.subTest(contact=contact):
+                grass = plan.compile(protocol, protocol.encode(dry_reply(
+                    protocol, plan, material=(contact, SNOW), solid_runtime=GRASS)))
+                raw = protocol.encode(dry_reply(protocol, plan, material=(contact, SNOW), solid_runtime=DIRT))
+                self.assertEqual(plan.compile(protocol, raw), grass)
+                with self.assertRaises(NoDryRoute):
+                    plan.compile(protocol, raw, dirty=frozenset((contact,)))
+        # Mixed grass/dirt is an inference from identical local support and
+        # ordinary friction, not a distinct native calibration.
+        clean = rows_for(standing_box(A, B))
+        for contact, first, before, after in ((P, (0, 64, 1), (0, 63, 1), (0, 63, 3)),
+                                              (A, A, (0, 63, -1), (0, 63, 1))):
+            end = P if contact == P else (0, 64, 1)
+            floor = (contact[0], contact[1] - 1, contact[2])
+            rows = clean | {contact: (SNOW, None), floor: (DIRT, None),
+                            before: (GRASS, None), after: (DIRT, None)}
+            scope = dry_calibrated_crossing(A, B, rows, allow_opening=True)
+            self.assertEqual(scope, {contact})
+            self.assertIs(fit_standing(first, end, rows, _calibrated_feet=scope), TerrainFit.CLEAR)
+            self.assertIs(fit_standing(contact, contact, rows, _calibrated_feet=scope), TerrainFit.UNKNOWN)
+            for refusal in (rows | {floor: (DIRT, AIR)}, rows | {floor: (DIRT, WATER)},
+                            rows | {floor: (STONE, None)}, {p: r for p, r in rows.items() if p != before}):
+                self.assertEqual(dry_calibrated_crossing(A, B, refusal, allow_opening=True), frozenset())
 
     def test_only_exact_dry_feet_with_known_grass_are_clear(self):
         roles = standing_box(A, B)

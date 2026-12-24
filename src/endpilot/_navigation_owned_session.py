@@ -19,7 +19,9 @@ from ._navigation_opening import OpeningCapture
 from ._navigation_plan import DryRoute, DryWorkBudget, NoDryRoute
 from ._navigation_predicted_place import LevelPlacementOrigin, level_placement_origin, plain_placement_state
 from ._navigation_sections import SectionQuery
-from ._navigation_terrain import Cell, _dry_primary, _dry_states, _full_dry_floor, standing_box
+from ._navigation_terrain import (
+    Cell, _DIRT_FLOOR, _GRASS_FLOOR, _dry_primary, _dry_states, _equivalent_stock_floor, standing_box,
+)
 from .block_data import _vanilla_state_properties, vanilla_block_state
 from .blocks import BlockState, Blocks
 from .client_clock import TICK_PERIOD_NS, _skip_expired_input_slots
@@ -39,8 +41,6 @@ _PLACEMENT_RECEIPT_SECONDS = 1.
 # The only admitted transition is stock grass{} -> dirt{} during level travel.
 # The same full supporting/collision block and ordinary friction matter here;
 # mining, placement and any other block behavior are not equivalent.
-_GRASS_FLOOR = 3727763636
-_DIRT_FLOOR = 2186211206
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,17 +50,6 @@ class _LevelDependency:
     primary: int
     epoch: int
     role: str
-
-
-def _equivalent_stock_floor(runtime):
-    name = {_GRASS_FLOOR: "minecraft:grass_block", _DIRT_FLOOR: "minecraft:dirt"}.get(runtime)
-    if name is None:
-        return False
-    state = vanilla_block_state(runtime, hashed=True)
-    return (state is not None and state.name == name and not state.unresolved_overhang
-            and state.dry_collision_boxes in (None, state.collision_boxes)
-            and _full_dry_floor(state, state.collision_boxes)
-            and not _vanilla_state_properties(name, runtime, hashed=True))
 
 
 def _xyz(position):

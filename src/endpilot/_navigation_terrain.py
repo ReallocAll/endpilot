@@ -6,7 +6,7 @@ from functools import cache
 from itertools import product
 from typing import Mapping
 
-from .block_data import _lookup_state_ids, vanilla_block_state
+from .block_data import _lookup_state_ids, _vanilla_state_properties, vanilla_block_state
 from .blocks import _is_falling_block
 
 type Cell = tuple[int, int, int]
@@ -14,6 +14,8 @@ type Layer = tuple[int, int | None]  # None is a read section with no secondary 
 type Rows = Mapping[Cell, Layer]
 
 _UNIT = ((0., 0., 0., 1., 1., 1.),)
+_GRASS_FLOOR = 3727763636
+_DIRT_FLOOR = 2186211206
 
 
 class TerrainFit(Enum):
@@ -72,7 +74,7 @@ def section_group(owners: frozenset[Cell]) -> tuple[Cell, ...] | None:
 class _FeetCrossing:
     runtime: int
     direction: tuple[int, int]
-    floor: int | None = None
+    floor: frozenset[int] | None = None
     opening: bool = False
 
 
@@ -121,25 +123,36 @@ def _dry_states() -> _DryStates:
         state = vanilla_block_state(flower[1], hashed=True)
         if state is not None and not state.is_air and state.name == flower_name:
             crossings.append(_FeetCrossing(flower[1], (1, 0)))
-    # Native p2225 matched ordinary AIR/snow walk: one dry height0,
-    # uncovered snow cell crossed +Z on exact grass, without a height change.
-    # A second matched native control restored this exact grounded start
-    # in a fresh session and departed +Z with the same ordinary motion.
+    # Matched native p2225 +Z walks on exact grass and dirt verify one
+    # uncovered height0 snow cell both during crossing and at departure.
+    # The two floors share the existing local dry support/friction proof.
     snow_name = "minecraft:snow_layer"
     snow = _lookup_state_ids(snow_name, {"height": 0, "covered_bit": False})
-    grass = _lookup_state_ids("minecraft:grass_block", {})
-    if snow == (1179, 3699616834) and grass == (16313, 3727763636):
+    floors = frozenset(runtime for name, index, runtime in (
+        ("minecraft:grass_block", 16313, _GRASS_FLOOR),
+        ("minecraft:dirt", 14825, _DIRT_FLOOR),
+    ) if _lookup_state_ids(name, {}) == (index, runtime) and _equivalent_stock_floor(runtime))
+    if snow == (1179, 3699616834) and floors:
         state = vanilla_block_state(snow[1], hashed=True)
-        floor = vanilla_block_state(grass[1], hashed=True)
         if (state is not None and not state.is_air and state.name == snow_name
-                and state.collision_boxes == () and floor is not None
-                and _full_dry_floor(floor, floor.collision_boxes)):
-            crossings.append(_FeetCrossing(snow[1], (0, 1), grass[1], opening=True))
+                and state.collision_boxes == ()):
+            crossings.append(_FeetCrossing(snow[1], (0, 1), floors, opening=True))
     return _DryStates(air, frozenset((air, short_grass)), frozenset(feet), tuple(crossings))
 
 
 def _full_dry_floor(state, boxes) -> bool:
     return state.unit_cube and boxes == _UNIT and not state.unsafe_support and state.friction == .6
+
+
+def _equivalent_stock_floor(runtime):
+    name = {_GRASS_FLOOR: "minecraft:grass_block", _DIRT_FLOOR: "minecraft:dirt"}.get(runtime)
+    if name is None:
+        return False
+    state = vanilla_block_state(runtime, hashed=True)
+    return (state is not None and state.name == name and not state.unresolved_overhang
+            and state.dry_collision_boxes in (None, state.collision_boxes)
+            and _full_dry_floor(state, state.collision_boxes)
+            and not _vanilla_state_properties(name, runtime, hashed=True))
 
 
 def _dry_primary(row, states: _DryStates) -> int | None:
@@ -214,7 +227,8 @@ def _crossing_floor(pos: Cell, rule: _FeetCrossing, rows: Rows) -> bool:
         return True
     x, y, z = pos
     dx, dz = rule.direction
-    return all(rows.get((x+dx*i, y-1, z+dz*i)) == (rule.floor, None)
+    return all(type(row := rows.get((x+dx*i, y-1, z+dz*i))) is tuple
+               and len(row) == 2 and type(row[0]) is int and row[0] in rule.floor and row[1] is None
                for i in (-1, 0, 1))
 
 
