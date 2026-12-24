@@ -373,6 +373,26 @@ async def _run_xbox(args) -> None:
         raise _CommandError("Xbox authorization is temporarily unavailable. Check your network and try again.") from None
 
 
+def _account_add_failure_message(error: Exception) -> str:
+    from . import xbox
+
+    if isinstance(error, (xbox.XboxAccountIdentityUnverified, xbox.XboxMicrosoftAccountMismatch,
+                          xbox.XboxProfileMismatch)):
+        return "Xbox account identity verification failed."
+    try:
+        stage = getattr(error, "_endpilot_account_failure_stage", None)
+    except Exception:
+        stage = None
+    if type(stage) is xbox._AccountFailureStage:
+        return {
+            xbox._AccountFailureStage.DEPENDENCIES: "Xbox authorization dependencies could not be initialized.",
+            xbox._AccountFailureStage.DEVICE: "Xbox account command failed during Microsoft device authorization.",
+            xbox._AccountFailureStage.PROFILE: "Xbox account command failed while obtaining or verifying Xbox credentials.",
+            xbox._AccountFailureStage.CACHE: "Xbox account command failed while preparing or saving the local account cache.",
+        }[stage]
+    return "Xbox account command failed. Check the Xbox extra and local account cache."
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
@@ -423,6 +443,8 @@ def main(argv: list[str] | None = None) -> int:
             message = "Connection failed. Check the server address, settings and transport dependencies."
         elif args.command == "join":
             message = "Xbox sign-in or connection failed. Check the Xbox extra and server settings."
+        elif args.command == "account" and args.account_command == "add":
+            message = _account_add_failure_message(error)
         else:
             message = "Xbox account command failed. Check the Xbox extra and local account cache."
         _print_status(message, file=sys.stderr)

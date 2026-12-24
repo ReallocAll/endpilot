@@ -6,6 +6,7 @@ import base64
 from collections.abc import Callable
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from enum import Enum
 import json
 import logging
 from pathlib import Path
@@ -63,6 +64,27 @@ class XboxMicrosoftAccountMismatch(RuntimeError):
 
 class XboxProfileMismatch(ValueError):
     """The verified Xbox profile does not match the selected XUID."""
+
+
+class _AccountFailureStage(Enum):
+    DEPENDENCIES = "dependencies"
+    DEVICE = "device"
+    PROFILE = "profile"
+    CACHE = "cache"
+
+
+@contextmanager
+def _account_failure_stage(stage: _AccountFailureStage):
+    """Mark an orchestration failure without replacing the exception."""
+    try:
+        yield
+    except Exception as error:
+        try:
+            if type(getattr(error, "_endpilot_account_failure_stage", None)) is not _AccountFailureStage:
+                error._endpilot_account_failure_stage = stage
+        except Exception:
+            pass
+        raise
 
 
 def _application_id(client_id: str) -> str:
@@ -539,13 +561,16 @@ async def _verified_account_credentials(dependencies, client_id, path, public_ke
                 _cache_operation(_cache.upsert_account, path, record)
             return credentials, profile, False
 
-    token, state = await _device_access_token(
-        msal, httpx, client_id, on_device_code, remember=True, expected_account_id=expected_account_id,
-    )
-    credentials, profile = await _exchange_credentials(httpx, exchange, verify.verify_account, token, public_key)
+    with _account_failure_stage(_AccountFailureStage.DEVICE):
+        token, state = await _device_access_token(
+            msal, httpx, client_id, on_device_code, remember=True, expected_account_id=expected_account_id,
+        )
+    with _account_failure_stage(_AccountFailureStage.PROFILE):
+        credentials, profile = await _exchange_credentials(httpx, exchange, verify.verify_account, token, public_key)
     if state is not None:
-        record = _cache.AccountRecord(*state, *profile)
-        _cache_operation(_cache.upsert_account, path, record)
+        with _account_failure_stage(_AccountFailureStage.CACHE):
+            record = _cache.AccountRecord(*state, *profile)
+            _cache_operation(_cache.upsert_account, path, record)
     return credentials, profile, state is None
 
 
@@ -609,7 +634,8 @@ class XboxCredentialProvider:
     ) -> tuple[BedrockCredentials, tuple[str, str], bool]:
         """Acquire a verified Xbox profile and credentials, saving renewable authorization."""
         _read_public_key(public_key, "session public key")
-        dependencies = _authorization_dependencies()
+        with _account_failure_stage(_AccountFailureStage.DEPENDENCIES):
+            dependencies = _authorization_dependencies()
         from . import _cache
 
         if xuid is not None and (add or not _cache._valid_xuid(xuid)):
