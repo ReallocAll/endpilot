@@ -9,7 +9,9 @@ from dataclasses import dataclass, replace
 from itertools import islice, pairwise
 from math import floor, isfinite
 
-from ._navigation_corridor import LevelCorridorRoute, compile_corridor, corridor_owners
+from ._navigation_corridor import (
+    LevelCorridorRoute, OpenPassageRiseRoute, compile_corridor, compile_open_passage_rise, corridor_owners,
+)
 from ._navigation_frontier import LocalFinish, finish_near_frontier, _route_owners
 from ._navigation_motion import (DryFrame, NoDryMotion, XYZ, _MAX_PROGRAM_FRAMES, _OPENING_NEUTRALS,
                                  compile_dry_motion, compile_dry_resume, opening_reverse)
@@ -437,8 +439,8 @@ class DryActionPlan:
                                                (self.target[0], h, self.target[2])).owners
                                   for h in range(min(y, height), max(y, height) + 1)))
 
-    def single_dependencies(self, route: DryRoute | LevelCorridorRoute) -> frozenset[Cell]:
-        if type(route) is LevelCorridorRoute:
+    def single_dependencies(self, route: DryRoute | LevelCorridorRoute | OpenPassageRiseRoute) -> frozenset[Cell]:
+        if type(route) in (LevelCorridorRoute, OpenPassageRiseRoute):
             return route.dependencies
         if self.query.opening_fringe:
             needed = _route_owners(route)
@@ -728,14 +730,15 @@ class DryActionPlan:
                 refusal = refusal or error
         raise refusal or NoDryRoute("composed_level_unproved")
 
-    def compile_open_corridor(self, protocol, reply, *, max_frames, dirty, work_budget):
+    def compile_open_corridor(self, protocol, reply, *, max_frames, dirty, work_budget, rise=False):
         """A fallback candidate only from the original, pre-registered cut."""
         query=self.corridor_query
         if query is None or query.keys!=self.query.keys or self.stages or dirty:
             raise NoDryRoute("level_corridor_unproved")
         rows=query.decode_explicit_dry(protocol,reply)
-        return compile_corridor(self.start,self.target,self.ready,self.look,rows,
-                                max_frames=max_frames,work_budget=work_budget)
+        compile_passage = compile_open_passage_rise if rise else compile_corridor
+        return compile_passage(self.start,self.target,self.ready,self.look,rows,
+                               max_frames=max_frames,work_budget=work_budget)
 
     def _adjacent_lower(self, rows: Rows, *, max_frames: int, charge=None) -> BackingRead | None:
         # First unit descent only. Never add a band for an already proved

@@ -11,6 +11,7 @@ from time import perf_counter_ns
 
 from bedrock_protocol import DecodeError
 
+from ._navigation_corridor import OpenPassageRiseRoute
 from ._navigation_dry_action import DryActionPlan, NeedLowerHeight, NeedSupplementalRead, dry_opening_cell
 from ._navigation_frontier import (
     _goal_progress, _route_owners, _route_phases, _with_plan_failure, finish_frontier, finish_near_frontier,
@@ -1070,6 +1071,13 @@ class OwnedDrySession:
     def _remember_nonlevel_floor(self, stage, route, reply):
         # The ordinary height planner proves every phase without the
         # material-specific level crossings or sand support fallbacks.
+        phases = tuple(_route_phases(route))
+        body = frozenset().union(*(phase.body for phase in phases))
+        support = frozenset().union(*(phase.support for phase in phases))
+        owners = frozenset().union(*(phase.owners for phase in phases))
+        self._remember_single_floor(stage, reply, owners, body, support)
+
+    def _remember_single_floor(self, stage, reply, owners, body, support, *, base_only=False):
         if (self._query is not stage.query or self._reply is not reply
                 or self._reply_epoch is None or not self._current()
                 or not self.packets._navigation_boundary_clear()):
@@ -1079,12 +1087,8 @@ class OwnedDrySession:
         except (TypeError, ValueError):
             # A valid plan may not have needed every optional row.
             return
-        phases = tuple(_route_phases(route))
-        body = frozenset().union(*(phase.body for phase in phases))
-        support = frozenset().union(*(phase.support for phase in phases))
-        owners = frozenset().union(*(phase.owners for phase in phases))
-        eligible = ((owners | stage.required_owners) & stage.query.owners
-                    & self._registered_owners & self._watched_owners)
+        eligible = (stage.required_owners - owners if base_only else owners | stage.required_owners)
+        eligible &= stage.query.owners & self._registered_owners & self._watched_owners
         for pos in eligible - body - self._dirty_fringe:
             row = rows.get(pos)
             if row is None or row[1] is not None or not _equivalent_stock_floor(row[0]):
@@ -1663,18 +1667,29 @@ class OwnedDrySession:
                                     raise ordinary_refused from None
                             if route is None:
                                 attempts = getattr(ordinary_refused, "composed_level_attempts", 0)
-                                if not attempts:
-                                    raise ordinary_refused from None
-                                try:
-                                    route, frames = self._plan.compile_composed_level(
-                                        self.protocol, reply, max_frames=remaining, dirty=legacy_dirty,
-                                        work_budget=work_budget, max_attempts=attempts)
-                                    available_ns=int((self._deadline-asyncio.get_running_loop().time())*1_000_000_000)
-                                    if len(frames)*TICK_PERIOD_NS>available_ns:
-                                        raise NoDryMotion("composed_level_time_budget")
-                                except ValueError:
-                                    # Keep the ordinary refusal when no complete registered
-                                    # fallback can execute within the original budget.
+                                if attempts:
+                                    try:
+                                        route, frames = self._plan.compile_composed_level(
+                                            self.protocol, reply, max_frames=remaining, dirty=legacy_dirty,
+                                            work_budget=work_budget, max_attempts=attempts)
+                                    except NoDryRoute as composed_refused:
+                                        if str(composed_refused) == "planning_budget":
+                                            raise ordinary_refused from None
+                                    except ValueError:
+                                        raise ordinary_refused from None
+                                if route is None:
+                                    if (self._plan.corridor_query is None or not work_budget.remaining
+                                            or str(ordinary_refused) not in
+                                            ("geometry_unproven", "goal_stance_blocked_in_window")):
+                                        raise ordinary_refused from None
+                                    try:
+                                        route, frames = self._plan.compile_open_corridor(
+                                            self.protocol, reply, max_frames=remaining, dirty=frozenset(self._dirty_fringe),
+                                            work_budget=work_budget, rise=True)
+                                    except ValueError:
+                                        raise ordinary_refused from None
+                                available_ns = int((self._deadline - asyncio.get_running_loop().time()) * 1_000_000_000)
+                                if len(frames) * TICK_PERIOD_NS > available_ns:
                                     raise ordinary_refused from None
                         needed = self._plan.single_dependencies(route)
                         if needed:
@@ -1684,6 +1699,11 @@ class OwnedDrySession:
                             self._watched_owners.update(needed)
                         if ordinary_nonlevel:
                             self._remember_nonlevel_floor(stage, route, reply)
+                        elif type(route) is OpenPassageRiseRoute:
+                            # The composed route has shape-specific roles. Only
+                            # redundant base owners may use the common floor proof.
+                            self._remember_single_floor(stage, reply, needed, frozenset(),
+                                                        frozenset(), base_only=True)
                     if last_tick is None:
                         last_tick = self.session.clock.get_tick()
                     last_tick, earliest_ns = await self._submit_frames(frames, last_tick, earliest_ns)

@@ -259,11 +259,27 @@ def _waypoint_frames(legs, lanes, headings, origin, feet, soft):
                 raise NoDryMotion("waypoint_turn_stalled")
 
 
+    return state
+
+
+@dataclass(frozen=True, slots=True)
+class _LevelWaypointPhase:
+    frames: tuple[DryFrame, ...]
+    origin: XZ
+    terminal: _State
+
+
 def compile_level_waypoints(legs: tuple[LevelWaypoint, ...], rows: Rows,
                             registered_owners: frozenset[Cell], ready: XYZ,
                             look: tuple[float, float], *, max_frames: int = 160,
                             local_pairs: LocalPairResolver | None = None) -> tuple[DryFrame, ...]:
     """Compile one original level route; no sending, arrival, or continuation."""
+    return _compile_level_waypoint_phase(legs, rows, registered_owners, ready, look,
+                                         max_frames=max_frames, local_pairs=local_pairs).frames
+
+
+def _compile_level_waypoint_phase(legs, rows, registered_owners, ready, look, *,
+                                  max_frames, local_pairs):
     if (type(max_frames) is not int or not _OPENING_NEUTRALS < max_frames <= _MAX_PROGRAM_FRAMES
             or len(ready) != 3 or len(look) != 2 or not all(map(isfinite, (*ready, *look)))):
         raise NoDryMotion("invalid_waypoint_opening")
@@ -296,12 +312,19 @@ def compile_level_waypoints(legs: tuple[LevelWaypoint, ...], rows: Rows,
             raise NoDryMotion("waypoint_target_outside_corridor")
 
     def build(soft):
-        return _bounded_motion(_waypoint_frames(legs, lanes, headings, origin, feet, soft),
-                               ready, look, max_frames)
+        terminal = None
 
-    frames = build(frozenset())
-    if soft := _forward_reentry_spans(frames[_OPENING_NEUTRALS:]):
-        frames = build(soft)
-        if _forward_reentry_spans(frames[_OPENING_NEUTRALS:]):
+        def program():
+            nonlocal terminal
+            terminal = yield from _waypoint_frames(legs, lanes, headings, origin, feet, soft)
+
+        frames = _bounded_motion(program(), ready, look, max_frames)
+        assert terminal is not None
+        return _LevelWaypointPhase(frames, origin, terminal)
+
+    phase = build(frozenset())
+    if soft := _forward_reentry_spans(phase.frames[_OPENING_NEUTRALS:]):
+        phase = build(soft)
+        if _forward_reentry_spans(phase.frames[_OPENING_NEUTRALS:]):
             raise NoDryMotion("forward_reentry_unproved")
-    return frames
+    return phase

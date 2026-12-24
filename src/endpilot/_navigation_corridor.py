@@ -10,11 +10,19 @@ including stale upper open bits. Cloudburst's p2225 state-keyed collision
 boxes for the listed stock wooden doors all match spruce.
 """
 from dataclasses import dataclass
+from itertools import islice
 
-from ._navigation_motion import NoDryMotion, _LANE_HALF_WIDTH, _LANE_MARGIN
-from ._navigation_plan import NoDryRoute
-from ._navigation_terrain import Cell, Rows, signed_section, standing_box
-from ._navigation_waypoints import LevelWaypoint, LocalShapeHalf, compile_level_waypoints, waypoint_owners
+from ._navigation_frontier import _route_owners
+from ._navigation_motion import (
+    NoDryMotion, _LANE_HALF_WIDTH, _LANE_MARGIN, _OPENING_NEUTRALS,
+    _flat_frames, _forward_reentry_spans, _lane, _settled_rise_launch,
+)
+from ._navigation_plan import NoDryRoute, dry_route_candidates
+from ._navigation_terrain import Cell, Rows, TerrainFit, fit_roles, fit_standing, rise_envelope, signed_section, standing_box
+from ._navigation_waypoints import (
+    LevelWaypoint, LocalShapeHalf, _check_local_pairs, _compile_level_waypoint_phase,
+    _separate_halo_cell, compile_level_waypoints, waypoint_owners,
+)
 from .block_data import _lookup_state_ids, _vanilla_state_properties, vanilla_block_state
 
 # Exact p2225 state hashes joined to CloudburstMC/Data 0021592 blocks.json:
@@ -119,7 +127,7 @@ def _open_leaf(rows: Rows, lower: Cell, side: int, positive: bool):
     return material_facing, tuple(LocalShapeHalf(pos, rows[pos][0], (tuple(box),)) for pos in (lower, upper))
 
 
-def _compile_in_line(start, target, ready, look, rows, axes, *, max_frames, work_budget):
+def _in_line_phase(start, target, ready, look, rows, axes, *, max_frames, work_budget):
     """Cross one or two in-line leaves before turning in a proved exit row."""
     side, forward = axes
     offset = target[side] - start[side]
@@ -199,9 +207,9 @@ def _compile_in_line(start, target, ready, look, rows, axes, *, max_frames, work
         LevelWaypoint(xz(target_cross, exit), (exit_cell, target),
                       limits(min(cross, target[side]), after[0], max(cross, target[side])+1., after[1])),
     )
-    frames = compile_level_waypoints(legs, {p: rows[p] for p in owners}, owners, ready, look,
-                                     max_frames=max_frames, local_pairs=lambda _: local_pairs)
-    return LevelCorridorRoute(legs, owners), frames
+    phase = _compile_level_waypoint_phase(legs, {p: rows[p] for p in owners}, owners, ready, look,
+                                          max_frames=max_frames, local_pairs=lambda _: local_pairs)
+    return LevelCorridorRoute(legs, owners), phase, local_pairs
 
 
 def compile_corridor(start, target, ready, look, rows: Rows, *, max_frames, work_budget):
@@ -235,8 +243,9 @@ def compile_corridor(start, target, ready, look, rows: Rows, *, max_frames, work
                 raise NoDryRoute("level_corridor_multiple_portals")
             scope = (a, left[1], right[1], other_start, other_end, footprint)
     if scope is None:
-        return _compile_in_line(start, target, ready, look, rows, axes,
-                               max_frames=max_frames, work_budget=work_budget)
+        route, phase, _ = _in_line_phase(start, target, ready, look, rows, axes,
+                                         max_frames=max_frames, work_budget=work_budget)
+        return route, phase.frames
     a, left, right, other_start, other_end, footprint = scope
     seam = a[side] + 1.
     side_center = target[side] + .5
@@ -285,3 +294,93 @@ def compile_corridor(start, target, ready, look, rows: Rows, *, max_frames, work
     frames = compile_level_waypoints(legs, {k: rows[k] for k in owners}, owners, ready, look,
                                      max_frames=max_frames, local_pairs=lambda _: (left,right))
     return LevelCorridorRoute(legs,owners), frames
+
+
+@dataclass(frozen=True, slots=True)
+class OpenPassageRiseRoute:
+    dependencies: frozenset[Cell]
+
+
+def _settled_rise_lane(rows, lip, landing, center, local_pairs):
+    roles = rise_envelope(lip, landing)
+    if not roles.owners <= rows.keys():
+        raise NoDryRoute("passage_rise_missing_owner")
+    dry_body = frozenset((lip, landing))
+    unknown = set()
+    fit = fit_roles(roles, rows, dry_body=dry_body, _unproven=unknown)
+    lane = _lane(lip, landing)
+    if fit is TerrainFit.CLEAR:
+        return lane, roles.owners
+    pairs = tuple(pair for pair in local_pairs if any(half.owner in unknown for half in pair))
+    if (fit is not TerrainFit.UNKNOWN or not pairs
+            or unknown != {half.owner for pair in pairs for half in pair}
+            or unknown & (roles.support | roles.body)):
+        raise NoDryRoute("passage_rise_geometry_unproved")
+    # Exclude the owner's entire block horizontally, including when the
+    # rising body extends above the level shape check. Keep all dependencies.
+    end = landing[0] + .5, landing[2] + .5
+    for pos in sorted(unknown):
+        lane = _separate_halo_cell(lane, center, end, pos, reason="passage_rise_shape_contact")
+    remaining = _check_local_pairs({pos: rows[pos] for pos in roles.owners}, roles,
+                                   lip[1], (lane,), lambda _: pairs)
+    if fit_roles(remaining, rows, dry_body=dry_body) is not TerrainFit.CLEAR:
+        raise NoDryRoute("passage_rise_geometry_unproved")
+    return lane, roles.owners
+
+
+def compile_open_passage_rise(start, target, ready, look, rows, *, max_frames, work_budget):
+    """Compose one settled rise after an in-line portal on the original cut."""
+    axes = _axes(start, target)
+    raised = target[0], target[1] + 1, target[2]
+    if (axes is None or raised[1] > 317
+            or fit_standing(raised, raised, rows) is not TerrainFit.CLEAR):
+        raise NoDryRoute("passage_rise_unproved")
+    _, forward = axes
+    sign = 1 if target[forward] > start[forward] else -1
+    direction = (sign, 0, 0) if forward == 0 else (0, 0, sign)
+    opposite = tuple(-d for d in direction)
+    bounds = (min(start[0], target[0]), min(start[2], target[2]),
+              max(start[0], target[0]), max(start[2], target[2]))
+    for along in range(start[forward] + 2 * sign, target[forward], sign):
+        work_budget.spend()
+        lip = tuple(along if i == forward else c for i, c in enumerate(start))
+        upper = _flank(lip, forward, sign)
+        landing = upper[0], raised[1], upper[2]
+        if fit_standing(landing, landing, rows) is not TerrainFit.CLEAR:
+            continue
+        try:
+            prefix, phase, pairs = _in_line_phase(start, lip, ready, look, rows, axes,
+                                                  max_frames=max_frames, work_budget=work_budget)
+            lane, rise_owners = _settled_rise_lane(rows, lip, landing,
+                                                   phase.terminal.center(phase.origin), pairs)
+            eye_offset = phase.frames[-1].position[1] - lip[1]
+
+            def continuation(tail):
+                state = yield from _settled_rise_launch(phase.terminal, phase.origin, lip, landing,
+                                                        eye_offset, center_lane=lane)
+                if tail is not None:
+                    yield from _flat_frames(tail, phase.origin, state, eye_offset=eye_offset)
+
+            tails = (None,) if landing == raised else islice(dry_route_candidates(
+                rows, landing, raised, bounds, excluded_heading=opposite, work_budget=work_budget), 3)
+            for tail in tails:
+                deps = prefix.dependencies | rise_owners
+                if tail is not None:
+                    deps |= _route_owners(tail)
+                if not deps <= rows.keys():
+                    continue
+                frames = list(phase.frames)
+                try:
+                    for frame in continuation(tail):
+                        if len(frames) == max_frames:
+                            raise NoDryMotion("input_budget")
+                        frames.append(frame)
+                    if _forward_reentry_spans(frames[_OPENING_NEUTRALS:]):
+                        raise NoDryMotion("forward_reentry_unproved")
+                except NoDryMotion:
+                    continue
+                return OpenPassageRiseRoute(deps), tuple(frames)
+        except (NoDryRoute, NoDryMotion) as error:
+            if str(error) == "planning_budget":
+                raise
+    raise NoDryRoute("passage_rise_unproved")

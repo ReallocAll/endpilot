@@ -355,12 +355,7 @@ def _rise_phase(state: _State, origin: XZ, runway: Cell, lip: Cell, landing: Cel
                 break
             state = _ground_step(state, heading, effort, origin, lane)
             yield _frame(state, origin, heading, effort, lip[1], eye_offset=eye_offset)
-        if (state.carry != (0., 0.) or _effort(state, origin, lip, heading)
-                or not all(_inside(center, _lane(lip, lip))
-                           for center in (state.center(origin), _wire_center(state.center(origin))))):
-            raise NoDryMotion("settled rise outside nominal launch")
-        for _ in range(7):
-            yield _frame(state, origin, heading, 0., lip[1], eye_offset=eye_offset)
+        return (yield from _settled_rise_launch(state, origin, lip, landing, eye_offset))
     else:
         for state,effort in approach:
             yield _frame(state,origin,heading,effort,lip[1],eye_offset=eye_offset)
@@ -368,9 +363,25 @@ def _rise_phase(state: _State, origin: XZ, runway: Cell, lip: Cell, landing: Cel
     return (yield from _rise_launch_and_land(state, origin, lip, landing, eye_offset))
 
 
-def _rise_launch_and_land(state, origin, lip, landing, eye_offset):
+def _settled_rise_launch(state, origin, lip, landing, eye_offset, *, center_lane=None):
+    heading = _heading(lip, landing)
+    ready = state.center(origin)
+    lanes = (_lane(lip, lip),) if center_lane is None else (_lane(lip, lip), center_lane)
+    if (state.carry != (0., 0.) or _effort(state, origin, lip, heading)
+            or not all(_inside(p, lane) for p in (ready, _wire_center(ready)) for lane in lanes)):
+        raise NoDryMotion("settled rise outside nominal launch")
+    for _ in range(7):
+        yield _frame(state, origin, heading, 0., lip[1], eye_offset=eye_offset)
+    return (yield from _rise_launch_and_land(state, origin, lip, landing, eye_offset,
+                                            center_lane=center_lane))
+
+
+def _rise_launch_and_land(state, origin, lip, landing, eye_offset, *, center_lane=None):
     heading = _heading(lip, landing)
     lane=_lane(lip,landing)
+    if center_lane is not None:
+        lane = (max(lane[0], center_lane[0]), max(lane[1], center_lane[1]),
+                min(lane[2], center_lane[2]), min(lane[3], center_lane[3]))
     y,dy=float(lip[1]),.42
     for tick in range(12):
         effort=.5 if tick==0 else (0. if dy<0 and y+dy<=landing[1] else 1.)
