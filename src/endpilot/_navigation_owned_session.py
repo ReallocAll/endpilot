@@ -1237,7 +1237,7 @@ class OwnedDrySession:
                         return finish_near_frontier(view, goal, start, self.opening.ready, self.opening.look,
                                                     terminal=terminal, forward_history=history,
                                                     budget=budget, max_frames=limit,
-                                                    sand_registered=sand_registered)
+                                                    sand_registered=sand_registered, resume_drop=resume_drop)
                     return finish_frontier(view, frontier_goal, start, self.opening.ready, self.opening.look,
                                            terminal=terminal, forward_history=history,
                                            budget=budget, max_frames=limit, resume_drop=resume_drop,
@@ -1273,7 +1273,7 @@ class OwnedDrySession:
                     # and a geometry refusal admit a lower-only search.
                     last_cut = (len(self._reads) >= 5 and remaining > 1 and remaining_ns > 0
                                 and budget.remaining > 0 and str(error) == "frontier_budget")
-                    if (not near and previous_level and terminal is not None and self._current()
+                    if (previous_level and terminal is not None and self._current()
                             and start[1] > -63
                             and (str(error) == "frontier_geometry_unproven" or last_cut)):
                         try:

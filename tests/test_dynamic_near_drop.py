@@ -1,0 +1,146 @@
+"""Typed dynamic region goals reuse the existing single-drop continuation."""
+import asyncio
+from math import hypot
+from types import SimpleNamespace
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
+
+from endpilot.navigation import NearXZGoal
+from endpilot._navigation_frontier import initial_frontier, propose_frontier, finish_near_frontier, _route_owners
+from endpilot._navigation_plan import DryWorkBudget
+from endpilot._navigation_motion import forward_tail
+import test_navigation_dry_contract as stock
+from test_navigation_dry_contract import _VirtualInputClock
+from test_navigation_unit_height import _terrain_reply
+
+READY=(3.5,85.62001037597656,3.5)
+START=(3,84,3)
+LOWER=(5,82,17)
+AIR=3690217760
+
+
+class DynamicNearDropContracts(IsolatedAsyncioTestCase):
+    async def run_fixture(self, center, *, near=True, fault=None):
+        area=NearXZGoal((5,center),2) if near else None
+        bot,wire,_,_,goal=await stock.OwnedDrySessionContracts.make_bot(
+            self,dynamic_goal=(5,center),dynamic_columns=((0,0),(0,1),(0,2)),
+            near_goal=area,opening_ready=READY)
+        p,b=bot.protocol,bot.protocol.binding
+        driver=bot._owned_dry_session
+        reader,owner=bot.packets._reader_task,bot.packets._input_owner
+        clock=_VirtualInputClock()
+        cuts,receipts,handoffs,reads,entries=[],[],[],[],[]
+        observed=asyncio.Event()
+        bot.packets.subscribe_raw(lambda raw:observed.set() if raw.packet_id in
+            (b.UpdateBlockPacket.ID,b.CorrectPlayerMovePredictionPacket.ID) else None)
+        async def on_send(packet):
+            self.assertIs(bot.packets._reader_task,reader)
+            self.assertIs(bot.packets._input_owner,owner)
+            if type(packet) is b.SubChunkRequestPacket:
+                query=driver._query
+                self.assertEqual(p.encode(packet),p.encode(query.packet(p)))
+                self.assertTrue(all(set(q.keys).isdisjoint(query.keys) for q in cuts))
+                cuts.append(query);reads.append(clock.now_ns)
+                index=len(cuts)-1
+                if index:
+                    preceding=[q for q in wire.sent if type(q) is b.PlayerAuthInputPacket][-1]
+                    self.assertEqual((preceding.move.y,preceding.pos_delta.x,
+                                      preceding.pos_delta.y,preceding.pos_delta.z),(0.,0.,0.,0.))
+                    handoffs.append(preceding.client_tick)
+                top=83 if index==0 else 81 if index==2 and fault=="consecutive" else 82
+                solids={q for q in query.owners if q[1]<=top and
+                        not (index==1 and fault=="runout" and q[1]==82 and q[2]==17)}
+                response=_terrain_reply(p,SimpleNamespace(query=query),solids)
+                receipts.append(p.encode(response))
+                if index==1 and fault=="dirty":
+                    wire.emit(*(b.UpdateBlockPacket(pos=b.BlockPos(x=x,y=82,z=17),runtime_id=AIR)
+                                for x in range(2,9)))
+                wire.emit(response)
+            elif type(packet) is b.PlayerAuthInputPacket:
+                entries.append(clock.now_ns)
+                if packet.client_tick==72 and fault=="correction":
+                    observed.clear()
+                    wire.emit(b.CorrectPlayerMovePredictionPacket())
+                    await observed.wait()
+                elif packet.client_tick==73 and fault=="changed":
+                    self.assertIn(LOWER,driver._watched_owners)
+                    observed.clear()
+                    wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=LOWER[0],y=LOWER[1],z=LOWER[2]),runtime_id=AIR))
+                    await observed.wait()
+        wire.on_send=on_send
+        with (patch.object(bot._session,"clock",clock),
+              patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+              patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+            result=await bot.navigate(goal,ticks=80 if fault=="budget" else 400,timeout=30)
+        frames=[q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
+        self.assertEqual((result.status,result.stand_position,result.frames),("unknown",None,len(frames)))
+        self.assertEqual([q.client_tick for q in frames],list(range(1,len(frames)+1)))
+        self.assertLessEqual(sum(len(q.owners) for q in cuts),4096)
+        self.assertTrue(all(b-a>=50_000_000 for a,b in zip(entries,entries[1:])))
+        self.assertEqual(tuple(cuts[0].keys),((0,5,0),))
+        self.assertEqual(len(cuts[0].owners),840)
+        if len(cuts)>1:
+            self.assertEqual(tuple(cuts[1].keys),((0,5,1),))
+            self.assertEqual(len(cuts[1].owners),896)
+            self.assertEqual(handoffs[0],72)
+            if len(frames)>72:
+                self.assertGreaterEqual(entries[72]-reads[1],200_000_000)
+        if near and center==32 and fault is None:
+            self.assertEqual((result.reason,len(cuts),handoffs,result.frames),("effect_unobserved",2,[72],161))
+            self.assertEqual(frames[-1].move.y,0.)
+            self.assertAlmostEqual(frames[-1].pos.y,84.62,places=4)
+            self.assertLess(hypot(frames[-1].pos.x-5.5,frames[-1].pos.z-30.5),.12)
+            self.assertTrue(goal._contains_column((int(frames[-1].pos.x),int(frames[-1].pos.z))))
+            self.assertNotIn((5,82,32),driver._registered_owners)
+            self.assertIn(LOWER,driver._watched_owners)
+            # Check actual selected route dependencies against the two typed
+            # receipts, without changing the product plan or its real reader.
+            opening=initial_frontier(READY,(0.,0.),goal)
+            self.assertEqual(opening.query,cuts[0])
+            rows0=cuts[0].decode(p,receipts[0])
+            budget=DryWorkBudget()
+            head=propose_frontier(rows0,(cuts[0],),driver.publication.allows,goal,START,READY,(0.,0.),
+                                  visited=frozenset(),budget=budget,remaining_frames=400,remaining_ns=30_000_000_000)
+            self.assertEqual(head.next_query,cuts[1])
+            rows=rows0|cuts[1].decode(p,receipts[1])
+            final=finish_near_frontier(rows,goal,head.route.cells[-1],READY,(0.,0.),
+                                       terminal=head.frames[-1],forward_history=forward_tail((),head.frames),
+                                       budget=budget,max_frames=160,resume_drop=True)
+            self.assertEqual(final.route.cells[-1],(5,83,30))
+            self.assertEqual(final.route.proved_drop_runouts,((1,2),))
+            self.assertTrue(_route_owners(final.route)<=final.dependencies<=driver._watched_owners)
+            self.assertEqual(len(final.dependencies),240)
+            self.assertEqual([p.encode(q) for q in frames],
+                             [p.encode(frame.packet(p,i)) for i,frame in enumerate(head.frames+final.frames,1)])
+        encoded=(tuple(p.encode(q) for q in frames),
+                 tuple(p.encode(q.packet(p)) for q in cuts))
+        await bot.close()
+        return result,frames,cuts,handoffs,encoded
+
+    async def test_second_cut_can_finish_at_lower_column_inside_region(self):
+        for fault in (None,"runout","dirty","changed","correction","budget"):
+            with self.subTest(fault=fault):
+                result,frames,cuts,handoffs,_=await self.run_fixture(32,fault=fault)
+                if fault is None:
+                    continue
+                expected=73 if fault=="changed" else 72
+                self.assertEqual(result.frames,expected)
+                self.assertEqual(len(cuts),1 if fault=="correction" else 2)
+                self.assertNotEqual(result.reason,"effect_unobserved")
+                if fault=="changed":
+                    self.assertEqual(result.reason,"terrain_cell_changed")
+                elif fault=="correction":
+                    self.assertEqual(result.reason,"navigation_prediction_corrected")
+
+    async def test_lower_frontier_keeps_existing_exact_goal_frames_and_rejects_second_drop(self):
+        exact,_,old_cuts,old_handoffs,old_bytes=await self.run_fixture(35,near=False)
+        near,frames,cuts,handoffs,new_bytes=await self.run_fixture(35)
+        self.assertEqual((exact.reason,near.reason),("effect_unobserved","effect_unobserved"))
+        self.assertEqual(len(cuts),3)
+        self.assertEqual(handoffs,[72,161])
+        self.assertEqual(handoffs,old_handoffs)
+        self.assertEqual(new_bytes,old_bytes)
+        self.assertTrue(NearXZGoal((5,35),2)._contains_column((int(frames[-1].pos.x),int(frames[-1].pos.z))))
+        result,_,cuts,handoffs,_=await self.run_fixture(35,fault="consecutive")
+        self.assertEqual((result.frames,len(cuts),handoffs),(161,3,[72,161]))
+        self.assertNotEqual(result.reason,"effect_unobserved")

@@ -456,7 +456,8 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
                          terminal: DryFrame | None, forward_history: tuple[float, ...],
                          budget: DryWorkBudget, max_frames: int,
                          sand_registered: frozenset[Cell] | RegisteredHalo | None = None,
-                    allow_gravel_halo: bool = False, goal_height: int | None = None) -> LocalFinish | None:
+                    allow_gravel_halo: bool = False, goal_height: int | None = None,
+                    resume_drop: bool = False) -> LocalFinish | None:
     """Propose a local finish in a typed region at the original or declared lower height.
 
     No arrival is observed here. An already in-region start needs no movement
@@ -479,7 +480,7 @@ def finish_near_frontier(rows: Rows, goal: NearXZGoal, start: Cell, ready, look,
                                      forward_history=forward_history, budget=budget,
                                      max_frames=max_frames, _same_height=True,
                                      sand_registered=sand_registered, allow_gravel_halo=allow_gravel_halo,
-                                     goal_height=goal_height)
+                                     goal_height=goal_height, resume_drop=resume_drop)
         except NoDryMotion as error:
             refusal = refusal or error
             continue
