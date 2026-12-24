@@ -377,13 +377,36 @@ class DryActionPlan:
                     extended_upper = height
                 if extended_upper is not None:
                     query = SectionQuery(expanded_owners)
+            query = _reserve_near_fringe(query, start, goal, floors,
+                                          adjacent_backing=lower != y or upper != y or sand_extra is not None)
+            # A full possible gravity chain may exceed the owner budget
+            # even when complete ordinary lower planes fit. Keep the base,
+            # original +1 and existing fringe, exchanging only optional
+            # highest planes when the new lower plane needs space.
+            if sand_extra is None:
+                keys = set(query.keys)
+                for height in (y - 1, y - 2):
+                    if height < -63:
+                        break
+                    band = plane(height)
+                    if any(signed_section(pos) not in keys for pos in band):
+                        break
+                    widened = query.owners | band
+                    highest = extended_upper
+                    while len(widened) > 4096 and highest is not None:
+                        widened -= plane(highest) - plane(highest - 1)
+                        highest = highest - 1 if highest > upper + 1 else None
+                    if len(widened) > 4096:
+                        break
+                    query = SectionQuery(widened, opening_fringe=query.opening_fringe)
+                    level = (level | band) & widened
+                    lower = height
+                    extended_upper = highest
             if lower != y or upper != y:
-                sand_extra = query.owners-level
-                query = _reserve_near_fringe(query, start, goal, floors, adjacent_backing=True)
+                sand_extra = query.owners-level-query.opening_fringe
                 return cls(start, target, ready, look, bounds, query, height_bounds=(lower,upper),
                            base_owners=owners, sand_extra=sand_extra, near_goal=goal,
                            extended_upper=extended_upper)
-            query = _reserve_near_fringe(query, start, goal, floors, adjacent_backing=sand_extra is not None)
             return cls(start, target, ready, look, bounds, query, near_goal=goal, sand_extra=sand_extra)
         height_bounds = None
         if dy:
