@@ -1347,19 +1347,38 @@ class OwnedDrySession:
                     remaining = min(_MAX_PROGRAM_FRAMES, ticks - self._definite_frames)
                     if remaining <= 0:
                         raise NoDryMotion("input_budget")
+                    area_final = False
                     reply = await self._read_stage(stage.query)
                     if self._plan.stages:
                         read_replies.append((stage, reply))
                         rows.update(stage.base_query.decode(self.protocol, reply))
                         await self._wait_boundary()
-                        if index + 1 < len(stages) and not self.publication.allows(stages[index + 1].query):
-                            raise NoDryRoute("frontier_terrain_unavailable")
-                        route, frames = self._plan.compile_stage(
+                        near = self._plan.near_goal
+                        finish = self._plan.compile_near_stage(
                             clean_rows(), index, terminal, forward_history, max_frames=remaining,
-                            work_budget=work_budget, expand_rows=expand_rows)
-                        if index + 1 < len(stages) and len(frames) >= ticks - self._definite_frames:
-                            raise NoDryMotion("input_budget")
-                        self._promote_stage(index, route, clean_rows())
+                            work_budget=work_budget, expand_rows=expand_rows) if near is not None else None
+                        if finish is not None:
+                            route, frames = finish.route, finish.frames
+                            if (route.cells[0] != stage.start or not near._contains_column(route.cells[-1][::2])
+                                    or any(cell[1] != stage.start[1] for cell in route.cells)
+                                    or not frames or frames[-1].effort or frames[-1].jump_edge
+                                    or frames[-1].delta != (0., 0., 0.)):
+                                raise NoDryRoute("frontier_geometry_unproven")
+                            # A final regional sweep does not own the next cold
+                            # frontier, and needs only its actual dependencies.
+                            self._promote_owners(finish.dependencies, clean_rows())
+                            area_final = True
+                        else:
+                            if near is not None and near._contains_column(stage.end[::2]):
+                                raise NoDryRoute("frontier_geometry_unproven")
+                            if index + 1 < len(stages) and not self.publication.allows(stages[index + 1].query):
+                                raise NoDryRoute("frontier_terrain_unavailable")
+                            route, frames = self._plan.compile_stage(
+                                clean_rows(), index, terminal, forward_history, max_frames=remaining,
+                                work_budget=work_budget, expand_rows=expand_rows)
+                            if index + 1 < len(stages) and len(frames) >= ticks - self._definite_frames:
+                                raise NoDryMotion("input_budget")
+                            self._promote_stage(index, route, clean_rows())
                     else:
                         if (self._plan.base_owners is not None or self._plan.sand_extra is not None
                                 or (type(self._plan) is DryActionPlan and self._plan.corridor_query is not None)):
@@ -1402,7 +1421,7 @@ class OwnedDrySession:
                     if last_tick is None:
                         last_tick = self.session.clock.get_tick()
                     last_tick, earliest_ns = await self._submit_frames(frames, last_tick, earliest_ns)
-                    if not self._current():
+                    if not self._current() or area_final:
                         break
                     if index + 1 < len(stages):
                         terminal = frames[-1]

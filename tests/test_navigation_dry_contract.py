@@ -1292,6 +1292,87 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 self.assertEqual((await bot.navigate(goal)).reason, "owned_navigation_retired")
                 await bot.close()
 
+    async def test_axial_near_goal_finishes_without_reading_later_fixed_stages(self):
+        from math import floor
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        for goal, expected_reads, block_center in (
+                (NearXZGoal((3, 52), 24), 1, False),
+                (NearXZGoal((3, 36), 2), 2, True)):
+            with self.subTest(goal=goal):
+                options = {"unit_columns": ((0, 0), (0, 1))} if expected_reads == 1 else {}
+                bot, wire, plan, _, _ = await self.make_bot(
+                    staged_goal=goal.position, near_goal=goal, **options)
+                p, b = bot.protocol, bot.protocol.binding
+                clock = _VirtualInputClock()
+                self.assertEqual(len(plan.stages), 3 if expected_reads == 1 else 2)
+                cuts = []
+                reader, owner = bot.packets._reader_task, bot.packets._input_owner
+
+                async def on_send(packet):
+                    self.assertIs(bot.packets._reader_task, reader)
+                    self.assertIs(bot.packets._input_owner, owner)
+                    if type(packet) is b.SubChunkRequestPacket:
+                        stage = plan.stages[len(cuts)]
+                        self.assertEqual(p.encode(packet), p.encode(stage.query.packet(p)))
+                        if cuts:
+                            previous = [q for q in wire.sent if type(q) is b.PlayerAuthInputPacket][-1]
+                            self.assertEqual((previous.move.y, previous.pos_delta.x,
+                                              previous.pos_delta.y, previous.pos_delta.z), (0., 0., 0., 0.))
+                        cuts.append(stage.query)
+                        response = dry_reply(p, SimpleNamespace(query=stage.query, start=plan.start),
+                                             obstacle=plan.target if block_center else None)
+                        wire.emit(response)
+
+                wire.on_send = on_send
+                with (patch.object(bot._session, "clock", clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
+                    result = await bot.navigate(goal, ticks=320, timeout=4)
+                self.assertEqual((result.status, result.reason, result.stand_position),
+                                 ("unknown", "effect_unobserved", None))
+                self.assertEqual(len(cuts), expected_reads)
+                inputs = [packet for packet in wire.sent if type(packet) is b.PlayerAuthInputPacket]
+                self.assertEqual(result.frames, len(inputs))
+                self.assertTrue(goal._contains_column((floor(inputs[-1].pos.x), floor(inputs[-1].pos.z))))
+                self.assertNotEqual((floor(inputs[-1].pos.x), floor(inputs[-1].pos.z)), goal.position)
+                self.assertEqual((inputs[-1].move.y, inputs[-1].pos_delta.x,
+                                  inputs[-1].pos_delta.y, inputs[-1].pos_delta.z), (0., 0., 0., 0.))
+                self.assertIsNone(bot.position_observation)
+                await bot.close()
+
+    async def test_axial_near_goal_no_final_proof_cannot_advance_inside_region(self):
+        from types import SimpleNamespace
+
+        for name, goal, ticks in (
+                ("missing_support", NearXZGoal((3, 52), 24), 320),
+                ("no_next_publication", NearXZGoal((3, 36), 2), 320),
+                ("frame_budget", NearXZGoal((3, 52), 24), 5)):
+            with self.subTest(name=name):
+                bot, wire, plan, _, _ = await self.make_bot(
+                    staged_goal=goal.position, near_goal=goal, unit_columns=((0, 0), (0, 1)))
+                p, b = bot.protocol, bot.protocol.binding
+
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        stage = plan.stages[0]
+                        holes = (frozenset(pos for pos in stage.query.owners
+                                           if pos[1] == plan.start[1] - 1
+                                           and goal._contains_column(pos[::2]))
+                                 if name == "missing_support" else frozenset())
+                        wire.emit(dry_reply(p, SimpleNamespace(query=stage.query, start=plan.start),
+                                            floor_holes=holes))
+
+                wire.on_send = on_send
+                result = await bot.navigate(goal, ticks=ticks, timeout=4)
+                self.assertEqual((result.status, result.frames, result.stand_position),
+                                 ("unknown", 0, None))
+                self.assertNotEqual(result.reason, "effect_unobserved")
+                self.assertEqual(sum(type(packet) is b.SubChunkRequestPacket for packet in wire.sent), 1)
+                self.assertFalse(any(type(packet) is b.PlayerAuthInputPacket for packet in wire.sent))
+                await bot.close()
+
     async def test_staged_handoff_never_drops_old_owner_or_receipt_authority(self):
         from unittest.mock import patch
 

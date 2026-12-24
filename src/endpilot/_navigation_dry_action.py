@@ -10,7 +10,7 @@ from itertools import islice, pairwise
 from math import floor, isfinite
 
 from ._navigation_corridor import LevelCorridorRoute, compile_corridor, corridor_owners
-from ._navigation_frontier import finish_near_frontier
+from ._navigation_frontier import LocalFinish, finish_near_frontier
 from ._navigation_motion import DryFrame, NoDryMotion, XYZ, compile_dry_motion, compile_dry_resume, opening_reverse
 from ._navigation_plan import DryRoute, DryWorkBudget, GroundBounds, NoDryRoute, dry_route_candidates
 from ._navigation_sections import SectionQuery
@@ -236,7 +236,15 @@ class DryActionPlan:
             # The center defines only the original local read rectangle.
             # The area goal remains the endpoint predicate. No extra cuts,
             # alternate heights, sand backing or side expansion are allowed.
-            return cls(start, target, ready, look, bounds, SectionQuery(owners), near_goal=goal)
+            try:
+                query = SectionQuery(owners)
+            except ValueError:
+                if (start[0] == target[0]) == (start[2] == target[2]):
+                    raise
+                stages = _axial_stages(start, target, owners)
+                return cls(start, target, ready, look, bounds, stages[0].query,
+                           stages=stages, near_goal=goal)
+            return cls(start, target, ready, look, bounds, query, near_goal=goal)
         height_bounds = None
         if dy:
             step = 1 if dy > 0 else -1
@@ -612,6 +620,45 @@ class DryActionPlan:
         if index + 1 < len(self.stages):
             owners.update(self._frontier_roles(index).owners - self.stages[index + 1].query.owners)
         return frozenset(owners)
+
+    def compile_near_stage(self, rows: Rows, index: int, terminal: DryFrame | None,
+                           forward_history: tuple[float, ...], *, max_frames: int,
+                           work_budget: DryWorkBudget,
+                           expand_rows: Callable[[], Rows]) -> LocalFinish | None:
+        """Try a final region column using only this stage's observed level view."""
+        goal = self.near_goal
+        if goal is None:
+            return None
+        if not self.stages or not 0 <= index < len(self.stages) or (index == 0) != (terminal is None):
+            raise NoDryRoute("frontier_handoff_unavailable")
+        stage = self.stages[index]
+        a, b = stage.start, stage.end
+        x0, z0, x1, z1 = stage.fringe_bounds or (
+            min(a[0], b[0]), min(a[2], b[2]), max(a[0], b[0]), max(a[2], b[2]))
+        center = goal.position
+        nearest = max(x0, min(center[0], x1)), max(z0, min(center[1], z1))
+        if not goal._contains_column(nearest):
+            return None
+        registered = frozenset(pos for prior in self.stages[:index + 1] for pos in prior.query.owners)
+        if not rows.keys() <= registered:
+            raise NoDryRoute("frontier_scope_unavailable")
+        owners = standing_box((x0, a[1], z0), (x1, a[1], z1)).owners
+
+        def finish(view):
+            local = {pos: row for pos, row in view.items() if pos in owners}
+            return finish_near_frontier(local, goal, a, self.ready, self.look, terminal=terminal,
+                                        forward_history=forward_history, budget=work_budget,
+                                        max_frames=max_frames)
+
+        candidate = finish(rows)
+        if candidate is not None or stage.fringe_bounds is None:
+            return candidate
+        # Decode only the immutable fringe of cuts that have already arrived.
+        expanded = expand_rows()
+        if (not expanded.keys() <= registered or not rows.keys() <= expanded.keys()
+                or any(expanded[pos] != value for pos, value in rows.items())):
+            raise NoDryRoute("frontier_scope_unavailable")
+        return finish(expanded)
 
     def compile_stage(self, rows: Rows, index: int, terminal: DryFrame | None,
                       forward_history: tuple[float, ...], *, max_frames: int,
