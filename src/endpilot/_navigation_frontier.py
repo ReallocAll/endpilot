@@ -352,6 +352,8 @@ class InitialFrontier:
     query: SectionQuery
     required_owners: frozenset[Cell]
     higher_owners: frozenset[Cell] = frozenset()
+    near_finish_owners: frozenset[Cell] = frozenset()
+    near_finish_column: tuple[int, int] | None = None
 
 
 def initial_frontier(ready, look, goal_xz: tuple[int, int] | NearXZGoal) -> InitialFrontier:
@@ -435,7 +437,30 @@ def initial_frontier(ready, look, goal_xz: tuple[int, int] | NearXZGoal) -> Init
                     higher |= plane
                 if higher:
                     query = SectionQuery(query.owners | higher, fringe)
-            return InitialFrontier(start, query, required, higher)
+            # A regional endpoint may lie sideways inside these very
+            # same signed sections, outside the incumbent opening stripe.
+            # Register at most one complete ordinary level target rectangle
+            # while preserving the old shoulder/higher scope and space for
+            # three continuation windows. Never request a new signed key.
+            finish_extra = frozenset()
+            finish_column = None
+            if region is not None and len(query.owners) < 4096-3*896:
+                x0, z0 = (min(k[i] for k in keys)*16 for i in (0, 2))
+                x1, z1 = (max(k[i] for k in keys)*16+15 for i in (0, 2))
+                columns = sorted(((a,c) for a in range(x0+1,x1) for c in range(z0+1,z1)
+                                  if region._contains_column((a,c))),
+                                 key=lambda p: ((p[0]-goal_xz[0])**2+(p[1]-goal_xz[1])**2,
+                                                (p[0]-start[0])**2+(p[1]-start[2])**2,p))
+                for column in columns:
+                    band = standing_box(start,(column[0],start[1],column[1])).owners
+                    extra = band-query.owners
+                    if (not extra or len(query.owners | band)>4096-3*896
+                            or any(signed_section(pos) not in keys for pos in extra)):
+                        continue
+                    finish_extra, finish_column = extra, column
+                    query = SectionQuery(query.owners | extra, query.opening_fringe)
+                    break
+            return InitialFrontier(start, query, required, higher, finish_extra, finish_column)
     raise NoDryRoute("frontier_opening_scope_unavailable")
 
 

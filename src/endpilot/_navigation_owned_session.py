@@ -1264,6 +1264,8 @@ class OwnedDrySession:
         self._dynamic = True
         near = type(goal) is NearXZGoal
         frontier_goal = goal if near else goal.position
+        near_finish_extra = getattr(opening_cut, "near_finish_owners", frozenset())
+        near_finish_column = getattr(opening_cut, "near_finish_column", None)
         if adopted_rows is None:
             self._append_read_cut(opening_cut.query, opening_cut.required_owners)
             rows = {}
@@ -1290,7 +1292,9 @@ class OwnedDrySession:
                 reply = await self._read_stage(query)
                 rows.update(query.decode(self.protocol, reply))
             await self._wait_boundary()
-            all_clean = {pos: row for pos, row in rows.items() if pos not in self._dirty_fringe}
+            observed = {pos: row for pos, row in rows.items() if pos not in self._dirty_fringe}
+            all_clean = ({pos: row for pos, row in observed.items() if pos not in near_finish_extra}
+                         if near_finish_extra else observed)
             higher = getattr(opening_cut, "higher_owners", frozenset()) if index == 0 else frozenset()
             higher_rows = all_clean
             if higher:
@@ -1329,22 +1333,65 @@ class OwnedDrySession:
                     visited=frozenset(visited), budget=budget, remaining_frames=remaining,
                     remaining_ns=remaining_ns, terminal=terminal, forward_history=history,
                     resume_drop=resume_drop, strict_refusal=previous_level, backing=backing,
-                    optional_backing=(backing_extra | higher) if backing is None else frozenset(),
+                    optional_backing=near_finish_extra | ((backing_extra | higher) if backing is None else frozenset()),
                     higher_rows=higher_rows if higher and backing is None and not resume_drop
                     and not backing_extra and not has_registered_halo_candidate(clean, start[1]) else None)
 
+            def finish_initial_near():
+                # A complete, predeclared regional endpoint can finish the
+                # original opening. Its extra owners are never available to
+                # the incumbent frontier, backing, or subsequent cuts.
+                if (not near or index != 0 or terminal is not None or not near_finish_extra
+                        or near_finish_column is None or not budget.remaining or not self._current()
+                        or not goal._contains_column(near_finish_column)):
+                    return None
+                target = (near_finish_column[0], start[1], near_finish_column[1])
+                scope = standing_box(start, target).owners
+                if (not near_finish_extra <= scope <= query.owners & observed.keys()
+                        or scope & (higher | backing_extra)):
+                    return None
+                view = {pos: observed[pos] for pos in scope}
+                try:
+                    budget.spend()
+                    if fit_standing(target, target, view) is not TerrainFit.CLEAR:
+                        return None
+                    candidate = finish_frontier(view, near_finish_column, start,
+                        self.opening.ready, self.opening.look, terminal=None, forward_history=(),
+                        budget=budget, max_frames=limit, _same_height=True)
+                    if (candidate is not None and candidate.dependencies & near_finish_extra
+                            and candidate.dependencies <= scope):
+                        return candidate
+                except (NoDryRoute, NoDryMotion):
+                    # The previously charged incumbent proposal, if any,
+                    # still owns its original disjoint continuation proof.
+                    return None
+                return None
+
             double_drop = False
+            near_finish_selected = False
             local = finish()
             if (local is None and near and index == 0 and terminal is None
-                    and self._current() and not query.owners & self._dirty_fringe
+                    and self._current() and not (query.owners - near_finish_extra) & self._dirty_fringe
                     and any(pos[1] == start[1] - 1 and row[0] == _SAND
                             for pos, row in clean.items())):
                 # This original, already registered cut can finish a regional
                 # action. No backing read or later sand handoff is authorized.
-                local = finish(sand_registered=query.owners)
+                local = finish(sand_registered=query.owners - near_finish_extra)
             if local is None:
                 try:
-                    proposal = frontier()
+                    try:
+                        proposal = frontier()
+                    except NoDryRoute as error:
+                        failure = getattr(error, "plan_failure", None)
+                        if (str(error) != "frontier_geometry_unproven" or failure is None
+                                or failure.phase != "frontier_search"):
+                            raise
+                        local = finish_initial_near()
+                        if local is None:
+                            raise
+                    else:
+                        local = finish_initial_near()
+                    near_finish_selected = local is not None
                 except NoDryRoute as error:
                     # The existing level finish and frontier always take
                     # priority. Only a complete preceding level program
@@ -1436,7 +1483,7 @@ class OwnedDrySession:
                             or any(dy != -1 for _, dy in changes)
                             or drops != [i for i, _ in changes] or not _route_owners(route) <= needed):
                         raise NoDryRoute("frontier_drop_unavailable")
-            self._promote_owners(needed, higher_rows)
+            self._promote_owners(needed, observed if near_finish_selected else higher_rows)
             if last_tick is None:
                 last_tick = self.session.clock.get_tick()
             last_tick, earliest_ns = await self._submit_frames(frames, last_tick, earliest_ns)
