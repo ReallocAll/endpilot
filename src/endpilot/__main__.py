@@ -371,6 +371,14 @@ async def _run_xbox(args) -> None:
                             "Check the cache and its permissions.") from None
     except xbox.XboxAuthorizationUnavailable:
         raise _CommandError("Xbox authorization is temporarily unavailable. Check your network and try again.") from None
+    except xbox._ExchangeError as error:
+        stage = error.stage if error.stage in (
+            "input", "xbox-user", "xsts-bedrock", "xsts-playfab", "playfab-login",
+            "minecraft-session", "bedrock-chain", "minecraft-multiplayer-token",
+        ) else "credential exchange"
+        status = error.status_code
+        suffix = f" (HTTP {status})" if type(status) is int and 100 <= status < 600 else ""
+        raise _CommandError(f"Xbox sign-in failed at {stage}{suffix}.") from None
 
 
 def main(argv: list[str] | None = None) -> int:

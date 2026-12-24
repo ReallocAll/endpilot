@@ -41,6 +41,16 @@ _UNVERIFIED_ACCOUNT = "Microsoft silent authorization could not verify the accou
 _device_prompt_scope: ContextVar[tuple[ExitStack, float] | None] = ContextVar("device_prompt_scope", default=None)
 
 
+class _ExchangeError(RuntimeError):
+    """A credential exchange failure with a fixed stage and optional HTTP status."""
+
+    def __init__(self, stage: str, reason: str, *, status_code: int | None = None):
+        self.stage = stage
+        self.status_code = status_code
+        status = "" if status_code is None else f" (HTTP {status_code})"
+        super().__init__(f"{stage}: {reason}{status}")
+
+
 class XboxAccountCacheError(RuntimeError):
     """The local Microsoft account cache could not be accessed safely."""
 

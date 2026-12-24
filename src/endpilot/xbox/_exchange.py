@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 from ..authentication import BedrockCredentials, _read_public_key
+from . import _ExchangeError as ExchangeError
 
 
 _XBOX_USER = "https://user.auth.xboxlive.com/user/authenticate"
@@ -29,16 +30,6 @@ _FILETIME_UNIX_EPOCH = 116444736000000000
 _MINECRAFT_UWP_FAMILY = "Microsoft.MinecraftUWP_8wekyb3d8bbwe"
 _ERROR_INSUFFICIENT_BUFFER = 122
 _PACKAGE_ORIGIN_STORE = 3
-
-
-class ExchangeError(RuntimeError):
-    """A credential exchange failure with a fixed stage and optional HTTP status."""
-
-    def __init__(self, stage: str, reason: str, *, status_code: int | None = None):
-        self.stage = stage
-        self.status_code = status_code
-        status = "" if status_code is None else f" (HTTP {status_code})"
-        super().__init__(f"{stage}: {reason}{status}")
 
 
 def _jwk(key: ec.EllipticCurvePrivateKey) -> dict[str, str]:
@@ -244,8 +235,9 @@ async def exchange(client: httpx.AsyncClient, access_token: str, public_key: str
     # The Bedrock service calls its Windows 10 and 11 category "Windows10".
     if system == "Windows" and platform.release() in ("10", "11"):
         device.update(platform="Windows10", type="Windows10")
-        if _has_windows_minecraft_store_package():
-            device["storePlatform"] = "uwp.store"
+        device["storePlatform"] = "uwp.store" if _has_windows_minecraft_store_package() else "Unknown"
+    elif system == "Linux":
+        device.update(platform="Linux", type="Linux", storePlatform="Unknown")
     session = await _post(client, "minecraft-session", f"{_MINECRAFT_AUTH}/api/v1.0/session/start", {
         "user": {
             "tokenType": "PlayFab", "token": ticket, "language": "en", "languageCode": "en-US", "regionCode": "US",
