@@ -132,7 +132,7 @@ class DynamicNearDropContracts(IsolatedAsyncioTestCase):
                 elif fault=="correction":
                     self.assertEqual(result.reason,"navigation_prediction_corrected")
 
-    async def test_lower_frontier_keeps_existing_exact_goal_frames_and_rejects_second_drop(self):
+    async def test_lower_frontier_keeps_existing_exact_goal_frames_and_local_second_drop(self):
         exact,_,old_cuts,old_handoffs,old_bytes=await self.run_fixture(35,near=False)
         near,frames,cuts,handoffs,new_bytes=await self.run_fixture(35)
         self.assertEqual((exact.reason,near.reason),("effect_unobserved","effect_unobserved"))
@@ -142,8 +142,8 @@ class DynamicNearDropContracts(IsolatedAsyncioTestCase):
         self.assertEqual(new_bytes,old_bytes)
         self.assertTrue(NearXZGoal((5,35),2)._contains_column((int(frames[-1].pos.x),int(frames[-1].pos.z))))
         result,_,cuts,handoffs,_=await self.run_fixture(35,fault="consecutive")
-        self.assertEqual((result.frames,len(cuts),handoffs),(161,3,[72,161]))
-        self.assertNotEqual(result.reason,"effect_unobserved")
+        self.assertEqual((result.frames,len(cuts),handoffs),(200,3,[72,161]))
+        self.assertEqual(result.reason,"effect_unobserved")
 
     async def test_two_ordinary_drops_finish_in_one_observed_continuation(self):
         from endpilot._navigation_motion import compile_dry_resume, NoDryMotion
@@ -438,4 +438,93 @@ class DynamicNearDropContracts(IsolatedAsyncioTestCase):
                     self.assertEqual((result.reason,len(frames)),("terrain_cell_changed",1 if fault=="changed" else 81))
                 else:
                     self.assertEqual(frames,[])
+                await bot.close()
+
+
+    async def test_second_descent_can_only_finish_in_current_third_cut(self):
+        for fault in (None, "early", "missing", "dirty", "unpublished", "changed", "budget", "next_cut"):
+            with self.subTest(fault=fault):
+                area = NearXZGoal((5,64 if fault == "next_cut" else 48),2)
+                columns = ((0,0),(0,1)) if fault == "unpublished" else ((0,0),(0,1),(0,2),(0,3))
+                bot,wire,_,_,goal = await stock.OwnedDrySessionContracts.make_bot(
+                    self,dynamic_goal=area.position,near_goal=area,opening_ready=READY,
+                    dynamic_columns=columns,public_experimental=True)
+                p,b = bot.protocol,bot.protocol.binding
+                driver = bot._owned_dry_session
+                clock = _VirtualInputClock()
+                cuts, receipts, handoffs, reads, entries = [], [], [], [], []
+                owner, reader = bot.packets._input_owner, bot.packets._reader_task
+                seen = asyncio.Event()
+                bot.packets.subscribe_raw(lambda raw: seen.set() if raw.packet_id == b.UpdateBlockPacket.ID else None)
+                async def on_send(packet):
+                    self.assertIs(bot.packets._input_owner,owner)
+                    self.assertIs(bot.packets._reader_task,reader)
+                    if type(packet) is b.SubChunkRequestPacket:
+                        query = driver._query
+                        self.assertTrue(all(set(query.keys).isdisjoint(q.keys) for q in cuts))
+                        cuts.append(query)
+                        reads.append(clock.now_ns)
+                        if len(cuts) > 1:
+                            previous=[q for q in wire.sent if type(q) is b.PlayerAuthInputPacket][-1]
+                            handoffs.append(previous.client_tick)
+                            self.assertEqual((previous.move.y,previous.pos_delta.x,previous.pos_delta.y,
+                                              previous.pos_delta.z),(0.,0.,0.,0.))
+                        lip = 32 if fault == "early" else 31
+                        solids = {q for q in query.owners if q[1] <= 83-(q[2]>15)-(q[2]>lip)
+                                  and not (fault == "missing" and q[1]==81 and q[2]==33)}
+                        response = _terrain_reply(p,SimpleNamespace(query=query),solids)
+                        receipts.append(p.encode(response))
+                        if len(cuts)==3 and fault=="dirty":
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=5,y=81,z=33),runtime_id=AIR))
+                        wire.emit(response)
+                    elif type(packet) is b.PlayerAuthInputPacket:
+                        entries.append(clock.now_ns)
+                        if packet.client_tick==162 and fault=="changed":
+                            self.assertIn((5,81,33),driver._watched_owners)
+                            seen.clear()
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=5,y=81,z=33),runtime_id=AIR))
+                            await seen.wait()
+
+                wire.on_send=on_send
+                with (patch.object(bot._session,"clock",clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+                    result = await bot.navigate(goal,ticks=180 if fault=="budget" else 400,timeout=30)
+                frames = [q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
+                expected = 250 if fault is None else 72 if fault=="unpublished" else 162 if fault=="changed" else 161
+                self.assertEqual((result.frames,len(frames),result.stand_position),(expected,expected,None),result)
+                self.assertEqual(result.status,"unknown")
+                if fault is None:
+                    self.assertEqual(result.reason,"effect_unobserved")
+                else:
+                    self.assertNotEqual(result.reason,"effect_unobserved")
+                self.assertEqual([(q.keys,len(q.owners)) for q in cuts],
+                    [(((0,5,i),),840 if i==0 else 896) for i in range(2 if fault=="unpublished" else 3)])
+                self.assertEqual(handoffs,[72] if fault=="unpublished" else [72,161])
+                self.assertEqual([q.client_tick for q in frames],list(range(1,expected+1)))
+                if fault is None:
+                    self.assertEqual(sum(len(q.owners) for q in cuts),2632)
+                    self.assertAlmostEqual(frames[-1].pos.y,83.62,places=4)
+                    self.assertTrue(area._contains_column((int(frames[-1].pos.x),int(frames[-1].pos.z))))
+                    self.assertEqual((frames[-1].move.y,frames[-1].pos_delta.x,frames[-1].pos_delta.y,
+                                      frames[-1].pos_delta.z),(0.,0.,0.,0.))
+                    self.assertGreaterEqual(entries[72]-reads[1],200_000_000)
+                    self.assertGreaterEqual(entries[161]-reads[2],200_000_000)
+                    rows=dict(cuts[0].decode(p,receipts[0]))
+                    budget=DryWorkBudget()
+                    head=propose_frontier(rows,(cuts[0],),driver.publication.allows,goal,START,READY,(0.,0.),
+                        visited=frozenset(),budget=budget,remaining_frames=400,remaining_ns=30_000_000_000)
+                    rows.update(cuts[1].decode(p,receipts[1]))
+                    middle=propose_frontier(rows,tuple(cuts[:2]),driver.publication.allows,goal,
+                        head.route.cells[-1],READY,(0.,0.),visited=frozenset((START,)),budget=budget,
+                        remaining_frames=328,remaining_ns=25_000_000_000,terminal=head.frames[-1],
+                        forward_history=forward_tail((),head.frames),resume_drop=True)
+                    rows.update(cuts[2].decode(p,receipts[2]))
+                    last=finish_near_frontier(rows,goal,middle.route.cells[-1],READY,(0.,0.),
+                        terminal=middle.frames[-1],forward_history=forward_tail((),head.frames+middle.frames),
+                        budget=budget,max_frames=160,resume_drop=True)
+                    self.assertEqual(len(last.dependencies),240)
+                    self.assertTrue(_route_owners(last.route)<=last.dependencies<=driver._watched_owners)
+                    self.assertEqual([p.encode(q) for q in frames],
+                        [p.encode(f.packet(p,i)) for i,f in enumerate(head.frames+middle.frames+last.frames,1)])
                 await bot.close()

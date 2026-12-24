@@ -1276,6 +1276,7 @@ class OwnedDrySession:
         start = opening_cut.start
         terminal = None
         previous_level = False
+        previous_bounded_descent = False
         history = ()
         last_tick = None
         earliest_ns = 0
@@ -1332,7 +1333,7 @@ class OwnedDrySession:
                     frontier_goal, start, self.opening.ready, self.opening.look,
                     visited=frozenset(visited), budget=budget, remaining_frames=remaining,
                     remaining_ns=remaining_ns, terminal=terminal, forward_history=history,
-                    resume_drop=resume_drop, strict_refusal=previous_level, backing=backing,
+                    resume_drop=resume_drop, strict_refusal=previous_level or previous_bounded_descent, backing=backing,
                     optional_backing=near_finish_extra | ((backing_extra | higher) if backing is None else frozenset()),
                     higher_rows=higher_rows if higher and backing is None and not resume_drop
                     and not backing_extra and not has_registered_halo_candidate(clean, start[1]) else None)
@@ -1368,6 +1369,8 @@ class OwnedDrySession:
                 return None
 
             double_drop = False
+            bounded_descent_proposed = False
+            repeated_descent_finish = False
             near_finish_selected = False
             local = finish()
             if (local is None and near and index == 0 and terminal is None
@@ -1410,6 +1413,7 @@ class OwnedDrySession:
                                 if last_cut:
                                     raise error
                                 proposal = frontier(resume_drop=True)
+                                bounded_descent_proposed = True
                         except NoDryRoute as lower_error:
                             error = lower_error
                         else:
@@ -1418,6 +1422,17 @@ class OwnedDrySession:
                             and level_geometry and str(error) == "frontier_geometry_unproven"
                             and (getattr(error, "plan_failure", None) is None
                                  or error.plan_failure.phase != "motion_compile"))
+                    if (error is not None and previous_bounded_descent and near
+                            and terminal is not None and self._current() and budget.remaining
+                            and start[1] > -63 and not query.owners & self._dirty_fringe
+                            and not backing_extra and level_geometry
+                            and (last_cut or str(error) == "frontier_geometry_unproven")):
+                        # A proved single-drop handoff may finish locally in
+                        # another observed single descent, not propose a cut.
+                        local = finish(resume_drop=True)
+                        if local is not None:
+                            repeated_descent_finish = True
+                            error = None
                     if error is not None:
                         # An additional horizontal proof may use only the
                         # already registered, current rows and original budget.
@@ -1473,13 +1488,16 @@ class OwnedDrySession:
                 route, frames, needed = local.route, local.frames, local.dependencies
                 if route.cells[0] != start or _goal_progress(frontier_goal, route.cells[-1]) != 0:
                     raise NoDryRoute("frontier_geometry_unproven")
+            changes = []
             if terminal is not None:
                 changes = [(i, b[1] - a[1]) for i, (a, b) in enumerate(zip(route.cells, route.cells[1:]))
                            if a[1] != b[1]]
                 if changes:
                     drops = [i for i, _ in route.proved_drop_runouts]
                     expected_drops = 2 if double_drop and local is not None else 1
-                    if (not previous_level or len(changes) != expected_drops
+                    if (not (previous_level or (repeated_descent_finish and previous_bounded_descent
+                                                 and local is not None))
+                            or len(changes) != expected_drops
                             or any(dy != -1 for _, dy in changes)
                             or drops != [i for i, _ in changes] or not _route_owners(route) <= needed):
                         raise NoDryRoute("frontier_drop_unavailable")
@@ -1500,6 +1518,11 @@ class OwnedDrySession:
             earliest_ns += _DYNAMIC_SETTLE_NS - TICK_PERIOD_NS
             history = forward_tail(history, frames)
             previous_level = all(cell[1] == start[1] for cell in route.cells)
+            previous_bounded_descent = (
+                bounded_descent_proposed and not route.sand_dependencies and not backing_extra
+                and len(changes) == 1 and changes[0][1] == -1
+                and [i for i, _ in route.proved_drop_runouts] == [changes[0][0]]
+                and _route_owners(route) <= needed)
             visited.add(start)
             start = next_start
             self._handoff = terminal, self._definite_frames
