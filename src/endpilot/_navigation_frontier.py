@@ -201,7 +201,7 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
     known_no_routes = 0
     examined = stance_unknown = stance_blocked = no_next_scope = 0
 
-    def search(rows, heights, *, multi_rise=False):
+    def search(rows, heights, *, multi_rise=False, centered=False):
         nonlocal attempts, searches, motion_refusal, motion_unfinished, known_no_routes
         nonlocal examined, stance_unknown, stance_blocked, no_next_scope
         # Candidate enumeration is bounded by the existing 4096 registered
@@ -243,6 +243,7 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
                 for route in islice(dry_route_candidates(rows,start,stance,bounds,excluded_heading=opening_reverse(look),
                                                           height_bounds=band,work_budget=budget,
                                                           ordinary_multi_rise=multi_rise,
+                                                          allow_centered_rise=centered,
                                                           sand_registered=backing),min(2,3-attempts)):
                     attempts+=1
                     if backing is not None:
@@ -253,7 +254,8 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
                         route = replace(route, sand_dependencies=deps)
                     try:
                         limit=min(160,remaining_frames-1,remaining_ns//50_000_000-1)
-                        frames=(compile_dry_motion(route,ready,look,max_frames=limit) if terminal is None
+                        frames=(compile_dry_motion(route,ready,look,max_frames=limit,
+                                                            allow_centered_rise=centered) if terminal is None
                                 else compile_dry_resume(route,terminal,max_frames=limit,forward_history=forward_history))
                     except NoDryMotion as error:
                         motion_refusal = motion_refusal or error
@@ -297,6 +299,13 @@ def propose_frontier(rows: Rows, reads: tuple[SectionQuery,...], allows: Callabl
         accepted = search(higher_rows, range(start[1] + 3, high + 1), multi_rise=True)
         if accepted is not None:
             return accepted
+        if (motion_refusal is None and not motion_unfinished
+                and searches < 8 and attempts < 3 and budget.remaining):
+            # Compose a centered first rise only after ordinary exhaustion.
+            # Preserve the same search counters, budget and signed view.
+            accepted = search(higher_rows, range(start[1] + 3, high + 1), multi_rise=True, centered=True)
+            if accepted is not None:
+                return accepted
     # A caller considering another height must distinguish geometry
     # exhaustion from an existing route that could not compile.
     if strict_refusal and motion_refusal is not None:

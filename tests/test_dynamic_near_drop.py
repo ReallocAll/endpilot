@@ -199,3 +199,50 @@ class DynamicNearDropContracts(IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(len(frames),0)
                 await bot.close()
+
+    async def test_centered_opening_composes_with_high_cut_and_level_continuation(self):
+        from test_navigation_dry_contract import sand_reply
+        for fault in (None, "missing", "dirty", "low", "unpublished", "launch", "budget"):
+            with self.subTest(fault=fault):
+                area = NearXZGoal((18,5),2)
+                bot,wire,_,_,goal=await stock.OwnedDrySessionContracts.make_bot(
+                    self,dynamic_goal=(18,5),dynamic_columns=((-1,0),(0,0)) if fault=="unpublished"
+                    else ((-1,0),(0,0),(1,0)),near_goal=area,opening_ready=(-.5,70.62001037597656,3.5))
+                p,b=bot.protocol,bot.protocol.binding
+                driver=bot._owned_dry_session
+                cuts=[]
+                high=(14,74,4)
+                async def on_send(packet):
+                    if type(packet) is b.SubChunkRequestPacket:
+                        query=driver._query
+                        cuts.append(query)
+                        steps=(0,2,6) if fault=="launch" else (0,2,5)
+                        def walkway(pos):
+                            return pos[2]==4 or pos[0]==-1 and pos[2]==3
+                        materials={pos:(3727763636 if walkway(pos) else 2150698529)
+                                   if pos[1] <= (68+sum(pos[0]>=v for v in steps) if walkway(pos) else 75)
+                                   else AIR for pos in query.owners}
+                        if len(cuts)==1 and fault=="dirty":
+                            wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=high[0],y=high[1],z=high[2])))
+                        actor=high if fault=="missing" else (0,69,4) if fault=="low" else None
+                        wire.emit(sand_reply(p,SimpleNamespace(query=query,start=(-1,69,3)),depth=1,
+                                            plants=materials,actor=actor if len(cuts)==1 else None))
+                wire.on_send=on_send
+                clock=_VirtualInputClock()
+                with (patch.object(bot._session,"clock",clock),
+                      patch("endpilot._navigation_owned_session.perf_counter_ns",new=clock.now),
+                      patch("endpilot._navigation_owned_session.sleep",new=clock.sleep)):
+                    result=await bot.navigate(goal,ticks=100 if fault=="budget" else 200,timeout=20)
+                frames=[q for q in wire.sent if type(q) is b.PlayerAuthInputPacket]
+                self.assertEqual(result.frames,len(frames))
+                self.assertEqual((cuts[0].keys,len(cuts[0].owners)),(((-1,4,0),(0,4,0)),1332))
+                if fault is None:
+                    self.assertEqual((result.reason,len(frames)),("effect_unobserved",166))
+                    self.assertEqual((cuts[1].keys,len(cuts[1].owners)),(((1,4,0),),896))
+                    self.assertIn(high,driver._watched_owners)
+                    self.assertAlmostEqual(frames[140].pos.y,73.62,places=4)
+                    self.assertAlmostEqual(frames[-1].pos.y,73.62,places=4)
+                    self.assertEqual(frames[-1].move.y,0.)
+                else:
+                    self.assertEqual(frames,[])
+                await bot.close()
