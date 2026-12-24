@@ -44,9 +44,12 @@ class DynamicFrontierContracts(TestCase):
         self.assertEqual(query.keys,((1,4,1),))
         self.assertTrue({halo,base} <= deps)
         self.assertNotIn(base,standing_box(stance,(15,67,15)).owners)
+        stone_query, stone_deps = _next_query(stance,outward,rows | {base:(stone,None)},oldkeys,
+                                             registered,lambda q:True,backing=context)
+        self.assertEqual((stone_query, stone_deps), (query, deps))
         for view, scope in (({p:v for p,v in rows.items() if p != base}, registered),
                             (rows, registered-{base}),
-                            (rows | {base:(stone,None)},registered)):
+                            (rows | {base:(2186211206,None)},registered)):
             with self.subTest(scope=scope == registered):
                 self.assertIsNone(_next_query(stance,outward,view,oldkeys,scope,lambda q:True,
                                               backing=RegisteredHalo.from_owners(scope)))

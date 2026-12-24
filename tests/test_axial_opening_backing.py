@@ -14,7 +14,7 @@ from endpilot.protocol import Protocol
 import test_navigation_dry_contract as stock
 from test_navigation_dry_contract import _VirtualInputClock, dry_reply, sand_reply
 
-AIR, STONE, GRAVEL, SANDSTONE = 3690217760, 2150698529, 1529044762, 2754680827
+AIR, STONE, GRAVEL, SANDSTONE, DIRT = 3690217760, 2150698529, 1529044762, 2754680827, 2186211206
 READY, TARGET = (4.5,68.62001037597656,3.5), (49,3)
 START, END = (4,67,3), (49,67,3)
 HALO, BASE = (5,66,4), (5,65,4)
@@ -57,9 +57,12 @@ class AxialOpeningReserve(TestCase):
         self.assertEqual(fit_standing(START,START,rows,sand_registered=registered),TerrainFit.CLEAR)
         self.assertEqual(fit_standing(START,step,rows,sand_registered=registered),TerrainFit.CLEAR)
         self.assertEqual(sand_route_dependencies((START,step),rows,registered=registered),{HALO,BASE})
+        stone_rows = rows | {BASE:(STONE,None)}
+        self.assertEqual(fit_standing(START,step,stone_rows,sand_registered=registered), TerrainFit.CLEAR)
+        self.assertEqual(sand_route_dependencies((START,step),stone_rows,registered=registered),{HALO,BASE})
         for view,scope in (({p:r for p,r in rows.items() if p!=BASE},registered),
                            (rows,RegisteredHalo.from_owners(stage.ordinary_owners)),
-                           (rows|{BASE:(STONE,None)},registered)):
+                           (rows|{BASE:(DIRT,None)},registered)):
             self.assertEqual(fit_standing(START,START,view,sand_registered=scope),TerrainFit.UNKNOWN)
 
 
@@ -92,26 +95,28 @@ class AxialOpeningDriver(IsolatedAsyncioTestCase):
                     if fault.startswith("gravity") and len(cuts)==1:
                         plants = {pos:STONE for pos in query.owners if pos[1]==66}
                         plants[HALO]=GRAVEL
-                        if fault=="gravity_wrong":
+                        if fault.startswith("gravity_stone"):
                             plants[BASE]=STONE
+                        if fault=="gravity_wrong":
+                            plants[BASE]=DIRT
                         elif fault=="gravity_high":
                             plants[(5,68,4)]=GRAVEL
                         reply = sand_reply(protocol,fixture,depth=1,plants=plants,
-                                           actor=BASE if fault=="gravity_missing" else OTHER if fault=="gravity_other_missing" else None,
-                                           wet=BASE if fault=="gravity_wet" else None)
+                                           actor=BASE if fault in ("gravity_missing","gravity_stone_missing") else OTHER if fault=="gravity_other_missing" else None,
+                                           wet=BASE if fault in ("gravity_wet","gravity_stone_wet") else None)
                     else:
                         reply = dry_reply(protocol,fixture,
                                           obstacle=plan.stages[0].end if side and len(cuts)==1 else None,
                                           actor=OTHER if fault=="optional_missing" and len(cuts)==1 else None)
-                    if len(cuts)==1 and fault in ("optional_dirty","required_dirty","gravity_dirty"):
-                        pos = REQUIRED if fault=="required_dirty" else BASE if fault=="gravity_dirty" else OTHER
+                    if len(cuts)==1 and fault in ("optional_dirty","required_dirty","gravity_dirty","gravity_stone_dirty"):
+                        pos = REQUIRED if fault=="required_dirty" else BASE if fault in ("gravity_dirty","gravity_stone_dirty") else OTHER
                         self.assertIn(pos,driver._registered_owners)
                         self.assertEqual(pos in driver._watched_owners,fault=="required_dirty")
                         wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=pos[0],y=pos[1],z=pos[2])))
                     wire.emit(reply)
                 elif type(packet) is b.PlayerAuthInputPacket:
                     watched.update(extra & driver._watched_owners)
-                    if fault=="gravity_changed" and packet.client_tick==1:
+                    if fault in ("gravity_changed","gravity_stone_changed") and packet.client_tick==1:
                         self.assertIn(BASE,driver._watched_owners)
                         wire.emit(b.UpdateBlockPacket(pos=b.BlockPos(x=BASE[0],y=BASE[1],z=BASE[2])))
                         await observed.wait()
@@ -150,17 +155,18 @@ class AxialOpeningDriver(IsolatedAsyncioTestCase):
 
     async def test_actual_opening_backing_reuses_receipt_and_locks_dependency(self):
         for fault in ("gravity","gravity_other_missing","gravity_missing","gravity_wet",
-                      "gravity_dirty","gravity_wrong","gravity_high","gravity_changed"):
+                      "gravity_dirty","gravity_wrong","gravity_high","gravity_changed",
+                      "gravity_stone","gravity_stone_missing","gravity_stone_wet","gravity_stone_dirty","gravity_stone_changed"):
             with self.subTest(fault=fault):
                 result,frames,cuts,handoffs,watched,_,dynamic=await self.run_fixture(fault)
-                if fault in ("gravity","gravity_other_missing"):
+                if fault in ("gravity","gravity_other_missing","gravity_stone"):
                     self.assertTrue(dynamic, result)
                     self.assertEqual(result.reason,"effect_unobserved")
                     self.assertGreaterEqual(len(cuts),2)
                     self.assertTrue(handoffs)
                     self.assertEqual(watched,{BASE})
                     self.assertLess(hypot(frames[-1].pos.x-49.5,frames[-1].pos.z-3.5),.12)
-                elif fault=="gravity_changed":
+                elif fault in ("gravity_changed","gravity_stone_changed"):
                     self.assertTrue(dynamic, result)
                     self.assertEqual((result.frames,result.reason,len(cuts)),(1,"terrain_cell_changed",1))
                 else:

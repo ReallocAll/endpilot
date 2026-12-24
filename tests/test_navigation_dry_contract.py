@@ -639,7 +639,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         goal = NearXZGoal((5, 8), 1)
         opening = (5.5, 68.62001037597656, 5.5)
         deep = (5, 65, 6)
-        for fault in (None, "missing", "wet", "wrong", "dirty", "changed"):
+        for fault in (None, "stone", "missing", "wet", "wrong", "dirty", "changed"):
             with self.subTest(fault=fault):
                 bot, wire, plan, _, _ = await self.make_bot(near_goal=goal, opening_ready=opening)
                 p, b = bot.protocol, bot.protocol.binding
@@ -715,13 +715,15 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
         opening = (5.5, 68.62001037597656, 5.5)
         halo, base = (6, 66, 6), (6, 65, 6)
         gravel = _lookup_state_ids("minecraft:gravel", {})[1]
-        for fault in (None, "missing", "wet", "wrong", "dirty", "changed"):
+        for fault in (None, "stone", "missing", "wet", "wrong", "dirty", "changed"):
             with self.subTest(fault=fault):
                 bot, wire, plan, _, _ = await self.make_bot(near_goal=goal, opening_ready=opening)
                 p, b = bot.protocol, bot.protocol.binding
                 driver = bot._owned_dry_session
                 plants = {pos: _STONE for pos in plan.query.owners if pos[1] == 66}
                 plants[halo] = gravel
+                if fault == "stone":
+                    plants[base] = _STONE
                 self.assertIn(base, plan.query.owners)
                 self.assertNotIn(base, plan.read_stages[0].required_owners)
                 good = sand_reply(p, plan, depth=1, plants=plants)
@@ -731,7 +733,7 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                 self.assertEqual(frames, flat_frames)
                 self.assertEqual(route.sand_dependencies, frozenset({halo, base}))
                 if fault == "wrong":
-                    plants[base] = _STONE
+                    plants[base] = 2186211206
                 response = sand_reply(p, plan, depth=1, plants=plants, wet=base if fault == "wet" else None,
                                       actor=base if fault == "missing" else None)
                 observed = asyncio.Event()
@@ -755,9 +757,9 @@ class OwnedDrySessionContracts(IsolatedAsyncioTestCase):
                       patch("endpilot._navigation_owned_session.perf_counter_ns", new=clock.now),
                       patch("endpilot._navigation_owned_session.sleep", new=clock.sleep)):
                     result = await bot.navigate(goal, timeout=5)
-                expected = len(frames) if fault is None else 1 if fault == "changed" else 0
+                expected = len(frames) if fault in (None, "stone") else 1 if fault == "changed" else 0
                 self.assertEqual((result.status, result.frames, result.stand_position), ("unknown", expected, None))
-                if fault is None:
+                if fault in (None, "stone"):
                     self.assertEqual(result.reason, "effect_unobserved")
                 elif fault == "changed":
                     self.assertEqual(result.reason, "terrain_cell_changed")

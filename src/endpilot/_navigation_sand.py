@@ -13,7 +13,12 @@ from .block_data import vanilla_block_state
 _SAND = 138639715
 _GRAVEL = 1529044762
 _SANDSTONE = 2754680827
-_REGISTERED_HALO_MATERIALS = {_GRAVEL: "minecraft:gravel"}
+# These exact stock states have evidence as stable terminal blocks, not
+# permission to use any full collision cube as a gravity-chain cap.
+# The additional registered low-halo cap does not change legacy sand support.
+_SAND_BACKING_CAPS = ((_SANDSTONE, "minecraft:sandstone"),)
+_REGISTERED_HALO_BACKING_CAPS = (*_SAND_BACKING_CAPS, (2150698529, "minecraft:stone"))
+_REGISTERED_HALO_MATERIALS = {_GRAVEL: ("minecraft:gravel", _REGISTERED_HALO_BACKING_CAPS)}
 
 
 def has_registered_halo_candidate(rows: Rows, feet_y: int) -> bool:
@@ -72,6 +77,10 @@ def _ordinary_cube(primary: int, expected: int, name: str) -> bool:
     return _full_dry_floor(state, boxes)
 
 
+def _stable_backing_floor(primary: int, caps: tuple[tuple[int, str], ...]) -> bool:
+    return any(_ordinary_cube(primary, runtime, name) for runtime, name in caps)
+
+
 def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
                        registered: frozenset[Cell] | RegisteredHalo,
                        dirty: frozenset[Cell] = frozenset(),
@@ -108,7 +117,7 @@ def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
     halo_primary = set()
     # Only ordinary sand may supply feet support. The additional calibrated
     # gravity material is a non-contact low halo, never a floor or body.
-    materials = {} if halo_only else {_SAND: "minecraft:sand"}
+    materials = {} if halo_only else {_SAND: ("minecraft:sand", _SAND_BACKING_CAPS)}
     if allow_gravel_halo or halo_only:
         materials.update(_REGISTERED_HALO_MATERIALS)
     proved = {material: set() for material in materials}
@@ -136,6 +145,7 @@ def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
         else:
             raise UnprovedSand("sand_halo_unproved")
         material = value
+        name, caps = materials[material]
         x, y, z = owner
         chain = set()
         while True:
@@ -144,9 +154,9 @@ def prove_sand_backing(roles: TerrainRoles, rows: Rows, *,
                 break
             value = primary(pos)
             chain.add(pos)
-            if _ordinary_cube(value, _SANDSTONE, "minecraft:sandstone"):
+            if _stable_backing_floor(value, caps):
                 break
-            if not _ordinary_cube(value, material, materials[material]):
+            if not _ordinary_cube(value, material, name):
                 raise UnprovedSand("sand_backing_unproved")
             y -= 1
         proved[material].update(chain)
@@ -225,7 +235,7 @@ def adjacent_sand_need(roles: TerrainRoles, rows: Rows, *,
                 break
             value = _dry_primary(rows[pos], states)
             known.add(pos)
-            if _ordinary_cube(value, _SANDSTONE, "minecraft:sandstone"):
+            if _stable_backing_floor(value, _SAND_BACKING_CAPS):
                 break
             if not _ordinary_cube(value, _SAND, "minecraft:sand"):
                 return None

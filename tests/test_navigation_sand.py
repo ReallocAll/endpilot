@@ -12,6 +12,7 @@ _SAND = (138639715, None)
 _SANDSTONE = (2754680827, None)
 _RED_SAND = (4228105555, None)
 _STONE = (2150698529, None)
+_DIRT = (2186211206, None)
 _GRAVEL = (1529044762, None)
 
 
@@ -60,8 +61,16 @@ class SandBackingContracts(TestCase):
                          (frozenset(), frozenset({halo}), frozenset({halo, base})))
         self.assertEqual(fit_standing(start, goal, rows, sand_registered=registered,
                                      allow_gravel_halo=True), TerrainFit.CLEAR)
-        for changed in ({base: _AIR}, {base: _STONE}, {base: _SAND},
-                        {base: (_SANDSTONE[0], 0x483b8b2a)}, {halo: (_GRAVEL[0], 0x483b8b2a)},
+        for cap in (_SANDSTONE, _STONE):
+            with self.subTest(cap=cap):
+                view = rows | {base: cap}
+                proof = prove_sand_backing(roles, view, registered=registered, allow_gravel_halo=True)
+                self.assertEqual(proof.dependencies, frozenset({halo, base}))
+                self.assertEqual(fit_standing(start, goal, view, sand_registered=registered,
+                                              allow_gravel_halo=True), TerrainFit.CLEAR)
+        for changed in ({base: _AIR}, {base: _DIRT}, {base: _SAND},
+                        {base: (_SANDSTONE[0], 0x483b8b2a)}, {base: (_STONE[0], 0x483b8b2a)},
+                        {halo: (_GRAVEL[0], 0x483b8b2a)},
                         {start: _GRAVEL}, {(0,76,0): _GRAVEL}, {(1,77,0): _GRAVEL}):
             with self.subTest(changed=changed), self.assertRaises(UnprovedSand):
                 prove_sand_backing(roles, rows | changed, registered=registered, allow_gravel_halo=True)
@@ -80,8 +89,9 @@ class SandBackingContracts(TestCase):
         # A retained far read is not part of this edge's signed group.
         registered = frozenset(rows) | {(64,76,0)}
         backing = RegisteredHalo.from_owners(registered)
-        self.assertEqual(prove_sand_backing(roles,rows,registered=backing).dependencies,
-                         frozenset({halo,base}))
+        for cap in (_SANDSTONE, _STONE):
+            self.assertEqual(prove_sand_backing(roles,rows | {base:cap},registered=backing).dependencies,
+                             frozenset({halo,base}))
         with self.assertRaises(UnprovedSand):
             prove_sand_backing(roles,rows,registered=RegisteredHalo.from_owners(registered-{base}))
         with self.assertRaises(UnprovedSand):
