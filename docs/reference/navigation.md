@@ -78,7 +78,10 @@ continuously replanned route executor. Only `XZGoal`, `FootGoal` and
 `NearXZGoal` with default rules are supported. Following, route callbacks,
 terrain edits and automatic legacy retries are not supported. It requires
 the original centered dry opening and current registered terrain, and may
-refuse routes outside its calibrated motion envelope. `navigation_start`
+refuse routes outside its calibrated motion envelope. `ticks` sets the total
+frame budget, not a required number of frames. Each individual movement program
+is still limited to 160 frames even with a larger total budget. Only supported
+multi-stage routes can use more than 160 frames in a call. `navigation_start`
 describes an eligible model opening, not an observed player position.
 `plan_navigation()` is not a preview of this experimental input program.
 

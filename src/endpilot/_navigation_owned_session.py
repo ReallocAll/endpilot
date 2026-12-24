@@ -1512,21 +1512,22 @@ class OwnedDrySession:
         frontier_goal = goal if type(goal) is NearXZGoal else goal.position
         early_plan = None
         opening_cut = None
-        # Preserve every representable ordinary/axial plan and one-cut limit.
-        # Only an otherwise unrepresentable non-axial XZ opening may seek
-        # the dynamic observed frontier family.
+        # The caller's total budget may exceed a single program's limit.
+        # Preserve representable ordinary/axial plans before trying the
+        # dynamic frontier family, which still requires an XZ/region goal.
         if ticks > _MAX_PROGRAM_FRAMES:
-            if type(goal) in (XZGoal, NearXZGoal) and self.opening is not None:
+            if self.opening is not None:
                 try:
                     early_plan = DryActionPlan.from_opening(self.opening.ready, self.opening.look, goal)
                 except ValueError as error:
                     if type(goal) is NearXZGoal and str(error) == "near_goal_stance_unobserved":
                         return NavigationResult("unknown", 0, reason=str(error))
-                    try:
-                        opening_cut = initial_frontier(self.opening.ready, self.opening.look, frontier_goal)
-                    except ValueError:
-                        pass
-            if (early_plan is None or not early_plan.stages) and opening_cut is None:
+                    if type(goal) in (XZGoal, NearXZGoal):
+                        try:
+                            opening_cut = initial_frontier(self.opening.ready, self.opening.look, frontier_goal)
+                        except ValueError:
+                            pass
+            if early_plan is None and opening_cut is None:
                 return NavigationResult("unknown", 0, reason="owned_navigation_options_unsupported")
         if not isfinite(timeout) or timeout <= 0:
             raise ValueError("navigation timeout must be positive and finite")
