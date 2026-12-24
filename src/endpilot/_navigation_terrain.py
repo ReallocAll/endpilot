@@ -69,11 +69,18 @@ def section_group(owners: frozenset[Cell]) -> tuple[Cell, ...] | None:
 
 
 @dataclass(frozen=True, slots=True)
+class _FeetCrossing:
+    runtime: int
+    direction: tuple[int, int]
+    floor: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class _DryStates:
     air: int
     empty_body: frozenset[int]
     dry_grass_feet: frozenset[int]
-    wildflower_feet: int | None
+    crossings: tuple[_FeetCrossing, ...]
 
 
 @cache
@@ -108,12 +115,24 @@ def _dry_states() -> _DryStates:
     # along +X. This is not global collision data for wildflowers.
     flower_name = "minecraft:wildflowers"
     flower = _lookup_state_ids(flower_name, {"minecraft:cardinal_direction": "north", "growth": 0})
-    flower_id = None
+    crossings = []
     if flower == (22064, 558810419):
         state = vanilla_block_state(flower[1], hashed=True)
         if state is not None and not state.is_air and state.name == flower_name:
-            flower_id = flower[1]
-    return _DryStates(air, frozenset((air, short_grass)), frozenset(feet), flower_id)
+            crossings.append(_FeetCrossing(flower[1], (1, 0)))
+    # Native p2225 matched ordinary AIR/snow walk: one dry height0,
+    # uncovered snow cell crossed +Z on exact grass, without a height change.
+    snow_name = "minecraft:snow_layer"
+    snow = _lookup_state_ids(snow_name, {"height": 0, "covered_bit": False})
+    grass = _lookup_state_ids("minecraft:grass_block", {})
+    if snow == (1179, 3699616834) and grass == (16313, 3727763636):
+        state = vanilla_block_state(snow[1], hashed=True)
+        floor = vanilla_block_state(grass[1], hashed=True)
+        if (state is not None and not state.is_air and state.name == snow_name
+                and state.collision_boxes == () and floor is not None
+                and _full_dry_floor(floor, floor.collision_boxes)):
+            crossings.append(_FeetCrossing(snow[1], (0, 1), grass[1]))
+    return _DryStates(air, frozenset((air, short_grass)), frozenset(feet), tuple(crossings))
 
 
 def _full_dry_floor(state, boxes) -> bool:
@@ -183,36 +202,53 @@ def dry_grass_feet_owners(rows: Rows) -> frozenset[Cell]:
     return candidates
 
 
-def dry_wildflower_crossing(start: Cell, end: Cell, rows: Rows) -> frozenset[Cell]:
-    """Scope one exact dry plant to the calibrated cardinal crossing."""
-    if start[1:] != end[1:] or end[0] - start[0] < 2:
+def _crossing_rule(primary, states: _DryStates) -> _FeetCrossing | None:
+    return next((rule for rule in states.crossings if rule.runtime == primary), None)
+
+
+def _crossing_floor(pos: Cell, rule: _FeetCrossing, rows: Rows) -> bool:
+    if rule.floor is None:
+        return True
+    x, y, z = pos
+    dx, dz = rule.direction
+    return all(rows.get((x+dx*i, y-1, z+dz*i)) == (rule.floor, None)
+               for i in (-1, 0, 1))
+
+
+def dry_calibrated_crossing(start: Cell, end: Cell, rows: Rows) -> frozenset[Cell]:
+    """Scope one exact dry foot-layer treatment to its calibrated crossing."""
+    if start[1] != end[1] or (start[0] == end[0]) == (start[2] == end[2]):
         return frozenset()
     try:
         states = _dry_states()
     except ValueError:
         return frozenset()
-    if states.wildflower_feet is None:
-        return frozenset()
     water = _stock_primary_water()
-    plants = []
+    contacts = []
     for pos, row in rows.items():
         primary = _dry_primary(row, states)
         if not water or primary is None or primary in water or primary in states.dry_grass_feet:
             return frozenset()
-        if primary == states.wildflower_feet:
-            plants.append((pos, row[1]))
-    if len(plants) != 1:
+        if rule := _crossing_rule(primary, states):
+            contacts.append((pos, row[1], rule))
+    if len(contacts) != 1:
         return frozenset()
-    (x, y, z), secondary = plants[0]
-    if secondary is not None or (y, z) != start[1:] or not start[0] < x < end[0]:
+    pos, secondary, rule = contacts[0]
+    x, y, z = pos
+    dx, dz = rule.direction
+    ex, ez = end[0]-start[0], end[2]-start[2]
+    px, pz = x-start[0], z-start[2]
+    if (secondary is not None or y != start[1] or ex*dz != ez*dx or px*dz != pz*dx
+            or not 0 < px*dx+pz*dz < ex*dx+ez*dz
+            or not _crossing_floor(pos, rule, rows)):
         return frozenset()
-    return frozenset(((x, y, z),))
+    return frozenset((pos,))
 
 
 def fit_standing(start: Cell, end: Cell, rows: Rows, *,
                  sand_registered: frozenset[Cell] | None = None,
                  _grass_feet: frozenset[Cell] = frozenset(),
-                 _wildflower_feet: frozenset[Cell] = frozenset()) -> TerrainFit:
+                 _calibrated_feet: frozenset[Cell] = frozenset()) -> TerrainFit:
     """Prove a dry full-block cardinal sweep with its entire owner halo."""
     if start[1]!=end[1] or start[0]!=end[0] and start[2]!=end[2]:
         return TerrainFit.UNKNOWN
@@ -232,16 +268,26 @@ def fit_standing(start: Cell, end: Cell, rows: Rows, *,
     # Only the standing cardinal feet row has paired stock proof. The
     # independent sand policy and the airborne/vertical fitters stay unchanged.
     feet = frozenset(p for p in roles.body & _grass_feet if p[1]==start[1]) if sand_registered is None else frozenset()
-    flowers = (frozenset(p for p in roles.body & _wildflower_feet if p[1] == start[1])
-               if sand_registered is None and end[0] == start[0] + 1 and end[2] == start[2]
-               else frozenset())
-    return fit_roles(roles, rows, _sand_backing=backing, _standing_feet=feet, _wildflower_feet=flowers)
+    calibrated = set()
+    if sand_registered is None and _calibrated_feet:
+        try:
+            states = _dry_states()
+        except ValueError:
+            return TerrainFit.UNKNOWN
+        direction = end[0]-start[0], end[2]-start[2]
+        for p in roles.body & _calibrated_feet:
+            rule = _crossing_rule(_dry_primary(rows.get(p), states), states)
+            if (rule is not None and p[1] == start[1] and direction == rule.direction
+                    and _crossing_floor(p, rule, rows)):
+                calibrated.add(p)
+    return fit_roles(roles, rows, _sand_backing=backing, _standing_feet=feet,
+                     _calibrated_feet=frozenset(calibrated))
 
 
 def fit_roles(roles: TerrainRoles, rows: Rows, *,
               dry_body: frozenset[Cell] | None = None, _sand_backing=None,
               _standing_feet: frozenset[Cell] = frozenset(),
-              _wildflower_feet: frozenset[Cell] = frozenset()) -> TerrainFit:
+              _calibrated_feet: frozenset[Cell] = frozenset()) -> TerrainFit:
     """Prove the full owner halo, limiting dry decorations by body role.
 
     For airborne phases, empty cover is allowed only in explicitly grounded
@@ -279,7 +325,8 @@ def fit_roles(roles: TerrainRoles, rows: Rows, *,
         if (dry_body is None and _sand_backing is None
                 and pos in roles.body
                 and (pos in _standing_feet and primary in states.dry_grass_feet
-                     or pos in _wildflower_feet and primary == states.wildflower_feet)
+                     or pos in _calibrated_feet and _crossing_rule(primary, states) is not None
+                     and (pos[0],pos[1]-1,pos[2]) in roles.support)
                 and rows[pos][1] is None):
             continue
         if (_is_falling_block(state.name)

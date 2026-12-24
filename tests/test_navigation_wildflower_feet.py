@@ -3,7 +3,7 @@ from unittest import TestCase
 from endpilot._navigation_dry_action import DryActionPlan
 from endpilot._navigation_plan import NoDryRoute
 from endpilot._navigation_terrain import (
-    TerrainFit, dry_wildflower_crossing, fit_roles, fit_rise, fit_standing,
+    TerrainFit, dry_calibrated_crossing, fit_roles, fit_rise, fit_standing,
     rise_envelope, standing_box,
 )
 from endpilot.block_data import _lookup_state_ids, vanilla_block_state
@@ -50,24 +50,24 @@ class WildflowerFeet(TestCase):
         clean = rows_for(roles)
         a, b = (1, 64, 0), P
         good = clean | {P: (FLOWER, None)}
-        scope = dry_wildflower_crossing(A, B, good)
+        scope = dry_calibrated_crossing(A, B, good)
         self.assertEqual(scope, {P})
-        self.assertIs(fit_standing(a, b, good, _wildflower_feet=scope), TerrainFit.CLEAR)
-        self.assertIs(fit_standing(b, a, good, _wildflower_feet=scope), TerrainFit.UNKNOWN)
-        self.assertIs(fit_standing(b, b, good, _wildflower_feet=scope), TerrainFit.UNKNOWN)
+        self.assertIs(fit_standing(a, b, good, _calibrated_feet=scope), TerrainFit.CLEAR)
+        self.assertIs(fit_standing(b, a, good, _calibrated_feet=scope), TerrainFit.UNKNOWN)
+        self.assertIs(fit_standing(b, b, good, _calibrated_feet=scope), TerrainFit.UNKNOWN)
         self.assertIs(fit_roles(roles, good), TerrainFit.UNKNOWN)
         halo = (2, 64, 1)
         self.assertIs(fit_roles(roles, clean | {halo: (FLOWER, None)}), TerrainFit.CLEAR)
         for contact in ((2, 65, 0), (2, 63, 0)):
             self.assertIs(fit_standing(a, b, clean | {contact: (FLOWER, None)},
-                                      _wildflower_feet={contact}), TerrainFit.UNKNOWN)
+                                      _calibrated_feet={contact}), TerrainFit.UNKNOWN)
         for rows in (clean | {P: (FLOWER, WATER)}, clean | {P: (FLOWER, AIR)},
                      {p: r for p, r in good.items() if p != P},
                      {p: r for p, r in good.items() if p != halo},
                      good | {(1, 64, 0): (FLOWER, None)}):
             with self.subTest(rows=rows.get(P)):
-                contact = dry_wildflower_crossing(A, B, rows)
-                self.assertIsNot(fit_standing(a, b, rows, _wildflower_feet=contact), TerrainFit.CLEAR)
+                contact = dry_calibrated_crossing(A, B, rows)
+                self.assertIsNot(fit_standing(a, b, rows, _calibrated_feet=contact), TerrainFit.CLEAR)
 
     def test_airborne_fit_keeps_real_feet_occupancy_unproved(self):
         lip, land = (0, 64, 0), (1, 65, 0)

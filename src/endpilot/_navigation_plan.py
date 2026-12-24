@@ -7,7 +7,7 @@ from heapq import heappop, heappush
 from itertools import count
 
 from ._navigation_terrain import (
-    Cell, Rows, TerrainFit, dry_grass_feet_owners, dry_wildflower_crossing,
+    Cell, Rows, TerrainFit, dry_grass_feet_owners, dry_calibrated_crossing,
     fit_drop, fit_rise, fit_standing,
 )
 
@@ -100,7 +100,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
     level_feet = (allow_grass_feet and not flat_reverse_only and not height
                   and height_bounds is None and sand_registered is None)
     grass_feet = dry_grass_feet_owners(rows) if level_feet else frozenset()
-    wildflower_feet = dry_wildflower_crossing(start, goal, rows) if level_feet and not grass_feet else frozenset()
+    calibrated_feet = dry_calibrated_crossing(start, goal, rows) if level_feet and not grass_feet else frozenset()
     x0, z0, x1, z1 = bounds
 
     def inside(cell):
@@ -136,7 +136,7 @@ def dry_route_candidates(rows: Rows, start: Cell, goal: Cell, bounds: GroundBoun
             if not inside(level):
                 continue
             if clear(fit_standing(cell, level, rows, sand_registered=sand_registered, _grass_feet=grass_feet,
-                                  _wildflower_feet=wildflower_feet)):
+                                  _calibrated_feet=calibrated_feet)):
                 yield direction, (level,)
                 # A proved flat edge's empty body and full floor contradict
                 # the support for a rise and the air needed by a drop.

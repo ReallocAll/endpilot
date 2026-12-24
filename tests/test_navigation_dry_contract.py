@@ -33,9 +33,10 @@ def signed_varint(value):
 
 
 def dry_reply(protocol, plan, *, missing_floor=None, obstacle=None, actor=None,
-              floor_holes=frozenset(), extra_obstacles=frozenset(), material=None):
+              floor_holes=frozenset(), extra_obstacles=frozenset(), material=None,
+              solid_runtime=None):
     b=protocol.binding
-    stone=_lookup_state_ids("minecraft:stone",{})[1]
+    stone=_lookup_state_ids("minecraft:stone",{})[1] if solid_runtime is None else solid_runtime
     palette=(_AIR,stone) if material is None else (_AIR,stone,material[1])
     bits=1 if material is None else 2
     slots=32//bits
