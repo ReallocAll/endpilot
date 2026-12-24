@@ -14,7 +14,7 @@ from bedrock_protocol import DecodeError
 from ._navigation_corridor import OpenPassageRiseRoute
 from ._navigation_dry_action import DryActionPlan, NeedLowerHeight, NeedUpperHeight, NeedSupplementalRead, dry_opening_cell
 from ._navigation_frontier import (
-    _goal_progress, _route_owners, _route_phases, _with_plan_failure, finish_frontier, finish_near_frontier,
+    InitialFrontier, _goal_progress, _route_owners, _route_phases, _with_plan_failure, finish_frontier, finish_near_frontier,
     initial_frontier, propose_frontier,
 )
 from ._navigation_motion import DryFrame, NoDryMotion, _MAX_PROGRAM_FRAMES, forward_tail
@@ -1374,10 +1374,45 @@ class OwnedDrySession:
                     return None
                 return None
 
+            def finish_initial_height(height):
+                # Reuse a complete ordinary endpoint in this original read,
+                # after an existing valid single-rise continuation. Never
+                # borrow backing, shoulder, or higher-only owner rows.
+                if (not near or type(opening_cut) is not InitialFrontier or index != 0
+                        or terminal is not None or backing_extra or not budget.remaining
+                        or not self._current() or not self.publication.allows(query)
+                        or not self.packets._navigation_boundary_clear()):
+                    return None
+                scope = query.owners - query.opening_fringe - higher - near_finish_extra
+                if not scope <= clean.keys():
+                    return None
+                view = {pos: clean[pos] for pos in scope}
+                if (fit_standing(start, start, view) is not TerrainFit.CLEAR
+                        or has_registered_halo_candidate(clean, start[1])):
+                    return None
+                time_left_ns = int((self._deadline-asyncio.get_running_loop().time())*1_000_000_000)
+                frame_limit = min(limit, time_left_ns//TICK_PERIOD_NS)
+                if frame_limit <= 0:
+                    return None
+                try:
+                    candidate = finish_near_frontier(view, goal, start, self.opening.ready,
+                        self.opening.look, terminal=None, forward_history=(), budget=budget,
+                        max_frames=frame_limit, goal_height=height)
+                except (NoDryRoute, NoDryMotion):
+                    # A failed optional finish cannot revoke the original
+                    # already proved continuation.
+                    return None
+                if candidate is not None and candidate.dependencies <= scope:
+                    available_ns = int((self._deadline-asyncio.get_running_loop().time())*1_000_000_000)
+                    if len(candidate.frames)*TICK_PERIOD_NS <= available_ns:
+                        return candidate
+                return None
+
             double_drop = False
             bounded_descent_proposed = False
             repeated_descent_finish = False
             near_finish_selected = False
+            ordinary_proposal = False
             local = finish()
             if (local is None and near and index == 0 and terminal is None
                     and self._current() and not (query.owners - near_finish_extra) & self._dirty_fringe
@@ -1400,6 +1435,7 @@ class OwnedDrySession:
                             raise
                     else:
                         local = finish_initial_near()
+                        ordinary_proposal = local is None
                     near_finish_selected = local is not None
                 except NoDryRoute as error:
                     # The existing level finish and frontier always take
@@ -1489,8 +1525,14 @@ class OwnedDrySession:
                         or not required or not self.publication.allows(proposal.next_query)
                         or len(frames) >= remaining):
                     raise NoDryRoute("frontier_scope_unavailable")
-                self._append_read_cut(proposal.next_query, required)
-            else:
+                if (ordinary_proposal and near and index == 0 and terminal is None
+                        and not route.sand_dependencies and not backing_extra
+                        and tuple(b[1]-a[1] for a,b in zip(route.cells, route.cells[1:])
+                                  if a[1]!=b[1]) == (1,)):
+                    local = finish_initial_height(start[1]+1)
+                if local is None:
+                    self._append_read_cut(proposal.next_query, required)
+            if local is not None:
                 route, frames, needed = local.route, local.frames, local.dependencies
                 if route.cells[0] != start or _goal_progress(frontier_goal, route.cells[-1]) != 0:
                     raise NoDryRoute("frontier_geometry_unproven")
